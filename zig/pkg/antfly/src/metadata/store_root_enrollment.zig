@@ -239,6 +239,23 @@ pub const Request = struct {
     replaces_root: ?u128 = null,
     mldsa87: ?PqBinding = null,
 
+    /// The final proposal must fence all voters, even after an earlier
+    /// preflight. Historical replacement and enrollment rows keep their
+    /// original decoder requirements. Validate signatures at admission.
+    pub fn decoderVersion(alloc: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!u16 {
+        const protocol = @import("topology_protocol.zig");
+        if (bytes.len > max_command_bytes) return protocol.current_version;
+        const parsed = std.json.parseFromSlice(Request, alloc, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return protocol.current_version,
+        };
+        defer parsed.deinit();
+        const request = parsed.value;
+        if (request.mldsa87 != null or request.identity.pq_key_id != null) return protocol.pq_store_root_version;
+        if (request.replaces_root != null) return protocol.store_root_replacement_version;
+        return protocol.store_root_enrollment_version;
+    }
+
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         return (std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null) or
             (std.mem.eql(u8, field, "replaces_root") and self.replaces_root == null);
@@ -391,6 +408,10 @@ test "store root enrollment proof binds cluster node store root and verifier" {
     try std.testing.expectError(error.Forbidden, identity.confirmManagedTableFile(a, observed, group, @splat(8), @splat(9), expected, other_file));
     const request = try Request.sign(identity, seed);
     try request.validate();
+    const protocol = @import("topology_protocol.zig");
+    try expectDecoderFloor(request, protocol.store_root_enrollment_version);
+    try expectDecoderFloor(try Request.signWithReplacement(identity, seed, 3), protocol.store_root_replacement_version);
+    try std.testing.expectEqual(protocol.current_version, try Request.decoderVersion(a, "{"));
     var forged = request;
     forged.identity.node_id += 1;
     try std.testing.expectError(error.InvalidStoreRootEnrollment, forged.validate());
@@ -420,6 +441,13 @@ test "store root enrollment proof binds cluster node store root and verifier" {
     try parsed.value.validate();
 }
 
+fn expectDecoderFloor(request: Request, floor: u16) !void {
+    const a = std.testing.allocator;
+    const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(encoded);
+    try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_store_root_enrollment = encoded }));
+}
+
 test "store root enrollment authenticates its ML-DSA verifier and proof" {
     const seed: [32]u8 = @splat(7);
     const pair = try Ed25519.KeyPair.generateDeterministic(seed);
@@ -447,6 +475,9 @@ test "store root enrollment authenticates its ML-DSA verifier and proof" {
     const promoted = try proof.sign(identity.legacy(), legacy, &root);
     try std.testing.expectEqualDeep(identity, promoted.identity);
     try promoted.validate();
+    const protocol = @import("topology_protocol.zig");
+    try expectDecoderFloor(promoted, protocol.pq_store_root_version);
+    try expectDecoderFloor(try proof.signWithReplacement(identity, legacy, &root, 3), protocol.pq_store_root_version);
     const retry = try proof.sign(identity, legacy, &root);
     try retry.validate();
     var conflict = identity;

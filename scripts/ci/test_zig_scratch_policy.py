@@ -861,10 +861,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("sign", "root"),
                 ("sign", "root"),
             ],
-            meta + "standalone_native_owner.zig": [
-                ("sign", "root"),
-                ("signHybrid", "result"),
-            ],
+            meta + "standalone_native_owner.zig": [("signRoot", "root")],
             meta + "native_primary_readiness.zig": [("sign", "root")],
             meta + "replication_initialization_attestation.zig": [("signRoot", "root")],
             meta + "owner_root_attestation.zig": [("signRoot", "root")],
@@ -982,7 +979,11 @@ class HybridProofPolicy(unittest.TestCase):
             server + "data/managed_replica.zig": [
                 ("ticketRequest", "request", 2, 1),
             ],
+            server + "data/native_initial_fk_retirement.zig": [
+                ("persistProvision", "BindingProof", 3, 1),
+            ],
             server + "data/runtime.zig": [
+                ("nativeFkInitialChildControl", "BindingProof", 3, 1),
                 ("approveCheckpointActivation", "signer", 6, 1),
                 ("nativeCanceledRestoreDrainOperation", "Receipt", 5, 1),
                 ("nativePrimaryRetirementDrainOperation", "Receipt", 5, 1),
@@ -1818,6 +1819,39 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("request.verifyPq(verifier)", admit)
 
+    def test_native_reporter_classical_issuance_is_fixture_only(self):
+        root = ROOT / "antfly/src/metadata"
+        reporter = (root / "standalone_native_owner.zig").read_text()
+        legacy = function_flow(reporter, "sign")
+        self.assertLess(
+            legacy.index(".is_test)@compileError("), legacy.index("self.signRoot(")
+        )
+        self.assertIn("fn signRoot(", reporter)
+        self.assertNotIn("pub fn signRoot(", reporter)
+        hybrid = function_flow(reporter, "signHybrid")
+        self.assertLess(
+            hybrid.index(".signRoot("), hybrid.index(".native_reporter.sign(")
+        )
+
+        store = (root / "storage/apply_store.zig").read_text()
+        fixture = function_flow(store, "seedReleasedReporterForTest")
+        self.assertLess(
+            fixture.index(".is_test)@compileError("),
+            fixture.index(".released_reporter_fixture"),
+        )
+        admission = function_flow(store, "updateStandaloneCatalogInternal")
+        self.assertIn("command.expected!=null", admission)
+        self.assertIn("update.native_registration!=nullorbegin", admission)
+        floor = admission.index("ProofPolicy.native_reporter.version()")
+        for write in (
+            "applyNativeReporterRestartTxn(",
+            "registerStandaloneNativeOwnerTxn(",
+        ):
+            self.assertLess(floor, admission.index(write))
+        snapshot = function_flow(store, "validateNativeRestartSnapshot")
+        self.assertNotIn("break:blknull", snapshot)
+        self.assertIn("request.verifyPq(verifier)", snapshot)
+
     def test_native_boot_submissions_require_hybrid_proofs_before_proposal(self):
         root = ROOT / "antfly/src/metadata"
         service = (root / "sql/relation_lifecycle/boot_service.zig").read_text()
@@ -2441,6 +2475,33 @@ class HybridProofPolicy(unittest.TestCase):
             admission.index("self.storeRootPqKeyTxn("),
         )
 
+    def test_native_restore_requires_hybrid_before_submission(self):
+        root = ROOT / "antfly/src"
+        parser = function_flow(
+            (root / "metadata/restore_staging.zig").read_text(), "parseSubmission"
+        )
+        self.assertIn("accepted.native_restore_mldsa87==null", parser)
+        for path, name, write in (
+            (
+                "metadata/restore_coordinator_control.zig",
+                "applyInner",
+                "proposeTransitionCommandWithReceipt(",
+            ),
+            (
+                "standalone/runtime.zig",
+                "applyRestoreStaging",
+                "applyStandaloneCommand(",
+            ),
+        ):
+            with self.subTest(path=path):
+                flow = function_flow((root / path).read_text(), name)
+                self.assertLess(flow.index(".parseSubmission("), flow.index(write))
+        replay = function_flow(
+            (root / "metadata/storage/apply_store.zig").read_text(),
+            "applyRestoreStagingWithCatalogTxn",
+        )
+        self.assertIn("restore_staging.parseCommand(", replay)
+
     def test_detached_proof_adapters_use_enrolled_evidence(self):
         # SQL persists binary signatures and native restore distinguishes a
         # malformed staging record from a signature rejected at publication.
@@ -2886,6 +2947,34 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("requiredOwnerVerifierTxn(", standby[required:])
         self.assertIn("requireVerifier(public)", standby[required:])
 
+    def test_initial_fk_journal_pins_the_submitted_hybrid_binding(self):
+        root = ROOT / "antfly/src/data"
+        source = (root / "native_initial_fk_retirement.zig").read_text()
+        issue = function_flow(source, "sign")
+        self.assertIn("trybinding.signHybrid(root,pq)", issue)
+        save = function_flow(source, "persistProvision")
+        self.assertLess(save.index("BindingProof.sign("), save.index("writeImmutable("))
+        self.assertIn("marker.group_id),proof)", save)
+        load = function_flow(source, "readProvision")
+        self.assertIn("parseFromSlice(BindingProof,", load)
+        self.assertIn("proof.binding.verifyPq(&trypq.verifier(),&signature)", load)
+        self.assertLess(load.index("verifyPq("), load.index("returnparsed.value"))
+
+        runtime = (root / "runtime.zig").read_text()
+        signer = function_flow(runtime, "initialChildSigner")
+        for identity in ("fk_generation_pq_key_id", "sql_binding_pq_key_id"):
+            self.assertLess(signer.index(identity), signer.index("loadPinnedPqSigner("))
+        control = function_flow(runtime, "nativeFkInitialChildControl")
+        self.assertLess(
+            control.index("initialChildSigner("),
+            control.index("provisionNativeInitialChildAtRoot("),
+        )
+        self.assertIn("provision_journal.resultorelsereturnerror.", control)
+        submit = function_flow(runtime, "signedInitialChildBootstrap")
+        self.assertNotIn(".signHybrid(", submit)
+        self.assertIn("proof.binding", submit)
+        self.assertIn("sql_binding_mldsa87=proof.signature", submit)
+
     def test_initial_fk_cleanup_requires_authenticated_discovery(self):
         root = ROOT / "antfly/src/data"
         source = (root / "fk_retirement_worker.zig").read_text()
@@ -3179,15 +3268,52 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(store, ack),
         )
 
+    def test_fresh_native_child_proposals_and_preflight_share_activation(self):
+        root = ROOT / "antfly/src"
+        command = (root / "metadata/fk_generation_publication.zig").read_text()
+        gate = function_flow(command, "requiresNativeChildActivation")
+        for evidence in (
+            "native_child_adoption",
+            "native_attestation",
+            "native_position",
+            "sql_persistence",
+        ):
+            self.assertIn(f".{evidence}!=null", gate)
+        operations = (root / "system_catalog/operations.zig").read_text()
+        submit = function_flow(operations, "mutateFkInitialCreate")
+        self.assertIn(
+            "constnative_initial=command.requiresNativeChildActivation()", submit
+        )
+        self.assertIn(
+            "if(native_initial)ProofPolicy.native_initial_child.version()", submit
+        )
+        self.assertLess(
+            submit.index("ensureDurableDecoderActivation(svc,context,proof_minimum)"),
+            submit.index("store.preflightFkInitialCreateCommand("),
+        )
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        apply = function_flow(store, "applyFkInitialCreateTxn")
+        self.assertIn(
+            "if(!committedandcommand.requiresNativeChildActivation()){"
+            "_=tryself.requireTopologyActivationTxn(txn,group_id,"
+            "ProofPolicy.native_initial_child.version());",
+            apply,
+        )
+
     def test_native_child_bootstrap_authenticates_both_enrolled_proofs(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
         produce = function_flow(runtime, "signedInitialChildBootstrap")
-        self.assertLess(
-            produce.index("binding.signHybrid(root,pq)"),
-            produce.index("InitialChildReceipt.fromNativeBootstrap("),
+        # The owner journals a complete binding before metadata admission.
+        # Its exact signed predecessor also has to be in the countersigned receipt.
+        issued = produce.index(
+            "InitialChildReceipt.fromNativeBootstrap(group_id,action,bootstrap,proof.binding,root)"
         )
-        self.assertIn("fk.countersignNative(&receipt,pq)", produce)
+        paired = produce.index(
+            "receipt.native_attestation.?.sql_binding_mldsa87=proof.signature"
+        )
+        self.assertLess(issued, paired)
+        self.assertLess(paired, produce.index("tryfk.countersignNative(&receipt,pq)"))
 
         store = (root / "metadata/storage/apply_store.zig").read_text()
         apply = function_flow(store, "applyFkInitialCreateTxn")
@@ -4608,15 +4734,56 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         policy = (metadata / "raft_protection.zig").read_text()
         journal = function_flow(policy, "journal")
         self.assertIn("ANTFLY_RAFT_METADATA_KEYRING", journal)
-        self.assertIn("catalog.encode(owner,.wal)", journal)
-        self.assertIn(".create_if_missing=provision", journal)
+        shared = (src / "storage/replica_protection.zig").read_text()
+        self.assertIn(
+            "Journal.bindCatalog(&cfg.wal,owner,catalog,path,provision)", journal
+        )
+        bind = function_flow(shared, "bindCatalog")
+        self.assertLess(
+            bind.index("validateUnbound("), bind.index("catalog.encode(buffer,.wal)")
+        )
         projection = function_flow(policy, "openProjection")
         self.assertLess(
-            projection.index("RaftCatalog.parseJournal(keys.owner)"),
-            projection.index("catalog.encode(&owner,.apply)"),
+            projection.index(
+                "MetadataProjection.inheritCatalog(&cfg,&owner,&state.wal)"
+            ),
+            projection.index("storage.ApplyStore.init("),
         )
-        self.assertIn(".keyring_path=keys.keyring_path", projection)
-        self.assertIn(".create_if_missing=keys.create_if_missing", projection)
+        inherit = function_flow(shared, "inheritCatalog")
+        for check in (
+            "RaftCatalog.parseJournal(keys.owner)",
+            "Journal.validateBoundWriter(wal)",
+        ):
+            self.assertLess(
+                inherit.index(check), inherit.index("projection.bindProjection(")
+            )
+        self.assertIn("keys.keyring_path,keys.create_if_missing", inherit)
+        qp = function_flow(
+            (metadata / "quepaxa_replica_host.zig").read_text(), "openProjectionMode"
+        )
+        self.assertIn("ANTFLY_QUEPAXA_METADATA_KEYRING", qp)
+        self.assertIn("QuePaxa.fromConfig(cfg)", qp)
+        self.assertLess(
+            qp.index(
+                "identity.bindProjection(&store_cfg,&projection_owner,keyring_path,pending)"
+            ),
+            qp.index("storage.ApplyStore.init("),
+        )
+        for flow in (journal, projection, qp):
+            self.assertNotIn(".directory_keyring=", flow)
+        binding = function_flow(shared, "bindProjection")
+        for check in (
+            "options.directory_keyring!=null",
+            "options.borrowed_store!=null",
+            "options.no_sync",
+            "options.read_onlyandprovision",
+            "keyring.len==0",
+            "catalog.encode(buffer,.apply)",
+            "replica.encode(buffer,.metadata)",
+        ):
+            self.assertLess(
+                binding.index(check), binding.index("options.directory_keyring=")
+            )
 
         runtime = (metadata / "runtime.zig").read_text()
         start = function_flow(
@@ -6415,6 +6582,141 @@ class StorageKeyPolicy(unittest.TestCase):
             [("sink", "requiresArtifactProtection")],
         )
 
+    def test_directory_index_keys_require_enrollment(self):
+        # The journal has one fixed name on every primary. All other
+        # durable named children must be admitted before deriving a key,
+        # including direct opens outside the catalog and retained readers.
+        storage = ROOT / "antfly-embedded/src/storage"
+        wal = (storage / "lsm_backend/wal_cipher.zig").read_text()
+        self.assertIn(
+            "if(name.len==0)returnerror.InvalidArgument;tryself.requireIndexMetadata();",
+            function_flow(wal, "requireNamedIndex"),
+        )
+        for file, function, admission, use in (
+            (
+                "lsm_backend/wal_cipher",
+                "deriveEnrolled",
+                "if(self==.change_journal){if(!std.mem.eql(u8,index_name,journal_name))"
+                "returnerror.InvalidArgument;}elsetryparent.requireNamedIndex(index_name);",
+                ".deriveIndex(",
+            ),
+            (
+                "lsm_backend/wal_cipher",
+                "hbcCompatibility",
+                "tryparent.requireIndexMetadata();",
+                ".deriveIndex(",
+            ),
+            (
+                "protected_posting_segment",
+                "init",
+                "tryparent.requireNamedIndex(name);",
+                ".hash(name,",
+            ),
+            (
+                "leann_store",
+                "directoryGraphProtection",
+                "tryowner.requireNamedIndex(name);",
+                ".controlTag(",
+            ),
+        ):
+            with self.subTest(function=function):
+                body = function_flow((storage / f"{file}.zig").read_text(), function)
+                self.assertLess(body.index(admission), body.index(use))
+
+    def test_raw_directory_key_derivations_require_review(self):
+        # Check references including aliases, not domain strings. Otherwise a
+        # new adapter could choose a fresh label outside the shared policy.
+        methods = {"deriveIndex", "controlTag", "hbcCompatibility"}
+        example = """
+            test "format fixture" { _ = owner.deriveIndex(name, domain); }
+            fn open() void {
+                const raw = Owner.deriveIndex;
+                _ = @field(owner, "controlTag");
+                _ = owner.@"hbcCompatibility";
+            }
+        """
+        self.assertEqual(
+            list(operations(example, methods, bare=methods)),
+            [
+                ("open", "deriveIndex"),
+                ("open", "@field:controlTag"),
+                ("open", "hbcCompatibility"),
+            ],
+        )
+        reviewed = {
+            "deriveIndex": {
+                "../common/backup_files": ["verifyDirectoryIndexArtifact"],
+                "db/backfill_state": ["decode", "publishEncodedWithIo"],
+                "db/catalog/index_manager": [
+                    "encodeIndexRootPointer",
+                    "readIndexRootPointer",
+                ],
+                "db/db": ["cursorScope"],
+                "db/derived/index_generation_manifest": ["derive"],
+                "db/derived/index_repair_state": [
+                    "decodeCheckpoint",
+                    "writeUnlockedAt",
+                ],
+                "lsm_backend/wal_cipher": ["deriveEnrolled"] * 6
+                + ["hbcCompatibility", "deriveSourceVectors"],
+                "protected_posting_segment": ["walOwner"],
+                "protected_vector_block": ["shardScope"],
+                "protected_vector_wal": [
+                    "postingControlScope",
+                    "vectorManifestScope",
+                    "vectorScope",
+                ],
+                "retained_spool_view": ["open"],
+                "rewrite_tail_spool": ["receiveScoped"],
+                "source_vector_control": ["controlScope"],
+            },
+            "controlTag": {
+                "db/source_artifact_file": ["initInternal"] * 2,
+                "leann_store": ["directoryGraphProtection"],
+                "lsm_backend": ["admitWalProtection"],
+                "lsm_backend/wal": [
+                    "decodeCheckpoint",
+                    "writeBoundCheckpointIndex",
+                    "verifyReplayTag",
+                    "writeBoundReplayIndex",
+                ],
+                "lsm_backend/wal_checkpoint": ["checkpointKey"] * 3
+                + ["seal", "verifyIfPresent"],
+                "lsm_backend/wal_cipher": ["directoryMarker"] * 3
+                + ["indexTag"] * 2
+                + ["deriveIndex", "manifestKey", "unloggedMarker"],
+                "posting_segment_store": ["authorityForOwner"],
+                "protected_posting_segment": ["derive"],
+                "protected_text_segment": ["directorySegmentProtection"],
+                "rewrite_tail_spool": ["receiveScoped"],
+            },
+            "hbcCompatibility": {
+                "hbc_adapter": ["openWithLsmOptions"],
+                "lsm_backend/wal_cipher": ["deriveEnrolled"],
+            },
+        }
+        storage = ROOT / "antfly-embedded/src/storage"
+        expected = [
+            ((storage / f"{file}.zig").resolve(), function, method)
+            for method, files in reviewed.items()
+            for file, functions in files.items()
+            for function in functions
+        ]
+        actual = []
+        for root in (ROOT, ROOT.parent / "lib"):
+            for path in root.rglob("*.zig"):
+                if ".zig-cache" in path.parts or SKIP_DIRS.intersection(path.parts):
+                    continue
+                source = path.read_text()
+                if not any(name in source for name in methods):
+                    continue
+                actual.extend(
+                    (path, function, method)
+                    for function, method in operations(source, methods, bare=methods)
+                    if method != "protect_pages"
+                )
+        self.assertCountEqual(actual, expected)
+
     def test_mounted_indexes_inherit_child_storage(self):
         db = ROOT / "antfly-embedded/src/storage/db"
         # Only the mounted owner can open production managers. Options
@@ -6665,6 +6967,22 @@ class ScratchPolicy(unittest.TestCase):
 
     def test_catalog_writes_require_storage_review(self):
         catalog = ROOT / "antfly-embedded/src/storage/db/catalog"
+        # Only ordinary selection and a fully verified native restore may
+        # choose a physical format for the final authenticated pointer.
+        source = (catalog / "index_manager.zig").read_text()
+        writer = "writeCertifiedIndexRootPointer"
+        self.assertCountEqual(
+            operations(source, {writer}, bare={writer}),
+            [
+                ("writeActiveIndexRootPointer", writer),
+                ("publishRestoredNativePhysicalGeneration", writer),
+            ],
+        )
+        restore = function_flow(source, "publishRestoredNativePhysicalGeneration")
+        self.assertLess(
+            restore.index("trymanager.hasNativePostingAuthority(shadow_index_path,"),
+            restore.index("trymanager." + writer + "("),
+        )
         methods = OPERATOR_IO | {"createFilePortable", "openFilePortable", "setLength"}
         actual = Counter(
             (path.relative_to(catalog).as_posix(), function, method)
@@ -6681,8 +6999,8 @@ class ScratchPolicy(unittest.TestCase):
             # Directory marker, repair PID and authenticated root pointer.
             ("createGenerationDirectory", "writeFileAbsolute"),
             ("markRepairShadow", "writeFileAbsolute"),
-            ("writeActiveIndexRootPointer", "writeFileAbsolute"),
-            ("writeActiveIndexRootPointer", "writeFileAtomicallyDurable"),
+            ("writeCertifiedIndexRootPointer", "writeFileAbsolute"),
+            ("writeCertifiedIndexRootPointer", "writeFileAtomicallyDurable"),
             ("writeRepairShadowInProgressMarker", "writeFileAtomicallyDurable"),
             ("writeFileAtomicallyDurable", "createFilePortable"),
             ("writeFileAtomicallyDurable", "writer"),

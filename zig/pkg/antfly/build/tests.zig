@@ -4344,6 +4344,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const managed_proof_tests = b.addTest(.{
         .root_module = managed_proof_mod,
         .filters = &.{
+            "managed cohort checkpoint offers",
+            "managed cohort peer envelopes",
+            "managed cohort activation requires",
+            "managed rotation readiness requires",
+            "Raft directory grant",
+            "directory transfer distinguishes",
+            "directory replacement grants",
+            "hosted checkpoint signer",
+            "hosted checkpoint floor",
             "checkpoint policy activation persists",
             "managed checkpoint rollout requires one leader",
             "managed checkpoint proof",
@@ -4429,13 +4438,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const graph_cleanup_runtime_step = b.step("graph-cleanup-runtime-test", "Run cleanup routing scalability and protocol regressions");
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_runtime_tests).step);
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_wire_tests).step);
-    const leann_regression_tests = b.addTest(.{
+    // Link the storage and runtime providers in the final link. The combined
+    // LEANN closure exceeds the direct Debug Mach-O relocation range.
+    const leann_regression_tests = @import("linked_tests.zig").add(b, .{
+        .name = "leann-regression-tests",
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &.{ "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
+        .filters = selectTestFilters(b, &.{ "leann", "LEANN replay publishes", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The linked Debug runner otherwise uses the 8 MiB platform default
+    // for the two-store standby catalog and projection recovery fixtures.
+    if (optimize == .debug) leann_regression_tests.executable.stack_size = 32 * 1024 * 1024;
     b.step("leann-regression-test", "Run LEANN storage, provenance, split and recovery regressions")
-        .dependOn(&addFilteredTestRunArtifact(b, leann_regression_tests).step);
+        .dependOn(&leann_regression_tests.run(b).step);
 
     const leann_replication_runtime_tests = b.addTest(.{
         .root_module = data_implementation_module,
@@ -7759,10 +7774,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     standalone_initial_fk_test_mod.addImport("usermgr_storage", usermgr_storage_initial_fk_test_mod);
     const standalone_native_activation_tests = b.addTest(.{
         .root_module = standalone_initial_fk_test_mod,
-        .filters = &.{ "standalone native startup activates actual root", "standalone native root ownership excludes" },
+        .filters = &.{
+            "standalone native startup activates actual root",
+            "standalone native root ownership excludes",
+            "native FK provision recovers the exact hybrid predecessor",
+            "native initial FK provisions an empty physical owner",
+            "SQL native initial foreign-key boot admission binds",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
     });
+    // Debug retains independent copies of the signed enrollment, creation
+    // and receipt JSON values in the checkpoint/replay fixture. Match the
+    // Debug server's stack for this test executable.
+    if (optimize == .debug) standalone_native_activation_tests.stack_size = 32 * 1024 * 1024;
     const standalone_native_activation_run = addFilteredTestRunArtifact(b, standalone_native_activation_tests);
     standalone_native_activation_run.addArg("--require-no-skips");
     b.step("antfly-standalone-native-activation-test", "Verify real native startup enrollment, cancellation and interrupted reporter recovery")

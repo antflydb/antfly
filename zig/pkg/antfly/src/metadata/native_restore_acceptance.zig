@@ -359,6 +359,25 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     var hybrid_owner = owner;
     hybrid_owner.native_empty_acceptance = hybrid;
     hybrid_owner.completion_digest = try hybrid.completionDigest();
+    // A valid historical receipt can still replay, but cannot initiate
+    // a new submission while a metadata group is awaiting activation.
+    {
+        const stages = @import("restore_staging.zig");
+        var command: stages.Command = .{ .id = @splat(1), .expected_revision = 1, .action = .target_admissions_activated, .receipt = owner };
+        const legacy_bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(legacy_bytes);
+        var replay = try stages.parseCommand(a, legacy_bytes);
+        defer replay.deinit();
+        try std.testing.expectEqualDeep(owner, replay.value.receipt.?);
+        try std.testing.expectError(error.InvalidRestoreStaging, stages.parseSubmission(a, legacy_bytes));
+
+        command.receipt = hybrid_owner;
+        const fresh_bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(fresh_bytes);
+        var submitted = try stages.parseSubmission(a, fresh_bytes);
+        defer submitted.deinit();
+        try submitted.value.receipt.?.native_empty_acceptance.?.verifyPq(&pq_public);
+    }
     const hybrid_durable = try hybrid_owner.encodeDurable(a);
     defer a.free(hybrid_durable);
     try std.testing.expect(hybrid_durable.len - durable.len < 6300);

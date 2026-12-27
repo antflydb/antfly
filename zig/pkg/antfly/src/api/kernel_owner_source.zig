@@ -5215,6 +5215,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const context = try platformDeadlineContext(original);
         const cancellation = context.cancellation;
         var target: abi.SyncTarget = .{};
+        var yielded: usize = 0;
+        var generation: u64 = 0;
         const Slice = struct {
             outer: db_types.CancellationToken,
             until: u64,
@@ -5237,6 +5239,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // the entire visibility wait and block those transitions.
                 var lease = try self.acquireWithControls(group_id, table_name, controls);
                 defer lease.deinit();
+                generation = lease.entry.generation;
                 const slice = Slice{ .outer = cancellation, .until = @min(platform_time.monotonicNs() +| 50 * std.time.ns_per_ms, deadline orelse std.math.maxInt(u64)) };
                 lease.owner().waitForSyncTargetWithCancellation(table_name, owner_sync_level, &target, .{ .ptr = &slice, .is_cancelled_fn = Slice.cancelled }) catch |err| switch (err) {
                     // The storage owner preserves enrichment cancellation's
@@ -5249,6 +5252,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 break :blk true;
             };
             if (complete) return;
+            // Emit after releasing the lease so even a slow logger cannot
+            // block the owner transition needed for this wait to complete.
+            if (sync_level == .full_index and db_types.write_stall_trace.enabled()) {
+                yielded +|= 1;
+                if (yielded == 1 or yielded % 20 == 0)
+                    std.log.info("antfly_stall_visibility group={d} generation={d} cut={d} sequence={d} slices={d} at_ns={d}", .{ group_id, generation, target.captured, target.sequence, yielded, platform_time.monotonicNs() });
+            }
             try context.ensureActive();
             platform_time.sleepNs(std.time.ns_per_ms);
         }
@@ -20650,16 +20660,16 @@ test "native initial FK provisions an empty physical owner before signing its bi
     var conflicting_marker = marker;
     conflicting_marker.plan_digest[0] ^= 1;
     try std.testing.expectError(error.InitialChildPublicationChanged, discovery.persist(a, io, root_path, conflicting_marker));
-    const Journal = struct {
-        path: []const u8,
-        io: std.Io,
-        marker: discovery.Marker,
-        fn persist(raw: *anyopaque, proof: attestation.SignedBinding) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try discovery.persistProvision(std.testing.allocator, self.io, self.path, self.marker, proof);
-        }
+    var pq = try local.storage_db_root_signing_identity.preparePqIdentity(a, io, root_path);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    var journal: discovery.ProvisionJournal = .{
+        .alloc = a,
+        .io = io,
+        .path = root_path,
+        .marker = marker,
+        .owner = &root,
+        .signer = &pq,
     };
-    var journal: Journal = .{ .path = root_path, .io = io, .marker = marker };
     var before: ?attestation.SignedBinding = null;
     for (0..2) |pass| {
         var source = ProvisionedKernelOwnerSource.init(a, root_path, .{
@@ -20677,7 +20687,12 @@ test "native initial FK provisions an empty physical owner before signing its bi
             fixture.observation.uninitialized = permit;
             try std.testing.expectError(error.InitialChildPublicationChanged, source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, "{}", boot, root, null, null, .{}));
         }
-        const proof = try source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, schema_json, boot, root, .{ .ptr = &journal, .persist = Journal.persist }, null, .{});
+        journal.result = null;
+        const original = try source.provisionNativeInitialChildAtRoot(a, 1, group, table, descriptor, schema_json, boot, root, .{ .ptr = &journal, .persist = discovery.ProvisionJournal.persist }, null, .{});
+        try original.verify();
+        const proof = journal.result.?.binding;
+        try std.testing.expectEqual(2, proof.version);
+        try std.testing.expectEqualDeep(original.binding, proof.binding);
         try proof.verify();
         try permit.requireBinding(proof.binding);
         try std.testing.expect(std.meta.eql(proof.creation_scope, @as(?attestation.CreationScope, scope)));
@@ -20724,7 +20739,8 @@ test "native initial FK provisions an empty physical owner before signing its bi
     var journal_read: discovery.Cursor = .{};
     defer journal_read.deinit();
     const stored_marker = (try journal_read.next(a, io, root_path)) orelse return error.TestUnexpectedResult;
-    const unacknowledged = (try journal_read.loadProvision(a, io, stored_marker)) orelse return error.TestUnexpectedResult;
+    const stored = (try journal_read.loadProvision(a, io, stored_marker, &pq)) orelse return error.TestUnexpectedResult;
+    const unacknowledged = stored.binding;
     try std.testing.expectEqual(try provisioned.digest(), try unacknowledged.digest());
     var restarted_context: client.Context = .{};
     try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &restarted_context.handle));
@@ -20775,6 +20791,7 @@ test "native initial FK provisions an empty physical owner before signing its bi
         std.debug.print("hidden native FK adoption failed: {s}\n", .{@errorName(err)});
         return err;
     };
+    try @import("../metadata/sql/relation_lifecycle/lifetimes.zig").requireAdoption(provisioned, adopted);
     try std.testing.expectEqual(provisioned.binding.physical_root_incarnation, adopted.binding.physical_root_incarnation);
     try std.testing.expectEqual(provisioned.binding.catalog_fingerprint, adopted.binding.catalog_fingerprint);
     try std.testing.expectEqual(.adopted, adopted.kind);

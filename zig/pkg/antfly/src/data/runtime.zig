@@ -11716,12 +11716,18 @@ pub const DataServer = struct {
                 if (boot.phase == .ready) {
                     if (if (boot.unclean_restart) state.value.canResumeNativeChild() else state.value.canAdoptNativeChild()) {
                         const before = state.value.effectiveNativeChildBinding().?;
-                        if (before.boot_generation < boot.generation)
-                            try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, false, authority);
+                        if (before.boot_generation < boot.generation) {
+                            var pq = try self.initialChildSigner(a, root, boot.identity.node_id, authority);
+                            defer std.crypto.secureZero(u8, &pq.seed);
+                            try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, &pq, null, authority);
+                        }
                     } else if (!boot.unclean_restart and state.value.phase == .provisioning_child and state.value.child_provisioned.len == 0) {
-                        if (try self.native_initial_fk_cleanup.loadProvision(a, io, marker)) |before| {
-                            if (before.boot_generation < boot.generation)
-                                try self.adoptHiddenNativeFkImage(a, marker, state.value, before, boot, root, true, authority);
+                        var pq = try self.initialChildSigner(a, root, boot.identity.node_id, authority);
+                        defer std.crypto.secureZero(u8, &pq.seed);
+                        const stored = try self.native_initial_fk_cleanup.loadProvision(a, io, marker, &pq);
+                        if (stored) |*provision| {
+                            if (provision.binding.boot_generation < boot.generation)
+                                try self.adoptHiddenNativeFkImage(a, marker, state.value, provision.binding, boot, root, &pq, provision, authority);
                         }
                     }
                 }
@@ -11739,7 +11745,8 @@ pub const DataServer = struct {
         before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding,
         boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record,
         root: @import("antfly_local_sources").storage_db_root_signing_identity.State,
-        recover_provision: bool,
+        pq: *const @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity,
+        provision: ?*const @import("native_initial_fk_retirement.zig").BindingProof,
         context: antfly.public_api.operation.RequestContext,
     ) !void {
         const plan = state.plan;
@@ -11776,22 +11783,20 @@ pub const DataServer = struct {
         else
             try owner.adoptedRelationBindingForDescriptorAtRoot(a, before.metadata_group_id, range.group_id, plan.child.name, path, descriptor, before, boot, root, if (boot.unclean_restart)
                 .unclean_hidden_fk
-            else if (recover_provision)
+            else if (provision != null)
                 .local_provision
             else
                 .catalog, context);
-        var pq = try self.initialChildSigner(a, root, boot.identity.node_id, context);
-        defer std.crypto.secureZero(u8, &pq.seed);
         const detached = @import("../metadata/hybrid_proof.zig").detached;
-        const adoption_signature = try adopted.signHybrid(root, &pq);
+        const adoption_signature = try adopted.signHybrid(root, pq);
         const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = &.{
             .catalog_coverage = plan.catalog_coverage,
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
             .expected_revision = state.revision,
-            .action = if (replacement and !std.meta.eql(before.identity, boot.identity)) .replace_native_child_store else if (replacement) .replace_native_child else if (boot.unclean_restart) .resume_native_child else if (recover_provision) .recover_native_child else .adopt_native_child,
-            .child_receipt = if (recover_provision)
-                try signedInitialChildBootstrap(range.group_id, .provision, bootstrap, before, root, &pq)
+            .action = if (replacement and !std.meta.eql(before.identity, boot.identity)) .replace_native_child_store else if (replacement) .replace_native_child else if (boot.unclean_restart) .resume_native_child else if (provision != null) .recover_native_child else .adopt_native_child,
+            .child_receipt = if (provision) |proof|
+                try signedInitialChildBootstrap(range.group_id, .provision, bootstrap, proof, root, pq)
             else
                 null,
             .native_child_adoption = adopted,
@@ -21896,6 +21901,10 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         var deadline = GraphReadDeadline.init(self, cancellation, timeout_ms);
         const bounded_cancellation = deadline.token();
+        const trace = @import("antfly_local_sources").storage_db_types.write_stall_trace;
+        const barrier = if (trace.enabled()) trace.nextId() else 0;
+        if (barrier != 0) traceGraphBarrier(barrier, group_id, "begin");
+        errdefer if (barrier != 0) traceGraphBarrier(barrier, group_id, "failed");
         // Establish base-state quorum safety, then wait for the local
         // graph/full-text indexes to catch up before serving the phase.
         self.dataReadSafetyBarrier().waitReadSafeControlled(
@@ -21903,6 +21912,7 @@ pub const DataServer = struct {
             "distributed-graph:quorum-read",
             .{ .timeout_ms = timeout_ms, .cancellation = bounded_cancellation },
         ) catch |err| return deadline.classify(err);
+        if (barrier != 0) traceGraphBarrier(barrier, group_id, "quorum");
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         if (comptime linked_storage) {
             const owner = try self.ensureKernelOwnerSource();
@@ -21916,6 +21926,11 @@ pub const DataServer = struct {
                 bounded_cancellation,
             ) catch |err| return deadline.classify(err);
         }
+        if (barrier != 0) traceGraphBarrier(barrier, group_id, "visible");
+    }
+
+    fn traceGraphBarrier(id: u64, group: u64, comptime phase: []const u8) void {
+        std.log.info("antfly_stall_graph barrier={d} group={d} phase={s} at_ns={d}", .{ id, group, phase, platform_time.monotonicNs() });
     }
 
     fn waitDataReadSafe(
@@ -23645,6 +23660,7 @@ pub const DataServer = struct {
         io: std.Io,
         source: *antfly.public_api.ProvisionedKernelOwnerSource,
         marker: @import("native_initial_fk_retirement.zig").Marker,
+        pq: *const @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity,
         decision: @import("../metadata/fk_generation_publication.zig").InitialChildDecision,
         context: antfly.public_api.operation.RequestContext,
     ) !void {
@@ -23659,7 +23675,7 @@ pub const DataServer = struct {
         // The journal worker adopts an exact durable provision. Missing
         // proof is eligible for retirement only while the catalog still
         // has the same hidden reservation and the cold image is unused.
-        if (try journal.loadProvision(a, io, self.write_source.replica_root_dir, marker) != null) return;
+        if (try journal.loadProvision(a, io, self.write_source.replica_root_dir, marker, pq) != null) return;
         const image = try source.inspectUnpublishedNativeImage(a, marker.group_id, null);
         try marker.requireColdImage(image, null);
         var authority = context;
@@ -23688,13 +23704,10 @@ pub const DataServer = struct {
         return self.loadPinnedPqSigner(a, io, root.root_incarnation, key_id, error.StoreRootEnrollmentChanged);
     }
 
-    fn signedInitialChildBootstrap(group_id: u64, action: antfly.public_api.relational_fk_generation_publication.InitialChildAction, bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, original: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: *const @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity) !antfly.public_api.relational_fk_generation_publication.InitialChildReceipt {
+    fn signedInitialChildBootstrap(group_id: u64, action: antfly.public_api.relational_fk_generation_publication.InitialChildAction, bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, proof: *const @import("native_initial_fk_retirement.zig").BindingProof, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: *const @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity) !antfly.public_api.relational_fk_generation_publication.InitialChildReceipt {
         const fk = antfly.public_api.relational_fk_generation_publication;
-        const detached = @import("../metadata/hybrid_proof.zig").detached;
-        var binding = original;
-        const signature = try binding.signHybrid(root, pq);
-        var receipt = try fk.InitialChildReceipt.fromNativeBootstrap(group_id, action, bootstrap, binding, root);
-        receipt.native_attestation.?.sql_binding_mldsa87 = detached.encodeSignature(&signature);
+        var receipt = try fk.InitialChildReceipt.fromNativeBootstrap(group_id, action, bootstrap, proof.binding, root);
+        receipt.native_attestation.?.sql_binding_mldsa87 = proof.signature;
         try fk.countersignNative(&receipt, pq);
         return receipt;
     }
@@ -23721,7 +23734,10 @@ pub const DataServer = struct {
         var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(scratch, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
         const descriptor = try self.nativeInitialFkDescriptor(scratch, decision.child, decision.range, bootstrap);
-        const binding = switch (request.action) {
+        const journal = @import("native_initial_fk_retirement.zig");
+        var pq = try self.initialChildSigner(scratch, root, native.owner_node_id, context);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const proof = switch (request.action) {
             .provision => provision: {
                 const scoped = try self.write_source.catalog.sqlRelationBindingForRequest(scratch, .{
                     .node = native.owner_node_id,
@@ -23731,7 +23747,6 @@ pub const DataServer = struct {
                 const boot = try scoped.requireReady();
                 if (!std.mem.eql(u8, &boot.identity.metadata_incarnation, &decision.metadata_incarnation))
                     return error.SqlRelationOwnerChanged;
-                const journal = @import("native_initial_fk_retirement.zig");
                 const marker: journal.Marker = .{
                     .group_id = group_id,
                     .metadata_incarnation = decision.metadata_incarnation,
@@ -23747,28 +23762,24 @@ pub const DataServer = struct {
                         boot.identity.root_incarnation != root.root_incarnation or
                         !std.mem.eql(u8, &boot.identity.public_key, &root.public_key))
                         return error.SqlRelationOwnerChanged;
-                    try self.retireUnprovenNativeFkChild(scratch, io, source, marker, decision, context);
+                    try self.retireUnprovenNativeFkChild(scratch, io, source, marker, &pq, decision, context);
                     return error.GenerationAdmissionPending;
                 }
-                const Provision = struct {
-                    alloc: std.mem.Allocator,
-                    io: std.Io,
-                    path: []const u8,
-                    marker: journal.Marker,
-                    fn persist(raw: *anyopaque, proof: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
-                        const self_journal: *@This() = @ptrCast(@alignCast(raw));
-                        try journal.persistProvision(self_journal.alloc, self_journal.io, self_journal.path, self_journal.marker, proof);
-                    }
+                var provision_journal: journal.ProvisionJournal = .{
+                    .alloc = scratch,
+                    .io = io,
+                    .path = self.write_source.replica_root_dir,
+                    .marker = marker,
+                    .owner = &root,
+                    .signer = &pq,
                 };
-                var provision_journal: Provision = .{ .alloc = scratch, .io = io, .path = self.write_source.replica_root_dir, .marker = marker };
-                break :provision try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, .{ .ptr = &provision_journal, .persist = Provision.persist }, null, context);
+                _ = try source.provisionNativeInitialChildAtRoot(scratch, decision.metadata_group_id, group_id, table_name, descriptor, decision.child.schema_json, boot, root, .{ .ptr = &provision_journal, .persist = journal.ProvisionJournal.persist }, null, context);
+                break :provision provision_journal.result orelse return error.InvalidInitialChildPublication;
             },
-            .release => try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context),
+            .release => try journal.BindingProof.sign(try source.releaseNativeInitialChildAtRoot(scratch, group_id, decision.child, descriptor, bootstrap, decision.metadata_group_id, decision.metadata_incarnation, context), root, &pq),
             .cancel => unreachable,
         };
-        var pq = try self.initialChildSigner(scratch, root, native.owner_node_id, context);
-        defer std.crypto.secureZero(u8, &pq.seed);
-        const signed = try signedInitialChildBootstrap(group_id, request.action, bootstrap, binding, root, &pq);
+        const signed = try signedInitialChildBootstrap(group_id, request.action, bootstrap, &proof, root, &pq);
         try signed.validate(request);
         return signed;
     }

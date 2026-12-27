@@ -1293,6 +1293,15 @@ pub const InitialCommand = struct {
         try writeCoverageFields(self, writer);
     }
 
+    /// Fresh work on an existing reservation needs the same activation as
+    /// begin. Classify by the owner evidence, even if a signature is absent.
+    pub fn requiresNativeChildActivation(self: *const InitialCommand) bool {
+        if (self.native_child_adoption != null) return true;
+        if (self.child_receipt) |*receipt| return receipt.native_attestation != null or receipt.native_position != null;
+        if (self.plan) |*plan| return plan.retirement_scope == .hosted_store and plan.child.sql_persistence != null;
+        return false;
+    }
+
     pub fn hasHybridChildProof(self: InitialCommand) bool {
         const receipt = self.child_receipt orelse return false;
         const proof = receipt.root_attestation orelse return false;

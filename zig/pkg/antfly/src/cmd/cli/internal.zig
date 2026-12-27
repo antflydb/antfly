@@ -107,7 +107,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
             .store_id = @intCast(parsed.value.identity.store_id),
             .root_incarnation = parsed.value.identity.root_incarnation,
             .public_key = parsed.value.identity.public_key,
-            .pq_key_id = parsed.value.identity.pq_key_id,
+            .pq_key_id = parsed.value.identity.pq_key_id orelse return error.InvalidStoreRootEnrollment,
         },
         .signature = parsed.value.signature,
         .mldsa87 = .{ .public_key = binding.public_key, .signature = binding.signature },

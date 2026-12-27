@@ -1972,7 +1972,7 @@ const LocalStandaloneMetadata = struct {
         var locked = try self.lockMutation();
         defer locked.deinit();
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
-        var command = try Staging.parseCommand(alloc, bytes);
+        var command = try Staging.parseSubmission(alloc, bytes);
         defer command.deinit();
         if (command.value.action == .finish_cancel and self.data_server != null) {
             if (try store.loadRestoreStaging(alloc, group_ids.main_metadata_group_id, command.value.id)) |value| {
@@ -15180,8 +15180,8 @@ test "standalone native startup activates actual root and fresh reporter after i
     defer runtime.deinit();
     var previous: ?@import("../metadata/standalone_native_owner.zig").Registration = null;
     var interrupted_reporter: u64 = 0;
-    for (0..3) |attempt| {
-        if (attempt == 2) {
+    for (0..4) |attempt| {
+        if (attempt == 3) {
             const checkpoint = try @import("antfly_local_sources").storage_db_root_identity.checkpointPathAlloc(scratch, root);
             try std.Io.Dir.cwd().deleteFile(std.testing.io, checkpoint);
         }
@@ -15206,7 +15206,7 @@ test "standalone native startup activates actual root and fresh reporter after i
         {
             var locked = try metadata.lockMutation();
             defer locked.deinit();
-            if (attempt == 2) {
+            if (attempt == 3) {
                 try std.testing.expectError(error.FileNotFound, metadata.ensureNativeOwnerBindingLocked());
                 try std.testing.expectError(error.FileNotFound, @import("antfly_local_sources").storage_db_root_identity.load(a, std.testing.io, root));
                 try std.testing.expect(!metadata.native_reporter_ready.load(.acquire));
@@ -15226,6 +15226,20 @@ test "standalone native startup activates actual root and fresh reporter after i
             try std.testing.expect(server.native_reporter_registration == null);
             cancellation.cancelled.store(false, .release);
         }
+        if (attempt == 1) {
+            // Upgrade the released root before beginning a new restart. Leave
+            // the signed cursor pending for the next process to drain.
+            try metadata.ensureNativeReporterVerifier(.{}, cancellation.token());
+            const prepared = try metadata.prepareNativeReporterRestart();
+            try std.testing.expect(prepared.request.reporter_mldsa87 != null);
+            try std.testing.expectEqual(previous.?.reporter_incarnation, prepared.request.expected_reporter_incarnation.?);
+            interrupted_reporter = prepared.request.reporter_incarnation;
+            const store = metadata.lifecycle_store.?;
+            const group = group_ids.main_metadata_group_id;
+            try store.updateStandaloneCatalog(group, prepared.observation.revision, .{ .native_restart = .{ .request = prepared.request, .expected = prepared.observation } });
+            try std.testing.expect((try store.nativeReporterRestartProgress(group, 1)) != null);
+            continue;
+        }
         if (previous) |prior| {
             try metadata.activateNativeReporter(.{}, cancellation.token());
             const current = try metadata.prepareNativeReporterRestart();
@@ -15244,27 +15258,30 @@ test "standalone native startup activates actual root and fresh reporter after i
             try std.testing.expectEqual(interrupted_reporter, current.request.expected_reporter_incarnation.?);
             try std.testing.expect((try metadata.lifecycle_store.?.nativeReporterRestartProgress(group_ids.main_metadata_group_id, 1)) == null);
         } else {
-            // Simulate an interrupted released reporter with only the
-            // classical root enrolled. Current startup must upgrade it.
+            // Replay a released store header and enrollment through the
+            // metadata command path. Fresh reporter admission must fail.
             try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, metadata.activateNativeReporter(.{}, cancellation.token()));
             const store = metadata.lifecycle_store.?;
             const group = group_ids.main_metadata_group_id;
             const candidate = try metadata.nativeReporterCandidate();
             const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
             const legacy = try candidate.sign(signing);
-            try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = legacy });
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = legacy }));
+            try store.applyStandaloneCommand(group, .{ .register_store = .{
+                .store_id = legacy.identity.store_id,
+                .node_id = legacy.identity.node_id,
+                .replica_root_incarnation = legacy.identity.root_incarnation,
+                .replica_root_public_key = legacy.identity.public_key,
+                .reporter_incarnation = legacy.reporter_incarnation,
+                .schema_reader = legacy.schema_reader,
+                .artifact_sources_protocol_version = legacy.artifact_sources_protocol_version,
+                .native_generation_restore_version = legacy.native_generation_restore_version,
+                .dense_native_storage_protocol_version = legacy.dense_native_storage_protocol_version,
+                .relational_topology_protocol_version = legacy.relational_topology_protocol_version,
+            } });
             const enrollment = try @import("../metadata/store_root_enrollment.zig").Request.sign(legacy.identity, signing.seed);
             try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, enrollment, .{}) });
             previous = legacy;
-            var interrupted = legacy;
-            interrupted.expected_reporter_incarnation = legacy.reporter_incarnation;
-            interrupted.reporter_incarnation +%= 1;
-            if (interrupted.reporter_incarnation == 0) interrupted.reporter_incarnation = 1;
-            interrupted_reporter = interrupted.reporter_incarnation;
-            interrupted = try interrupted.sign(signing);
-            const observed = try metadata.lifecycle_store.?.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, interrupted);
-            try metadata.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, observed.revision, .{ .native_restart = .{ .request = interrupted, .expected = observed } });
-            try std.testing.expect((try metadata.lifecycle_store.?.nativeReporterRestartProgress(group_ids.main_metadata_group_id, 1)) != null);
         }
     }
 }

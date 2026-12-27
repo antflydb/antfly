@@ -14348,7 +14348,11 @@ test "relational index publication native reporter retirement bounds every commi
         try txn.commit();
     }
     const observed = try store.observeStandaloneNativeReporter(group, request);
-    try store.updateStandaloneCatalog(group, observed.revision, .{ .native_restart = .{ .request = request, .expected = observed } });
+    const restart: standalone_native_owner.Restart = .{ .request = request, .expected = observed };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, observed.revision, .{ .native_restart = restart }));
+    try std.testing.expectEqual(observed.revision, try store.standaloneRevision());
+    try std.testing.expect((try store.nativeReporterRestartProgress(group, 3)) == null);
+    try store.seedReleasedReporterForTest(group, observed.revision, .{ .native_restart = restart });
     {
         const current = (try store.readStore(a, group, 3, true)).?;
         defer metadata_table_manager.freeStore(a, current);
@@ -14381,6 +14385,17 @@ test "relational index publication native reporter retirement bounds every commi
             // implementation profile under the predecessor's signature.
             const altered = try decodeMetadataSnapshotAlloc(a, bytes);
             defer freeMetadataSnapshotRows(a, altered);
+            // The same released cursor is invalid in a snapshot that claims
+            // the hybrid floor without the corresponding enrollment.
+            var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+            for (altered) |row| try values.put(scratch, row.key, row.value);
+            const released = values.get(try standalone_native_owner.restartKey(&key_buf, group, 3)).?;
+            _ = try validateNativeRestartSnapshot(scratch, group, &values, released);
+            const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
+            var activated = try std.json.parseFromSliceLeaky(topology_protocol.Activation, scratch, values.get(activation_key).?, .{});
+            activated.version = ProofPolicy.native_reporter.version();
+            values.getPtr(activation_key).?.* = try std.json.Stringify.valueAlloc(scratch, activated, .{});
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateNativeRestartSnapshot(scratch, group, &values, released));
             for (altered) |*row| if (std.mem.eql(u8, row.key, try standalone_native_owner.restartKey(&key_buf, group, 3))) {
                 var forged = try ApplyStore.decodeNativeRestart(scratch, row.value);
                 forged.request.schema_reader.semantic_ceiling -= 1;
@@ -14549,10 +14564,13 @@ test "relational index publication native reporter CAS is durable atomic and can
         const activation = try std.json.Stringify.valueAlloc(alloc, topology_protocol.Activation{ .version = topology_protocol.store_root_enrollment_version, .incarnation = first.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
         defer alloc.free(activation);
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = first }));
         try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_owner = first.binding() });
         const before = try store.standaloneRevisionState();
-        try store.updateStandaloneCatalog(group, before.revision, .{ .native_registration = first });
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, before.revision, .{ .native_registration = first }));
+        try std.testing.expectEqualDeep(before, try store.standaloneRevisionState());
+        try std.testing.expect((try store.readStore(alloc, group, 3, false)) == null);
+        try store.seedReleasedReporterForTest(group, before.revision, .{ .native_registration = first });
         const after = try store.standaloneRevisionState();
         try std.testing.expectEqual(before.revision + 1, after.revision);
         try std.testing.expectEqual(before.projection_revision, after.projection_revision);
@@ -14566,7 +14584,7 @@ test "relational index publication native reporter CAS is durable atomic and can
             registered.status_generation = 17;
             try store.applyStandaloneCommand(group, .{ .upsert_store = registered });
         }
-        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first });
+        try store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = first });
         {
             const duplicate = (try store.readStore(alloc, group, 3, false)).?;
             defer metadata_table_manager.freeStore(alloc, duplicate);
@@ -14574,36 +14592,36 @@ test "relational index publication native reporter CAS is durable atomic and can
         }
         const stable = try store.standaloneRevisionState();
         const mixed: metadata.TableRecord = .{ .table_id = 99, .name = "must_not_appear" };
-        try std.testing.expectError(error.InvalidStandaloneCatalog, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = next, .tables = &.{mixed} }));
+        try std.testing.expectError(error.InvalidStandaloneCatalog, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = next, .tables = &.{mixed} }));
         try std.testing.expectEqualDeep(stable, try store.standaloneRevisionState());
         var unknown = next;
         unknown.expected_reporter_incarnation = null;
         unknown = try unknown.sign(root);
-        try std.testing.expectError(error.GenerationPublicationChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = unknown }));
+        try std.testing.expectError(error.GenerationPublicationChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = unknown }));
         var changed_root = root;
         changed_root.root_incarnation += 1;
         var changed = next;
         changed.identity.root_incarnation += 1;
         changed = try changed.sign(changed_root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
         const other_seed: [32]u8 = @splat(8);
         const other_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(other_seed);
         const other_root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .seed = other_seed, .root_incarnation = 7, .public_key = other_pair.public_key.toBytes() };
         changed = next;
         changed.identity.public_key = other_root.public_key;
         changed = try changed.sign(other_root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
         changed = next;
         changed.identity.metadata_incarnation = @splat('2');
         changed = try changed.sign(root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
         try std.testing.expectEqualDeep(stable, try store.standaloneRevisionState());
-        try store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = next });
+        try store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = next });
         // Lost reply: exact signed registration can be observed again without
         // resetting the reporter's status generation or report baselines.
-        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = next });
+        try store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = next });
         final_revision = try store.standaloneRevisionState();
-        try std.testing.expectError(error.GenerationPublicationChanged, store.updateStandaloneCatalog(group, final_revision.revision, .{ .native_registration = first }));
+        try std.testing.expectError(error.GenerationPublicationChanged, store.seedReleasedReporterForTest(group, final_revision.revision, .{ .native_registration = first }));
         var read = try store.store.beginReadTxn();
         defer read.abort();
         try std.testing.expect(try store.nativeIndexSigningViewTxn(&read, group, first.identity.metadata_incarnation) == null);
@@ -14615,7 +14633,7 @@ test "relational index publication native reporter CAS is durable atomic and can
     defer metadata_table_manager.freeStore(alloc, registered);
     try std.testing.expectEqual(@as(u64, 5), registered.reporter_incarnation);
     try std.testing.expectEqualSlices(u8, &root.public_key, &registered.replica_root_public_key);
-    try std.testing.expectError(error.GenerationPublicationChanged, reopened.updateStandaloneCatalog(group, final_revision.revision, .{ .native_registration = first }));
+    try std.testing.expectError(error.GenerationPublicationChanged, reopened.seedReleasedReporterForTest(group, final_revision.revision, .{ .native_registration = first }));
     const tables = try reopened.listTables(alloc, group);
     defer reopened.freeTables(alloc, tables);
     try std.testing.expectEqual(@as(usize, 0), tables.len);
@@ -23241,6 +23259,17 @@ pub const ApplyStore = struct {
     }
 
     pub fn updateStandaloneCatalog(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate) !void {
+        return self.updateStandaloneCatalogInternal(group_id, expected_revision, update, .current);
+    }
+
+    /// Reconstruct a pre-activation registration or pending cursor for replay tests.
+    fn seedReleasedReporterForTest(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate) !void {
+        if (!builtin.is_test) @compileError("Released reporter fixtures are test only");
+        if (update.native_registration == null and update.native_restart == null) return error.InvalidStandaloneCatalog;
+        return self.updateStandaloneCatalogInternal(group_id, expected_revision, update, .released_reporter_fixture);
+    }
+
+    fn updateStandaloneCatalogInternal(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate, source: enum { current, released_reporter_fixture }) !void {
         const tables = update.tables;
         const ranges = update.ranges;
         const io = self.io_impl.io();
@@ -23291,6 +23320,12 @@ pub const ApplyStore = struct {
                 update.logical != null or update.auxiliary_json != null or update.import_catalog != null or
                 update.setting_command != null or update.policy_command != null or
                 (update.native_registration != null and update.native_restart != null)) return error.InvalidStandaloneCatalog;
+            // Only progress on an existing released cursor can use the old
+            // floor. Its request and cursor digest are checked in this txn.
+            const begin = if (update.native_restart) |command| command.expected != null else false;
+            if ((!builtin.is_test or source == .current) and (update.native_registration != null or begin)) {
+                _ = try self.requireTopologyActivationTxn(&txn, group_id, ProofPolicy.native_reporter.version());
+            }
             if (update.native_root_enrollment) |bytes| {
                 if (update.native_registration != null or update.native_restart != null) return error.InvalidStandaloneCatalog;
                 try self.enrollStandaloneNativeRootTxn(&txn, group_id, bytes);
@@ -32799,6 +32834,11 @@ pub const ApplyStore = struct {
         defer parsed.deinit();
         const command = parsed.value;
         try command.validateShape();
+        // Do not admit a new classical receipt or adoption for an older
+        // reservation. Ordered replay retains the floor at the original cut.
+        if (!committed and command.requiresNativeChildActivation()) {
+            _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_initial_child.version());
+        }
         if (command.plan) |plan| {
             if (plan.partition_parent or plan.partition_birth != null)
                 _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.sql_partition_membership_version);
@@ -32826,7 +32866,6 @@ pub const ApplyStore = struct {
             // Check new work before proposing. Replay of earlier reservations
             // must never depend on a later registration's capabilities.
             if (!committed and plan.retirement_scope == .hosted_store) if (plan.child.sql_persistence) |native| {
-                _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_initial_child.version());
                 if (native.kind != .unlogged or plan.child_ranges.len != 1) return error.InvalidSqlRelationPersistence;
                 _ = try self.requireReadySqlRelationTxn(txn, group_id, native);
                 const registered = (try self.loadStoreHeaderTxn(txn, group_id, native.owner_store_id)) orelse return error.SqlRelationOwnerUnavailable;
@@ -75047,11 +75086,8 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
         };
         const reader = Reader{ .rows = values };
         const hybrid = @import("../hybrid_proof.zig");
-        const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity, 4096) catch |err| switch (err) {
-            error.NotFound => break :blk null,
-            else => return error.InvalidMetadataSnapshot,
-        };
-        if (confirmed.pq_key_id == null) break :blk null;
+        const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity, 4096) catch return error.InvalidMetadataSnapshot;
+        if (confirmed.pq_key_id == null) return error.InvalidMetadataSnapshot;
         break :blk hybrid.lookupVerifier(reader, group_id, confirmed) catch return error.InvalidMetadataSnapshot;
     } else null;
     request.verifyPq(verifier) catch return error.InvalidMetadataSnapshot;
@@ -100883,6 +100919,9 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         .root_incarnation = 11,
         .public_key = pair.public_key.toBytes(),
     };
+    const root: StoreRootSigning.State = .{ .root_incarnation = identity.root_incarnation, .seed = seed, .public_key = identity.public_key };
+    const pq_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(81))).public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = @splat(81), .key_id = StoreRootSigning.pqKeyId(&pq_public) };
     const boot: sql_relation_boots.Record = .{
         .node_id = identity.node_id,
         .identity = identity,
@@ -100908,7 +100947,8 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
             .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current,
             .role = "data",
             .live = true,
-            .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version,
+            .relational_topology_protocol_version = metadata_table_manager.relational_topology_protocol_version,
+            .native_generation_restore_version = metadata_table_manager.native_generation_restore_protocol_version,
         };
         var write = try store.store.beginWriteTxn();
         errdefer write.abort();
@@ -100917,7 +100957,12 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try write.put(try sql_relation_boots.key(&key, group, boot.node_id), try std.json.Stringify.valueAlloc(a, boot, .{}));
         try write.commit();
     }
-    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, seed), .{}) });
+    const enrollment = try a.create(store_root_enrollment.HybridProof);
+    const enrollment_bytes = try std.json.Stringify.valueAlloc(a, try enrollment.sign(identity, root, &pq), .{});
+    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment_bytes });
+    const registration = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = boot.node_id }), .{});
+    try std.testing.expectEqual(pq.key_id, registration.sql_binding_pq_key_id.?);
+    try std.testing.expectEqual(pq.key_id, registration.fk_generation_pq_key_id.?);
 
     const logical_schema =
         \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"foreign_keys":[{"name":"self_fk","child_columns":["parent_id"],"parent_table":"nodes","parent_columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"parent_id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}}}
@@ -101003,7 +101048,6 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try std.testing.expect((try store.sqlRelationUninitializedAdmissionTxn(a, &cancelled, group, query, boot)) == null);
     }
 
-    const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .root_incarnation = identity.root_incarnation, .seed = seed, .public_key = identity.public_key };
     const Attestation = @import("../sql/relation_lifecycle/attestation.zig").SignedBinding;
     const api = @import("../../api/relational_fk_generation_publication.zig");
     const candidate = try plan.candidateIdentity(a);
@@ -101027,7 +101071,25 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         },
         .creation_scope = scope,
     };
-    const binding = try Attestation.sign(template, root);
+    const Proof = struct {
+        binding: Attestation,
+        signature: StoreRootSigning.EncodedSignature,
+
+        fn issue(value: Attestation, signer: StoreRootSigning.State, key: *const StoreRootSigning.PqIdentity) !@This() {
+            var signed = try value.sign(signer);
+            const raw = try signed.signHybrid(signer, key);
+            return .{ .binding = signed, .signature = StoreRootSigning.encodeSignature(&raw) };
+        }
+
+        fn receipt(self: *const @This(), value: api.InitialChildReceipt, signer: StoreRootSigning.State, key: *const StoreRootSigning.PqIdentity) !api.InitialChildReceipt {
+            var result = try value.signNative(self.binding, signer);
+            result.native_attestation.?.sql_binding_mldsa87 = self.signature;
+            try api.countersignNative(&result, key);
+            return result;
+        }
+    };
+    const provision = try Proof.issue(template, root, &pq);
+    const binding = provision.binding;
     var child_receipt: api.InitialChildReceipt = .{
         .plan_id = plan.id,
         .child_table_id = child.table_id,
@@ -101045,26 +101107,37 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     };
     var stale = template;
     stale.reporter_incarnation += 1;
+    const stale_proof = try Proof.issue(stale, root, &pq);
     var ack: fk_generation_publication.InitialCommand = .{
         .plan_id = plan.id,
         .child_table_id = child.table_id,
         .expected_revision = 1,
         .action = .child_provisioned,
-        .child_receipt = try child_receipt.signNative(try Attestation.sign(stale, root), root),
+        .child_receipt = try stale_proof.receipt(child_receipt, root, &pq),
     };
     const stale_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, store.preflightFkInitialCreateCommand(group, stale_bytes));
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = stale_bytes });
 
     const unpublished_checkpoint = try store.snapshotBuilder().buildSnapshot(a, group);
-    ack.child_receipt = try child_receipt.signNative(binding, root);
+    ack.child_receipt = try provision.receipt(child_receipt, root, &pq);
     const ack_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
-    try std.testing.expect(!@import("../schema_reader_wire.zig").requiresNativeInitialChild(ack_bytes));
+    try std.testing.expect(@import("../schema_reader_wire.zig").requiresNativeInitialChild(ack_bytes));
+    try api.verifyNativePq(ack.child_receipt.?, &pq_public);
     {
-        var with_proofs = ack;
-        with_proofs.child_receipt.?.native_attestation.?.sql_binding_mldsa87 = @splat('A');
-        const hybrid_bytes = try std.json.Stringify.valueAlloc(a, with_proofs, .{});
+        var stripped = ack;
+        stripped.child_receipt.?.fk_generation_mldsa87 = null;
+        try std.testing.expectError(error.InvalidGenerationPublication, api.verifyNativePq(stripped.child_receipt.?, &pq_public));
+        stripped.child_receipt.?.native_attestation.?.sql_binding_mldsa87 = null;
+        const stripped_bytes = try std.json.Stringify.valueAlloc(a, stripped, .{});
+        try std.testing.expect(!@import("../schema_reader_wire.zig").requiresNativeInitialChild(stripped_bytes));
+    }
+    {
+        var tampered = ack;
+        tampered.child_receipt.?.native_attestation.?.sql_binding_mldsa87 = @splat('A');
+        const hybrid_bytes = try std.json.Stringify.valueAlloc(a, tampered, .{});
         try std.testing.expect(@import("../schema_reader_wire.zig").requiresNativeInitialChild(hybrid_bytes));
+        try std.testing.expectError(error.InvalidSqlRelationPersistence, store.preflightFkInitialCreateCommand(group, hybrid_bytes));
         try std.testing.expect(std.mem.indexOf(u8, hybrid_bytes, "\"sql_binding_mldsa87\":\"AAA") != null);
     }
     {
@@ -101075,6 +101148,25 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, false));
+    }
+    {
+        // At a historical cut the same signed v1 receipt can replay but
+        // cannot be submitted anew, even before the SQL binding upgrade.
+        var legacy = ack;
+        const legacy_binding = try template.sign(root);
+        legacy.child_receipt = try child_receipt.signNative(legacy_binding, root);
+        const legacy_bytes = try std.json.Stringify.valueAlloc(a, legacy, .{});
+        var historical = try store.store.beginWriteTxn();
+        defer historical.abort();
+        var old_activation = activation;
+        old_activation.version = ProofPolicy.sql_binding.version() - 1;
+        var key: [320]u8 = undefined;
+        try historical.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&historical, group, legacy_bytes, false));
+        try store.applyFkInitialCreateTxn(&historical, group, legacy_bytes, true);
+        const recorded = try historical.get(try fk_generation_publication.initialKey(&key, group, child.table_id));
+        const replay = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, recorded, .{});
+        try std.testing.expectEqual(try legacy_binding.digest(), try replay.native_child_binding.?.digest());
     }
     try store.preflightFkInitialCreateCommand(group, ack_bytes);
     try store.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
@@ -101163,7 +101255,8 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     ack.expected_revision = 2;
     var replaced = template;
     replaced.binding.physical_root_incarnation += 1;
-    ack.child_receipt = try child_receipt.signNative(try Attestation.sign(replaced, root), root);
+    const replaced_proof = try Proof.issue(replaced, root, &pq);
+    ack.child_receipt = try replaced_proof.receipt(child_receipt, root, &pq);
     const replacement_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, replacement_bytes));
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = replacement_bytes });
@@ -101177,7 +101270,8 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     adopt_template.binding.native_instance = successor.instance;
     adopt_template.previous_descriptor_fingerprint = try native.fingerprint();
     adopt_template.previous_binding_digest = try binding.digest();
-    const adopted = try Attestation.sign(adopt_template, root);
+    const adoption = try Proof.issue(adopt_template, root, &pq);
+    const adopted = adoption.binding;
     // Lose the first catalog ACK entirely. The owner journal can recover
     // provision and adopt together while the namespace is still hidden.
     const lost_reply_path = try std.fmt.allocPrint(a, "{s}-no-provision-ack", .{path});
@@ -101200,11 +101294,12 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         .child_table_id = child.table_id,
         .expected_revision = 1,
         .action = .recover_native_child,
-        .child_receipt = try recovered_provision.signNative(binding, root),
+        .child_receipt = try provision.receipt(recovered_provision, root, &pq),
         .native_child_adoption = adopted,
+        .native_child_adoption_mldsa87 = adoption.signature,
     };
     const recover_bytes = try std.json.Stringify.valueAlloc(a, recover, .{});
-    try std.testing.expectEqual(topology_protocol.native_initial_fk_provision_recovery_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = recover_bytes }));
+    try std.testing.expectEqual(ProofPolicy.native_initial_child.version(), try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = recover_bytes }));
     try lost_reply.preflightFkInitialCreateCommand(group, recover_bytes);
     try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = recover_bytes });
     try lost_reply.applyStandaloneCommand(group, .{ .apply_fk_initial_create = ack_bytes });
@@ -101221,9 +101316,10 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         .expected_revision = 2,
         .action = .adopt_native_child,
         .native_child_adoption = adopted,
+        .native_child_adoption_mldsa87 = adoption.signature,
     };
     const adopt_bytes = try std.json.Stringify.valueAlloc(a, adopt, .{});
-    try std.testing.expectEqual(topology_protocol.native_initial_fk_adoption_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = adopt_bytes }));
+    try std.testing.expectEqual(ProofPolicy.native_initial_child.version(), try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = adopt_bytes }));
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, adopt_bytes));
     {
         var update = try restored.store.beginWriteTxn();
@@ -101232,8 +101328,21 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try update.put(try sql_relation_boots.key(&key, group, successor.node_id), try std.json.Stringify.valueAlloc(a, successor, .{}));
         try update.commit();
     }
+    {
+        // Adoption has no child_receipt. Even valid detached SQL evidence is
+        // insufficient until the native child protocol itself is active.
+        var older = try restored.store.beginWriteTxn();
+        defer older.abort();
+        var old_activation = activation;
+        old_activation.version = ProofPolicy.native_initial_child.version() - 1;
+        var key: [320]u8 = undefined;
+        try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.applyFkInitialCreateTxn(&older, group, adopt_bytes, false));
+    }
     adopt_template.binding.physical_root_incarnation += 1;
-    adopt.native_child_adoption = try Attestation.sign(adopt_template, root);
+    const substituted = try Proof.issue(adopt_template, root, &pq);
+    adopt.native_child_adoption = substituted.binding;
+    adopt.native_child_adoption_mldsa87 = substituted.signature;
     const substituted_adoption = try std.json.Stringify.valueAlloc(a, adopt, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, substituted_adoption));
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = substituted_adoption });
@@ -101245,11 +101354,11 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
 
     // An old holder that wins proposal selection still cannot release.
     ack.expected_revision = 3;
-    ack.child_receipt = try child_receipt.signNative(binding, root);
+    ack.child_receipt = try provision.receipt(child_receipt, root, &pq);
     const old_release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, restored.preflightFkInitialCreateCommand(group, old_release_bytes));
     try restored.applyStandaloneCommand(group, .{ .apply_fk_initial_create = old_release_bytes });
-    ack.child_receipt = try child_receipt.signNative(adopted, root);
+    ack.child_receipt = try adoption.receipt(child_receipt, root, &pq);
     const release_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
     try std.testing.expectError(error.InitialChildRootReceiptChanged, canceled.preflightFkInitialCreateCommand(group, release_bytes));
     try canceled.applyStandaloneCommand(group, .{ .apply_fk_initial_create = release_bytes });
@@ -101292,9 +101401,12 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         try std.testing.expect(!try restored.storeRootUpdateAllowedTxn(&read, group, successor_header));
         try std.testing.expect(!try restored.storeRootCanSucceedTxn(&read, group, identity, replacement));
     }
-    const replacement_request = try store_root_enrollment.Request.signWithReplacement(replacement, replacement_seed, identity.root_incarnation);
+    const replacement_root: StoreRootSigning.State = .{ .root_incarnation = replacement.root_incarnation, .seed = replacement_seed, .public_key = replacement.public_key };
+    const replacement_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(82))).public_key.toBytes();
+    const replacement_pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = replacement.root_incarnation, .seed = @splat(82), .key_id = StoreRootSigning.pqKeyId(&replacement_public) };
+    const replacement_request = try enrollment.signWithReplacement(replacement, replacement_root, &replacement_pq, identity.root_incarnation);
     const successor_enrollment_bytes = try std.json.Stringify.valueAlloc(a, replacement_request, .{});
-    try std.testing.expectEqual(topology_protocol.store_root_replacement_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_store_root_enrollment = successor_enrollment_bytes }));
+    try std.testing.expectEqual(topology_protocol.pq_store_root_version, try @import("../service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_store_root_enrollment = successor_enrollment_bytes }));
     {
         var update = try restored.store.beginWriteTxn();
         defer update.abort();
@@ -101316,6 +101428,7 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         defer read.abort();
         try std.testing.expect(try restored.storeRootCanSucceedTxn(&read, group, identity, replacement));
         try restored.requireStoreRootEnrollmentTxn(&read, group, replacement);
+        try published.initialized.?.verifyRetainedPq(&read, group);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, restored.requireStoreRootEnrollmentTxn(&read, group, identity));
         try std.testing.expect(!try restored.storeRootUpdateAllowedTxn(&read, group, previous_header));
         try std.testing.expect(try restored.storeRootUpdateAllowedTxn(&read, group, successor_header));
