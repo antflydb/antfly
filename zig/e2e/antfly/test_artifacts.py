@@ -527,6 +527,15 @@ def _region_window_pdf(
     return _pdf_from_objects(objects + images)
 
 
+@pytest.fixture
+def _local_pdf_publication(stateful_api):
+    # v0.3.x has no replicated document extraction worker. A reader
+    # publication cannot arrive on the Raft fixture, even on the first PUT.
+    if stateful_api.uses_stateful_raft:
+        pytest.skip("requires the v0.3.x standalone PDF publisher")
+
+
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize(
     "hidden_layer,corroborate,disposition",
     [
@@ -1756,6 +1765,7 @@ def test_generator_rotation_replays_attributed_outputs_only(
     assert calls() == [model("a"), model("b"), model("c")]
 
 
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize("contact_sheet", [True, False])
 def test_pdf_failed_grounding_keeps_plain_alternate_private(
     stateful_api, pdf_ocr_e2e_server, contact_sheet
@@ -1884,6 +1894,7 @@ def _rotation_reader_config(server, *, grounding=False):
     return artifact, model
 
 
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize("reading", ["pinned", "wrong_model", "caption_gap"])
 def test_pdf_corroboration_requires_the_requested_reader(
     stateful_api, pdf_ocr_e2e_server, reading
@@ -1997,6 +2008,7 @@ def _rotation_reader(stateful_api, pdf_ocr_e2e_server):
     return api, server, table, path, model, insert, change
 
 
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize("mode", ["metadata", "pdf", "recreate"])
 def test_pdf_reader_rotation_superseded_by_source_or_producer(
     stateful_api, pdf_ocr_e2e_server, mode
@@ -2152,6 +2164,17 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     api, server, table, path, model, insert, change = _rotation_reader(
         stateful_api, pdf_ocr_e2e_server
     )
+    if api.uses_stateful_raft:
+        # Replaying the active binding is a no-op. A rejected change must
+        # leave it active and must not install the proposed reader.
+        replay = {"selection": "previous_model", "limit": 1}
+        assert change("b", reprocess=replay).status_code == 405
+        assert change("a", reprocess=replay).status_code == 200
+        assert change("b", reprocess=replay).status_code == 405
+        assert change("b").status_code == 200
+        assert change("b", reprocess=replay).status_code == 200
+        assert server.stats()["png_requests"] == 0
+        return
     first = insert("first")
     assert first and server.stats()["png_requests"] == 1
     assert (
@@ -2333,6 +2356,7 @@ def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     assert quality["human_verified"] is False
 
 
+@pytest.mark.usefixtures("_local_pdf_publication")
 @pytest.mark.parametrize(
     ("retry_text", "preserved"),
     [("CONTROL 2 restored", True), ("CONTROL", False)],
