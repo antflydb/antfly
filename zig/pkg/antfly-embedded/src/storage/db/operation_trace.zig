@@ -30,6 +30,9 @@ const IoCounters = struct {
     capture_yield_ns: u64 = 0,
     consensus_apply_wait_ns: u64 = 0,
     statement_admission_ns: u64 = 0,
+    admission_probe_ns: u64 = 0,
+    decision_collect_ns: u64 = 0,
+    admission_refresh_ns: u64 = 0,
     terminal_confirmation_ns: u64 = 0,
     proposal_wait_ns: u64 = 0,
     proposal_hold_ns: u64 = 0,
@@ -42,7 +45,7 @@ const IoCounters = struct {
     index_status_ns: u64 = 0,
     index_report_ns: u64 = 0,
 };
-const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v7", IoCounters, .{}, true);
+const WorkerIo = @import("operation_state.zig").shared("antfly_operation_worker_io_v8", IoCounters, .{}, true);
 pub const IoTimer = struct {
     start: u64,
     pub fn begin() IoTimer {
@@ -59,7 +62,10 @@ test "worker IO counters measure span deltas across wrap" {
     io.wal_append_ns = std.math.maxInt(u64) - 2;
     const span = Span.begin(.consensus_apply);
     io.wal_append_ns +%= 7;
-    io.statement_admission_ns +%= 4;
+    io.statement_admission_ns +%= 31;
+    io.admission_probe_ns +%= 6;
+    io.decision_collect_ns +%= 7;
+    io.admission_refresh_ns +%= 8;
     io.capture_yield_ns +%= 21;
     io.terminal_confirmation_ns +%= 3;
     io.consensus_apply_wait_ns +%= 2;
@@ -68,7 +74,10 @@ test "worker IO counters measure span deltas across wrap" {
     io.index_status_ns +%= 3;
     io.index_report_ns +%= 2;
     const receipt = span.delivery(17, span.start_ns, span.start_ns + 10);
-    try std.testing.expectEqual(4, receipt.statement_admission_ns.?);
+    try std.testing.expectEqual(31, receipt.statement_admission_ns.?);
+    try std.testing.expectEqual(6, receipt.admission_probe_ns.?);
+    try std.testing.expectEqual(7, receipt.decision_collect_ns.?);
+    try std.testing.expectEqual(8, receipt.admission_refresh_ns.?);
     try std.testing.expectEqual(3, receipt.terminal_confirmation_ns.?);
     try std.testing.expectEqual(2, receipt.local_apply_ns.?);
     try std.testing.expectEqual(11, receipt.index_wait_ns.?);
@@ -330,6 +339,9 @@ pub const Delivery = struct {
     cpu_ns: ?u64,
     local_apply_ns: ?u64,
     statement_admission_ns: ?u64 = null,
+    admission_probe_ns: ?u64 = null,
+    decision_collect_ns: ?u64 = null,
+    admission_refresh_ns: ?u64 = null,
     // Included in statement_admission_ns when a replay needs a fresh proof.
     terminal_confirmation_ns: ?u64 = null,
     proposal_wait_ns: ?u64 = null,
@@ -432,6 +444,9 @@ pub const Span = struct {
             .cpu_ns = if (same and self.cpu != null) if (time.threadCpuNs()) |cpu| cpu -| self.cpu.? else null else null,
             .local_apply_ns = self.ioElapsed(.consensus_apply_wait_ns),
             .statement_admission_ns = self.ioElapsed(.statement_admission_ns),
+            .admission_probe_ns = self.ioElapsed(.admission_probe_ns),
+            .decision_collect_ns = self.ioElapsed(.decision_collect_ns),
+            .admission_refresh_ns = self.ioElapsed(.admission_refresh_ns),
             .terminal_confirmation_ns = self.ioElapsed(.terminal_confirmation_ns),
             .proposal_wait_ns = self.ioElapsed(.proposal_wait_ns),
             .proposal_hold_ns = self.ioElapsed(.proposal_hold_ns),

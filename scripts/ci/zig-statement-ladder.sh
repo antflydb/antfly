@@ -204,6 +204,23 @@ for required in \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" \
+    "lsm merge cursor reuses leased block ordinals on adjacent seeks and next" \
+    "lsm merge cursor falls back after a spill and keeps pinned precedence" \
+    "io threaded forced persist errors unwind snapshot ownership safely" \
+    "db apply fences wait through their borrowed runtime without pinning a busy progress writer" \
+    "db split prepare and finalize produce destination shard and trim parent range" \
+    "db split prepare and finalize work with durable lsm primary backend" \
+    "statement repair retries missing worker after interrupted pointer activation" \
+    "statement repair split drains foreground enrichment before consumers" \
+    "statement repair split drains workers before apply and resumes after an overtaking write" \
+    "statement repair manual barriers require a durable checkpoint after a sealed generation swap" \
+    "io threaded visibility waits flush only dirty workers and keep the common retirement floor" \
+    "io threaded visibility waits preserve dirty progress across repair and rebind sealed workers" \
+    "io threaded visibility waits release progress leases on shutdown during a blocked flush" \
+    "io threaded visibility waits never credit a replacement with an earlier flush" \
+    "issue1015 visibility truncation timeouts release claims and retain cleanup credit" \
+    "io threaded dense completion yields a durable prefix without breaking source capture" \
+    "db dense checkpoint persistence serializes with index apply" \
     "data runtime indexed acknowledgement schedules a full report without structural refresh" \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
@@ -296,6 +313,7 @@ for required in \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
     "aggregation completeness over pinned ranked rows schedules the fifth reader while the first is held" \
     "retained read client search cohort spends owner cooldown on unvisited ranges" \
+    "retained read client search cohort attributes only the work of each retried shard" \
     "retained read client search cohort advances past a blocked owner and unwinds holes" \
     "retained read client search cohort recognizes partial advances of a tied frontier" \
     "retained read client search cohort preserves idle close wakes across control rounds" \
@@ -310,6 +328,8 @@ for required in \
     "statement repair resumes replica local temporal replacement at replay 2 of 2 without a new write" \
     "statement repair reports observed primary and replay capture conflicts separately" \
     "statement repair requires the exact histogram source path for temporal substitution" \
+    "statement repair retires deferred progress before an index name can be reused" \
+    "statement repair reuses decoded histogram plans without bypassing filters or authority" \
     "statement repair checks typed source paths even when a JSON conjunct supplies the temporal range" \
     "statement repair folds untouched temporal owners on their original empty cut" \
     "statement repair folds untouched temporal owners on their original empty cut on Lite" \

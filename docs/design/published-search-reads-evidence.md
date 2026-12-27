@@ -9,6 +9,28 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2112py2 at `148669199b` passed 130 offline tests. Six were
+  skipped and 35 local cluster tests were excluded. The host sampler
+  observed a process that started after the baseline during a stalled
+  write. Its failure propagates even if foreground work completes.
+  The fixture now validates normal fallback reasons and reports four
+  operation targets separately from two client workload checks.
+- Run 2108tenant14 used the archived stripped 2108 binary with
+  `ANTFLY_SOURCES_KNOWLEDGE_SCALE=16` and `--tenant-sdk`. All 13
+  top-level tests passed, including tenant publication, recipe revocation,
+  permission-filtered retrieval and two process restarts. The first
+  attempt failed before the tenant test started because the Go module
+  proxy did not resolve. The offline retry used a temporary Go module
+  with local SDK and Sources replacements and their existing checksums.
+  It ran the unchanged tenant test. This is synthetic, single-owner
+  evidence only.
+- Run 2110 at `87b1841894` passed 462 component checks plus three
+  descriptor admission cases with zero leaks. The temporal replacement
+  resumed from 2/2 on the follower. Both empty-range engines, typed
+  predicate matching, paired LSM cursor cancellation and the timed
+  catalog repair case passed. The earlier data target still needs
+  qualification on matching code.
+
 - Run 2110py5 at `c92251dce0` passed 127 offline Python tests with
   six skips and 35 cluster checks excluded. Ruff formatting and lint
   passed. Regressions cover idle and busy neighbors, the fixture's

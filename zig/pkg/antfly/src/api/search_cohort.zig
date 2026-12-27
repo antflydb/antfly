@@ -399,6 +399,25 @@ fn captureFailurePriority(turn: *const CaptureQueue.Turn, err: anyerror) u8 {
     };
 }
 
+// A lane can work on other shards between two attempts. Attribute only
+// its visits to this shard, including the waits the lane actually paid.
+// Missing CPU on any visit makes the complete CPU total unknown.
+const CaptureCost = struct {
+    elapsed_ns: u64 = 0,
+    queue_ns: u64 = 0,
+    cpu_ns: ?u64 = 0,
+    lock_ns: u64 = 0,
+    backoff_ns: u64 = 0,
+
+    fn add(self: *@This(), visit: CaptureCost) void {
+        self.elapsed_ns +|= visit.elapsed_ns;
+        self.queue_ns +|= visit.queue_ns;
+        self.lock_ns +|= visit.lock_ns;
+        self.backoff_ns +|= visit.backoff_ns;
+        self.cpu_ns = if (self.cpu_ns != null and visit.cpu_ns != null) self.cpu_ns.? +| visit.cpu_ns.? else null;
+    }
+};
+
 const CaptureSet = union(enum) {
     // Build a compact prefix for the caller's partial-acquisition unwind.
     open: *usize,
@@ -431,6 +450,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
     // beside the completion bit so the queue needs no mutex or heap nodes.
     const Task = struct {
         retry: WindowRetry = .{},
+        cost: CaptureCost = .{},
         next: ?usize = null,
         ready: bool = false,
     };
@@ -452,12 +472,8 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         failure: ?anyerror = null,
         failed_index: usize = 0,
         finished: u64 = 0,
-        longest_ns: u64 = 0,
+        longest: CaptureCost = .{},
         longest_group: u64 = 0,
-        queue_ns: u64 = 0,
-        cpu_ns: ?u64 = null,
-        lock_ns: u64 = 0,
-        backoff_ns: u64 = 0,
 
         fn run(lane: *@This(), work: *Work, first: usize, config: Options, a: std.mem.Allocator, submitted: ?u64) void {
             var local = config;
@@ -498,14 +514,16 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
                 if (profile) {
                     lane.turn.stopPhase();
                     lane.finished = time.monotonicNs();
-                    const elapsed = lane.finished -| queued.?;
-                    if (elapsed >= lane.longest_ns) {
-                        lane.longest_ns = elapsed;
+                    task.cost.add(.{
+                        .elapsed_ns = lane.finished -| queued.?,
+                        .queue_ns = start -| queued.?,
+                        .lock_ns = trace.lockWaitTotal() -% locks,
+                        .cpu_ns = if (cpu) |before| if (time.threadCpuNs()) |after| after -| before else null else null,
+                        .backoff_ns = lane.turn.capture_wait_ns -| backoff,
+                    });
+                    if (task.cost.elapsed_ns >= lane.longest.elapsed_ns) {
+                        lane.longest = task.cost;
                         lane.longest_group = part.group_id;
-                        lane.queue_ns = start -| queued.?;
-                        lane.lock_ns = trace.lockWaitTotal() -% locks;
-                        lane.cpu_ns = if (cpu) |before| if (time.threadCpuNs()) |after| after -| before else null else null;
-                        lane.backoff_ns = lane.turn.capture_wait_ns -| backoff;
                     }
                     queued = lane.finished;
                 }
@@ -597,13 +615,13 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         // Sum phases only on the last lane. Attribute its longest capture
         // to one shard, including only that shard's waits and CPU.
         const turn = opts.capture_turn.?;
-        if (last.longest_ns > turn.slowest_wave_ns) {
+        if (last.longest.elapsed_ns > turn.slowest_wave_ns) {
             turn.slowest_wave_shard = last.longest_group;
-            turn.slowest_wave_ns = last.longest_ns;
-            turn.slowest_wave_queue_ns = last.queue_ns;
-            turn.slowest_wave_cpu_ns = last.cpu_ns;
-            turn.slowest_wave_lock_ns = last.lock_ns;
-            turn.slowest_wave_backoff_ns = last.backoff_ns;
+            turn.slowest_wave_ns = last.longest.elapsed_ns;
+            turn.slowest_wave_queue_ns = last.longest.queue_ns;
+            turn.slowest_wave_cpu_ns = last.longest.cpu_ns;
+            turn.slowest_wave_lock_ns = last.longest.lock_ns;
+            turn.slowest_wave_backoff_ns = last.longest.backoff_ns;
         }
         for (&turn.phase_ns, last.turn.phase_ns) |*ns, value| ns.* +|= value;
         turn.capture_wait_ns +|= last.turn.capture_wait_ns;
@@ -656,6 +674,9 @@ pub const Options = struct {
             }
             return woke;
         }
+        // A changed prefix unblocks retry, never admission. No park was
+        // registered, so do not count this as a worker notification.
+        if (hint.position_hint) |progress_hint| if (progress_hint.advanced(hint.ctx, hint.position)) return true;
         // Owner replacement, budget pressure, and recovery can all make
         // the completion cursor unsuitable. Keep the same retry deadline.
         const left = retryRemaining(duration, start, budget.nowNs());
@@ -755,8 +776,24 @@ pub fn Reader(comptime Pin: type) type {
     };
 }
 
+/// Local, per-statement scheduling state. A completed apply can race
+/// registration of the wake. One immediate repin per observed advance
+/// is useful, but a later non-row log entry need not extend the window.
+pub const PositionHint = struct {
+    load: *const fn (*anyopaque) ?u64,
+    last_retry: u64 = 0,
+
+    fn advanced(self: *PositionHint, ctx: *anyopaque, pinned: u64) bool {
+        const current = self.load(ctx) orelse return false;
+        if (current <= pinned or current <= self.last_retry) return false;
+        self.last_retry = current;
+        return true;
+    }
+};
+
 const ProgressWait = struct {
     ctx: *anyopaque,
+    position_hint: ?*PositionHint,
     position: u64,
     wait: *const fn (*anyopaque, u64, u64) anyerror!?bool,
 };
@@ -773,7 +810,7 @@ pub fn Participant(comptime Pin: type) type {
         recapturable: bool = false,
         // Optional local scheduling hint. Can only defer a redundant
         // capture, never move the interval or attest to a reader.
-        unchanged_position: ?*const fn (*anyopaque, u64) bool = null,
+        position_hint: ?*PositionHint = null,
         wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?bool = null,
         // Return null only when the peer has not negotiated owner-local
         // capture. An ambiguous pin must unwind this preparation.
@@ -1465,7 +1502,7 @@ const Alignment = struct {
         const wait = part.wait_position orelse return null;
         const position = readers[self.slot].proof.visibility_window.?.applied_position;
         if (position == 0) return null;
-        return .{ .ctx = part.ctx, .position = position, .wait = wait };
+        return .{ .ctx = part.ctx, .position_hint = part.position_hint, .position = position, .wait = wait };
     }
 
     // Only a tighter bottleneck earns shorter waits. A moving primary
@@ -1504,10 +1541,18 @@ const AlignmentPace = struct {
     best: ?Alignment = null,
     delay: u64 = std.time.ns_per_ms,
 
-    fn allowHint(self: AlignmentPace, floor: ?u128, remaining: u64) bool {
-        // Always leave time for an authoritative attempt under a short
-        // deadline. A stale signal must not consume the final probe.
-        return floor == null and self.delay < ceiling and remaining > ceiling;
+    last_probe: ?u64 = null,
+
+    fn allowHint(self: *AlignmentPace, floor: ?u128, remaining: u64, start: u64, end: u64, woke: bool) bool {
+        // An early wake on one owner does not require reopening its
+        // stationary peers. At the ceiling, bound that deferral by real
+        // elapsed time even if a busy group keeps generating early wakes.
+        if (floor != null or remaining <= ceiling) return false;
+        if (self.delay < ceiling) return true;
+        if (self.last_probe == null) self.last_probe = start;
+        if (woke and end -| self.last_probe.? < ceiling) return true;
+        self.last_probe = end;
+        return false;
     }
 
     fn next(self: *AlignmentPace, round: Alignment) u64 {
@@ -1582,7 +1627,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var remaining: u64 = std.math.maxInt(u64);
         if (budget.deadline_ns) |end| remaining = end -| previous_start;
         if (opts.deadline_ns) |end| remaining = @min(remaining, end -| time.monotonicNs());
-        const allow_hint = pace.allowHint(opts.floor_time, remaining);
+        const allow_hint = opts.minimums.len == 0 and pace.allowHint(opts.floor_time, remaining, now, previous_start, woke);
         const parallel = opts.parallel;
         var count: usize = 0;
         var replaced = false;
@@ -1600,9 +1645,9 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             // Ordered apply can signal just before the prefix cache updates.
             // Give that owner one ordinary capture, including proof validation.
             if (allow_hint and !(woke and index == round.slot) and lag == 0 and upper != 0) {
-                if (part.unchanged_position) |same| {
+                if (part.position_hint) |position| {
                     const applied = prior.visibility_window.?.applied_position;
-                    if (applied != 0 and same(part.ctx, applied)) {
+                    if (applied != 0 and position.load(part.ctx) == applied) {
                         if (opts.capture_turn) |turn| turn.alignment_unchanged +|= 1;
                         continue;
                     }
@@ -1847,13 +1892,14 @@ const Fixture = struct {
         expected_allocator: ?std.mem.Allocator = null,
         lag: u64 = 1,
         delayed: usize = 0,
+        hint: PositionHint = .{ .load = currentPosition },
         stationary: usize = 0,
         probed: usize = 0,
 
-        fn unchanged(raw: *anyopaque, position: u64) bool {
+        fn currentPosition(raw: *anyopaque) ?u64 {
             const owner = get(raw);
             owner.probed += 1;
-            return position == 6 and owner.probed <= owner.stationary;
+            return if (owner.probed <= owner.stationary) 6 else null;
         }
 
         fn get(ptr: *anyopaque) *@This() {
@@ -2224,6 +2270,10 @@ test "retained read client search cohort treats a limiting applied wake as a hin
             if (owner.probed == 1) return null;
             return owner.probed == 2;
         }
+
+        fn completed(raw: *anyopaque) ?u64 {
+            return Fixture.Owner.get(raw).initial;
+        }
     };
     var state: Fixture = .{};
     var hot = Fixture.Owner{ .state = &state, .id = 10 };
@@ -2259,6 +2309,21 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     try std.testing.expectEqual(1, turn.alignment_wakes);
     try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
     try std.testing.expectEqual(0, hot.probed);
+
+    // The owner completes apply between our capture at 41 and the first
+    // attempt to arm its watch. The same non-row progress, a regression
+    // or an unavailable prefix must not repeatedly short-circuit pacing.
+    var position = PositionHint{ .load = Probe.completed };
+    parts[1].position_hint = &position;
+    const raced = round.progressWait(&parts, &readers, opts).?;
+    for ([_]?u64{ 42, 42, 40, null, 41, 43 }, [_]bool{ true, false, false, false, false, true }) |prefix, expected| {
+        idle.probed = 0;
+        idle.initial = prefix;
+        try std.testing.expectEqual(expected, try opts.sleep(.init(null), 1, .alignment, raced));
+        try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
+    }
+    try std.testing.expectEqual(2, turn.alignment_parks);
+    try std.testing.expectEqual(1, turn.alignment_wakes);
     state.signal.store(true, .release);
     try std.testing.expectError(error.Canceled, opts.sleep(.init(null), 1, .alignment, hint));
 
@@ -2442,10 +2507,16 @@ test "retained read client search cohort aligns sparse logical windows in bounde
     const a = std.testing.allocator;
     const pool = try ParallelCapture.create(a, std.testing.io, 2);
     defer pool.destroy();
-    const pace = AlignmentPace{};
-    try std.testing.expect(!pace.allowHint(null, AlignmentPace.ceiling));
-    try std.testing.expect(!pace.allowHint(1, 2 * AlignmentPace.ceiling));
-    try std.testing.expect(pace.allowHint(null, 2 * AlignmentPace.ceiling));
+    const limit = AlignmentPace.ceiling;
+    var pace = AlignmentPace{};
+    try std.testing.expect(!pace.allowHint(null, limit, 0, 1, true));
+    try std.testing.expect(!pace.allowHint(1, 2 * limit, 0, 1, true));
+    try std.testing.expect(pace.allowHint(null, 2 * limit, 0, 1, false));
+    pace.delay = limit;
+    try std.testing.expect(pace.allowHint(null, 2 * limit, 0, 1, true));
+    try std.testing.expect(pace.allowHint(null, 2 * limit, 1, limit - 1, true));
+    try std.testing.expect(!pace.allowHint(null, 2 * limit, limit - 1, limit, true));
+    try std.testing.expect(!pace.allowHint(null, 2 * limit, limit, limit + 1, false));
     // Trials 5 and 6 report one unchanged prefix or a permanently
     // stale hint. A lagging index (7) must still probe the same prefix.
     for (0..8) |trial| {
@@ -2477,7 +2548,7 @@ test "retained read client search cohort aligns sparse logical windows in bounde
             if (trial >= 5) {
                 owner.lag = if (trial == 7) 1 else 0;
                 owner.stationary = if (trial == 5) 1 else std.math.maxInt(usize);
-                part.unchanged_position = Fixture.Owner.unchanged;
+                part.position_hint = &owner.hint;
             }
         }
         var opts = Fixture.options;
@@ -3453,6 +3524,23 @@ test "retained read client search cohort closes rejected remote replacements onc
             for (probe.leases[0..state.total_pins]) |*lease| try lease.check(i == 2, true);
         }
     }
+}
+
+test "retained read client search cohort attributes only the work of each retried shard" {
+    var first = CaptureCost{};
+    var busy = CaptureCost{};
+    first.add(.{ .elapsed_ns = 10, .queue_ns = 3, .cpu_ns = 4, .lock_ns = 1 });
+    busy.add(.{ .elapsed_ns = 14, .cpu_ns = 12, .lock_ns = 2 });
+    first.add(.{ .elapsed_ns = 8, .cpu_ns = 1, .backoff_ns = 6 });
+    try std.testing.expect(first.elapsed_ns > busy.elapsed_ns);
+    try std.testing.expectEqual(18, first.elapsed_ns);
+    try std.testing.expectEqual(3, first.queue_ns);
+    try std.testing.expectEqual(5, first.cpu_ns.?);
+    try std.testing.expectEqual(1, first.lock_ns);
+    try std.testing.expectEqual(6, first.backoff_ns);
+    first.add(.{ .elapsed_ns = 1, .cpu_ns = null });
+    first.add(.{ .elapsed_ns = 1, .cpu_ns = 1 });
+    try std.testing.expect(first.cpu_ns == null);
 }
 
 test "retained read client search cohort spends owner cooldown on unvisited ranges" {

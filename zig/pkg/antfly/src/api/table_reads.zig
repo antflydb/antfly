@@ -3680,6 +3680,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         published_admission: bool = false,
+        position_hint: sc.PositionHint = .{ .load = currentPosition },
         telemetry_statement_id: u128 = 0,
         admission_deadline_ns: ?u64,
         descriptors: ?table_read_source.StatementDescriptors = null,
@@ -3714,15 +3715,15 @@ pub const ProvisionedTableReadSource = struct {
             return park(barrier.ptr, self.catalog_fence.route.group_id, applied, duration);
         }
 
-        fn unchangedPosition(raw: *anyopaque, applied: u64) bool {
+        fn currentPosition(raw: *anyopaque) ?u64 {
             const self = get(raw);
             // Consult the local completed position. Neither an in-flight
             // log entry nor an unconfirmed peer can extend a pinned window.
             // A missing or changing owner goes through normal reacquisition.
             const barrier = self.source.read_safety_barrier;
-            const observe = barrier.vtable.published_prefix orelse return false;
-            const current = observe(barrier.ptr, self.catalog_fence.route.group_id, null) catch return false;
-            return current.applied_index == applied;
+            const observe = barrier.vtable.published_prefix orelse return null;
+            const current = observe(barrier.ptr, self.catalog_fence.route.group_id, null) catch return null;
+            return current.applied_index;
         }
 
         fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
@@ -3731,7 +3732,7 @@ pub const ProvisionedTableReadSource = struct {
                 self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             const can_certify = recapturable and self.catalog_fence.route.execution == .replicated and self.graph_indexes.len == 0 and
                 self.source.read_safety_barrier.vtable.certify_completed_prefix != null;
-            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .unchanged_position = if (self.publishedLocal()) unchangedPosition else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .position_hint = if (self.publishedLocal()) &self.position_hint else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
         fn deinit(self: *@This()) void {

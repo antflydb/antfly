@@ -883,6 +883,19 @@ swap, discard the old cursor and use the validated manifest position
 for replay. Only a saved progress checkpoint can confer retirement
 credit. Preserve notifications for later targets across the pause.
 
+Manual and threaded executors use the same retirement rule. A live
+inline advance, or a generation swap with an unfinished checkpoint,
+may leave replay ahead of durability. Recheck each requested watermark
+when capturing a coalesced batch under shared apply. An aborted session
+can withdraw its own progress while another worker waits for admission.
+
+A split preserves the source index registrations. Serialize the roster
+with catalog mutations and drain workers before taking exclusive apply.
+Otherwise a visibility callback waiting for shared apply can deadlock
+with a split waiting for its worker. A write that overtakes the drain
+requires releasing the fence, resuming workers and acquiring a new cut.
+On success the same registrations resume on the retained range.
+
 A committed full-index request still waits for all required projections.
 Launch projection work only after all participants confirm delivery.
 As each worker finishes, it claims the next owner without waiting for a

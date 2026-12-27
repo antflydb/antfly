@@ -13088,11 +13088,16 @@ pub const DataServer = struct {
     fn sampleStatementAdmission(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, fence: antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute, deadline_ns: u64) !StatementAdmission {
         // Charge each attempt, including a stale prefix or a terminal
         // observation. End before proposal locking or projection waits.
-        const admission_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
+        const WorkerTimer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
+        const admission_timer = WorkerTimer.begin();
         defer admission_timer.end(.statement_admission_ns);
         const transaction_id = try @import("statement_entry.zig").transactionId(req);
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
-        var sample = try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
+        var sample = probe: {
+            const timer = WorkerTimer.begin();
+            defer timer.end(.admission_probe_ns);
+            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation);
+        };
         if (req.transaction) |txn| {
             const id = transaction_id.?;
             const held = sample.participant orelse return error.ReadUnavailable;
@@ -13127,6 +13132,8 @@ pub const DataServer = struct {
             if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) return peers.replay();
             var decisions = DecisionReader{ .peers = &peers, .roster = &held, .id = id };
             if (txn == .resolve) {
+                const timer = WorkerTimer.begin();
+                defer timer.end(.decision_collect_ns);
                 const resolve = txn.resolve;
                 if (resolve.status == .pending) return error.InvalidTimelineDecision;
                 const planner = @import("statement_entry.zig").DecisionPlan;
@@ -13156,6 +13163,9 @@ pub const DataServer = struct {
             if (sample.decision != null) {
                 var budget = ObservationBudget{ .deadline = probe_deadline };
                 const refreshed = while (true) {
+                    // Include retry backoff in the refresh, outside of decision fanout.
+                    const timer = WorkerTimer.begin();
+                    defer timer.end(.admission_refresh_ns);
                     break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation) catch |err| {
                         try self.waitForStatementObservation(&budget, err);
                         continue;

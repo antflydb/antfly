@@ -65,10 +65,14 @@ workloads and report outliers separately from correctness failures.
 - [x] Run 2108matrix used materializations on all 16 ranges and
   matched exact scans at 0, 5k, 10k and 12k rows. The skewed fixture
   leaves 12 ranges empty. All four decision-floor checks passed.
-- [x] Run 2110py5 passed 127 offline benchmark and participant checks
-  at `c92251dce0`. Reject a timing comparison that overlaps outside
-  compilers or an active Antfly workload. Only compare metrics covered
-  by every repetition in both arms.
+- [x] Run 2110 at `87b1841894` passed 462 component checks and three
+  owner tests without leaks. This includes the previously failing replica
+  restart at replay 2/2. The data target compiled an earlier revision
+  and failed. This run does not qualify a single revision.
+- [x] Run 2108tenant14 passed all 13 synthetic Sources and tenant tests
+  with 16 permission domains, including private and shared restart.
+- [x] Run 2112py2 passed 130 offline checks at `148669199b`. Require
+  independent host probes and materialization during the writer window.
 - [ ] Rerun the data-runtime suite after the typed predicate compile
   fix. Qualify single-decode histogram plans and confirm that a missed
   apply notification permits a single early retry per new position.
@@ -80,9 +84,9 @@ workloads and report outliers separately from correctness failures.
   identity traversal during replacement and both reader cohort suites.
   The replica replacement test failed before readmission. Missing cached
   output also prevented several dependent suites from linking.
-- [ ] Recheck replica retirement with the startup cleanup job already
-  drained. Require immediate reuse after the scheduled job finishes.
-  Keep graph replacement and resolver notifications authority-only.
+- [ ] Repeat replica replacement after the checkpoint changes. Verify
+  immediate reuse after scheduled cleanup and authority-only graph
+  replacement and resolver notifications.
 - [ ] Require identical source paths for accelerated and exact reads,
   including index aliases, dotted keys and typed or JSON Pointer filters.
   Compare visible ordinals over immutable runs, tombstones and inserts.
@@ -222,12 +226,18 @@ to inspect first requests separately from later requests. A slow request
 that finishes during drain still counts if it started during the run.
 Require both quiet routes to agree on the ending revision of every shard.
 Every seeded shard must advance. Empty shards can remain at zero.
-Compare ordinary requests including scan fallback with the accelerated
-subset and the forced-scan stream. A slow fallback cannot be hidden by
-a fast accelerated p99. Keep `--layout balanced` as a separate control.
+Record four p99 targets for acquisition, materialized requests, forced
+scans and confirmed full-index writes. Report ordinary requests including
+scan fallback separately. Require a verified accelerated response before
+the last write completes. A normal request may fall back during replay
+only for stale coverage or a temporarily unavailable materialization.
+For paced runs also reconstruct admission at the intended three-to-one
+mix from the raw latencies. This checks whether missed slots masked a
+slow stream. Keep `--layout balanced` as a separate control.
 
-Capture setup, sampled and teardown host load. The sampler attempts one
-observation every ten writes and records missed samples when its only
+Capture setup, sampled and teardown host load. Sample competing processes
+every second independently of disk walks and write progress. The resource
+sampler runs every ten writes and records missed samples when its only
 worker is busy. Pause experiments deliberately bracket the pause with
 synchronous samples. Report sampling time separately from gaps between
 confirmed writes. End workload and drain clocks at the last receipt even
