@@ -1749,7 +1749,10 @@ pub const PersistentIndex = struct {
     pub fn open(alloc: Allocator, requested: PersistentIndexOptions) !PersistentIndex {
         var opts = requested;
         const scopes = if (opts.directory_text) |owner| blk: {
-            if (opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
+            // Directory text requires both a host segment store and an LSM
+            // journal. The freestanding backend provides neither.
+            if (builtin.os.tag == .freestanding or
+                opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
                 opts.main_lsm_storage != null or opts.wal_storage != null or
                 opts.main_lsm_options.storage != null or opts.wal_lsm_options.storage != null or
                 opts.main_lsm_options.wal_protection != null or opts.wal_lsm_options.wal_protection != null or
