@@ -5153,6 +5153,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "every catalog operation declares",
             "catalog delegation binds",
+            "catalog routing preserves",
             "catalog admission separates",
             "catalog capabilities intersect",
             "catalog maintenance schedules",

@@ -61,15 +61,17 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
         break :blk .{ .schema_validation_submit = body };
     } else blk: {
         parsed = std.json.parseFromSlice(Call, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid catalog request");
-        if ((parsed.?.value == .query_population_job and parsed.?.value.query_population_job.isMutation()) or parsed.?.value == .schema_validation_submit or parsed.?.value == .table_retirement_submit or parsed.?.value == .scope_retirement_submit)
-            return ctx.status(415).text("schema validation requires binary transport");
+        switch (parsed.?.value.wire()) {
+            .catalog, .store_bound => {},
+            else => return ctx.status(415).text("catalog operation requires its dedicated transport"),
+        }
         break :blk parsed.?.value;
     };
     // Ticket pages name a physical store. The shared service/read grant
     // authenticates a node, not that store, so admitting this call would
     // let one node enumerate another store's retirement work. Keep the
     // transport closed until store-bound principal verification exists.
-    if (input == .fk_initial_retirement_page)
+    if (input.wire() == .store_bound)
         return ctx.status(501).text("store-bound initial FK retirement reads are not active");
     // This transport authenticates the calling service, not a setting
     // administrator. Never infer an admin grant from request JSON.

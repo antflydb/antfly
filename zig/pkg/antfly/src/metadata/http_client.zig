@@ -1462,8 +1462,11 @@ pub const MetadataHttpClient = struct {
     /// Read-only retries are safe. The response proves the metadata identity;
     /// callers need no preceding status/discovery round trip on the happy path.
     pub fn readSystemCatalog(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !CatalogRead {
-        if (input == .schema_validation_submit or input == .table_retirement_submit) return error.InvalidGenerationPublication;
-        if (input == .fk_initial_retirement_page) return error.InitialFkRetirementNotActivated;
+        switch (input.wire()) {
+            .schema_validation, .table_retirement => return error.InvalidGenerationPublication,
+            .store_bound => return error.InitialFkRetirementNotActivated,
+            else => {},
+        }
         if (input.isMutation()) return error.InvalidCatalogMutation;
         if (input == .schema_validation_owner_read) try input.schema_validation_owner_read.validate();
         if (input == .schema_validation_discover) try input.schema_validation_discover.validate();
@@ -1908,10 +1911,14 @@ pub const MetadataHttpClient = struct {
     }
     pub fn forwardSystemCatalogWithControl(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool, control: CatalogControl) ![]u8 {
         const cancellation = control.cancellation;
-        if (input == .query_population_job and input.query_population_job.isMutation()) return self.submitQueryPopulationJob(base_uri, input.query_population_job, forwarding.remaining_ms, setting_admin, control);
-        if (input == .schema_validation_submit) return self.submitSchemaValidationWithControl(base_uri, input.schema_validation_submit, forwarding.remaining_ms, setting_admin, control);
-        if (input == .table_retirement_submit) return self.submitTableRetirementWithControl(base_uri, input.table_retirement_submit, forwarding.remaining_ms, setting_admin, control);
-        if (input == .scope_retirement_submit) return self.submitScopeRetirementWithControl(base_uri, input.scope_retirement_submit, forwarding.remaining_ms, setting_admin, control);
+        switch (input.wire()) {
+            .population_job => return self.submitQueryPopulationJob(base_uri, input.query_population_job, forwarding.remaining_ms, setting_admin, control),
+            .schema_validation => return self.submitSchemaValidationWithControl(base_uri, input.schema_validation_submit, forwarding.remaining_ms, setting_admin, control),
+            .table_retirement => return self.submitTableRetirementWithControl(base_uri, input.table_retirement_submit, forwarding.remaining_ms, setting_admin, control),
+            .scope_retirement => return self.submitScopeRetirementWithControl(base_uri, input.scope_retirement_submit, forwarding.remaining_ms, setting_admin, control),
+            .store_bound => return error.InitialFkRetirementNotActivated,
+            .catalog => {},
+        }
         if (input.isSchemaValidationCall()) return (try self.readSystemCatalog(base_uri, input, forwarding.remaining_ms, cancellation)).body;
         if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
         var possible_submission = false;

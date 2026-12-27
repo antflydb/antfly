@@ -147,15 +147,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             // Pin the endpoint order for each pass. Concurrent successful calls
             // may change affinity, but must not cause this read to skip a peer.
             const wire_limit_ms = antfly.public_api.raft_mutation_forwarding.max_remaining_ms;
-            // A close rechecks the boot and the retained TEMP job between physical
-            // steps. Try the other voters promptly before giving a slow replica
-            // the full RPC budget. Later passes still tolerate a slow quorum.
-            const probe = switch (input) {
-                .sql_relation_boot_read => |query| query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null,
-                .table_retirement_owner_work, .table_retirement_effects, .table_retirement_receipt => true,
-                .sql_lock_read => |query| query.abandoned_private != null,
-                else => false,
-            };
+            const probe = input.shortReadProbe();
             const start_ns = self.awakeNs();
             var attempts: usize = 0;
             defer if (probe and self.awakeNs() -| start_ns >= std.time.ns_per_s) {
@@ -165,7 +157,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             while (true) {
                 const endpoints = self.metadataAuthorityOrder();
                 var terminal_error: ?anyerror = null;
-                var writer_resume_unsupported = false;
+                var unsupported_peer = false;
                 for (0..self.base_uris.len) |attempt| {
                     try request.ensureActive();
                     const remaining_ns = deadline -| self.awakeNs();
@@ -179,28 +171,15 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     ));
                     attempts += 1;
                     const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
-                        // Legacy selectors and an unavailable capability proof
-                        // both pause this read. Neither is a DDL admission result.
-                        if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability()) switch (err) {
-                            error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return error.SqlStatementReadUnavailable,
-                            else => {},
-                        };
-                        // The coordinator can retry this optional selector as a
-                        // plain read. Preserve its remaining budget for that read.
-                        if (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) switch (err) {
-                            error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return err,
-                            else => {},
-                        };
-                        if (input == .quepaxa_successor_ready_cut and input.quepaxa_successor_ready_cut.check_activation_decoder and
-                            err == error.TableTopologyProtocolUpgradeRequired) return err;
-                        if (input == .native_primary_writer_resume_cut) switch (err) {
-                            error.UnsupportedOperation => {
-                                writer_resume_unsupported = true;
+                        switch (input.readFailure(err, self.sql_snapshot_floor != 0)) {
+                            .snapshot_unavailable => return error.SqlStatementReadUnavailable,
+                            .propagate => return err,
+                            .unsupported_peer => {
+                                unsupported_peer = true;
                                 continue;
                             },
-                            error.Forbidden => return err,
-                            else => {},
-                        };
+                            .ordinary => {},
+                        }
                         switch (err) {
                             error.ConcurrencyUnavailable => continue,
                             error.InvalidCatalogName, error.CatalogNotFound, error.CheckpointActivationChanged, error.CatalogGenerationChanged, error.NativePrimaryRetired, error.RestoreJobFenced, error.GenerationPublicationNotFound, error.GenerationPublicationChanged, error.InvalidGenerationPublication, error.UnsupportedNativeIndexOwner, error.CatalogPublicationProofPending, error.CatalogCommandTooLarge, error.OutOfMemory, error.Cancelled, error.Canceled => return err,
@@ -242,7 +221,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                 // An old metadata peer cannot hide an available scoped cut.
                 // Choose the legacy selector only after trying the configured
                 // peers and receiving an explicit unsupported response.
-                if (writer_resume_unsupported) return error.UnsupportedOperation;
+                if (unsupported_peer) return error.UnsupportedOperation;
                 attempt_limit_ms = @min(wire_limit_ms, attempt_limit_ms *| 2);
                 // Reads can safely cross an election, unlike ambiguous mutations.
                 // Keep one absolute budget and a short cancellation-bounded pause.
@@ -361,14 +340,14 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             try request.ensureActive();
             try input.authorizeDelegation(request);
-            if (input == .write_validation) return readWriteValidation(self, alloc, request, input.write_validation);
+            if (input.policy().read_strategy == .write_validation) return readWriteValidation(self, alloc, request, input.write_validation);
             if (!isSystemCatalogMutation(input)) return readSystemCatalog(self, alloc, request, input);
             // Even ambiguous definition writes may have committed new topology.
             // Independent ownership/counter journals cannot change this catalog
             // cut; clearing it here would fence the request that issued them.
             const invalidates_catalog = systemCatalogInvalidatesCatalog(self, input);
             defer if (invalidates_catalog) self.invalidateCache();
-            const direct_owner = input == .query_population_job;
+            const direct_owner = input.policy().route == .assigned_worker;
             return self.withMetadataMutationApiClientControlled([]u8, struct {
                 fn call(
                     remote: *RemoteMetadataSource,
@@ -408,15 +387,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             }.call, .{ .alloc = alloc, .request = request, .input = input }, request, .{
                 .routing = if (direct_owner) .direct else .forwardable,
                 .invalidation = .caller_managed,
-            }) catch |err| {
-                // Discovery can exhaust capacity before sending the mutation.
-                // NotLeader here also proves non-admission: the forwarding client
-                // requires an explicit owner response or proof of non-delivery.
-                if ((input == .sql_sequence_mutate or input == .sql_type_mutate) and
-                    (err == error.ConcurrencyUnavailable or err == error.NotLeader))
-                    return error.MetadataMutationNotApplied;
-                return err;
-            };
+            }) catch |err| return input.routedMutationError(err);
         }
 
         fn remoteCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {

@@ -1248,9 +1248,12 @@ operation after the source is gone.
 
 ### Public catalog admission
 
-The [QuePaxa catalog adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
-checks the operation at the point where it enters the shared catalog.
-Compare these paths when a new SQL or REST action is added.
+The [metadata control plane](../../pkg/antfly/src/metadata/METADATA.md#adding-a-catalog-operation)
+binds the same application handlers to Raft and QuePaxa. The
+[operation policy](../../pkg/antfly/src/system_catalog/operation_policy.zig)
+declares the required grant, read consistency, retry behavior, submission
+boundary, wire envelope and decoder for each command. These entry points
+use that policy through the shared dispatcher.
 
 | Entry point | Public operations and admission |
 | --- | --- |
@@ -1299,7 +1302,7 @@ checks before and after reopening cold metadata and data majorities.
 
 ### Catalog lifecycle
 
-Both catalog adapters select [the same lifecycle handler](../../pkg/antfly/src/metadata/catalog_lifecycle.zig)
+The shared dispatcher selects [the lifecycle handler](../../pkg/antfly/src/metadata/catalog_lifecycle.zig)
 at compile time for managed storage and native primary commands. Register
 the handler there once after defining the call. A new transition must
 also declare its decoder requirement. The registry derives the required version from the
@@ -1414,9 +1417,10 @@ The catalog and hosted agent voters share the replica host for opening the WAL, 
 
 The hosted catalog can supply the existing authoritative routing HTTP handlers. Each routing projection, change token, owner-readiness check and decision-admission check starts with a quorum read, then reads the existing metadata projection under the caller's budget. The hosted test uses the normal metadata HTTP client after proposer loss and checks that a survivor with a warm projection refuses an authoritative read after losing quorum. [Catalog routing adapter](../../pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
 
-The QuePaxa system catalog dispatches every `Call` variant explicitly.
-Adding a new variant requires choosing a read, a coordinated operation,
-or an explicit rejection. For shared projection reads carrying metadata
+Both hosts enter the [same dispatcher](../../pkg/antfly/src/system_catalog/operations.zig).
+The request session keeps voter reconfiguration, assigned restore execution
+and replicated session journal primitives behind explicit protocol requirements.
+For shared projection reads carrying metadata
 work authority, the quorum read verifies the assignment before opening
 the projection. The [catalog test](../../bench/consensus/metadata_replication_test.zig)
 reads the write-validation revision, reopens a surviving voter and

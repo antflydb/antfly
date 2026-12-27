@@ -2,11 +2,10 @@
 
 This file is the current-state note for Antfly's metadata/control-plane layer.
 
-Use [ROADMAP.md](../../../../ROADMAP.md)
-for project-wide sequencing and
-[RAFT.md](../raft/RAFT.md)
-for hosted Raft/runtime integration. The metadata layer owns product policy
-above that substrate.
+See [the roadmap](../../../../ROADMAP.md) for project sequencing,
+[Raft](../raft/RAFT.md) for the default replication mode and
+[QuePaxa](../../../../lib/quepaxa/README.md) for the opt-in voter profile.
+The metadata layer owns application policy for both distributed modes.
 
 ## Ownership
 
@@ -20,11 +19,11 @@ The metadata layer owns:
 - store membership, liveness, health, and capacity signals
 - metadata service/server and admin/status surfaces
 
-The Raft layer stays focused on:
+Each replication backend owns its own
 
 - hosted group lifecycle
 - transition execution/runtime status
-- leader/read readiness
+- read safety and work assignment proofs
 - durable replica state and recovery
 
 ## Current Shape
@@ -53,31 +52,81 @@ Completed or substantially in place:
 - stepped multi-node metadata VOPR tests in
   [vopr_harness.zig](vopr_harness.zig)
 
-The projected raft apply store is still part of the implementation, but the
-control plane is no longer just transition-focused scaffolding. Desired topology,
-placement, store observation, and reconcile status are first-class surfaces.
+Both distributed engines apply ordered commands to the same durable
+[metadata projection](storage/apply_store.zig).
+
+## Adding a catalog operation
+
+1. Define the request in [Call](../system_catalog/server_call.zig) and the
+   response in its application module. Keep storage identities and ownership
+   proofs explicit.
+2. Declare access, authorization, submission tracking, decoder requirements
+   and retry behavior in [operation_policy.zig](../system_catalog/operation_policy.zig).
+   Ordinary operations use the shared catalog envelope. A new binary format,
+   grant or membership proof needs a corresponding contract and tests.
+3. Implement the operation in the [shared dispatcher](../system_catalog/operations.zig)
+   or its [lifecycle registry](catalog_lifecycle.zig). The
+   [request session](catalog_session.zig) supplies the certified read,
+   conditional submission and exact applied receipt. Retain the original
+   read position throughout validation. Keep waits outside admission locks.
+4. Exercise the shared behavior on the two hosted profiles. From `zig/` run
+   `zig build antfly-catalog-contract-test -Dstrip=true`. The
+   [paired process tests](../../../../e2e/antfly/test_replication_recovery.py)
+   also check public metadata and gateway requests across quorum restarts.
+
+The ordinary request path needs no new switch in either engine, the gateway
+or startup code. An exhaustive policy and handler are required for every
+call. The [capability binder](catalog_capabilities.zig) checks production
+callbacks at compile time. A gateway enables negotiated features only when
+every configured metadata endpoint supports them. Older peers contribute
+only the released feature mask.
+
+## Request and worker lifetime
+
+[Hosted application startup](hosted_catalog.zig) wires storage sources,
+routers, catalog sessions, authentication, the public handler and the
+background runtime. Listener shutdown stops requests first. Drain the handler
+and sessions, join jobs borrowing storage, then release storage owners.
+
+[Maintenance](catalog_maintenance.zig) captures the full group assignment
+before queueing work. A job checks it again before planning and carries it
+into the submission. The [publication scheduler](catalog_publication.zig)
+discards schema and index progress across reassignment, including a return
+to the same node. [Restore dispatch](restore_dispatch.zig) opens the job
+store for the current assignment before polling. A deployment-level standby
+promotion requires a separate fence.
+
+[Convergence](catalog_convergence.zig) preserves the first read barrier and
+uses one deadline. A committed mutation can still be waiting for visibility.
+After an ambiguous submission, recover the exact outcome from the durable
+journal or report it as unknown. [Restore control](../api/restore_job_control.zig)
+checks the authorized record and owner again at cancellation. A failed
+pre-admission lookup can return 503. A lost cancellation acknowledgement
+requires a fresh observation before reporting success.
 
 ## Listener Topology
 
-Raft peer traffic keeps its own dedicated listener, separate from the metadata
-HTTP/admin surface. The public API and the internal (`/internal/v1`) API,
-however, share one HTTP listener rather than each getting a dedicated port.
-Internal routes are protected by request-level authentication rather than by
-being reachable only from a private port, so there is exactly one port to
-expose and firewall for API traffic, plus the raft-only listener for peer
-communication. Gating internal routes by auth instead of by port keeps the
-deployment surface small without weakening the internal endpoints, since a
-request has to pass the same authentication check regardless of which network
-path reached the listener.
+Raft and QuePaxa each have a dedicated peer listener. The public API and
+internal `/internal/v1` RPCs share the metadata HTTP listener. Internal
+requests require their own authentication. [Request admission](catalog_admission.zig)
+selects the local worker, forwarding or a read barrier.
+[Catalog RPC handling](catalog_rpc.zig) validates the operation's transport
+and any body-bound grant before dispatch.
 
 ## Module Map
 
 - [service.zig](service.zig)
-  - metadata raft-group service boundary
+  - Raft metadata service boundary
   - admin proposal helpers
   - projected metadata state access
-- [server.zig](server.zig)
-  - hosted metadata service entrypoint
+- [server.zig](server.zig) and [quepaxa_catalog_runtime.zig](quepaxa_catalog_runtime.zig)
+  - hosted backend entry points
+- [catalog_admin.zig](catalog_admin.zig) and [catalog_client.zig](catalog_client.zig)
+  - shared session bindings and typed catalog calls
+- [remote_catalog.zig](../data/remote_catalog.zig)
+  - gateway transport, reply handling and cache invalidation
+- [catalog_provisioning.zig](catalog_provisioning.zig)
+  - managed cohort preparation, publication and recovery
 - [http_server.zig](http_server.zig)
   - metadata HTTP/admin API
 - [state.zig](state.zig)
@@ -112,7 +161,7 @@ Flow:
 1. `TableManager` owns desired topology and admin intents.
 2. `Reconciler` computes transition upserts/removals, placement upserts/removals,
    repair/rebalance summaries, and runtime-driving steps.
-3. `MetadataService` proposes metadata changes into the metadata raft group.
+3. The request session submits each change to the configured catalog group.
 4. The hosted transition queue executes runtime work from committed transition
    records.
 5. Status/admin surfaces expose projected topology and reconcile state for

@@ -2734,18 +2734,6 @@ pub const StatusSource = struct {
     pub fn systemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const input = try unbound.requireCommandFence(context.sql_command_fence);
         try input.authorizeDelegation(context);
-        if (input == .mutate and input.mutate.mutation.action == .comment and !context.setting_admin) return error.Forbidden;
-        switch (input) {
-            .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
-            .native_memory_create, .native_memory_drop => {
-                if (!context.setting_admin) return error.Forbidden;
-                try input.validateNativeMemoryMutation(context.native_service);
-            },
-            .mutate => |request| {
-                if (request.mutation.native_service != null) return error.Forbidden;
-            },
-            else => {},
-        }
         const completion_owner = if (context.sql_completion != null) try @import("sql/session/completion.zig").metadataOwnerForCall(alloc, input) else null;
         if (completion_owner) |target| {
             try @import("sql/session/completion.zig").prepareMetadataWithContext(context, target);

@@ -548,6 +548,10 @@ pub const Call = union(enum) {
         return operation_policy.definition(std.meta.activeTag(self));
     }
 
+    pub const wire = operation_policy.wireFor;
+    pub const shortReadProbe = operation_policy.shortReadProbe;
+    pub const readFailure = operation_policy.readFailure;
+    pub const routedMutationError = operation_policy.routedMutationError;
     pub const requiresAdministrativeGrant = operation_policy.administrativeGrant;
     pub const requiresSettingAuthorityReadGrant = operation_policy.settingReadGrant;
     pub const tracksSQLSubmission = operation_policy.handlerTracksSubmission;

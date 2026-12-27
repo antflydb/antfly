@@ -81,7 +81,14 @@ pub const Authority = enum {
     publication,
 };
 
+pub const Wire = enum { catalog, schema_validation, table_retirement, scope_retirement, population_job, store_bound };
+
 pub const Policy = struct {
+    wire: Wire = .catalog,
+    route: enum { forwardable, assigned_worker } = .forwardable,
+    pre_admission: enum { propagate, not_applied } = .propagate,
+    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, write_validation } = .ordinary,
+
     // An exact receipt can be served at any linearizable cut. Ordinary
     // operations additionally require a host able to accept proposals.
     consistency: enum { authoritative, linearizable_receipt } = .authoritative,
@@ -154,18 +161,18 @@ pub fn definition(tag: Tag) Policy {
         .backup_cohort_first => .{ .access = .read, .grant = .admin },
         .backup_cohort_write => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .restore_control, .projection = .independent },
         .store_report_basis => .{ .access = .read, .grant = .admin, .setting_read = true },
-        .sql_relation_boot_read => .{ .access = .read, .grant = .admin, .setting_read = true, .retry = .conditional, .decoder = .relation_persistence, .worker = .maintenance },
+        .sql_relation_boot_read => .{ .read_strategy = .relation_boot, .access = .read, .grant = .admin, .setting_read = true, .retry = .conditional, .decoder = .relation_persistence, .worker = .maintenance },
         .sql_relation_lifetime_page => .{ .access = .read, .grant = .admin, .setting_read = true, .retry = .conditional, .decoder = .relation_persistence },
         .sql_relation_boot_submit => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .relation_persistence, .projection = .relation_boot },
         .scope_retirement_manifest => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
-        .scope_retirement_submit => .{ .access = .mutation, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .scope_retirement, .worker = .maintenance, .authority = .schema_validation },
+        .scope_retirement_submit => .{ .wire = .scope_retirement, .access = .mutation, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .scope_retirement, .worker = .maintenance, .authority = .schema_validation },
         .scope_retirement_observation => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .table_retirement_prepare => .{ .access = .read, .grant = .admin, .setting_read = true },
-        .table_retirement_submit => .{ .access = .mutation, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .table_retirement, .worker = .maintenance, .authority = .schema_validation },
-        .table_retirement_receipt => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
+        .table_retirement_submit => .{ .wire = .table_retirement, .access = .mutation, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .table_retirement, .worker = .maintenance, .authority = .schema_validation },
+        .table_retirement_receipt => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .table_retirement_queue => .{ .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
-        .table_retirement_effects => .{ .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
-        .table_retirement_owner_work => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
+        .table_retirement_effects => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .authority = .schema_validation },
+        .table_retirement_owner_work => .{ .read_strategy = .retirement, .access = .read, .grant = .admin, .setting_read = true, .worker = .maintenance, .authority = .schema_validation },
         .fk_generation_publication_begin => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .foreign_key },
         .fk_generation_publication_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .authority = .foreign_key },
         .sql_completion_ready => .{ .access = .read, .grant = .service, .setting_read = true, .retry = .conditional, .decoder = .publication_completion, .authority = .foreign_key },
@@ -190,7 +197,7 @@ pub fn definition(tag: Tag) Policy {
         .relational_index_source_accept => .{ .access = .mutation, .grant = .service, .setting_read = true, .retry = .conditional, .decoder = .relational_index, .projection = .independent, .worker = .index, .authority = .relational_index },
         .relational_index_source_accept_status => .{ .access = .read, .grant = .service, .setting_read = true, .worker = .index, .authority = .relational_index },
         .relational_index_source_complete => .{ .access = .mutation, .grant = .service, .setting_read = true, .retry = .conditional, .decoder = .relational_index, .projection = .independent, .worker = .index, .authority = .relational_index },
-        .query_population_job => .{ .access = .population_job, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .coordinator },
+        .query_population_job => .{ .wire = .population_job, .route = .assigned_worker, .access = .population_job, .grant = .admin, .setting_read = true, .submission = .handler, .retry = .coordinator },
         .query_population_prepare => .{ .access = .read, .grant = .admin, .setting_read = true, .retry = .coordinator },
         .fk_initial_create_prepare => .{ .access = .read, .grant = .service, .setting_read = true, .retry = .conditional, .decoder = .foreign_key, .authority = .foreign_key },
         .constraint_name_prepare => .{ .access = .read, .grant = .admin },
@@ -202,7 +209,7 @@ pub fn definition(tag: Tag) Policy {
         .fk_generation_table_locked => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .foreign_key },
         .fk_initial_create_work => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .foreign_key },
         .fk_initial_parent_decision => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .foreign_key },
-        .fk_initial_retirement_page => .{ .access = .read, .grant = .service },
+        .fk_initial_retirement_page => .{ .wire = .store_bound, .access = .read, .grant = .service },
         .store_root_enroll => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .store_root },
         .managed_table_file => .{ .access = .mutation, .grant = .file, .submission = .file, .retry = .conditional, .projection = .independent, .token = .file_enrollment },
         .advance_managed_table => .{ .access = .mutation, .grant = .admin, .retry = .coordinator },
@@ -212,7 +219,7 @@ pub fn definition(tag: Tag) Policy {
         .managed_cohort_attestation_scope => .{ .access = .read, .grant = .service, .token = .file_enrollment },
         .native_primary_preparation_cut => .{ .access = .read, .grant = .service, .token = .preparation },
         .native_primary_writer_cut => .{ .access = .read, .grant = .service, .token = .preparation },
-        .native_primary_writer_resume_cut => .{ .access = .read, .grant = .service, .token = .preparation },
+        .native_primary_writer_resume_cut => .{ .read_strategy = .writer_resume, .access = .read, .grant = .service, .token = .preparation },
         .native_primary_reclaim_cut => .{ .access = .read, .grant = .service, .token = .primary },
         .native_primary_canceled_restore_reclaim_cut => .{ .access = .read, .grant = .service, .token = .primary },
         .prepare_native_primary_mounts => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .coordinator },
@@ -260,7 +267,7 @@ pub fn definition(tag: Tag) Policy {
         .quepaxa_replacement_candidate => .{ .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
         .quepaxa_successor_plan => .{ .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
         .record_quepaxa_successor_readiness => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
-        .quepaxa_successor_ready_cut => .{ .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
+        .quepaxa_successor_ready_cut => .{ .read_strategy = .successor_ready, .access = .read, .grant = .admin, .protocol = .voter_reconfiguration },
         .activate_quepaxa_successor => .{ .access = .mutation, .grant = .admin, .protocol = .voter_reconfiguration },
         .fk_initial_retirement_signed_page => .{ .access = .read, .grant = .service },
         .fk_initial_retirement_ack => .{ .access = .mutation, .grant = .service, .retry = .conditional },
@@ -277,7 +284,7 @@ pub fn definition(tag: Tag) Policy {
         .sql_prepared_read => .{ .access = .read, .grant = .admin },
         .transaction_session_read => .{ .access = .read, .grant = .admin, .protocol = .replicated_session_journal },
         .transaction_session_compare => .{ .access = .mutation, .grant = .admin, .submission = .handler, .protocol = .replicated_session_journal, .projection = .independent },
-        .sql_lock_read => .{ .access = .read, .grant = .admin, .retry = .contended, .decoder = .sql_lock, .worker = .maintenance, .authority = .lock_discovery },
+        .sql_lock_read => .{ .read_strategy = .lock, .access = .read, .grant = .admin, .retry = .contended, .decoder = .sql_lock, .worker = .maintenance, .authority = .lock_discovery },
         .sql_lock_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .contended, .decoder = .sql_lock, .projection = .independent, .worker = .maintenance },
         .sql_lock_outcome => .{ .access = .read, .grant = .admin },
         .sql_prepared_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
@@ -291,7 +298,7 @@ pub fn definition(tag: Tag) Policy {
         .sql_collation_snapshot => .{ .access = .read, .grant = .admin },
         .sql_type_snapshot => .{ .access = .read, .grant = .admin },
         .sql_type_bindings => .{ .access = .read, .grant = .admin },
-        .sql_type_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
+        .sql_type_mutate => .{ .pre_admission = .not_applied, .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .sql_type_outcome => .{ .access = .read, .grant = .admin },
         .sql_cast_snapshot => .{ .access = .read, .grant = .admin, .snapshot_capability = true },
         .sql_cast_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
@@ -316,7 +323,7 @@ pub fn definition(tag: Tag) Policy {
         .sql_column_sequence_handoffs => .{ .access = .read, .grant = .admin },
         .sql_sequence_prepare => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_snapshot => .{ .access = .read, .grant = .admin, .authority = .sequence_retirement },
-        .sql_sequence_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
+        .sql_sequence_mutate => .{ .pre_admission = .not_applied, .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_outcome => .{ .access = .read, .grant = .admin },
         .sql_sequence_counter_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent },
         .sql_sequence_counter_outcome => .{ .access = .read, .grant = .admin },
@@ -328,7 +335,7 @@ pub fn definition(tag: Tag) Policy {
         .native_memory_create => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .memory },
         .mutate => .{ .access = .mutation, .grant = .mutation, .submission = .handler, .retry = .conditional, .decoder = .catalog_definition },
         .table_status => .{ .access = .read, .grant = .service },
-        .write_validation => .{ .access = .read, .grant = .service },
+        .write_validation => .{ .read_strategy = .write_validation, .access = .read, .grant = .service },
         .write_validation_revision => .{ .access = .read, .grant = .service },
         .resolver_catalog_read => .{ .access = .read, .grant = .service },
         .lake_source_owner_read => .{ .access = .read, .grant = .service, .setting_read = true },
@@ -338,7 +345,7 @@ pub fn definition(tag: Tag) Policy {
         .schema_validation_prepare => .{ .access = .read, .grant = .admin, .authority = .schema_validation },
         .schema_validation_receipt_read => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation },
         .schema_validation_status => .{ .access = .read, .grant = .admin, .authority = .schema_validation },
-        .schema_validation_submit => .{ .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
+        .schema_validation_submit => .{ .wire = .schema_validation, .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
         .sql_graph_preparation_read => .{ .access = .read, .grant = .admin, .setting_read = true },
         .sql_graph_preparation_admit => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
         .sql_graph_preparation_outcome => .{ .access = .read, .grant = .admin, .setting_read = true },
@@ -346,6 +353,56 @@ pub fn definition(tag: Tag) Policy {
         .managed_raft_bootstrap_ticket => .{ .access = .read, .grant = .service, .token = .file_enrollment },
         .native_memory_drop => .{ .access = .native_drop, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .memory },
     };
+}
+
+/// Read-only population observations retain the ordinary JSON envelope.
+/// Only mutations travel on the dedicated endpoint with its own byte limit.
+pub fn wireFor(call: Call) Wire {
+    const wire = call.policy().wire;
+    if (wire == .population_job and !call.isMutation()) return .catalog;
+    return wire;
+}
+
+/// Make one short pass over peers for a retirement coordinator that performs
+/// several reads under one deadline. Later passes may use the full RPC budget.
+pub fn shortReadProbe(call: Call) bool {
+    return switch (call.policy().read_strategy) {
+        .retirement => true,
+        .relation_boot => blk: {
+            const query = call.sql_relation_boot_read;
+            break :blk query.temporary_retirement != null or query.binding_table != null or query.temporary_namespaces != null;
+        },
+        .lock => call.sql_lock_read.abandoned_private != null,
+        else => false,
+    };
+}
+
+pub const ReadDisposition = enum { ordinary, unsupported_peer, propagate, snapshot_unavailable };
+
+/// A missing optional selector is distinct from losing a peer. A caller
+/// with a snapshot floor can never fall back to a weaker observation.
+pub fn readFailure(call: Call, err: anyerror, require_snapshot: bool) ReadDisposition {
+    const incompatible = err == error.UnsupportedOperation or err == error.TableTopologyProtocolUpgradeRequired;
+    if (require_snapshot and call.requiresSqlSnapshotCapability() and incompatible) return .snapshot_unavailable;
+    switch (call.policy().read_strategy) {
+        .lock => if (incompatible and call.sql_lock_read.retired_connection != null) return .propagate,
+        .successor_ready => if (err == error.TableTopologyProtocolUpgradeRequired and call.quepaxa_successor_ready_cut.check_activation_decoder) return .propagate,
+        .writer_resume => switch (err) {
+            error.UnsupportedOperation => return .unsupported_peer,
+            error.Forbidden => return .propagate,
+            else => {},
+        },
+        else => {},
+    }
+    return .ordinary;
+}
+
+/// Use this only after the transport has proved rejection or non-delivery.
+/// Neither timeouts nor ambiguous acknowledgements grant retry authority.
+pub fn routedMutationError(call: Call, err: anyerror) anyerror {
+    if (call.policy().pre_admission == .not_applied and (err == error.ConcurrencyUnavailable or err == error.NotLeader))
+        return error.MetadataMutationNotApplied;
+    return err;
 }
 
 pub fn authorityFor(call: Call) Authority {
@@ -373,6 +430,18 @@ pub fn serviceToken(call: Call) ServiceToken {
 /// A service signing a request on behalf of an in-process caller must
 /// validate the narrower delegation before sending the privileged call.
 pub fn authorizeDelegation(call: Call, context: Context) !void {
+    switch (call) {
+        .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
+        .native_memory_create, .native_memory_drop => {
+            if (!context.setting_admin) return error.Forbidden;
+            try call.validateNativeMemoryMutation(context.native_service);
+        },
+        .mutate => |request| {
+            if (request.mutation.native_service != null) return error.Forbidden;
+            if (request.mutation.action == .comment and !context.setting_admin) return error.Forbidden;
+        },
+        else => {},
+    }
     switch (authorityFor(call)) {
         .none => {},
         .schema_validation => if (!context.schema_validation_authority) return error.Forbidden,
@@ -467,6 +536,17 @@ test "every catalog operation declares its authority, execution and retry bounda
             try std.testing.expectEqual(.application, contract.protocol);
         }
         if (contract.mutation_identity) try std.testing.expectEqual(.mutation, contract.access);
+        if (contract.read_strategy != .ordinary) try std.testing.expectEqual(.read, contract.access);
+        if (contract.pre_admission == .not_applied) try std.testing.expectEqual(.mutation, contract.access);
+        if (contract.route == .assigned_worker) try std.testing.expectEqual(.coordinator, contract.retry);
+        switch (contract.wire) {
+            .catalog => {},
+            .population_job => try std.testing.expectEqual(Tag.query_population_job, tag),
+            .schema_validation => try std.testing.expectEqual(Tag.schema_validation_submit, tag),
+            .table_retirement => try std.testing.expectEqual(Tag.table_retirement_submit, tag),
+            .scope_retirement => try std.testing.expectEqual(Tag.scope_retirement_submit, tag),
+            .store_bound => try std.testing.expectEqual(Tag.fk_initial_retirement_page, tag),
+        }
         if (contract.worker != .none) try std.testing.expectEqual(.application, contract.protocol);
         if (contract.assigned_publication) {
             try std.testing.expectEqual(.publication, contract.worker);
@@ -502,4 +582,25 @@ test "catalog delegation binds only the authority of the verified command" {
     try std.testing.expectEqual(ServiceToken.preparation, mount.serviceToken());
     const receipt: Call = .{ .sql_catalog_outcome = undefined };
     try std.testing.expectEqual(.linearizable_receipt, receipt.policy().consistency);
+}
+
+test "catalog routing preserves admission certainty and capability floors" {
+    const call: Call = .{ .sql_sequence_mutate = undefined };
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader));
+    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable));
+    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expectEqual(error.DeadlineExceeded, call.routedMutationError(error.DeadlineExceeded));
+    const ordinary: Call = .{ .shuffle_join_lease_remove = 5 };
+    try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader));
+    const raw: Call = .{ .schema_validation_submit = "" };
+    try std.testing.expectEqual(.schema_validation, raw.wire());
+    const resume_call: Call = .{ .native_primary_writer_resume_cut = undefined };
+    try std.testing.expectEqual(.unsupported_peer, resume_call.readFailure(error.UnsupportedOperation, false));
+    try std.testing.expectEqual(.propagate, resume_call.readFailure(error.Forbidden, false));
+    const snapshot: Call = .{ .sql_cast_snapshot = undefined };
+    try std.testing.expectEqual(.snapshot_unavailable, snapshot.readFailure(error.UnsupportedOperation, true));
+    try std.testing.expectEqual(.ordinary, snapshot.readFailure(error.UnsupportedOperation, false));
+    const receipt: Call = .{ .table_retirement_receipt = undefined };
+    try std.testing.expect(receipt.shortReadProbe());
+    try std.testing.expect(!snapshot.shortReadProbe());
 }

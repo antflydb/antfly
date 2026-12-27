@@ -145,8 +145,7 @@ pub const MetadataServer = struct {
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
-    managed_enrollment: catalog_maintenance.Scheduled(.provisioning) = .{},
-    sql_maintenance: catalog_maintenance.Scheduled(.sql) = .{},
+    maintenance: catalog_maintenance.Background(catalog_maintenance.Host(service.MetadataHttpService)) = .{},
     publication_scheduler: publication.Scheduler = .{},
     index_supervisor_owner_id: u64 = 0,
     index_supervisor_stop: std.atomic.Value(bool) = .init(false),
@@ -660,20 +659,11 @@ pub const MetadataServer = struct {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         const runtime = try self.svc.ensureBackendRuntime();
         const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
-        var next_maintenance_ns: u64 = 0;
         var poller: restore_dispatch.Poller = .{};
         while (!self.restore_supervisor_stop.load(.acquire)) {
             const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
             const now = @import("antfly_platform").time.monotonicNs();
-            if (now >= next_maintenance_ns) {
-                next_maintenance_ns = now +| 500 * std.time.ns_per_ms;
-                inline for ([_]catalog_maintenance.Lane{ .provisioning, .sql }) |lane| {
-                    self.scheduleCatalogMaintenance(lane, runtime.durable_jobs) catch |err| {
-                        if (!self.restore_supervisor_stop.load(.acquire) and !metadata_authority.isRetryableError(err))
-                            std.log.warn("catalog maintenance scheduling deferred lane={s} err={s}", .{ @tagName(lane), @errorName(err) });
-                    };
-                }
-            }
+            self.maintenance.tick(self.catalogMaintenanceHost(), runtime.durable_jobs, self.restore_supervisor_owner_id, now);
             if (self.owned_admin_mux) |mux| {
                 poller.tick(mux.public_api, &self.restore_supervisor_stop, MetadataAdminMux.ensureRestoreLeadershipIfLocalLeader, .{mux});
             } else if (self.owned_public_http_server) |api| {
@@ -706,40 +696,6 @@ pub const MetadataServer = struct {
             .transport = self.managedEnrollmentEnabled(),
             .stop = &self.restore_supervisor_stop,
         };
-    }
-
-    fn maintenanceQueue(self: *MetadataServer, comptime lane: catalog_maintenance.Lane) *catalog_maintenance.Scheduled(lane) {
-        return switch (lane) {
-            .provisioning => &self.managed_enrollment,
-            .sql => &self.sql_maintenance,
-            .control => @compileError("control jobs run on the catalog control loop"),
-        };
-    }
-
-    fn scheduleCatalogMaintenance(self: *MetadataServer, comptime lane: catalog_maintenance.Lane, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane) !void {
-        const host = self.catalogMaintenanceHost();
-        if (lane == .provisioning and !host.transport) return;
-        const queue = self.maintenanceQueue(lane);
-        if (!try queue.reserve(host)) return;
-        errdefer queue.finish();
-        const Job = struct {
-            fn run(ptr: *anyopaque) !void {
-                const server: *MetadataServer = @ptrCast(@alignCast(ptr));
-                server.maintenanceQueue(lane).run(server.catalogMaintenanceHost());
-            }
-
-            fn finish(ptr: *anyopaque) void {
-                const server: *MetadataServer = @ptrCast(@alignCast(ptr));
-                server.maintenanceQueue(lane).finish();
-            }
-        };
-        try jobs.submit(.{
-            .owner_id = self.restore_supervisor_owner_id,
-            .class = .maintenance,
-            .ptr = self,
-            .run = Job.run,
-            .deinit = Job.finish,
-        });
     }
 
     fn restoreSupervisorDeinit(_: *anyopaque) void {}

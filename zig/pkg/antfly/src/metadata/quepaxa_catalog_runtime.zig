@@ -368,8 +368,6 @@ pub fn Server(comptime voters: usize) type {
             var last_resolver_error: ?anyerror = null;
             var next_fk_activation_ns: u64 = 0;
             var last_fk_activation_error: ?anyerror = null;
-            var sql: maintenance.Cycle(.sql) = .{};
-            const host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
             var last_source_error: ?anyerror = null;
             var source_after: u96 = 0;
             var next_source_ns: u64 = 0;
@@ -454,7 +452,6 @@ pub fn Server(comptime voters: usize) type {
                             last_schema_error = err;
                         },
                     }
-                    sql.run(host, token);
                 } else if (assignment) |previous| {
                     std.log.info("QuePaxa metadata work suspended generation={d}", .{previous.generation});
                     assignment = null;
@@ -463,17 +460,15 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
-        pub fn runCatalogMaintenance(self: *Self, io: std.Io) void {
+        pub fn runCatalogMaintenance(self: *Self, io: std.Io, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane, owner_id: u64) void {
             const host = catalog_http.maintenanceHost(&self.host.voter.catalog, &self.stopping);
             var control: maintenance.Control = .{};
-            var provision: maintenance.Scheduled(.provisioning) = .{};
+            var background: maintenance.Background(@TypeOf(host)) = .{};
+            defer jobs.closeOwner(owner_id);
             while (!self.stopping.load(.acquire)) {
-                io.sleep(.fromSeconds(1), .awake) catch return;
+                background.tick(host, jobs, owner_id, time.monotonicNs());
                 control.tick(host);
-                if (!host.transport) continue;
-                if (!(provision.reserve(host) catch continue)) continue;
-                defer provision.finish();
-                provision.run(host);
+                io.sleep(.fromMilliseconds(500), .awake) catch return;
             }
         }
 

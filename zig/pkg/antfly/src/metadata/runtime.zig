@@ -1800,10 +1800,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const admin_uri = try server.baseUri(alloc);
     defer alloc.free(admin_uri);
     std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-    return runCatalog(server, io, supervisor, signals, options, cdc_payload.store, lake_resolver);
+    return runCatalog(server, io, supervisor, signals, options, restore.backend_runtime.ptr(), cdc_payload.store, lake_resolver);
 }
 
-fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, cdc_payload: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) !void {
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions, backend: *backend_runtime_mod.BackendRuntime, cdc_payload: ?@import("../api/source_payload_retention.zig").Store, lake_resolver: ?@import("quepaxa_replication_source_worker.zig").LakeResolver) !void {
     const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
@@ -1828,7 +1828,11 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
             try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
-            try workers.concurrent(io, Runtime.runCatalogMaintenance, .{ server, io });
+            const maintenance_owner = try backend.allocOwnerId();
+            workers.concurrent(io, Runtime.runCatalogMaintenance, .{ server, io, backend.durable_jobs, maintenance_owner }) catch |err| {
+                backend.durable_jobs.closeOwner(maintenance_owner);
+                return err;
+            };
             try workers.concurrent(io, Runtime.runCatalogPublication, .{ server, io, options.api.resource_manager });
             try workers.concurrent(io, Runtime.runLogicalPublication, .{ server, io });
             if (cdc_payload != null or lake_resolver != null)

@@ -377,6 +377,64 @@ pub fn Scheduled(comptime lane: Lane) type {
     };
 }
 
+/// Both hosted engines use the backend job lane for work that can block
+/// on remote storage or SQL recovery. Control, ownership renewal and restore
+/// dispatch never execute a provisioning sweep inline. The host closes the
+/// job owner before destroying these stable callback addresses.
+pub fn Background(comptime Driver: type) type {
+    return struct {
+        const Self = @This();
+        const interval_ns = 500 * std.time.ns_per_ms;
+
+        next_ns: u64 = 0,
+        sql: Queue(.sql) = .{},
+        provisioning: Queue(.provisioning) = .{},
+
+        fn Queue(comptime lane: Lane) type {
+            return struct {
+                driver: Driver = undefined,
+                scheduled: Scheduled(lane) = .{},
+
+                fn submit(self: *@This(), driver: Driver, jobs: anytype, owner_id: u64) !void {
+                    if (lane == .provisioning and !driver.transport) return;
+                    if (!try self.scheduled.reserve(driver)) return;
+                    errdefer self.scheduled.finish();
+                    self.driver = driver;
+                    try jobs.submit(.{
+                        .owner_id = owner_id,
+                        .class = .maintenance,
+                        .ptr = self,
+                        .run = run,
+                        .deinit = release,
+                    });
+                }
+
+                fn run(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.scheduled.run(self.driver);
+                }
+
+                fn release(ptr: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.scheduled.finish();
+                }
+            };
+        }
+
+        pub fn tick(self: *Self, driver: Driver, jobs: anytype, owner_id: u64, now_ns: u64) void {
+            if (now_ns < self.next_ns) return;
+            self.next_ns = now_ns +| interval_ns;
+            inline for (@typeInfo(Lane).@"enum".field_names) |name| {
+                if (comptime @field(Lane, name) == .control) continue;
+                @field(self, name).submit(driver, jobs, owner_id) catch |err| {
+                    if (err != error.Canceled and err != error.Cancelled and !@import("authority.zig").isRetryableError(err))
+                        std.log.warn("catalog maintenance scheduling deferred lane={s} err={s}", .{ name, @errorName(err) });
+                };
+            }
+        }
+    };
+}
+
 /// Local session leases can be renewed without catalog ownership. Once
 /// fenced dispatch is ready, schedule the owner-only work as well.
 pub fn scheduleSessions(api: anytype) void {
@@ -421,6 +479,34 @@ test "catalog maintenance schedules every applicable workflow under its initial 
             try std.testing.expect(!try task.reserve(self));
             task.run(self);
             task.finish();
+        }
+    };
+
+    const Jobs = struct {
+        const Job = @import("antfly_local_sources").storage_background_runtime.Job;
+        pending: [2]?Job = .{ null, null },
+        submissions: usize = 0,
+        refuse: bool = false,
+
+        pub fn submit(self: *@This(), job: Job) !void {
+            if (self.refuse) return error.Canceled;
+            for (&self.pending) |*entry| if (entry.* == null) {
+                self.submissions += 1;
+                entry.* = job;
+                return;
+            };
+            return error.TestUnexpectedResult;
+        }
+
+        fn drain(self: *@This(), run: bool) !void {
+            for (&self.pending) |*entry| {
+                const job = entry.* orelse return error.TestUnexpectedResult;
+                entry.* = null;
+                defer job.deinit(job.ptr);
+                try std.testing.expectEqual(@as(u64, 9), job.owner_id);
+                try std.testing.expectEqual(.maintenance, job.class);
+                if (run) try job.execute();
+            }
         }
     };
 
@@ -473,5 +559,30 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         task.run(&fixture);
         task.finish();
         try std.testing.expectEqual(@as(u8, 1), fixture.calls[@backingInt(Workflow.managed_enrollment)]);
+
+        var jobs: Jobs = .{ .refuse = true };
+        var tasks: Background(*Fixture) = .{};
+        fixture.calls = @splat(0);
+        fixture.transient = false;
+        tasks.tick(&fixture, &jobs, 9, 0);
+        try std.testing.expect(!tasks.provisioning.scheduled.busy.load(.acquire));
+        try std.testing.expect(!tasks.sql.scheduled.busy.load(.acquire));
+        jobs.refuse = false;
+        tasks.tick(&fixture, &jobs, 9, std.time.ns_per_s);
+        tasks.tick(&fixture, &jobs, 9, 2 * std.time.ns_per_s);
+        try std.testing.expectEqual(@as(usize, 2), jobs.submissions);
+        fixture.current.generation += 2;
+        try jobs.drain(true);
+        for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 0), n);
+        tasks.tick(&fixture, &jobs, 9, 3 * std.time.ns_per_s);
+        try jobs.drain(false);
+        try std.testing.expect(!tasks.provisioning.scheduled.busy.load(.acquire));
+        try std.testing.expect(!tasks.sql.scheduled.busy.load(.acquire));
+        tasks.tick(&fixture, &jobs, 9, 4 * std.time.ns_per_s);
+        try jobs.drain(true);
+        inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
+            const job = @field(Workflow, name);
+            try std.testing.expectEqual(@as(u8, if (job.policy().lane == .control) 0 else 1), fixture.calls[i]);
+        }
     }
 }
