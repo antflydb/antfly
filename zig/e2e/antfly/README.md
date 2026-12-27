@@ -726,6 +726,24 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
+To check prepared statements across managed SQL failover on encrypted
+APFS or LUKS2 storage, run the three Raft cases together.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus encrypted-managed-sql --binary zig/zig-out/bin/antfly \
+  > zig/zig-out/managed-sql.json
+```
+
+The two column cases replace protected values, restart the data voters
+and revoke the shared or separate decrypt roles on the existing session.
+The range case adds 256 rows per input to a sparse join, stops the leader
+and checks protected and public results after revocation. The drill checks
+that the spill directory is empty and scans the cluster files for value
+markers. The JSON report records the server digest and each case's
+ordered checks and elapsed time under `managed_sql_grants`. Elapsed time
+includes setup and recovery and should only be used to diagnose the drill.
+
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
 

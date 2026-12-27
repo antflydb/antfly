@@ -2727,10 +2727,9 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                 assert cluster.primary_keyrings.stat().st_dev == device
                 if strict_pq or rotation:
                     assert cluster.snapshot_keyrings.stat().st_dev == device
-                if strict_pq or rotation or child_proof:
-                    record_volume_evidence(request)
                 if wide_join:
                     assert spill_root.stat().st_dev == tmp_path.stat().st_dev
+                record_volume_evidence(request)
             yield cluster
         finally:
             report = getattr(request.node, "rep_call", None)
@@ -6943,11 +6942,19 @@ def test_live_replica_rotation_waits_for_quorum(
         )
 
 
+def _managed_sql_check(record_property, check):
+    if (
+        os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
+        and os.environ.get("ANTFLY_MANAGED_WIDE_JOIN") == "1"
+    ):
+        record_property("managed_sql_grant", check)
+
+
 @pytest.mark.parametrize(
     "independent_roles", [False, True], ids=["shared-role", "separate-roles"]
 )
 def test_clustered_relational_column_replacement(
-    managed_enrollment_cluster, independent_roles
+    managed_enrollment_cluster, independent_roles, record_property
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -7352,6 +7359,9 @@ def test_clustered_relational_column_replacement(
             ).fetchall() == [(notes_marker,)]
 
         check_projection(attachment)
+        _managed_sql_check(
+            record_property, "separate-roles" if independent_roles else "shared-role"
+        )
         # Give the reader both roles. Only the signed mask should limit
         # which protected bytes leave the owner, before SQL sees the row.
         for mask, name, value in (
@@ -7433,6 +7443,34 @@ def test_clustered_relational_column_replacement(
         cold_decision = sql("observe", ticket)
         assert cold_decision.status_code == 200, cold_decision.text
         assert cold_decision.json()["managed_write"] == decision.json()["managed_write"]
+        _managed_sql_check(record_property, "cold-reopen")
+
+        # Leave the prepared statements on the original connection. Even an
+        # empty attachment requires its grant after the owner has reopened.
+        with connect(admin) as control:
+            control.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(readback, (row_key,), prepare=True)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(
+                "SELECT attachment FROM column_records WHERE _id = %s",
+                (row_key,),
+                prepare=True,
+            )
+        notes_query = "SELECT notes FROM column_records WHERE _id = %s"
+        if independent_roles:
+            assert reads.execute(notes_query, (row_key,), prepare=True).fetchall() == [
+                (notes_marker,)
+            ]
+            with connect(admin) as control:
+                control.execute(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            reads.execute(notes_query, (row_key,), prepare=True)
+        _managed_sql_check(record_property, "decrypt-revoked")
+        assert reads.execute(public_filter, (row_key, 2), prepare=True).fetchall() == [
+            (2,)
+        ]
+        _managed_sql_check(record_property, "public-retained")
 
     for node in range(4, 7):
         path = cluster.root / f"data-{node}-replicas"
@@ -7628,7 +7666,7 @@ def test_managed_update_ticket_recovery(statement, params, tag, outcome):
 
 
 def test_clustered_managed_relational_range_reads(
-    managed_enrollment_cluster, monkeypatch
+    managed_enrollment_cluster, monkeypatch, record_property
 ):
     from cryptography.hazmat.primitives.asymmetric import rsa
     from test_pgcrypto import _postgres_reference, _recipient_packets
@@ -10199,6 +10237,8 @@ def test_clustered_managed_relational_range_reads(
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     wide_conditional()
                 assert not list(spill_root.iterdir())
+                shape = "dense" if dense_join else "sparse"
+                _managed_sql_check(record_property, f"wide-{shape}-{load_rows}")
 
             load_marker = payload[:33]
             time.sleep(max(0, 32 - (time.monotonic() - abandoned_at)))
@@ -10296,6 +10336,7 @@ def test_clustered_managed_relational_range_reads(
             assert sorted(wide_groups()) == expected_groups
             assert wide_partition() == expected_partition
             assert wide_conditional() == expected_conditional
+            _managed_sql_check(record_property, "leader-failover")
         change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
         check_bare_denied()
         assert label_pairs() == expected_pairs
@@ -10390,7 +10431,9 @@ def test_clustered_managed_relational_range_reads(
             joined_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
+        _managed_sql_check(record_property, "decrypt-revoked")
         assert public_rows() == [("z-upper", 5)]
+        _managed_sql_check(record_property, "public-retained")
 
     markers = (
         label_marker,
@@ -10407,6 +10450,7 @@ def test_clustered_managed_relational_range_reads(
     encoded_markers = markers + tuple(base64.b64encode(notes) for notes in markers)
     if wide_join:
         assert_no_cleartext(cluster.root, encoded_markers)
+        _managed_sql_check(record_property, "spill-clean")
     else:
         for node in range(4, 7):
             assert_no_cleartext(cluster.root / f"data-{node}-replicas", encoded_markers)

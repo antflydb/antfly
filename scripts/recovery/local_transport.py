@@ -36,6 +36,29 @@ E2E = ROOT / "zig/e2e/antfly"
 EMBEDDED = ROOT / "py/packages/embedded/tests"
 OUT = ROOT / "zig/zig-out"
 
+MANAGED_COLUMN_CASE = "test_clustered_relational_column_replacement"
+MANAGED_COLUMN_ROLES = ("shared-role", "separate-roles")
+MANAGED_RANGE_CASE = "test_clustered_managed_relational_range_reads"
+MANAGED_SQL_ROWS = 256
+MANAGED_SQL_CHECKS = {
+    **{
+        f"{MANAGED_COLUMN_CASE}[{role}]": [
+            role,
+            "cold-reopen",
+            "decrypt-revoked",
+            "public-retained",
+        ]
+        for role in MANAGED_COLUMN_ROLES
+    },
+    MANAGED_RANGE_CASE: [
+        f"wide-sparse-{MANAGED_SQL_ROWS}",
+        "leader-failover",
+        "decrypt-revoked",
+        "public-retained",
+        "spill-clean",
+    ],
+}
+
 
 # Select individual enrollment cases so the checkpoint drill does not
 # also run unrelated SQL and upgrade scenarios.
@@ -47,10 +70,7 @@ def managed_cases(*variants, columns=False):
         for case in variants
     }
     if columns:
-        tests["test_clustered_relational_column_replacement"] = (
-            "shared-role",
-            "separate-roles",
-        )
+        tests[MANAGED_COLUMN_CASE] = MANAGED_COLUMN_ROLES
     return {"test_managed_enrollment": tests}
 
 
@@ -100,6 +120,7 @@ DISCONNECT_CASES = {
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
 ROTATION_FOCUS = "encrypted-managed-rotation"
+MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
@@ -153,6 +174,7 @@ VOLUME_FOCUSES = (
     DERIVED_FOCUS,
     STANDBY_FOCUS,
     ROTATION_FOCUS,
+    MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
     SESSION_FOCUS,
@@ -412,6 +434,12 @@ FOCUSED = {
         "test_managed_enrollment": {
             "test_live_replica_rotation_waits_for_quorum": (None,),
         }
+    },
+    MANAGED_SQL_FOCUS: {
+        "test_managed_enrollment": {
+            MANAGED_COLUMN_CASE: MANAGED_COLUMN_ROLES,
+            MANAGED_RANGE_CASE: (None,),
+        },
     },
     SESSION_FOCUS: {"test_backup_restore": SESSION_CASES},
     CONTINUITY_FOCUS: {
@@ -1250,6 +1278,22 @@ def remote_document_grants(case, backend):
     return observations
 
 
+def managed_sql_grants(case, unmatched):
+    test = case.get("name")
+    properties = case.findall("./properties/property[@name='managed_sql_grant']")
+    checks = [prop.get("value") for prop in properties]
+    if checks != MANAGED_SQL_CHECKS.get(test):
+        raise ValueError(f"missing or invalid managed SQL grant evidence: {test}")
+    unmatched.difference_update(properties)
+    try:
+        elapsed = float(case.get("time", "nan"))
+    except ValueError as exc:
+        raise ValueError(f"invalid managed SQL elapsed time: {test}") from exc
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise ValueError(f"invalid managed SQL elapsed time: {test}")
+    return {"checks": checks, "elapsed_seconds": elapsed}
+
+
 def managed_rotation_progress(receipts):
     """Reconcile the three local Raft captures with the cold-roster write."""
     message = "invalid local managed rotation evidence"
@@ -1305,6 +1349,7 @@ def verify_results(path, matrix, *, require_volume=False):
         FOCUSED[INDEX_UPGRADE_FOCUS],
         FOCUSED[DERIVED_FOCUS],
         FOCUSED[ROTATION_FOCUS],
+        FOCUSED[MANAGED_SQL_FOCUS],
         FOCUSED[REPLICA_FOCUS],
         FOCUSED[SESSION_FOCUS],
         FOCUSED[CONTINUITY_FOCUS],
@@ -1316,7 +1361,15 @@ def verify_results(path, matrix, *, require_volume=False):
         marker = checkpoint_marker
     seen = set()
     timings = {}
-    for case in ET.parse(path).iter("testcase"):
+    report = ET.parse(path)
+    # The ordinary managed-grants run shares the column selectors. Consume
+    # evidence only from the three mounted SQL cases, never at suite scope.
+    unmatched_sql = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("managed_sql_grant")
+    }
+    for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
             raise ValueError(f"unexpected or repeated test: {name}")
@@ -1386,6 +1439,10 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") == "local_managed_rotation"
         ]
+        if matrix == FOCUSED[MANAGED_SQL_FOCUS]:
+            timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
+                case, unmatched_sql
+            )
         if matrix == FOCUSED[ROTATION_FOCUS]:
             timings["local_managed_rotation"] = managed_rotation_progress(managed)
         elif managed:
@@ -1463,6 +1520,8 @@ def verify_results(path, matrix, *, require_volume=False):
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
+    if unmatched_sql:
+        raise ValueError("misplaced managed SQL grant evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings
@@ -1656,6 +1715,11 @@ def qualify_focused(
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus == MANAGED_SQL_FOCUS:
+        env.update(
+            ANTFLY_MANAGED_WIDE_JOIN="1",
+            ANTFLY_MANAGED_RANGE_LOAD_ROWS=str(MANAGED_SQL_ROWS),
+        )
     if focus in VOLUME_FOCUSES:
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}

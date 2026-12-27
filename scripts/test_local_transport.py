@@ -33,6 +33,25 @@ TIMINGS = {
     "aes_restore_to_verified_read_seconds": 6.25,
     "detached_restart_to_verified_reads_seconds": 10.4,
 }
+MANAGED_SQL_GRANTS = {
+    **{
+        f"test_managed_enrollment.py::test_clustered_relational_column_replacement[{role}]": [
+            role,
+            "cold-reopen",
+            "decrypt-revoked",
+            "public-retained",
+        ]
+        for role in ("shared-role", "separate-roles")
+    },
+    "test_managed_enrollment.py::test_clustered_managed_relational_range_reads": [
+        "wide-sparse-256",
+        "leader-failover",
+        "decrypt-revoked",
+        "public-retained",
+        "spill-clean",
+    ],
+}
+MANAGED_SQL_TIMES = {name: 12.375 + i for i, name in enumerate(MANAGED_SQL_GRANTS)}
 REMOTE_DOCUMENT_STATUS = {
     "present": 200,
     "hidden": 404,
@@ -139,6 +158,15 @@ def results(path, names, *, volume=False):
                 name=marker,
                 value=local.volume_profile(),
             )
+        if volume and name in MANAGED_SQL_GRANTS:
+            case.set("time", str(MANAGED_SQL_TIMES[name]))
+            for value in MANAGED_SQL_GRANTS[name]:
+                ET.SubElement(
+                    case.find("properties"),
+                    "property",
+                    name="managed_sql_grant",
+                    value=value,
+                )
         if volume and name in local.expected_cases(
             local.FOCUSED[local.PEER_DISK_FOCUS]
         ):
@@ -442,6 +470,16 @@ def test_checkpoint_replacement_inventory_matches_pytest_collection():
     for focus in ("managed-checkpoints", "managed-encrypted-checkpoints"):
         matrix = {module: local.FOCUSED[focus][module]}
         assert cases == sorted(local.expected_cases(matrix))
+
+
+def test_managed_sql_inventory_matches_pytest_collection():
+    cases = collected_cases(
+        "test_managed_enrollment.py",
+        "-k",
+        "test_clustered_relational_column_replacement or test_clustered_managed_relational_range_reads",
+    )
+    matrix = local.FOCUSED[local.MANAGED_SQL_FOCUS]
+    assert cases == sorted(local.expected_cases(matrix)) == sorted(MANAGED_SQL_GRANTS)
 
 
 def test_remote_document_inventory_matches_pytest_collection():
@@ -751,6 +789,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
+        ("encrypted-managed-sql", 3, {"antfly"}),
         ("encrypted-standby-recovery", 4, {"antfly"}),
         ("managed-encrypted-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
     ],
@@ -766,6 +805,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD",
         "ANTFLY_TLS_CA_FILE",
         "ANTFLY_TLS_KEY_EXCHANGE",
+        "ANTFLY_PRE_RELATIONAL_COLUMNS_BIN",
+        "ANTFLY_PG_BIN",
+        "ANTFLY_SQL_SPILL_DIR",
+        "ANTFLY_MANAGED_JOIN_SAMPLES",
+        "ANTFLY_MANAGED_JOIN_DENSE",
+        "ANTFLY_MANAGED_RANGE_PAUSE_SECONDS",
     }
     for key in owner_settings:
         monkeypatch.setenv(key, "ambient")
@@ -776,6 +821,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     monkeypatch.setenv("AWS_PROFILE", "ambient")
     monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
     monkeypatch.setenv("ANTFLY_MANAGED_RAFT_TEST_BIN", "ambient")
+    monkeypatch.setenv("ANTFLY_MANAGED_WIDE_JOIN", "ambient")
+    monkeypatch.setenv("ANTFLY_MANAGED_RANGE_LOAD_ROWS", "ambient")
     matrix = local.FOCUSED[focus]
     expected = local.expected_cases(matrix)
     assert len(expected) == count
@@ -789,6 +836,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     def run(command, *, cwd, env, **kwargs):
         assert cwd == local.E2E
         assert owner_settings.isdisjoint(env)
+        sql = focus == local.MANAGED_SQL_FOCUS
+        assert env.get("ANTFLY_MANAGED_WIDE_JOIN") == ("1" if sql else None)
+        assert env.get("ANTFLY_MANAGED_RANGE_LOAD_ROWS") == ("256" if sql else None)
         if focus == "managed-snapshot-tls":
             assert env["ANTFLY_MANAGED_RAFT_TEST_BIN"] == str(tools[0])
             assert "ANTFLY_BIN" not in env and "ANTFLY_BINARY" not in env
@@ -854,6 +904,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.PEER_DISK_FOCUS,
             local.DERIVED_FOCUS,
             local.ROTATION_FOCUS,
+            local.MANAGED_SQL_FOCUS,
             local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
@@ -905,6 +956,13 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.MANAGED_SQL_FOCUS:
+        assert report["managed_sql_grants"] == {
+            name: dict(checks=steps, elapsed_seconds=MANAGED_SQL_TIMES[name])
+            for name, steps in MANAGED_SQL_GRANTS.items()
+        }
+    else:
+        assert "managed_sql_grants" not in report
     if focus == local.ROTATION_FOCUS:
         assert report["local_managed_rotation"] == {
             "group": 17,
@@ -1094,6 +1152,7 @@ def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
     [
         ("managed-snapshot-tls", "managed-raft-recovery-tests"),
         ("managed-checkpoints", "antfly"),
+        ("encrypted-managed-sql", "antfly"),
     ],
 )
 def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
@@ -1140,6 +1199,83 @@ def test_managed_rotation_requires_one_recovered_roster(tmp_path, replacement):
         props[1].set("value", replacement)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="invalid local managed rotation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("node_id", MANAGED_SQL_GRANTS)
+@pytest.mark.parametrize(
+    "change", ["missing", "repeated", "substitute", "reordered", "extra", "volume"]
+)
+def test_managed_sql_grants_require_exact_case_evidence(tmp_path, node_id, change):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.MANAGED_SQL_FOCUS]
+    suite = results(path, MANAGED_SQL_GRANTS, volume=True)
+    test = node_id.split("::", 1)[1]
+    case = suite.find(f"./testcase[@name='{test}']")
+    props = case.find("properties")
+    proofs = props.findall("property[@name='managed_sql_grant']")
+    if change == "missing":
+        props.remove(proofs[-1])
+    elif change == "repeated":
+        props.append(proofs[-1])
+    elif change == "substitute":
+        proofs[0].set(
+            "value", "separate-roles" if "shared-role" in test else "shared-role"
+        )
+    elif change == "reordered":
+        props.remove(proofs[1])
+        props.append(proofs[1])
+    elif change == "extra":
+        ET.SubElement(
+            props, "property", name="managed_sql_grant.unexpected", value="extra"
+        )
+    else:
+        props.remove(props.find("property[@name='encrypted_checkpoint_volume']"))
+    ET.ElementTree(suite).write(path)
+    error = "encrypted volume" if change == "volume" else "managed SQL grant"
+    with pytest.raises(ValueError, match=error):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "focus", [local.MANAGED_SQL_FOCUS, "managed-grants", local.ROTATION_FOCUS]
+)
+@pytest.mark.parametrize("at_suite", [False, True])
+def test_managed_sql_receipts_cannot_move_between_cases_or_foci(
+    tmp_path, focus, at_suite
+):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(
+        path, local.expected_cases(matrix), volume=focus in local.VOLUME_FOCUSES
+    )
+    if at_suite:
+        owner = suite
+    elif focus == "managed-grants":
+        # The column selector also occurs in an ordinary, unmounted grant run.
+        owner = suite.find(
+            "./testcase[@name='test_clustered_relational_column_replacement[shared-role]']"
+        )
+    else:
+        owner = suite[0]
+    props = ET.SubElement(owner, "properties")
+    ET.SubElement(props, "property", name="managed_sql_grant", value="spill-clean")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="managed SQL grant"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("elapsed", [None, "nan", "inf", "0", "-1", "invalid"])
+def test_managed_sql_requires_elapsed_time(tmp_path, elapsed):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.MANAGED_SQL_FOCUS]
+    suite = results(path, MANAGED_SQL_GRANTS, volume=True)
+    if elapsed is None:
+        del suite[0].attrib["time"]
+    else:
+        suite[0].set("time", elapsed)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid managed SQL elapsed time"):
         local.verify_results(path, matrix)
 
 
@@ -1212,6 +1348,7 @@ def volume_evidence(case):
         local.REPLICA_FOCUS,
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
+        local.MANAGED_SQL_FOCUS,
         local.STANDBY_FOCUS,
         local.TENANT_VOLUME_FOCUS,
     ],
