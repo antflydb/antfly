@@ -911,23 +911,38 @@ def test_pdf_transcript_edit_republishes_without_reader(
     prior_hash = edit["text_sha256"]
     edit["text_sha256"] = "b" * 64
     rejected()
-    edit["text_sha256"] = prior_hash
     del transform["expected_version"]
-    result = stateful_api.post(
-        "/transactions/commit",
-        {
-            "tables": {
-                table: {"transforms": [transform]},
-                journal: {"inserts": {"event": {"id": edit["event"]}}},
+
+    def commit_edit(decision):
+        return stateful_api._request(
+            "POST",
+            "/transactions/commit",
+            {
+                "tables": {
+                    table: {"transforms": [transform]},
+                    journal: {"inserts": {decision: {"id": edit["event"]}}},
+                },
+                "sync_level": "write",
+                "read_set": [
+                    {"table": table, "key": "pdf", "version": version},
+                    {"table": journal, "key": decision, "version": "0"},
+                ],
             },
-            "sync_level": "write",
-            "read_set": [
-                {"table": table, "key": "pdf", "version": version},
-                {"table": journal, "key": "event", "version": "0"},
-            ],
-        },
+        )
+
+    # A rejected seed must abort the whole transaction, including a
+    # participant whose own preconditions still hold.
+    invalid = commit_edit("invalid")
+    assert invalid.status_code == 400, invalid.text[:300]
+    assert (
+        stateful_api._request("GET", f"/tables/{journal}/documents/invalid").status_code
+        == 404
     )
-    assert result["status"] == "committed", result
+    edit["text_sha256"] = prior_hash
+    committed = commit_edit("event")
+    assert committed.ok and committed.json()["status"] == "committed", committed.text[
+        :300
+    ]
     assert stateful_api.get(f"/tables/{journal}/documents/event")["id"] == edit["event"]
     transform["expected_version"] = version
     rejected()
@@ -941,6 +956,18 @@ def test_pdf_transcript_edit_republishes_without_reader(
         ),
         timeout_s=30,
     )
+    # The source version remains unchanged after publication. A late
+    # reviewer with a fresh journal key still loses on the generation.
+    del transform["expected_version"]
+    late = commit_edit("late")
+    assert late.status_code == 409 and late.json()["status"] == "aborted", late.text[
+        :300
+    ]
+    assert (
+        stateful_api._request("GET", f"/tables/{journal}/documents/late").status_code
+        == 404
+    )
+    transform["expected_version"] = version
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
     assert proof["tasks"]["ocr"] == ("partial" if attempted else "not_applicable")
@@ -1093,7 +1120,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
             assert decision.json()["id"] == accepted["event"]
         else:
             assert decision.status_code == 404
-            assert response.status_code < 500, response.text[:300]
+            assert (
+                response.status_code == 409 and response.json()["status"] == "aborted"
+            ), response.text[:300]
     assert wait_until(
         lambda: published().get("generation") == generation + 3, timeout_s=60
     ), stateful_api.debug_logs()[-4000:]

@@ -505,25 +505,18 @@ pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint:
 }
 
 pub fn repairPageCount(a: std.mem.Allocator, manifest: ?[]const u8, url: []const u8, fingerprint: []const u8) !?u32 {
-    const Header = struct {
-        unit_count: u32 = 0,
-        source_url: []const u8 = "",
-        source_fingerprint: []const u8 = "",
-        route_type: ?[]const u8 = null,
-        merge_plan: ?ManifestHeader.Merge = null,
-        merge: ?ManifestHeader.Merge = null,
-        merge_status: ?[]const u8 = null,
-        last_error: ?std.json.Value = null,
-    };
-    const header = try std.json.parseFromSlice(Header, a, manifest orelse return null, .{ .ignore_unknown_fields = true });
-    defer header.deinit();
-    const h = header.value;
+    const parsed = try parseHeader(a, manifest orelse return null);
+    defer parsed.deinit();
+    return repairPageCountFromHeader(&parsed.value, url, fingerprint);
+}
+
+pub fn repairPageCountFromHeader(h: *const ManifestHeader, url: []const u8, fingerprint: []const u8) ?u32 {
     const merged = if (h.merge_plan orelse h.merge) |plan| plan.status else h.merge_status;
     if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return null;
     if (!std.mem.eql(u8, h.route_type orelse "", "pdf") or
         !std.mem.eql(u8, merged orelse "", "converged") or h.last_error != null or
         !std.mem.eql(u8, h.source_url, url) or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
-    return h.unit_count;
+    return std.math.cast(u32, h.unit_count);
 }
 
 test "page repair admits a converged PDF with failed OCR using the stored merge plan" {

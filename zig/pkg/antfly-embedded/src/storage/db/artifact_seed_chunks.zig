@@ -486,22 +486,19 @@ pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
 /// A pending review and a reprocess both target generation + 1. Let the
 /// accepted operation publish before another writer claims that generation.
 /// A reprocess may still retry its own failed work when there is no repair.
-pub fn checkPublicationSlot(a: Allocator, core: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, submitting_review: bool) !void {
+pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, submitting_review: bool) !void {
     const intents = @import("artifact_reprocess_intent.zig");
     const id = try intents.keyAlloc(a, key, name);
     defer a.free(id);
-    const current = try core.getStoreValue(a, id) orelse return;
-    defer a.free(current);
+    const current = read.get(id) catch |err| if (err == error.NotFound) return else return err;
     if (!try intents.pending(current, producer_json, generation)) return;
     if (submitting_review) return error.VersionConflict;
     const repair_id = try repairKeyAlloc(a, key, name);
     defer a.free(repair_id);
-    const record = try core.getStoreValue(a, repair_id) orelse return;
-    defer a.free(record);
+    const record = read.get(repair_id) catch |err| if (err == error.NotFound) return else return err;
     const receipt_id = try intents.receiptKeyAlloc(a, key, name);
     defer a.free(receipt_id);
-    const receipt = try core.getStoreValue(a, receipt_id) orelse return error.VersionConflict;
-    defer a.free(receipt);
+    const receipt = read.get(receipt_id) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
     const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
     if (try repairPending(record, generation, sequence)) return error.VersionConflict;
 }

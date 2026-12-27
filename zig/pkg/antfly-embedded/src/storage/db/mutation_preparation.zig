@@ -1736,13 +1736,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         if (force_extraction) {
                             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", requestArtifactName(request));
                             defer alloc.free(key);
-                            const manifest = S.ownerField(self, "core").*.store.get(alloc, key) catch |err| switch (err) {
-                                error.NotFound => null,
-                                else => return err,
-                            };
-                            defer if (manifest) |raw| alloc.free(raw);
+                            // Read the mirrored root and publication slot together. A
+                            // pending review owns the same next generation as a replay.
+                            const store = S.ownerField(self, "core").*.store;
+                            var read = if (retained) try store.beginReadTxnWithBlockCacheAdmission(.transient) else try store.beginProbeTxn();
+                            defer read.abort();
+                            const manifest = read.get(key) catch |err| if (err == error.NotFound) null else return err;
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
-                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(self, "core").*, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, &read, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
                             if (selection == .previous_model) {
                                 if (manifest == null) continue;
                                 if (reprocess_snapshot.pdf_sha256 == null) return error.OcrResumeRequiresFullReprocess;

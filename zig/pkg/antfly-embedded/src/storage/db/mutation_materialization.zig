@@ -8575,6 +8575,82 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact_name);
             defer alloc.free(state_key);
+            const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
+            defer if (metadata_fingerprint) |fingerprint| alloc.free(fingerprint);
+            if (extraction_seed) |seed| if (seed.repair) |repair| {
+                if (has_unit_chunk_seeds) return error.ArtifactSeedNotAccepted;
+                if (metadata_fingerprint) |fp| if (!std.mem.eql(u8, fp, repair.source_fingerprint)) return error.VersionConflict;
+                // The source row version survives a transcript correction. Check the
+                // artifact generation and its pages at one snapshot, and release
+                // each page's physical borrows before reading the next.
+                const completion = @import("enrichment/document_extraction_completion.zig");
+                const generation = @import("artifact_extraction_generation.zig");
+                var read = try S.ownerField(db, "core").*.store.beginReadTxnWithBlockCacheAdmission(.transient);
+                defer read.abort();
+                const manifest = try generation.readUnit(alloc, &read, manifest_key) orelse return error.VersionConflict;
+                const parsed = try completion.parseHeader(alloc, manifest);
+                defer parsed.deinit();
+                const header = &parsed.value;
+                if (header.generation != repair.generation or !header.matches(request.doc_key, artifact_name, repair.source_fingerprint)) return error.VersionConflict;
+                const page_count = completion.repairPageCountFromHeader(header, source_url, repair.source_fingerprint) orelse return error.ArtifactSeedNotAccepted;
+                const state = read.get(state_key) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
+                if (!try completion.repairStateMatches(alloc, state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
+                for (seed.units) |page| {
+                    const number = page.page_number.?;
+                    if (number > page_count) return error.ArtifactSeedNotAccepted;
+                    if (page.page_bbox != null or page.review != null or page.transcript != null) {
+                        const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
+                        defer alloc.free(id);
+                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
+                        defer alloc.free(unit_key);
+                        // The physical row can outlive the selected extraction generation.
+                        // Pin the resolved page for validation, including reviews of legacy units.
+                        var unit_read = try read.openReadScope(alloc);
+                        defer unit_read.close();
+                        const bytes = try generation.readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
+                        if (page.transcript) |edit| {
+                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
+                            try artifact_seed_chunks.checkPublicationSlot(alloc, &read, request.doc_key, artifact_name, request.producer_json, header.generation, true);
+                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
+                                !try edit.acceptsManifest(header) or
+                                !std.mem.eql(u8, header.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
+                            continue;
+                        }
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        defer page_header.deinit();
+                        const provenance = page_header.value.provenance;
+                        const bounds = provenance.page_bbox orelse return error.ArtifactSeedNotAccepted;
+                        if (page.review) |review| {
+                            if (!std.mem.eql(u8, provenance.extraction_status orelse "", "failed_ocr") and !(provenance.quality != null and provenance.quality.?.version == 1 and std.mem.eql(u8, provenance.quality.?.status, "needs_review"))) return error.ArtifactSeedNotAccepted;
+                            for (review.fragments) |fragment| {
+                                _ = @import("enrichment/pdf_page_review.zig").pageBox(fragment.bbox, bounds, provenance.page_rotation orelse 0) orelse return error.ArtifactSeedNotAccepted;
+                            }
+                            if (provenance.source_sha256) |digest| {
+                                if (!std.mem.eql(u8, digest, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if ((try completion.snapshotFromHeader(header)).pdf_sha256) |hash| {
+                                if (!std.mem.eql(u8, &hash, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (config.checksum_algorithm != null and config.checksum.len != 0) {
+                                if (!std.ascii.eqlIgnoreCase(config.checksum, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (metadata_fingerprint != null and !std.mem.startsWith(u8, source_url, "data:")) {
+                                // A legacy metadata-only fingerprint cannot bind retained page
+                                // geometry to the bytes currently served at a mutable URL.
+                                return error.ArtifactSeedNotAccepted;
+                            }
+                        }
+                        if (page.page_bbox) |expected| if (!std.mem.eql(f64, &expected, &bounds)) return error.ArtifactSeedNotAccepted;
+                    }
+                }
+                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                const previous = read.get(key) catch |err| if (err == error.NotFound) null else return err;
+                const record = try artifact_seed_chunks.mergeRepairAlloc(alloc, previous, source_url, config_json, seed.text);
+                defer alloc.free(record);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, key, record);
+                seed.result.* = .{ .outcome = .accepted };
+                if (seed.deferred) |flag| flag.* = true;
+                return;
+            };
             const existing_state = S.ownerField(db, "core").*.getStoreValue(alloc, state_key) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
@@ -8597,71 +8673,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const from_generation = if (published) |h| h.generation else try extraction_completion.previousGeneration(alloc, existing_manifest);
             const must_force = force_reprocess and (request.reprocess_generation == 0 or from_generation < request.reprocess_generation);
 
-            const metadata_fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config);
-            defer if (metadata_fingerprint) |fingerprint| alloc.free(fingerprint);
-            if (extraction_seed) |seed| if (seed.repair) |repair| {
-                if (has_unit_chunk_seeds or from_generation != repair.generation or
-                    (metadata_fingerprint != null and !std.mem.eql(u8, metadata_fingerprint.?, repair.source_fingerprint))) return error.ArtifactSeedNotAccepted;
-                const completion = @import("enrichment/document_extraction_completion.zig");
-                const page_count = (try completion.repairPageCount(alloc, existing_manifest, source_url, repair.source_fingerprint)) orelse return error.ArtifactSeedNotAccepted;
-                if (!try completion.repairStateMatches(alloc, existing_state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
-                for (seed.units) |page| {
-                    const number = page.page_number.?;
-                    if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox != null or page.review != null or page.transcript != null) {
-                        const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
-                        defer alloc.free(id);
-                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
-                        defer alloc.free(unit_key);
-                        // The physical row can outlive the selected extraction generation.
-                        // Pin the resolved page for validation, including reviews of legacy units.
-                        var unit_read = try S.ownerField(db, "core").*.store.beginProbeTxn();
-                        defer unit_read.abort();
-                        const bytes = try @import("artifact_extraction_generation.zig").readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
-                        if (page.transcript) |edit| {
-                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
-                            try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(db, "core").*, request.doc_key, artifact_name, request.producer_json, from_generation, true);
-                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
-                                !try edit.acceptsManifest(published orelse return error.ArtifactSeedNotAccepted) or
-                                !std.mem.eql(u8, published.?.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
-                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
-                            continue;
-                        }
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
-                        defer page_header.deinit();
-                        const header = page_header.value.provenance;
-                        const bounds = header.page_bbox orelse return error.ArtifactSeedNotAccepted;
-                        if (page.review) |review| {
-                            if (!std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr") and !(header.quality != null and header.quality.?.version == 1 and std.mem.eql(u8, header.quality.?.status, "needs_review"))) return error.ArtifactSeedNotAccepted;
-                            for (review.fragments) |fragment| {
-                                _ = @import("enrichment/pdf_page_review.zig").pageBox(fragment.bbox, bounds, header.page_rotation orelse 0) orelse return error.ArtifactSeedNotAccepted;
-                            }
-                            if (header.source_sha256) |digest| {
-                                if (!std.mem.eql(u8, digest, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
-                            } else if ((try completion.snapshot(alloc, existing_manifest.?)).pdf_sha256) |hash| {
-                                if (!std.mem.eql(u8, &hash, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
-                            } else if (config.checksum_algorithm != null and config.checksum.len != 0) {
-                                if (!std.ascii.eqlIgnoreCase(config.checksum, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
-                            } else if (metadata_fingerprint != null and !std.mem.startsWith(u8, source_url, "data:")) {
-                                // A legacy metadata-only fingerprint cannot bind retained page
-                                // geometry to the bytes currently served at a mutable URL.
-                                return error.ArtifactSeedNotAccepted;
-                            }
-                        }
-                        if (page.page_bbox) |expected| if (!std.mem.eql(f64, &expected, &bounds)) return error.ArtifactSeedNotAccepted;
-                    }
-                }
-                const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
-                defer alloc.free(key);
-                const previous = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
-                defer if (previous) |bytes| alloc.free(bytes);
-                const record = try artifact_seed_chunks.mergeRepairAlloc(alloc, previous, source_url, config_json, seed.text);
-                defer alloc.free(record);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, key, record);
-                seed.result.* = .{ .outcome = .accepted };
-                if (seed.deferred) |flag| flag.* = true;
-                return;
-            };
             // As in async replay, checksum opt-in requires verified bytes;
             // metadata-only legacy fingerprints cannot prove that provenance.
             if (!must_force) {
