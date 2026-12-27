@@ -1981,7 +1981,14 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
         stale = tmp_path / "stale"
         keys["file_id"] = plan["expected_file_id"]
         stale.write_bytes(
-            lifecycle._checkpoint_bytes(dict(state, file_id=keys["file_id"]), secret)
+            lifecycle._checkpoint_bytes(
+                dict(
+                    state,
+                    file_id=keys["file_id"],
+                    checkpoint_location_sha256=lifecycle._checkpoint_scope(stale),
+                ),
+                secret,
+            )
         )
         stale.chmod(0o600)
         with pytest.raises(ValueError, match="rotation did not publish"):
@@ -2032,7 +2039,7 @@ def test_completed_retirement_requires_durable_receipt(tmp_path, monkeypatch, fa
     secret = secrets.token_bytes(32)
     path = tmp_path / "retired"
     state = dict(
-        lifecycle._initial(plan, "retire", store),
+        lifecycle._initial(plan, "retire", store, checkpoint=path),
         phase="complete",
         active_dependencies_sha256="cd" * 32,
     )
@@ -2959,7 +2966,7 @@ def fleet_receipt(root, store, path, **progress):
     from recovery import lifecycle, managed
 
     identity = managed.store_identity(root / store, None)
-    state = lifecycle._initial(rotation(), "rotate", identity)
+    state = lifecycle._initial(rotation(), "rotate", identity, checkpoint=path)
     if "fleet_sha256" not in progress:
         state["fleet_sha256"] = json.loads((root / "state/fleet.json").read_bytes())[
             "plan_sha256"
@@ -2978,7 +2985,10 @@ def publish_member_receipt(member, pin, **progress):
     from recovery import lifecycle
 
     initial = lifecycle._initial(
-        member.plan, member.plan["operation"], member.store.identity
+        member.plan,
+        member.plan["operation"],
+        member.store.identity,
+        checkpoint=pin.path,
     )
     receipt = dict(initial, fleet_sha256=pin.fleet_sha256)
     receipt.update(progress)
@@ -3353,7 +3363,7 @@ def test_rotation_rejects_inconsistent_signed_state(tmp_path, invalid):
     db = Mock()
     secret = secrets.token_bytes(32)
     path = tmp_path / "state"
-    state = dict(lifecycle._initial(plan, "rotate", None), **invalid)
+    state = dict(lifecycle._initial(plan, "rotate", None, checkpoint=path), **invalid)
     encoded = lifecycle._checkpoint_bytes(state, secret)
     path.write_bytes(encoded)
     path.chmod(0o600)
@@ -3878,7 +3888,7 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
     directory.mkdir(mode=0o700)
     path = directory / "member"
     secret = secrets.token_bytes(32)
-    state = lifecycle._initial(rotation(), "rotate", None)
+    state = lifecycle._initial(rotation(), "rotate", None, checkpoint=path)
     sync = os.fsync
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
 
@@ -4064,7 +4074,7 @@ def test_resume_checks_cancellation_intent_after_blocking_read(
     table = db.protected_table.return_value
     table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
     intent = dict(
-        lifecycle._initial(plan, "rotate", None),
+        lifecycle._initial(plan, "rotate", None, checkpoint=path),
         phase="cancelling",
         rows=2,
         file_id="ab" * 16,
@@ -4276,7 +4286,9 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
     for index, status in enumerate(receipts):
         if status:
             store = managed.store_identity(tmp_path / members[index]["directory"], None)
-            receipt = lifecycle._initial(plan, kind, store)
+            receipt = lifecycle._initial(
+                plan, kind, store, checkpoint=state / "members" / f"{index}.json"
+            )
             if status in ("verified", "reclaiming", "complete"):
                 receipt["active_dependencies_sha256"] = "ef" * 32
             save(state / "members" / f"{index}.json", dict(receipt, phase=status))
@@ -4500,6 +4512,8 @@ def test_cancel_verified_retirement_keeps_the_predecessor(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="before any reclaim intent"):
         run("advance", "--dry-run", "--cancel")
     verified = run("advance")
+    original = checkpoint.read_bytes()
+    old_reclaim = run("advance", "--dry-run", "--reclaim")
     preview = run("advance", "--dry-run", "--cancel")
     assert preview == dict(verified, requested_action="cancel")
     approval.write_text(json.dumps(preview))
@@ -4533,12 +4547,55 @@ def test_cancel_verified_retirement_keeps_the_predecessor(tmp_path, monkeypatch)
     table.reclaim_retired_file.assert_not_called()
     # A future retirement needs a fresh verification and a separate decision.
     cancelled_path = checkpoint
+    detached = tmp_path / "other-state"
+    detached.mkdir()
+    opened = sys.modules["antfly_embedded"].open
+    opened.reset_mock()
+    # A saved verified receipt cannot move to another checkpoint name or
+    # to a different lock directory after the original was cancelled.
+    for checkpoint in (state / "copied", detached / cancelled_path.name):
+        checkpoint.write_bytes(original)
+        checkpoint.chmod(0o600)
+        for flags in (("--dry-run",), ()):
+            with pytest.raises(ValueError, match="checkpoint location changed"):
+                run("advance", "--reclaim", *flags)
+        assert checkpoint.read_bytes() == original
+    # An authenticated but unbound intermediate receipt also cannot resume.
+    unbound = dict(verified)
+    unbound.pop("checkpoint_location_sha256")
+    checkpoint.write_bytes(
+        lifecycle._checkpoint_bytes(unbound, (tmp_path / "secret").read_bytes())
+    )
+    with pytest.raises(ValueError, match="checkpoint location changed"):
+        run("advance", "--reclaim")
+    opened.assert_not_called()
     checkpoint = state / "separate-release"
     assert run("advance")["phase"] == "verified"
+    assert not removals
+    # Even independently verified operations on the same store and file
+    # need their own decision. The previous approval cannot remove it.
+    approval.write_text(json.dumps(old_reclaim))
+    opened.reset_mock()
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        run("advance", "--reclaim", *approved)
+    opened.assert_not_called()
     assert not removals
     approval.write_text(json.dumps(run("advance", "--dry-run", "--reclaim")))
     assert run("advance", "--reclaim", *approved)["phase"] == "complete"
     assert removals == [files[0]]
+    # Completed removal evidence remains portable for read-only inventory.
+    evidence = detached / "completed"
+    evidence.write_bytes(checkpoint.read_bytes())
+    evidence.chmod(0o600)
+    assert (
+        lifecycle.completed_retirement(
+            plan,
+            evidence,
+            operator_secret=(tmp_path / "secret").read_bytes(),
+            store=managed.store_identity(root, None),
+        )
+        == verified["plan_sha256"]
+    )
     checkpoint = cancelled_path
     with pytest.raises(ValueError, match="missing predecessor"):
         run("verify", "--phase", "cancelled")
@@ -4871,7 +4928,7 @@ def test_retirement_requires_native_result_to_match_preflight(tmp_path, removed)
         )
     )
 
-    state = lifecycle._initial(plan, "retire", None)
+    state = lifecycle._initial(plan, "retire", None, checkpoint=path)
     state["phase"] = "reclaiming" if missing else "verified"
     state["active_dependencies_sha256"] = canonical_json_sha256(
         table.key_dependencies.return_value
@@ -4915,7 +4972,7 @@ def test_rejected_publication_keeps_last_resumable_cursor(tmp_path, fault):
 
     secret = secrets.token_bytes(32)
     path = tmp_path / "rotation"
-    initial = lifecycle._initial(rotation(), "rotate", "left")
+    initial = lifecycle._initial(rotation(), "rotate", "left", checkpoint=path)
     state = dict(initial, phase="copying", rows=4, file_id="cc" * 16)
     if fault == "terminal":
         state.update(
@@ -5428,7 +5485,10 @@ def test_managed_verify_rechecks_receipt_without_progress(
         managed_lifecycle.run(args)
     assert not checkpoint.exists()
     initial = lifecycle._initial(
-        plan, kind, managed.store_identity(directory, None, migration=kind == "migrate")
+        plan,
+        kind,
+        managed.store_identity(directory, None, migration=kind == "migrate"),
+        checkpoint=checkpoint,
     )
 
     def write(state):
@@ -5792,7 +5852,8 @@ def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch,
             if fault == "sync":
                 raise OSError("member directory sync interrupted")
             replacement = tmp_path / "replacement"
-            fleet_receipt(tmp_path, "left", replacement, phase="copying", rows=4)
+            replacement.write_bytes(current.read_bytes())
+            replacement.chmod(0o600)
             replacement.replace(current)
         sync(fd)
 
@@ -5987,7 +6048,7 @@ def test_offline_resume_rechecks_receipt_after_authority_scan(
     store = {"directory": "fixture"}
     secret = secrets.token_bytes(32)
     saved = lifecycle._checkpoint_bytes(
-        lifecycle._initial(plan, "rotate", store), secret
+        lifecycle._initial(plan, "rotate", store, checkpoint=path), secret
     )
     path.write_bytes(saved)
     path.chmod(0o600)
@@ -6100,6 +6161,16 @@ def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monke
     mount = tmp_path / "state"
     mount.symlink_to(tmp_path, target_is_directory=True)
     approval.write_text(json.dumps(preview))
+    # The same directory through an alias shares a lock. A different
+    # filename there still names a different operation before the first write.
+    alias = [*command[:-1], str(mount / checkpoint.name)]
+    assert managed_lifecycle.run([*alias, "--dry-run"]) == preview
+    other = mount / "other-intent"
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        managed_lifecycle.run(
+            [*command[:-1], str(other), "--expect-progress", str(approval)]
+        )
+    assert not other.exists()
     read = managed_lifecycle.read_document
 
     def redirect(pins):
@@ -6384,8 +6455,8 @@ def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
     from recovery import lifecycle
 
     secret = secrets.token_bytes(32)
-    initial = lifecycle._initial(rotation(), "rotate", "left")
     path = tmp_path / "rotation"
+    initial = lifecycle._initial(rotation(), "rotate", "left", checkpoint=path)
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6404,7 +6475,7 @@ def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
                 path,
                 directory,
                 secret,
-                lifecycle._initial(rotation(), "rotate", "left"),
+                lifecycle._initial(rotation(), "rotate", "left", checkpoint=path),
             ).state
             == cursor.state
         )
@@ -6647,7 +6718,7 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
     path = tmp_path / "receipt"
     store = {"id": "one"}
     state = dict(
-        lifecycle._initial(plan, "retire", store),
+        lifecycle._initial(plan, "retire", store, checkpoint=path),
         phase="verified",
         active_dependencies_sha256="aa" * 32,
     )
@@ -7035,6 +7106,33 @@ def test_fleet_intent_requires_its_coordinator_before_open(
             assert (state / "fleet.json").read_bytes() == coordinator
     af.open.assert_not_called()
     member.write_bytes(original)
+    assert run("--dry-run") == preview
+
+
+def test_fleet_member_copy_cannot_resume_under_another_lock(tmp_path, monkeypatch):
+    import shutil
+    import managed_fleet
+
+    run, _, state = mock_fleet(tmp_path)
+    step = Mock(
+        side_effect=lambda **kw: copy_receipt(tmp_path, "left", kw["checkpoint_pin"], 2)
+    )
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    assert run()["pending_rows"] == 2
+    preview = run("--dry-run")
+    control = (state / "fleet.json").read_bytes()
+    step.reset_mock()
+    members = state / "members"
+    original = tmp_path / "detached"
+    members.rename(original)
+    shutil.copytree(original, members)
+    for flags in (("--dry-run",), ("--cancel",), ()):
+        with pytest.raises(ValueError, match="checkpoint location changed"):
+            run(*flags)
+    step.assert_not_called()
+    assert (state / "fleet.json").read_bytes() == control
+    members.rename(tmp_path / "copy")
+    original.rename(members)
     assert run("--dry-run") == preview
 
 

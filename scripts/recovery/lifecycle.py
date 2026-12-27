@@ -168,6 +168,11 @@ def _validate_member(state, initial):
     kind = initial["operation"]
     phase = state.get("phase")
     extras = set(state) - set(initial)
+    # completed_retirement reads portable inventory evidence without granting
+    # a continuation. Every mutable caller supplies its own location below.
+    if kind == "retire" and "checkpoint_location_sha256" not in initial:
+        _hex(state.get("checkpoint_location_sha256"), 64)
+        extras.remove("checkpoint_location_sha256")
     if "fleet_sha256" in initial:
         _require(
             state.get("fleet_sha256") == initial["fleet_sha256"],
@@ -311,6 +316,12 @@ def _validate_checkpoint(state, initial):
         state.get("plan_sha256") == initial["plan_sha256"], "lifecycle plan changed"
     )
     _require(state.get("store") == initial.get("store"), "lifecycle store changed")
+    if "checkpoint_location_sha256" in initial:
+        _require(
+            state.get("checkpoint_location_sha256")
+            == initial["checkpoint_location_sha256"],
+            "lifecycle checkpoint location changed",
+        )
     _require(
         type(state.get("version")) is int
         and state["version"] == initial["version"]
@@ -627,6 +638,12 @@ class LockedCheckpoint:
         self.directory = directory
         self.secret = secret
         self._initial = dict(initial)
+        if initial["operation"] != "fleet":
+            _require(
+                _checkpoint_scope(path, directory)
+                == initial.get("checkpoint_location_sha256"),
+                "lifecycle checkpoint location changed before resume",
+            )
         self.dry_run = dry_run
         self.fleet = fleet
         _require(
@@ -1458,7 +1475,18 @@ def _historical(
     )
 
 
-def _initial(plan, kind, store):
+def _checkpoint_scope(path, directory=None):
+    # Atomic publication changes the file inode on every step. Bind the
+    # persistent lock domain and the slot within it, including the first
+    # approval made before the checkpoint exists.
+    path = Path(path)
+    info = path.parent.stat() if directory is None else os.fstat(directory)
+    return canonical_json_sha256(
+        [info.st_dev, info.st_ino, os.fsencode(path.name).hex()]
+    )
+
+
+def _initial(plan, kind, store, *, checkpoint):
     initial = dict(
         version=1,
         operation=kind,
@@ -1467,6 +1495,8 @@ def _initial(plan, kind, store):
     )
     if store is not None:
         initial["store"] = canonical_json_sha256(store)
+    if checkpoint is not None:
+        initial["checkpoint_location_sha256"] = _checkpoint_scope(checkpoint)
     return initial
 
 
@@ -1479,7 +1509,9 @@ def completed_retirement(plan, checkpoint, *, operator_secret, store) -> str:
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
         "invalid operator secret",
     )
-    initial = _initial(plan, kind, store)
+    # Evidence may move to the inventory host after completion. It cannot
+    # authorize a new step without the original lock directory and filename.
+    initial = _initial(plan, kind, store, checkpoint=None)
     # A visible rename can precede the writer's directory sync. Exclude
     # publication and confirm durability before crediting a missing file.
     path = Path(checkpoint)
@@ -1556,7 +1588,7 @@ def pin_for_open(
         fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
         pin = CheckpointPin(path)
         pin.check_directory(directory)
-        initial = _initial(plan, kind, store)
+        initial = _initial(plan, kind, store, checkpoint=checkpoint)
         cursor = LockedCheckpoint(path, directory, operator_secret, initial)
         require_copy_intent(
             cursor.state if cursor.generation is not None else None, copy_file_id
@@ -1720,7 +1752,7 @@ def advance_offline(
     )
 
     checkpoint_pin.check_admission(
-        _initial(plan, _validate(plan), store),
+        _initial(plan, _validate(plan), store, checkpoint=checkpoint),
         operator_secret,
         verify_phase,
         cancel,
@@ -1792,7 +1824,7 @@ def advance(
     if verify_phase is not None:
         _require(not (dry_run or reclaim or cancel), "invalid verification phase")
         _require_verifiable_phase(kind, verify_phase)
-    initial = _initial(plan, kind, store)
+    initial = _initial(plan, kind, store, checkpoint=checkpoint)
     if checkpoint_pin is not None and checkpoint_pin.fleet_sha256 is not None:
         # Even the first durable intent can outlive its reply to the fleet.
         initial["fleet_sha256"] = checkpoint_pin.fleet_sha256

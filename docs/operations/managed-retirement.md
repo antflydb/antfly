@@ -15,6 +15,14 @@ original directory and mounts available across restarts. Copying receipts
 to a fresh state directory creates a different lock and cannot resume
 the operation.
 
+Keep each checkpoint under its original filename in the same directory,
+including standalone checkpoints. The preview and each durable step bind
+the filename and the parent directory's device and inode. Replacing the
+checkpoint file during a normal atomic update preserves that binding. A
+renamed copy or a new mount identity requires a new plan and verification.
+After retirement, the inventory reader can verify a copy of the completed
+receipt on another host. That copy cannot authorize further steps.
+
 After losing a reply, run the original fleet command with `--dry-run`
 and the same action flags. Review the cursor and each member's progress.
 Use `--expect-progress FILE` with that preview to advance one step. An

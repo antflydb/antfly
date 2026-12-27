@@ -42,7 +42,10 @@ class Member:
 
     def progress(self):
         initial = lifecycle._initial(
-            self.plan, self.plan["operation"], self.store.identity
+            self.plan,
+            self.plan["operation"],
+            self.store.identity,
+            checkpoint=self.checkpoint,
         )
         return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
 
@@ -202,7 +205,14 @@ def _member_progress(receipt):
     # rewrap version and presence. The enclosing preview binds identity.
     if receipt is None:
         return None
-    identity = {"version", "operation", "store", "plan_sha256", "fleet_sha256"}
+    identity = {
+        "version",
+        "operation",
+        "store",
+        "plan_sha256",
+        "fleet_sha256",
+        "checkpoint_location_sha256",
+    }
     return {key: value for key, value in receipt.items() if key not in identity}
 
 
@@ -651,7 +661,12 @@ def run(argv=None):
             # but never grants approval for a second page or another action.
             member = members[cursor]
             active.admit(
-                lifecycle._initial(member.plan, kind, member.store.identity),
+                lifecycle._initial(
+                    member.plan,
+                    kind,
+                    member.store.identity,
+                    checkpoint=member.checkpoint,
+                ),
                 read_secret(member.operator),
                 None,
                 args.cancel,
