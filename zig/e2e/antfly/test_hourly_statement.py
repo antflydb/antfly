@@ -3515,19 +3515,8 @@ def test_ordered_storage_managed_isolation(stateful_api):
     )
     resumed = b"ordered " + stage + b" resumed"
     parked, sibling = "hourly_parked", "hourly_sibling"
-    query = {
-        "count": True,
-        "limit": 0,
-        "profile": True,
-        "aggregations": {
-            "h": {
-                "type": "date_histogram",
-                "field": "at",
-                "calendar_interval": "hour",
-                "min_doc_count": 1,
-            }
-        },
-    }
+    hours, _ = hourly_fields()
+    query = hourly_query(hours, "h", 0, True, False)
     groups = {}
     for name in (parked, sibling):
         # Only a single-range table guarantees a direct row entry for
@@ -3545,7 +3534,8 @@ def test_ordered_storage_managed_isolation(stateful_api):
         for i, prefix in enumerate(["*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"])
     }
 
-    def check_outcome(response, *, released):
+    def check_outcome(completion, *, resumed_at=None):
+        response, returned_at = completion
         # The deliberate delay can exceed the decision probe deadline if
         # the worker owns the coordinator. Never retry a stateless batch.
         if response.status_code == 409:
@@ -3561,24 +3551,64 @@ def test_ordered_storage_managed_isolation(stateful_api):
             assert response.json()["status"] == "committed_pending"
         else:
             assert response.status_code in (200, 201), response.text[:500]
-            assert released, missing_hold
+            assert resumed_at is not None and returned_at >= resumed_at, (
+                "full_index acknowledged before ordered apply resumed",
+                returned_at,
+                resumed_at,
+            )
             assert response.json()["status"] == "committed"
+
+    def verify_index(name, expected, deadline):
+        # Allow a previously published view while other ranges catch up.
+        # A served response must always be complete and use the same
+        # owners. Once caught up, no stale or mixed bins are legal.
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "index did not catch up"
+            proof = api.s.post(
+                api.url + f"/tables/{name}/query",
+                json=query,
+                timeout=min(8, remaining),
+            )
+            assert fresh_roster(proof, len(groups[name])) == groups[name]
+            result = proof.json()
+            view = result.get("responses", [result])[0]
+            buckets = view["aggregations"]["h"].get("buckets", [])
+            total = view["hits"]["total"]
+            assert total["relation"] == "exact"
+            assert total["value"] == sum(b["doc_count"] for b in buckets)
+            caught_up = all(
+                item["freshness"]["caught_up"] for item in view["shard_reads"]
+            )
+            if caught_up:
+                assert not list(histogram_errors("h", buckets, expected)), (
+                    buckets,
+                    expected,
+                )
+                assert (
+                    view["profile"]["aggregation_execution"] == "materialized_temporal"
+                )
+                return
+            time.sleep(0.01)
 
     def write():
         # An independent session avoids serializing on the API helper lock.
-        return requests.post(
+        response = requests.post(
             api.url + f"/tables/{parked}/batch",
             headers=api.s.headers,
             json={"inserts": docs, "sync_level": "full_index"},
             timeout=40,
         )
+        # Bound the log prefix as soon as the request returns. Polling
+        # the Future from the sibling loop can miss an early success.
+        return response, api._server.data_log_path.stat().st_size
 
     with (
         sample_parked_worker(api._server),
         api._server.data_log_path.open("rb") as trace,
         ThreadPoolExecutor(1) as pool,
     ):
-        trace.seek(0, 2)
+        origin = trace.seek(0, 2)
         pending = pool.submit(write)
         deadline = time.monotonic() + 25
         evidence = b""
@@ -3588,11 +3618,14 @@ def test_ordered_storage_managed_isolation(stateful_api):
             )
         ):
             if pending.done():
-                check_outcome(pending.result(), released=False)
+                check_outcome(pending.result())
             assert time.monotonic() < deadline, missing_hold
             evidence += trace.read()
             time.sleep(0.01)
         assert int(hold[1]) in groups[parked]
+        marker = re.compile(
+            resumed + rb" group=" + hold[1] + rb" index=" + hold[2] + rb"\b"
+        )
         started = time.monotonic()
         for version in range(3):
             row = {"at": f"2026-12-01T{version:02}:00:00Z"}
@@ -3606,12 +3639,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 timeout=8,
             )
             assert barrier.status_code == 200 and barrier.json() == row
-            proof = api.s.post(
-                api.url + f"/tables/{sibling}/query",
-                json=query,
-                timeout=8,
-            )
-            assert fresh_roster(proof, 4) == groups[sibling]
+            verify_index(sibling, {hours[version]: 1}, started + 10)
         if stage == b"rows":
             # The projection has committed, but the worker still owns the
             # row effect. No reader may see that unapplied prefix.
@@ -3624,18 +3652,16 @@ def test_ordered_storage_managed_isolation(stateful_api):
             assert snapshot["hits"]["total"]["relation"] == "exact"
             assert snapshot["hits"]["total"]["value"] == 0
             assert not snapshot["aggregations"]["h"].get("buckets")
-        if pending.done():
-            check_outcome(pending.result(), released=False)
         evidence += trace.read()
         assert time.monotonic() - started < 10
         assert resumed not in evidence
-        response = pending.result(timeout=40)
+        completion = pending.result(timeout=40)
         deadline = time.monotonic() + 30
-        while resumed not in evidence:
+        while not (release := marker.search(evidence)):
             assert time.monotonic() < deadline
             evidence += trace.read()
             time.sleep(0.01)
-        check_outcome(response, released=True)
+        check_outcome(completion, resumed_at=origin + release.end())
         for key, row in docs.items():
             while True:
                 try:
@@ -3646,6 +3672,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
                         raise
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
+        verify_index(parked, Counter(row["at"] for row in docs.values()), deadline)
         if os.getenv("ANTFLY_LOG_FLIGHT_RECORDER") == "1":
             # Only this disposable fixture has a deliberately blocked worker.
             # Require evidence from the metric refresher, independently of
