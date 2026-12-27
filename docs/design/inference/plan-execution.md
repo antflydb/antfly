@@ -14219,6 +14219,122 @@ every other binary's selected tests passed; the failed step is
 device-token question; `setPipelined` now declines only when the backend
 says the table cannot be read. `zig build check` passed on the laptop.
 
+## Whisper on Metal: the half-store cross projection, pipelined quantized checkpoints, and where the peak sits, 2026-12-27
+
+Wolfspider, ReleaseFast with `-Dstrip=true`, three timed requests after two
+warm-ups, two rounds, one session. `w3` is the non-plan decoder; `r4` is
+this section's tree. Transcripts match `w3`'s except where noted.
+
+### The F32 temporary and the half store
+
+The cross projection into a half K/V plane went through an F32 temporary
+(1,500 x 1,280 x 4 bytes, 7.3 MiB a projection) and a cast. A float16
+slot now stores half directly: `antfly_f16_affine_f16_output_tile32x64`, a
+`projection.direct` entry in the tile family (`antfly_mpp_affine_epilogue`
+with a half output), reached through `decoderRuntimeLinearRowsHalfInto`.
+Its bits are the F32 projection's rounded to half (test "Metal half-store
+projection gives the F32 projection's bits rounded to half").
+`ANTFLY_METAL_DISABLE_HALF_STORE_PROJECTION=1` restores the temporary.
+Debug, stinkbug, turbo 5 s: peak 2,081 MB against 2,089 MB with the
+temporary, the same transcript.
+
+### Quantized checkpoints pipeline
+
+The device-token lookup now reads a quantized token table and dequantizes
+the row it reads
+(`antfly_metal_decode_runtime_quant_embedding_lookup_device_token`), so the
+Q8_0 export runs pipelined steps (19 and 87 steps in flight on 5 s and
+30 s). The non-plan decoder did not pipeline it (`w3` declines the
+lookahead on a quantized table). One-row quantized Q/K/V run the fused
+quantized kernel inside the planned region and the cache-row projection,
+and quantized assigned linears take the ordinary projection's kernel
+selection.
+
+Running the dense clip in ReleaseFast found a double free (SIGABRT,
+`POINTER_BEING_FREED_WAS_NOT_ALLOCATED`; Debug passed): the assigned
+quantized linear invalidated the destination's host mirror through a copy
+of the caller's tensor, and the caller freed the mirror again. The copy is
+now a view without the mirror.
+
+### Timings and peaks
+
+ms, plan (`r4`) / non-plan (`w3`); peak MB plan / non-plan:
+
+| Model | Clip | Plan | Non-plan | Peak |
+|-------|------|------|----------|------|
+| turbo | 5 s | 264.2, 264.5 | 266.5, 266.7 | 2,078 to 2,079 / 2,074 to 2,075 |
+| | 30 s | 353.4, 353.5 | 356.0, 356.5 | 2,087 to 2,089 / 2,077 |
+| | 180 s | 2,433.3, 2,434.9 | 2,451.6, 2,455.4 | 2,115 to 2,116 / 2,103 to 2,105 |
+| | dense | 1,754.1, 1,751.8 | 1,761.7, 1,764.5 | 2,117 / 2,122 |
+| large-v3 | 5 s | 420.9, 421.7 | 425.9, 427.0 | 3,752 / 3,744 to 3,745 |
+| | 30 s | 911.3, 891.2 | 944.9, 923.7 | 3,762 to 3,769 / 3,749 to 3,751 |
+| | 180 s | 6,256.6, 6,172.8 | 6,267.9, 6,340.7 | 3,828 to 3,838 / 3,816 to 3,818 |
+| | dense | 5,183.6, 5,106.3 | 5,372.1, 5,276.4 | 3,884 to 3,889 / 3,932 to 3,936 |
+| Q8_0 turbo | 5 s | 349.4, 348.2 | 356.4, 356.6 | 687 to 692 / 694 |
+| | 30 s | 416.9, 416.2 | 453.6, 453.6 | 692 to 695 / 700 |
+| | 180 s | 2,892.7, 2,894.7 | 3,139.9, 3,139.6 | 761 to 762 / 757 to 758 |
+| | dense | 1,825.4, 1,821.4 | 2,248.0, 2,196.6 | 764 to 765 / 760 to 761 |
+
+(The Q8_0 dense row is the fixed tree, `r5` of the next part's session.)
+The plan is ahead at every clip; the pipelined Q8_0 checkpoint by 2 to 19%.
+Its peak is still 4 to 20 MB above the non-plan decoder's on turbo and
+large-v3 short and 180 s clips (0.2 to 0.5%), and 4 to 5 MB above on the
+Q8_0 180 s and dense clips.
+
+### Where the remaining peak sits
+
+`ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=0.0625`, turbo 30 s, stinkbug:
+the owned Metal buffers at the request's high-water mark are 1,746.1 MiB
+for the plan and 1,742.2 MiB for the non-plan decoder. The difference is
+the order: the non-plan decoder allocates its self-attention slabs (4.4 MiB
+a layer, F32, 448 rows) after the cross frame retires the encoder's
+activations; the plan allocates them in `PreparedSingleToken.init`, while
+the encoder frame whose wait was deferred still holds them. Waiting for
+that frame before the slabs (tried: `r5`) puts turbo 9 to 38 MB below the
+non-plan peak on every clip, but costs 2 ms on turbo 5 s and 9 ms on
+large-v3 5 s (430.5 against 420.9: the cross frame is encoded after the
+GPU went idle) and leaves large-v3's peak unchanged (3,752 and 3,762 MB),
+whose high-water mark is in the decode phase. Not kept. Not closed: the
+plan needs its slabs bound before authoring, so moving them after the
+encoder means authoring against slabs allocated later.
+
+### Q8_0 dense clip: sampled fallbacks differ
+
+The Q8_0 dense clip's transcript is `d50b62ea` (482 words) on the plan and
+`f5e9e14a` (483) on the non-plan decoder, as in the previous section.
+`ANTFLY_WHISPER_TRACE_WINDOWS=1`: every greedy attempt matches (tokens,
+average log-probability, compression); the third window's fallback ladder
+differs from its temperature 0.2 attempt (11 tokens against 1). On the
+float16 turbo checkpoint the same ladder matches attempt for attempt, so
+the sampling path is the same and the Q8_0 logits are not bit-identical
+between the two decoders. Not closed.
+
+### Against PyTorch MPS float16, by stage
+
+`ANTFLY_SERVER_GENERATE_TIMING=1`, `r5`, three requests:
+
+| Size | Clip | Total | Setup (encoder and cross K/V) | Decode | Steps | PyTorch |
+|------|------|-------|------------------------------|--------|-------|---------|
+| small | 5 s | 90.3 | 46 | 31 | 19 | 84.4 |
+| | 30 s | 203.7 | 46 to 47 | 136 to 140 | 87 | 202.8 |
+| medium | 5 s | 230.8 | 140 to 141 | 71 | 18 | 220.0 |
+| | 30 s | 507.5 | 141 | 344 | 87 | 499.3 |
+
+The per-step decode GPU time on small was already level with the non-plan
+step by kernel (2,094 against 2,123 µs, previous sections). The remaining
+gap to PyTorch is in setup on short clips (small 5 s) and in decode at
+30 s; not closed here.
+
+### Tests
+
+Debug, `-Dstrip=true`, stinkbug, filters `whisper Whisper transcription
+"half-store projection" "Metal planned" "Metal packed assigned pair and
+QKV" embedding "layer norm slot" quant`: the inference binary 1,545
+selected, 1,442 passed, 103 skipped; every other binary's selected tests
+passed. The failed steps are `finetune-tests` (no matching test) and the
+quant kernel codegen compile exceeding its declared memory bound. `zig
+build check` passed on the laptop.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
