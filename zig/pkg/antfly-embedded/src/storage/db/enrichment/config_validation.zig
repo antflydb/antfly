@@ -78,6 +78,9 @@ pub fn validatePublicConfig(alloc: Allocator, cfg: types.EnrichmentConfig) !void
     if (cfg.field.len == 0 and cfg.template.len == 0 and !consumes_asset_artifact)
         return error.InvalidEnrichmentConfig;
     if (cfg.execution) |execution| {
+        if (execution.model_generation) |generation| {
+            if (cfg.kind != .asset or generation == 0 or generation > std.math.maxInt(i64)) return error.InvalidEnrichmentExecutionConfig;
+        }
         if (execution.ocr_reader_model != null or execution.ocr_recovery_model != null or execution.ocr_detector_model != null or execution.invocation_model != null) {
             if (cfg.kind != .asset) return error.InvalidEnrichmentExecutionConfig;
             var recipe = try asset_producer.parseProducerConfig(alloc, cfg.producer_json);

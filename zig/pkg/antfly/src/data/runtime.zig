@@ -5864,6 +5864,7 @@ pub const DataServer = struct {
     /// An ordinary borrower must leave other users of the shared context running.
     stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
+    artifact_routes: ?antfly.public_api.table_writes.HostedProvisionedTableWriteSource = null,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     replica_catalog_path: ?[]const u8 = null,
     /// Long-lived backing for the cross-shard entity-resolution candidate
@@ -7263,6 +7264,22 @@ pub const DataServer = struct {
             );
         }
         self.syncInferenceRuntimeConfig();
+        // Jobs may be advanced on any replica. Use the existing leader
+        // router, connection pool and authenticated group transport. The
+        // receiver calls the group-local operation and never forwards again.
+        if (self.data_raft != null and self.remote_metadata != null) {
+            self.artifact_routes = antfly.public_api.table_writes.HostedProvisionedTableWriteSource.init(
+                self.write_source.replica_root_dir,
+                self.write_source.catalog,
+                self.dataReadGroupRouter(),
+                try self.distributedReadExecutor(),
+            );
+            const routes = &self.artifact_routes.?;
+            routes.backend_runtime = self.backend_runtime;
+            _ = routes.withLocalWriteSource(self.write_source.source());
+            _ = routes.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
+            self.write_source.artifact_routes = routes;
+        }
         // Request allocations must share identity with the process allocator
         // used by DB internals (c_allocator when libc is linked): search hits
         // adopt index-owned metadata buffers, so a distinct request allocator

@@ -109,24 +109,66 @@ pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
 /// A pending review and a reprocess both target generation + 1. Let the
 /// accepted operation publish before another writer claims that generation.
 /// A reprocess may still retry its own failed work when there is no repair.
-pub fn checkPublicationSlot(a: Allocator, core: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, submitting_review: bool) !void {
+pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, review_execution: ?[]const u8) !void {
     const intents = @import("artifact_reprocess_intent.zig");
     const id = try intents.keyAlloc(a, key, name);
     defer a.free(id);
-    const current = try core.getStoreValue(a, id) orelse return;
-    defer a.free(current);
+    const current = read.get(id) catch |err| if (err == error.NotFound) return else return err;
     if (!try intents.pending(current, producer_json, generation)) return;
-    if (submitting_review) return error.VersionConflict;
-    const repair_id = try repairKeyAlloc(a, key, name);
-    defer a.free(repair_id);
-    const record = try core.getStoreValue(a, repair_id) orelse return;
-    defer a.free(record);
+    const record = if (review_execution == null) blk: {
+        const repair_id = try repairKeyAlloc(a, key, name);
+        defer a.free(repair_id);
+        break :blk read.get(repair_id) catch |err| if (err == error.NotFound) return else return err;
+    } else null;
     const receipt_id = try intents.receiptKeyAlloc(a, key, name);
     defer a.free(receipt_id);
-    const receipt = try core.getStoreValue(a, receipt_id) orelse return error.VersionConflict;
-    defer a.free(receipt);
+    const receipt = read.get(receipt_id) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
     const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
-    if (try repairPending(record, generation, sequence)) return error.VersionConflict;
+    if (review_execution) |policy| {
+        // A superseded model job cannot publish. Do not let its abandoned
+        // generation block the next correction. Missing evidence fails shut.
+        if (!try intents.sourceSuperseded(a, read, key, receipt, sequence) and
+            try intents.stillApplies(a, receipt, producer_json, policy)) return error.VersionConflict;
+    } else if (try repairPending(record.?, generation, sequence)) return error.VersionConflict;
+}
+
+test "content aware OCR model rotation releases only superseded slots to transcript reviewers" {
+    const intents = @import("artifact_reprocess_intent.zig");
+    const Reader = struct {
+        id: []const u8,
+        target: []const u8,
+        receipt: ?[]const u8,
+        primary: []const u8,
+        revision: [8]u8 = @splat(0),
+        pub fn get(self: *@This(), key: []const u8) error{ NotFound, ReadFailed }![]const u8 {
+            if (std.mem.eql(u8, self.id, key)) return self.target;
+            if (std.mem.eql(u8, key, self.primary)) return &self.revision;
+            return self.receipt orelse error.NotFound;
+        }
+    };
+    const a = std.testing.allocator;
+    const active =
+        \\{"ocr_reader_model":"new"}
+    ;
+    const other =
+        \\{"ocr_reader_model":"later"}
+    ;
+    const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
+    const selected = try intents.ModelSelection.init(binding, .all, 0);
+    const target = intents.modelTarget("recipe", 4);
+    var receipt = intents.modelReceipt(&target, selected.encode());
+    try intents.stampReceipt(&receipt, 5);
+    const primary = try @import("artifact_producer_readiness.zig").localPrimaryRevisionKeyAlloc(a, "doc");
+    defer a.free(primary);
+    var read = Reader{ .id = try intents.keyAlloc(a, "doc", "pdf"), .target = &target, .receipt = &receipt, .primary = primary };
+    std.mem.writeInt(u64, &read.revision, 5, .little);
+    defer a.free(read.id);
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active));
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other);
+    std.mem.writeInt(u64, &read.revision, 6, .little);
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active);
+    read.receipt = null;
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other));
 }
 
 pub fn repairPending(record: []const u8, generation: u64, receipt_sequence: u64) !bool {
@@ -323,24 +365,35 @@ pub fn prepare(a: Allocator, core: anytype, op: types.TransformOp, rows: []const
         if (!std.mem.eql(u8, guard.source_fingerprint, fingerprint)) return error.VersionConflict;
     }
     const manifest_key = try internal_keys.artifactNamedPrefixAlloc(a, row.key, "asset", name);
-    const manifest = try core.getStoreValue(a, manifest_key) orelse return error.VersionConflict;
+    // Validate the selected root and page on one read. A retired physical
+    // row can remain after an ordered publication replaces its generation.
+    const generations = @import("artifact_extraction_generation.zig");
+    var read = try core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer read.abort();
+    var root_input = try generations.captureInput(a, &read, manifest_key);
+    defer root_input.deinit();
+    const manifest = root_input.value orelse return error.VersionConflict;
     const h = (try completion.parseHeader(a, manifest)).value;
     if (h.generation != edit.generation or !try edit.acceptsManifest(&h) or
         !std.mem.eql(u8, h._parent_doc_key, row.key) or !std.mem.eql(u8, h._artifact_name, name) or
         !std.mem.eql(u8, h.pdf_sha256 orelse return error.VersionConflict, edit.pdf_sha256)) return error.VersionConflict;
-    const pages = try completion.repairPageCount(a, manifest, url, guard.source_fingerprint) orelse return error.VersionConflict;
+    const pages = completion.repairPageCountFromHeader(&h, url, guard.source_fingerprint) orelse return error.VersionConflict;
     const state_key = try extractionPageRecordKey(a, row.key, name, "");
-    if (pages < edit.page or !try completion.repairStateMatches(a, try core.getStoreValue(a, state_key), guard.source_fingerprint, pages)) return error.VersionConflict;
+    const state = read.get(state_key) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
+    if (pages < edit.page or !try completion.repairStateMatches(a, state, guard.source_fingerprint, pages)) return error.VersionConflict;
     const id = try std.fmt.allocPrint(a, "page:{d:0>6}", .{edit.page});
-    const unit = try core.getStoreValue(a, try internal_keys.documentUnitArtifactKeyAlloc(a, row.key, name, id)) orelse return error.VersionConflict;
+    var unit_input = try generations.captureInput(a, &read, try internal_keys.documentUnitArtifactKeyAlloc(a, row.key, name, id));
+    defer unit_input.deinit();
+    const unit = unit_input.value orelse return error.VersionConflict;
     edit.validatePage(a, unit, row.key, name, id, url) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.VersionConflict,
     };
     const intent_key = try intent.keyAlloc(a, row.key, name);
-    try checkPublicationSlot(a, core, row.key, name, cfg.producer_json, h.generation, true);
+    try checkPublicationSlot(a, &read, row.key, name, cfg.producer_json, h.generation, cfg.execution_json);
     const repair_key = try repairKeyAlloc(a, row.key, name);
-    const merged = try mergeRepairAlloc(a, try core.getStoreValue(a, repair_key), url, producer.config_json, try std.json.Stringify.valueAlloc(a, seed, .{}));
+    const previous = read.get(repair_key) catch |err| if (err == error.NotFound) null else return err;
+    const merged = try mergeRepairAlloc(a, previous, url, producer.config_json, try std.json.Stringify.valueAlloc(a, seed, .{}));
     const encoded = intent.encodeExtraction(cfg.producer_json, try std.math.add(u64, h.generation, 1), false);
     return .{
         .{ .key = repair_key, .value = merged },

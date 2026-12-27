@@ -188,7 +188,9 @@ pub const VTable = struct {
     batchReplicatedApply: *const fn (self: *DB, req: types.BatchRequest) Outcome(void),
     applyReplicatedRowPolicyPublication: *const fn (self: *DB, bundle_bytes: []const u8, request: @import("../system_catalog/policies.zig").InstallRequest, identity: db.OrderedApplyReceipt) Outcome(?@import("db/row_policy_bundle.zig").Receipt),
     recoverReplicatedRestoreFinish: *const fn (self: *DB, finish: @FieldType(@import("db/restore_staging_contract.zig").Control, "finish")) Outcome(void),
-    reprocessDocumentArtifactAcceptance: *const fn (*DB, Allocator, []const u8, []const u8) Outcome(types.DocumentArtifactReprocessAcceptance),
+    submitArtifactReprocess: *const fn (self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8, deferred: ?*DB.DeferredReplays) Outcome(types.DocumentArtifactReprocessAcceptance),
+    reprocessArtifactPage: *const fn (self: *DB, alloc: Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest, deferred: ?*DB.DeferredReplays) Outcome(types.DocumentArtifactTableReprocessResult),
+    observeModelReplay: *const fn (self: *DB, probe: @import("db/artifact_publication.zig").ReplayProbe) Outcome(u64),
     reprocessDocumentArtifact: *const fn (self: *DB, alloc: std.mem.Allocator, doc_key: []const u8, artifact_name: []const u8) Outcome(bool),
     indexRepairIntentSummary: *const fn (self: *DB, alloc: std.mem.Allocator) Outcome(DB.IndexRepairIntentSummary),
     repairArtifactIssuesWithRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.ArtifactRepairRunRequest) Outcome(types.ArtifactRepairResult),
@@ -471,7 +473,6 @@ pub const VTable = struct {
     listArtifactRepairIssuesPage: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.ArtifactRepairListRequest) Outcome(types.ArtifactRepairListResult),
     discoverRecoverableStartupIndexFailures: *const fn (self: *DB, alloc: std.mem.Allocator, limit: usize) Outcome(DB.StartupIndexRepairDiscovery),
     repairRecoverableStartupIndexFailures: *const fn (self: *DB, alloc: std.mem.Allocator, limit: usize, options: types.ArtifactRepairRunOptions) Outcome(DB.StartupIndexRepairResult),
-    reprocessDocumentArtifactRange: *const fn (self: *DB, alloc: std.mem.Allocator, artifact_name: []const u8, req: types.DocumentArtifactTableReprocessRequest) Outcome(types.DocumentArtifactTableReprocessResult),
     updateRange: *const fn (self: *DB, byte_range: types.ByteRange) Outcome(void),
     setSplitDeltaFinalSeq: *const fn (self: *DB, seq: u64) Outcome(void),
     mergeArtifactsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
@@ -562,7 +563,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 43 adds extraction reprocess acceptance, status, and publication fencing.
 /// Version 44 carries checkpointed repair progress across the storage engine.
 /// Version 45 adds optional, combined LSM status sampling.
-pub const descriptor_version: u32 = 45;
+/// Version 46 keeps model replay selection and ordered admission in the storage owner.
+pub const descriptor_version: u32 = 46;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

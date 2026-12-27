@@ -67,6 +67,66 @@ const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit | model_bit
 // On backoff ARR4 (local) and ARR5 (ordered) move the same sealed binding
 // behind the full error code. Older compact receipts remain readable.
 const Binding = @import("types.zig").ModelRotation.Binding;
+
+/// One durable selection per extraction. All scopes bind the destination
+/// policy. Only previous_model needs the source role and outgoing digest.
+/// Keep the original role encoding for those receipts. For the other scopes
+/// use the disjoint high tags and reserve one byte for the review mask.
+pub const ModelSelection = struct {
+    const Rotation = @import("types.zig").ModelRotation;
+    const Selection = @import("types.zig").ArtifactReprocessSelection;
+    const Kind = enum(u8) { previous_model = 0, all = 0x80, incomplete = 0x81, needs_review = 0x82 };
+
+    kind: Kind,
+    binding: Binding,
+    review_mask: u8 = 0,
+
+    pub fn init(binding: Binding, selection: Selection, mask: u8) !ModelSelection {
+        if (binding[0] > Rotation.invocation) return error.InvalidArgument;
+        return .{
+            .binding = binding,
+            .kind = switch (selection) {
+                .previous_model => if (binding[0] <= Rotation.detector) .previous_model else return error.InvalidArgument,
+                .all => .all,
+                .incomplete => .incomplete,
+                .needs_review => .needs_review,
+                else => return error.InvalidArgument,
+            },
+            .review_mask = if (selection == .needs_review) mask else 0,
+        };
+    }
+
+    pub fn stillApplies(self: *const ModelSelection, alloc: std.mem.Allocator, producer: []const u8, execution: []const u8) !bool {
+        const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(alloc, execution);
+        return self.current(producer, &policy);
+    }
+
+    pub fn current(self: *const ModelSelection, producer: []const u8, policy: anytype) bool {
+        // Extraction requests are local. Each observed its policy at
+        // admission, so even a lower generation means a replacement.
+        return Rotation.deployment(&self.binding, producer, policy) == .current;
+    }
+
+    pub fn encode(self: *const ModelSelection) Binding {
+        if (self.kind == .previous_model) return self.binding;
+        var raw: Binding = @splat(0);
+        raw[0] = @backingInt(self.kind);
+        raw[1] = self.review_mask;
+        @memcpy(raw[33..], self.binding[33..]);
+        return raw;
+    }
+
+    pub fn decode(raw: *const Binding) ?ModelSelection {
+        if (Rotation.generation(raw) > std.math.maxInt(i64)) return null;
+        if (raw[0] <= Rotation.detector) return .{ .kind = .previous_model, .binding = raw.* };
+        const decoded_kind = std.enums.fromInt(Kind, raw[0]) orelse return null;
+        if ((decoded_kind != .needs_review and raw[1] != 0) or !std.mem.allEqual(u8, raw[2..33], 0)) return null;
+        var binding: Binding = @splat(0);
+        @memcpy(binding[33..], raw[33..]);
+        return .{ .kind = decoded_kind, .binding = binding, .review_mask = raw[1] };
+    }
+};
+
 const sealed_binding_len = @sizeOf(Binding) + 16;
 const model_retry_len = diagnostic_receipt_len + sealed_binding_len;
 
@@ -111,12 +171,16 @@ fn hasModel(raw: []const u8) bool {
     return raw.len >= diagnostic_receipt_len and raw[receipt_len] & model_bit != 0;
 }
 
-pub fn modelBinding(raw: []const u8) ?Binding {
+pub fn modelSelection(raw: []const u8) ?ModelSelection {
     if (!isReceipt(raw) or !hasModel(raw) or raw[receipt_len] & selection_bits != model_bit) return null;
     const start = bindingStart(raw);
-    if (raw[start] > @import("types.zig").ModelRotation.detector or
-        !std.mem.eql(u8, raw[start + @sizeOf(Binding) ..][0..16], &bindingChecksum(raw))) return null;
-    return raw[start..][0..@sizeOf(Binding)].*;
+    if (!std.mem.eql(u8, raw[start + @sizeOf(Binding) ..][0..16], &bindingChecksum(raw))) return null;
+    return ModelSelection.decode(raw[start..][0..@sizeOf(Binding)]);
+}
+
+pub fn stillApplies(alloc: std.mem.Allocator, receipt: []const u8, producer: []const u8, execution: []const u8) !bool {
+    const selected = modelSelection(receipt) orelse return !hasModel(receipt);
+    return selected.stillApplies(alloc, producer, execution);
 }
 
 pub fn digestReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
@@ -162,7 +226,7 @@ pub fn stampReceipt(raw: []u8, sequence: u64) !void {
 pub fn receiptSequence(raw: []const u8, checked_intent: []const u8) ?u64 {
     if (!isReceipt(raw) or checked_intent.len != encoded_len or
         !std.mem.eql(u8, raw[4..36], checked_intent[44..76])) return null;
-    if (requiresBinding(checked_intent) != hasModel(raw) or (hasModel(raw) and modelBinding(raw) == null)) return null;
+    if (requiresBinding(checked_intent) != hasModel(raw) or (hasModel(raw) and modelSelection(raw) == null)) return null;
     if (requiresDigestReceipt(checked_intent) != digestOnly(raw) or (digestOnly(raw) and reviewOnly(raw))) return null;
     return stampedSequence(raw);
 }
@@ -211,7 +275,7 @@ pub const RetryBuffer = [model_retry_len]u8;
 pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[]const u8 {
     if (stampedSequence(raw) != accepted_sequence) return null;
     const model = hasModel(raw);
-    if (model and modelBinding(raw) == null) return null;
+    if (model and modelSelection(raw) == null) return null;
     const end: usize = if (model) model_retry_len else diagnostic_receipt_len;
     const revised = buffer[0..end];
     @memset(revised, 0);
@@ -228,6 +292,34 @@ pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, 
         revised[diagnostic_receipt_len - 1] = reviewMask(raw);
     }
     return revised;
+}
+
+/// The sequence remains the publication fence across generations, even
+/// when a newer source supplanted the selected input before fulfillment.
+pub const Publication = struct {
+    sequence: u64 = 0,
+    superseded: bool = false,
+};
+
+/// The caller has validated the receipt against its intent. A later
+/// scheduler wake does not establish a change to the primary.
+pub fn sourceSuperseded(a: std.mem.Allocator, txn: anytype, doc: []const u8, raw: []const u8, sequence: u64) !bool {
+    if (!hasModel(raw)) return false;
+    const primary = try @import("artifact_producer_readiness.zig").localPrimaryRevision(a, txn, doc);
+    return (primary orelse 0) > sequence;
+}
+
+/// Borrow both records from a single sorted read. The caller supplies a
+/// snapshot or an atomic batch probe and consumes the pair before abort.
+pub const Pair = struct { target: []const u8, receipt: ?[]const u8 };
+
+pub fn readPair(a: std.mem.Allocator, txn: anytype, key: []const u8, doc: []const u8, producer: []const u8) !?Pair {
+    const companion = try receiptKeyAlloc(a, doc, producer);
+    defer a.free(companion);
+    // Intent (0x52) precedes receipt (0x55) under the document prefix.
+    var values: [2]?[]const u8 = undefined;
+    try txn.getManySorted(&.{ key, companion }, &values);
+    return .{ .target = values[0] orelse return null, .receipt = values[1] };
 }
 
 pub fn isPublished(accepted: u64, target: u64, published: u64, published_generation: u64) bool {
@@ -462,7 +554,7 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     try stampReceipt(&receipt, 123);
     var next_buf: RetryBuffer = undefined;
     const next = retryInto(&next_buf, &receipt, 123, .{ .reason = .transient, .retry_at_ms = 55, .stage = .ocr, .error_code = RetryErrorCode.init("ResourceTemporarilyUnavailable") }).?;
-    try std.testing.expectEqual(binding, modelBinding(next).?);
+    try std.testing.expectEqual(binding, modelSelection(next).?.binding);
     try std.testing.expectEqual(@as(u64, 123), (try extractionSequence(&target, next)).?);
     try std.testing.expectEqual(RetryStage.ocr, observeRetry(next).?.stage.?);
     try std.testing.expectEqualStrings("ResourceTemporarilyUnavailable", observeRetry(next).?.error_code.?.slice());
@@ -470,7 +562,7 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     const full: [retry_code_capacity]u8 = @splat('x');
     const retry = RetryObservation{ .reason = .transient, .retry_at_ms = 110, .stage = .ocr, .error_code = RetryErrorCode.init(&full) };
     const again = retryInto(&buf, next, 123, retry).?;
-    try std.testing.expectEqual(binding, modelBinding(again).?);
+    try std.testing.expectEqual(binding, modelSelection(again).?.binding);
     try std.testing.expectEqual(retry, observeRetry(again).?);
     buf[bindingStart(again) + 1] ^= 1;
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, again));

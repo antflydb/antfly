@@ -783,12 +783,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_artifact_reprocess_jobs_test_mod,
         .filters = &.{
             "model rotation",
-            "artifact reprocess job store starts and updates a job",
-            "artifact reprocess job store recovers durable jobs and reseeds ids",
-            "artifact reprocess job store persists monotonic next id across stale durable writes",
-            "artifact reprocess job cleanup removes recovered durable expired jobs",
-            "artifact reprocess job store applies running cancellation at pass boundary",
-            "artifact reprocess job store records cancel requested across stale queued token",
+            "api.artifact_reprocess_jobs.",
             "api.repair_jobs.",
             "api_artifact_reprocess_jobs_test_root.",
             "api http client maps remote repair cancel unavailable",

@@ -2221,6 +2221,7 @@ pub const Result = struct {
     quality_counts: QualityCounts = .{},
     /// Receipt credited by this manifest publication, if this pass owns it.
     reprocess_sequence: u64 = 0,
+    reprocess_superseded: bool = false,
     /// Borrowed policy snapshot, serialized before the request is released.
     execution_json: []const u8 = "",
     content_type: []u8,
@@ -2325,6 +2326,12 @@ const CaptionSelection = struct {
         return selection;
     }
 
+    fn sameRegions(a: []const CaptionRegion, b: []const CaptionRegion) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |lhs, rhs| if (!std.meta.eql(lhs, rhs)) return false;
+        return true;
+    }
+
     fn includes(self: CaptionSelection, number: usize) bool {
         for (self.regions) |r| if (r.page == number) return true;
         const i = std.sort.lowerBound(usize, self.pages, number, struct {
@@ -2343,6 +2350,12 @@ pub const NativeTextConfig = struct {
     captions: CaptionSelection = .{},
     policy: NativeTextPolicy = .page,
     quality: TextQualityConfig = .{},
+
+    pub fn samePolicy(a: *const @This(), b: *const @This()) bool {
+        return a.policy == b.policy and a.corroborate_scans == b.corroborate_scans and
+            a.captions.policy == b.captions.policy and std.mem.eql(usize, a.captions.pages, b.captions.pages) and
+            CaptionSelection.sameRegions(a.captions.regions, b.captions.regions) and a.quality.sameSelection(&b.quality);
+    }
 };
 
 /// `checksum`/`checksum_field` holds a digest of the original bytes in this
@@ -2504,6 +2517,11 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
 pub fn applyExecutionPolicy(alloc: Allocator, config: *Config, execution_json: []const u8) !void {
     const execution = @import("execution_policy.zig");
     const policy = try execution.parseExecutionPolicyJson(alloc, execution_json);
+    return applyParsedExecutionPolicy(alloc, config, &policy);
+}
+
+pub fn applyParsedExecutionPolicy(alloc: Allocator, config: *Config, policy: *const @import("execution_policy.zig").ExecutionPolicy) !void {
+    const execution = @import("execution_policy.zig");
     if (policy.invocation_model) |*model| {
         if (config.transcription_config_json.len == 0) return error.InvalidEnrichmentExecutionConfig;
         const next = try rotatedInvocation(alloc, config.transcription_config_json, model.slice());
@@ -2664,6 +2682,24 @@ pub const TextQualityConfig = struct {
     max_corrupted_line_ratio: f64 = 0.20,
     max_font_corruption: f64 = 0.50,
     max_replacement_ratio: f64 = 0.05,
+
+    /// Sharing rendered pages depends on the page selection criteria.
+    /// Each consumer runs its own model and stamps its own configured reader.
+    /// A completed result additionally requires the exact invocation.
+    pub fn sameSelection(a: *const @This(), b: *const @This()) bool {
+        inline for (comptime std.meta.fieldNames(@This())) |name| {
+            if (comptime std.mem.eql(u8, name, "configured_reader")) continue;
+            const lhs = @field(a, name);
+            const rhs = @field(b, name);
+            const same = switch (@TypeOf(lhs)) {
+                []const u8 => std.mem.eql(u8, lhs, rhs),
+                []const CaptionRegion => CaptionSelection.sameRegions(lhs, rhs),
+                else => std.meta.eql(lhs, rhs),
+            };
+            if (!same) return false;
+        }
+        return true;
+    }
 };
 
 pub const TextQuality = struct {

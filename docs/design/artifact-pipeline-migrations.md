@@ -95,13 +95,27 @@ per advance. A job can cover the whole table. Dropping the table makes the job
 inaccessible even after recreating it under the same name.
 Use the existing status and cancel routes.
 Cancellation stops subsequent admission. It leaves the model installed.
+
+On the 0.3 release line, document extraction replay requires a local
+publication owner. Distributed tables support direct asset replay. A PATCH
+that combines an extraction model change with replay on a distributed table
+returns 405 before changing the binding. See the
+[ordered publication checklist](ordered-artifacts.md#activation-checklist).
 Check actual page results and publication receipts before promotion.
 
-Catalog replacement and job creation are separate durable operations. On
-an ambiguous response inspect the installed binding and job inventory before
-requesting additional work. Repeating a change to an already active model
-does not restart a job. Resume a known job by ID. A later change to a bound
-model invalidates the earlier job's selection at the next admission.
+Catalog replacement and job creation commit separately. A 503 reporting
+job creation failure can leave the model installed. Save the job ID from
+a 202 response so you can inspect or resume the job on the accepting API
+server. If the response was lost, check the provenance of a fresh output
+before deciding which work remains. Repeating the same change does not
+create another job or reveal the first ID. The public catalog omits the
+private binding.
+
+A later model change invalidates the earlier selection at the next admission, even if
+a rollback restores the same model names. Each change records a private
+generation in the execution policy. Budget edits keep it. A replica that
+has received replay work ahead of its policy waits for that generation
+before invoking a provider.
 
 ### Model roles and ownership
 
@@ -139,25 +153,42 @@ assets, `incomplete` selects missing outputs. A local direct producer retains
 the original input digest and attaches the model and output digests to it.
 An identical source can reuse the result after a replacement. Manual edits,
 old input-only receipts and unproven results cannot establish model identity.
-Ordered execution uses the publication proof and the active catalog protocol.
+Ordered execution records the dispatched model on fresh direct results once
+the catalog has activated effect protocol 29. Earlier proofs have no model
+digest, even on a new cluster using an older catalog protocol. The first
+replacement can therefore skip those results with `previous_model`. Use
+`all` if those machine outputs need a fresh invocation.
 The selection checks the outgoing binding before replay. A model digest
 identifies the configured dispatch, without attesting to provider internals.
 Never infer the historical model from the current configuration.
 
-Model replacement checks both the source and the selected output at
-admission. A seed or correction can change the output without advancing the
-source row version. Capture the output and provenance for one row at a time
-and recheck them under the write lock. Skip superseded work and stop using a
-selection after catalog drift. Release the read snapshot before dispatch.
-A reader named on an operator repair does not prove model execution.
+A seed or correction can change the output without advancing the source
+version. Local replay checks both revisions and the selected provenance
+under the write lock. A reader named on an operator repair does not prove
+model execution. A stale proof cannot select a document.
 
-A source write can overtake a model replay after admission. Inspect the
+For a replicated direct asset, each shard submits the selected IDs and
+their source, output and model digests in one ordered request per page.
+The scanner releases its snapshot before submission. Each voter appends
+the work and its acceptance receipt together. Only the current owner can
+invoke the provider. It checks the binding and the source and output
+revisions again before dispatch. A later edit can supersede the work.
+Dependents refresh from accepted output. A successful advance reports
+admission, so verify published content separately.
+
+A model page stops at the requested limit or a 512 KiB budget for IDs,
+producer names and digests. One longer ID can fill a page by itself.
+Continue until the job finishes, even when a page is short or skipped
+every document.
+
+For extraction, a source write can overtake a replay after admission. Inspect the
 artifact's reprocess status to distinguish a published result from a
 superseded request. The new source uses ordinary extraction rules under
 the active model and may reuse unchanged output. The raw manifest can
 retain the prior sequence as a publication fence with
 `reprocess_superseded: true`. An already published replay keeps its
-published status on later source edits.
+published status on later source edits. Removing and recreating a producer
+retires an outstanding model replay even if the recipe is identical.
 
 ### Named inference providers
 

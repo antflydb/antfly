@@ -1808,6 +1808,8 @@ class PdfOcrE2EServer:
         self.recovery_model: str | None = None
         self.truncate_reads = False
         self.read_failures: list[tuple[int, dict] | None] = []
+        self.reader_release = threading.Event()
+        self.reader_release.set()
         self.generator_model: str | None = None
         self.generator_calls = []
         self.generator_text = "FOOTER"
@@ -2084,6 +2086,9 @@ class PdfOcrE2EServer:
                     failure = (
                         outer.read_failures.pop(0) if outer.read_failures else None
                     )
+                if not outer.reader_release.wait(60):
+                    self.send_error(504)
+                    return
                 if failure is not None:
                     code, envelope = failure
                     raw = json.dumps(envelope).encode()
@@ -2152,6 +2157,7 @@ class PdfOcrE2EServer:
             }
 
     def stop(self) -> None:
+        self.reader_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)

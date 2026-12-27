@@ -1072,12 +1072,11 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
 
 
-def test_generator_rotation_replays_attributed_outputs_only(
-    stateful_api, pdf_ocr_e2e_server
-):
+def _rotation_generator(stateful_api, pdf_ocr_e2e_server, table=None, *, create=True):
     api = stateful_api
-    table = f"generator_rotation_{time.time_ns()}"
-    api.create_table(table, num_shards=1)
+    table = table or f"generator_rotation_{time.time_ns()}"
+    if create:
+        api.create_table(table, num_shards=1)
     path = _table_artifact_path(table, "advice")
 
     def model(revision):
@@ -1133,6 +1132,75 @@ def test_generator_rotation_replays_attributed_outputs_only(
         )
         wait_for(revision)
 
+    return api, server, table, path, model, calls, rotate, wait_for, insert
+
+
+def test_generator_rotation_job_rejects_recreated_table(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server, table, path, model, calls, rotate, _, _ = _rotation_generator(
+        stateful_api, pdf_ocr_e2e_server
+    )
+    switch = rotate("b", reprocess={"selection": "previous_model"})
+    assert switch.status_code == 202, switch.text
+    job = switch.json()
+    job_path = path + f"/reprocess-jobs/{job['job_id']}"
+    assert "model_binding" not in job and "model_binding" not in api.get(job_path)
+    api.delete_table(table)
+    _, _, _, _, _, _, rotate, _, insert = _rotation_generator(api, server, table)
+    insert("new", "a")
+    server.generator_model = model("b")
+    assert rotate("b").status_code == 200
+    stale = api._request("POST", job_path + "/advance", {})
+    assert stale.status_code == 404, stale.text
+    assert calls() == [model("a")]
+
+
+def test_generator_rotation_does_not_revive_a_job_after_rollback(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server, _, path, model, calls, rotate, _, insert = _rotation_generator(
+        stateful_api, pdf_ocr_e2e_server
+    )
+    insert("one", "a")
+    server.generator_model = model("b")
+    queued = rotate("b", reprocess={"selection": "previous_model"})
+    assert queued.status_code == 202, queued.text
+    for revision in ("a", "b"):
+        server.generator_model = model(revision)
+        assert rotate(revision).status_code == 200
+    endpoint = path + f"/reprocess-jobs/{queued.json()['job_id']}"
+    stale = api._request("POST", endpoint + "/advance", {})
+    assert stale.status_code == 400, stale.text
+    assert api.get(endpoint)["phase"] == "failed"
+    assert calls() == [model("a")]
+
+
+@pytest.mark.parametrize("recreate", [False, True])
+def test_generator_rotation_superseded_by_explicit_producer(
+    stateful_api, pdf_ocr_e2e_server, recreate
+):
+    api, server, table, path, _, _, rotate, _, _ = _rotation_generator(
+        stateful_api, pdf_ocr_e2e_server
+    )
+    queued = rotate("b", reprocess={"selection": "all"})
+    assert queued.status_code == 202, queued.text
+    if recreate:
+        api._request("DELETE", path + "/enrichment").raise_for_status()
+    _rotation_generator(api, server, table, create=False)
+    assert rotate("b").status_code == 200
+    endpoint = path + f"/reprocess-jobs/{queued.json()['job_id']}"
+    stale = api._request("POST", endpoint + "/advance", {})
+    assert stale.status_code == 400, stale.text
+    assert api.get(endpoint)["phase"] == "failed"
+
+
+def test_generator_rotation_replays_attributed_outputs_only(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server, table, path, model, calls, rotate, wait_for, insert = (
+        _rotation_generator(stateful_api, pdf_ocr_e2e_server)
+    )
     insert("first", "a")
     assert rotate("b", provider="other").status_code == 400
     assert rotate("b", role="embedder").status_code == 400
@@ -1146,6 +1214,19 @@ def test_generator_rotation_replays_attributed_outputs_only(
     switch = rotate("c", reprocess={"selection": "previous_model", "limit": 1})
     assert switch.status_code == 202, switch.text
     job = switch.json()
+    # A budget change keeps the private binding and its queued selection.
+    budget = {
+        "kind": "asset",
+        "field": "body",
+        "content_type": "text/plain",
+        "execution": {"batch_items": 2},
+    }
+    forged = {**budget, "execution": {"model_generation": 1}}
+    assert api._request("PUT", path + "/enrichment", forged).status_code == 400
+    api.put(path + "/enrichment", budget)
+    for projection in (api.get_table(table), api.get(f"/tables/{table}/artifacts")):
+        visible = json.dumps(projection)
+        assert "model_generation" not in visible and "invocation_model" not in visible
     for _ in range(4):
         job = api.post(path + f"/reprocess-jobs/{job['job_id']}/advance", {})
         if job["phase"] == "succeeded":
@@ -1264,13 +1345,7 @@ def test_pdf_failed_grounding_keeps_plain_alternate_private(
     assert [c["text"] for c in frame["candidates"]] == [server.whole_page_text]
 
 
-def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
-    stateful_api, pdf_ocr_e2e_server
-):
-    api, server = stateful_api, pdf_ocr_e2e_server
-    table = f"pdf_rotation_{time.time_ns()}"
-    api.create_table(table, num_shards=1)
-    path = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)
+def _rotation_reader_config(server):
     artifact = _document_units_asset_enrichment()
     model = "antflydb/Florence-2-base"
     server.whole_page_text = "Open weekdays from nine until five\nAB12345678"
@@ -1284,10 +1359,19 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
         },
     }
     artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    return artifact, model
+
+
+def _rotation_reader(stateful_api, pdf_ocr_e2e_server):
+    api, server = stateful_api, pdf_ocr_e2e_server
+    table = f"pdf_rotation_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    path = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)
+    artifact, model = _rotation_reader_config(server)
     api.put(path + "/enrichment", artifact)
     data = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
 
-    def insert(key):
+    def insert(key, **fields):
         api.batch_write(
             table,
             inserts={
@@ -1296,6 +1380,7 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
                     "mime_type": "application/pdf",
                     "url": "data:application/pdf;base64," + data,
                     "version": "1",
+                    **fields,
                 }
             },
             sync_level="write",
@@ -1314,6 +1399,79 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
             },
         )
 
+    return api, server, table, path, model, insert, change
+
+
+@pytest.mark.parametrize("mode", ["metadata", "pdf", "recreate"])
+def test_pdf_reader_rotation_superseded_by_source_or_producer(
+    stateful_api, pdf_ocr_e2e_server, mode
+):
+    replace_pdf = mode == "pdf"
+    api, server, table, path, model, insert, change = _rotation_reader(
+        stateful_api, pdf_ocr_e2e_server
+    )
+    first = insert("first")
+    assert first and server.stats()["png_requests"] == 1
+    response = change("b", reprocess={"selection": "previous_model"})
+    assert response.status_code == 202, response.text
+    job = response.json()
+    server.reader_release.clear()
+    try:
+        job = api.post(path + f"/reprocess-jobs/{job['job_id']}/advance", {})
+        assert job["reprocessed"] == 1, job
+        assert wait_until(lambda: server.stats()["png_requests"] == 2, timeout_s=60)
+        accepted = _manifest_ready(api, table, "first")["reprocess"]
+        assert accepted["status"] == "pending"
+        # Even a metadata-only write can retire the selected source without
+        # producing a new extraction. A new PDF must run under the active model.
+        update = {"author": "next"}
+        if replace_pdf:
+            assert change("c").status_code == 200
+            pdf = _region_window_pdf(1, footer="AB87654321")
+            update.update(
+                version="2",
+                url="data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            )
+        if mode == "recreate":
+            api._request("DELETE", path + "/enrichment").raise_for_status()
+            config, _ = _rotation_reader_config(server)
+            api.put(path + "/enrichment", config)
+        else:
+            insert("first", **update)
+    finally:
+        server.reader_release.set()
+
+    def settled():
+        current = _manifest_ready(api, table, "first")
+        if not current or (
+            replace_pdf and current["generation"] <= first["generation"]
+        ):
+            return None
+        result = current.get("reprocess", {})
+        if result.get("status") != "superseded":
+            return None
+        return current
+
+    current = wait_until(settled, timeout_s=60)
+    assert current, _manifest_ready(api, table, "first")
+    assert current["reprocess"]["accepted_sequence"] == accepted["accepted_sequence"]
+    if not replace_pdf:
+        assert current["generation"] == first["generation"]
+    if mode == "recreate":
+        # A stranded retry on the old deployment cannot block new work.
+        assert insert("later")
+    expected = {"metadata": "ab", "pdf": "abc", "recreate": "aba"}
+    assert [r["model"] for r in server.stats()["requests"]] == [
+        model + "@" + letter * 40 for letter in expected[mode]
+    ]
+
+
+def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
+    stateful_api, pdf_ocr_e2e_server
+):
+    api, server, table, path, model, insert, change = _rotation_reader(
+        stateful_api, pdf_ocr_e2e_server
+    )
     first = insert("first")
     assert first and server.stats()["png_requests"] == 1
     assert (
@@ -1368,6 +1526,30 @@ def test_pdf_reader_rotation_preserves_results_and_selects_previous_model(
     )
     assert response.status_code == 400, response.text
     assert len(server.stats()["requests"]) == 3
+
+    # The same ticket was already fulfilled before these later changes.
+    before = _manifest_ready(api, table, "second")
+    published = before["reprocess"]
+    assert published["status"] == "published"
+    pdf = _region_window_pdf(1, footer="AB87654321")
+    insert(
+        "second",
+        version="2",
+        url="data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+    )
+
+    def next_publication():
+        current = _manifest_ready(api, table, "second")
+        return (
+            current
+            if current and current["generation"] > before["generation"]
+            else None
+        )
+
+    updated = wait_until(next_publication, timeout_s=60)
+    assert updated and updated["reprocess"]["status"] == "published"
+    assert updated["reprocess"]["accepted_sequence"] == published["accepted_sequence"]
+    assert server.stats()["requests"][-1]["model"] == model + "@" + "e" * 40
 
 
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):

@@ -19424,6 +19424,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const handled = source.reprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name) catch |err| switch (err) {
             error.ReadTransientFailure => return error.InferenceUnavailable,
+            error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.InvalidArgument, error.NotFound => return error.NotFound,
             else => {
@@ -19448,6 +19449,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
         return (source.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req) catch |err| switch (err) {
+            error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.InvalidArgument => return error.InvalidRequest,
             error.NotFound => return error.NotFound,
@@ -25534,7 +25536,9 @@ pub const ApiHttpServer = struct {
             return response;
         }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
         defer metadata_table_manager.freeTable(self.alloc, before);
-        const update = (change.prepare(a, before.indexes_json, artifact_name) catch |err| switch (err) {
+        var seed: u64 = undefined;
+        self.inferenceIo().random(std.mem.asBytes(&seed));
+        const update = (change.prepare(a, before.indexes_json, artifact_name, @truncate(seed)) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.PrivacyManagedArtifact => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"privacy-managed artifacts must be changed through the table Privacy API\"}"),
             error.ProtectedArtifactGraph => return publicOperationJsonResponse(self.alloc, 409, "{\"error\":\"change the table Privacy policy before modifying its protected index or artifact graph\"}"),
@@ -25543,6 +25547,11 @@ pub const ApiHttpServer = struct {
             error.InvalidSelection => return publicOperationTextResponse(self.alloc, 400, "invalid reprocess selection, limit or reasons"),
             else => return publicOperationTextResponse(self.alloc, 400, "expected a compatible artifact role, model and revision"),
         }) orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
+        // This release can publish direct asset results through ordered
+        // apply. Its extraction worker only owns local publication. Decline
+        // the combined operation before changing the model or creating debt.
+        if (self.cfg.deployment_mode == .distributed and update.document_extraction and update.job != null)
+            return publicOperationTextResponse(self.alloc, 405, "document extraction replay unavailable on distributed tables");
         var mutation = request;
         mutation.model_catalog_guard = Change.guard(before);
         var result = try public_table_http.handlePutArtifactEnrichment(self.alloc, table_name, artifact_name, update.admitted, self.tableApi(mutation));
@@ -25642,6 +25651,18 @@ pub const ApiHttpServer = struct {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
         }
 
+        // Read the coordinator's projection once per page, before taking
+        // the job lease. A transient metadata outage leaves it retryable.
+        const current = if (state.model_binding) |*binding| blk: {
+            const table = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
+                if (!isTransientMetadataObservationError(err)) return err;
+                var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
+                response.retry_after_seconds = 1;
+                return response;
+            }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
+            defer metadata_table_manager.freeTable(self.alloc, table);
+            break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
+        } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
         defer self.alloc.free(begin.encoded);
         var parsed_running = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, begin.encoded, .{ .ignore_unknown_fields = true }) catch {
@@ -25653,6 +25674,11 @@ pub const ApiHttpServer = struct {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, if (artifact_reprocess_jobs.isTerminalPhase(running_state.phase)) 200 else 202, begin.encoded);
         }
 
+        if (!current) {
+            const failed = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .failed, "model replacement superseded");
+            defer self.alloc.free(failed);
+            return publicOperationTextResponse(self.alloc, 400, "model replacement superseded");
+        }
         const source = self.table_writes orelse {
             const failed = try self.artifact_reprocess_job_store.markPhase(self.alloc, running_state, .failed, "method not allowed");
             defer self.alloc.free(failed);
@@ -25664,6 +25690,7 @@ pub const ApiHttpServer = struct {
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume| {
             out_resume.* = .{
                 .group_id = cursor.group_id,
+                .initial_bound = cursor.initial_bound,
                 .next_key = cursor.next_key,
                 .limit = cursor.limit,
             };
@@ -25671,6 +25698,7 @@ pub const ApiHttpServer = struct {
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
+            .defer_unassigned = true,
             .model_binding = running_state.model_binding,
             .selection = running_state.selection,
             .reasons = running_state.reasons,

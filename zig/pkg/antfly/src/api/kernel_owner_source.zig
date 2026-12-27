@@ -8431,9 +8431,54 @@ pub const ProvisionedKernelOwnerSource = struct {
             false,
         );
         defer response.deinit();
-        const parsed = try std.json.parseFromSlice(db_types.DocumentArtifactReprocessAcceptance, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+        const Result = struct {
+            handled: bool,
+            accepted_sequence: ?u64 = null,
+            observe_invocation: ?table_writes.StorageKernelArtifactRangeRequest.ReplayProbe = null,
+            retry_admission: bool = false,
+        };
+        const parsed = try std.json.parseFromSlice(Result, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        return parsed.value;
+        if (parsed.value.retry_admission) return error.ArtifactPublicationPending;
+        if (parsed.value.observe_invocation) |pending| {
+            return .{ .handled = true, .accepted_sequence = try self.awaitInvocationReplay(alloc, group_id, table_name, artifact_name, pending) };
+        }
+        return .{ .handled = parsed.value.handled, .accepted_sequence = parsed.value.accepted_sequence };
+    }
+
+    // Each observation takes a fresh owner lease. Holding the scan
+    // lease while sleeping can prevent the queued request from applying.
+    fn awaitInvocationReplay(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        artifact_name: []const u8,
+        probe: table_writes.StorageKernelArtifactRangeRequest.ReplayProbe,
+    ) !u64 {
+        const body = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactRangeRequest{
+            .artifact_name = artifact_name,
+            .request = .{},
+            .observe_invocation = probe,
+        }, .{});
+        defer alloc.free(body);
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var delay: u64 = std.time.ns_per_ms;
+        while (platform_time.monotonicNs() < deadline) {
+            {
+                var response = self.executeArtifactOperation(group_id, table_name, .reprocess_document_range, body, null, null, false) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.RaftBatchWriteOutcomeUnknown,
+                };
+                defer response.deinit();
+                const index = try table_writes.parseStorageKernelSequenceResponse(alloc, response.bytes());
+                if (index > probe.after) return index;
+            }
+            platform_time.sleepNs(delay);
+            delay = @min(delay * 2, 50 * std.time.ns_per_ms);
+        }
+        // An ambiguous submission cannot authorize a new page attempt.
+        return error.RaftBatchWriteOutcomeUnknown;
     }
 
     fn reprocessDocumentArtifactRangeGroupLocal(
@@ -8461,10 +8506,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             false,
         );
         defer response.deinit();
-        return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(
-            alloc,
-            response.bytes(),
-        );
+        const Envelope = struct {
+            retry_admission: bool = false,
+            observe_invocation: ?table_writes.StorageKernelArtifactRangeRequest.ReplayProbe = null,
+            page: ?db_types.DocumentArtifactTableReprocessResult = null,
+        };
+        const envelope = try std.json.parseFromSlice(Envelope, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+        defer envelope.deinit();
+        if (envelope.value.retry_admission) return error.ArtifactPublicationPending;
+        const page = envelope.value.page orelse return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.bytes());
+        if (envelope.value.observe_invocation) |probe| {
+            if ((request.model_binding == null and request.selection != .all) or page.reprocessed == 0 or page.failed != page.failures.len or
+                page.scanned != page.skipped + page.failed + page.reprocessed) return error.InvalidBatchRequest;
+            _ = try self.awaitInvocationReplay(alloc, group_id, table_name, artifact_name, probe);
+            return try table_writes.cloneArtifactReprocessPage(alloc, page);
+        }
+        return error.InvalidBatchRequest;
     }
 
     fn listArtifactRepairIssuesGroupLocal(

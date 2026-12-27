@@ -106,8 +106,20 @@ pub const Store = struct {
     cfg: StoreConfig,
     opened_store: ?*OpenedStore = null,
     mutex: std.atomic.Mutex = .unlocked,
-    jobs: std.AutoHashMapUnmanaged(u64, []u8) = .{},
+    // Without a durable store this map owns every live record. With one,
+    // it is a bounded cache. Large records go directly to the caller.
+    jobs: std.AutoArrayHashMapUnmanaged(u64, Entry) = .empty,
     next_job_id: u64 = 1,
+    cached_bytes: usize = 0,
+    victim: usize = 0,
+    cleanup_offset: ?usize = null,
+    history_cursor: ?[]u8 = null,
+    next_expiry_ms: u64 = std.math.maxInt(u64),
+
+    const page_rows: usize = 64;
+    const page_bytes = 512 * 1024;
+    const Entry = struct { bytes: []u8, expires_at_millis: u64 };
+    const History = struct { job_id: u64, phase: []const u8, expires_at_millis: u64 };
 
     pub fn init(alloc: std.mem.Allocator, cfg: StoreConfig) Store {
         return .{
@@ -117,8 +129,8 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        var it = self.jobs.iterator();
-        while (it.next()) |entry| self.alloc.free(entry.value_ptr.*);
+        if (self.history_cursor) |key| self.alloc.free(key);
+        for (self.jobs.values()) |value| self.alloc.free(value.bytes);
         self.jobs.deinit(self.alloc);
         if (self.opened_store) |store| {
             store.deinit();
@@ -147,7 +159,8 @@ pub const Store = struct {
         req: StartRequest,
     ) ![]u8 {
         const now_ms = nowMillis();
-        const reserved = self.reserveJobId();
+        const reserved = try self.reserveJobId();
+        const expires = now_ms +| self.retentionMillis();
         // Retain the first occurrence of each reason. Bound persisted state
         // and every subsequent cursor advance independently of request size.
         const Reason = db_mod.types.ReviewReason;
@@ -176,29 +189,34 @@ pub const Store = struct {
             .cancel_requested = false,
             .created_at_millis = now_ms,
             .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
+            .expires_at_millis = expires,
         });
         errdefer alloc.free(encoded);
-        try self.storeEncoded(reserved.job_id, encoded, reserved.next_job_id);
+        try self.storeEncoded(reserved.job_id, encoded, reserved.next_job_id, expires);
         return encoded;
     }
 
     pub fn loadJobAlloc(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?[]u8 {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        if (self.jobs.get(job_id)) |encoded| return try alloc.dupe(u8, encoded);
-        const opened = self.opened_store orelse return null;
-        const key = try jobKey(alloc, job_id);
-        defer alloc.free(key);
-        const body = opened.docstore.get(alloc, key) catch |err| switch (err) {
-            error.NotFound => return null,
-            else => return err,
-        };
-        errdefer alloc.free(body);
-        const cached = try self.alloc.dupe(u8, body);
-        errdefer self.alloc.free(cached);
-        try self.jobs.put(self.alloc, job_id, cached);
-        return body;
+        const read = try self.readLocked(alloc, job_id) orelse return null;
+        return if (read.owned) read.bytes else try alloc.dupe(u8, read.bytes);
+    }
+
+    // Transitions always start from the stored state. This preserves the
+    // selection and its private binding through every lease and retry.
+    fn transitionLocked(self: *Store, alloc: std.mem.Allocator, state: JobState, phase: JobPhase, now_ms: u64) ![]u8 {
+        var job = state;
+        job.phase = phaseString(phase);
+        job.reprocess_status = reprocessStatusForPhase(phase, job.pending_shards);
+        job.last_updated_at_millis = now_ms;
+        // Expiration must not remove a job while its advance owns a live lease.
+        const retention = if (phase == .running) @max(self.retentionMillis(), running_lease_timeout_ms) else self.retentionMillis();
+        job.expires_at_millis = now_ms +| retention;
+        const encoded = try encodeState(alloc, job);
+        errdefer alloc.free(encoded);
+        try self.storeEncodedLocked(job.job_id, encoded, null, job.expires_at_millis);
+        return encoded;
     }
 
     pub fn markPhase(
@@ -211,45 +229,13 @@ pub const Store = struct {
         const now_ms = nowMillis();
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
-        defer parsed_current.deinit();
-        if (!jobStateTransitionTokenMatches(parsed_current.value, previous)) {
-            return try alloc.dupe(u8, current_encoded);
-        }
-        const current = parsed_current.value;
-        const cancel_requested = phase == .cancelled or previous.cancel_requested or current.cancel_requested;
-
-        const encoded = try encodeState(alloc, .{
-            .job_id = previous.job_id,
-            .attempt_id = previous.attempt_id,
-            .table_name = previous.table_name,
-            .artifact_name = previous.artifact_name,
-            .phase = phaseString(phase),
-            .reprocess_status = reprocessStatusForPhase(phase, previous.pending_shards),
-            .from_key = previous.from_key,
-            .to_key = previous.to_key,
-            .model_binding = previous.model_binding,
-            .selection = previous.selection,
-            .reasons = previous.reasons,
-            .limit = previous.limit,
-            .next_key = previous.next_key,
-            .scanned = previous.scanned,
-            .reprocessed = previous.reprocessed,
-            .skipped = previous.skipped,
-            .failed = previous.failed,
-            .pending_shards = previous.pending_shards,
-            .failures = previous.failures,
-            .shard_cursors = previous.shard_cursors,
-            .last_error = if (cancel_requested) "cancel_requested" else last_error,
-            .cancel_requested = cancel_requested,
-            .created_at_millis = previous.created_at_millis,
-            .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
-        });
-        errdefer alloc.free(encoded);
-        try self.storeEncodedLocked(previous.job_id, encoded, null);
-        return encoded;
+        const record = try self.currentLocked(previous.job_id);
+        defer record.deinit(self.alloc);
+        var job = record.state.value;
+        if (!jobStateTransitionTokenMatches(job, previous)) return alloc.dupe(u8, record.read.bytes);
+        job.cancel_requested = job.cancel_requested or previous.cancel_requested or phase == .cancelled;
+        job.last_error = if (job.cancel_requested) "cancel_requested" else last_error;
+        return self.transitionLocked(alloc, job, phase, now_ms);
     }
 
     pub fn recordPass(
@@ -269,46 +255,23 @@ pub const Store = struct {
 
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const current_encoded = (try self.loadJobLocked(previous.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
-        defer parsed_current.deinit();
-        if (!jobStateTransitionTokenMatches(parsed_current.value, previous)) {
-            return try alloc.dupe(u8, current_encoded);
-        }
-        const current = parsed_current.value;
-        const cancel_requested = previous.cancel_requested or current.cancel_requested;
-        const final_phase: JobPhase = if (cancel_requested) .cancelled else phase;
-
-        const encoded = try encodeState(alloc, .{
-            .job_id = previous.job_id,
-            .attempt_id = previous.attempt_id,
-            .table_name = previous.table_name,
-            .artifact_name = previous.artifact_name,
-            .phase = phaseString(final_phase),
-            .reprocess_status = reprocessStatusForPhase(final_phase, pending_shards),
-            .from_key = previous.from_key,
-            .to_key = previous.to_key,
-            .model_binding = previous.model_binding,
-            .selection = previous.selection,
-            .reasons = previous.reasons,
-            .limit = pass.limit,
-            .next_key = pass.next_key,
-            .scanned = previous.scanned + pass.scanned,
-            .reprocessed = previous.reprocessed + pass.reprocessed,
-            .skipped = previous.skipped + pass.skipped,
-            .failed = previous.failed + pass.failed,
-            .pending_shards = pending_shards,
-            .failures = pass.failures,
-            .shard_cursors = pass.shard_cursors,
-            .last_error = if (cancel_requested) "cancel_requested" else null,
-            .cancel_requested = cancel_requested,
-            .created_at_millis = previous.created_at_millis,
-            .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
-        });
-        errdefer alloc.free(encoded);
-        try self.storeEncodedLocked(previous.job_id, encoded, null);
-        return encoded;
+        const record = try self.currentLocked(previous.job_id);
+        defer record.deinit(self.alloc);
+        var job = record.state.value;
+        if (!jobStateTransitionTokenMatches(job, previous)) return alloc.dupe(u8, record.read.bytes);
+        // pass.limit aggregates participating shards, while the configured
+        // job limit stays per shard across advances.
+        job.next_key = pass.next_key;
+        job.scanned += pass.scanned;
+        job.reprocessed += pass.reprocessed;
+        job.skipped += pass.skipped;
+        job.failed += pass.failed;
+        job.pending_shards = pending_shards;
+        job.failures = pass.failures;
+        job.shard_cursors = pass.shard_cursors;
+        job.cancel_requested = job.cancel_requested or previous.cancel_requested;
+        job.last_error = if (job.cancel_requested) "cancel_requested" else null;
+        return self.transitionLocked(alloc, job, if (job.cancel_requested) .cancelled else phase, now_ms);
     }
 
     pub fn beginAdvance(self: *Store, alloc: std.mem.Allocator, expected: JobState) !BeginAdvanceResult {
@@ -316,55 +279,22 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
-        const current_encoded = (try self.loadJobLocked(expected.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
-        defer parsed_current.deinit();
-        const current = parsed_current.value;
-        if (isTerminalPhase(current.phase)) {
-            return .{ .encoded = try alloc.dupe(u8, current_encoded), .started = false };
+        const record = try self.currentLocked(expected.job_id);
+        defer record.deinit(self.alloc);
+        var job = record.state.value;
+        const running = std.mem.eql(u8, job.phase, phaseString(.running));
+        const leased = running and !leaseExpired(now_ms, job.last_updated_at_millis, running_lease_timeout_ms);
+        if (isTerminalPhase(job.phase) or leased)
+            return .{ .encoded = try alloc.dupe(u8, record.read.bytes), .started = false };
+        if (job.cancel_requested) {
+            job.last_error = "cancel_requested";
+            return .{ .encoded = try self.transitionLocked(alloc, job, .cancelled, now_ms), .started = false };
         }
-        const is_running = std.mem.eql(u8, current.phase, phaseString(.running));
-        const running_expired = is_running and leaseExpired(now_ms, current.last_updated_at_millis, running_lease_timeout_ms);
-        if (current.cancel_requested and (!is_running or running_expired)) {
-            return .{ .encoded = try self.encodeCancelledCurrentLocked(alloc, current, now_ms), .started = false };
-        }
-        if (is_running and !running_expired) {
-            return .{ .encoded = try alloc.dupe(u8, current_encoded), .started = false };
-        }
-        if (!is_running and !jobStateTransitionTokenMatches(current, expected)) {
-            return .{ .encoded = try alloc.dupe(u8, current_encoded), .started = false };
-        }
+        if (!running and !jobStateTransitionTokenMatches(job, expected))
+            return .{ .encoded = try alloc.dupe(u8, record.read.bytes), .started = false };
 
-        const encoded = try encodeState(alloc, .{
-            .job_id = current.job_id,
-            .attempt_id = current.attempt_id +| 1,
-            .table_name = current.table_name,
-            .artifact_name = current.artifact_name,
-            .phase = phaseString(.running),
-            .reprocess_status = reprocessStatusForPhase(.running, current.pending_shards),
-            .from_key = current.from_key,
-            .to_key = current.to_key,
-            .model_binding = current.model_binding,
-            .selection = current.selection,
-            .reasons = current.reasons,
-            .limit = current.limit,
-            .next_key = current.next_key,
-            .scanned = current.scanned,
-            .reprocessed = current.reprocessed,
-            .skipped = current.skipped,
-            .failed = current.failed,
-            .pending_shards = current.pending_shards,
-            .failures = current.failures,
-            .shard_cursors = current.shard_cursors,
-            .last_error = current.last_error,
-            .cancel_requested = false,
-            .created_at_millis = current.created_at_millis,
-            .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
-        });
-        errdefer alloc.free(encoded);
-        try self.storeEncodedLocked(current.job_id, encoded, null);
-        return .{ .encoded = encoded, .started = true };
+        job.attempt_id +|= 1;
+        return .{ .encoded = try self.transitionLocked(alloc, job, .running, now_ms), .started = true };
     }
 
     pub fn requestCancel(self: *Store, alloc: std.mem.Allocator, expected: JobState) ![]u8 {
@@ -372,80 +302,75 @@ pub const Store = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
-        const current_encoded = (try self.loadJobLocked(expected.job_id)) orelse return error.NotFound;
-        var parsed_current = try std.json.parseFromSlice(JobState, self.alloc, current_encoded, .{ .ignore_unknown_fields = true });
-        defer parsed_current.deinit();
-        const current = parsed_current.value;
-        if (isTerminalPhase(current.phase)) return try alloc.dupe(u8, current_encoded);
-        if (!std.mem.eql(u8, current.table_name, expected.table_name) or !std.mem.eql(u8, current.artifact_name, expected.artifact_name)) return error.NotFound;
-        if (current.cancel_requested) return try alloc.dupe(u8, current_encoded);
-
-        const phase: JobPhase = if (std.mem.eql(u8, current.phase, phaseString(.running))) .running else .cancelled;
-        const encoded = try encodeState(alloc, .{
-            .job_id = current.job_id,
-            .attempt_id = current.attempt_id,
-            .table_name = current.table_name,
-            .artifact_name = current.artifact_name,
-            .phase = phaseString(phase),
-            .reprocess_status = reprocessStatusForPhase(phase, current.pending_shards),
-            .from_key = current.from_key,
-            .to_key = current.to_key,
-            .model_binding = current.model_binding,
-            .selection = current.selection,
-            .reasons = current.reasons,
-            .limit = current.limit,
-            .next_key = current.next_key,
-            .scanned = current.scanned,
-            .reprocessed = current.reprocessed,
-            .skipped = current.skipped,
-            .failed = current.failed,
-            .pending_shards = current.pending_shards,
-            .failures = current.failures,
-            .shard_cursors = current.shard_cursors,
-            .last_error = "cancel_requested",
-            .cancel_requested = true,
-            .created_at_millis = current.created_at_millis,
-            .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
-        });
-        errdefer alloc.free(encoded);
-        try self.storeEncodedLocked(current.job_id, encoded, null);
-        return encoded;
+        const record = try self.currentLocked(expected.job_id);
+        defer record.deinit(self.alloc);
+        var job = record.state.value;
+        if (!std.mem.eql(u8, job.table_name, expected.table_name) or !std.mem.eql(u8, job.artifact_name, expected.artifact_name)) return error.NotFound;
+        if (isTerminalPhase(job.phase) or job.cancel_requested) return alloc.dupe(u8, record.read.bytes);
+        const phase: JobPhase = if (std.mem.eql(u8, job.phase, phaseString(.running))) .running else .cancelled;
+        job.last_error = "cancel_requested";
+        job.cancel_requested = true;
+        return self.transitionLocked(alloc, job, phase, now_ms);
     }
 
+    fn noteExpiry(self: *Store, expires: u64) void {
+        if (expires != 0) self.next_expiry_ms = @min(self.next_expiry_ms, expires);
+    }
+
+    // A supervisor tick processes at most one page. Recompute the earliest
+    // deadline during a pass and fold in concurrent writes between pages.
     pub fn cleanupExpiredJobs(self: *Store) void {
         const now_ms = nowMillis();
-        lockAtomic(&self.mutex);
+        if (!self.mutex.tryLock()) return;
         defer self.mutex.unlock();
-        var expired = std.ArrayListUnmanaged(u64).empty;
-        defer expired.deinit(self.alloc);
-        var it = self.jobs.iterator();
-        while (it.next()) |entry| {
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            if (parsed.value.expires_at_millis == 0 or parsed.value.expires_at_millis > now_ms) continue;
-            expired.append(self.alloc, entry.key_ptr.*) catch continue;
+        if (self.history_cursor == null and self.cleanup_offset == null) {
+            if (self.next_expiry_ms > now_ms) return;
+            self.next_expiry_ms = std.math.maxInt(u64);
         }
-        var durable_results: []docstore_mod.OwnedKVPair = &.{};
-        var durable_delete_keys = std.ArrayListUnmanaged([]const u8).empty;
-        defer durable_delete_keys.deinit(self.alloc);
         if (self.opened_store) |opened| {
-            durable_results = opened.docstore.scanPrefix(self.alloc, job_key_prefix) catch &.{};
-            for (durable_results) |kv| {
-                var parsed = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
-                defer parsed.deinit();
-                if (parsed.value.expires_at_millis == 0 or parsed.value.expires_at_millis > now_ms) continue;
-                expired.append(self.alloc, parsed.value.job_id) catch continue;
-                durable_delete_keys.append(self.alloc, kv.key) catch continue;
+            self.historyPageLocked(opened, now_ms, .expire) catch {
+                self.next_expiry_ms = 0;
+            };
+            return;
+        }
+        var index = self.cleanup_offset orelse 0;
+        var remaining = page_rows;
+        while (index < self.jobs.count() and remaining != 0) : (remaining -= 1) {
+            const expires = self.jobs.values()[index].expires_at_millis;
+            if (expires != 0 and expires <= now_ms) {
+                self.removeAtLocked(index);
+            } else {
+                self.noteExpiry(expires);
+                index += 1;
             }
         }
-        defer if (durable_results.len > 0) docstore_mod.DocStore.freeResults(self.alloc, durable_results);
-        if (durable_delete_keys.items.len > 0) {
-            if (self.opened_store) |opened| opened.docstore.putBatch(&.{}, durable_delete_keys.items) catch {};
+        self.cleanup_offset = if (index == self.jobs.count()) null else index;
+    }
+
+    fn removeAtLocked(self: *Store, index: usize) void {
+        const old = self.jobs.values()[index].bytes;
+        self.cached_bytes -= old.len;
+        self.alloc.free(old);
+        self.jobs.swapRemoveAt(index);
+    }
+
+    fn reserveLocked(self: *Store, id: u64) !void {
+        if (!self.jobs.contains(id)) try self.jobs.ensureUnusedCapacity(self.alloc, 1);
+    }
+
+    fn cacheLocked(self: *Store, id: u64, owned: []u8, expires: u64) void {
+        if (self.opened_store != null) {
+            if (self.jobs.getIndex(id)) |index| self.removeAtLocked(index);
+            while (self.jobs.count() != 0 and (self.jobs.count() >= page_rows or self.cached_bytes +| owned.len > page_bytes)) {
+                self.removeAtLocked(self.victim % self.jobs.count());
+                self.victim +%= 1;
+            }
         }
-        for (expired.items) |job_id| {
-            if (self.jobs.fetchRemove(job_id)) |removed| self.alloc.free(removed.value);
+        if (self.jobs.fetchPutAssumeCapacity(id, .{ .bytes = owned, .expires_at_millis = expires })) |old| {
+            self.cached_bytes -= old.value.bytes.len;
+            self.alloc.free(old.value.bytes);
         }
+        self.cached_bytes += owned.len;
     }
 
     const ReservedJobId = struct {
@@ -453,26 +378,29 @@ pub const Store = struct {
         next_job_id: u64,
     };
 
-    fn reserveJobId(self: *Store) ReservedJobId {
+    fn reserveJobId(self: *Store) !ReservedJobId {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         const job_id = self.next_job_id;
-        self.next_job_id += 1;
+        self.next_job_id = std.math.add(u64, job_id, 1) catch return error.JobIdExhausted;
         return .{
             .job_id = job_id,
             .next_job_id = self.next_job_id,
         };
     }
 
-    fn storeEncoded(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64) !void {
+    fn storeEncoded(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64, expires: u64) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        try self.storeEncodedLocked(job_id, encoded, next_job_id);
+        try self.storeEncodedLocked(job_id, encoded, next_job_id, expires);
     }
 
-    fn storeEncodedLocked(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64) !void {
-        const owned = try self.alloc.dupe(u8, encoded);
-        errdefer self.alloc.free(owned);
+    fn storeEncodedLocked(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64, expires: u64) !void {
+        // Finish every fallible cache operation before the durable commit.
+        const cache = self.opened_store == null or encoded.len <= page_bytes;
+        const owned = if (cache) try self.alloc.dupe(u8, encoded) else null;
+        errdefer if (owned) |body| self.alloc.free(body);
+        if (cache) try self.reserveLocked(job_id);
         if (self.opened_store) |opened| {
             const key = try jobKey(self.alloc, job_id);
             defer self.alloc.free(key);
@@ -489,109 +417,129 @@ pub const Store = struct {
                 try opened.docstore.put(key, encoded);
             }
         }
-        if (try self.jobs.fetchPut(self.alloc, job_id, owned)) |old| self.alloc.free(old.value);
+        if (owned) |body| {
+            self.cacheLocked(job_id, body, expires);
+        } else if (self.jobs.getIndex(job_id)) |index| {
+            self.removeAtLocked(index);
+        }
+        self.noteExpiry(expires);
     }
 
-    fn loadJobLocked(self: *Store, job_id: u64) !?[]const u8 {
-        if (self.jobs.get(job_id)) |encoded| return encoded;
+    const Read = struct { bytes: []u8, owned: bool };
+    const Current = struct {
+        read: Read,
+        state: std.json.Parsed(JobState),
+
+        fn deinit(self: Current, alloc: std.mem.Allocator) void {
+            self.state.deinit();
+            if (self.read.owned) alloc.free(self.read.bytes);
+        }
+    };
+
+    fn currentLocked(self: *Store, id: u64) !Current {
+        const read = try self.readLocked(null, id) orelse return error.NotFound;
+        errdefer if (read.owned) self.alloc.free(read.bytes);
+        return .{ .read = read, .state = try std.json.parseFromSlice(JobState, self.alloc, read.bytes, .{ .ignore_unknown_fields = true }) };
+    }
+
+    fn readLocked(self: *Store, output: ?std.mem.Allocator, job_id: u64) !?Read {
+        const alloc = output orelse self.alloc;
+        if (self.jobs.get(job_id)) |cached| return .{ .bytes = cached.bytes, .owned = false };
         const opened = self.opened_store orelse return null;
-        const key = try jobKey(self.alloc, job_id);
-        defer self.alloc.free(key);
-        const body = opened.docstore.get(self.alloc, key) catch |err| switch (err) {
+        const key = try jobKey(alloc, job_id);
+        defer alloc.free(key);
+        const body = opened.docstore.get(alloc, key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        errdefer self.alloc.free(body);
-        try self.jobs.put(self.alloc, job_id, body);
-        return body;
+        // Never hold a request arena or an oversized cursor in the cache.
+        const caller = Read{ .bytes = body, .owned = true };
+        if (body.len > page_bytes) return caller;
+        self.reserveLocked(job_id) catch return caller;
+        if (output != null) {
+            self.cacheLocked(job_id, self.alloc.dupe(u8, body) catch return caller, 0);
+            return caller;
+        }
+        self.cacheLocked(job_id, body, 0);
+        return .{ .bytes = body, .owned = false };
+    }
+
+    // Borrow each page until the durable changes succeed. Cache eviction
+    // and the exclusive resume key follow the commit, so failures can retry.
+    fn historyPageLocked(self: *Store, opened: *OpenedStore, now_ms: u64, mode: enum { recover, expire }) !void {
+        const page = try opened.docstore.scanPrefixPageBytes(self.alloc, job_key_prefix, self.history_cursor, page_rows, page_bytes);
+        defer docstore_mod.DocStore.freeResults(self.alloc, page.entries);
+        var keys: [page_rows][]const u8 = undefined;
+        var ids: [page_rows]u64 = undefined;
+        var count: usize = 0;
+        for (page.entries) |kv| {
+            const parsed = std.json.parseFromSlice(History, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            defer parsed.deinit();
+            const record = parsed.value;
+            if (mode == .recover) {
+                self.next_job_id = @max(self.next_job_id, record.job_id +| 1);
+                if (std.mem.eql(u8, record.phase, phaseString(.running))) {
+                    try self.recoverAttemptLocked(opened, kv, now_ms);
+                    continue;
+                }
+            } else if (record.expires_at_millis != 0 and record.expires_at_millis <= now_ms) {
+                keys[count] = kv.key;
+                ids[count] = record.job_id;
+                count += 1;
+                continue;
+            }
+            self.noteExpiry(record.expires_at_millis);
+        }
+        if (count != 0) {
+            try opened.docstore.putBatch(&.{}, keys[0..count]);
+            for (ids[0..count]) |id| if (self.jobs.getIndex(id)) |index| self.removeAtLocked(index);
+        }
+        const next = if (page.byte_limited or page.entries.len == page_rows)
+            try self.alloc.dupe(u8, page.entries[page.entries.len - 1].key)
+        else
+            null;
+        if (self.history_cursor) |prior| self.alloc.free(prior);
+        self.history_cursor = next;
     }
 
     fn recoverPersistedJobsLocked(self: *Store, opened: *OpenedStore) !void {
-        var recovered_max_job_id: u64 = 0;
-        const results = try opened.docstore.scanPrefix(self.alloc, job_key_prefix);
-        defer docstore_mod.DocStore.freeResults(self.alloc, results);
-        for (results) |kv| {
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            const now_ms = nowMillis();
-            const cached = if (std.mem.eql(u8, parsed.value.phase, phaseString(.running))) blk: {
-                const recovered_phase: JobPhase = if (parsed.value.cancel_requested) .cancelled else .queued;
-                break :blk try encodeState(self.alloc, .{
-                    .job_id = parsed.value.job_id,
-                    .attempt_id = parsed.value.attempt_id,
-                    .table_name = parsed.value.table_name,
-                    .artifact_name = parsed.value.artifact_name,
-                    .phase = phaseString(recovered_phase),
-                    .reprocess_status = reprocessStatusForPhase(recovered_phase, parsed.value.pending_shards),
-                    .from_key = parsed.value.from_key,
-                    .to_key = parsed.value.to_key,
-                    .model_binding = parsed.value.model_binding,
-                    .selection = parsed.value.selection,
-                    .reasons = parsed.value.reasons,
-                    .limit = parsed.value.limit,
-                    .next_key = parsed.value.next_key,
-                    .scanned = parsed.value.scanned,
-                    .reprocessed = parsed.value.reprocessed,
-                    .skipped = parsed.value.skipped,
-                    .failed = parsed.value.failed,
-                    .pending_shards = parsed.value.pending_shards,
-                    .failures = parsed.value.failures,
-                    .shard_cursors = parsed.value.shard_cursors,
-                    .last_error = if (parsed.value.cancel_requested) "cancel_requested" else "recovered_interrupted_attempt",
-                    .cancel_requested = parsed.value.cancel_requested,
-                    .created_at_millis = parsed.value.created_at_millis,
-                    .last_updated_at_millis = now_ms,
-                    .expires_at_millis = now_ms + self.retentionMillis(),
-                });
-            } else try self.alloc.dupe(u8, kv.value);
-            errdefer self.alloc.free(cached);
-            if (std.mem.eql(u8, parsed.value.phase, phaseString(.running))) {
-                const key = try jobKey(self.alloc, parsed.value.job_id);
-                defer self.alloc.free(key);
-                try opened.docstore.put(key, cached);
-            }
-            if (try self.jobs.fetchPut(self.alloc, parsed.value.job_id, cached)) |old| self.alloc.free(old.value);
-            recovered_max_job_id = @max(recovered_max_job_id, parsed.value.job_id);
+        errdefer if (self.history_cursor) |key| {
+            self.alloc.free(key);
+            self.history_cursor = null;
+        };
+        const now_ms = nowMillis();
+        while (true) {
+            try self.historyPageLocked(opened, now_ms, .recover);
+            if (self.history_cursor == null) break;
         }
-        var recovered_next_job_id = recovered_max_job_id +| 1;
-        if (loadPersistedNextJobId(self.alloc, opened.docstore)) |persisted_next| {
-            recovered_next_job_id = @max(recovered_next_job_id, persisted_next);
-        } else |_| {}
-        self.next_job_id = @max(self.next_job_id, recovered_next_job_id);
+        const persisted = loadPersistedNextJobId(self.alloc, opened.docstore) catch |err| switch (err) {
+            error.NotFound => 1,
+            else => return err,
+        };
+        self.next_job_id = @max(self.next_job_id, persisted);
         try persistNextJobId(opened.docstore, self.alloc, self.next_job_id);
     }
 
-    fn encodeCancelledCurrentLocked(self: *Store, alloc: std.mem.Allocator, current: JobState, now_ms: u64) ![]u8 {
-        const encoded = try encodeState(alloc, .{
-            .job_id = current.job_id,
-            .attempt_id = current.attempt_id,
-            .table_name = current.table_name,
-            .artifact_name = current.artifact_name,
-            .phase = phaseString(.cancelled),
-            .reprocess_status = reprocessStatusForPhase(.cancelled, current.pending_shards),
-            .from_key = current.from_key,
-            .to_key = current.to_key,
-            .model_binding = current.model_binding,
-            .selection = current.selection,
-            .reasons = current.reasons,
-            .limit = current.limit,
-            .next_key = current.next_key,
-            .scanned = current.scanned,
-            .reprocessed = current.reprocessed,
-            .skipped = current.skipped,
-            .failed = current.failed,
-            .pending_shards = current.pending_shards,
-            .failures = current.failures,
-            .shard_cursors = current.shard_cursors,
-            .last_error = "cancel_requested",
-            .cancel_requested = true,
-            .created_at_millis = current.created_at_millis,
-            .last_updated_at_millis = now_ms,
-            .expires_at_millis = now_ms + self.retentionMillis(),
-        });
-        errdefer alloc.free(encoded);
-        try self.storeEncodedLocked(current.job_id, encoded, null);
-        return encoded;
+    fn recoverAttemptLocked(self: *Store, opened: *OpenedStore, kv: docstore_mod.OwnedKVPair, now_ms: u64) !void {
+        const parsed = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer parsed.deinit();
+        var job = parsed.value;
+        const phase: JobPhase = if (job.cancel_requested) .cancelled else .queued;
+        job.phase = phaseString(phase);
+        job.reprocess_status = reprocessStatusForPhase(phase, job.pending_shards);
+        job.last_error = if (job.cancel_requested) "cancel_requested" else "recovered_interrupted_attempt";
+        job.last_updated_at_millis = now_ms;
+        job.expires_at_millis = now_ms +| self.retentionMillis();
+        const encoded = try encodeState(self.alloc, job);
+        defer self.alloc.free(encoded);
+        try opened.docstore.put(kv.key, encoded);
+        self.noteExpiry(job.expires_at_millis);
     }
 };
 
@@ -667,7 +615,7 @@ fn persistNextJobId(docstore: *docstore_mod.DocStore, alloc: std.mem.Allocator, 
 }
 
 fn lockAtomic(mutex: *std.atomic.Mutex) void {
-    while (!mutex.tryLock()) std.atomic.spinLoopHint();
+    @import("antfly_platform").sync.lockYielding(mutex);
 }
 
 test "artifact reprocess job store starts and updates a job" {
@@ -685,7 +633,7 @@ test "artifact reprocess job store starts and updates a job" {
     const pass = db_mod.types.DocumentArtifactTableReprocessResult{
         .scanned = 2,
         .reprocessed = 2,
-        .limit = 2,
+        .limit = 4, // Two shards, each with the configured limit of two.
     };
     const updated = try store.recordPass(alloc, parsed_start.value, pass);
     defer alloc.free(updated);
@@ -693,6 +641,7 @@ test "artifact reprocess job store starts and updates a job" {
     defer parsed_update.deinit();
     try std.testing.expectEqualStrings("succeeded", parsed_update.value.phase);
     try std.testing.expectEqual(.incomplete, parsed_update.value.selection);
+    try std.testing.expectEqual(@as(u32, 2), parsed_update.value.limit);
     try std.testing.expectEqual(@as(usize, 2), parsed_update.value.scanned);
 }
 
@@ -756,11 +705,14 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer store.deinit();
         try store.attachOpenedStore(opened);
 
-        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence, .footer_only } });
+        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence, .footer_only }, .model_binding = @splat(2) });
         defer alloc.free(started);
         var parsed = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expectEqual(@as(u64, 1), parsed.value.job_id);
+        const advance = try store.beginAdvance(alloc, parsed.value);
+        defer alloc.free(advance.encoded);
+        try std.testing.expect(advance.started);
     }
 
     {
@@ -784,6 +736,7 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         try std.testing.expectEqual(@as(u64, 1), parsed_first.value.job_id);
         try std.testing.expectEqualStrings("queued", parsed_first.value.phase);
         try std.testing.expectEqual(.needs_review, parsed_first.value.selection);
+        try std.testing.expectEqual(@as(db_mod.types.ModelRotation.Binding, @splat(2)), parsed_first.value.model_binding.?);
         try std.testing.expectEqualSlices(db_mod.types.ReviewReason, &.{ .footer_only, .low_confidence }, parsed_first.value.reasons);
     }
 }
@@ -803,8 +756,8 @@ test "artifact reprocess job store persists monotonic next id across stale durab
         defer store.deinit();
         try store.attachOpenedStore(opened);
 
-        const first = store.reserveJobId();
-        const second = store.reserveJobId();
+        const first = try store.reserveJobId();
+        const second = try store.reserveJobId();
         try std.testing.expectEqual(@as(u64, 1), first.job_id);
         try std.testing.expectEqual(@as(u64, 2), second.job_id);
 
@@ -823,7 +776,7 @@ test "artifact reprocess job store persists monotonic next id across stale durab
             .expires_at_millis = now_ms + store.retentionMillis(),
         });
         defer alloc.free(encoded_second);
-        try store.storeEncoded(second.job_id, encoded_second, second.next_job_id);
+        try store.storeEncoded(second.job_id, encoded_second, second.next_job_id, now_ms + store.retentionMillis());
 
         const encoded_first = try encodeState(alloc, .{
             .job_id = first.job_id,
@@ -839,7 +792,7 @@ test "artifact reprocess job store persists monotonic next id across stale durab
             .expires_at_millis = now_ms + store.retentionMillis(),
         });
         defer alloc.free(encoded_first);
-        try store.storeEncoded(first.job_id, encoded_first, first.next_job_id);
+        try store.storeEncoded(first.job_id, encoded_first, first.next_job_id, now_ms + store.retentionMillis());
     }
 
     {
@@ -867,6 +820,158 @@ test "artifact reprocess job store persists monotonic next id across stale durab
         var parsed_second = try std.json.parseFromSlice(JobState, alloc, second, .{ .ignore_unknown_fields = true });
         defer parsed_second.deinit();
         try std.testing.expectEqual(@as(u64, 2), parsed_second.value.job_id);
+    }
+}
+
+test "artifact reprocess job admission cannot fail cache allocation after publishing a durable job" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/job-admission", .{tmp.sub_path});
+    defer alloc.free(path);
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    var store = Store.init(failing.allocator(), .{});
+    defer store.deinit();
+    const opened = try store.alloc.create(OpenedStore);
+    {
+        errdefer store.alloc.destroy(opened);
+        opened.* = try OpenedStore.open(alloc, path);
+        errdefer opened.deinit();
+        try store.attachOpenedStore(opened);
+    }
+
+    // Fail each allocation around the durable batch, including the initial
+    // cache growth. No record may be visible for a rejected job.
+    for (0..16) |n| {
+        failing.fail_index = failing.alloc_index + n;
+        const id = store.next_job_id;
+        const encoded = store.startJob(alloc, "docs", "units", .{ .model_binding = @splat(3) }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const key = try jobKey(alloc, id);
+            defer alloc.free(key);
+            if (opened.docstore.get(alloc, key)) |stored| {
+                defer alloc.free(stored);
+                return error.UnacknowledgedDurableJob;
+            } else |read_err| try std.testing.expectEqual(error.NotFound, read_err);
+            try std.testing.expect(!store.jobs.contains(id));
+            continue;
+        };
+        defer alloc.free(encoded);
+        const key = try jobKey(alloc, id);
+        defer alloc.free(key);
+        const stored = try opened.docstore.get(alloc, key);
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(encoded, stored);
+        try std.testing.expect(store.jobs.contains(id));
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "artifact reprocess job admission does not wrap an exhausted durable sequence" {
+    const alloc = std.testing.allocator;
+    var store = Store.init(alloc, .{});
+    defer store.deinit();
+    store.next_job_id = std.math.maxInt(u64);
+    try std.testing.expectError(error.JobIdExhausted, store.startJob(alloc, "docs", "units", .{}));
+    try std.testing.expectEqual(0, store.jobs.count());
+}
+
+test "artifact reprocess job expiry respects a live advance and preserves its stored binding" {
+    const alloc = std.testing.allocator;
+    var store = Store.init(alloc, .{ .artifact_reprocess_job_retention_ms = 0 });
+    defer store.deinit();
+    const binding: db_mod.types.ModelRotation.Binding = @splat(9);
+    const job = try store.startJob(alloc, "docs", "units", .{ .model_binding = binding });
+    defer alloc.free(job);
+    const queued = try std.json.parseFromSlice(JobState, alloc, job, .{});
+    defer queued.deinit();
+    const lease = try store.beginAdvance(alloc, queued.value);
+    defer alloc.free(lease.encoded);
+    try std.testing.expect(lease.started);
+    store.cleanupExpiredJobs();
+    try std.testing.expectEqual(1, store.jobs.count());
+    const running = try std.json.parseFromSlice(JobState, alloc, lease.encoded, .{});
+    defer running.deinit();
+    var projection = running.value;
+    projection.model_binding = null;
+    const done = try store.recordPass(alloc, projection, .{});
+    defer alloc.free(done);
+    const completed = try std.json.parseFromSlice(JobState, alloc, done, .{});
+    defer completed.deinit();
+    try std.testing.expectEqual(binding, completed.value.model_binding.?);
+    store.cleanupExpiredJobs();
+    try std.testing.expectEqual(0, store.jobs.count());
+}
+
+test "artifact reprocess job expiry bounds each in-memory sweep and revisits the swapped slot" {
+    const alloc = std.testing.allocator;
+    var store = Store.init(alloc, .{ .artifact_reprocess_job_retention_ms = 0 });
+    defer store.deinit();
+    for (0..Store.page_rows + 3) |_| {
+        const job = try store.startJob(alloc, "docs", "units", .{});
+        alloc.free(job);
+    }
+    store.cleanupExpiredJobs();
+    try std.testing.expectEqual(3, store.jobs.count());
+    store.cleanupExpiredJobs();
+    try std.testing.expectEqual(0, store.jobs.count());
+    try std.testing.expectEqual(0, store.cached_bytes);
+}
+
+test "artifact reprocess job recovery bounds hot history and expires a long cursor in its own page" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/job-pages", .{tmp.sub_path});
+    defer alloc.free(path);
+    const large = try alloc.alloc(u8, Store.page_bytes);
+    defer alloc.free(large);
+    @memset(large, 'k');
+    const last_id = Store.page_rows + 4;
+    for (0..2) |pass| {
+        var store = Store.init(alloc, .{ .artifact_reprocess_job_retention_ms = 0 });
+        defer store.deinit();
+        const opened = try alloc.create(OpenedStore);
+        {
+            errdefer alloc.destroy(opened);
+            opened.* = try OpenedStore.open(alloc, path);
+            errdefer opened.deinit();
+            try store.attachOpenedStore(opened);
+        }
+        if (pass == 0) {
+            for (0..last_id) |n| {
+                const job = try store.startJob(alloc, "docs", "units", .{ .from_key = if (n == 0) large else "", .model_binding = @splat(7) });
+                alloc.free(job);
+            }
+            try std.testing.expect(store.jobs.count() <= Store.page_rows and store.cached_bytes <= Store.page_bytes);
+            try std.testing.expect(!store.jobs.contains(1));
+            continue;
+        }
+        try std.testing.expectEqual(last_id + 1, store.next_job_id);
+        try std.testing.expectEqual(0, store.jobs.count());
+        const last = (try store.loadJobAlloc(alloc, last_id)).?;
+        defer alloc.free(last);
+        const first = (try store.loadJobAlloc(alloc, 1)).?;
+        defer alloc.free(first);
+        try std.testing.expect(first.len > Store.page_bytes);
+        try std.testing.expectEqual(last.len, store.cached_bytes);
+        const parsed = try std.json.parseFromSlice(JobState, alloc, first, .{});
+        defer parsed.deinit();
+        const cancelled = try store.requestCancel(alloc, parsed.value);
+        defer alloc.free(cancelled);
+        try std.testing.expect(cancelled.len > Store.page_bytes);
+        try std.testing.expectEqual(last.len, store.cached_bytes);
+        store.cleanupExpiredJobs();
+        try std.testing.expect((try store.loadJobAlloc(alloc, 1)) == null);
+        try std.testing.expectEqual(last.len, store.cached_bytes);
+        try std.testing.expect(store.history_cursor != null);
+        store.cleanupExpiredJobs();
+        try std.testing.expect(store.history_cursor != null);
+        store.cleanupExpiredJobs();
+        try std.testing.expect(store.history_cursor == null);
+        try std.testing.expect((try store.loadJobAlloc(alloc, last_id)) == null);
+        try std.testing.expectEqual(0, store.jobs.count());
     }
 }
 
@@ -924,7 +1029,7 @@ pub const ModelChange = struct {
         limit: u32 = 100,
     } = .{},
 
-    pub const Update = struct { admitted: []const u8, job: ?StartRequest };
+    pub const Update = struct { admitted: []const u8, job: ?StartRequest, document_extraction: bool };
 
     fn text(object: std.json.Value, name: []const u8) ![]const u8 {
         if (object != .object) return error.InvalidModel;
@@ -947,6 +1052,21 @@ pub const ModelChange = struct {
         return error.ArtifactNotFound;
     }
 
+    // The coordinator already observed this generation before returning
+    // the job ID. A different catalog here is supersession. A data shard
+    // with an earlier projection can instead defer admission.
+    pub fn stillInstalled(alloc: std.mem.Allocator, catalog: []const u8, name: []const u8, binding: *const db_mod.types.ModelRotation.Binding) !bool {
+        const root = try std.json.parseFromSlice(std.json.Value, alloc, catalog, .{});
+        defer root.deinit();
+        const item = find(root.value, name) catch |err| switch (err) {
+            error.ArtifactNotFound => return false,
+            else => return err,
+        };
+        const policy = item.object.get("execution") orelse return false;
+        const current = (try @import("enrichment_catalog_update.zig").modelGeneration(policy)) orelse return false;
+        return db_mod.types.ModelRotation.generation(binding) == @as(u64, @intCast(current));
+    }
+
     pub fn guard(table: anytype) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update(std.mem.asBytes(&table.table_id));
@@ -956,7 +1076,7 @@ pub const ModelChange = struct {
 
     /// Use arena-owned parsed values. Keep the private recipe opaque on the
     /// way out, including API keys and the existing provider connection.
-    pub fn prepare(self: ModelChange, arena: std.mem.Allocator, catalog: []const u8, name: []const u8) !?Update {
+    pub fn prepare(self: ModelChange, arena: std.mem.Allocator, catalog: []const u8, name: []const u8, first_generation: u62) !?Update {
         const r = self.reprocess;
         if (r.limit == 0 or r.limit > 1000 or r.reasons.len > 8 or (r.reasons.len != 0 and r.selection != .needs_review)) return error.InvalidSelection;
         if (self.model.len == 0 or self.model.len > 256 or self.provider.len == 0) return error.InvalidModel;
@@ -1048,7 +1168,12 @@ pub const ModelChange = struct {
         if (policy != .object) return error.InvalidModel;
         const previous = if (policy.object.contains(key)) try text(policy, key) else original;
         if (std.mem.eql(u8, target, previous)) return null;
+        // Seed a new series once at admission to avoid reviving a job after
+        // delete/recreate. Subsequent changes use the catalog CAS for order.
+        const prior = try @import("enrichment_catalog_update.zig").modelGeneration(policy);
+        const generation = try std.math.add(i64, prior orelse @as(i64, first_generation), 1);
         try policy.object.put(arena, key, .{ .string = target });
+        try policy.object.put(arena, "model_generation", .{ .integer = generation });
         try item.object.put(arena, "execution", policy);
         // Captions publish provider-qualified identity but send the raw
         // provider ID to the adapter. Match the published identity on replay.
@@ -1062,8 +1187,8 @@ pub const ModelChange = struct {
             previous;
         const binding = Rotation.bindRole(slot, attributed, raw, text(policy, "ocr_reader_model") catch "", text(policy, "ocr_recovery_model") catch "", text(policy, "ocr_detector_model") catch "", text(policy, "invocation_model") catch "");
         const update = try std.json.Stringify.valueAlloc(arena, item, .{});
-        return .{ .admitted = update, .job = if (r.selection == .none) null else .{
-            .model_binding = binding,
+        return .{ .admitted = update, .document_extraction = pdf, .job = if (r.selection == .none) null else .{
+            .model_binding = Rotation.withGeneration(binding, @intCast(generation)),
             .selection = switch (r.selection) {
                 .none => unreachable,
                 .all => .all,
@@ -1088,25 +1213,31 @@ test "model rotation preserves the private recipe and defaults to no replay" {
     const privacy = @import("antfly_local_sources").privacy_catalog;
     const protected = try privacy.next(a, null, .{ .mode = .redact_for_search_and_ai, .fields = &.{"body"} }, null);
     const monitoring = try privacy.next(a, null, .{ .mode = .monitor, .fields = &.{"body"} }, null);
-    try std.testing.expectError(error.PrivacyManagedArtifact, change.prepare(a, catalog, "_privacy_managed"));
-    try std.testing.expectError(error.ProtectedArtifactGraph, change.prepare(a, try privacy.replaceResource(a, catalog, protected), "pdf"));
-    try std.testing.expect((try change.prepare(a, try privacy.replaceResource(a, catalog, monitoring), "pdf")) != null);
-    const first = (try change.prepare(a, catalog, "pdf")).?;
+    try std.testing.expectError(error.PrivacyManagedArtifact, change.prepare(a, catalog, "_privacy_managed", 0));
+    try std.testing.expectError(error.ProtectedArtifactGraph, change.prepare(a, try privacy.replaceResource(a, catalog, protected), "pdf", 0));
+    try std.testing.expect((try change.prepare(a, try privacy.replaceResource(a, catalog, monitoring), "pdf", 0)) != null);
+    const first = (try change.prepare(a, catalog, "pdf", 0)).?;
     try std.testing.expect(first.job == null);
     const persisted = try std.fmt.allocPrint(a, "{{\"enrichments\":[{s}]}}", .{first.admitted});
-    try std.testing.expect((try change.prepare(a, persisted, "pdf")) == null);
+    try std.testing.expect((try change.prepare(a, persisted, "pdf", 0)) == null);
     change.model = "a/v3";
     change.reprocess.selection = .previous_model;
-    const second = (try change.prepare(a, persisted, "pdf")).?;
+    const second = (try change.prepare(a, persisted, "pdf", 123)).?;
+    const installed = try std.fmt.allocPrint(a, "{{\"enrichments\":[{s}]}}", .{second.admitted});
+    try std.testing.expect(try ModelChange.stillInstalled(a, installed, "pdf", &second.job.?.model_binding.?));
+    try std.testing.expect(!try ModelChange.stillInstalled(a, persisted, "pdf", &second.job.?.model_binding.?));
+    try std.testing.expect(!try ModelChange.stillInstalled(a, catalog, "pdf", &second.job.?.model_binding.?));
+    try std.testing.expect(!try ModelChange.stillInstalled(a, "{}", "pdf", &second.job.?.model_binding.?));
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, second.admitted, .{});
+    try std.testing.expect(second.document_extraction);
     try std.testing.expectEqualStrings(recipe, try ModelChange.text(parsed, "producer_json"));
     try std.testing.expectEqual(@as(i64, 3), parsed.object.get("execution").?.object.get("batch_items").?.integer);
-    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "a/v2@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", recipe, "a/v3@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""), second.job.?.model_binding.?);
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "a/v2@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", recipe, "a/v3@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""), 2), second.job.?.model_binding.?);
     change.provider = "vertex";
     change.revision = null;
-    try std.testing.expectError(error.ProviderMismatch, change.prepare(a, persisted, "pdf"));
+    try std.testing.expectError(error.ProviderMismatch, change.prepare(a, persisted, "pdf", 0));
     change.reprocess.reasons = &.{.low_confidence};
-    try std.testing.expectError(error.InvalidSelection, change.prepare(a, persisted, "pdf"));
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, persisted, "pdf", 0));
 }
 
 test "model rotation accepts only compatible invocation slots and replay selections" {
@@ -1117,22 +1248,22 @@ test "model rotation accepts only compatible invocation slots and replay selecti
     const gen = try std.json.Stringify.valueAlloc(a, .{ .type = "generator", .config = .{ .generator = provider } }, .{});
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "advice", .kind = "asset", .producer_json = gen }} }, .{});
     var change = ModelChange{ .provider = "vertex", .model = "new", .role = .reviewer };
-    const updated = (try change.prepare(a, catalog, "advice")).?;
+    const updated = (try change.prepare(a, catalog, "advice", 0)).?;
     try std.testing.expect(updated.job == null);
     try std.testing.expect(std.mem.indexOf(u8, updated.admitted, "\"invocation_model\":\"new\"") != null);
     change.reprocess.selection = .needs_review;
-    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "advice"));
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "advice", 0));
     change.reprocess.selection = .previous_model;
-    const job = (try change.prepare(a, catalog, "advice")).?.job.?;
+    const job = (try change.prepare(a, catalog, "advice", 0)).?.job.?;
     try std.testing.expectEqual(db_mod.types.ModelRotation.invocation, job.model_binding.?[0]);
     change.role = .detector;
-    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "advice"));
+    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "advice", 0));
     inline for (.{ .{ "decision", .classifier }, .{ "extractor", .extractor }, .{ "reader", .reader }, .{ "generator", .captioner }, .{ "generator", .generator }, .{ "transcriber", .transcriber } }) |pair| {
         const cfg = if (comptime std.mem.eql(u8, pair[0], "decision")) .{ .decider = provider } else provider;
         const raw = try std.json.Stringify.valueAlloc(a, .{ .type = pair[0], .config = cfg }, .{});
         const old = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "item", .kind = "asset", .producer_json = raw }} }, .{});
         change.role = pair[1];
-        try std.testing.expect((try change.prepare(a, old, "item")).?.job != null);
+        try std.testing.expect((try change.prepare(a, old, "item", 0)).?.job != null);
     }
 }
 
@@ -1145,10 +1276,10 @@ test "model rotation matches canonical registry captions and rejects literal rev
     const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .reader = reader } } }, .{});
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
     var change = ModelChange{ .role = .captioner, .provider = "antfly", .model = "hf:org/new" ++ pin, .reprocess = .{ .selection = .previous_model } };
-    const update = (try change.prepare(a, catalog, "caption")).?;
-    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "org/old" ++ pin, recipe, change.model, ""), update.job.?.model_binding.?);
+    const update = (try change.prepare(a, catalog, "caption", 0)).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "org/old" ++ pin, recipe, change.model, ""), 1), update.job.?.model_binding.?);
     change.reprocess.selection = .needs_review;
-    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "caption"));
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "caption", 0));
 }
 
 test "model rotation binds hosted caption and detector selectors to the outgoing dispatch" {
@@ -1160,17 +1291,17 @@ test "model rotation binds hosted caption and detector selectors to the outgoing
     const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .generator = generator, .caption_revision = pin } } }, .{});
     const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
     var change = ModelChange{ .role = .captioner, .provider = "openai", .model = "new", .reprocess = .{ .selection = .previous_model } };
-    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "caption"));
+    try std.testing.expectError(error.InvalidModel, change.prepare(a, catalog, "caption", 0));
     change.revision = pin;
-    const update = (try change.prepare(a, catalog, "caption")).?;
-    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new@" ++ pin, ""), update.job.?.model_binding.?);
+    const update = (try change.prepare(a, catalog, "caption", 0)).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(db_mod.types.ModelRotation.bind(false, "openai/old@" ++ pin, recipe, "new@" ++ pin, ""), 1), update.job.?.model_binding.?);
     const detector = .{ .provider = "antfly", .model = "owner/detector@" ++ pin };
     const raw = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "auto", .reader = generator, .detector = detector } } }, .{});
     const installed = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "pages", .kind = "asset", .producer_json = raw }} }, .{});
     change.role = .detector;
     change.provider = "antfly";
     change.model = "owner/next";
-    const rotated = (try change.prepare(a, installed, "pages")).?;
+    const rotated = (try change.prepare(a, installed, "pages", 0)).?;
     const rotation = db_mod.types.ModelRotation;
-    try std.testing.expectEqual(rotation.bindRole(rotation.detector, detector.model, raw, "", "", "owner/next@" ++ pin, ""), rotated.job.?.model_binding.?);
+    try std.testing.expectEqual(db_mod.types.ModelRotation.withGeneration(rotation.bindRole(rotation.detector, detector.model, raw, "", "", "owner/next@" ++ pin, ""), 1), rotated.job.?.model_binding.?);
 }

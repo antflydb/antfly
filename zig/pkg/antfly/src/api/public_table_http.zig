@@ -445,6 +445,7 @@ pub const TableApi = struct {
         DeadlineExceeded,
         NotFound,
         MethodNotAllowed,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
         InferenceUnavailable,
@@ -456,6 +457,7 @@ pub const TableApi = struct {
         NotFound,
         MethodNotAllowed,
         InvalidRequest,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
     };
@@ -3053,6 +3055,7 @@ pub fn handleReprocessDocumentArtifact(
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InferenceUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "{\"error\":\"artifact_inference_unavailable\",\"message\":\"Artifact inference is temporarily unavailable\",\"retryable\":true}") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
@@ -3147,6 +3150,7 @@ pub fn handleReprocessDocumentArtifactRange(
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
         error.InvalidRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid request") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
     };
@@ -6795,6 +6799,7 @@ test "public document artifact reprocess handler returns accepted" {
             artifact_name: []const u8,
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance {
+            if (std.mem.eql(u8, doc_key, "doc:moved")) return error.ArtifactPublicationPending;
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (std.mem.eql(u8, doc_key, "doc:retry")) return error.InferenceUnavailable;
             if (!std.mem.eql(u8, doc_key, "doc:a")) return error.InternalFailure;
@@ -6802,6 +6807,11 @@ test "public document artifact reprocess handler returns accepted" {
             return .{ .handled = true, .accepted_sequence = 41 };
         }
     };
+
+    var moved = try handleReprocessDocumentArtifact(std.testing.allocator, "docs", "doc:moved", "document_units_v1", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
+    try std.testing.expectEqualStrings("artifact publication pending", moved.body);
 
     var resp = try handleReprocessDocumentArtifact(
         std.testing.allocator,
@@ -6853,6 +6863,7 @@ test "public document artifact range reprocess handler returns bounded summary" 
             req: db_mod.types.DocumentArtifactTableReprocessRequest,
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactRangeError!db_mod.types.DocumentArtifactTableReprocessResult {
+            if (std.mem.eql(u8, table_name, "moving")) return error.ArtifactPublicationPending;
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
             if (req.selection != expected_selection) return error.InternalFailure;
@@ -6897,6 +6908,11 @@ test "public document artifact range reprocess handler returns bounded summary" 
             };
         }
     };
+
+    var moved = try handleReprocessDocumentArtifactRange(std.testing.allocator, "moving", "document_units_v1", "{}", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
+    try std.testing.expectEqualStrings("artifact publication pending", moved.body);
 
     var resp = try handleReprocessDocumentArtifactRange(
         std.testing.allocator,

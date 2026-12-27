@@ -29,7 +29,8 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 104 includes physical ownership of the serving vector WAL.
 // Version 105 includes dense map, residency, scratch and allocator counters.
 // Version 106 includes working memory and per-slice live demand.
-pub const abi_version: u32 = 0x8000_006b;
+// Version 108 carries model selection and ordered replay observations through the artifact owner.
+pub const abi_version: u32 = 0x8000_006c;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;

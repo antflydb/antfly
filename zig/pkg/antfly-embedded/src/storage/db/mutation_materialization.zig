@@ -96,6 +96,20 @@ fn requestContext(writes: anytype) ?@import("antfly_inference_execution_context"
     return if (@hasField(@TypeOf(writes.*), "context")) writes.context else null;
 }
 
+/// The caller owns one atomic batch reader. Reject misses using only
+/// the small receipt, then borrow the output and its exact receipt from
+/// the same commit. A probe can advance between these two reads.
+fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?struct { output: []const u8, receipt: []const u8 } {
+    const prior = read.get(state.key) catch |err| if (err == error.NotFound) return null else return err;
+    if (!asset_producer_mod.ModelReceipt.sameInput(prior, state.value)) return null;
+    comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
+    var values: [2]?[]const u8 = undefined;
+    try read.getManySorted(&.{ key, state.key }, &values);
+    const receipt = values[1] orelse return null;
+    if (!asset_producer_mod.ModelReceipt.sameInput(receipt, state.value)) return null;
+    return .{ .output = values[0] orelse return null, .receipt = receipt };
+}
+
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
     return struct {
         const Implementation = S;
@@ -5765,18 +5779,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (state_value) |value| alloc.free(value);
             if (!force_reprocess and state_key != null and state_value != null) cached: {
-                // Probe the small state first so a miss never loads a large
-                // old output. A live probe alone cannot pair the two values.
-                const store = S.ownerField(db, "core").*.store;
-                const prior = store.get(alloc, state_key.?) catch |err| if (err == error.NotFound) break :cached else return err;
-                defer alloc.free(prior);
-                if (!asset_producer_mod.ModelReceipt.sameInput(prior, state_value.?)) break :cached;
-                comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
-                var values: [2]?[]const u8 = undefined;
-                var pair = try store.readManyConsistent(&.{ key, state_key.? }, &values);
-                defer pair.abort();
-                const value = values[0] orelse break :cached;
-                if (!asset_producer_mod.ModelReceipt.sameInput(values[1] orelse break :cached, state_value.?)) break :cached;
+                var read = try S.ownerField(db, "core").*.store.beginAtomicBatchRead();
+                defer read.abort();
+                const pair = try matchingAsset(&read, key, .{ .key = state_key.?, .value = state_value.? }) orelse break :cached;
+                const value = pair.output;
                 try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
                 try appendInlineFullTextDocument(alloc, documents, key, value, text_indexes);
                 try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);

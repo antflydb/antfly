@@ -29,6 +29,7 @@ const Wire = struct {
     producer_generation: u64,
     execution_identity: ?publication.Digest = null,
     invocation_digest: ?publication.Digest = null,
+    invocation_replay: ?publication.InvocationPage = null,
     producer_artifact_name: []const u8 = "",
     producer_scope_key: []const u8 = "",
     sources: []const publication.Source,
@@ -64,6 +65,13 @@ fn writeMode(command: publication.Command, stream: anytype, comptime compact: bo
         }
     }
     inline for (comptime std.meta.fieldNames(publication.Command)) |reflected_name| {
+        if (comptime std.mem.eql(u8, reflected_name, "invocation_replay")) {
+            if (command.invocation_replay) |page| {
+                try stream.objectField(reflected_name);
+                try stream.write(page);
+            }
+            continue;
+        }
         if (comptime std.mem.eql(u8, reflected_name, "execution_identity") or std.mem.eql(u8, reflected_name, "invocation_digest")) continue;
         try stream.objectField(reflected_name);
         if (comptime std.mem.eql(u8, reflected_name, "mutations")) {
@@ -104,6 +112,7 @@ pub fn parseValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.
     return fromWire(alloc, try std.json.innerParseFromValue(Wire, alloc, value, options));
 }
 fn fromWire(alloc: std.mem.Allocator, wire: Wire) std.json.ParseFromValueError!publication.Command {
+    if (wire.invocation_replay) |page| if (page.rows.len == 0 or page.rows.len > publication.InvocationPage.max_rows) return error.LengthMismatch;
     if (wire.sources.len > publication.max_source_documents or wire.artifact_sources.len > publication.max_source_documents or wire.mutations.len > publication.max_mutations) return error.LengthMismatch;
     if (wire.mutation_preconditions.len > publication.max_source_documents - wire.artifact_sources.len) return error.LengthMismatch;
     var remaining: usize = publication.max_payload_bytes;
@@ -136,6 +145,49 @@ fn fromWire(alloc: std.mem.Allocator, wire: Wire) std.json.ParseFromValueError!p
         if (comptime std.mem.eql(u8, reflected_name, "mutations")) result.mutations = effects else @field(result, reflected_name) = @field(wire, reflected_name);
     }
     return result;
+}
+
+test "ordered artifact inventory model replay page preserves ordered identities and rejects mixed claims" {
+    const a = std.testing.allocator;
+    const codec = @import("artifact_publication_transport_codec.zig");
+    var rows = [_]publication.InvocationPage.Row{
+        .{ .document = "", .target = @splat(1) },
+        .{ .document = "doc\x00\xff", .target = @splat(2) },
+    };
+    const owner: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
+    var command = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .rows = &rows });
+    try command.validate(a);
+    try std.testing.expect(command.requiresModelReader());
+    const json = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(publication.Command, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(command, parsed.value);
+    const payload = try codec.encodeAlloc(a, command);
+    defer a.free(payload);
+    try std.testing.expect(codec.controlAdmissionHint(payload));
+    const single = publication.Command.requestInvocation(owner, "brief", .{ .generation = 19, .rows = rows[0..1] });
+    try std.testing.expectEqual((try codec.encodedLength(single)) + 4 + rows[1].document.len + 32, payload.len);
+    var decoded = try codec.decodeBorrowed(a, payload);
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(command, decoded.command);
+
+    command.invocation_replay.?.generation += 1;
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
+    command.invocation_replay.?.generation -= 1;
+    rows[1].target[3] ^= 1;
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
+    rows[1].document = "";
+    command.publication_digest = command.digest();
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
+    rows[1].document = "doc";
+    command.invocation_digest = @splat(4);
+    command.publication_digest = command.digest();
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
+    command.invocation_digest = null;
+    command.mode = .activate;
+    command.publication_digest = command.digest();
+    try std.testing.expectError(error.InvalidBatchRequest, command.validate(a));
 }
 
 test "ordered artifact inventory unit reconciliation control preserves scope and bounded claims" {

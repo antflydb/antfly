@@ -723,6 +723,7 @@ pub const EnrichmentExecutionConfig = struct {
     ocr_recovery_model: ?ExecutionModelName = null,
     ocr_detector_model: ?ExecutionModelName = null,
     invocation_model: ?ExecutionModelName = null,
+    model_generation: ?u64 = null,
     max_encoded_bytes_per_attachment: ?u64 = null,
     max_ocr_recovery_regions: ?u8 = null,
     max_output_tokens_per_item: ?u32 = null,
@@ -734,7 +735,8 @@ pub const EnrichmentExecutionConfig = struct {
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |field| {
             const value = @field(self, field);
-            if (value != null or !(comptime std.mem.endsWith(u8, field, "_model"))) {
+            const binding = comptime std.mem.endsWith(u8, field, "_model") or std.mem.eql(u8, field, "model_generation");
+            if (value != null or !binding) {
                 try jw.objectField(field);
                 try jw.write(value);
             }
@@ -1724,6 +1726,9 @@ pub const ScanResult = struct {
 };
 
 pub const DocumentArtifactReprocessShardResume = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []const u8,
     limit: u32 = 0,
@@ -1770,9 +1775,35 @@ pub const QualitySummary = struct {
 };
 /// Immutable selection for a single replacement. Bytes 1..33 identify
 /// outgoing evidence. The rest bind the job to the admitted recipe and
-/// both active overrides so a later change cannot silently retarget it.
+/// all active overrides, including the deployment that selected them.
+/// A rollback can restore the same model names but never an older job.
 pub const ModelRotation = struct {
-    pub const Binding = [65]u8;
+    pub const Binding = [73]u8;
+    pub const InvocationTarget = struct {
+        digest: [32]u8,
+        generation: u64,
+        epoch: u64,
+
+        // A replica may apply a replay before its execution policy arrives.
+        // Only the matching deployment can run. An older policy must not
+        // consume a replay this replica may need on becoming the leader.
+        pub fn current(self: *const InvocationTarget, installed: u64, authority: u64) !bool {
+            if (self.epoch != authority) return false;
+            if (installed < self.generation) return error.ArtifactPublicationPending;
+            return installed == self.generation;
+        }
+    };
+
+    pub fn withGeneration(binding: Binding, number: u64) Binding {
+        var updated = binding;
+        std.mem.writeInt(u64, updated[65..], number, .little);
+        return updated;
+    }
+
+    pub fn generation(binding: *const Binding) u64 {
+        return std.mem.readInt(u64, binding[65..], .little);
+    }
+
     pub fn bind(recovery: bool, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8) Binding {
         return bindRole(@intFromBool(recovery), previous, producer, reader, fallback, "", "");
     }
@@ -1781,7 +1812,7 @@ pub const ModelRotation = struct {
     pub const invocation: u8 = 3;
 
     pub fn bindRole(role: u8, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8, detection: []const u8, direct: []const u8) Binding {
-        var result: Binding = undefined;
+        var result: Binding = @splat(0);
         result[0] = role;
         std.crypto.hash.sha2.Sha256.hash(previous, result[1..33], .{});
         var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1801,13 +1832,20 @@ pub const ModelRotation = struct {
     }
 
     pub fn activeBinding(role: u8, producer: []const u8, policy: anytype) Binding {
-        return bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        const binding = bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        return withGeneration(binding, policy.model_generation orelse 0);
     }
 
-    pub fn verify(binding: Binding, producer: []const u8, policy: anytype) bool {
-        if (binding[0] > invocation) return false;
+    pub const Deployment = enum { pending, current, superseded };
+
+    pub fn deployment(binding: *const Binding, producer: []const u8, policy: anytype) Deployment {
+        if (binding[0] > invocation) return .superseded;
+        const installed = policy.model_generation orelse 0;
+        const required = generation(binding);
+        if (installed < required) return .pending;
+        if (installed > required) return .superseded;
         const active = activeBinding(binding[0], producer, policy);
-        return std.mem.eql(u8, binding[33..], active[33..]);
+        return if (std.mem.eql(u8, binding[33..65], active[33..65])) .current else .superseded;
     }
 };
 
@@ -1815,6 +1853,8 @@ pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, pre
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     model_binding: ?ModelRotation.Binding = null,
+    /// Coordinator only. A job can persist unadmitted shards for another pass.
+    defer_unassigned: bool = false,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
     // dropping the flag can only narrow the selection to an empty range.
     exact: bool = false,
@@ -1833,6 +1873,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
+            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
             const emit = if (comptime std.mem.eql(u8, name, "model_binding")) self.model_binding != null else if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
@@ -1855,6 +1896,9 @@ pub const DocumentArtifactReprocessFailure = struct {
 };
 
 pub const DocumentArtifactReprocessShardCursor = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []u8,
     scanned: usize = 0,

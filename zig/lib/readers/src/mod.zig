@@ -2037,6 +2037,15 @@ pub fn checkedDocumentResults(a: Allocator, json: []const u8, comptime check: fn
 // evidence that the typed image result would otherwise discard. In particular
 // a low score or a composite read must not become a clean, unattributed read.
 fn hasReaderEvidence(row: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "completion", "status" }) |name| {
+        if (row.get(name)) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return true;
+    }
+    // Region.confidence preserves numbers. Do not allow a string coerced
+    // to f64 by a typed decoder to stand in for a reported numeric score.
+    if (row.get("confidence")) |value| switch (value) {
+        .null, .integer, .float, .number_string => {},
+        else => return true,
+    };
     for ([_][]const u8{ "warning", "extraction_warning", "base_reader_attribution", "reader_attribution" }) |key|
         if (row.get(key)) |v| if (v != .null) return true;
     for ([_][]const u8{ "reader_evidence", "children" }) |key|
@@ -2212,15 +2221,19 @@ test "antfly reader retains ambiguous metadata for legacy images without copying
         \\{"object":"read","index":0,"text":"first","regions":[{"text":"first","confidence":0.2}]},
         \\{"object":"read","index":1,"text":"second","confidence":0.2},
         \\{"object":"read","index":2,"text":"third","regions":[{"text":"third","validated":true}]},
-        \\{"object":"read","index":3,"text":"last","warning":"partial"}
+        \\{"object":"read","index":3,"text":"warning","warning":"partial"},
+        \\{"object":"read","index":4,"text":"composite","children":[{}]},
+        \\{"object":"read","index":5,"text":"last","regions":[{"text":"last","status":"truncated"}]}
         \\],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
-    , 4);
+    , 6);
     defer batch.deinit(a);
     try std.testing.expect(batch.items[0].document_json == null);
     try std.testing.expectEqual(@as(f64, 0.2), batch.items[0].regions[0].confidence.?);
     try std.testing.expect(std.mem.indexOf(u8, batch.items[1].document_json.?, "confidence") != null);
     try std.testing.expect(std.mem.indexOf(u8, batch.items[2].document_json.?, "validated") != null);
     try std.testing.expect(std.mem.indexOf(u8, batch.items[3].document_json.?, "partial") != null);
+    try std.testing.expect(batch.items[4].document_json != null);
+    try std.testing.expect(batch.items[5].document_json != null);
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {

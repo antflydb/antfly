@@ -572,8 +572,14 @@ pub const StorageOwnerRuntimeHooks = struct {
             .enqueue_status = enqueueArtifactPublicationStatus,
             .enqueue_tracked_status = if (self.config.artifact_publication_enqueue_tracked_fn != null) enqueueTrackedArtifactPublicationStatus else null,
             .applied_fn = if (self.config.artifact_publication_applied_fn != null) artifactPublicationApplied else null,
+            .can_produce_fn = if (self.config.promotion_owner_fn != null) canProduceArtifact else null,
             .upload_recovery = .{ .recover = recoverArtifactUploads, .should_poll = shouldRecoverArtifactUploads },
         };
+    }
+
+    // Both hooks use the same per-group Raft leadership source.
+    fn canProduceArtifact(ptr: *anyopaque) callconv(.c) u8 {
+        return @intFromBool(isLocalPromotionOwner(ptr));
     }
 
     fn shouldRecoverArtifactUploads(ptr: *anyopaque, tick: @import("antfly_local_sources").storage_db_artifact_publication.UploadRecoveryTick) bool {
@@ -6578,11 +6584,18 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
-            const accepted = handle.db.reprocessDocumentArtifactAcceptance(
+            var deferred: db_mod.DB.DeferredReplays = .{};
+            const accepted = handle.db.submitArtifactReprocess(
                 handle.alloc,
                 parsed.value.doc_key,
                 parsed.value.artifact_name,
-            ) catch |err| return storageOwnerStatusFromError(err);
+                &deferred,
+            ) catch |err| switch (err) {
+                error.ArtifactPublicationPending => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            };
+            if (deferred.probe) |probe|
+                return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .observe_invocation = probe });
             return storageOwnerArtifactJsonResponse(out_response, accepted);
         },
         .reprocess_document_range => {
@@ -6593,12 +6606,23 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
-            var result = handle.db.reprocessDocumentArtifactRange(
+            if (parsed.value.observe_invocation) |probe| {
+                const index = handle.db.observeModelReplay(probe) catch |err| return storageOwnerStatusFromError(err);
+                return storageOwnerArtifactJsonResponse(out_response, .{ .sequence = index });
+            }
+            var deferred: db_mod.DB.DeferredReplays = .{};
+            var result = handle.db.reprocessArtifactPage(
                 handle.alloc,
                 parsed.value.artifact_name,
                 parsed.value.request,
-            ) catch |err| return storageOwnerStatusFromError(err);
+                &deferred,
+            ) catch |err| switch (err) {
+                error.ArtifactPublicationPending => return storageOwnerArtifactJsonResponse(out_response, .{ .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            };
             defer result.deinit(handle.alloc);
+            if (deferred.probe) |probe|
+                return storageOwnerArtifactJsonResponse(out_response, .{ .observe_invocation = probe, .page = result });
             return storageOwnerArtifactJsonResponse(out_response, result);
         },
         .list_repair_issues => {

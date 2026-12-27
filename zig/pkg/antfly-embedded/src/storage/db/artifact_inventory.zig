@@ -153,7 +153,7 @@ pub const Catalogs = struct {
             // producer alone cannot tell an older replica to use them.
             if (cfg.execution_json.len != 0) {
                 const policy = try @import("enrichment/execution_policy.zig").parseExecutionPolicyJson(alloc, cfg.execution_json);
-                if (policy.ocr_reader_model != null or policy.ocr_recovery_model != null or policy.ocr_detector_model != null or policy.invocation_model != null) return model_rotation_protocol;
+                if (policy.ocr_reader_model != null or policy.ocr_recovery_model != null or policy.ocr_detector_model != null or policy.invocation_model != null or policy.model_generation != null) return model_rotation_protocol;
             }
             visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
             if (visual_floor == max_effect_protocol) return visual_floor;
