@@ -381,17 +381,19 @@ const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
 /// The callback must revalidate the supplied catalog fence at the read boundary.
 pub const StatementParticipantReader = struct {
     handoff: ?DecisionHandoff = null,
+    // Advisory clock sample only. Never authorizes a participant decision.
+    assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64) anyerror!u128 = null,
     ptr: *anyopaque,
     read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
 };
 
-// Distinct from legacy status even if a peer ignores the version header.
-const StatementParticipantRequest = struct {
+// No transaction identifier is needed to sample the durable clock. A
+// response belongs to one route and cannot act as a decision or receipt.
+const StatementClockRequest = struct {
     table: []const u8,
-    participant_id_hex: [32]u8,
     fence: StatementFence,
 
-    fn validate(self: @This(), group_id: u64, table_name: []const u8) ![16]u8 {
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
         if (!std.mem.eql(u8, self.table, table_name) or table_name.len == 0 or
             std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
             std.mem.indexOfAny(u8, table_name, "/\\?#%") != null or
@@ -402,6 +404,59 @@ const StatementParticipantRequest = struct {
             if (self.fence.route.execution != .replicated) return error.InvalidParticipantRequest;
         }
         self.fence.validate() catch return error.InvalidParticipantRequest;
+    }
+};
+
+pub const StatementClockResponse = struct {
+    request_digest: [64]u8,
+    row_since: [16]u8,
+
+    fn decode(self: @This(), body: []const u8) !u128 {
+        if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body))) return error.InvalidParticipantResponse;
+        const at = std.mem.readInt(u128, &self.row_since, .big);
+        if (at == 0 or at == std.math.maxInt(u128)) return error.InvalidParticipantResponse;
+        return at;
+    }
+};
+
+pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !StatementClockResponse {
+    if (body.len > 16384) return error.InvalidParticipantRequest;
+    const parsed = std.json.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    defer parsed.deinit();
+    try parsed.value.validate(group, table);
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    const sample = reader.assignment orelse return error.ReadUnavailable;
+    const at = try sample(reader.ptr, alloc, table, parsed.value.fence, deadline);
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    var result = StatementClockResponse{ .request_digest = participantRequestDigest(body), .row_since = undefined };
+    std.mem.writeInt(u128, &result.row_since, at, .big);
+    _ = try result.decode(body);
+    return result;
+}
+
+pub fn fetchStatementClock(client: *http_client_mod.ApiHttpClient, uri: []const u8, table: []const u8, fence: StatementFence, deadline: u64, cancellation: db_mod.types.CancellationToken) !u128 {
+    const group = fence.route.group_id;
+    const request = StatementClockRequest{ .table = table, .fence = fence };
+    try request.validate(group, table);
+    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    defer client.alloc.free(body);
+    var response = try client.fetchGroupStatementClock(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline), cancellation);
+    defer response.deinit(client.alloc);
+    const parsed = try std.json.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    try cancellation.check();
+    _ = try remainingDeadlineTimeoutMs(deadline);
+    return parsed.value.decode(body);
+}
+
+// Distinct from legacy status even if a peer ignores the version header.
+const StatementParticipantRequest = struct {
+    table: []const u8,
+    participant_id_hex: [32]u8,
+    fence: StatementFence,
+
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) ![16]u8 {
+        try (StatementClockRequest{ .table = self.table, .fence = self.fence }).validate(group_id, table_name);
         var id: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&id, &self.participant_id_hex) catch return error.InvalidParticipantRequest;
         if (!std.mem.eql(u8, &self.participant_id_hex, &std.fmt.bytesToHex(id, .lower))) return error.InvalidParticipantRequest;
@@ -549,6 +604,87 @@ test "retained read client search cohort only resamples a busy statement partici
     try http_client_mod.expectStatementParticipantBusyForTest();
 }
 
+fn statementReadbackFixture() !StatementParticipantRequest {
+    const incarnation: [32]u8 = @splat('a');
+    const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
+    return .{
+        .table = "docs",
+        .participant_id_hex = @splat('f'),
+        .fence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = incarnation,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .statement_timeline = try Timeline.derive(incarnation, 3, 1),
+            .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
+        },
+    };
+}
+
+test "retained read client search cohort samples committed row clocks only on the bound maintenance route" {
+    const a = std.testing.allocator;
+    const req = try statementReadbackFixture();
+    const body = try std.json.Stringify.valueAlloc(a, StatementClockRequest{ .table = req.table, .fence = req.fence }, .{});
+    defer a.free(body);
+    const Clock = struct {
+        calls: usize = 0,
+        mismatched: bool = false,
+        cancel: std.atomic.Value(bool) = .init(false),
+        cancel_during: bool = false,
+
+        fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
+            return error.UnexpectedParticipantRead;
+        }
+
+        fn sample(ptr: *anyopaque, _: std.mem.Allocator, name: []const u8, fence: StatementFence, until: u64) anyerror!u128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", name);
+            try std.testing.expectEqual(6, fence.route.group_id);
+            try std.testing.expect(until > platform_time.monotonicNs());
+            self.calls += 1;
+            return (@as(u128, 123) << 64) + 7;
+        }
+
+        fn reader(self: *@This()) StatementParticipantReader {
+            return .{ .ptr = self, .read = read, .assignment = sample };
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const Client = http_client_mod.ApiHttpClient;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/groups/6/tables/docs/txn-status"));
+            try std.testing.expectEqualStrings(Client.statement_clock_version, request.header(Client.statement_participant_header).?);
+            const budget = try std.fmt.parseUnsigned(u32, request.header(contract.status_remaining_ms_header).?, 10);
+            try std.testing.expect(budget > 0 and budget < request.timeout_ms.?);
+            try std.testing.expectEqual(@as(usize, 1024), request.max_response_bytes.?);
+            const until = platform_time.monotonicNs() +| @as(u64, budget) * std.time.ns_per_ms;
+            var response = try readStatementClock(self.reader(), alloc, 6, "docs", request.body, until);
+            if (self.mismatched) response.request_digest[0] ^= 1;
+            if (self.cancel_during) self.cancel.store(true, .release);
+            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, response, .{}) };
+        }
+    };
+    var clock: Clock = .{};
+    var client = http_client_mod.ApiHttpClient.init(a, .{ .ptr = &clock, .vtable = &.{ .execute = Clock.execute } });
+    const uri = "http://127.0.0.1:7777";
+    const until = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    try std.testing.expectError(error.Unauthorized, fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 6, "wrong", body, until));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 5, "docs", body, until));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(clock.reader(), a, 6, "docs", body, until));
+    try std.testing.expectError(error.Timeout, readStatementClock(clock.reader(), a, 6, "docs", body, 0));
+    try std.testing.expectEqual(0, clock.calls);
+    _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
+    try std.testing.expectEqual((@as(u128, 123) << 64) + 7, try fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
+    clock.mismatched = true;
+    try std.testing.expectError(error.InvalidParticipantResponse, fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
+    clock.mismatched = false;
+    clock.cancel_during = true;
+    try std.testing.expectError(error.Canceled, fetchStatementClock(&client, uri, "docs", req.fence, until, .fromAtomic(&clock.cancel)));
+    try std.testing.expectEqual(3, clock.calls);
+}
+
 test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {
     const a = std.testing.allocator;
     const Probe = struct {
@@ -570,21 +706,7 @@ test "retained read client search cohort binds participant readback to transacti
     };
     var probe: Probe = .{};
     const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read };
-    const incarnation: [32]u8 = @splat('a');
-    const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
-    const req: StatementParticipantRequest = .{
-        .table = "docs",
-        .participant_id_hex = @splat('f'),
-        .fence = .{
-            .metadata_group_id = 1,
-            .metadata_incarnation = incarnation,
-            .catalog_revision = 2,
-            .table_id = 3,
-            .topology_epoch = 4,
-            .statement_timeline = try Timeline.derive(incarnation, 3, 1),
-            .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
-        },
-    };
+    const req = try statementReadbackFixture();
     const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(bytes);
     const deadline = platform_time.monotonicNs() + std.time.ns_per_s;

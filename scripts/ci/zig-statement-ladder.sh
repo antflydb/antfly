@@ -42,7 +42,8 @@ fi
 release_checks=()
 if [[ "$stage" == release ]]; then
     targets+=(antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
-        "-Dstorage-owner-source-test-filter=owner descriptor admission")
+        "-Dstorage-owner-source-test-filter=owner descriptor admission"
+        "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
         "time series pinned scalar coverage follows structural path facts across reopen and replay"
         "time series pinned numeric coverage survives replay and declines lossy generations"
@@ -110,6 +111,8 @@ if [[ "$stage" == release ]]; then
         "opaque read session ranked reader survives publication across the compiled boundary"
         "opaque read session document reader crosses native owner and retires bounded windows"
         "opaque read session relational snapshot pages retain exact values after close"
+        "compiled timeline owner metadata adapter distinguishes absent decisions from stale deliveries"
+        "compiled timeline owner survives remount and rejects obsolete apply"
         "owner descriptor admission absorbs a short registry collision but yields prolonged contention"
         "owner descriptor admission budgets scheduled repairs after the last catalog read"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"
@@ -200,6 +203,7 @@ fi
 # must not silently remove a release gate.
 for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
+    "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
@@ -287,6 +291,7 @@ for required in \
     "retained read client search cohort treats a limiting applied wake as a hint only" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
     "retained read client search cohort bounds recovery fanout independently of hint hash" \
+    "retained read client search cohort samples committed row clocks only on the bound maintenance route" \
     "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
     "api query contract published consistency identifies the physical vector index locally and per shard" \
     "retained read client search cohort forwards published pins only from a capable storage owner" \

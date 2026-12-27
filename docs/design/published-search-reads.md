@@ -71,7 +71,9 @@ workloads and report outliers separately from correctness failures.
 - [ ] At a fixed clock, recover a lost close after leader handoff or
   a cold start. A future hint must leave a reachable decision runnable.
   Require idle followers to avoid active retries. Test independent
-  leaders with no shared memory and a stationary physical clock.
+  leaders with no shared memory, stationary and oscillating clocks,
+  voter rotation and a later prepare that aborts. Require the restored
+  committed row time and reject stale routes, seals and late replies.
 - [ ] Repeat the 32,000-row plain and indexed controls. Require every
   batch to finish without ambiguous outcomes or internal timeouts.
   Pause a caught-up worker and verify one pending journal record,

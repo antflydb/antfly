@@ -5626,6 +5626,14 @@ pub const ApiHttpClient = struct {
     }
 
     pub const statement_handoff_version = "handoff-1";
+    pub const statement_clock_version = "clock-1";
+
+    pub fn fetchGroupStatementClock(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32, cancellation: db_mod.types.CancellationToken) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        try cancellation.check();
+        var control = http_common.RequestCancellation.fromToken(cancellation);
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, .clock, &control);
+    }
 
     pub fn submitGroupStatementHandoff(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
         if (self.internal_service == null) return error.Unauthorized;
@@ -5636,7 +5644,7 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
     }
 
-    const TxnControlOperation = enum { status, participant, handoff, install };
+    const TxnControlOperation = enum { status, participant, handoff, clock, install };
 
     fn fetchGroupTxnControl(
         self: *ApiHttpClient,
@@ -5678,8 +5686,14 @@ pub const ApiHttpClient = struct {
             status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
             header_count += 1;
         }
-        if (operation == .participant or operation == .handoff) {
-            status_headers[header_count] = .{ .name = statement_participant_header, .value = if (operation == .handoff) statement_handoff_version else "1" };
+        const version: ?[]const u8 = switch (operation) {
+            .participant => "1",
+            .handoff => statement_handoff_version,
+            .clock => statement_clock_version,
+            .status, .install => null,
+        };
+        if (version) |value| {
+            status_headers[header_count] = .{ .name = statement_participant_header, .value = value };
             header_count += 1;
         }
         const headers = status_headers[0..header_count];
@@ -5700,7 +5714,11 @@ pub const ApiHttpClient = struct {
             .content_type = "application/json",
             .body = body,
             .headers = headers,
-            .max_response_bytes = if (operation == .install) txn_contract.max_split_install_reply_bytes else null,
+            .max_response_bytes = switch (operation) {
+                .install => txn_contract.max_split_install_reply_bytes,
+                .clock => 1024,
+                else => null,
+            },
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
         });

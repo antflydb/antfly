@@ -10483,6 +10483,8 @@ const StatementStats = struct {
         close_projection_ns,
         close_slice_reuses,
         close_raised_targets,
+        close_clock_samples,
+        close_clock_misses,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -12320,6 +12322,9 @@ pub const DataServer = struct {
             for (0..Schedule.visit_attempts) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 const route = self.statementCloseRoute(visit.range.group_id);
+                // The local QuePaxa mount may have retired permanently.
+                // A fresh dispatch will recheck the placement.
+                if (route == .unavailable) break;
                 const goal = self.statement_closes.target(table.name, route != .raft);
                 self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal) catch |err| switch (err) {
                     // Sample again on the periodic pass, with a new route
@@ -12348,6 +12353,26 @@ pub const DataServer = struct {
                     },
                 };
                 break;
+            }
+
+            // On a stationary clock, a new leader may host none of the
+            // participants. Sample the row floor once per range during
+            // periodic maintenance, after releasing all proposal guards.
+            // A failed observation must never arm a retry on a follower.
+            if (self.statement_closes.needsPeerClock() and
+                (visit.range.start_key.len != 0 or visit.range.end_key != null))
+            {
+                // The sweep already consumed this visit. Keep a bounded
+                // budget for the sample even after slow route discovery.
+                if (self.background_jobs_shutdown.load(.acquire)) return;
+                const sample_deadline = platform_time.monotonicNs() +| operation_ns;
+                const stamp = self.sampleStatementClock(if (batch) |*cut| cut else null, table.name, table.table_id, table.statement_timeline.?.lineage, visit.range.group_id, sample_deadline) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    self.statement_stats.add(.close_clock_misses, 1);
+                    continue;
+                };
+                self.statement_stats.add(.close_clock_samples, 1);
+                self.statement_closes.observeAssignment(table.name, stamp);
             }
         }
     }
@@ -12652,6 +12677,66 @@ pub const DataServer = struct {
         return committedDecisionInstant(decision, group, version, groups);
     }
 
+    fn statementPeerUri(self: *DataServer, alloc: std.mem.Allocator, group: u64, observed: ControlRouteOwner, deadline: u64, clock_round: ?u64) ![]u8 {
+        const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
+        // Refresh stale placement only before dispatch. The control cache
+        // and the caller may use different monotonic clock domains.
+        var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        clock.deadline_ns = clock.deadlineFrom(.{ .deadline_ns = deadline });
+        const peers = try self.acquireControlPeers(metadata, group, observed, .{ .clock = clock });
+        defer peers.release();
+        const target = if (clock_round != null and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+            try peers.clockVoter(group, observed.node, clock_round.?)
+        else
+            try self.controlRouteTarget(peers, group, observed);
+        return (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
+    }
+
+    fn statementPeerClient(self: *DataServer, alloc: std.mem.Allocator) !antfly.public_api.ApiHttpClient {
+        if (self.distributed_read_http_executor == null) return error.ReadUnavailable;
+        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        return client;
+    }
+
+    // Only a scheduling hint. Never forward a received request, join a
+    // cold owner open, publish a close, or ask consensus for ReadIndex here.
+    fn readStatementClock(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, deadline: u64) anyerror!u128 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        const group = fence.route.group_id;
+        const catalog = self.write_source.catalog;
+        const until = catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        const routes = antfly.public_api.table_catalog;
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
+        const expires = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, expires);
+        defer desc.deinit(alloc);
+        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        try target.validate();
+        const at = try owner.residentRowTime(group, table, desc, timeline.lineage, deadline);
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
+        if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        return at;
+    }
+
+    fn sampleStatementClock(self: *DataServer, batch: ?*const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, table_id: u64, lineage: [16]u8, group: u64, deadline: u64) !u128 {
+        const fence = if (batch != null and batch.?.table_id == table_id)
+            try statementGroupFenceFromSnapshot(batch.?, table, group, deadline, null)
+        else
+            try self.statementGroupFence(self.alloc, table, group, deadline);
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (table_id != fence.table_id or !std.meta.eql(lineage, timeline.lineage)) return error.TopologyChanged;
+        const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline });
+        if (observed.local or self.remote_metadata == null)
+            return readStatementClock(self, self.alloc, table, fence, deadline);
+        const uri = try self.statementPeerUri(self.alloc, group, observed, deadline, self.statement_closes.clock_round);
+        defer self.alloc.free(uri);
+        var client = try self.statementPeerClient(self.alloc);
+        return antfly.public_api.distributed_txn.fetchStatementClock(&client, uri, table, fence, deadline, .fromAtomic(&self.background_jobs_shutdown));
+    }
+
     // The submitting process may host neither participant. Dispatch once
     // using the same leader or voter authority as the other control RPCs.
     // The receiving endpoint is local-only and never forwards recursively.
@@ -12665,19 +12750,9 @@ pub const DataServer = struct {
         const group = fence.route.group_id;
         const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline });
         if (observed.local) return submitCommittedDecision(ptr, alloc, table, fence, id, version, groups, deadline, cancellation);
-        const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
-        // Refresh stale placement only before dispatch. The control cache
-        // and the caller may use different monotonic clock domains.
-        var clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
-        clock.deadline_ns = clock.deadlineFrom(.{ .deadline_ns = deadline });
-        const peers = try self.acquireControlPeers(metadata, group, observed, .{ .clock = clock });
-        defer peers.release();
-        const target = try self.controlRouteTarget(peers, group, observed);
-        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
+        const uri = try self.statementPeerUri(alloc, group, observed, deadline, null);
         defer alloc.free(uri);
-        if (self.distributed_read_http_executor == null) return error.ReadUnavailable;
-        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
-        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        var client = try self.statementPeerClient(alloc);
         try cancellation.check();
         return antfly.public_api.distributed_txn.forwardDecisionHandoff(&client, uri, table, fence, id, version, groups, deadline);
     }
@@ -17993,7 +18068,7 @@ pub const DataServer = struct {
         self.configureHotStandbyPublicGateState();
         self.attachHotStandbyExecutors(&api_server_cfg);
         if (comptime linked_storage) if (self.data_raft != null) {
-            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
+            api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .assignment = readStatementClock, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
             api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent };
         };
         if (self.backend_runtime) |runtime| {
@@ -52415,10 +52490,16 @@ const ControlReadGeneration = struct {
     }
 
     fn quepaxaHistoryProbeVoter(self: *const ControlReadGeneration, group_id: u64, local_node: u64) !u64 {
+        return self.clockVoter(group_id, local_node, 0);
+    }
+
+    // Rotate advisory observations even after a successful but stale
+    // reply. Mutation forwarding retains its original single destination.
+    fn clockVoter(self: *const ControlReadGeneration, group_id: u64, local_node: u64, round: u64) !u64 {
         const group = self.groups.get(group_id) orelse return error.GroupLeaderUnavailable;
         const count = group.nodes.items.len;
         if (count == 0) return error.GroupLeaderUnavailable;
-        const offset = quepaxaVoterOffset(group_id, count);
+        const offset = (quepaxaVoterOffset(group_id, count) + @as(usize, @intCast(round % count))) % count;
         for (0..count) |i| {
             const node = group.nodes.items[(offset + i) % count];
             if (node != local_node and self.nodes.contains(node)) return node;
@@ -92653,6 +92734,28 @@ fn implementationTests() type {
             try server.runLsmMaintenanceForegroundRound();
             try server.requestLsmMaintenanceBackground();
             try std.testing.expect(server.lsm_maintenance_future == null);
+        }
+
+        test "remote routing point reads rotate clock hints without changing delivery" {
+            const a = std.testing.allocator;
+            var peers = ControlReadGeneration{ .alloc = a };
+            defer peers.nodes.deinit(a);
+            defer peers.groups.deinit(a);
+            var group = ControlReadGeneration.Group{ .quepaxa_readable_count = 3 };
+            defer group.nodes.deinit(a);
+            try group.nodes.appendSlice(a, &.{ 1, 2, 3 });
+            try peers.groups.put(a, 601, group);
+            for (group.nodes.items) |node| try peers.nodes.put(a, node, @constCast("http://voter"));
+            const initial = try peers.quepaxaHistoryProbeVoter(601, 0);
+            var seen: [3]bool = @splat(false);
+            for (0..3) |round| {
+                const voter = try peers.clockVoter(601, 0, round);
+                try std.testing.expect(!seen[voter - 1]);
+                seen[voter - 1] = true;
+                try std.testing.expectEqual(initial, try peers.quepaxaHistoryProbeVoter(601, 0));
+                try std.testing.expect((try peers.clockVoter(601, initial, round)) != initial);
+            }
+            try std.testing.expectEqual(initial, try peers.clockVoter(601, 0, 3));
         }
 
         test "remote routing point reads retain restore identity and share a virtual deadline clock" {

@@ -335,6 +335,9 @@ pub const CloseSchedule = struct {
     // slot for ordinary sweeps. An ahead-of-clock vote in floors must
     // never hide a second, currently attainable decision.
     reachable: [64]std.atomic.Value(u128) = @splat(.init(0)),
+    // Only the sweep worker updates these from durable observations.
+    // Its sample can predate a concurrent publication or a clock rollback.
+    observed: [64]u128 = @splat(0),
     detached: [64]u128 = @splat(0),
     attempted: [64]std.atomic.Value(u128) = @splat(.init(0)),
     next_early_ns: std.atomic.Value(u64) = .init(0),
@@ -348,6 +351,9 @@ pub const CloseSchedule = struct {
     periodic_ns: u64 = 0,
     next_sweep_ns: std.atomic.Value(u64) = .init(0),
     sweep_physical_ns: ?u64 = null,
+    periodic_pass: bool = false,
+    periodic_high_ns: ?u64 = null,
+    clock_round: u64 = 0,
     pub const slice_attempts = 8;
 
     /// Reuse one warm table projection for at most one extra slice.
@@ -397,13 +403,29 @@ pub const CloseSchedule = struct {
     // Relearn the scheduling bound from durable progress on a cold
     // worker. Never advertise it as proof for any other owner.
     pub fn observeProgress(self: *CloseSchedule, table: []const u8, progress: visibility.Progress) void {
+        if (progress.seal == null) self.observeAssignment(table, @backingInt(progress.last));
+    }
+
+    // A remote sample supplies only the committed row time. Never accept
+    // another range's closed floor, vote, owner proof or physical clock.
+    pub fn observeAssignment(self: *CloseSchedule, table: []const u8, at: u128) void {
         const sample = self.sweep_physical_ns orelse return;
-        if (progress.seal != null) return;
-        const at = @backingInt(progress.last);
+        if (at == 0 or at == std.math.maxInt(u128)) return;
         // A new decision may have arrived since the sweep clock was
         // sampled. An old observation must never look like clock rollback.
-        if (at >> 64 <= sample and at > @backingInt(Time.tick(sample / quantum * quantum)))
-            raise(&self.reachable[slot(table)], at);
+        if (at >> 64 > sample or at <= @backingInt(Time.tick(sample / quantum * quantum))) return;
+        raise(&self.reachable[slot(table)], at);
+        const observed = &self.observed[slot(table)];
+        if (observed.* < at or observed.* >> 64 > sample) observed.* = at;
+    }
+
+    // When the rounded clock advances it covers the earlier logical
+    // counters. Probe peers only on stationary or regressing periodic
+    // samples. Exact notifications and resumed slices never drive polls.
+    pub fn needsPeerClock(self: *const CloseSchedule) bool {
+        const previous = self.periodic_high_ns orelse return false;
+        const sample = self.sweep_physical_ns orelse return false;
+        return self.periodic_pass and sample / quantum <= previous / quantum;
     }
 
     pub fn committed(self: *CloseSchedule, table: []const u8, encoded: [16]u8, physical_ns: u64) void {
@@ -558,7 +580,8 @@ pub const CloseSchedule = struct {
         const dirty = self.pending.fetchAnd(~selected, .acq_rel) & selected;
         _ = self.deferred.fetchAnd(~selected, .release);
         const changes = if (regular) self.changes.swap(0, .acq_rel) else 0;
-        self.sample_slots = if (now >= self.periodic_ns) all else changes;
+        self.periodic_pass = now >= self.periodic_ns;
+        self.sample_slots = if (self.periodic_pass) all else changes;
         self.active = self.sample_slots;
         @memset(&self.detached, 0);
         // Keep an immutable minimum for the entire sweep, including retries
@@ -615,6 +638,7 @@ pub const CloseSchedule = struct {
             const prior = self.reachable[i].load(.acquire);
             const ready = @max(
                 if (sample and highest >> 64 <= physical_ns) highest else 0,
+                if (self.observed[i] >> 64 <= physical_ns) self.observed[i] else 0,
                 if (prior >> 64 <= physical_ns) prior else 0,
             );
             if (future) {
@@ -625,8 +649,12 @@ pub const CloseSchedule = struct {
     }
 
     pub fn finish(self: *CloseSchedule, now: u64) void {
+        if (self.periodic_pass) {
+            if (self.needsPeerClock()) self.clock_round +%= 1;
+            if (self.sweep_physical_ns) |sample| self.periodic_high_ns = @max(self.periodic_high_ns orelse 0, sample);
+            self.periodic_ns = now +| std.time.ns_per_s;
+        }
         self.sweep_physical_ns = null;
-        if (self.sample_slots == all) self.periodic_ns = now +| std.time.ns_per_s;
         self.active = 0;
         self.wake.store(self.periodic_ns, .release);
         self.earliest.store(now, .release);
@@ -1004,6 +1032,82 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     schedule.dispatch(period);
     _ = schedule.sweepTime(physical);
     try std.testing.expectEqual(decision, (try schedule.target("docs", mounted).through(idle)).?);
+
+    // Independent workers with disjoint placements. The participant
+    // never owns the idle shard. Restart both after snapshot restore.
+    // There are no in-memory notifications or query-driven writes.
+    var participant: CloseSchedule = .{};
+    var sibling: CloseSchedule = .{};
+    participant.dispatch(0);
+    _ = participant.sweepTime(physical);
+    participant.observeProgress("docs", current);
+    participant.finish(0);
+    sibling.dispatch(0);
+    _ = sibling.sweepTime(physical);
+    try std.testing.expect(!sibling.needsPeerClock());
+    sibling.observeProgress("docs", idle);
+    sibling.finish(0);
+    sibling.dispatch(period);
+    _ = sibling.sweepTime(physical);
+    try std.testing.expect(sibling.needsPeerClock());
+    sibling.observeAssignment("docs", @backingInt(future));
+    sibling.observeAssignment("docs", @backingInt(current.last));
+    try std.testing.expect(try sibling.target("docs", mounted).through(idle) == null);
+    sibling.finish(period);
+    try std.testing.expect(!sibling.due(period + q));
+    sibling.dispatch(2 * period);
+    _ = sibling.sweepTime(physical);
+    const recovered = sibling.target("docs", mounted);
+    try std.testing.expectEqual(decision, (try recovered.through(idle)).?);
+    try std.testing.expect(try recovered.through(current) == null);
+    sibling.finish(2 * period);
+    sibling.dispatch(3 * period);
+    _ = sibling.sweepTime(physical + q);
+    try std.testing.expect(!sibling.needsPeerClock());
+
+    // A previous, higher physical sample must not permanently mask an
+    // attainable assignment after a rollback, even if both sources of
+    // hints have seen that higher sample.
+    const higher_tick = try Time.tick(physical + q).next();
+    var past: [16]u8 = undefined;
+    std.mem.writeInt(u128, &past, @backingInt(higher_tick), .big);
+    sibling.committed("docs", past, physical + q);
+    sibling.observeAssignment("docs", @backingInt(higher_tick));
+    sibling.finish(3 * period);
+    sibling.dispatch(4 * period);
+    _ = sibling.sweepTime(physical);
+    try std.testing.expect(sibling.needsPeerClock());
+    sibling.observeAssignment("docs", @backingInt(current.last));
+    sibling.finish(4 * period);
+    sibling.dispatch(5 * period);
+    _ = sibling.sweepTime(physical);
+    try std.testing.expectEqual(decision, (try sibling.target("docs", mounted).through(idle)).?);
+
+    // A clock can oscillate across the same two physical samples.
+    // Only the high end can accept a same-tick remote logical suffix.
+    var alternating: CloseSchedule = .{};
+    for (0..5) |turn| {
+        const at = turn * period;
+        alternating.dispatch(at);
+        _ = alternating.sweepTime(physical - (turn % 2));
+        if (turn == 0) {
+            try std.testing.expect(!alternating.needsPeerClock());
+        } else {
+            try std.testing.expect(alternating.needsPeerClock());
+            try std.testing.expectEqual(turn - 1, alternating.clock_round);
+            alternating.observeAssignment("docs", @backingInt(decision));
+        }
+        if (turn == 4) try std.testing.expectEqual(decision, (try alternating.target("docs", mounted).through(idle)).?);
+        alternating.finish(at);
+        // Dirtying every hash slot cannot substitute for a periodic
+        // dispatch or move the next peer sample forward.
+        alternating.changes.store(CloseSchedule.all, .release);
+        alternating.dispatch(at + q);
+        _ = alternating.sweepTime(physical);
+        try std.testing.expect(!alternating.needsPeerClock());
+        alternating.finish(at + q);
+        try std.testing.expectEqual(at + period, alternating.periodic_ns);
+    }
 
     // The only notification precedes clock catch-up and every group
     // returns NotLeader. A newly elected idle leader has no participant

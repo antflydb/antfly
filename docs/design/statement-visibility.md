@@ -114,6 +114,25 @@ siblings see it on the next pass. These fixed-size hints grant no read or
 write authority. Each owner must still prove its current route, mount,
 admission and completed prefix. Unresolved votes still cap visibility.
 
+A new leader can own none of the ranges that applied a decision.
+Normally the next clock sample covers earlier logical counters. If the
+rounded periodic clock stops or moves backward, the close worker samples
+the committed row time of each range of a distributed table, including
+remote placements. A volume of ordinary notifications cannot start
+these probes. Each visit has its own bounded sampling budget, even
+after slow route discovery. A failed sample waits for a later periodic
+pass. The QuePaxa target rotates across eligible voters on each pass.
+
+A local sample borrows a resident owner and checks the mount under the
+apply fence. An authenticated peer request carries the same table,
+timeline, route and deadline checks. Its receiver reads only its own
+owner. It cannot forward, submit a close or acknowledge a write. The
+native probe checks the applied receipt and returns the row lower bound
+(`row_since`). A later prepare and abort can advance `last`, while a
+heartbeat can advance `closed`. Neither changes the committed rows.
+A discarded, late or stale sample cannot certify any reader. The next
+sweep must still acquire and validate each range independently.
+
 Keep the exact reader after retrying a displaced owner or aligning windows.
 The planner may fall back to scanning that reader when a projection is
 pending. Discarding the whole cut to seek acceleration can starve reads.
