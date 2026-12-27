@@ -2033,6 +2033,28 @@ pub fn checkedDocumentResults(a: Allocator, json: []const u8, comptime check: fn
     return (try decodeCheckedBatch(a, json, null, check)).items;
 }
 
+// Older image responses need not carry a document status. Preserve any
+// evidence that the typed image result would otherwise discard. In particular
+// a low score or a composite read must not become a clean, unattributed read.
+fn hasReaderEvidence(row: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "warning", "extraction_warning", "base_reader_attribution", "reader_attribution" }) |key|
+        if (row.get(key)) |v| if (v != .null) return true;
+    for ([_][]const u8{ "reader_evidence", "children" }) |key|
+        if (row.get(key)) |v| if (v != .array or v.array.items.len != 0) return true;
+    if (row.get("validated")) |v| if (v != .bool or v.bool) return true;
+    return false;
+}
+
+fn keepImageMetadata(row: std.json.ObjectMap) bool {
+    if (row.contains("status") or row.contains("source_id") or row.contains("reader_attribution") or hasReaderEvidence(row)) return true;
+    if (row.get("confidence")) |v| if (v != .null) return true;
+    // Region confidence itself survives in Region.
+    if (row.get("regions")) |regions| if (regions == .array) {
+        for (regions.array.items) |region| if (region == .object and hasReaderEvidence(region.object)) return true;
+    };
+    return false;
+}
+
 fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, comptime check: ?*const fn (Allocator, std.json.Value, []const u8) anyerror!void) !BatchResult {
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{ .parse_numbers = false });
     defer parsed.deinit();
@@ -2098,7 +2120,7 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
             };
         }
         if (check) |validate| if (item.completion == .complete) try validate(a, row, text.string);
-        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id"))
+        if (expected_images == null or keepImageMetadata(row.object))
             item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
         if (!document_images) {
             if (row.object.get("source_id")) |id| if (id != .null) {
@@ -2181,6 +2203,24 @@ test "antfly reader canonical decoding honors unresolved table findings" {
     , null);
     defer batch.deinit(a);
     try std.testing.expectError(error.DocumentUnresolved, requireComplete(batch.items));
+}
+
+test "antfly reader retains ambiguous metadata for legacy images without copying plain results" {
+    const a = std.testing.allocator;
+    var batch = try decodeReadBatch(a,
+        \\{"object":"list","model":"reader","data":[
+        \\{"object":"read","index":0,"text":"first","regions":[{"text":"first","confidence":0.2}]},
+        \\{"object":"read","index":1,"text":"second","confidence":0.2},
+        \\{"object":"read","index":2,"text":"third","regions":[{"text":"third","validated":true}]},
+        \\{"object":"read","index":3,"text":"last","warning":"partial"}
+        \\],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+    , 4);
+    defer batch.deinit(a);
+    try std.testing.expect(batch.items[0].document_json == null);
+    try std.testing.expectEqual(@as(f64, 0.2), batch.items[0].regions[0].confidence.?);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[1].document_json.?, "confidence") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[2].document_json.?, "validated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch.items[3].document_json.?, "partial") != null);
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {

@@ -1800,9 +1800,13 @@ pub const ModelRotation = struct {
         return result;
     }
 
+    pub fn activeBinding(role: u8, producer: []const u8, policy: anytype) Binding {
+        return bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+    }
+
     pub fn verify(binding: Binding, producer: []const u8, policy: anytype) bool {
         if (binding[0] > invocation) return false;
-        const active = bindRole(0, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        const active = activeBinding(binding[0], producer, policy);
         return std.mem.eql(u8, binding[33..], active[33..]);
     }
 };
@@ -5794,6 +5798,12 @@ pub const IndexTargetVisibility = struct {
 pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
     if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
     return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
+}
+
+pub fn requiresModelRotationReader(req: BatchRequest) bool {
+    if (req.artifact_publication) |command| if (command.requiresModelReader()) return true;
+    if (req.artifact_publication_transport) |upload| if (upload.model_reader) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").model_rotation_protocol);
 }
 
 pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {

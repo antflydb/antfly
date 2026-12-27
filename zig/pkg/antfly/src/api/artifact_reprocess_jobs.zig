@@ -979,11 +979,14 @@ pub const ModelChange = struct {
         var original: []const u8 = undefined;
         var spec: std.json.Value = undefined;
         var visual_provider: ?[]const u8 = null;
+        var visual_registry = false;
         if (pdf and self.role != .transcriber) {
             const ocr = cfg.object.get("ocr") orelse return error.InvalidModel;
             if (ocr != .object) return error.InvalidModel;
             const visual = std.mem.eql(u8, text(ocr, "mode") catch "", "visual_descriptions");
             if (self.role == .captioner and !visual) return error.InvalidModel;
+            if (visual and r.selection == .needs_review) return error.InvalidSelection;
+            visual_registry = visual and std.mem.eql(u8, self.provider, "antfly");
             const primary = ocr.object.get("reader") orelse ocr.object.get("generator") orelse return error.InvalidModel;
             slot = switch (self.role) {
                 .reader, .captioner => 0,
@@ -1040,7 +1043,14 @@ pub const ModelChange = struct {
         try item.object.put(arena, "execution", policy);
         // Captions publish provider-qualified identity but send the raw
         // provider ID to the adapter. Match the published identity on replay.
-        const attributed = if (visual_provider) |provider| try std.fmt.allocPrint(arena, "{s}/{s}", .{ provider, previous }) else previous;
+        // Registry captions store the same canonical name as
+        // configuredRuntimeReader, without the optional transport prefix.
+        const attributed = if (visual_provider) |provider|
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ provider, previous })
+        else if (visual_registry and std.mem.startsWith(u8, previous, "hf:"))
+            previous[3..]
+        else
+            previous;
         const binding = Rotation.bindRole(slot, attributed, raw, text(policy, "ocr_reader_model") catch "", text(policy, "ocr_recovery_model") catch "", text(policy, "ocr_detector_model") catch "", text(policy, "invocation_model") catch "");
         const update = try std.json.Stringify.valueAlloc(arena, item, .{});
         return .{ .admitted = update, .job = if (r.selection == .none) null else .{
@@ -1109,6 +1119,21 @@ test "model rotation accepts only compatible invocation slots and replay selecti
         change.role = pair[1];
         try std.testing.expect((try change.prepare(a, old, "item")).?.job != null);
     }
+}
+
+test "model rotation matches canonical registry captions and rejects literal review selection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pin = "@0123456789abcdef0123456789abcdef01234567";
+    const reader = .{ .provider = "antfly", .model = "hf:org/old" ++ pin };
+    const recipe = try std.json.Stringify.valueAlloc(a, .{ .type = "document_extraction", .config = .{ .ocr = .{ .mode = "visual_descriptions", .reader = reader } } }, .{});
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .enrichments = .{.{ .name = "caption", .kind = "asset", .producer_json = recipe }} }, .{});
+    var change = ModelChange{ .role = .captioner, .provider = "antfly", .model = "hf:org/new" ++ pin, .reprocess = .{ .selection = .previous_model } };
+    const update = (try change.prepare(a, catalog, "caption")).?;
+    try std.testing.expectEqual(db_mod.types.ModelRotation.bind(false, "org/old" ++ pin, recipe, change.model, ""), update.job.?.model_binding.?);
+    change.reprocess.selection = .needs_review;
+    try std.testing.expectError(error.InvalidSelection, change.prepare(a, catalog, "caption"));
 }
 
 test "model rotation binds hosted caption and detector selectors to the outgoing dispatch" {

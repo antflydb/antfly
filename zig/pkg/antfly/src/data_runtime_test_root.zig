@@ -128,4 +128,18 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
     try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    const direct = @TypeOf(request){ .artifact_publication = .{
+        .namespace = @splat(1),
+        .authority_epoch = 1,
+        .catalog_digest = @splat(2),
+        .producer_name = "model",
+        .producer_generation = 1,
+        .sources = &.{},
+        .mutations = &.{},
+        .invocation_digest = @splat(3),
+        .publication_digest = @splat(0),
+    } };
+    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(direct));
+    const fragmented = @TypeOf(request){ .artifact_publication_transport = .{ .action = .begin, .model_reader = true } };
+    try std.testing.expectEqual(protocol.batch_model_rotation_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(fragmented));
 }

@@ -84,6 +84,15 @@ pub const Binding = struct {
     pub fn supportsProducerWitnesses(self: Binding) bool {
         return self.valid() and self.effect_protocol >= 15;
     }
+    // Installing a decoder for an unchanged, already receipt-backed
+    // catalog must not retire its machine outputs or caller-owned seeds.
+    // The complete previous binding is still compared at ordered apply.
+    fn canUpgradeModelReader(self: Binding, next: Binding) bool {
+        return self.supportsProducerWitnesses() and self.effect_protocol < model_rotation_protocol and
+            next.effect_protocol == model_rotation_protocol and self.epoch == next.epoch and
+            std.meta.eql(self.digest, next.digest) and std.meta.eql(self.semantic_digest, next.semantic_digest);
+    }
+
     pub fn compatible(a: Binding, b: Binding) bool {
         return a.valid() and b.valid() and a.effect_protocol == b.effect_protocol and std.mem.eql(u8, &a.semantic_digest, &b.semantic_digest);
     }
@@ -230,7 +239,8 @@ pub const Command = struct {
 
     pub fn validate(self: Command) !void {
         const previous_epoch = if (self.previous) |p| p.epoch else 0;
-        if (!self.binding.valid() or previous_epoch == std.math.maxInt(u64) or self.binding.epoch != previous_epoch + 1 or
+        const reader_upgrade = if (self.previous) |previous| previous.canUpgradeModelReader(self.binding) else false;
+        if (!self.binding.valid() or (!reader_upgrade and (previous_epoch == std.math.maxInt(u64) or self.binding.epoch != previous_epoch + 1)) or
             !std.mem.eql(u8, &self.binding.digest, &self.catalogs.digest()) or
             self.catalogs.indexes.len > 1024 * 1024 or self.catalogs.enrichments.len > 1024 * 1024 or self.catalogs.resolvers.len > 1024 * 1024 or
             self.catalogs.indexes.len + self.catalogs.enrichments.len + self.catalogs.resolvers.len > 1024 * 1024)
@@ -256,12 +266,40 @@ pub fn desiredCommand(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8,
         command.catalogs = catalogs_value;
         return command;
     }
+    if (observed.ready and effect_protocol == model_rotation_protocol) {
+        const previous = observed.ordered.?;
+        var next = previous;
+        next.effect_protocol = effect_protocol;
+        if (previous.canUpgradeModelReader(next) and std.meta.eql(next.digest, catalogs_value.digest()))
+            return .{ .namespace = namespace, .previous = previous, .binding = next, .catalogs = catalogs_value };
+    }
     return .{ .namespace = namespace, .previous = observed.ordered, .binding = .{
         .epoch = try std.math.add(u64, if (observed.ordered) |binding| binding.epoch else 0, 1),
         .digest = catalogs_value.digest(),
         .semantic_digest = try catalogs_value.semanticDigest(alloc),
         .effect_protocol = effect_protocol,
     }, .catalogs = catalogs_value };
+}
+
+test "ordered artifact inventory only a model reader upgrade can preserve the exact catalog epoch" {
+    const a = std.testing.allocator;
+    const catalogs_value = Catalogs{ .enrichments = "[]" };
+    const old: Binding = .{ .epoch = 2, .digest = catalogs_value.digest(), .semantic_digest = try catalogs_value.semanticDigest(a), .effect_protocol = 15 };
+    var command: Command = .{ .namespace = @splat(1), .catalogs = catalogs_value, .binding = old, .previous = old };
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.binding.effect_protocol = model_rotation_protocol;
+    try command.validate();
+    command.previous.?.effect_protocol = 14;
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.previous = old;
+    command.previous.?.semantic_digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.previous = old;
+    command.catalogs.enrichments = " [ ] ";
+    command.binding.digest = command.catalogs.digest();
+    try std.testing.expectError(error.InvalidArtifactCatalogCommand, command.validate());
+    command.binding.epoch += 1;
+    try command.validate();
 }
 
 test "grouped sources production ordered artifact inventory compatibility binds the complete effect protocol" {

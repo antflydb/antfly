@@ -31,8 +31,23 @@ pub const ExecutionPolicy = struct {
     max_ocr_recovery_regions: ?u8 = null,
 };
 
+const model_fields = .{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" };
+
+/// Validated execution JSON only has numeric budgets and model names.
+/// The catalog writer omits absent names. Decode escaped legacy keys on
+/// the slow path and fail closed if their reader requirement is unknown.
+pub fn requiresModelReader(a: Allocator, raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
+        const policy = parseExecutionPolicyJson(a, raw) catch return true;
+        inline for (model_fields) |field| if (@field(policy, field) != null) return true;
+        return false;
+    }
+    return std.mem.indexOf(u8, raw, "_model\"") != null;
+}
+
 fn modelField(policy: *ExecutionPolicy, key: []const u8) ?*?ExecutionModelName {
-    inline for (.{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" }) |field| {
+    inline for (model_fields) |field| {
         if (std.mem.eql(u8, key, field)) return &@field(policy, field);
     }
     return null;
@@ -151,4 +166,11 @@ test "region recovery execution policy is opt-in and bounded" {
     try std.testing.expectEqual(@as(?u8, 8), (try parseExecutionPolicyJson(a, "{\"max_ocr_recovery_regions\":8}")).max_ocr_recovery_regions);
     inline for (.{ "{\"max_ocr_recovery_regions\":0}", "{\"max_ocr_recovery_regions\":9}", "{\"max_ocr_recovery_regions\":1.5}" }) |invalid|
         try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseExecutionPolicyJson(a, invalid));
+}
+
+test "content aware OCR reader floor recognizes encoded model keys but ignores ordinary budgets" {
+    try std.testing.expect(!requiresModelReader(std.testing.allocator, "{\"batch_i\\u0074ems\":3}"));
+    try std.testing.expect(!requiresModelReader(std.testing.allocator, "{\"max_output_tokens_per_item\":42}"));
+    try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"invocation_m\\u006fdel\":\"new\"}"));
+    try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"ocr_reader_model\":\"new\"}"));
 }

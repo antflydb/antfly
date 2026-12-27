@@ -28,6 +28,7 @@ pub const Guard = struct {
     evidence: []const u8,
     marker: ?[]const u8 = null,
     expected: Witness = undefined,
+    model_target: ?Digest = null,
 
     const Witness = struct {
         value: ?Digest,
@@ -45,7 +46,8 @@ pub const Guard = struct {
 
     fn digest(bytes: ?[]const u8) ?Digest {
         var d: Digest = undefined;
-        std.crypto.hash.Blake3.hash(bytes orelse return null, &d, .{});
+        // The worker observes the same SHA-256 output precondition.
+        std.crypto.hash.sha2.Sha256.hash(bytes orelse return null, &d, .{});
         return d;
     }
 
@@ -62,6 +64,32 @@ pub const Guard = struct {
             observed.artifact = try publication.artifactRevision(txn, owner.namespace, self.output);
         }
         return observed;
+    }
+
+    // Admission and execution are separated by a durable queue. Compare
+    // the same source/output revisions at dispatch, including absent and
+    // pre-authority outputs. No additional reads or retained payloads.
+    fn target(binding: *const Digest, input: ?publication.Position, artifact: ?publication.Position, output: ?Digest) !Digest {
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update("antfly-direct-replay-v1\x00");
+        h.update(binding);
+        for ([_]?publication.Position{ input, artifact }) |pos| {
+            h.update(&.{@intFromBool(pos != null)});
+            if (pos) |value| h.update(&try value.encode());
+        }
+        if (output) |bytes| h.update(&bytes);
+        var result: Digest = undefined;
+        h.final(&result);
+        return result;
+    }
+
+    pub fn selectInvocation(self: *Guard, binding: *const Digest) !void {
+        self.model_target = try target(binding, self.expected.input, self.expected.artifact, self.expected.value);
+    }
+
+    pub fn matchesInvocation(selected: *const Digest, binding: *const Digest, source: publication.Source, outputs: []const publication.ArtifactSource) !bool {
+        if (!source.exists or outputs.len != 1) return false;
+        return std.mem.eql(u8, selected, &try target(binding, source.input_position, outputs[0].input_position, outputs[0].content_digest));
     }
 
     pub fn check(self: *const Guard, a: std.mem.Allocator, store: anytype, generation: u64) !void {
@@ -105,4 +133,24 @@ test "model replay rejects a seed-only change between selection and admission" {
     store.marker = null;
     store.receipt = "new model";
     try std.testing.expectError(error.ModelReplaySuperseded, guard.check(a, &store, 1));
+}
+
+test "content aware OCR direct replay refuses superseded source, output and invocation before provider dispatch" {
+    const input: publication.Position = .{ .raft = .{ .term = 1, .index = 10 } };
+    const next: publication.Position = .{ .raft = .{ .term = 1, .index = 11 } };
+    const model: Digest = @splat(4);
+    const output: Digest = @splat(7);
+    const original = try Guard.target(&model, input, null, output);
+    var source: publication.Source = .{ .document_key = "doc", .timestamp = 1, .content_digest = @splat(5), .input_position = input };
+    var observed = [_]publication.ArtifactSource{.{ .key = "brief", .content_digest = output, .source_index = 0, .input_position = null }};
+    try std.testing.expect(try Guard.matchesInvocation(&original, &model, source, &observed));
+    try std.testing.expect(!try Guard.matchesInvocation(&original, &@as(Digest, @splat(8)), source, &observed));
+    observed[0].content_digest = @splat(6);
+    try std.testing.expect(!try Guard.matchesInvocation(&original, &model, source, &observed));
+    observed[0].content_digest = output;
+    observed[0].input_position = next;
+    try std.testing.expect(!try Guard.matchesInvocation(&original, &model, source, &observed));
+    observed[0].input_position = null;
+    source.input_position = next;
+    try std.testing.expect(!try Guard.matchesInvocation(&original, &model, source, &observed));
 }

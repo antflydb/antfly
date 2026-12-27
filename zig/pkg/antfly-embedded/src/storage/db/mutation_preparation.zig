@@ -1411,7 +1411,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     // Page reuse runs in replay. Even synchronous repair must
                     // use that path when a full rerun could lose successful OCR.
-                    const preserve_pages = force_extraction and selection != .all and (selection == .page_digests or (reprocess_snapshot.retained_ocr orelse 1) != 0);
+                    // Model selection can target a failed page or a caption even
+                    // when the manifest records zero retained OCR successes.
+                    // Only the replay worker understands the per-page binding.
+                    const preserve_pages = force_extraction and selection != .all and (selection == .previous_model or selection == .page_digests or (reprocess_snapshot.retained_ocr orelse 1) != 0);
                     if (!precompute or preserve_pages) {
                         if (preserve_pages and S.ownerField(self, "enrichment_runtime").* == null) return error.OcrResumeRequiresFullReprocess;
                         if (force_extraction) {

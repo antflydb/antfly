@@ -93,39 +93,52 @@ pub const PendingDocumentGroup = struct {
 
     // Null means at least one ordinary source mutation needs the full plan.
     // Scoped wakes union producer paths when multiple consumers share a row.
-    producers: ?std.StringHashMapUnmanaged(Consumers) = null,
+    producers: ?std.StringHashMapUnmanaged(Selection) = null,
     // Map keys and consumers live exactly as long as the scope. A later
     // ordinary mutation releases them even within an unbounded read.
     strings: std.heap.ArenaAllocator.State = .init,
 
-    // A journal record belongs to one admission or one receipt owner.
-    // Only an unbounded reader merging records needs a separate list.
-    const Consumers = union(enum) {
+    // The resumable worker sees one owner or model per producer. Keep
+    // that path inline. Only an unbounded reader merging distinct records
+    // ever needs a combined selection.
+    const ModelTarget = change_journal_mod.ModelTarget;
+    const Selection = union(enum) {
         empty,
         one: []const u8,
-        many: std.ArrayListUnmanaged([]const u8),
+        model: *const ModelTarget,
+        many: *Combined,
 
-        fn slice(self: *const @This()) []const []const u8 {
+        const Combined = struct {
+            owners: std.ArrayListUnmanaged([]const u8) = .empty,
+            target: ?ModelTarget = null,
+        };
+
+        fn consumers(self: *const @This()) []const []const u8 {
             return switch (self.*) {
-                .empty => &.{},
+                .empty, .model => &.{},
                 .one => |*index| index[0..1],
-                .many => |list| list.items,
+                .many => |list| list.owners.items,
             };
         }
 
-        fn add(self: *@This(), alloc: Allocator, owner: []const u8) !void {
-            for (self.slice()) |index| if (std.mem.eql(u8, index, owner)) return;
-            const owned = try alloc.dupe(u8, owner);
-            errdefer alloc.free(owned);
-            switch (self.*) {
-                .empty => self.* = .{ .one = owned },
-                .one => |previous| {
-                    var list = std.ArrayListUnmanaged([]const u8).empty;
-                    try list.appendSlice(alloc, &.{ previous, owned });
-                    self.* = .{ .many = list };
-                },
-                .many => |*list| try list.append(alloc, owned),
+        fn merge(self: *@This(), alloc: Allocator, index: ?[]const u8, target: ?*const ModelTarget) !void {
+            if (index == null and target == null) return;
+            if (index) |owner| {
+                for (self.consumers()) |seen| if (std.mem.eql(u8, seen, owner)) return;
+                if (self.* == .empty) {
+                    self.* = .{ .one = try alloc.dupe(u8, owner) };
+                    return;
+                }
             }
+            if (self.* != .many) {
+                const combined = try alloc.create(Combined);
+                combined.* = .{};
+                try combined.owners.appendSlice(alloc, self.consumers());
+                if (self.* == .model) combined.target = self.model.*;
+                self.* = .{ .many = combined };
+            }
+            if (index) |owner| try self.many.owners.append(alloc, try alloc.dupe(u8, owner));
+            if (target) |digest| self.many.target = digest.*;
         }
     };
 
@@ -134,14 +147,23 @@ pub const PendingDocumentGroup = struct {
         return names.contains(name);
     }
 
+    pub fn modelTarget(self: *const PendingDocumentGroup, name: []const u8) ?*const ModelTarget {
+        const producers = self.producers orelse return null;
+        return switch (producers.get(name) orelse return null) {
+            .model => |target| target,
+            .many => |list| if (list.target) |*target| target else null,
+            else => null,
+        };
+    }
+
     pub fn receiptConsumers(self: *const PendingDocumentGroup, name: []const u8) ?[]const []const u8 {
         const producers = self.producers orelse return null;
         const consumers = producers.getPtr(name) orelse return null;
-        const values = consumers.slice();
+        const values = consumers.consumers();
         return if (values.len == 0) null else values;
     }
 
-    fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer) !void {
+    fn addProducer(self: *@This(), alloc: Allocator, producer: change_journal_mod.ReplayProducer, model: ?*const ModelTarget) !void {
         const names = if (self.producers) |*owned| owned else return;
         var strings = self.strings.promote(alloc);
         defer self.strings = strings.state;
@@ -151,7 +173,7 @@ pub const PendingDocumentGroup = struct {
             entry.key_ptr.* = try strings.allocator().dupe(u8, producer.name);
             entry.value_ptr.* = .empty;
         }
-        if (producer.index) |owner| try entry.value_ptr.add(strings.allocator(), owner);
+        try entry.value_ptr.merge(strings.allocator(), producer.index, model);
     }
 
     fn addOutputs(self: *@This(), alloc: Allocator, outputs: *change_journal_mod.ReplaySelections.Outputs) !void {
@@ -165,13 +187,13 @@ pub const PendingDocumentGroup = struct {
                 try outputs.retain(strings.allocator());
                 while (try outputs.next()) |producer| {
                     const entry = names.getOrPutAssumeCapacity(producer.name);
-                    entry.value_ptr.* = if (producer.index) |index| .{ .one = index } else .empty;
+                    entry.value_ptr.* = if (outputs.model) |target| .{ .model = target } else if (producer.index) |index| .{ .one = index } else .empty;
                 }
                 return;
             }
         }
         // Merged records retain only additional names and owners.
-        while (try outputs.next()) |producer| try self.addProducer(alloc, producer);
+        while (try outputs.next()) |producer| try self.addProducer(alloc, producer, outputs.model);
     }
 
     fn clearProducers(self: *PendingDocumentGroup, alloc: Allocator) void {
@@ -453,7 +475,7 @@ pub const Source = struct {
                     const producer = try change_journal_mod.ReplayProducer.decode(key) orelse continue;
                     const group = ctx.rows.get(producer.document) orelse continue;
                     if (group.producers == null) group.producers = .empty;
-                    try group.addProducer(ctx.alloc, producer);
+                    try group.addProducer(ctx.alloc, producer, null);
                 }
             }
         };
@@ -934,7 +956,7 @@ const EnrichmentGroupContext = struct {
                     const producer = try change_journal_mod.ReplayProducer.decode(key) orelse return error.InvalidBinaryRecord;
                     const group = ctx.pending.getPtr(producer.document) orelse return error.InvalidBinaryRecord;
                     if (group.sequence != sequence) return error.InvalidBinaryRecord;
-                    try group.addProducer(ctx.alloc, producer);
+                    try group.addProducer(ctx.alloc, producer, null);
                 }
                 for (record.changed_doc_keys) |key| {
                     if (ctx.pending.getPtr(key).?.producers) |names| if (names.count() == 0) return error.InvalidBinaryRecord;
@@ -2220,6 +2242,45 @@ test "replay source enrichment bounds producer selections by unique document byt
             } else try std.testing.expect(owners == null);
         }
     }
+}
+
+test "content aware OCR replay source enrichment keeps model targets isolated across retries and merged index owners" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var journal = try change_journal_mod.Journal.open("model-selection", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const refs = [_]@import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef{
+        .{ .kind = .asset, .index_name = "brief", .doc_key = "doc" },
+        .{ .kind = .asset, .index_name = "other", .doc_key = "doc" },
+    };
+    const target: change_journal_mod.ModelTarget = @splat(3);
+    try std.testing.expectError(error.InvalidBatchRequest, change_journal_mod.prepareProducerReplay(&arena, &refs, .{ .model = &target }));
+    for (1..4) |sequence| {
+        const payload = if (sequence == 2)
+            try change_journal_mod.prepareProducerReplay(&arena, refs[0..1], .{ .model = &target })
+        else
+            try change_journal_mod.prepareProducerReplay(&arena, &refs, .{ .producers = if (sequence == 1) "text" else "graph" });
+        try change_journal_mod.finalizePreparedRecordSequence(payload, sequence);
+        _ = try journal.appendOpaque(payload);
+    }
+    _ = arena.reset(.free_all);
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(@as(u64, 1), wave.last_sequence);
+    try std.testing.expect(wave.groups[0].modelTarget("brief") == null);
+    const retry = try a.alloc(PendingDocumentGroup, 1);
+    retry[0] = .{ .doc_key = try a.dupe(u8, "doc"), .sequence = 2 };
+    defer freePendingDocumentGroups(a, retry);
+    try source.restoreRetrySelections(a, retry);
+    try std.testing.expectEqual(target, retry[0].modelTarget("brief").?.*);
+    try std.testing.expect(retry[0].receiptConsumers("brief") == null and !retry[0].includesProducer("other"));
+    const merged = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{});
+    defer freePendingDocumentGroups(a, merged.groups);
+    try std.testing.expectEqual(target, merged.groups[0].modelTarget("brief").?.*);
+    try std.testing.expect(merged.groups[0].modelTarget("other") == null);
+    try std.testing.expectEqual(@as(usize, 2), merged.groups[0].receiptConsumers("brief").?.len);
 }
 
 test "replay source enrichment rejects incomplete or extra producer lists and frees partial groups" {

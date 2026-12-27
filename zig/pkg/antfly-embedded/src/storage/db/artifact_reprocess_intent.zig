@@ -28,7 +28,8 @@ const diagnostic_receipt_len = receipt_len + 1 + retry_code_capacity;
 
 fn isReceipt(raw: []const u8) bool {
     return (raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1")) or
-        (raw.len == diagnostic_receipt_len and std.mem.eql(u8, raw[0..4], "ARR2"));
+        (raw.len == diagnostic_receipt_len and std.mem.eql(u8, raw[0..4], "ARR2")) or
+        (raw.len == model_retry_len and std.mem.eql(u8, raw[0..4], "ARR4") and hasModel(raw));
 }
 
 pub const RetryReason = enum(u8) { provider_capacity = 1, provider_retry_after = 2, transient = 3 };
@@ -62,11 +63,16 @@ const digest_bit: u8 = 0x20;
 const model_bit: u8 = 0x10;
 const selection_bits: u8 = incomplete_bit | quality_bit | digest_bit | model_bit;
 
-// ARM1 requires its companion receipt. Its final 81 diagnostic bytes
-// carry the immutable job binding and checksum, even across backoff.
+// ARM1 starts with a compact binding in the unused diagnostic space.
+// On backoff ARR4 (local) and ARR5 (ordered) move the same sealed binding
+// behind the full error code. Older compact receipts remain readable.
 const Binding = @import("types.zig").ModelRotation.Binding;
-const binding_start = diagnostic_receipt_len - @sizeOf(Binding) - 16;
-const binding_end = diagnostic_receipt_len - 16;
+const sealed_binding_len = @sizeOf(Binding) + 16;
+const model_retry_len = diagnostic_receipt_len + sealed_binding_len;
+
+fn bindingStart(raw: []const u8) usize {
+    return if (raw.len >= model_retry_len) diagnostic_receipt_len else diagnostic_receipt_len - sealed_binding_len;
+}
 
 fn requiresBinding(raw: []const u8) bool {
     return raw.len == encoded_len and std.mem.eql(u8, raw[0..4], "ARM1");
@@ -82,7 +88,7 @@ pub fn modelTarget(config: []const u8, target: u64) [encoded_len]u8 {
 fn bindingChecksum(raw: []const u8) [16]u8 {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update(raw[4..36]);
-    hash.update(raw[binding_start..binding_end]);
+    hash.update(raw[bindingStart(raw)..][0..@sizeOf(Binding)]);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return digest[0..16].*;
@@ -90,8 +96,9 @@ fn bindingChecksum(raw: []const u8) [16]u8 {
 
 pub fn bindModel(receipt: []u8, binding: Binding) void {
     receipt[receipt_len] = model_bit;
-    @memcpy(receipt[binding_start..binding_end], &binding);
-    @memcpy(receipt[binding_end..diagnostic_receipt_len], &bindingChecksum(receipt));
+    const start = bindingStart(receipt);
+    @memcpy(receipt[start..][0..@sizeOf(Binding)], &binding);
+    @memcpy(receipt[start + @sizeOf(Binding) ..][0..16], &bindingChecksum(receipt));
 }
 
 pub fn modelReceipt(target: *const [encoded_len]u8, binding: Binding) [diagnostic_receipt_len]u8 {
@@ -105,9 +112,11 @@ fn hasModel(raw: []const u8) bool {
 }
 
 pub fn modelBinding(raw: []const u8) ?Binding {
-    if (!hasModel(raw) or raw[receipt_len] & selection_bits != model_bit or raw[binding_start] > @import("types.zig").ModelRotation.detector or
-        !std.mem.eql(u8, raw[binding_end..diagnostic_receipt_len], &bindingChecksum(raw))) return null;
-    return raw[binding_start..binding_end].*;
+    if (!isReceipt(raw) or !hasModel(raw) or raw[receipt_len] & selection_bits != model_bit) return null;
+    const start = bindingStart(raw);
+    if (raw[start] > @import("types.zig").ModelRotation.detector or
+        !std.mem.eql(u8, raw[start + @sizeOf(Binding) ..][0..16], &bindingChecksum(raw))) return null;
+    return raw[start..][0..@sizeOf(Binding)].*;
 }
 
 pub fn digestReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len]u8 {
@@ -187,30 +196,33 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     const retry_at_ms = std.mem.readInt(u64, raw[44..52], .little);
     if (retry_at_ms == 0) return null;
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
-    if (raw.len == diagnostic_receipt_len) {
+    if (raw.len >= diagnostic_receipt_len) {
         observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~selection_bits);
-        const code = std.mem.sliceTo(raw[receipt_len + 1 .. if (hasModel(raw)) binding_start else diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
+        const code = std.mem.sliceTo(raw[receipt_len + 1 .. if (hasModel(raw)) bindingStart(raw) else diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
     return observation;
 }
 
-pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[diagnostic_receipt_len]u8 {
-    if (!isReceipt(raw) or
-        std.mem.readInt(u64, raw[36..44], .little) != accepted_sequence) return null;
-    var revised: [diagnostic_receipt_len]u8 = @splat(0);
+pub const RetryBuffer = [model_retry_len]u8;
+
+/// Preserve the immutable selection and (when present) the ordered digest.
+/// Only a model replay pays for extra space, and only after its first retry.
+pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[]const u8 {
+    if (stampedSequence(raw) != accepted_sequence) return null;
+    const model = hasModel(raw);
+    if (model and modelBinding(raw) == null) return null;
+    const end: usize = if (model) model_retry_len else diagnostic_receipt_len;
+    const revised = buffer[0..end];
+    @memset(revised, 0);
     @memcpy(revised[0..receipt_len], raw[0..receipt_len]);
-    @memcpy(revised[0..4], "ARR2");
+    @memcpy(revised[0..4], if (model) "ARR4" else "ARR2");
     std.mem.writeInt(u64, revised[44..52], retry.retry_at_ms, .little);
     revised[52] = @backingInt(retry.reason);
     if (retry.stage) |stage| revised[receipt_len] = @backingInt(stage);
-    if (incompleteOnly(raw)) revised[receipt_len] |= raw[receipt_len] & selection_bits;
+    if (incompleteOnly(raw) or model) revised[receipt_len] |= raw[receipt_len] & selection_bits;
     if (retry.error_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
-    if (hasModel(raw)) {
-        if (modelBinding(raw) == null) return null;
-        revised[receipt_len] |= model_bit;
-        @memcpy(revised[binding_start..], raw[binding_start..diagnostic_receipt_len]);
-    }
+    if (model) @memcpy(revised[diagnostic_receipt_len..end], raw[bindingStart(raw)..][0..sealed_binding_len]);
     if (reviewOnly(raw)) {
         revised[diagnostic_receipt_len - 2] = 0;
         revised[diagnostic_receipt_len - 1] = reviewMask(raw);
@@ -366,17 +378,19 @@ test "extraction receipt requires its own publication witness even when another 
         .stage = .ocr,
         .error_code = RetryErrorCode.init("ReadRateLimited"),
     };
-    try std.testing.expect(withRetry(&receipt, 89, retry) == null);
-    const deferred = withRetry(&receipt, 90, retry).?;
-    try std.testing.expectEqual(@as(?u64, 90), receiptSequence(&deferred, &target));
-    try std.testing.expectEqual(retry, observeRetry(&deferred).?);
+    var deferred_buf: RetryBuffer = undefined;
+    try std.testing.expect(retryInto(&deferred_buf, &receipt, 89, retry) == null);
+    const deferred = retryInto(&deferred_buf, &receipt, 90, retry).?;
+    try std.testing.expectEqual(@as(?u64, 90), receiptSequence(deferred, &target));
+    try std.testing.expectEqual(retry, observeRetry(deferred).?);
 }
 
 test "extraction receipt publication fence accepts diagnostics and rejects a replacement attempt" {
     const target = encode("ocr", 2);
     var first = newReceipt(&target);
     try stampReceipt(&first, 100);
-    const updated = withRetry(&first, 100, .{
+    var updated_buf: RetryBuffer = undefined;
+    const updated = retryInto(&updated_buf, &first, 100, .{
         .retry_at_ms = 200,
         .reason = .provider_retry_after,
         .stage = .ocr,
@@ -391,7 +405,7 @@ test "extraction receipt publication fence accepts diagnostics and rejects a rep
         }
     };
     try requireSequence(View{ .receipt = &first }, "receipt", 100);
-    try requireSequence(View{ .receipt = &updated }, "receipt", 100);
+    try requireSequence(View{ .receipt = updated }, "receipt", 100);
     try std.testing.expectError(error.EnrichmentSourceChanged, requireSequence(View{ .receipt = &replacement }, "receipt", 100));
     try std.testing.expectError(error.EnrichmentSourceChanged, requireSequence(View{ .receipt = null }, "receipt", 100));
 }
@@ -400,18 +414,20 @@ test "extraction receipt requires its own publication witness and incomplete sel
     const target = encode("same recipe", 3);
     var review = reviewReceipt(&target, 5);
     try stampReceipt(&review, 89);
-    const retried = withRetry(&review, 89, .{ .reason = .transient, .stage = .ocr, .retry_at_ms = 42 }).?;
-    try std.testing.expect(reviewOnly(&retried));
-    try std.testing.expectEqual(5, reviewMask(&retried));
-    try std.testing.expectEqual(RetryStage.ocr, observeRetry(&retried).?.stage.?);
+    var retried_buf: RetryBuffer = undefined;
+    const retried = retryInto(&retried_buf, &review, 89, .{ .reason = .transient, .stage = .ocr, .retry_at_ms = 42 }).?;
+    try std.testing.expect(reviewOnly(retried));
+    try std.testing.expectEqual(5, reviewMask(retried));
+    try std.testing.expectEqual(RetryStage.ocr, observeRetry(retried).?.stage.?);
     var receipt = incompleteReceipt(&target);
     try stampReceipt(&receipt, 90);
     try std.testing.expect(!incompleteOnly(&newReceipt(&target)));
     try std.testing.expect(observeRetry(&receipt) == null);
-    const retry = withRetry(&receipt, 90, .{ .reason = .transient, .stage = .pdf_render, .retry_at_ms = 500 }).?;
-    try std.testing.expect(incompleteOnly(&retry));
-    try std.testing.expectEqual(RetryStage.pdf_render, observeRetry(&retry).?.stage.?);
-    try std.testing.expectEqual(@as(u64, 90), receiptSequence(&retry, &target).?);
+    var retry_buf: RetryBuffer = undefined;
+    const retry = retryInto(&retry_buf, &receipt, 90, .{ .reason = .transient, .stage = .pdf_render, .retry_at_ms = 500 }).?;
+    try std.testing.expect(incompleteOnly(retry));
+    try std.testing.expectEqual(RetryStage.pdf_render, observeRetry(retry).?.stage.?);
+    try std.testing.expectEqual(@as(u64, 90), receiptSequence(retry, &target).?);
 }
 
 test "content aware OCR page digest receipt keeps its selection across durable backoff" {
@@ -426,11 +442,12 @@ test "content aware OCR page digest receipt keeps its selection across durable b
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &stale));
     var receipt = digestReceipt(&target);
     try stampReceipt(&receipt, 33);
-    const next = withRetry(&receipt, 33, .{ .reason = .transient, .stage = .source_fetch, .retry_at_ms = 500 }).?;
-    try std.testing.expect(digestOnly(&next) and !reviewOnly(&next));
-    try std.testing.expectEqual(@as(u64, 33), (try extractionSequence(&target, &next)).?);
-    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&encode("ocr", 2), &next));
-    try std.testing.expect(observeRetry(&next).?.stage == .source_fetch);
+    var next_buf: RetryBuffer = undefined;
+    const next = retryInto(&next_buf, &receipt, 33, .{ .reason = .transient, .stage = .source_fetch, .retry_at_ms = 500 }).?;
+    try std.testing.expect(digestOnly(next) and !reviewOnly(next));
+    try std.testing.expectEqual(@as(u64, 33), (try extractionSequence(&target, next)).?);
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&encode("ocr", 2), next));
+    try std.testing.expect(observeRetry(next).?.stage == .source_fetch);
     try std.testing.expect(!digestOnly(&incompleteReceipt(&target)));
     try std.testing.expect(!digestOnly(&reviewReceipt(&target, 1)));
 }
@@ -443,10 +460,20 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, null));
     var receipt = modelReceipt(&target, binding);
     try stampReceipt(&receipt, 123);
-    const next = withRetry(&receipt, 123, .{ .reason = .transient, .retry_at_ms = 55, .stage = .ocr, .error_code = RetryErrorCode.init("ResourceTemporarilyUnavailable") }).?;
-    try std.testing.expectEqual(binding, modelBinding(&next).?);
-    try std.testing.expectEqual(@as(u64, 123), (try extractionSequence(&target, &next)).?);
-    try std.testing.expectEqual(RetryStage.ocr, observeRetry(&next).?.stage.?);
-    receipt[binding_start + 1] ^= 1;
+    var next_buf: RetryBuffer = undefined;
+    const next = retryInto(&next_buf, &receipt, 123, .{ .reason = .transient, .retry_at_ms = 55, .stage = .ocr, .error_code = RetryErrorCode.init("ResourceTemporarilyUnavailable") }).?;
+    try std.testing.expectEqual(binding, modelBinding(next).?);
+    try std.testing.expectEqual(@as(u64, 123), (try extractionSequence(&target, next)).?);
+    try std.testing.expectEqual(RetryStage.ocr, observeRetry(next).?.stage.?);
+    try std.testing.expectEqualStrings("ResourceTemporarilyUnavailable", observeRetry(next).?.error_code.?.slice());
+    var buf: RetryBuffer = undefined;
+    const full: [retry_code_capacity]u8 = @splat('x');
+    const retry = RetryObservation{ .reason = .transient, .retry_at_ms = 110, .stage = .ocr, .error_code = RetryErrorCode.init(&full) };
+    const again = retryInto(&buf, next, 123, retry).?;
+    try std.testing.expectEqual(binding, modelBinding(again).?);
+    try std.testing.expectEqual(retry, observeRetry(again).?);
+    buf[bindingStart(again) + 1] ^= 1;
+    try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, again));
+    receipt[bindingStart(&receipt) + 1] ^= 1;
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &receipt));
 }

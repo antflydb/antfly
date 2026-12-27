@@ -54,6 +54,9 @@ pub const max_manifest_len: usize = manifest_header_len + codec.max_chunks * 32;
 /// The value is still authenticated by the signed internal Raft proposal and
 /// by the durable manifest's per-chunk digest at deterministic apply.
 pub const Request = struct {
+    /// The first record of a fragmented publication advertises the decoder
+    /// needed for the assembled command. Keep legacy upload bytes unchanged.
+    model_reader: bool = false,
     action: enum { begin, chunk, finalize, prune, abandon },
     namespace: Namespace = @splat(0),
     publication_digest: Digest = @splat(0),
@@ -68,8 +71,19 @@ pub const Request = struct {
     created_index: u64 = 0,
     observed_progress: Digest = @splat(0),
 
+    pub fn jsonStringify(self: Request, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(Request)) |name| {
+            if (!std.mem.eql(u8, name, "model_reader") or self.model_reader) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn validate(self: Request) !void {
-        if (self.action != .begin and self.control) return error.InvalidBatchRequest;
+        if (self.action != .begin and (self.control or self.model_reader)) return error.InvalidBatchRequest;
         if (self.action != .finalize and self.action != .abandon and self.created_index != 0) return error.InvalidBatchRequest;
         if (self.action != .abandon and !std.mem.allEqual(u8, &self.observed_progress, 0)) return error.InvalidBatchRequest;
         if (self.action == .abandon and (self.created_index == 0 or std.mem.allEqual(u8, &self.observed_progress, 0))) return error.InvalidBatchRequest;
@@ -895,7 +909,21 @@ test "artifact publication upload controls are single-purpose and bound to one b
     const decoded = try chunk.decodedChunkAlloc(alloc);
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings("data", decoded);
+    const legacy = try std.json.Stringify.valueAlloc(alloc, begin, .{});
+    defer alloc.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "model_reader") == null);
+    var upgraded = begin;
+    upgraded.model_reader = true;
+    try upgraded.validate();
+    const encoded = try std.json.Stringify.valueAlloc(alloc, upgraded, .{});
+    defer alloc.free(encoded);
+    const parsed = try std.json.parseFromSlice(Request, alloc, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(upgraded, parsed.value);
     var mixed = chunk;
+    mixed.model_reader = true;
+    try std.testing.expectError(error.InvalidBatchRequest, mixed.validate());
+    mixed = chunk;
     mixed.encoded_len = 4;
     try std.testing.expectError(error.InvalidBatchRequest, mixed.validate());
     try std.testing.expectError(error.InvalidBatchRequest, (Request{ .action = .prune, .namespace = @splat(1) }).validate());

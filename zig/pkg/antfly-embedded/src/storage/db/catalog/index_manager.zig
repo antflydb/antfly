@@ -1651,6 +1651,7 @@ pub const IndexManager = struct {
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    cached_model_reader: std.atomic.Value(bool) = .init(false),
     status_only_index_configs: []types.IndexConfig,
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
     // Their configs are quarantined into status_only_index_configs so the
@@ -16646,8 +16647,18 @@ pub const IndexManager = struct {
             if (entry.group_source_json.len > 0) break true;
         } else false;
         self.cached_has_group_sources.store(grouped, .release);
+        // The effective policy can be newer than the frozen catalog. Keep
+        // this check off the readiness and per-document execution paths.
+        const rotated = for (self.enrichments.items) |entry| {
+            if (entry.kind == .asset and @import("../enrichment/execution_policy.zig").requiresModelReader(self.alloc, entry.execution_json)) break true;
+        } else false;
+        self.cached_model_reader.store(rotated, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
     }
+    pub fn executionProtocolFloor(self: *const IndexManager, floor: u16) u16 {
+        return if (self.cached_model_reader.load(.acquire)) @max(floor, @import("../artifact_inventory.zig").model_rotation_protocol) else floor;
+    }
+
     pub fn hasGroupSources(self: *const IndexManager) bool {
         return self.cached_has_group_sources.load(.acquire);
     }
