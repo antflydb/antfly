@@ -1851,6 +1851,14 @@ pub const PreparedSingleToken = struct {
         try self.bindInputs(null, capability, current, true);
         if (self.initial) |*initial| try self.bindInputs(initial, capability, current, true);
     }
+    /// A pipelined step: its token is chosen on the device and its position
+    /// is looked up on the device too, so the schedule's host inputs are not
+    /// rebound and the step can be encoded while the previous one runs.
+    fn beginPipelinedStep(self: *PreparedSingleToken, position: usize) !void {
+        if (position >= self.position_rows) return error.InvalidTensorShape;
+        self.schedule.cursor = 0;
+    }
+
     fn beginStep(self: *PreparedSingleToken, token: i64, position: usize) !void {
         // Generic gather permits normalized negative indices; original embedding
         // lookup does not. Preserve its exact refusal before changing ingress.
@@ -2129,6 +2137,13 @@ pub const StepResult = union(enum) {
 /// together with stream-ahead (below) it removes the host turnaround between
 /// tokens. `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` restores the
 /// synchronous step.
+/// Pipelined steps run the planned schedule when the request has one
+/// (`ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS=1` runs them
+/// without it).
+fn whisperMetalPipelinedPlannedSteps() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS");
+}
+
 fn whisperPipelinedDecodeEnabled() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE");
 }
@@ -2389,7 +2404,15 @@ fn decodeBlockCached(
     const host_profile = platform.env.getenvBool("ANTFLY_WHISPER_METAL_HOST_PROFILE");
     var profile = StepProfile{ .enabled = frame.owns and !pipelined and (whisperMetalProfileEnabled() or host_profile), .frame_active = &frame.owns, .host_only = host_profile };
     var attend_to_cache = start != 0;
-    if (!pipelined) if (cache.native_program) |*program| {
+    if (cache.native_program) |*program| if (pipelined) {
+        // A pipelined step runs the planned schedule too, with its token
+        // and position supplied from the device.
+        if (whisperMetalPipelinedPlannedSteps() and start != 0 and n == 1) {
+            try program.beginPipelinedStep(start);
+            profile.assigned = program.schedule;
+            attend_to_cache = true;
+        }
+    } else {
         if (start == 0) profile.assigned = try program.beginInitial(tokens);
         if (profile.assigned == null and n == 1) {
             // A prefix containing only the just-written row is also the
@@ -2403,17 +2426,28 @@ fn decodeBlockCached(
     profile.start();
 
     const device_token_slot: ?usize = if (pipelined) output.pipelined.device_token_slot else null;
-    const embedded = if (device_token_slot) |slot|
-        (try cb.embeddingLookupDeviceToken(weights.embed, slot, d_model)) orelse {
+    const pipelined_plan = pipelined and profile.assigned != null;
+    const embedded = if (device_token_slot) |slot| device: {
+        const value = (try cb.embeddingLookupDeviceToken(weights.embed, slot, d_model)) orelse {
             pipelineTrace("step declined: device token embedding (slot {d})", .{slot});
             return error.UnsupportedOperation;
-        }
-    else
-        try stepEmbedding(cb, &profile, weights.embed, tokens, n, d_model);
+        };
+        if (pipelined_plan) try profile.assigned.?.supplyGather(value);
+        break :device value;
+    } else if (pipelined_plan) host: {
+        const value = try deviceLookup(cb, weights.embed, tokens, n, d_model);
+        try profile.assigned.?.supplyGather(value);
+        break :host value;
+    } else try stepEmbedding(cb, &profile, weights.embed, tokens, n, d_model);
     var embedded_live = true;
     defer if (embedded_live) stepRelease(cb, &profile, embedded);
 
-    const pos_emb = if (profile.assigned) |schedule|
+    const pos_emb = if (pipelined_plan) pos: {
+        const ids = [1]i64{@intCast(start)};
+        const value = try deviceLookup(cb, weights.positions, &ids, 1, d_model);
+        try profile.assigned.?.supplyGather(value);
+        break :pos value;
+    } else if (profile.assigned) |schedule|
         try preparedEmbedding(schedule, weights.positions, n)
     else pos: {
         var inline_ids: [32]i64 = undefined;

@@ -924,6 +924,20 @@ pub const Schedule = struct {
     pub fn nextDescriptor(self: *const Schedule) !*const ops.kernel_descriptor.Descriptor {
         return if (self.descriptors[try self.nextNodeId()]) |*descriptor| descriptor else error.DenseScheduleOrderChanged;
     }
+    /// Stand in for the next node, a gather over a host index input, with a
+    /// value the caller computed on the device (a pipelined step's
+    /// device-chosen token, or a position known ahead). The node's host
+    /// input is not read, so the step does not wait to reuse it.
+    pub fn supplyGather(self: *Schedule, value: CT) !void {
+        const id = try self.nextNodeId();
+        if (self.graph.node(id).op != .gather) return error.DenseScheduleOrderChanged;
+        self.values[id] = value;
+        self.cursor += 1;
+        if (self.cursor == self.steps.len) {
+            const frame = self.frame orelse return error.DenseScheduleNotEntered;
+            try frame.recordProgramCompletion();
+        }
+    }
     pub fn execute(self: *Schedule, inputs: []const CT, attention: ?*const ops.AttentionContext) !CT {
         const node = self.graph.node(try self.nextNodeId());
         if (inputs.len != node.num_inputs) return error.DenseScheduleOrderChanged;
