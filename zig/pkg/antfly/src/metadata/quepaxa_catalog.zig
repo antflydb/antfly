@@ -79,14 +79,14 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
                 break :blk topology_protocol.sql_security_labels_version;
             const service = @import("service.zig");
             const base = service.sqlReplicationCatalogDecoder(markers) orelse break :blk null;
-            break :blk @max(base, service.sqlPublicationProofDecoder(command));
+            break :blk @max(base, @import("catalog_proof_decoder.zig").publicationVersion(command));
         },
         .apply_sql_prepared_transaction => |bytes| blk: {
             const wire = @import("schema_reader_wire.zig");
             if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
             if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
             const publication = wire.sqlPreparedPublicationDecoder(bytes) orelse break :blk null;
-            break :blk @max(publication, @import("service.zig").sqlPublicationProofDecoder(command));
+            break :blk @max(publication, @import("catalog_proof_decoder.zig").publicationVersion(command));
         },
         .apply_table_topology => |topology| switch (topology) {
             .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,

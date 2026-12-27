@@ -16,7 +16,7 @@
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
-const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
+const proof_decoder = @import("catalog_proof_decoder.zig");
 const platform_time = @import("antfly_platform").time;
 const api = @import("api.zig");
 const extension_operations = @import("extension_operations.zig");
@@ -635,7 +635,7 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == topology_protocol.parent_boot_loss_version or ready == ProofPolicy.fk_generation.version()) {
+                if (ready == ProofPolicy.native_initial_child.version() or ready == topology_protocol.lost_initial_child_version or ready == topology_protocol.remote_parent_loss_version or ready == topology_protocol.parent_boot_loss_version) {
                     const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
                     if (!active.satisfies(self.group.topologyActivation(@max(ready, ProofPolicy.native_initial_child.version())))) return error.TableTopologyProtocolUpgradeRequired;
                     return;
@@ -937,29 +937,20 @@ fn AdapterFor(comptime Group: type) type {
                     else => false,
                 };
                 const limit = Catalog.table_topology_version;
-                // Proof enrollment raises a membership-bound floor only for
-                // commands in that proof family. It never widens DDL support.
-                const proof_command = switch (command) {
-                    .ack_initial_fk_retirement => required == ProofPolicy.initial_fk_retirement.version(),
-                    .ack_relational_index_publication, .complete_relational_index_source, .accept_relational_index_delivery => required == ProofPolicy.index_publication.version(),
-                    .apply_schema_validation => required == ProofPolicy.schema_validation.version() or required == topology_protocol.fenced_schema_validation_version,
-                    .apply_fk_initial_create => required == GroupFloor.initial_child.version(),
-                    .apply_fk_generation_publication => required == ProofPolicy.fk_generation.version(),
-                    .apply_sql_prepared_transaction => required == ProofPolicy.logical_capture.version() or required == GroupFloor.replication_bootstrap.version() or required == GroupFloor.replication_receipts.version(),
-                    .apply_system_catalog => required == ProofPolicy.logical_collection.version() or required == ProofPolicy.logical_capture.version(),
-                    else => false,
-                };
-                const supported = if (proof_command)
-                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
-                else if (private_relation)
+                // A matching command family still needs a live proof for
+                // this exact voter set. An ordinary catalog admission or a
+                // prepared command cannot bypass a missing activation.
+                if (proof_decoder.membershipFloor(command, required)) |floor| {
+                    try proof_decoder.requireActivation(activation, self.group.topologyActivation(floor));
+                    if (Catalog.catalogDecoderVersion(activation.?.version) == null) return error.TableTopologyProtocolUpgradeRequired;
+                    return cut;
+                }
+                const supported = if (private_relation)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))
                 else if (publication)
                     // Capture, voting and terminal delivery share the publisher
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
-                else if (command == .apply_fk_initial_create and
-                    (required == ProofPolicy.native_initial_child.version() or required == topology_protocol.lost_initial_child_version or required == topology_protocol.remote_parent_loss_version or required == topology_protocol.parent_boot_loss_version or required == ProofPolicy.fk_generation.version()))
-                    activation != null and activation.?.satisfies(self.group.topologyActivation(@max(required, ProofPolicy.native_initial_child.version())))
                 else if ((command == .apply_sql_relation_boot or command == .apply_store_root_enrollment) and (required == ProofPolicy.sql_binding.version() or required == topology_protocol.pq_store_root_version))
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (self.restore_control and command == .apply_restore_staging and required == ProofPolicy.native_restore.version())

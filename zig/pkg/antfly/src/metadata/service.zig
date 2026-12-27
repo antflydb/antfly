@@ -3834,6 +3834,7 @@ test "relation mutation admission projects naming capability without materializi
         try std.testing.expect(carriesConstraintNameAdmission(invalid));
 }
 
+const proof_decoder = @import("catalog_proof_decoder.zig");
 const DecoderAdmissionError = std.mem.Allocator.Error || error{ManagedPrimaryKeyPolicyUnavailable};
 
 fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
@@ -3873,30 +3874,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
-    const receipt_version = if (command == .apply_sql_prepared_transaction and wire.requiresReplicationReceiptsMldsa87(command.apply_sql_prepared_transaction))
-        GroupFloor.replication_receipts.version()
-    else
-        0;
-    // Initial create and retirement reuse the generation owner's receipts
-    // even when the transition does not repeat the FK publication plan.
-    const fk_proof_version: u16 = switch (command) {
-        .apply_fk_initial_create, .apply_fk_generation_publication, .apply_table_retirement, .apply_system_catalog => |bytes| if (wire.requiresFkGenerationMldsa87(bytes))
-            @import("hybrid_proof.zig").Policy.fk_generation.version()
-        else
-            0,
-        else => 0,
-    };
-    const native_child_version: u16 = if (command == .apply_fk_initial_create and wire.requiresParentBootLoss(command.apply_fk_initial_create))
-        metadata_topology_protocol.parent_boot_loss_version
-    else if (command == .apply_fk_initial_create and wire.requiresRemoteParentLoss(command.apply_fk_initial_create))
-        metadata_topology_protocol.remote_parent_loss_version
-    else if (command == .apply_fk_initial_create and wire.requiresLostInitialChild(command.apply_fk_initial_create))
-        metadata_topology_protocol.lost_initial_child_version
-    else if (command == .apply_fk_initial_create and wire.requiresNativeInitialChild(command.apply_fk_initial_create))
-        @import("hybrid_proof.zig").Policy.native_initial_child.version()
-    else
-        0;
-    const envelope_version = @max(index_proof_version, audience_version, receipt_version, fk_proof_version, native_child_version, sqlPublicationProofDecoder(command));
+    const envelope_version = @max(index_proof_version, audience_version, proof_decoder.envelopeVersion(command));
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
@@ -5319,24 +5297,6 @@ pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const 
 }
 
 /// Shared transition floor for logical replication catalog mutations.
-/// A publication proof may be delivered in a catalog advancement or in a
-/// prepared vote. Every submitter must demand the same decoder for its bytes.
-pub fn sqlPublicationProofDecoder(command: metadata_storage.TransitionCommand) u16 {
-    const wire = @import("schema_reader_wire.zig");
-    const collection_version: u16 = if (command == .apply_system_catalog and wire.requiresLogicalCollectionMldsa87(command.apply_system_catalog))
-        @import("hybrid_proof.zig").Policy.logical_collection.version()
-    else
-        0;
-    const capture_version: u16 = switch (command) {
-        .apply_system_catalog, .apply_sql_prepared_transaction => |bytes| if (wire.requiresLogicalCaptureMldsa87(bytes))
-            @import("hybrid_proof.zig").Policy.logical_capture.version()
-        else
-            0,
-        else => 0,
-    };
-    return @max(collection_version, capture_version);
-}
-
 pub fn sqlReplicationCatalogDecoder(markers: @import("schema_reader_wire.zig").CatalogMarkers) ?u16 {
     if (markers.contains(.quepaxa_prefix) and (markers.contains(.sql_publication_collection_ack) or markers.contains(.sql_publication_advance)))
         return metadata_topology_protocol.quepaxa_logical_publication_version;

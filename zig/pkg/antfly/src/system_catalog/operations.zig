@@ -2008,81 +2008,11 @@ pub fn submitScopeRetirement(svc: anytype, alloc: std.mem.Allocator, context: op
 }
 
 pub fn submitScopeRetirementEncoded(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: []const u8) ![]u8 {
-    const wire = @import("../metadata/retirement/scope/wire.zig");
-    if (!context.schema_validation_authority or !context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_scope_retirement_version);
-    try svc.ensureLinearizableReadWithContext(context);
-    svc.lockCatalogMutation();
-    var locked = true;
-    defer if (locked) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const checked = try store.scopeRetirementPreflightJson(alloc, svc.metadata_group_id, command);
-    defer alloc.free(checked);
-    var query = try std.json.parseFromSlice(wire.Query, alloc, checked, .{});
-    defer query.deinit();
-    const prior = try store.scopeRetirementObservationJson(alloc, svc.metadata_group_id, query.value);
-    var owned = true;
-    defer if (owned) alloc.free(prior);
-    var previous = try std.json.parseFromSlice(wire.Observation, alloc, prior, .{});
-    defer previous.deinit();
-    if (previous.value.outcome != null) {
-        owned = false;
-        return prior;
-    }
-    try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_scope_retirement = command });
-    svc.unlockCatalogMutation();
-    locked = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const bytes = store.scopeRetirementObservationJson(alloc, svc.metadata_group_id, query.value) catch return error.MetadataMutationOutcomeUnknown;
-    errdefer alloc.free(bytes);
-    var observed = std.json.parseFromSlice(wire.Observation, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer observed.deinit();
-    observed.value.requireFor(query.value) catch return error.MetadataMutationOutcomeUnknown;
-    if (observed.value.outcome == null) return error.MetadataMutationOutcomeUnknown;
-    return bytes;
+    return @import("../metadata/retirement/submission.zig").submit(.scope, svc, alloc, context, command);
 }
 
 pub fn submitTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: []const u8) ![]u8 {
-    if (!context.schema_validation_authority or !context.setting_admin) return error.Forbidden;
-    try context.ensureActive();
-    const wire = @import("../metadata/schema_reader_wire.zig");
-    const minimum = if (wire.requiresScopeRetirementAuthority(command)) protocol.sql_scope_retirement_version else protocol.table_retirement_public_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (wire.requiresFkGenerationMldsa87(command)) @max(minimum, ProofPolicy.fk_generation.version()) else minimum);
-    try svc.ensureLinearizableReadWithContext(context);
-    svc.lockCatalogMutation();
-    var gate_held = true;
-    defer if (gate_held) svc.unlockCatalogMutation();
-    try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const checked = try store.tableRetirementPreflightJson(alloc, svc.metadata_group_id, command);
-    defer alloc.free(checked);
-    var expected = try std.json.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Request, alloc, checked, .{});
-    defer expected.deinit();
-    const prior = try store.tableRetirementReceiptJson(alloc, svc.metadata_group_id, expected.value);
-    var prior_owned = true;
-    defer if (prior_owned) alloc.free(prior);
-    var observed = try std.json.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, alloc, prior, .{});
-    defer observed.deinit();
-    try observed.value.requireFor(expected.value);
-    if (observed.value.accepted) {
-        prior_owned = false;
-        return prior;
-    }
-    try context.ensureActive();
-    const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_table_retirement = command });
-    svc.unlockCatalogMutation();
-    gate_held = false;
-    try commit_receipt.awaitReceipt(svc, context, receipt, .workflow);
-    const bytes = store.tableRetirementReceiptJson(alloc, svc.metadata_group_id, expected.value) catch return error.MetadataMutationOutcomeUnknown;
-    errdefer alloc.free(bytes);
-    var accepted = std.json.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
-    defer accepted.deinit();
-    accepted.value.requireFor(expected.value) catch return error.MetadataMutationOutcomeUnknown;
-    if (!accepted.value.accepted) return error.MetadataMutationOutcomeUnknown;
-    return bytes;
+    return @import("../metadata/retirement/submission.zig").submit(.table, svc, alloc, context, command);
 }
 
 fn readTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request_call: @import("server_call.zig").Call) ![]u8 {
