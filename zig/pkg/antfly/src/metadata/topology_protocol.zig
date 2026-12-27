@@ -612,8 +612,9 @@ pub const native_reporter_pq_version: u16 = 384;
 pub const remote_parent_loss_version: u16 = 385;
 /// A registered unclean parent boot can fence its own unlogged FK work.
 pub const parent_boot_loss_version: u16 = 386;
-/// Split publication, successor readiness and native Raft return require
-/// an enrolled ML-DSA-87 proof alongside the classical root signature.
+/// Split publication, successor readiness, QuePaxa schema replay and native
+/// Raft return require an enrolled ML-DSA-87 proof alongside the classical
+/// root signature.
 pub const consensus_proof_version: u16 = 387;
 /// SELinux authority updates and approvals carry mandatory ML-DSA-87
 /// verifiers and signatures, including reenrollment after withdrawal.

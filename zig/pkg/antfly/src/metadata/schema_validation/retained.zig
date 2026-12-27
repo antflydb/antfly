@@ -49,6 +49,7 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
     }
     // verifyGroup separately checks classical signatures, canonical encoding,
     // proof digests and lineage. Never impose a newer floor on legacy records.
+    var floor = baseline;
     const dual = switch (kind) {
         inline else => |tag| blk: {
             const Record = (comptime codec(tag)) orelse return baseline;
@@ -62,12 +63,15 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
                         inline else => |signed| try verifyReceipt(a, reader, group, signed, null, .checkpoint),
                     };
                 },
-                .root_epoch => try verifyProposal(a, reader, group, &value.request, .checkpoint),
+                .root_epoch => epoch: {
+                    if (value.request.lineage == .quepaxa_replay) floor = protocol.consensus_proof_version;
+                    break :epoch try verifyProposal(a, reader, group, &value.request, .checkpoint);
+                },
                 else => unreachable,
             };
         },
     };
-    return if (dual) hybrid.Policy.schema_validation.version() else baseline;
+    return if (dual) @max(floor, hybrid.Policy.schema_validation.version()) else floor;
 }
 
 /// Epoch.validate already verified the classical evidence on point reads,

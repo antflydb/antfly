@@ -82,10 +82,12 @@ fn commandTagError(err: anyerror) error{ OutOfMemory, InvalidGenerationPublicati
 pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
     const manifest = decoderJson(bytes) orelse return protocol.current_version;
-    if (@import("../schema_reader_wire.zig").requiresSchemaCommandFence(manifest)) return protocol.fenced_schema_validation_version;
-    if (@import("../schema_reader_wire.zig").requiresSchemaValidationMldsa87(manifest)) return @import("../hybrid_proof.zig").Policy.schema_validation.version();
     const wire = @import("../schema_reader_wire.zig");
-    if (wire.requiresQuePaxaSchemaReplay(manifest)) return protocol.quepaxa_schema_replay_version;
+    // The assignment carries a ConsensusProof independently of the inner
+    // schema receipt. Its decoder must cover both before adoption.
+    if (wire.requiresQuePaxaSchemaReplay(manifest)) return protocol.consensus_proof_version;
+    if (wire.requiresSchemaCommandFence(manifest)) return protocol.fenced_schema_validation_version;
+    if (wire.requiresSchemaValidationMldsa87(manifest)) return @import("../hybrid_proof.zig").Policy.schema_validation.version();
     if (wire.requiresQuePaxaPrefix(manifest)) return if (requiresAdmissionAuthority(bytes))
         protocol.quepaxa_schema_replay_version
     else
@@ -97,6 +99,16 @@ pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     if (@import("../schema_reader_wire.zig").requiresSequenceRetirement(manifest)) return protocol.sql_sequence_retirement_version;
     if (@import("../schema_reader_wire.zig").requiresSqlDomainEpoch(manifest)) return protocol.sql_domain_epoch_version;
     return if (@import("../schema_reader_wire.zig").requiresTypeCohort(manifest)) protocol.sql_type_epoch_version else protocol.schema_validation_publication_version;
+}
+
+/// Publishing a new QuePaxa owner must leave a surviving quorum able to
+/// adopt a replacement root. Activate that decoder while all voters are
+/// available, without raising the read floor of previously committed plans.
+pub fn submissionDecoderVersion(bytes: []const u8, required: u16) u16 {
+    const protocol = @import("../topology_protocol.zig");
+    if (required >= protocol.consensus_proof_version or !requiresAdmissionAuthority(bytes)) return required;
+    const manifest = decoderJson(bytes) orelse return protocol.current_version;
+    return if (@import("../schema_reader_wire.zig").requiresQuePaxaPrefix(manifest)) protocol.consensus_proof_version else required;
 }
 
 /// Capability checks inspect the command manifest. Binary owner inputs are
@@ -2798,6 +2810,14 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
     // Lost replies to either assignment remain idempotent after reopening.
     // A different assignment for the same epoch must still be rejected.
     for ([_]*const roots.Request{ &first, &second }) |request| {
+        const floor = @import("../topology_protocol.zig").consensus_proof_version;
+        const command = try std.json.Stringify.valueAlloc(a, Command{ .adopt_root = request.* }, .{});
+        defer a.free(command);
+        try std.testing.expectEqual(floor, requiredDecoderVersion(command));
+        var key_buf: [192]u8 = undefined;
+        const key = try rootKey(lookup, request.ordinal, request.expected_epoch + 1);
+        const bytes = try read.get(try key.encode(&key_buf));
+        try std.testing.expectEqual(floor, try @import("retained.zig").verifyRecord(a, &read, lookup.group, .root_epoch, bytes));
         const replay = try prepareRootAdoption(&read, request.*, &context);
         try std.testing.expect(replay.epoch == null and replay.owner == null);
         try std.testing.expectEqual(recovered.revision, replay.head.revision);
@@ -5084,11 +5104,13 @@ test "schema validation publication sequence cancellation retains exact outcome 
 
 test "schema validation publication partition manifests require the partition decoder" {
     const protocol = @import("../topology_protocol.zig");
-    const fixtures = [_]struct { manifest: []const u8, version: u16 }{
+    const fixtures = [_]struct { manifest: []const u8, version: u16, activation: ?u16 = null }{
         .{ .manifest = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"begin\":{\"plan\":{\"partition_guar\\u0064s\":{}}}}", .version = protocol.sql_partition_membership_version },
         .{ .manifest = "{\"annotation\":\"partition_membership\",\"partition_guards\":null}", .version = protocol.schema_validation_publication_version },
-        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_replay_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_replay_version, .activation = protocol.consensus_proof_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}},\"schema_validation_mldsa87\":\"signature\"}]}}", .version = protocol.schema_validation_pq_version, .activation = protocol.consensus_proof_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":null},\"schema_validation_mldsa87\":\"signature\"}]}}", .version = protocol.schema_validation_pq_version },
     };
     for (fixtures) |fixture| {
         var frame: [512]u8 = @splat(0);
@@ -5096,9 +5118,11 @@ test "schema validation publication partition manifests require the partition de
         @memcpy(frame[0..8], begin_magic);
         std.mem.writeInt(u32, frame[8..12], @intCast(fixture.manifest.len), .little);
         @memcpy(frame[16..][0..fixture.manifest.len], fixture.manifest);
-        try std.testing.expectEqual(fixture.version, requiredDecoderVersion(frame[0..length]));
+        const required = requiredDecoderVersion(frame[0..length]);
+        try std.testing.expectEqual(fixture.version, required);
+        try std.testing.expectEqual(fixture.activation orelse fixture.version, submissionDecoderVersion(frame[0..length], required));
     }
     try std.testing.expectEqual(protocol.quepaxa_schema_prefix_version, requiredDecoderVersion("{\"ack\":{\"signed\":{\"raft\":{\"rooted\":{\"completed\":{\"que\\u0070axa\":{}}}}}}}"));
     try std.testing.expectEqual(protocol.schema_validation_publication_version, requiredDecoderVersion("{\"ack\":{\"annotation\":\"quepaxa\",\"completed\":{\"quepaxa\":null}}}"));
-    try std.testing.expectEqual(protocol.quepaxa_schema_replay_version, requiredDecoderVersion("{\"adopt_root\":{\"lineage\":{\"quepaxa_replay\":{}}}}"));
+    try std.testing.expectEqual(protocol.consensus_proof_version, requiredDecoderVersion("{\"adopt_root\":{\"lineage\":{\"quepaxa_replay\":{}}}}"));
 }

@@ -1409,8 +1409,8 @@ fn AdapterFor(comptime Group: type) type {
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
             // Partition birth can outlive the current catalog quorum. Enable
-            // its parent owner's prefix receipts before accepting a plan that
-            // will need them during recovery.
+            // its parent owner's signed replay assignments before accepting a
+            // plan that will need them during recovery.
             const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
             const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
                 command.action == .begin and command.plan.?.partition_birth != null;
@@ -1419,7 +1419,7 @@ fn AdapterFor(comptime Group: type) type {
                 // A clean successor can then recover on a surviving quorum.
                 @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
             else if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.quepaxa_schema_replay_version)
+                @max(command_decoder, topology_protocol.consensus_proof_version)
             else
                 command_decoder;
             const operations = @import("../system_catalog/operations.zig");
