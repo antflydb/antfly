@@ -15000,8 +15000,11 @@ pub const AttentionWorkspace = struct {
     scoped: bool,
 
     fn acquire(self: *CudaCompute, bytes: usize) !AttentionWorkspace {
+        // A planned forward's commands take their workspace from its arena
+        // in every run, framed or not, so the arena layout the unframed run
+        // records is the one a framed run replays.
         if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            self.temp_arena_planner.observing or self.temp_arena_planner.active)
+            self.temp_arena_planner.observing or self.temp_arena_planner.active or plan_arena.active(self))
             return .{ .buffer = try allocOperationScratch(self, bytes), .scoped = true };
         const scratch = &self.attention_command_scratch;
         if (self.run_budget) |budget| {
