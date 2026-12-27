@@ -4626,6 +4626,10 @@ fn executeMultiTableCommitOnce(
         !special_routes and !resume_committed and worker.owned_prepare == null and
         !options.retain_terminal and !options.report_post_commit_failure and worker.vtable.resolve_group_until != null and
         (sync_level == .full_index or sync_level == .enrichments or sync_level == .full_text);
+    // Hosted ingress can collect a verified floor without hosting a
+    // recovery lane. Collection does not authorize deferred delivery.
+    const collect_decision = native_timeline and !special_routes and !resume_committed and
+        wantsDecisionReceipt(options, participants.items.len, sync_level);
     var confirmed: ?DecisionReceipt = null;
     if (participants.items.len > 0) {
         // Even proposal-only callers need one durable decision before
@@ -4633,7 +4637,7 @@ fn executeMultiTableCommitOnce(
         const participant = participants.items[0];
         const coordinator_sync_level: db_mod.types.SyncLevel = if (sync_level == .propose or defer_visibility) .write else sync_level;
         var decision = participant.commitRequest(txn_id, commit_version, coordinator_sync_level, resume_committed);
-        if (native_timeline and !special_routes and !resume_committed and eligibleDecisionHandoff(options, participants.items.len, sync_level)) {
+        if (collect_decision) {
             // Keep the output on synchronous, identical decision recovery too.
             // A retry must never inherit the previous attempt's floor.
             options.completion_context.batch_decision.?.* = null;
@@ -4718,7 +4722,12 @@ fn executeMultiTableCommitOnce(
                         // A status lookup may find the durable decision after
                         // leadership changes. Reissue only that same decision
                         // with its original epoch and sync level, once.
-                        if (retryStatementDelivery(failure)) retry: {
+                        // A committed status after a lost reply proves the
+                        // decision, but omits its logical timestamp. Recover
+                        // the receipt with the same bounded commit-only
+                        // replay. Never infer an instant from status alone.
+                        const missing_receipt = collect_decision and confirmed == null;
+                        if (missing_receipt or retryStatementDelivery(failure)) retry: {
                             allowStatementRediscovery(options) catch break :retry;
                             const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
                             const deadline = @min(limit, terminalDeadline(options) orelse limit);
@@ -4763,10 +4772,9 @@ fn executeMultiTableCommitOnce(
     // The coordinator has applied COMMIT at .write. Only a fresh public
     // proposal may defer delivery. Explicit durability and index visibility
     // levels, stable sessions and ambiguous decisions keep their barriers.
-    const proposal = native_timeline and !special_routes and !resume_committed and
-        !visibility_pending and !propagation_pending and !propagation_failed and
-        eligibleDecisionHandoff(options, participants.items.len, sync_level);
-    if (proposal and tryDecisionHandoff(alloc, options, participants.items, txn_id, commit_version, sync_level)) {
+    if (collect_decision and !visibility_pending and !propagation_pending and !propagation_failed and
+        tryDecisionHandoff(alloc, options, participants.items, txn_id, commit_version, sync_level))
+    {
         const first = participants.items[0];
         if (trace_writer) |tw| tw.traceEvent(&.{ .name = "CommitTransaction", .txn_id = txn_id, .shard_id = "", .timestamp = commit_version });
         return .{ .committed = .{
@@ -4788,7 +4796,7 @@ fn executeMultiTableCommitOnce(
         // A follower proposal has no durable acknowledgement. If no
         // worker accepted delivery, finish the original decision at write
         // level so the coordinator can seal without a recovery scan.
-        if (proposal or defer_visibility) .write else sync_level,
+        if (collect_decision or defer_visibility) .write else sync_level,
         resume_committed,
         if (defer_visibility) sync_level else null,
         fanout_slots,
@@ -8020,13 +8028,13 @@ fn bindDecisionReceipt(options: ExecuteOptions, participants: []const Participan
     output.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = instant };
 }
 
-fn eligibleDecisionHandoff(options: ExecuteOptions, count: usize, level: db_mod.types.SyncLevel) bool {
+fn wantsDecisionReceipt(options: ExecuteOptions, count: usize, level: db_mod.types.SyncLevel) bool {
     return level == .propose and !options.retain_terminal and !options.report_post_commit_failure and
-        count >= 2 and count <= 64 and options.decision_handoff != null and options.completion_context.batch_decision != null;
+        count >= 2 and count <= 64 and options.completion_context.batch_decision != null;
 }
 
 fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, participants: []const ParticipantTxn, id: [16]u8, version: u64, level: db_mod.types.SyncLevel) bool {
-    if (!eligibleDecisionHandoff(options, participants.len, level)) return false;
+    if (!wantsDecisionReceipt(options, participants.len, level)) return false;
     const port = options.decision_handoff orelse return false;
     const receipt = options.completion_context.batch_decision orelse return false;
     const first = participants[0];
@@ -8642,6 +8650,8 @@ fn implementationTests() type {
                 barrier_failure: ?anyerror = null,
                 decision: ?TxnResolveRequest = null,
                 lose_decision_reply: bool = false,
+                hosted_proposal: bool = false,
+                decision_fence: ?StatementFence = null,
                 status_probes: usize = 0,
                 followers: [2]?TxnResolveRequest = @splat(null),
                 follower_waited: usize = 0,
@@ -8681,6 +8691,7 @@ fn implementationTests() type {
                     const route = req.route_fence orelse return error.MissingTimeline;
                     try std.testing.expectEqualDeep(self.tables[0].statement_timeline, route.statement_timeline);
                     try std.testing.expectEqual(group, route.route.group_id);
+                    if (self.hosted_proposal and group == 7001) self.decision_fence = route;
                     if (self.abort_failure != null and group == 7002) return self.prepare_error;
                 }
 
@@ -8701,6 +8712,35 @@ fn implementationTests() type {
                         return;
                     }
                     try std.testing.expect(req.status == .committed);
+                    if (self.hosted_proposal) {
+                        try std.testing.expectEqual(db_mod.types.SyncLevel.write, req.sync_level);
+                        if (group == 7002) {
+                            try std.testing.expect(req.decision_receipt == null);
+                            try std.testing.expect(self.decision != null);
+                            self.deliveries += 1;
+                            return;
+                        }
+                        try std.testing.expectEqual(7001, group);
+                        const slot = req.decision_receipt orelse return error.MissingDecisionReceipt;
+                        try std.testing.expect(slot.* == null);
+                        if (self.decision) |saved| {
+                            // The replacement leader may only replay the
+                            // original commit within the remaining budget.
+                            try std.testing.expectEqual(1, self.status_probes);
+                            try std.testing.expect(req.admission_deadline_ns != null);
+                            try std.testing.expectEqualDeep(saved.txn_id, req.txn_id);
+                            try std.testing.expectEqual(saved.commit_version, req.commit_version);
+                            try std.testing.expectEqual(saved.topology_epoch, req.topology_epoch);
+                        }
+                        self.decisions += 1;
+                        self.decision = req;
+                        if (self.lose_decision_reply and self.decisions == 1)
+                            return error.RaftBatchWriteOutcomeUnknown;
+                        var logical: [16]u8 = undefined;
+                        std.mem.writeInt(u128, &logical, 123, .big);
+                        slot.* = DecisionReceipt.fromCommitted(self.decision_fence orelse return error.MissingTimeline, req.txn_id, req.commit_version, &.{ 7001, 7002 }, logical);
+                        return;
+                    }
                     const level = self.barrier orelse return;
                     try std.testing.expectEqual(0, self.delivered);
                     if (group == 7002 or group == 7003) {
@@ -8794,6 +8834,29 @@ fn implementationTests() type {
             }}, .write, null, .{ .report_post_commit_failure = true });
             try std.testing.expect(outcome == .committed);
             try std.testing.expectEqual(3, fixture.delivered);
+            // Hosted public proposals have a reply slot but no local
+            // handoff callback. Exercise both first delivery and an
+            // immediate committed status after reply loss.
+            for ([_]bool{ false, true }) |lost| {
+                fixture = .{ .tables = fixture.tables, .hosted_proposal = true, .lose_decision_reply = lost };
+                var receipt: ?db_mod.types.StatementMinimum = null;
+                const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                    .table_name = "docs",
+                    .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+                }}, .propose, null, .{ .report_post_commit_failure = false, .completion_context = .{ .batch_decision = &receipt } });
+                try std.testing.expect(result == .committed);
+                try std.testing.expect(!result.committed.visibility_pending and !result.committed.propagation_pending);
+                try std.testing.expectEqual(@as(usize, if (lost) 2 else 1), fixture.decisions);
+                try std.testing.expectEqual(@as(usize, @intFromBool(lost)), fixture.status_probes);
+                try std.testing.expectEqual(1, fixture.deliveries);
+                try std.testing.expectEqual(3, fixture.delivered);
+                const floor = receipt orelse return error.MissingDecisionReceipt;
+                try std.testing.expectEqual(@as(u128, 123), floor.instant);
+                try std.testing.expectEqualDeep(fixture.tables[0].statement_timeline.?.lineage, floor.lineage);
+                const token = try @import("antfly_local_sources").api_query_contract.encodeStatementRevision(std.testing.allocator, "docs", floor);
+                defer std.testing.allocator.free(token);
+                try std.testing.expect(std.mem.startsWith(u8, token, "rev3_"));
+            }
             for ([_]db_mod.types.SyncLevel{ .full_index, .enrichments, .full_text }) |level| {
                 // A status probe proves durability only. The final barrier
                 // receipts must decide visibility identically in both cases.
