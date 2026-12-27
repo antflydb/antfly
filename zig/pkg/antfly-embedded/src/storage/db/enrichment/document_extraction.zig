@@ -2053,7 +2053,7 @@ pub fn pageQuality(u: Unit) PageQuality {
     }
     if (literal.reasons.len != 0) {
         if (std.mem.eql(u8, literal.reasons[0], "uncovered_text_regions")) return literal;
-        inline for (.{ "footer_only", "identifier_unverified", "redaction_marker", "table_fragment", "low_confidence", "garbled_text", "no_text" }) |reason| {
+        inline for (.{ "footer_only", "identifier_unverified", "redaction_marker", "table_fragment", "low_confidence", "garbled_text", "no_text", "unverified_text_layer" }) |reason| {
             if (std.mem.eql(u8, literal.reasons[0], reason)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", reason } };
         }
     }

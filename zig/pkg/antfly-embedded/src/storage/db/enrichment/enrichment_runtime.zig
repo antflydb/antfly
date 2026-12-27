@@ -29906,6 +29906,15 @@ fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: 
     page.reader = model;
     page.generated = generated.regions;
     page.rejected_visual = split.rejected;
+    if (scan_proof.requested(unit.*)) {
+        // Corroboration always retains the native spans. Resolve detector
+        // and caption gaps before hashing the frame, while the projections
+        // are still borrowed. A gap must not leave a stale proof on disk.
+        const final = try grounded_page.withCoverage(scratch, unit, page, split.hints.items);
+        try grounded_page.save(a, unit, final);
+        parsed.coverage_finalized = true;
+        return;
+    }
     if (split.hints.items.len != 0) {
         const hints = try a.dupe([4]f64, split.hints.items);
         a.free(parsed.visual_hints);
@@ -30772,7 +30781,8 @@ fn applyRuntimeGeneratedUnitTextInPlace(
         try parseRuntimeGeneratedUnitTextOutputAlloc(alloc, produced, output_mode);
     defer parsed.deinit(alloc);
     try applyParsedRuntimeGeneratedUnitText(alloc, unit, &parsed, method, status, kind, output_mode, quality_config, ocr_prompt, .compare_quality);
-    if (kind == .ocr and unit.grounded_page_json != null) try grounded_page.reconcileWithHints(alloc, unit, parsed.visual_hints);
+    if (kind == .ocr and unit.grounded_page_json != null and !parsed.coverage_finalized)
+        try grounded_page.reconcileWithHints(alloc, unit, parsed.visual_hints);
 }
 
 const pdf_evidence = @import("pdf_evidence.zig");
@@ -31191,6 +31201,7 @@ fn runtimeGeneratedTextFailureStage(err: anyerror) []const u8 {
 const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
     complete_read: bool = false,
+    coverage_finalized: bool = false,
     // Only coordinates cross the projection boundary. The rejected body
     // cannot be used as a transcription or a caption.
     visual_hints: [][4]f64 = &.{},
@@ -65381,9 +65392,18 @@ test "content aware OCR preserves the native transcript and binds a corroboratin
     };
     const body = "![text](10,10,900,900) A complete native reading for this page with the owner’s reference\n![footer](0,901,1000,980) ";
     const reading = body ++ "EFTA00003201";
-    const Case = struct { text: []const u8 = reading, completion: []const u8 = "complete", confidence: f64 = 0.9, warn: bool = false, expect: bool = false };
+    const Case = struct {
+        text: []const u8 = reading,
+        completion: []const u8 = "complete",
+        confidence: f64 = 0.9,
+        warn: bool = false,
+        detection: bool = false,
+        expect: bool = false,
+    };
     for ([_]Case{
         .{ .expect = true },
+        .{ .text = reading ++ "\n![image](10,10,800,200) A mountain range", .expect = true },
+        .{ .detection = true },
         .{ .completion = "length" },
         .{ .completion = "unresolved" },
         .{ .confidence = 0.3 },
@@ -65400,12 +65420,21 @@ test "content aware OCR preserves the native transcript and binds a corroboratin
         var unit = try cloneDocumentExtractionUnit(a, fixture);
         defer unit.deinit(a);
         if (case.warn) unit.extraction_warning = try a.dupe(u8, "pdf_render_quality:degraded");
+        if (case.detection) try grounded_page.save(a, &unit, .{
+            .width = unit.ocr_rendered_width.?,
+            .height = unit.ocr_rendered_height.?,
+            .detector = "detector",
+            .detections = &.{.{ .text = "", .bbox = .{ 20, 200, 240, 265 }, .coordinate_space = "image_pixels_top_left", .confidence = 0.92 }},
+        });
         const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = case.text, .completion = case.completion, .confidence = case.confidence }}, .{});
         try applyRuntimeGeneratedUnitText(a, a, &unit, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
         try std.testing.expectEqualStrings(native, unit.text);
         try std.testing.expectEqualStrings("pdf_text", unit.method);
         try std.testing.expect(!unit.ocr_used and unit.ocr_attempted and !doc.pageQuality(unit).human_verified);
         try std.testing.expectEqual(case.expect, scan_proof.confirmed(unit));
+        // A literal match can acquire an uncovered caption or detector
+        // region during reconciliation. Never publish a stale frame digest.
+        try std.testing.expectEqual(case.expect, std.mem.indexOf(u8, unit.ocr_output_quality.?, "\"embedded_text_proof\"") != null);
         try std.testing.expect(recoveryRoute(.{ .max_ocr_recovery_regions = 4, .ocr_recovery_model = pin }, unit) == null);
         try std.testing.expect(doc.pageQuality(unit).reviewReason(unit, doc.review_selection_version) == null);
         try std.testing.expectEqual(case.expect, doc.pageQuality(unit).status == .accepted);

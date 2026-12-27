@@ -1884,9 +1884,9 @@ def _rotation_reader_config(server, *, grounding=False):
     return artifact, model
 
 
-@pytest.mark.parametrize("wrong_model", [False, True])
+@pytest.mark.parametrize("reading", ["pinned", "wrong_model", "caption_gap"])
 def test_pdf_corroboration_requires_the_requested_reader(
-    stateful_api, pdf_ocr_e2e_server, wrong_model
+    stateful_api, pdf_ocr_e2e_server, reading
 ):
     api, server = stateful_api, pdf_ocr_e2e_server
     artifact, model = _rotation_reader_config(server, grounding=True)
@@ -1905,7 +1905,10 @@ def test_pdf_corroboration_requires_the_requested_reader(
         f"![text](0,{i * 180},990,{i * 180 + 160}) {line}"
         for i, line in enumerate(lines)
     )
-    if wrong_model:
+    if reading == "caption_gap":
+        # A literal match can still leave visible lettering uncovered.
+        server.whole_page_text += "\n![image](10,720,980,940) Large letter K"
+    elif reading == "wrong_model":
         server.reported_reader_model = model + "@" + "b" * 40
     pdf = _region_window_pdf(1, footer=lines[-1], hidden_layer=True)
     api.batch_write(
@@ -1941,8 +1944,11 @@ def test_pdf_corroboration_requires_the_requested_reader(
     assert page["text"].splitlines() == lines and not p["ocr_used"]
     assert server.stats()["png_requests"] == 1
     proof = json.loads(p["ocr_output_quality"]).get("embedded_text_proof")
-    if wrong_model:
+    if reading != "pinned":
         assert proof is None
+        if reading == "caption_gap":
+            assert "uncovered_text_regions" in p["quality"]["reasons"]
+            assert json.loads(p["grounded_page_json"])["missing"]
         assert "unverified_text_layer" in p["quality"]["reasons"]
         assert p["tasks"]["ocr"] == "partial"
     else:
