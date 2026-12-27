@@ -246,6 +246,7 @@ for required in \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
     "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" \
     "time series pinned pending ordered rows preserve replay until the full index barrier" \
+    "time series pinned pending ordered rows recover the checkpoint before redelivery" \
     "retained read owner owns controls across capture release and cursor expiry" \
     "retained read client search cohort ranked captures share exclusion until the last release" \
     "retained read client search cohort ranked captures bound each group and validate debt on join" \

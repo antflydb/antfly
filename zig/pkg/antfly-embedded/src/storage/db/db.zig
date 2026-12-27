@@ -208972,14 +208972,25 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
 }
 
 test "time series pinned pending ordered rows preserve replay until the full index barrier" {
+    try checkOrderedTemporalBarrier(false);
+}
+
+test "time series pinned pending ordered rows recover the checkpoint before redelivery" {
+    try checkOrderedTemporalBarrier(true);
+}
+
+fn checkOrderedTemporalBarrier(reopen: bool) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("ordered-temporal-apply");
     defer tmp.cleanup();
-    var db = try DB.open(a, tmp.path(), .{
+    const options: OpenOptions = .{
         .ttl_cleanup = .{ .enabled = false },
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-    });
-    defer db.close();
+        .executor = .{ .backend = if (reopen) .manual else .io_threaded },
+    };
+    var db = try DB.open(a, tmp.path(), options);
+    var opened = true;
+    defer if (opened) db.close();
     const name = "hours";
     try db.addIndex(.{ .name = name, .kind = .algebraic, .config_json =
         \\{"version":1,"table":"docs","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
@@ -208995,18 +209006,24 @@ test "time series pinned pending ordered rows preserve replay until the full ind
     const before = db.core.nextDerivedSequence();
     try std.testing.expect(before != 0);
     const receipt = types.OrderedApplyReceipt{ .term = 1, .index = 3 };
+    const mutation = types.BatchRequest{
+        .timestamp_ns = 3,
+        .writes = &.{ .{ .key = "next", .value = late }, .{ .key = "other", .value = early } },
+        .sync_level = .full_index,
+    };
+    const clock = apply_receipts.visibility.RowClock{ .lineage = owner.lineage, .physical = 3 };
     {
         try std.testing.expect(try db.executor.pauseWorker(name));
         defer db.executor.resumeWorker(name);
         try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
-        // Apply, lose the acknowledgement, and deliver the same entry
-        // again while replay cannot advance. Both must return without
-        // staging the materialization or emitting a second replay record.
-        for (0..2) |_| try db.applyOrderedTimelineMutationWithAdmission(.{
-            .timestamp_ns = 3,
-            .writes = &.{ .{ .key = "next", .value = late }, .{ .key = "other", .value = early } },
-            .sync_level = .full_index,
-        }, receipt, .{ .lineage = owner.lineage, .physical = 3 }, false, true);
+        try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+        if (reopen) {
+            // A manual worker cannot race the assertion or advance during
+            // resume. Acknowledging the requested barrier here is incorrect.
+            try std.testing.expectError(error.DerivedWorkerPaused, db.waitForCurrentSyncLevel(.full_index));
+        } else {
+            try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+        }
         try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
         const k = try internal_keys.documentKeyAlloc(a, "next");
         defer a.free(k);
@@ -209027,6 +209044,17 @@ test "time series pinned pending ordered rows preserve replay until the full ind
         defer pending.deinit();
         try std.testing.expectEqual(before + 1, pending.record.sequence);
         try std.testing.expect(journalRecordHasHint(pending.record, .algebraic));
+    }
+    if (reopen) {
+        // Drop every in-memory receipt and cursor. Lose the reply and
+        // redeliver exactly the same entry on the recovered owner.
+        db.close();
+        opened = false;
+        db = try DB.open(a, tmp.path(), options);
+        opened = true;
+        try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
+        try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+        try std.testing.expectEqual(before + 1, db.core.nextDerivedSequence());
     }
     try db.waitForCurrentSyncLevel(.full_index);
     try std.testing.expectEqual(before + 1, db.executor.appliedSequence(name).?);
