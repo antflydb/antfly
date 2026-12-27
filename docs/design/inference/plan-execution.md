@@ -14489,6 +14489,191 @@ other binary's selected tests passed; the failed steps are
 `finetune-tests` (no matching test) and the quant kernel codegen compile
 over its memory bound. `zig build check` passed on the laptop.
 
+
+## The Decider on plans, on CUDA and Metal, 2026-12-27
+
+Goal: the Perplexity Decider's forward as backend ops under `PlanCompute`
+on CUDA and on Metal (it was CUDA-only and hand-built), at least as fast as
+the hand-built forward and the references, then the hand-built forward
+gone.
+
+### What changed
+
+The joint forward (`glide_decoder.jointLogits`) now makes only backend
+calls, and the session runs it through a plan kept between requests
+(`runPlannedJoint`, `plan.runOnceUncaptured`, one plan per input shape;
+CUDA segments run without graph captures, Metal segments keep their
+command frames). What the hand-built CUDA forward called directly became
+backend ops:
+
+| Op | Request | CUDA | Metal |
+|---|---|---|---|
+| `depthwiseGatedDelta` (existing entry, now `?CT`) | `segments` (packed sequences, each from a zero history), optional `projection` + `residual`, `consume_mixed` | each sequence on `gatedDeltaLinearCore`'s chunk schedule into one output; with a projection the gated norm moves into `gated_projection.Residual`'s staging | `glidePackedCore` (one dispatch per stage for all sequences), the qualified core per sequence where it is missing; projection then add |
+| `linearNoBiasQuad` (new) | four projections of one input | `sharedProjections`: the input staged once in F16 | absent (four `linearNoBias`) |
+| `linearNoBiasQkv` (existing) | | a GLiDE context stages the input once | unchanged |
+| `headNormMrope` (new) | per-head RMS norm and partial M-RoPE over `stride`-wide heads (query half of interleaved query/gate heads) | `headRmsRope` kernel | absent (split, norm, rotate) |
+| `interleavedGateProjection` (new) | `residual + (input * sigmoid(gate)) W^T` | `Residual` with the interleaved sigmoid staging | absent |
+| `gatedFfnNoBias` (existing) | pre-norm fields flattened (`pre_norm_weight`, `pre_norm_eps`, `pre_norm_offset`) so a plan can carry the request | unchanged | declines (generic FFN) |
+
+The ops are mechanism-named and call existing kernels; no kernel source
+changed, so there are no new `lib/tile` descriptions. Metal had every
+kernel already (the packed gated-delta core and the width-256 segment
+attention that GLiDE uses); what kept the Decider off Metal was the load
+gate (`UnsupportedGlideBackend`), the CUDA-resident readout weight (the
+head's host copy is uploaded where no resident copy exists) and the
+checkpoint's bare `language_model.*` weight names (`Qwen3_5Model` saves no
+`model.` root; `unwrapBareLanguageModelPrefix`).
+
+Temporaries: a guided, replayed forward takes its allocations from the
+CUDA plan arena. Every keyed plan forward also opens the backend's
+temporaries scope (`regions.plan_segment.begin_temporaries`, on CUDA the
+request high-water reuse), so an unguided or recorded forward keeps the
+cuMemAlloc fix of round two; the Decider's own `beginReadoutRequest` hook
+is deleted.
+
+The staged shared projections and the residual output projection now take
+every row the recurrence takes (262,144, `glide.sharedRowLimit`); they were
+bounded at 16,384, past which each projection converted its own F32 input
+(`ANTFLY_GLIDE_CUDA_SHARED_ROWS` lowers the bound). GLiDE's hand-built
+forward keeps 16,384.
+
+### CUDA (GB10, glowworm)
+
+ReleaseFast `test-decider-cuda` of `a5308686f9` (the hand-built forward
+still behind `ANTFLY_GLIDE_DECODER_HAND_BUILT=1`, the plan rows with the
+16,384 bound by default and the 262,144 bound by environment, which is the
+final default), PyTorch's compiled graph from the same session, under the
+GPU lock with the device idle before each engine; median ms of three
+samples (one at 65,536 and 131,072). Path: plan = plan forward, hand =
+non-plan hand-built forward, eager = the ops forward without a plan
+(`ANTFLY_INFERENCE_PLAN=0`, non-plan).
+
+| Tokens | Plan, 262,144 rows (final) | Plan, 16,384 rows | Hand-built | Eager ops | PyTorch graph |
+|---:|---:|---:|---:|---:|---:|
+| 152 | – | **46.2** | 50.3 | 46.2 | 47.7 |
+| 164 | – | 47.3 | 51.7 | **46.9** | 47.6 |
+| 363 | – | 59.5 | 67.4 | **59.3** | 62.0 |
+| 152 + 164 + 363 | – | **94.6** | 101.2 | 95.0 | 107.2 |
+| 8,192 | **1,119** | 1,118 (1,126 again) | 1,156 | 1,129 | 1,228 |
+| 16,384 | **2,414** | 2,415 (2,417 again) | 2,750 | 3,147 | 2,584 |
+| 38,912 | **7,081** | 8,055 (8,080 again) | 9,502 | 9,409 | 7,281 |
+| 65,536 | **14,587** | 16,221 (16,299, 16,472) | 20,451 | – | 14,710 |
+| 131,072 | 42,336 | 45,659 | 53,013 (52,580 again) | – | **41,527** |
+
+The first plan row at 8,192 (2,416) and at 131,072 (76,358) is not in the
+table: the same binary measured 1,118 and 45,659 later in the session, and
+the other plan rows did not move; another tenant's work is the likely
+cause (not verified). Below 16,384 rows the two plan columns run the same
+code.
+
+Agreement with the eager BF16 oracle: 0 flips in every row of every
+engine. The largest probability difference is the same for plan, hand-built
+and eager ops at every depth (0.0066, 0.0062, 0.0116, 0.0050, 0.0063,
+0.0096), so the ops forward matches the hand-built one at the precision
+printed; PyTorch's graph: 0.0163, 0.0097, 0.0052, 0.0159, 0.0086, 0.0103.
+
+Device MiB (nvidia-smi peak of the process): short set 9,058 plan / 9,069
+hand / 9,607 PyTorch; 8,192: 11,298 / 10,484 / 10,652; 16,384: 12,155
+(12,225 at 16,384 rows) / 11,607 / 12,118; 38,912: 16,130 / 16,142 / 16,244;
+65,536: 19,457 / 19,095 / 21,104; 131,072: 28,419 / 28,961 / 32,008. The plan
+is at or under PyTorch from 16,384 tokens up and 6% over it at 8,192 (the
+arena next to the temporary cache).
+
+Plan against PyTorch: ahead from the short set to 65,536 tokens, 2% behind
+at 131,072 (it was 1.37 times). Plan against the hand-built forward: ahead
+at every depth.
+
+The final tree (`0e4ab6bd10`, ReleaseFast, the plan the only Decider
+forward, 262,144 rows by default), later the same day: 8,192 tokens 1,135
+ms, 16,384 2,437, 38,912 7,756, 65,536 14,757, 131,072 42,538, with the same
+probabilities and flips (0) and 11,298 / 12,480 / 16,130 / 19,457 / 28,419
+MiB. On the short set, with other tenants at 69 to 89% of the GPU, the
+final binary and `a5308686f9` measured alike in alternation (152 tokens 48.3
+against 47.6 ms, 363 tokens 60.8 against 60.4); every forward of both went
+through its plan.
+
+### Metal (M4 Max 36 GB laptop)
+
+ReleaseFast `test-decider-metal` of `a5308686f9` (built on wolfspider, run
+on the laptop with the checkpoint in its model store, so wolfspider's disk
+kept its floor). References in the same days on the same machine: the
+publisher's reference path on PyTorch 2.16 MPS with a BF16 backbone
+(`bench_decider.py --device mps --dtype bfloat16`; flash-linear-attention
+does not run on MPS, so transformers' torch recurrence runs) and llama.cpp
+v1.2.0 Metal with the BF16 GGUF (`bench_decider_llama.cpp`). Median ms of
+three (one from 38,912).
+
+| Tokens | Plan | Eager ops | PyTorch MPS | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 152 | 233 | 264 | 183 | **178** |
+| 164 | 241 | **226** | 331 | 290 |
+| 363 | 436 | **386** | 553 | 491 |
+| 152 + 164 + 363 | 714 | **669** | 1,545 | 947 |
+| 8,192 | **12,139** | 14,832 | 16,867 | 16,621 |
+| 16,384 | 30,089 | **28,527** | 40,286 | 49,371 |
+| 38,912 | **126,944** | – | no result (more than an hour, swapping) | out of memory (47,976 MB compute buffer) |
+| 65,536 | **653,395** | – | – | – |
+
+0 flips everywhere; largest probability difference 0.0067, 0.0064, 0.0098,
+0.0049 and 0.0063 for ours (plan and eager equal), MPS 0.0160, 0.0097, 0.0013,
+llama.cpp 0.0069, 0.0017, 0.0097. Peak memory footprint: ours 0.74 GB short,
+2.8 GB at 8,192, 5.1 GB at 16,384, 8.9 GB at 38,912, 14.0 GB at 65,536 (weights are mapped
+from the checkpoint and not in the footprint; RSS 0.4 to 0.6 GB); MPS 11.4,
+14.0 and 17.6 GB; llama.cpp RSS 7.9 to 11.2 GB with a footprint of 0.55 to
+2.3 GB (it maps its GGUF too).
+
+### Plan and non-plan
+
+Every Decider row labelled plan ran through `PlanCompute` (the test prints
+`decider plan: forward through a plan` with the plan cache's hits); after
+this section's last commit the plan is the only forward the Decider has,
+with the same ops forward on the backend directly when plans are off.
+Deleted: the `ANTFLY_GLIDE_DECODER_HAND_BUILT` switch and its joint path,
+the session's `beginReadoutRequest`/`finishReadoutBatch` bracket around
+the joint forward and `CudaCompute.beginReadoutRequest`. Still non-plan:
+GLiDE's own readouts (`featureRows`, `imageFeatureRows`), which keep
+`fullAttentionCuda`, `linearAttentionCuda` and `linearAttentionMetal`; the
+same ops would serve them, but GLiDE has its own qualification and was not
+requalified here.
+
+### Tests
+
+Debug, `-Dstrip=true`: `test-glide-cuda` on glowworm, 68 passed, 2 skipped
+(the two cuDNN tests: no cuDNN on the host), including the new "GLiDE CUDA
+packed depthwise gated delta matches each sequence alone and its projected
+residual"; `test-decider-metal` built on wolfspider and run on the laptop,
+20 of 20 passed, including "Metal packed depthwise gated delta matches each
+sequence on the qualified core and adds its projection" and the Decider
+parity on the short set and 8,192 tokens through the plan and eagerly.
+`test-plan` (`install-test-plan`, Debug, glowworm, final tree): 116
+passed, 16 skipped, 1 failed, the failure "model aware media incremental
+analysis forks streaming decode without consuming chunk PCM" (FileNotFound:
+a media fixture missing on the host, not in this change's area); the new
+"plan compute CUDA defers packed gated delta and head norm M-RoPE with the
+eager results" passed. The ReleaseFast parity tests above check flips before timing.
+`zig build check` passed on the laptop for Metal and CUDA on the final
+tree.
+
+### Not done
+
+- Metal below 200 tokens: 233 ms at 152 tokens against llama.cpp's 178
+  and MPS's 183; from 363 tokens up ours is ahead. Not profiled.
+- Metal 16,384 tokens: the plan is 5% behind the eager ops forward (30.1
+  against 28.5 s); not attributed. Metal grows faster than the tokens
+  (12.1 s at 8,192, 127 s at 38,912, 653 s at 65,536); inferred from the
+  workspace bound, not profiled: at 65,536 keys even one KV head's dense
+  tiles exceed the 256 MiB workspace and attention takes the slower flash
+  route. 131,072
+  tokens were not run on Metal. No reference finished past 16,384 tokens
+  on this machine.
+- CUDA 131,072 tokens: 2% behind PyTorch's graph (42.3 against 41.5 s),
+  attention and GEMM kernel time as in round two.
+- The plan is 6% over PyTorch's device memory at 8,192 tokens.
+- With plans off (`ANTFLY_INFERENCE_PLAN=0`) the CUDA forward no longer
+  opens the high-water scope, so it allocates as round two's "reuse off"
+  arm.
+- GLiDE readouts on the ops forward (above).
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
