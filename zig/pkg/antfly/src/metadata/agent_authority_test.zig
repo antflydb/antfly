@@ -743,6 +743,7 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
         var unavailable = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
         defer unavailable.deinit(a);
         try std.testing.expectEqual(503, unavailable.status);
+        try std.testing.expect(std.mem.indexOf(u8, unavailable.body, "agent job metadata temporarily unavailable") != null);
         try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
         var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
         try driver.start();
@@ -847,4 +848,5 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
     var rejected = try http.executor().execute(a, .{ .method = .GET, .uri = wrong_uri });
     defer rejected.deinit(a);
     try std.testing.expectEqual(503, rejected.status);
+    try std.testing.expect(std.mem.indexOf(u8, rejected.body, "agent job metadata temporarily unavailable") != null);
 }

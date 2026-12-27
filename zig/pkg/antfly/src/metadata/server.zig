@@ -2659,7 +2659,17 @@ const ConfirmedAgentGroup = struct {
 
     fn resolve(raw: *anyopaque) !jobs.FencedAgentGroup {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
-        return svc.confirmedAgentGroup();
+        // Keep the precise placement error for provisioning and recovery.
+        // Public job operations have no usable store until both histories
+        // agree. Never fall back to the metadata group's job namespace.
+        return svc.confirmedAgentGroup() catch |err| switch (err) {
+            error.MissingAgentPlacement,
+            error.MissingMetadataIncarnation,
+            error.MissingAgentSource,
+            error.AgentPlacementMismatch,
+            => error.RestoreJobPersistenceUnavailable,
+            else => err,
+        };
     }
     fn assignedWorker(raw: *anyopaque) !?u64 {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
