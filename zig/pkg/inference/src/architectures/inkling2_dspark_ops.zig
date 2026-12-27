@@ -327,7 +327,15 @@ pub const Draft = struct {
         allocator: std.mem.Allocator,
 
         fn need(self: *Temps, t: ?CT) !CT {
-            const tensor = t orelse return error.UnsupportedOperation;
+            return self.needAt(@src(), t);
+        }
+
+        /// `need`, naming the call site of a declined op.
+        fn needAt(self: *Temps, comptime src: std.builtin.SourceLocation, t: ?CT) !CT {
+            const tensor = t orelse {
+                std.log.err("inkling2 dspark: declined op at {s}:{d}", .{ src.file, src.line });
+                return error.UnsupportedOperation;
+            };
             errdefer self.cb.free(tensor);
             try self.list.append(self.allocator, tensor);
             return tensor;
@@ -346,12 +354,12 @@ pub const Draft = struct {
         /// step operand rather than part of the call's identity.
         fn copyRows(self: *Temps, dst: CT, dst_row: u32, src: CT, src_row: u32, count: u32, cols: u32) !void {
             if (!try self.cb.copyRows(&.{ .dst = dst, .dst_row = dst_row, .src = src, .src_row = src_row, .rows = count, .width = cols }))
-                return error.UnsupportedOperation;
+                return declined(@src());
         }
 
         fn copy(self: *Temps, dst: CT, dst_first: usize, src: CT, src_first: usize, count: usize) !void {
             if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_first, .src = src, .src_first = src_first, .count = count }))
-                return error.UnsupportedOperation;
+                return declined(@src());
         }
 
         fn linear(self: *Temps, input: CT, weight: CT, count: usize, in_width: usize, out_width: usize) !CT {
@@ -363,7 +371,7 @@ pub const Draft = struct {
         const f = self.features.?;
         var planes: [4]CT = undefined;
         for (&planes, f.planes) |*slot, plane| slot.* = if (first == 0) plane else try temps.rows(plane, first, count, width);
-        return temps.need(try temps.cb.weightedRowsRms(&.{ .planes = planes, .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
+        return temps.needAt(@src(), try temps.cb.weightedRowsRms(&.{ .planes = planes, .weights = self.mix_weights[weights_row], .gamma = gamma, .rows = count, .width = width, .epsilon = self.eps }));
     }
 
     /// The target committed `count` rows starting at `start` (the draft's
@@ -377,7 +385,7 @@ pub const Draft = struct {
             const mixed = try self.mix(&temps, 0, count, i, self.layerWeight(i, .context_norm));
             const k = try temps.linear(mixed, self.layerWeight(i, .context_k), count, width, kv_width);
             const v = try temps.linear(mixed, self.layerWeight(i, .context_v), count, width, kv_width);
-            const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .context_k_norm), .rows = count, .heads = kv_heads, .start = start, .theta = self.theta, .epsilon = self.eps }));
+            const k_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .context_k_norm), .rows = count, .heads = kv_heads, .start = start, .theta = self.theta, .epsilon = self.eps }));
             try temps.copyRows(self.kv[i][0].?, start, k_rot, 0, count, kv_width);
             try temps.copyRows(self.kv[i][1].?, start, v, 0, count, kv_width);
         }
@@ -396,23 +404,23 @@ pub const Draft = struct {
         defer temps.deinit();
         const position = self.position;
         // The block: the anchor's normalized embedding, then the masks.
-        const anchor_row = try temps.need(try cb.indexedRowRms(&.{ .table = self.embed, .gamma = self.embed_norm, .ids = &.{anchor}, .table_rows = self.padded_vocab, .width = width, .epsilon = self.eps }));
+        const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = self.embed, .gamma = self.embed_norm, .ids = &.{anchor}, .table_rows = self.padded_vocab, .width = width, .epsilon = self.eps }));
         try temps.copy(self.block, 0, anchor_row, 0, width);
         var residual = self.block;
-        var normed = try temps.need(try cb.weightedRowsRms(&.{ .planes = @splat(residual), .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
+        var normed = try temps.needAt(@src(), try cb.weightedRowsRms(&.{ .planes = @splat(residual), .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
         for (0..num_layers) |i| {
             const q = try temps.linear(normed, self.layerWeight(i, .q), block_rows, width, q_width);
             const k = try temps.linear(normed, self.layerWeight(i, .k), block_rows, width, kv_width);
             const v = try temps.linear(normed, self.layerWeight(i, .v), block_rows, width, kv_width);
-            const q_rot = try temps.need(try cb.headRmsRope(&.{ .input = q, .gamma = self.layerWeight(i, .q_norm), .rows = block_rows, .heads = q_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
-            const k_rot = try temps.need(try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .k_norm), .rows = block_rows, .heads = kv_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
+            const q_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = q, .gamma = self.layerWeight(i, .q_norm), .rows = block_rows, .heads = q_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
+            const k_rot = try temps.needAt(@src(), try cb.headRmsRope(&.{ .input = k, .gamma = self.layerWeight(i, .k_norm), .rows = block_rows, .heads = kv_heads, .start = position, .theta = self.theta, .epsilon = self.eps }));
             const keys_plane = self.kv[i][0].?;
             const values_plane = self.kv[i][1].?;
             try temps.copyRows(keys_plane, position, k_rot, 0, block_rows, kv_width);
             try temps.copyRows(values_plane, position, v, 0, block_rows, kv_width);
             const first: u32 = if (self.local[i]) position -| self.window else 0;
             const keys = position + block_rows - first;
-            const attended = try temps.need(try cb.blockGqaAttention(&.{
+            const attended = try temps.needAt(@src(), try cb.blockGqaAttention(&.{
                 .query = q_rot,
                 .keys = keys_plane,
                 .values = values_plane,
@@ -423,17 +431,17 @@ pub const Draft = struct {
                 .first_key = first,
             }));
             const attention_update = try temps.linear(attended, self.layerWeight(i, .attention_out), block_rows, q_width, width);
-            const after_attention = (try cb.residualAddRms(&.{ .residual = residual, .update = attention_update, .gamma = self.layerWeight(i, .post_norm), .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return error.UnsupportedOperation;
-            residual = try temps.need(after_attention.sum);
-            normed = try temps.need(after_attention.normed);
+            const after_attention = (try cb.residualAddRms(&.{ .residual = residual, .update = attention_update, .gamma = self.layerWeight(i, .post_norm), .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return declined(@src());
+            residual = try temps.needAt(@src(), after_attention.sum);
+            normed = try temps.needAt(@src(), after_attention.normed);
             const gate = try temps.linear(normed, self.layerWeight(i, .gate), block_rows, width, inner);
             const up = try temps.linear(normed, self.layerWeight(i, .up), block_rows, width, inner);
-            const activated = try temps.need(try cb.swigluBf16(&.{ .gate = gate, .up = up, .values = block_rows * inner }));
+            const activated = try temps.needAt(@src(), try cb.swigluBf16(&.{ .gate = gate, .up = up, .values = block_rows * inner }));
             const ffn_update = try temps.linear(activated, self.layerWeight(i, .down), block_rows, inner, width);
             const next_gamma = if (i + 1 == num_layers) self.final_norm else self.layerWeight(i + 1, .input_norm);
-            const after_ffn = (try cb.residualAddRms(&.{ .residual = residual, .update = ffn_update, .gamma = next_gamma, .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return error.UnsupportedOperation;
-            residual = try temps.need(after_ffn.sum);
-            normed = try temps.need(after_ffn.normed);
+            const after_ffn = (try cb.residualAddRms(&.{ .residual = residual, .update = ffn_update, .gamma = next_gamma, .rows = block_rows, .width = width, .epsilon = self.eps })) orelse return declined(@src());
+            residual = try temps.needAt(@src(), after_ffn.sum);
+            normed = try temps.needAt(@src(), after_ffn.normed);
         }
         const padded: usize = self.padded_vocab;
         const base = try temps.linear(try temps.rows(normed, 1, count, width), self.unembed, count, width, padded);
@@ -445,19 +453,19 @@ pub const Draft = struct {
         const tokens = self.tokens.?;
         for (0..count) |i| {
             if (i != 0) {
-                const prev = try temps.need(try cb.indexedRowGather(&.{ .table = self.previous, .index = tokens, .index_element = @intCast(i - 1), .row_count = self.vocab, .width = rank }));
+                const prev = try temps.needAt(@src(), try cb.indexedRowGather(&.{ .table = self.previous, .index = tokens, .index_element = @intCast(i - 1), .row_count = self.vocab, .width = rank }));
                 try temps.copy(input, rank, prev, 0, rank);
             }
             try temps.copy(input, 2 * rank, normed, (i + 1) * width, width);
-            const raw = try temps.need(try cb.bf16Linear(&.{ .input = input, .weight = self.rnn, .bias = self.rnn_bias, .rows = 1, .in_width = rnn_input_width, .out_width = 3 * rank, .f32_output = true }));
+            const raw = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = input, .weight = self.rnn, .bias = self.rnn_bias, .rows = 1, .in_width = rnn_input_width, .out_width = 3 * rank, .f32_output = true }));
             const state = try temps.rows(input, 0, 1, rank);
-            const gated = (try cb.lowRankRecurrentGate(&.{ .state = state, .raw = raw, .rank = rank })) orelse return error.UnsupportedOperation;
-            _ = try temps.need(gated.state);
-            const latent = try temps.need(gated.latent);
+            const gated = (try cb.lowRankRecurrentGate(&.{ .state = state, .raw = raw, .rank = rank })) orelse return declined(@src());
+            _ = try temps.needAt(@src(), gated.state);
+            const latent = try temps.needAt(@src(), gated.latent);
             try temps.copy(input, 0, gated.state, 0, rank);
-            const correction = try temps.need(try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(padded) }));
+            const correction = try temps.needAt(@src(), try cb.bf16Linear(&.{ .input = latent, .weight = self.folded, .bias = self.fold_bias, .rows = 1, .in_width = rank, .out_width = @intCast(padded) }));
             if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, padded), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
-                return error.UnsupportedOperation;
+                return declined(@src());
         }
     }
 
@@ -502,7 +510,7 @@ fn testRead(cb: *const ComputeBackend, tensor: CT, rows: usize, cols: usize) ![]
     for (0..cols) |i| identity[i * cols + i] = 1;
     const eye = try testUpload(cb, identity, cols, cols);
     defer cb.free(eye);
-    const widened = (try cb.bf16Linear(&.{ .input = tensor, .weight = eye, .rows = @intCast(rows), .in_width = @intCast(cols), .out_width = @intCast(cols), .f32_output = true })) orelse return error.UnsupportedOperation;
+    const widened = (try cb.bf16Linear(&.{ .input = tensor, .weight = eye, .rows = @intCast(rows), .in_width = @intCast(cols), .out_width = @intCast(cols), .f32_output = true })) orelse return declined(@src());
     defer cb.free(widened);
     return cb.toFloat32(widened, testing.allocator);
 }
@@ -754,4 +762,9 @@ test "block decoder ops match host references on Metal" {
 
 test "block decoder ops match host references on CUDA" {
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkBlockDecoderOps);
+}
+
+fn declined(comptime src: std.builtin.SourceLocation) error{UnsupportedOperation} {
+    std.log.err("inkling2 dspark: declined op at {s}:{d}", .{ src.file, src.line });
+    return error.UnsupportedOperation;
 }

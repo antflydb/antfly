@@ -567,6 +567,11 @@ pub const Profile = struct {
     }
 };
 
+fn declinedAt(comptime src: std.builtin.SourceLocation) error{UnsupportedOperation} {
+    std.log.err("inkling2 ops: declined op at {s}:{d}", .{ src.file, src.line });
+    return error.UnsupportedOperation;
+}
+
 /// Temporaries of one step, freed together.
 const Step = struct {
     cb: *const ComputeBackend,
@@ -633,6 +638,11 @@ const Step = struct {
         return self.row_ids;
     }
 
+    /// `need`, naming the call site of a declined op.
+    fn needAt(self: *Step, comptime src: std.builtin.SourceLocation, tensor: ?CT) !CT {
+        return self.keep(tensor orelse return declinedAt(src));
+    }
+
     fn deinit(self: *Step) void {
         for (self.temps.items) |t| self.cb.free(t);
         self.temps.deinit(self.allocator);
@@ -655,11 +665,11 @@ const Step = struct {
     }
 
     fn row(self: *Step, tensor: CT, index: usize, cols: u32) !CT {
-        return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = index * cols, .rows = 1, .cols = cols }));
+        return self.needAt(@src(), try self.cb.elementView(&.{ .tensor = tensor, .first = index * cols, .rows = 1, .cols = cols }));
     }
 
     fn rowsView(self: *Step, tensor: CT, first_row: usize, count: u32, cols: u32) !CT {
-        return self.need(try self.cb.elementView(&.{ .tensor = tensor, .first = first_row * cols, .rows = count, .cols = cols }));
+        return self.needAt(@src(), try self.cb.elementView(&.{ .tensor = tensor, .first = first_row * cols, .rows = count, .cols = cols }));
     }
 
     /// Slot `index` of the residual stack: the step's rows of that block.
@@ -680,18 +690,18 @@ const Step = struct {
 
     fn copyRowsOf(self: *Step, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, width: usize) !void {
         if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_row * width, .src = src, .src_first = src_row * width, .count = rows * width }))
-            return error.UnsupportedOperation;
+            return declinedAt(@src());
     }
 
     fn copyRows(self: *Step, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize) !void {
         const width = self.hidden();
         if (!try self.cb.copyElements(&.{ .dst = dst, .dst_first = dst_row * width, .src = src, .src_first = src_row * width, .count = rows * width }))
-            return error.UnsupportedOperation;
+            return declinedAt(@src());
     }
 
     fn mix(self: *Step, last: CT, addend: ?CT, sources: usize, query: CT, gamma: ?CT) !CT {
         const text = self.model.text;
-        return self.need(try self.cb.residualDepthMix(&.{
+        return self.needAt(@src(), try self.cb.residualDepthMix(&.{
             .blocks = if (sources > 1) try self.stackBlocks() else null,
             .last = last,
             .addend = addend,
@@ -750,7 +760,7 @@ const Step = struct {
         const weights_for = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
         Profile.mark(self.cb, .inputs);
         defer Profile.mark(self.cb, .controllers);
-        return self.need(try self.cb.gatedResidual(&.{
+        return self.needAt(@src(), try self.cb.gatedResidual(&.{
             .destination = destination,
             .bank_first = if (self.rows == 1) try self.row(self.seq.bank, 0, self.hidden()) else try self.bankBlock(0),
             .bank_second = if (self.rows == 1) try self.row(self.seq.bank, 1, self.hidden()) else try self.bankBlock(1),
@@ -788,7 +798,7 @@ const Step = struct {
                 var begin: usize = 0;
                 for (parts, widths) |*part, cols| {
                     if (cols == 0) continue;
-                    part.* = try self.need(try self.cb.elementView(&.{ .tensor = stored, .first = begin * self.rows, .rows = self.rows, .cols = cols }));
+                    part.* = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = stored, .first = begin * self.rows, .rows = self.rows, .cols = cols }));
                     begin += cols;
                 }
                 return;
@@ -808,13 +818,13 @@ const Step = struct {
         var first: usize = 0;
         for (parts, widths) |*part, cols| {
             if (cols == 0) continue;
-            part.* = try self.need(try self.cb.elementView(&.{ .tensor = projected, .first = first, .rows = 1, .cols = cols }));
+            part.* = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = projected, .first = first, .rows = 1, .cols = cols }));
             first += cols;
         }
     }
 
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
-        return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
+        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -852,7 +862,7 @@ const Step = struct {
     /// (`Rows.commit`) without copying anything during the step.
     fn keepWindow(self: *Step, ordinal: usize, kind: usize, input: CT, cols: u32) !void {
         if (self.rows == 1 or self.wide) return;
-        const view = (try self.cb.elementView(&.{ .tensor = input, .first = 0, .rows = self.rows, .cols = cols })) orelse return error.UnsupportedOperation;
+        const view = (try self.cb.elementView(&.{ .tensor = input, .first = 0, .rows = self.rows, .cols = cols })) orelse return declinedAt(@src());
         if (self.windows[ordinal][kind]) |old| self.cb.free(old);
         self.windows[ordinal][kind] = view;
     }
@@ -868,7 +878,7 @@ const Step = struct {
             .head_size = self.hidden(),
             .valid_history = @min(3, self.position),
             .output_scale = 1.0 / @sqrt(@as(f32, 5.0)),
-        })) orelse return error.UnsupportedOperation;
+        })) orelse return declinedAt(@src());
         self.adopt(ordinal, kind, result.next_history);
         return self.keep(result.output);
     }
@@ -883,7 +893,7 @@ const Step = struct {
             if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
                 // On the raw backend, not `self.cb`: this tensor must outlive
                 // the forward that uploads it (see `Step.raw_cb`).
-                const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
+                const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
                 if (table.*) |old| self.raw_cb.free(old);
                 table.* = fresh;
                 held.clearRetainingCapacity();
@@ -956,7 +966,7 @@ const Step = struct {
                 var few: [max_step_rows]u32 = undefined;
                 const ids = if (self.rows <= max_step_rows) few[0..self.rows] else try self.rowIds();
                 for (ids, 0..) |*id, r| id.* = @intCast(self.depth * self.rows + r);
-                input.* = try self.need(try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = ids, .table_rows = block_slots * self.seq.max_append_rows, .width = hidden_width, .epsilon = text.rms_norm_eps }));
+                input.* = try self.needAt(@src(), try self.cb.indexedRowRms(&.{ .table = self.seq.stack, .gamma = gamma, .ids = ids, .table_rows = block_slots * self.seq.max_append_rows, .width = hidden_width, .epsilon = text.rms_norm_eps }));
                 continue;
             }
             const query = layer.attn_query[if (layer.local) 0 else channel] orelse return error.InvalidInkling2Layer;
@@ -1000,10 +1010,10 @@ const Step = struct {
         const v = parts[6].?;
         const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
-        const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
-        const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
-        const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent }));
+        const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+        const r_heads = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
+        const relative = try self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads * self.rows, .in_width = text.d_rel, .out_width = text.rel_extent }));
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
         const pair = self.seq.planes[group_index][visit.slot];
@@ -1043,7 +1053,7 @@ const Step = struct {
         if (self.rows == 1 or self.wide or !attentionRowByRow()) {
             Profile.mark(self.cb, .projections);
             _ = memory_site.enterSite(.attention);
-            const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
+            const result = (try self.cb.pagedRelativeAttention(&request)) orelse return declinedAt(@src());
             const heads_out = try self.keep(result.output);
             self.adopt(ordinal, 0, result.next_key_history);
             self.adopt(ordinal, 1, result.next_value_history);
@@ -1075,7 +1085,7 @@ const Step = struct {
             one.range.page_count = (one.range.visible_end - 1) / page_tokens + 1 - one.range.first_page;
             one.attention.rows = 1;
             one.attention.start = @intCast(self.position + row_index);
-            const result = (try self.cb.pagedRelativeAttention(&one)) orelse return error.UnsupportedOperation;
+            const result = (try self.cb.pagedRelativeAttention(&one)) orelse return declinedAt(@src());
             defer self.cb.free(result.output);
             self.adopt(ordinal, 0, result.next_key_history);
             self.adopt(ordinal, 1, result.next_value_history);
@@ -1097,12 +1107,12 @@ const Step = struct {
             .scoring = .biased_sigmoid,
             .route_bias = layer.router_bias,
             .route_scale = text.route_scale,
-        })) orelse return error.UnsupportedOperation;
+        })) orelse return declinedAt(@src());
         _ = try self.keep(routes.ids);
         _ = try self.keep(routes.weights);
         Profile.mark(self.cb, .router);
         defer Profile.mark(self.cb, .experts);
-        return self.need(try self.cb.moeRoutedExperts(&.{
+        return self.needAt(@src(), try self.cb.moeRoutedExperts(&.{
             .layer_index = index,
             .input = input,
             .route_ids = routes.ids,
@@ -1153,7 +1163,7 @@ const Step = struct {
         _ = memory_site.enterSite(.residual_mixes);
         const mlp = try self.tapConv(ordinal, 3, expert_output, layer.mlp_taps);
         Profile.mark(self.cb, .convolution);
-        const sum = try self.need(try self.cb.residualSum3(&.{
+        const sum = try self.needAt(@src(), try self.cb.residualSum3(&.{
             .previous = if (boundary) null else try self.block(completed),
             .a = attn,
             .b = mlp,
@@ -1232,8 +1242,8 @@ pub const Rows = struct {
                     const old_rows = 3 - count;
                     if (!try cb.copyElements(&.{ .dst = target, .dst_first = 0, .src = history.*, .src_first = count * width, .count = old_rows * width }) or
                         !try cb.copyElements(&.{ .dst = target, .dst_first = old_rows * width, .src = rows, .src_first = 0, .count = count * width }))
-                        return error.UnsupportedOperation;
-                    break :blk (try cb.elementView(&.{ .tensor = target, .first = 0, .rows = 3, .cols = cols })) orelse return error.UnsupportedOperation;
+                        return declinedAt(@src());
+                    break :blk (try cb.elementView(&.{ .tensor = target, .first = 0, .rows = 3, .cols = cols })) orelse return declinedAt(@src());
                 };
                 cb.free(history.*);
                 history.* = kept;
@@ -1285,7 +1295,7 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     // the device starts each visit while the host encodes the next.
     const framed = try cb.decoderRuntimeBeginFrame();
     errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-    const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    const embedded = try state.needAt(@src(), try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, rows);
     for (model.schedule, 0..) |visit, ordinal| {
         // One compute encoder per visit rather than one per kernel.
@@ -1309,7 +1319,7 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
         .out_width = text.unpadded_vocab_size,
         .f32_output = true,
         .softcap = text.final_logit_softcapping,
-    })) orelse return error.UnsupportedOperation;
+    })) orelse return declinedAt(@src());
     if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
     result.next = state.next;
     state.next = @splat(@splat(null));
@@ -1337,7 +1347,7 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
     const text = model.text;
     const rows: u32 = @intCast(tokens.len);
     try state.uploadPageIds();
-    const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    const embedded = try state.needAt(@src(), try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, rows);
     for (model.schedule, 0..) |visit, ordinal| {
         try state.advance(visit);
@@ -1355,7 +1365,7 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
         .out_width = text.unpadded_vocab_size,
         .f32_output = true,
         .softcap = text.final_logit_softcapping,
-    })) orelse return error.UnsupportedOperation;
+    })) orelse return declinedAt(@src());
     // Give the forward's own tensors to `cb` before `plan.end()`: the next
     // histories and the logits must outlive this forward, which the plan
     // would otherwise reclaim.
@@ -1747,7 +1757,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
                 for (0..cols) |i| std.mem.writeInt(u16, bytes[(i * cols + i) * 2 ..][0..2], 0x3f80, .little);
                 entry.value_ptr.* = try uploadBf16(self.cb, bytes, cols, cols);
             }
-            const widened = (try self.cb.bf16Linear(&.{ .input = tensor, .weight = entry.value_ptr.*, .rows = count, .in_width = cols, .out_width = cols, .f32_output = true })) orelse return error.UnsupportedOperation;
+            const widened = (try self.cb.bf16Linear(&.{ .input = tensor, .weight = entry.value_ptr.*, .rows = count, .in_width = cols, .out_width = cols, .f32_output = true })) orelse return declinedAt(@src());
             defer self.cb.free(widened);
             return self.cb.toFloat32(widened, self.allocator);
         }
@@ -1814,11 +1824,11 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     // for a BF16 tensor): pass the inputs through an exact `+ 0`.
     const zeros = try zerosBf16(cb, allocator, rows, hidden);
     defer cb.free(zeros);
-    const x = (try cb.residualSum3(&.{ .a = seeded_x, .b = zeros, .values = rows * hidden })) orelse return error.UnsupportedOperation;
+    const x = (try cb.residualSum3(&.{ .a = seeded_x, .b = zeros, .values = rows * hidden })) orelse return declinedAt(@src());
     defer cb.free(x);
     for (&x_rows, 0..) |*t, r| if (r < rows) {
         const plain = t.*;
-        t.* = (try cb.residualSum3(&.{ .a = plain, .b = try wide.rowsView(zeros, 0, 1, hidden), .values = hidden })) orelse return error.UnsupportedOperation;
+        t.* = (try cb.residualSum3(&.{ .a = plain, .b = try wide.rowsView(zeros, 0, 1, hidden), .values = hidden })) orelse return declinedAt(@src());
         cb.free(plain);
     };
     const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
@@ -1855,13 +1865,13 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     {
         const q = try seeded(cb, allocator, rows, q_width, 2, 3);
         defer cb.free(q);
-        const out = (try cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = rows, .heads = text.num_attention_heads, .dim = text.head_dim, .position = 2000, .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+        const out = (try cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = rows, .heads = text.num_attention_heads, .dim = text.head_dim, .position = 2000, .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return declinedAt(@src());
         defer cb.free(out);
         const wide_values = try reader.read(out, rows, q_width, false);
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const single = (try cb.logScaledHeadNorm(&.{ .input = try narrow.rowsView(q, r, 1, q_width), .gamma = layer.q_scale, .rows = 1, .heads = text.num_attention_heads, .dim = text.head_dim, .position = @intCast(2000 + r), .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+            const single = (try cb.logScaledHeadNorm(&.{ .input = try narrow.rowsView(q, r, 1, q_width), .gamma = layer.q_scale, .rows = 1, .heads = text.num_attention_heads, .dim = text.head_dim, .position = @intCast(2000 + r), .log_floor = text.log_scaling_n_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps })) orelse return declinedAt(@src());
             defer cb.free(single);
             narrow_values[r] = try reader.read(single, 1, q_width, false);
             narrow_count += 1;
@@ -1970,14 +1980,14 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     {
         const y = try seeded(cb, allocator, rows, hidden, 6, 2);
         defer cb.free(y);
-        const sum = (try cb.residualSum3(&.{ .previous = x, .a = y, .b = x, .values = rows * hidden })) orelse return error.UnsupportedOperation;
+        const sum = (try cb.residualSum3(&.{ .previous = x, .a = y, .b = x, .values = rows * hidden })) orelse return declinedAt(@src());
         defer cb.free(sum);
         const wide_values = try reader.read(sum, rows, hidden, false);
         defer allocator.free(wide_values);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
             const xr = x_rows[r];
-            const single = (try cb.residualSum3(&.{ .previous = xr, .a = try narrow.rowsView(y, r, 1, hidden), .b = xr, .values = hidden })) orelse return error.UnsupportedOperation;
+            const single = (try cb.residualSum3(&.{ .previous = xr, .a = try narrow.rowsView(y, r, 1, hidden), .b = xr, .values = hidden })) orelse return declinedAt(@src());
             defer cb.free(single);
             narrow_values[r] = try reader.read(single, 1, hidden, false);
             narrow_count += 1;
@@ -1985,13 +1995,13 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
         Compare.rowsEqual("residualSum3", wide_values, narrow_values[0..rows], hidden);
         var ids: [max_check_rows]u32 = undefined;
         for (ids[0..rows], 0..) |*id, r| id.* = @intCast(r);
-        const normed = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[0..rows], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+        const normed = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[0..rows], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return declinedAt(@src());
         defer cb.free(normed);
         const wide_norm = try reader.read(normed, rows, hidden, false);
         defer allocator.free(wide_norm);
         reset(allocator, &narrow_values, &narrow_count);
         for (0..rows) |r| {
-            const single = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[r..][0..1], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return error.UnsupportedOperation;
+            const single = (try cb.indexedRowRms(&.{ .table = x, .gamma = layer.mlp_norm, .ids = ids[r..][0..1], .table_rows = rows, .width = hidden, .epsilon = text.rms_norm_eps })) orelse return declinedAt(@src());
             defer cb.free(single);
             narrow_values[r] = try reader.read(single, 1, hidden, false);
             narrow_count += 1;
