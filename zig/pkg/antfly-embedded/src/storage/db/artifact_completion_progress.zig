@@ -808,14 +808,30 @@ pub fn collectObsoletePage(alloc: std.mem.Allocator, store: anytype, root: u128)
 }
 
 test "ordered artifact inventory projection completion reconstructs independent receiver evidence" {
-    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, false);
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .text);
 }
 
 test "ordered artifact inventory dense projection requires independent receiver evidence" {
-    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, true);
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .dense);
 }
 
-fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
+test "ordered artifact inventory local leann requires independent receiver evidence" {
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .leann);
+}
+
+test "ordered artifact inventory replicated leann requires independent receiver evidence" {
+    try checkProjectionCompletion(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .replicated_leann);
+}
+
+fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: enum { text, dense, leann, replicated_leann }) !void {
+    const dense = projection_kind != .text;
+    const replicated = projection_kind == .replicated_leann;
+    const leann = replicated or projection_kind == .leann;
+    const config = switch (projection_kind) {
+        .text => "{}",
+        .dense => "{\"field\":\"embedding\",\"dims\":3}",
+        .leann, .replicated_leann => "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"l2_squared\",\"algorithm\":\"leann\",\"leann\":{\"max_degree\":8}}",
+    };
     const index_name = if (dense) "vectors" else "text";
     const alloc = std.testing.allocator;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -827,7 +843,7 @@ fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
     defer alloc.free(source_path);
     const target_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/projection-target", .{tmp.sub_path});
     defer alloc.free(target_path);
-    const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm }, .start_index_workers = false, .start_optional_runtimes = false };
+    const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm, .leann_replication = replicated }, .start_index_workers = false, .start_optional_runtimes = false };
     var source = try db_mod.DB.open(alloc, source_path, options);
     defer source.close();
     var target = try db_mod.DB.open(alloc, target_path, options);
@@ -836,7 +852,7 @@ fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
         try db.setSchemaJson(alloc, "{}");
         // Replicas share a catalog generation, not independently generated
         // local DDL identities. Their physical root identities still differ.
-        try db.addIndex(.{ .name = index_name, .kind = if (dense) .dense_vector else .full_text, .config_json = if (dense) "{\"field\":\"embedding\",\"dims\":3}" else "{}", .coverage_generation = 7 });
+        try db.addIndex(.{ .name = index_name, .kind = if (dense) .dense_vector else .full_text, .config_json = config, .coverage_generation = 7 });
     }
     var catalog = try source.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
@@ -846,13 +862,55 @@ fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
     for ([_]*db_mod.DB{ &source, &target }) |db| {
         try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
         try adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 2 });
-        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+        try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"independent replica\",\"embedding\":[1,0,0]}" }}, .sync_level = if (replicated) .write else .full_index, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
         try db.runUntilIdle();
         var pin = try db.core.index_manager.acquireWritePlanSnapshot();
         defer pin.release();
         for (0..16) |_| {
             if (try native.advance(alloc, db.core.store, db.root_incarnation, "doc", pin.plan()) == .closed) break;
         } else return error.TestExpectedNativeClosure;
+    }
+    const completion_index: u64 = if (replicated) 5 else 4;
+    if (replicated) {
+        // A clean source checkpoint alone cannot certify pending writes.
+        const proposals = try source.planLeannRecords(alloc);
+        defer @import("catalog/index_manager.zig").IndexManager.freeLeannProposals(alloc, proposals);
+        try std.testing.expectEqual(@as(usize, 1), proposals.len);
+        const proposal = proposals[0];
+        try std.testing.expectEqual(@as(usize, 1), proposal.records.len);
+        for ([_]*db_mod.DB{ &source, &target }) |db| {
+            const graph = db.core.index_manager.denseIndex(index_name).?.index.leann.?;
+            try std.testing.expect(!graph.graphCovers(graph.coverageTarget().?));
+            {
+                var before = try db.core.index_manager.acquireWritePlanSnapshot();
+                defer before.release();
+                try refreshProjections(alloc, db.core.store, db.core.index_manager, db.root_incarnation, "doc", before.plan(), .{ .time_budget_ns = null });
+                var read = try db.core.store.beginReadTxn();
+                defer read.abort();
+                try std.testing.expect(try certificates.load(&read, &certificates.key(index_name)) == null);
+            }
+            try adapter.applyOrdered(&db, .{ .leann_record = .{ .index_name = proposal.index_name, .record = proposal.records[0] } }, .{ .term = 1, .index = 4 });
+            try db.core.index_manager.drainLeannRecords(db.core.store);
+            try std.testing.expect(graph.graphCovers(graph.coverageTarget().?));
+        }
+    }
+    if (leann) {
+        // Admission must yield when a split or a graph writer owns this
+        // index, even after all bindings are searchable.
+        const manager = source.core.index_manager;
+        var snapshot = (try @import("derived/apply_state.zig").tryAcquireProjectionSnapshot(alloc, source.core.store)).?;
+        defer snapshot.deinit();
+        {
+            try std.testing.expect(manager.leann_records_mutex.tryLock());
+            defer manager.leann_records_mutex.unlock();
+            try std.testing.expect(try manager.tryValidateDenseProjection(alloc, &snapshot, index_name, 7) == null);
+        }
+        var ready = (try manager.tryValidateDenseProjection(alloc, &snapshot, index_name, 7)) orelse return error.TestMissingLeannEvidence;
+        defer ready.deinit();
+        try std.testing.expect(!manager.leann_records_mutex.tryLock());
+        const graph = manager.denseIndex(index_name).?.index.leann.?;
+        try std.testing.expectEqual(@as(u64, 1), graph.liveCount());
+        try std.testing.expect(try graph.nativeBackupPin() != null);
     }
     try std.testing.expect(source.root_incarnation != target.root_incarnation);
     var pin = try source.core.index_manager.acquireWritePlanSnapshot();
@@ -883,9 +941,9 @@ fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
         try txn.commit();
     }
     const command = try prepared.command();
-    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = completion_index });
     // Lost replies retry the same ordered entry without reopening obligations.
-    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try adapter.applyOrdered(&target, .{ .artifact_publication = command }, .{ .term = 1, .index = completion_index });
     var read = try target.core.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqual(target.root_incarnation, ((try certificates.load(&read, &certificates.key(index_name))) orelse return error.TestMissingProjectionCertificate).root);

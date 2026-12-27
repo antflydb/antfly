@@ -1230,6 +1230,11 @@ pub const DBCore = struct {
                 .sequence = sequence,
                 .config_hash = config_hash,
             });
+            if (value.kind == .dense_vector) try self.index_manager.publishLeannReplaySeal(.{
+                .index_name = index_name,
+                .sequence = sequence,
+                .config_hash = config_hash,
+            });
         }
         try apply_state.saveAppliedSequenceUpdate(self.store, .{
             .index_name = index_name,
@@ -1262,6 +1267,14 @@ pub const DBCore = struct {
                 .kind = .dense_vector,
             });
             try self.index_manager.saveDenseProjectionCheckpointMetadata(index_name, checkpoint_with_identity);
+        } else if (checkpoint_with_identity.status == .clean) {
+            if (self.index_manager.denseIndex(index_name)) |entry| {
+                if (entry.index.leann != null) try self.index_manager.publishLeannReplaySeal(.{
+                    .index_name = index_name,
+                    .sequence = checkpoint_with_identity.applied_sequence,
+                    .config_hash = checkpoint_with_identity.config_hash,
+                });
+            }
         }
         try apply_state.saveProjectionCheckpoint(self.store, index_name, checkpoint_with_identity);
     }

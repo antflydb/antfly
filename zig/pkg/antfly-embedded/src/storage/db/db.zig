@@ -76912,7 +76912,12 @@ fn savePhysicalProjectionMetadataForAppliedSequenceUpdates(
             try index_manager.publishFullTextReplaySeal(update);
             continue;
         };
-        const current = index_manager.denseProjectionCheckpointMetadata(update.index_name) orelse continue;
+        const current = index_manager.denseProjectionCheckpointMetadata(update.index_name) orelse {
+            if (index_manager.denseIndex(update.index_name)) |entry| {
+                if (entry.index.leann != null) try index_manager.publishLeannReplaySeal(update);
+            }
+            continue;
+        };
         const checkpoint: apply_state.ProjectionCheckpoint = .{
             .applied_sequence = update.sequence,
             .status = current.status,

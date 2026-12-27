@@ -11037,15 +11037,18 @@ pub const IndexManager = struct {
         root: u128,
         generation: u64,
         checkpoint: apply_state.ProjectionCheckpoint,
+        leann_records: bool,
 
         pub fn deinit(self: *@This()) void {
             self.alloc.free(self.admission_key);
+            if (self.leann_records) self.apply_guard.manager.leann_records_mutex.unlock();
             self.apply_guard.unlock();
             self.* = undefined;
         }
 
         pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
             try self.snapshot.requireCurrent(txn);
+            if (self.leann_records and self.apply_guard.manager.leann_range_pending.load(.acquire)) return error.EnrichmentSourceChanged;
             if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
             _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
             return error.EnrichmentSourceChanged;
@@ -11060,7 +11063,7 @@ pub const IndexManager = struct {
         var catalog_owned = true;
         defer if (catalog_owned) self.catalog_mutex.unlockShared();
         const entry = self.denseIndex(index_name) orelse return null;
-        if (coverageGenerationForConfig(entry.config) != expected_generation or entry.index.leann != null) return null;
+        if (coverageGenerationForConfig(entry.config) != expected_generation) return null;
         if (self.repair_unavailable_indexes.get(index_name)) |slot| if (slot.retained()) return null;
         if (!self.managed_admission_mutex.tryLock()) return null;
         const pending = self.managed_admission_indexes.contains(index_name);
@@ -11070,26 +11073,70 @@ pub const IndexManager = struct {
         defer if (apply_owned) entry.apply_mutex.unlock();
         var checkpoint = snapshot.get(index_name) orelse return null;
         if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config)) return null;
-        const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
-        if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
-            physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
-        if (entry.index.experimentalPostingWalAuthoritative()) {
-            const serving = entry.index.nativeServingSnapshot() orelse return null;
-            // Native posting WAL commits advance independently of the count
-            // sidecar. Its count describes only its own sequence.
-            if (serving.source_sequence != physical.applied_sequence) return null;
-            if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
-            if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
-        } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        if (entry.index.leann == null) {
+            const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+            if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
+                physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
+            if (entry.index.experimentalPostingWalAuthoritative()) {
+                const serving = entry.index.nativeServingSnapshot() orelse return null;
+                // Native posting WAL commits advance independently of the count
+                // sidecar. Its count describes only its own sequence.
+                if (serving.source_sequence != physical.applied_sequence) return null;
+                if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
+                if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
+            } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        }
         const path = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ self.base_path, index_name });
         defer alloc.free(path);
         var rebuilding = try self.rebuildState(.dense_vector, path, entry.config).loadWithIo(alloc, self.checkpointIo());
         defer rebuilding.deinit(alloc);
         if (rebuilding != .absent) return null;
+        var records_owned = false;
+        defer if (records_owned) self.leann_records_mutex.unlock();
+        if (entry.index.leann) |graph| {
+            if (!self.leann_records_mutex.tryLock()) return null;
+            records_owned = true;
+            if (self.leann_range_pending.load(.acquire) or !try graph.tryValidateProjection(.{
+                .root = self.artifact_projection_root,
+                .namespace = snapshot.authority.namespace,
+                .generation = expected_generation,
+                .config_hash = checkpoint.config_hash,
+                .applied_sequence = checkpoint.applied_sequence,
+            }, checkpoint.published_count)) return null;
+        }
         const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
+        records_owned = false;
         catalog_owned = false;
         apply_owned = false;
-        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint };
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint, .leann_records = entry.index.leann != null };
+    }
+
+    /// LEANN has no HBC posting generation. Publish its replay boundary
+    /// in the graph itself before advancing the primary progress record.
+    pub fn publishLeannReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
+        if (self.artifact_projection_root == 0) return;
+        const store = self.primary_store orelse return;
+        var guard = try self.lockManagedIndexApply(.{ .name = update.index_name, .kind = .dense_vector });
+        defer guard.unlock();
+        const entry = self.denseIndex(update.index_name) orelse return error.IndexNotFound;
+        const graph = entry.index.leann orelse return;
+        const config_hash = types.indexConfigHash(entry.config);
+        if (update.config_hash != config_hash) return error.ArtifactCatalogDrift;
+        const namespace, const previous = blk: {
+            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            const selected = (try @import("../artifact_publication.zig").authority(&read)) orelse return;
+            const progress = try apply_state.loadProjectionCheckpointTxn(&read, update.index_name);
+            if (progress.applied_sequence != 0 and progress.config_hash != config_hash) return;
+            break :blk .{ selected.namespace, progress.applied_sequence };
+        };
+        try graph.publishReplaySeal(.{
+            .root = self.artifact_projection_root,
+            .namespace = namespace,
+            .generation = coverageGenerationForConfig(entry.config),
+            .config_hash = config_hash,
+            .applied_sequence = update.sequence,
+        }, previous);
     }
 
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
@@ -19279,6 +19326,52 @@ pub const IndexManager = struct {
         return .{ .manager = self };
     }
 
+    /// A graph may arrive before derived replay, or a late owner can commit
+    /// an insert for an already removed member. Never decide between those
+    /// states from a failed vector load. The same primary snapshot must lack
+    /// both the vector artifact (including an elided stub) and any inline
+    /// field consumed by this index.
+    const LeannBindingSource = struct {
+        manager: *IndexManager,
+        entry: *const DenseIndex,
+        txn: *docstore_mod.DocStore.Txn,
+        alloc: Allocator,
+
+        pub fn absent(self: @This(), metadata: []const u8) !bool {
+            const key = try denseVectorArtifactKeyForMetadataAlloc(self.alloc, self.entry, metadata);
+            defer self.alloc.free(key);
+            if (self.txn.get(key)) |_| return false else |err| if (err != error.NotFound) return err;
+            if (self.entry.embedding_names.len != 0 or self.entry.embedding_name != null or self.entry.external)
+                return true;
+            const doc_key = if (self.manager.relational_base_rows)
+                try relational_store.keyAlloc(self.alloc, metadata)
+            else
+                try internal_keys.documentKeyAlloc(self.alloc, metadata);
+            defer self.alloc.free(doc_key);
+            const raw = self.txn.get(doc_key) catch |err| switch (err) {
+                error.NotFound => return true,
+                else => return err,
+            };
+            const vector = try self.manager.extractDenseVectorFromStoredAlloc(self.alloc, doc_key, raw, self.entry.field_name, self.entry.dims, null) orelse return true;
+            self.alloc.free(vector);
+            return false;
+        }
+    };
+
+    fn reconcileLeannBindings(self: *IndexManager, alloc: Allocator, entry: *const DenseIndex, graph: *leann_store_mod.LeannStore) !void {
+        const primary = self.primary_store orelse return;
+        if (!graph.waitingForBindings()) return;
+        var txn = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer txn.abort();
+        // Open the source snapshot first. A newer replay high-water mark
+        // may defer a pass, but must never authorize an older checkpoint.
+        const checkpoint = try apply_state.loadProjectionCheckpointTxn(&txn, entry.config.name);
+        const through = try primary.latestReplaySequenceForHint(.dense_vector, 0);
+        if (through == 0 or checkpoint.status != .clean or checkpoint.applied_sequence < through or
+            checkpoint.config_hash != types.indexConfigHash(entry.config)) return;
+        try graph.resolveUnbound(LeannBindingSource{ .manager = self, .entry = entry, .txn = &txn, .alloc = alloc });
+    }
+
     fn planLeannRecordsLocked(self: *IndexManager, alloc: Allocator) ![]LeannProposal {
         var out = std.ArrayListUnmanaged(LeannProposal).empty;
         errdefer {
@@ -19288,6 +19381,7 @@ pub const IndexManager = struct {
         for (self.dense_indexes.items) |*entry| {
             const store = entry.index.leann orelse continue;
             if (!store.isReplicated()) continue;
+            try self.reconcileLeannBindings(alloc, entry, store);
             var planned = (try store.planRecord(alloc)) orelse continue;
             defer planned.deinit(alloc);
             var records = std.ArrayListUnmanaged([]u8).empty;

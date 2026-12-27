@@ -47,8 +47,10 @@ const replica_mod = @import("leann_replica.zig");
 
 pub const file_name = "leann.store";
 const magic = "LEANNSTR";
-/// Version 2 adds the transient-storage elide list.
-const format_version: u32 = 2;
+/// Version 2 adds the transient elide list. Version 3 binds the physical
+/// generation to its source replay boundary inside the checked graph.
+const format_version: u32 = 3;
+const ReplaySeal = replicated_mod.ReplaySeal;
 
 pub const Options = struct {
     /// Derive a local graph-file key while the parent directory owner is mounted.
@@ -156,6 +158,7 @@ pub const LeannStore = struct {
     /// Set in replicated mode; the local-mode fields above stay empty.
     replicated: ?*replicated_mod.ReplicatedState = null,
     durable_raft_index: u64 = 0,
+    local_replay_seal: ?ReplaySeal = null,
     // Native capture must pin the graph we opened or published. A missing
     // file is an empty graph only before the first publication.
     published_graph: ?NativeFileGeneration = null,
@@ -379,7 +382,25 @@ pub const LeannStore = struct {
         const state = self.replicated orelse return false;
         self.lock.lockSharedUncancelable(self.io);
         defer self.lock.unlockShared(self.io);
-        return state.needsPlan();
+        return state.needsPlan() or state.awaiting_bindings != 0;
+    }
+
+    pub fn waitingForBindings(self: *LeannStore) bool {
+        const state = self.replicated orelse return false;
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        return state.awaiting_bindings != 0;
+    }
+
+    pub fn resolveUnbound(self: *LeannStore, source: anytype) !void {
+        const state = self.replicated orelse return error.NotReplicated;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const before = state.awaiting_bindings;
+        defer if (before != state.awaiting_bindings) {
+            self.dirty = true;
+        };
+        try state.resolveUnbound(source);
     }
 
     /// Replicated mode, owner only: plans the next record (see
@@ -1267,6 +1288,10 @@ pub const LeannStore = struct {
     pub fn sync(self: *LeannStore) !void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
+        try self.syncLocked();
+    }
+
+    fn syncLocked(self: *LeannStore) !void {
         if (self.replicated) |state| {
             // Rebuilds are planned by the leader, never done locally.
             if (!self.dirty) return;
@@ -1414,6 +1439,65 @@ pub const LeannStore = struct {
         if (self.dirty) return error.NativeBackupProjectionNotQuiescent;
         if (self.replicated) |state| if (self.durable_raft_index != state.applied_raft_index)
             return error.NativeBackupProjectionNotQuiescent;
+        return self.publicationPinLocked();
+    }
+
+    fn replaySeal(self: *LeannStore) *?ReplaySeal {
+        if (self.replicated) |state| return &state.replay_seal;
+        return &self.local_replay_seal;
+    }
+
+    /// Only the source replay publisher may advance this boundary. In
+    /// particular, never relabel an older graph just because its cardinality
+    /// agrees with the primary sidecar after a restart. A graph at sequence
+    /// zero can be born empty, including for a row with no applicable vector.
+    pub fn publishReplaySeal(self: *LeannStore, seal: ReplaySeal, previous_sequence: u64) !void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const slot = self.replaySeal();
+        if (slot.*) |old| {
+            if (!old.sameIdentity(seal) or old.applied_sequence < previous_sequence) return;
+            if (old.applied_sequence >= seal.applied_sequence) return;
+        } else if (previous_sequence != 0) return;
+        const prior = slot.*;
+        slot.* = seal;
+        errdefer slot.* = prior;
+        self.dirty = true;
+        try self.syncLocked();
+    }
+
+    /// Maintenance only. The caller holds both catalog/apply and LEANN
+    /// record ownership through the evidence commit. Never hold this graph
+    /// lock across a primary transaction or flush from a search.
+    pub fn tryValidateProjection(self: *LeannStore, expected: ReplaySeal, published: ?u64) !bool {
+        if (!self.lock.tryLock(self.io)) return false;
+        defer self.lock.unlock(self.io);
+        const seal = self.replaySeal().* orelse return false;
+        if (!seal.sameIdentity(expected) or seal.applied_sequence < expected.applied_sequence) return false;
+        if (self.replicated) |state| {
+            // The sidecar counts the graph at source replay. Committed
+            // records can advance that graph independently of the sidecar.
+            if (state.dirty.count() != 0 or state.replica.liveCount() != state.bindings.count()) return false;
+        } else {
+            // Local exact pending vectors are part of the searchable file.
+            if (self.dirty) return false;
+            if (published) |count| if (count != self.statsLocked().live) return false;
+        }
+        const pin = self.publicationPinLocked() catch |err| switch (err) {
+            error.NativeBackupProjectionNotQuiescent, error.NativeBackupProjectionBackendUnsupported => return false,
+            else => return err,
+        };
+        if (self.replicated) |state| {
+            // A record can arrive after the replay sync. Publish once when
+            // all outstanding keys settle, never once per pending record.
+            if (self.dirty) try self.syncLocked();
+            if (self.durable_raft_index != state.applied_raft_index) return false;
+            return self.published_graph != null;
+        }
+        return pin != null;
+    }
+
+    fn publicationPinLocked(self: *LeannStore) !?NativeBackupPin {
         if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return error.NativeBackupProjectionBackendUnsupported;
         const current = std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => if (self.published_graph == null) return null else return error.NativeBackupProjectionNotQuiescent,
@@ -1439,6 +1523,7 @@ pub const LeannStore = struct {
         const wr = &checked.writer;
         try wr.writeAll(magic);
         try wr.writeInt(u32, format_version, .little);
+        try replicated_mod.writeReplaySeal(wr, self.local_replay_seal);
         try wr.writeInt(u32, self.opts.dims, .little);
         try wr.writeInt(u32, @intCast(self.nodes.items.len), .little);
         for (self.nodes.items) |node| {
@@ -1482,7 +1567,8 @@ pub const LeannStore = struct {
     fn readBody(self: *LeannStore, r: *leann.Frame) !void {
         r.expectMagic(magic) catch return error.InvalidLeannStore;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
-        if (version != format_version and version != 1) return error.InvalidLeannStore;
+        if (version == 0 or version > format_version) return error.InvalidLeannStore;
+        if (version >= 3) self.local_replay_seal = try replicated_mod.readReplaySeal(r);
         if ((r.takeInt(u32, .little) catch return error.InvalidLeannStore) != self.opts.dims) return error.DimensionMismatch;
 
         const node_count = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
@@ -2833,6 +2919,77 @@ test "protected LEANN sync and cold reopen stream both roles within a fixed allo
         wire[wire.len - 1024] ^= 1;
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = wire });
         try std.testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, root, opts));
+    }
+}
+
+test "protected LEANN rejects same-count rollbacks and seals verified empty generations" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
+    defer parent.deinit();
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const file = if (replicated) replicated_mod.file_name else file_name;
+        const opts = Options{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 8,
+            .metric = .l2_squared,
+            .replicated = replicated,
+        };
+        var data: [8]f32 = @splat(1);
+        var loader: TestVectors = .{ .data = &data, .dims = 8 };
+        var seal = ReplaySeal{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 };
+        {
+            const store = try LeannStore.open(a, io, root, opts);
+            defer store.deinit();
+            try testing.expect(!try store.tryValidateProjection(seal, 0));
+            try store.publishReplaySeal(seal, 0);
+            try testing.expect(try store.tryValidateProjection(seal, 0));
+        }
+        {
+            const store = try LeannStore.open(a, io, root, opts);
+            defer store.deinit();
+            try testing.expect(try store.tryValidateProjection(seal, 0));
+            store.setLoader(loader.loader());
+            for (2..4) |step| {
+                data[0] = @floatFromInt(step);
+                try addAll(a, store, &data, 8, 0, 1);
+                seal.applied_sequence = step;
+                try store.publishReplaySeal(seal, step - 1);
+                if (replicated) {
+                    try testing.expect(!try store.tryValidateProjection(seal, 1));
+                    var record = (try store.planRecord(a)).?;
+                    defer record.deinit(a);
+                    _ = try store.applyRecord(record.record, step + 70, null);
+                }
+                try testing.expect(try store.tryValidateProjection(seal, 1));
+                if (step == 2) try std.Io.Dir.hardLink(tmp.dir, file, tmp.dir, "retained", io, .{});
+            }
+        }
+        {
+            const current = try LeannStore.open(a, io, root, opts);
+            defer current.deinit();
+            try testing.expect(try current.tryValidateProjection(seal, 1));
+            var next = seal;
+            next.root += 1;
+            try testing.expect(!try current.tryValidateProjection(next, 1));
+            next = seal;
+            next.generation += 1;
+            try testing.expect(!try current.tryValidateProjection(next, 1));
+            try tmp.dir.deleteFile(io, file);
+            try testing.expect(!try current.tryValidateProjection(seal, 1));
+        }
+        try tmp.dir.rename("retained", tmp.dir, file, io);
+        const prior = try LeannStore.open(a, io, root, opts);
+        defer prior.deinit();
+        try testing.expectEqual(@as(u64, 1), prior.liveCount());
+        try testing.expect(!try prior.tryValidateProjection(seal, 1));
+        seal.applied_sequence += 1;
+        try prior.publishReplaySeal(seal, 3);
+        try testing.expect(!try prior.tryValidateProjection(seal, 1));
     }
 }
 

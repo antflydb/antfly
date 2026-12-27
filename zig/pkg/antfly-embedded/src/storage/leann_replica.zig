@@ -400,6 +400,13 @@ pub const Replica = struct {
     /// were not inlined; if it fails, the error is returned and the record
     /// must be retried (state is unchanged).
     pub fn apply(self: *Replica, record: []const u8, fetcher: ?GenerationFetcher) !Outcome {
+        return self.applyObservingReplacements(record, fetcher, {});
+    }
+
+    /// The undo log still owns the old digests, including those displaced
+    /// by a whole generation. Let a replica compare them to the final state
+    /// without retaining a second digest table or rereading primary vectors.
+    pub fn applyObservingReplacements(self: *Replica, record: []const u8, fetcher: ?GenerationFetcher, observer: anytype) !Outcome {
         var decoded = try decodeRecord(self.alloc, record);
         defer decoded.deinit(self.alloc);
         // A record that only installs a newer generation replaces the whole
@@ -439,6 +446,21 @@ pub const Replica = struct {
                     self.revert(&undo);
                     return .rejected;
                 },
+            };
+        }
+        if (comptime @TypeOf(observer) != void) {
+            errdefer self.revert(&undo);
+            for (undo.entries.items) |*entry| switch (entry.*) {
+                .digest => |d| if (d.prev) |previous| {
+                    if (self.liveDigest(d.key) != previous) try observer.displaced(d.key, previous);
+                },
+                .installed => |*old| {
+                    var it = old.digest_of.iterator();
+                    while (it.next()) |e| {
+                        if (self.liveDigest(e.key_ptr.*) != e.value_ptr.*) try observer.displaced(e.key_ptr.*, e.value_ptr.*);
+                    }
+                },
+                else => {},
             };
         }
         undo.commit(self);

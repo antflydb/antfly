@@ -23,9 +23,9 @@
 //!   latest vector (or a delete marker). Every replica keeps this set, so a
 //!   new leader already holds whatever was not yet replicated.
 //! - Committed records (`applyRecord`, in Raft order) change the graph. A
-//!   key leaves the dirty set only when the record indexed exactly the
-//!   vector this replica last saw (matching digest), so a newer local change
-//!   that raced ahead of the record is kept for re-planning.
+//!   key leaves the dirty set when the committed vector and the local replay
+//!   agree (matching digest). Either input can arrive first. A newer local
+//!   change that raced ahead of the record is kept for re-planning.
 //!
 //! Only the leader calls `plan`, which turns dirty keys into one record at a
 //! time (or a rebuild, past the delete threshold). Records the log skips as
@@ -43,13 +43,36 @@ const Filter = @import("leann_filter.zig").Filter;
 
 pub const file_name = "leann.replica";
 const magic = "LEANNRST";
-/// Version 2 adds the transient-storage `covered` set.
-const format_version: u32 = 2;
+/// Version 2 adds transient coverage. Version 3 records the source replay
+/// boundary independently of the position of committed graph records.
+const format_version: u32 = 3;
+pub const ReplaySeal = @import("projection_seal.zig").Seal;
+
+pub fn writeReplaySeal(out: *std.Io.Writer, seal: ?ReplaySeal) !void {
+    try out.writeByte(@intFromBool(seal != null));
+    if (seal) |value| try out.writeAll(&try value.encode());
+}
+
+pub fn readReplaySeal(r: *leann.Frame) !?ReplaySeal {
+    switch (try r.takeByte()) {
+        0 => return null,
+        1 => {
+            var encoded: ReplaySeal.Encoded = undefined;
+            try r.reserve(encoded.len);
+            try r.input.readSliceAll(&encoded);
+            return try ReplaySeal.decode(&encoded);
+        },
+        else => return error.InvalidProjectionSeal,
+    }
+}
 const delete_digest: u64 = 0;
 /// Dirty marker for "re-index from the stored vector": set after an install
 /// for keys the generation lacks. `vectorDigest` values are odd, so even
 /// sentinels never collide with them.
 const refresh_digest: u64 = 2;
+/// The committed graph arrived before local replay supplied its vector id.
+/// This holds coverage open but is never a request to change the graph.
+const awaiting_binding: u64 = 4;
 
 const Dirty = struct { digest: u64, seq: u64 };
 
@@ -248,13 +271,19 @@ pub const ReplicatedState = struct {
     alloc: Allocator,
     opts: Options,
     replica: replica_mod.Replica,
+    replay_seal: ?ReplaySeal = null,
     /// key -> local vector id. Owns the keys.
     bindings: std.StringHashMapUnmanaged(u64) = .empty,
     /// local vector id -> key (borrowed from `bindings`).
     key_of: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
-    /// key -> vector digest awaiting replication (0 = delete), plus the
-    /// write sequence that last marked it. Owns the keys.
+    /// Key -> vector digest or pending marker, plus the earliest outstanding
+    /// sequence. Owns the keys.
     dirty: std.StringHashMapUnmanaged(Dirty) = .empty,
+    /// Reconstructed from the dirty set on open. Never send a record or
+    /// rebuild a generation for a key that only awaits local replay.
+    awaiting_bindings: usize = 0,
+    /// Ephemeral round-robin probe position, never part of the replay fence.
+    binding_cursor: u32 = 0,
     /// Increments on every `markDirty`; see `coverageTarget`.
     dirty_seq: u64 = 0,
     /// Transient storage only: key -> digest of a vector a committed record
@@ -332,7 +361,16 @@ pub const ReplicatedState = struct {
             if (key.len == 0) return error.MissingLeannKey;
             if (item.vector.len != self.opts.replica.config.dims) return error.DimensionMismatch;
             try self.bind(key, item.vector_id);
-            try self.markDirty(key, replica_mod.vectorDigest(item.vector));
+            const digest = replica_mod.vectorDigest(item.vector);
+            const pending = self.dirty.get(key);
+            // Rebinding an already committed vector is local work. A real
+            // rewrite or delete can still be in flight, so retain its fence.
+            if ((pending == null or pending.?.digest == awaiting_binding) and self.replica.liveDigest(key) == digest) {
+                if (self.opts.transient) try self.markCovered(key, digest);
+                self.clearDirty(key);
+                continue;
+            }
+            try self.markDirty(key, digest);
         }
     }
 
@@ -384,12 +422,12 @@ pub const ReplicatedState = struct {
         try self.bind(key, vector_id);
         const live = self.replica.liveDigest(key);
         if (live == null or live.? != digest) return self.markDirty(key, refresh_digest);
-        // The graph already holds this exact vector. A delete or refresh
-        // marker queued while the key was unbound (an install during
-        // recovery, before this replay rebound it) is obsolete; left in
-        // place, the next plan would delete a live document.
+        // Only a local binding wait can close without another commit. A
+        // matching stub may replay repeatedly while a delete or rewrite
+        // is still in flight. Preserve its earliest fence and latest value.
         if (self.dirty.get(key)) |pending| {
-            if (pending.digest == delete_digest or pending.digest == refresh_digest or pending.digest == digest) self.clearDirty(key);
+            if (pending.digest != awaiting_binding) return self.markDirty(key, digest);
+            self.clearDirty(key);
         }
     }
 
@@ -420,12 +458,15 @@ pub const ReplicatedState = struct {
             // Keep the earliest outstanding sequence: a waiter that saw the
             // older write stays blocked until a committed record settles
             // the key, even though a newer write replaced its digest.
+            if (d.digest == awaiting_binding) self.awaiting_bindings -= 1;
+            if (digest == awaiting_binding) self.awaiting_bindings += 1;
             d.digest = digest;
             return;
         }
         const owned = try self.alloc.dupe(u8, key);
         errdefer self.alloc.free(owned);
         try self.dirty.put(self.alloc, owned, .{ .digest = digest, .seq = self.dirty_seq });
+        if (digest == awaiting_binding) self.awaiting_bindings += 1;
     }
 
     /// The write sequence a caller must see covered for every key marked
@@ -434,9 +475,9 @@ pub const ReplicatedState = struct {
         return self.dirty_seq;
     }
 
-    /// True once committed records cover every key marked dirty at or
-    /// before `target`. A key keeps its first outstanding sequence across
-    /// rewrites, so it only stops counting once a record settles it.
+    /// True once committed records and local replay agree on every key
+    /// marked dirty at or before `target`. Rewrites retain the first
+    /// outstanding sequence.
     pub fn covers(self: *const ReplicatedState, target: u64) bool {
         var it = self.dirty.valueIterator();
         while (it.next()) |d| if (d.seq <= target) return false;
@@ -444,7 +485,10 @@ pub const ReplicatedState = struct {
     }
 
     fn clearDirty(self: *ReplicatedState, key: []const u8) void {
-        if (self.dirty.fetchRemove(key)) |kv| self.alloc.free(kv.key);
+        if (self.dirty.fetchRemove(key)) |kv| {
+            if (kv.value.digest == awaiting_binding) self.awaiting_bindings -= 1;
+            self.alloc.free(kv.key);
+        }
     }
 
     fn markCovered(self: *ReplicatedState, key: []const u8, digest: u64) !void {
@@ -478,6 +522,8 @@ pub const ReplicatedState = struct {
             if (try self.planRebuildIfNeeded(alloc)) |planned| return planned;
             return try self.planElide(alloc);
         }
+        // A rebuild would also omit unbound keys as missing vectors.
+        if (self.dirty.count() == self.awaiting_bindings) return null;
         const loader = self.loader orelse return error.MissingVectorLoader;
 
         var work = std.ArrayListUnmanaged(replica_mod.Work).empty;
@@ -489,6 +535,7 @@ pub const ReplicatedState = struct {
         while (it.next()) |e| {
             if (work.items.len >= self.opts.max_record_keys) break;
             const key = e.key_ptr.*;
+            if (e.value_ptr.digest == awaiting_binding) continue;
             if (e.value_ptr.digest == delete_digest) {
                 // Deletes of keys not indexed yet become `forget` ops; the
                 // leader never settles pending work without a record.
@@ -546,7 +593,32 @@ pub const ReplicatedState = struct {
     }
 
     pub fn needsPlan(self: *const ReplicatedState) bool {
-        return self.dirty.count() != 0 or (self.opts.transient and self.covered.count() != 0) or self.needsRebuild();
+        if (self.dirty.count() != 0) return self.dirty.count() > self.awaiting_bindings;
+        return (self.opts.transient and self.covered.count() != 0) or self.needsRebuild();
+    }
+
+    /// A lagging owner can publish an old insert after another owner already
+    /// settled the delete. Only the caught-up source can distinguish this
+    /// case from a graph arriving ahead of local binding replay. Resolve at
+    /// most one proposal's worth of probes, including negative results.
+    /// A resize or removal between passes can change the bucket order.
+    /// Wrapping visits every waiter once the pending set settles.
+    pub fn resolveUnbound(self: *ReplicatedState, source: anytype) !void {
+        if (self.awaiting_bindings == 0) return;
+        var it = self.dirty.iterator();
+        it.index = @min(self.binding_cursor, self.dirty.capacity());
+        defer self.binding_cursor = it.index;
+        for (0..@min(self.opts.max_record_keys, self.dirty.count())) |_| {
+            const entry = it.next() orelse blk: {
+                it = self.dirty.iterator();
+                break :blk it.next() orelse break;
+            };
+            if (entry.value_ptr.digest != awaiting_binding) continue;
+            const key = entry.key_ptr.*;
+            if (self.bindings.contains(key) or !try source.absent(key)) continue;
+            entry.value_ptr.digest = delete_digest;
+            self.awaiting_bindings -= 1;
+        }
     }
 
     fn needsRebuild(self: *const ReplicatedState) bool {
@@ -664,7 +736,7 @@ pub const ReplicatedState = struct {
             return .applied;
         }
         self.last_fetch_floor = null;
-        const outcome = try self.replica.apply(record, self.fetcher);
+        const outcome = try self.replica.applyObservingReplacements(record, self.fetcher, self);
         if (outcome == .applied) {
             const effects = try replica_mod.Replica.recordEffects(self.alloc, record);
             defer self.alloc.free(effects.effects);
@@ -672,8 +744,20 @@ pub const ReplicatedState = struct {
                 if (self.opts.transient) {
                     if (e.digest) |d| try self.markCovered(e.key, d) else self.clearCovered(e.key);
                 }
-                const local = (self.dirty.get(e.key) orelse continue).digest;
-                const covered = if (e.digest) |d| local == d or local == refresh_digest else local == delete_digest;
+                const local = self.dirty.get(e.key) orelse {
+                    if (!effects.full_state) {
+                        if (!self.bindings.contains(e.key)) {
+                            if (e.digest != null) try self.markDirty(e.key, awaiting_binding);
+                        }
+                    }
+                    continue;
+                };
+                // A graph rewrite emits a delete followed by an insert.
+                // The intermediate delete cannot settle a local tombstone.
+                const covered = if (e.digest) |d|
+                    local.digest == d or local.digest == refresh_digest
+                else
+                    (local.digest == delete_digest or local.digest == awaiting_binding) and self.replica.liveDigest(e.key) == null;
                 if (covered) self.clearDirty(e.key);
             }
             if (effects.full_state) {
@@ -696,10 +780,17 @@ pub const ReplicatedState = struct {
         return outcome;
     }
 
+    /// A late owner can replace a vector which local replay has already
+    /// bound. A clean binding identifies the prior digest as the local
+    /// value. Preserve it until local replay or a matching commit catches up.
+    pub fn displaced(self: *ReplicatedState, key: []const u8, previous: u64) !void {
+        if (self.bindings.contains(key) and !self.dirty.contains(key)) try self.markDirty(key, previous);
+    }
+
     /// After an install replaced the state: pending keys the generation
-    /// already holds (same digest) are done; bound keys it lacks, and live
-    /// keys deleted locally, are queued so the leader re-plans them. A
-    /// rebuild that raced newer writes therefore loses nothing.
+    /// already holds (same digest) are done. Preserve explicit deletes
+    /// and queue missing bound keys for refresh. A recovering owner can
+    /// drain the whole generation before replaying any local bindings.
     fn reconcileAfterInstall(self: *ReplicatedState) !void {
         var done = std.ArrayListUnmanaged([]const u8).empty;
         defer done.deinit(self.alloc);
@@ -707,7 +798,7 @@ pub const ReplicatedState = struct {
         while (dit.next()) |e| {
             const live = self.replica.liveDigest(e.key_ptr.*);
             const want = e.value_ptr.digest;
-            const covered = if (want == delete_digest) live == null else (live != null and live.? == want);
+            const covered = if (want == delete_digest or want == awaiting_binding) live == null else live == want;
             if (covered) try done.append(self.alloc, e.key_ptr.*);
         }
         for (done.items) |k| self.clearDirty(k);
@@ -719,7 +810,7 @@ pub const ReplicatedState = struct {
         var lit = self.replica.digest_of.keyIterator();
         while (lit.next()) |k| {
             if (self.dirty.contains(k.*) or self.bindings.contains(k.*)) continue;
-            try self.markDirty(k.*, delete_digest);
+            try self.markDirty(k.*, awaiting_binding);
         }
     }
 
@@ -847,6 +938,7 @@ pub const ReplicatedState = struct {
         const wr = &checked.writer;
         try wr.writeAll(magic);
         try wr.writeInt(u32, format_version, .little);
+        try writeReplaySeal(wr, self.replay_seal);
         try wr.writeInt(u64, self.applied_raft_index, .little);
         try wr.writeInt(u64, self.generation_floor, .little);
         try self.replica.writeFramedState(alloc, wr);
@@ -884,10 +976,12 @@ pub const ReplicatedState = struct {
     pub fn readBody(alloc: Allocator, opts: Options, r: *leann.Frame) !ReplicatedState {
         r.expectMagic(magic) catch return error.InvalidLeannState;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannState;
-        if (version != format_version and version != 1) return error.InvalidLeannState;
+        if (version == 0 or version > format_version) return error.InvalidLeannState;
+        const seal = if (version >= 3) try readReplaySeal(r) else null;
         const applied = r.takeInt(u64, .little) catch return error.InvalidLeannState;
         const floor = r.takeInt(u64, .little) catch return error.InvalidLeannState;
         var self = ReplicatedState{
+            .replay_seal = seal,
             .generation_floor = floor,
             .alloc = alloc,
             .opts = opts,
@@ -914,7 +1008,9 @@ pub const ReplicatedState = struct {
             errdefer alloc.free(key);
             if (self.dirty.contains(key)) return error.InvalidLeannState;
             self.dirty_seq += 1;
-            try self.dirty.put(alloc, key, .{ .digest = try r.takeInt(u64, .little), .seq = self.dirty_seq });
+            const digest = try r.takeInt(u64, .little);
+            try self.dirty.put(alloc, key, .{ .digest = digest, .seq = self.dirty_seq });
+            if (digest == awaiting_binding) self.awaiting_bindings += 1;
         }
         if (version >= 2) {
             const nc = r.takeInt(u32, .little) catch return error.InvalidLeannState;
@@ -1280,9 +1376,275 @@ test "leann replicated state: a new replica bootstraps from the first build's re
     try testing.expectEqual(@as(u64, 0), fresh.stats().dirty);
 }
 
-// Seeded simulation: lagging derived replay, lost proposals, leader
-// changes, restarts, and chunked generations. Every seed must end with
-// identical replicas that index exactly the live documents.
+test "leann replicated state: a recovering owner never deletes a 256 plus 44 baseline before binding replay" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 8, .max_degree = 8 } } };
+    var primary = TestPrimary{ .alloc = alloc };
+    defer primary.deinit();
+    var leader = try ReplicatedState.init(alloc, opts);
+    defer leader.deinit();
+    leader.loader = primary.loader();
+    var receiver = try ReplicatedState.init(alloc, opts);
+    defer receiver.deinit();
+    receiver.loader = primary.loader();
+    var prng = std.Random.DefaultPrng.init(73);
+    var keys: [300][4]u8 = undefined;
+    for (&keys, 0..) |*buf, i| {
+        const key = try std.fmt.bufPrint(buf, "k{d:0>3}", .{i});
+        var vector: [8]f32 = undefined;
+        for (&vector) |*x| x.* = prng.random().floatNorm(f32);
+        try primary.put(i, &vector);
+        try leader.noteWrites(&[_]TestItem{.{ .vector_id = i, .vector = &vector, .metadata = key }}, &.{});
+        if (i != 255 and i != 299) continue;
+        var proposal = (try leader.plan(alloc)).?;
+        defer proposal.deinit(alloc);
+        const position: u64 = if (i == 255) 1 else 2;
+        try testing.expectEqual(replica_mod.Outcome.applied, try leader.applyRecord(proposal.record, position));
+        try testing.expectEqual(replica_mod.Outcome.applied, try receiver.applyRecord(proposal.record, position));
+        try testing.expectEqual(@as(u64, i + 1), receiver.stats().live);
+        try testing.expect(!receiver.needsPlan());
+        try testing.expect(try receiver.plan(alloc) == null);
+    }
+    try testing.expectEqual(@as(u64, 1), receiver.replica.generation);
+    const saved = try receiver.encode(alloc);
+    defer alloc.free(saved);
+    var reopened = try ReplicatedState.decode(alloc, opts, saved);
+    defer reopened.deinit();
+    reopened.loader = primary.loader();
+    // Force ordinary checkpoint pressure while part of the graph is
+    // unbound. Rebuilding from just the first page would lose the tail.
+    reopened.opts.checkpoint_records = 1;
+    const target = reopened.coverageTarget();
+    try testing.expect(!reopened.covers(target));
+    try testing.expectEqual(@as(usize, 300), reopened.awaiting_bindings);
+    for (&keys, 0..) |*key, i| {
+        const vector = primary.vectors.get(i).?;
+        try primary.put(1000 + i, vector);
+        try reopened.noteWrites(&[_]TestItem{.{ .vector_id = 1000 + i, .vector = vector, .metadata = key }}, &.{});
+        if (i == 255) {
+            try testing.expectEqual(@as(u64, 44), reopened.stats().dirty);
+            try testing.expect(!reopened.covers(target));
+            try testing.expect(!reopened.needsPlan());
+            try testing.expect(try reopened.plan(alloc) == null);
+        }
+    }
+    try testing.expect(reopened.covers(target));
+    try testing.expectEqual(@as(u64, 0), reopened.stats().dirty);
+    try testing.expectEqual(@as(u64, 300), reopened.stats().live);
+    try testing.expect(reopened.needsPlan());
+    reopened.opts.checkpoint_records = opts.checkpoint_records;
+    try testing.expect(try reopened.plan(alloc) == null);
+    const before = try leader.replica.encodeState(alloc);
+    defer alloc.free(before);
+    const after = try reopened.replica.encodeState(alloc);
+    defer alloc.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+}
+
+test "leann replicated state: a recovering owner still plans tombstones range drops and changed vectors" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 8, .max_degree = 8 }, .build_threshold = 20 } };
+    var primary = TestPrimary{ .alloc = alloc };
+    defer primary.deinit();
+    var leader = try ReplicatedState.init(alloc, opts);
+    defer leader.deinit();
+    leader.loader = primary.loader();
+    var receiver = try ReplicatedState.init(alloc, opts);
+    defer receiver.deinit();
+    receiver.loader = primary.loader();
+    var prng = std.Random.DefaultPrng.init(55);
+    for (0..20) |i| {
+        var buf: [4]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "k{d:0>3}", .{i});
+        var vector: [8]f32 = undefined;
+        for (&vector) |*x| x.* = prng.random().floatNorm(f32);
+        try primary.put(i, &vector);
+        const items = [_]TestItem{.{ .vector_id = i, .vector = &vector, .metadata = key }};
+        try leader.noteWrites(&items, &.{});
+        if (i == 0) try receiver.noteWrites(&items, &.{});
+    }
+    try receiver.noteWrites(&[_]TestItem{}, &.{0});
+    var install = (try leader.plan(alloc)).?;
+    defer install.deinit(alloc);
+    try testing.expectEqual(replica_mod.Outcome.applied, try leader.applyRecord(install.record, 1));
+    try testing.expectEqual(replica_mod.Outcome.applied, try receiver.applyRecord(install.record, 1));
+    // A rewrite from the previous owner includes an intermediate delete.
+    // Only a committed absence can discharge the receiver's tombstone.
+    const newer: [8]f32 = @splat(1);
+    try primary.put(0, &newer);
+    try leader.noteWrites(&[_]TestItem{.{ .vector_id = 0, .vector = &newer, .metadata = "k000" }}, &.{});
+    var rewrite = (try leader.plan(alloc)).?;
+    defer rewrite.deinit(alloc);
+    try testing.expectEqual(replica_mod.Outcome.applied, try receiver.applyRecord(rewrite.record, 2));
+    const Range = struct {
+        fn keep(end: []const u8, key: []const u8) bool {
+            return std.mem.lessThan(u8, key, end);
+        }
+    };
+    try testing.expectEqual(@as(usize, 1), try receiver.dropKeysWhere(@as([]const u8, "k019"), Range.keep));
+    try primary.put(101, &newer);
+    try receiver.noteWrites(&[_]TestItem{.{ .vector_id = 101, .vector = &newer, .metadata = "k001" }}, &.{});
+    try testing.expect(receiver.needsPlan());
+    var update = (try receiver.plan(alloc)).?;
+    defer update.deinit(alloc);
+    try testing.expectEqual(replica_mod.Outcome.applied, try receiver.applyRecord(update.record, 3));
+    try testing.expect(!receiver.replica.contains("k000"));
+    try testing.expect(!receiver.replica.contains("k019"));
+    try testing.expectEqual(replica_mod.vectorDigest(&newer), receiver.replica.liveDigest("k001").?);
+    try testing.expectEqual(@as(u64, 18), receiver.stats().live);
+    try testing.expectEqual(@as(u64, 17), receiver.stats().dirty);
+    try testing.expect(!receiver.needsPlan());
+}
+
+test "leann replicated state: a late insert after forget needs independent proof of absence" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 4, .max_degree = 8 }, .build_threshold = 20 } };
+    var primary = TestPrimary{ .alloc = alloc };
+    defer primary.deinit();
+    var a = try ReplicatedState.init(alloc, opts);
+    defer a.deinit();
+    var b = try ReplicatedState.init(alloc, opts);
+    defer b.deinit();
+    a.loader = primary.loader();
+    b.loader = primary.loader();
+    const vector = [_]f32{ 1, 0, 0, 0 };
+    try primary.put(17, &vector);
+    const row = [_]TestItem{.{ .metadata = "key", .vector_id = 17, .vector = &vector }};
+    try a.noteWrites(&row, &.{});
+    try b.noteWrites(&row, &.{});
+    try a.noteWrites(&[_]TestItem{}, &.{17});
+    var forget = (try a.plan(alloc)).?;
+    defer forget.deinit(alloc);
+    for ([_]*ReplicatedState{ &a, &b }) |state| _ = try state.applyRecord(forget.record, 1);
+    try testing.expectEqual(@as(u64, 0), a.stats().dirty);
+    var late = (try b.plan(alloc)).?;
+    defer late.deinit(alloc);
+    for ([_]*ReplicatedState{ &a, &b }) |state| _ = try state.applyRecord(late.record, 2);
+    const fence = a.coverageTarget();
+    const Source = enum {
+        present,
+        missing,
+        unavailable,
+        pub fn absent(self: @This(), key: []const u8) !bool {
+            try testing.expectEqualStrings("key", key);
+            if (self == .unavailable) return error.ReadUnavailable;
+            return self == .missing;
+        }
+    };
+    try testing.expectError(error.ReadUnavailable, a.resolveUnbound(Source.unavailable));
+    try a.resolveUnbound(Source.present);
+    try testing.expect(try a.plan(alloc) == null);
+    try testing.expect(!a.covers(fence));
+    try a.resolveUnbound(Source.missing);
+    try testing.expect(!a.covers(fence));
+    var remove = (try a.plan(alloc)).?;
+    defer remove.deinit(alloc);
+    for ([_]*ReplicatedState{ &a, &b }) |state| _ = try state.applyRecord(remove.record, 3);
+    try testing.expect(a.covers(fence));
+    try testing.expect(!a.replica.contains("key"));
+    // On B the same delete raced an already bound value. Its own
+    // source decides whether that value must be restored.
+    try testing.expect(!b.covers(b.coverageTarget()));
+    var restore = (try b.plan(alloc)).?;
+    defer restore.deinit(alloc);
+    _ = try b.applyRecord(restore.record, 4);
+    try testing.expect(b.covers(b.coverageTarget()));
+    try testing.expect(b.replica.contains("key"));
+}
+
+test "leann replicated state: unbound probes visit at most one page and reach the last key" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 4, .max_degree = 8 } }, .max_record_keys = 2 };
+    var state = try ReplicatedState.init(alloc, opts);
+    defer state.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |key| try state.markDirty(key, awaiting_binding);
+    const fence = state.coverageTarget();
+    var keys = state.dirty.keyIterator();
+    var probe = struct {
+        missing: []const u8 = "",
+        calls: usize = 0,
+        pub fn absent(self: *@This(), key: []const u8) !bool {
+            self.calls += 1;
+            return std.mem.eql(u8, key, self.missing);
+        }
+    }{};
+    while (keys.next()) |key| probe.missing = key.*;
+    for (0..3) |i| {
+        probe.calls = 0;
+        try state.resolveUnbound(&probe);
+        try testing.expect(probe.calls <= 2);
+        try testing.expectEqual(@as(usize, if (i < 2) 5 else 4), state.awaiting_bindings);
+    }
+    try testing.expectEqual(delete_digest, state.dirty.get(probe.missing).?.digest);
+    try testing.expect(!state.covers(fence));
+}
+
+test "leann replicated state: repeated elided replay cannot settle a delayed delete" {
+    const alloc = testing.allocator;
+    var primary = TestPrimary{ .alloc = alloc };
+    defer primary.deinit();
+    var state = try ReplicatedState.init(alloc, .{ .replica = .{ .config = .{ .dims = 4, .max_degree = 8, .quantizer = .rabitq } }, .transient = true });
+    defer state.deinit();
+    state.loader = primary.loader();
+    const vector = [_]f32{ 1, 0, 0, 0 };
+    try primary.put(1, &vector);
+    try state.noteWrites(&[_]TestItem{.{ .metadata = "doc", .vector_id = 1, .vector = &vector }}, &.{});
+    var add = (try state.plan(alloc)).?;
+    defer add.deinit(alloc);
+    _ = try state.applyRecord(add.record, 1);
+    try state.noteWrites(&[_]TestItem{}, &.{1});
+    var remove = (try state.plan(alloc)).?;
+    defer remove.deinit(alloc);
+    const target = state.coverageTarget();
+    for (0..3) |_| {
+        try state.noteElided("doc", 1, replica_mod.vectorDigest(&vector));
+        try testing.expect(!state.covers(target));
+    }
+    _ = try state.applyRecord(remove.record, 2);
+    try testing.expect(!state.covers(target));
+    var replay = (try state.plan(alloc)).?;
+    defer replay.deinit(alloc);
+    _ = try state.applyRecord(replay.record, 3);
+    try testing.expect(state.covers(target));
+    try testing.expectEqual(replica_mod.vectorDigest(&vector), state.replica.liveDigest("doc").?);
+}
+
+test "leann replicated state: late owner rewrite preserves a bound receiver value" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 4, .max_degree = 8 } } };
+    var delayed = try ReplicatedState.init(alloc, opts);
+    defer delayed.deinit();
+    var receiver = try ReplicatedState.init(alloc, opts);
+    defer receiver.deinit();
+    var primary = TestPrimary{ .alloc = alloc };
+    defer primary.deinit();
+    delayed.loader = primary.loader();
+    receiver.loader = primary.loader();
+    const a = [_]f32{ 1, 0, 0, 0 };
+    const b = [_]f32{ 0, 1, 0, 0 };
+    try primary.put(1, &a);
+    try primary.put(2, &b);
+    const first = [_]TestItem{.{ .metadata = "doc", .vector_id = 1, .vector = &a }};
+    try delayed.noteWrites(&first, &.{});
+    var initial = (try delayed.plan(alloc)).?;
+    defer initial.deinit(alloc);
+    for ([_]*ReplicatedState{ &delayed, &receiver }) |s| _ = try s.applyRecord(initial.record, 1);
+    try receiver.noteWrites(&first, &.{});
+    try testing.expect(receiver.covers(receiver.coverageTarget()));
+    try delayed.noteWrites(&[_]TestItem{.{ .metadata = "doc", .vector_id = 2, .vector = &b }}, &.{});
+    var stale = (try delayed.plan(alloc)).?;
+    defer stale.deinit(alloc);
+    _ = try receiver.applyRecord(stale.record, 2);
+    const fence = receiver.coverageTarget();
+    try testing.expect(!receiver.covers(fence));
+    var repair = (try receiver.plan(alloc)).?;
+    defer repair.deinit(alloc);
+    _ = try receiver.applyRecord(repair.record, 3);
+    try testing.expect(receiver.covers(fence));
+    try testing.expectEqual(replica_mod.vectorDigest(&a), receiver.replica.liveDigest("doc").?);
+    try testing.expect(try receiver.plan(alloc) == null);
+}
+
 test "leann replicated state: replaying stubs after a recovery install keeps live keys" {
     const alloc = testing.allocator;
     const dims = 8;
@@ -1314,18 +1676,20 @@ test "leann replicated state: replaying stubs after a recovery install keeps liv
     }
     try testing.expectEqual(@as(u64, 1), leader.replica.generation);
 
-    // Recovery: the install applies before derived replay rebinds any key,
-    // so every graph key is queued for deletion at first.
+    // Recovery: the install applies before derived replay rebinds any key.
     var replica = try ReplicatedState.init(alloc, opts);
     defer replica.deinit();
     replica.loader = primary.loader();
     for (log.items, 1..) |rec, raft| _ = try replica.applyRecord(rec, raft);
     try testing.expect(replica.stats().dirty > 0);
+    try testing.expect(!replica.needsPlan());
+    try testing.expect(try replica.plan(alloc) == null);
     // Replay then finds each stored vector elided to a stub of the very
     // vector the graph holds: nothing is pending, nothing gets deleted.
     for (0..24) |i| try replica.noteElided(keys[i][0..4], 500 + i, replica_mod.vectorDigest(primary.vectors.get(i).?));
     try testing.expectEqual(@as(u64, 0), replica.stats().dirty);
     try testing.expectEqual(@as(u64, 24), replica.stats().live);
+    try testing.expect(try replica.plan(alloc) == null);
 }
 
 test "leann replicated state: records stay under the byte budget with large vectors" {
@@ -1411,6 +1775,23 @@ test "leann replicated state: a rewrite keeps an earlier coverage wait blocked" 
     _ = try state.applyRecord(planned.record, 1);
     try testing.expect(state.covers(target));
     try testing.expect(state.covers(state.coverageTarget()));
+
+    // Returning to the committed value cannot settle an in-flight rewrite.
+    try primary.put(1, &a);
+    try state.noteWrites(&[_]TestItem{.{ .vector_id = 1, .vector = &a, .metadata = "k" }}, &.{});
+    var delayed = (try state.plan(alloc)).?;
+    defer delayed.deinit(alloc);
+    const fence = state.coverageTarget();
+    try primary.put(1, &b);
+    try state.noteWrites(&[_]TestItem{.{ .vector_id = 1, .vector = &b, .metadata = "k" }}, &.{});
+    try testing.expect(!state.covers(fence));
+    _ = try state.applyRecord(delayed.record, 2);
+    try testing.expect(!state.covers(fence));
+    var correction = (try state.plan(alloc)).?;
+    defer correction.deinit(alloc);
+    _ = try state.applyRecord(correction.record, 3);
+    try testing.expect(state.covers(fence));
+    try testing.expectEqual(replica_mod.vectorDigest(&b), state.replica.liveDigest("k").?);
 }
 
 test "leann replicated state: search honors the index's tuning settings" {
@@ -1683,7 +2064,10 @@ test "leann replicated state: randomized replication simulation" {
                 if (p.vector) |v| {
                     try primary.put(id, &v);
                     try st.noteWrites(&[_]TestItem{.{ .vector_id = id, .vector = &v, .metadata = names[p.key] }}, &.{});
-                } else try st.noteWrites(&[_]TestItem{}, &.{id});
+                } else {
+                    if (primary.vectors.fetchRemove(id)) |row| primary.alloc.free(row.value);
+                    try st.noteWrites(&[_]TestItem{}, &.{id});
+                }
             }
             fn applyAll(st: *ReplicatedState, log_items: [][]u8, done: *usize, f: *Fetch) !void {
                 while (done.* < log_items.len) : (done.* += 1) {
@@ -1758,9 +2142,18 @@ test "leann replicated state: randomized replication simulation" {
         }
         var rounds: usize = 0;
         var idle: usize = 0;
+        const Source = struct {
+            primary: *const TestPrimary,
+            owner: usize,
+            pub fn absent(self: @This(), key: []const u8) !bool {
+                const id = try std.fmt.parseInt(u64, key[1..], 10) * 10 + self.owner;
+                return !self.primary.vectors.contains(id);
+            }
+        };
         while (rounds < 400 and idle < 16) : (rounds += 1) {
             var f = Fetch{ .log = &log, .state = &states[leader] };
             try Sim.applyAll(&states[leader], log.items, &applied[leader], &f);
+            try states[leader].resolveUnbound(Source{ .primary = &primaries[leader], .owner = leader });
             if (try Sim.proposeFrom(alloc, &states[leader], &log, false)) idle = 0 else idle += 1;
         }
         for (&states, 0..) |*st, r| {
