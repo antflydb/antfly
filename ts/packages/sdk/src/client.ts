@@ -3284,7 +3284,7 @@ export class AntflyClient {
           }
         );
         if (!response.ok || error) {
-          throw new Error("Failed to replace artifact model: " + apiErrorMessage(error));
+          throw new Error(`Failed to replace artifact model: ${apiErrorMessage(error)}`);
         }
         if (response.status === 200) return undefined;
         if (
