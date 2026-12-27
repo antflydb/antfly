@@ -58601,6 +58601,7 @@ test "api http server retries only pre-admission public table drop failures" {
             return .{ .ptr = self, .vtable = &.{
                 .status = status,
                 .system_catalog = resolve,
+                .wait_catalog = waitCatalog,
                 .drop_table_exact = dropTableExact,
             } };
         }
@@ -58609,7 +58610,14 @@ test "api http server retries only pre-admission public table drop failures" {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (call != .resolve) return error.UnsupportedOperation;
             self.resolves += 1;
+            if (self.current_id == 0) return a.dupe(u8, "null");
             return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedTable{ .table_id = self.current_id, .name = "docs" }, .{});
+        }
+
+        fn waitCatalog(raw: *anyopaque, request: CatalogWait) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (request.demand != .retired_table) return error.TestUnexpectedResult;
+            if (self.current_id == request.demand.retired_table) return error.TableVisibilityTimeout;
         }
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -58637,6 +58645,7 @@ test "api http server retries only pre-admission public table drop failures" {
                 .linearizable_timeout => return error.MetadataLinearizableReadTimeout,
                 .unexpected_http_status => return error.UnexpectedHttpStatus,
             }
+            self.current_id = 0;
             return .{
                 .table_id = if (self.mode == .wrong_receipt) 8 else 7,
                 .expected_transition_generation = 1,
