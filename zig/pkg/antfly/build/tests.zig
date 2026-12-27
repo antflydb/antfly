@@ -946,6 +946,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const index_proof_tests = b.addTest(.{
         .root_module = index_proof_mod,
         .filters = &.{
+            "relational index publication signs and retains a QuePaxa prefix",
+            "relational index publication signatures bind owner authority",
             "relational index publication authenticated owner ACKs",
             "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
             "relational index publication snapshot decoder checks",
@@ -4392,6 +4394,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed cohort peer envelopes",
             "managed cohort activation requires",
             "managed rotation readiness requires",
+            "managed checkpoint authority retains the ordinary wire shape",
             "Raft directory grant",
             "directory transfer distinguishes",
             "directory replacement grants",

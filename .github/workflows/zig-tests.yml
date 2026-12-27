@@ -861,11 +861,13 @@ jobs:
         working-directory: zig
         run: zig build antfly-usermgr-storage-test antfly-auth-directory-test -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
-      - name: Verify protected SQL operands and checkpoint activation
+      - name: Verify protected SQL, derived reads, index storage and checkpoint proofs
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: >-
           zig build antfly-sql-managed-relation-test antfly-managed-raft-proof-test
+          antfly-storage-protection-test antfly-index-proof-recovery-test
+          antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Verify agent revocation and protected QuePaxa staging

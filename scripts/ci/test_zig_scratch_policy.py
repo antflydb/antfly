@@ -3088,6 +3088,27 @@ class HybridProofPolicy(unittest.TestCase):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()
         peer = function_flow(runtime, "resolveManagedCohortPeer")
+        # One linearizable catalog transaction validates the exact file,
+        # cohort, current policy and both pinned verifiers. It cannot be
+        # replaced by an ordinary policy read or two unrelated snapshots.
+        self.assertEqual(peer.count("callManagedFileCatalog("), 1)
+        self.assertIn(".managed_checkpoint_authority=", peer)
+        self.assertIn(".include_transfer_binding=true", peer)
+        current = peer.index(".requireCurrent(mounted.plan,mounted.reporter,peer)")
+        voters = peer.index("mount.link.checkpointVoters(")
+        self.assertLess(current, voters)
+        self.assertIn("mount.owner_epoch!=mounted.epoch", peer[current:voters])
+        self.assertIn("!std.meta.eql(mount.plan,mounted.plan)", peer[current:voters])
+        self.assertLess(voters, peer.index("ManagedPeer.cohortMembership("))
+        transaction = function_flow(
+            (root / "metadata/storage/apply_store.zig").read_text(),
+            "managedCheckpointAuthorityJson",
+        )
+        reply = transaction.index("checkpoint_policy.TransferAuthority{")
+        self.assertIn("ticket.verifiedCohort(", transaction[:reply])
+        self.assertIn("resolveStoreRootPqPinsTxn(", transaction[:reply])
+        self.assertIn("checkpoint_policy.readCohortActivation(", transaction[:reply])
+        self.assertIn(".plan=ticket.file.entry.plan", transaction[reply:])
         self.assertIn(
             "verified.policy_revisionorelsereturnerror.CheckpointProofDowngrade", peer
         )
@@ -3145,8 +3166,16 @@ class HybridProofPolicy(unittest.TestCase):
             ROOT / "antfly/src/raft/transport/managed_snapshot_peer.zig"
         ).read_text()
         self.assertIn("directoryRoster(", function_flow(peer, "directoryVoters"))
-        self.assertIn("for(plan.peers)", readiness)
-        self.assertIn(".store_root_pq_pins=.{donor,recipient}", readiness)
+        placements = readiness.index("for(catalog.placement_intents)")
+        pins = readiness.index(".store_root_pq_pins=.{donor,recipient}")
+        self.assertIn("intent.store_id!=donor.store_id", readiness[placements:pins])
+        self.assertIn("recipient.store_id!=intent.store_id", readiness[placements:pins])
+        self.assertIn("peer==change.outgoing", readiness[placements:pins])
+        self.assertIn("!donor_pinned", readiness[pins:])
+        self.assertIn("!incoming_pinned", readiness[pins:])
+        self.assertIn(
+            "replacement.?.recheckDonor(", function_flow(runtime, "resolveManagedPeer")
+        )
         self.assertIn("CheckpointCredentials.enrolledPins(", readiness)
         self.assertIn("snapshotVoterIdentity(", readiness)
         self.assertIn(
@@ -4495,13 +4524,42 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
     def test_managed_reads_revalidate_before_release(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
-        for name in ("readResolvedManagedDocumentPoint", "readManagedSqlPoint"):
+        document = function_flow(server, "readResolvedManagedDocumentPoint")
+        read = document.index("client.read(")
+        self.assertIn("ManagedReadFence.capture(", document[:read])
+        self.assertIn(
+            "fence.confirm(context)",
+            document[read : document.index("returnresult;", read)],
+        )
+        admit = function_flow(server, "admitManagedSqlPoint")
+        route = admit.index("self.resolveManagedPointRoute(")
+        self.assertIn("ManagedReadFence.capture(identity)", admit[:route])
+        self.assertIn(".fence=fence", admit[route:])
+        point = function_flow(server, "readManagedSqlPoint")
+        read = point.index("client.read(")
+        self.assertIn("self.admitManagedSqlPoint(", point[:read])
+        absent = point.index("returnnull;", read)
+        self.assertIn("tryadmitted.fence.confirm(context)", point[read:absent])
+        self.assertIn(
+            "tryadmitted.fence.confirm(context)",
+            point[absent : point.index("returnresult;", absent)],
+        )
+        for name in (
+            "prepareManagedRelationalOperation",
+            "readManagedRelationalOperation",
+        ):
             flow = function_flow(server, name)
-            read = flow.index("client.read(")
-            self.assertIn("ManagedReadFence.capture(", flow[:read])
             self.assertIn(
-                "fence.confirm(context)", flow[read : flow.index("returnresult;", read)]
+                "self.admitManagedSqlPoint(",
+                flow[: flow.index("self.readAdmittedManagedOperation(")],
             )
+        ticket = function_flow(server, "readAdmittedManagedOperation")
+        self.assertIn(
+            "tryadmitted.fence.confirm(context)",
+            ticket[
+                ticket.index(".readOperation(") : ticket.index("returnobservation;")
+            ],
+        )
         ranges = server[server.index("pub const ManagedSqlRange = struct") :]
         for name, call in (("readPage", ".exchange("), ("readShard", ".fetch(")):
             flow = function_flow(ranges, name)
@@ -4548,10 +4606,34 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 flow.count("formatDocumentLookup("),
                 flow.count("formatDocumentLookup(ctx,admission,"),
             )
+            self.assertIn("releaseDocumentAbsence(ctx,admission)", flow)
+            self.assertNotIn("ctx.status(404)", flow)
+            self.assertNotIn("textResponse(ctx,404,", flow)
+        missing = function_flow(source, "releaseDocumentAbsence")
+        self.assertLess(missing.index("live.checkAgent()"), missing.index("ctx,404,"))
         document = function_flow(source, "formatDocumentLookup")
         self.assertLess(
             document.index("live.checkAgent()"), document.index("ctx.setHeader(")
         )
+
+    def test_revocable_scan_pages_are_bounded_and_confirmed_before_headers(self):
+        source = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        scan = function_flow(source, "scanKeysImpl")
+        capture = scan.index("ManagedReadFence.agent(authenticated_identity)")
+        self.assertLess(capture, scan.index("lake_table_reads.zig"))
+        self.assertIn(
+            "protected_page=admission!=nullorrow_policy_proof!=nullorrow_filter_json!=null",
+            scan,
+        )
+        self.assertIn("ScanResponseCapture.initProtected(alloc)", scan)
+        self.assertIn("if(protected_page)page.sink()elsestream.sink()", scan)
+        for body in ("ndjson", "result.ndjson", "page.bytes.items", "null"):
+            self.assertIn(f"releaseScanPage(ctx,admission,{body},relational)", scan)
+        release = function_flow(source, "releaseScanPage")
+        confirm = release.index("live.checkAgent()")
+        self.assertLess(confirm, release.index("pageorelse"))
+        self.assertLess(confirm, release.index("streamResponseWithContentType("))
+        self.assertLess(confirm, release.index("writer.write("))
 
     def test_model_handoffs_recheck_the_original_admission(self):
         api = ROOT / "antfly/src/api"
@@ -4910,6 +4992,15 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             chunks.index("file.readPositionalAll(io,header"),
             chunks.index("file.writePositionalAll("),
         )
+        retained = function_flow(replica, "selectCompactedSuccessor")
+        admission = retained.index("self.native_policy.openCompacted(")
+        self.assertLess(admission, retained.index("retained_copy.*="))
+        self.assertIn("compactionCut(config,anchor)", retained[admission:])
+        reopen = function_flow(replica, "openReplica")
+        check = reopen.index("self.openSuccessorSnapshot(")
+        promote = reopen.index("promote_staged_snapshot=staged")
+        self.assertIn("Results.verifySnapshotFile(", reopen[check:promote])
+        self.assertIn("Checkpoint.verifySnapshotCut(", reopen[check:promote])
 
     def test_catalog_rebuild_inherits_replica_protection(self):
         src = ROOT / "antfly/src/metadata"
