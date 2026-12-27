@@ -5732,6 +5732,13 @@ test "store root PQ migration pins authority across a released cancellation and 
         // The current issuer cannot use the released signature to create
         // a new decision, even for the exact same pending cancellation.
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.storeRootControlJson(a, group, .{ .preflight_ack = request }));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 2, .entries_bytes = committed }));
+        // A fresh restore cannot accept just one half of the update.
+        const split = try decodeMetadataSnapshotAlloc(a, completed);
+        for (split) |*row| {
+            if (std.mem.eql(u8, row.key, keys[1])) row.value = try a.dupe(u8, &try ticket.replica.encode());
+        }
+        try std.testing.expectError(error.InvalidMetadataSnapshot, store.snapshotBuilder().installSnapshot(a, group, 2, try encodeMetadataSnapshot(a, split)));
         try std.testing.expectEqual(@as(u64, 1), try store.durableAppliedIndex(group));
         // v0.3.12 applied the captured batch to the first image. Restore
         // the committed result and verify the receipt in observation mode.
@@ -5742,6 +5749,21 @@ test "store root PQ migration pins authority across a released cancellation and 
     try std.testing.expectEqual(@as(u64, 2), try cold.durableAppliedIndex(group));
     var terminal = ticket.replica;
     terminal.acked = true;
+    try std.testing.expectError(error.InvalidMetadataSnapshot, cold.snapshotBuilder().installSnapshot(a, group, 3, pending));
+    try std.testing.expectEqual(@as(u64, 2), try cold.durableAppliedIndex(group));
+    {
+        var writer = try cold.store.beginWriteTxn();
+        defer writer.abort();
+        var journal = command_journal.Journal.init(a, &writer);
+        defer journal.deinit();
+        try journal.attach();
+        try verifyManagedFileCheckpointTxn(a, &writer);
+        try writer.put(keys[0], &try ticket.replica.encode());
+        try std.testing.expectError(error.InvalidCatalogRecord, verifyManagedFileCheckpointTxn(a, &writer));
+        try writer.put(keys[1], &try ticket.replica.encode());
+        // The two indexes agree again but the standby must not forget an ACK.
+        try std.testing.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedRangeReplayTxn(a, &writer, group, &journal));
+    }
     for (keys) |key| try std.testing.expectEqualDeep(terminal, try fk_initial_retirement.Replica.decode(try cold.store.get(a, key)));
     const response = try cold.storeRootControlJson(a, group, .{ .ack_status = request });
     const status = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.AckResponse, a, response, .{});
@@ -22411,6 +22433,7 @@ pub const ApplyStore = struct {
                 }
             }
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
+                fk_initial_retirement.isHistoryKey(row.key) or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
                 std.mem.startsWith(u8, row.key, protected_file_prefix) or
                 try managed_birth.tableFromKey(row.key, descriptor.group_id) != null or
@@ -29393,6 +29416,13 @@ pub const ApplyStore = struct {
         var changes = journal.originals.iterator();
         while (changes.next()) |change| {
             const key = change.key_ptr.*;
+            if (fk_initial_retirement.isHistoryKey(key)) {
+                fk_initial_retirement.validateHistoryRow(group, key, change.value_ptr.*, try stagingGet(txn, key), txn) catch |err| switch (err) {
+                    error.InvalidInitialFkRetirement => return error.InvalidCatalogRecord,
+                    else => return err,
+                };
+                continue;
+            }
             const data_group = try managed_birth.rangeFromKey(key, group);
             const table = try managed_birth.tableFromKey(key, group);
             const publication = try managed_birth.Publication.tableFromKey(key, group);
@@ -73513,6 +73543,11 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
     var selinux_buf: [96]u8 = undefined;
     const selinux_key = try system_catalog_storage.selinuxAuthorityKey(&selinux_buf, group);
     for (existing) |row| {
+        if (fk_initial_retirement.isHistoryKey(row.key)) {
+            const previous = fk_initial_retirement.Replica.decode(row.value) catch return error.InvalidMetadataSnapshot;
+            if (previous.canceled) try pins.put(alloc, row.key, row.value);
+            continue;
+        }
         if (std.mem.startsWith(u8, row.key, sql_prefix) or std.mem.eql(u8, row.key, selinux_key)) {
             try pins.put(alloc, row.key, row.value);
             continue;
@@ -73548,6 +73583,12 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
         }
         if (pins.fetchRemove(row.key)) |prior| {
             if (std.mem.eql(u8, prior.value, row.value)) continue;
+            if (fk_initial_retirement.isHistoryKey(row.key)) {
+                const old = try fk_initial_retirement.Replica.decode(prior.value);
+                const next = fk_initial_retirement.Replica.decode(row.value) catch return error.InvalidMetadataSnapshot;
+                fk_initial_retirement.requireProgress(old, next) catch return error.InvalidMetadataSnapshot;
+                continue;
+            }
             if (std.mem.eql(u8, row.key, selinux_key)) {
                 // Withdrawal is durable. Never resurrect an old signer or
                 // change its verifier or policy without advancing the epoch.
@@ -73689,6 +73730,10 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (fk_initial_retirement.isHistoryKey(row.key)) {
+            fk_initial_retirement.validateHistoryRow(group_id, row.key, null, row.value, &reference_reader) catch return error.InvalidMetadataSnapshot;
+            continue;
+        }
         if (!std.mem.startsWith(u8, row.key, root_enrollment_prefix)) continue;
         history.observe(alloc, group_id, row, &reference_reader) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -76704,6 +76749,17 @@ fn verifyManagedFileCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocSt
     defer cursor.close();
     const group_id = group_ids.main_metadata_group_id;
     var buf: [128]u8 = undefined;
+    inline for (.{ fk_initial_retirement.allGroupsPrefix, fk_initial_retirement.allStoresPrefix }) |prefix_fn| {
+        const prefix = try prefix_fn(&buf, group_id);
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            fk_initial_retirement.validateHistoryRow(group_id, row.key, null, row.value, txn) catch |err| switch (err) {
+                error.InvalidInitialFkRetirement => return error.InvalidCatalogRecord,
+                else => return err,
+            };
+        }
+    }
     const mounts = try native_readiness.mountPrefix(&buf, group_id);
     var mounted = try cursor.seekAtOrAfter(mounts);
     if (mounted) |first| if (std.mem.startsWith(u8, first.key, mounts)) {
