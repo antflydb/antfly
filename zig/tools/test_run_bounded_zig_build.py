@@ -466,9 +466,7 @@ pub fn build(b: *std.Build) void {
                 "patch_build_runner",
                 side_effect=RuntimeError("unknown runner"),
             ):
-                with mock.patch.object(
-                    launcher, "zig_version", return_value=(0, 17, 0)
-                ):
+                with mock.patch.object(launcher, "zig_version", return_value="0.17.0"):
                     self.assertIsNone(
                         launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
                     )
@@ -480,9 +478,7 @@ pub fn build(b: *std.Build) void {
                 "patch_build_runner",
                 side_effect=RuntimeError("unknown runner"),
             ):
-                with mock.patch.object(
-                    launcher, "zig_version", return_value=(0, 16, 0)
-                ):
+                with mock.patch.object(launcher, "zig_version", return_value="0.16.0"):
                     with self.assertRaisesRegex(RuntimeError, "unknown runner"):
                         launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
 
