@@ -1213,6 +1213,18 @@ pub const CacheGeometry = struct {
     }
 };
 
+/// A planned Metal request keeps its cross-attention cache in half: the
+/// encoder rows are projected in F32 and stored as half, and the planned
+/// attention reads half key and value planes. Half the cache bytes, and the
+/// step's cross attention reads half as much.
+/// `ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE=1` keeps F32 planes.
+fn halfCrossCache(cb: *const ComputeBackend, config: Config) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    if (cb.kind() != .metal or config.decoderHeadDim() != 64) return false;
+    if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HALF_CROSS_CACHE")) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.plannedHalfKvAttentionReady(cb);
+}
+
 /// K and V have identical lifetimes. Their shaped handles each retain the
 /// bank, including when a row view survives the handle that produced it.
 const CachePair = struct {
@@ -1233,6 +1245,17 @@ const CachePair = struct {
 
     fn allocate(cb: *const ComputeBackend, allocator: std.mem.Allocator, shape: [2]i32, plane_bytes: usize) !?ops.physical_storage.KvPair {
         if (request(cb, plane_bytes)) |pair| return ops.physical_storage.KvPair.allocate(allocator, cb.*, &shape, .f32, pair);
+        return allocateF32(cb, shape);
+    }
+
+    /// A pair of half planes (a half cross-attention cache). Null when the
+    /// backend has no physical pair storage.
+    fn allocateHalf(cb: *const ComputeBackend, allocator: std.mem.Allocator, shape: [2]i32, plane_bytes: usize) !?ops.physical_storage.KvPair {
+        const pair = request(cb, plane_bytes) orelse return null;
+        return ops.physical_storage.KvPair.allocate(allocator, cb.*, &shape, .f16, pair);
+    }
+
+    fn allocateF32(cb: *const ComputeBackend, shape: [2]i32) !?ops.physical_storage.KvPair {
         const k = (try cb.allocUninitF32Shape(&shape)) orelse return null;
         errdefer cb.free(k);
         const v = (try cb.allocUninitF32Shape(&shape)) orelse {
@@ -1317,9 +1340,7 @@ pub const PreparedDecoderWeights = struct {
     /// bytes with unchanged results. ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER=1
     /// keeps F32 slots. The self Q/K/V slots are half too: the planned step
     /// projects Q/K/V through the same row kernels as every other slot. The
-    /// cross K/V slots stay F32: the planned schedule projects the encoder
-    /// rows into its cross slabs through an assigned multi-row route, which
-    /// a half slot does not have.
+    /// cross K/V slots stay F32 (see `prepareModelScheduleSlots`).
     fn beginExactF16DecoderScope(cb: *const ComputeBackend) ExactF16DecoderScope {
         if (comptime !@import("build_options").enable_metal) return {};
         if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
@@ -1352,7 +1373,11 @@ pub const PreparedDecoderWeights = struct {
                 }
             }
             // The cross K/V projections run once per window over every
-            // encoder row and never on a single decode row.
+            // encoder row and never on a single decode row. They stay F32,
+            // read from the checkpoint's mapping: an exact F16 copy would be
+            // resident memory the mapped slot does not cost (measured on
+            // medium: 100 MB more peak), for a projection that runs once a
+            // window.
             const many_rows = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_CROSS_KV_MATRIX_PRODUCT");
             for ([_][]const u8{ "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
                 const linear = try fetcher.linear(layer, suffix, &name);
@@ -1612,8 +1637,10 @@ pub const PreparedSingleToken = struct {
             if (role.kind == .self_slab_k or role.kind == .self_slab_v or role.kind == .cross_slab_k or role.kind == .cross_slab_v) {
                 const layer = role.layer orelse return error.DenseDefinitionChanged;
                 if (layer >= g.layers or role.part != .value or (self.initial and (role.kind == .self_slab_k or role.kind == .self_slab_v))) return error.DenseDefinitionChanged;
-                const rows = if (role.kind == .self_slab_k or role.kind == .self_slab_v) g.capacity else g.encoder_rows;
-                return .{ .shape = Shape.init(.f32, &.{ @intCast(rows), @intCast(g.width) }), .source_kind = .external };
+                const self_slab = role.kind == .self_slab_k or role.kind == .self_slab_v;
+                const rows = if (self_slab) g.capacity else g.encoder_rows;
+                const dtype: @import("ml").graph.DType = if (!self_slab and halfCrossCache(self.cb, self.config)) .f16 else .f32;
+                return .{ .shape = Shape.init(dtype, &.{ @intCast(rows), @intCast(g.width) }), .source_kind = .external };
             }
             var name: []const u8 = undefined;
             var value: CT = undefined;
@@ -1761,12 +1788,16 @@ pub const PreparedSingleToken = struct {
             a.free(slabs);
         }
         const shape = [_]i32{ @intCast(geometry.capacity), @intCast(config.d_model) };
+        const half_cross = halfCrossCache(cb, config);
         for (slabs) |*slab| {
             const pair = (try CachePair.allocate(cb, a, shape, geometry.self_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
             errdefer cb.free(pair.k);
             errdefer cb.free(pair.v);
             const cross_shape = [_]i32{ @intCast(rows), @intCast(config.d_model) };
-            const cross = (try CachePair.allocate(cb, a, cross_shape, geometry.cross_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
+            const cross = (if (half_cross)
+                try CachePair.allocateHalf(cb, a, cross_shape, geometry.cross_tensor_bytes / 2)
+            else
+                try CachePair.allocate(cb, a, cross_shape, geometry.cross_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
             slab.* = .{ .k = pair.k, .v = pair.v, .cross_k = cross.k, .cross_v = cross.v };
             built += 1;
         }
@@ -2142,13 +2173,6 @@ pub const StepResult = union(enum) {
 /// together with stream-ahead (below) it removes the host turnaround between
 /// tokens. `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` restores the
 /// synchronous step.
-/// Pipelined steps run the planned schedule when the request has one
-/// (`ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS=1` runs them
-/// without it).
-fn whisperMetalPipelinedPlannedSteps() bool {
-    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS");
-}
-
 fn whisperPipelinedDecodeEnabled() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE");
 }
@@ -2210,10 +2234,17 @@ pub fn decoderStepCachedWithWorkspace(cb: *const ComputeBackend, allocator: std.
     var index: usize = 0;
     if (cache.positions == 0) {
         if (output == .pipelined and tokens.len != 1) return error.UnsupportedOperation;
-        const rows = if (workspace != null and tokens.len > 1)
+        var rows = if (workspace != null and tokens.len > 1)
             try (try CacheGeometry.init(config, cache.enc_seq)).admittedPrefix(config, tokens.len, workspace.?)
         else
             tokens.len;
+        // A Metal program's prompt runs its initial schedule when it was
+        // prepared for exactly these rows, and otherwise one token at a time
+        // through the decode schedule: never outside the plan.
+        if (cache.native_program) |*program| if (cb.kind() == .metal) {
+            const initial_rows = if (program.initial) |phase| phase.queryRows() else 0;
+            if (initial_rows != rows) rows = 1;
+        };
         if (rows == tokens.len) return decodeBlockCached(cb, allocator, config, tokens, cache, output);
         _ = try decodeBlockCached(cb, allocator, config, tokens[0..rows], cache, .none);
         index = rows;
@@ -2324,10 +2355,12 @@ fn deviceLookup(cb: *const ComputeBackend, weight: CT, ids: []const i64, rows: u
 // An identical CT names the same retained header and therefore the same
 // actual plane. Query it once; distinct view headers still need both reports.
 // Keep the backing, offset and live extent checks on both paths.
-fn validatePrefixRows(cb: *const ComputeBackend, actual: CT, whole: CT, bytes: usize) !void {
+fn validatePrefixRows(cb: *const ComputeBackend, actual: CT, whole: CT, elements: usize) !void {
     const mod = @import("../execution/dense_decoder_schedule.zig");
     const observed = try mod.residentPlane(cb, actual);
     const full = if (actual == whole) observed else try mod.residentPlane(cb, whole);
+    // F32 planes, or the half planes of a half cross cache.
+    const bytes = try std.math.mul(usize, elements, observed.descriptor.shape.dtype.byteSize());
     if (observed.backing == null or !std.meta.eql(observed.backing, full.backing) or observed.byte_offset != full.byte_offset or observed.readable_bytes < bytes) return error.PreparedDensePrefixBindingChanged;
 }
 
@@ -2337,7 +2370,7 @@ fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v:
         const node = try schedule.nextNode();
         const whole_k = schedule.values[node.inputs[1]] orelse return error.MissingValue;
         const whole_v = schedule.values[node.inputs[2]] orelse return error.MissingValue;
-        for ([_]CT{ k, v }, [_]CT{ whole_k, whole_v }) |actual, whole| try validatePrefixRows(cb, actual, whole, live * heads * dim * 4);
+        for ([_]CT{ k, v }, [_]CT{ whole_k, whole_v }) |actual, whole| try validatePrefixRows(cb, actual, whole, live * heads * dim);
         const attention = ops.AttentionContext{ .total_sequence_len = live, .query_sequence_len = 1, .kv_sequence_len = live, .dense_attention_prefix = .{ .live_key_rows = live } };
         return schedule.execute(&.{ q, whole_k, whole_v }, &attention);
     }
@@ -2412,7 +2445,7 @@ fn decodeBlockCached(
     if (cache.native_program) |*program| if (pipelined) {
         // A pipelined step runs the planned schedule too, with its token
         // and position supplied from the device.
-        if (whisperMetalPipelinedPlannedSteps() and start != 0 and n == 1) {
+        if (start != 0 and n == 1) {
             try program.beginPipelinedStep(start);
             profile.assigned = program.schedule;
             attend_to_cache = true;
@@ -2427,6 +2460,8 @@ fn decodeBlockCached(
             attend_to_cache = true;
         }
     };
+    // On Metal a request with a program runs every step on it.
+    if (cache.native_program != null and profile.assigned == null and cb.kind() == .metal) return error.MissingPreparedWhisperSchedule;
     profile.planned_scope = frame.planned_compute;
     profile.start();
 
@@ -2670,15 +2705,7 @@ fn decoderBlockCached(
             .q_out_dim = d_model,
             .kv_out_dim = d_model,
         };
-        if (cache_row) |row| {
-            if (try dense_backend.projectionQkvCacheRow(cb, &request, row, null)) |q| {
-                proj = .{ .q = q, .k = row.keys, .v = row.values, .wrote_cache_banks = true };
-                in_place = true;
-                profile.fused_qkv += 1;
-                profile.in_place_kv += 1;
-            }
-        }
-        if (!in_place) {
+        {
             const k_dst = try cb.sliceRows2D(allocator, layer_cache.k_self.?, start, dec_seq, d_model);
             var dst_live = true;
             errdefer if (dst_live) stepRelease(cb, profile, k_dst);
@@ -3064,17 +3091,17 @@ test "Whisper prepared prefix validates identical retained headers and distinct 
     const values = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     const whole = try cb.fromFloat32Shape(&values, &.{ 4, 4 });
     defer cb.free(whole);
-    try validatePrefixRows(&cb, whole, whole, values.len * @sizeOf(f32));
-    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, whole, whole, (values.len + 1) * @sizeOf(f32)));
+    try validatePrefixRows(&cb, whole, whole, values.len);
+    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, whole, whole, values.len + 1));
     const prefix = try cb.sliceRows2D(a, whole, 0, 2, 4);
     defer cb.free(prefix);
     try std.testing.expect(prefix != whole);
-    try validatePrefixRows(&cb, prefix, whole, 8 * @sizeOf(f32));
-    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, prefix, whole, 12 * @sizeOf(f32)));
+    try validatePrefixRows(&cb, prefix, whole, 8);
+    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, prefix, whole, 12));
     const shifted = try cb.sliceRows2D(a, whole, 1, 2, 4);
     defer cb.free(shifted);
-    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, shifted, whole, 8 * @sizeOf(f32)));
+    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, shifted, whole, 8));
     const other = try cb.fromFloat32Shape(&values, &.{ 4, 4 });
     defer cb.free(other);
-    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, other, whole, 8 * @sizeOf(f32)));
+    try std.testing.expectError(error.PreparedDensePrefixBindingChanged, validatePrefixRows(&cb, other, whole, 8));
 }

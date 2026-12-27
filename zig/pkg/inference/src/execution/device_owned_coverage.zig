@@ -38,7 +38,8 @@ pub fn cudaServices(backend: ops.ComputeBackend) ?*const services_type {
 }
 
 fn bytes(shape: ml.graph.Shape) ?usize {
-    if (shape.dtype != .f32 and shape.dtype != .i32 and shape.dtype != .i64) return null;
+    // `.f16`: a half K/V cache plane bound as an external input.
+    if (shape.dtype != .f32 and shape.dtype != .f16 and shape.dtype != .i32 and shape.dtype != .i64) return null;
     const count = shape.numElements() orelse return null;
     if (count <= 0) return null;
     return std.math.mul(usize, @intCast(count), shape.dtype.byteSize()) catch null;

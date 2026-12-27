@@ -368,11 +368,18 @@ pub const DenseAttentionPrefix = struct {
     all_keys_visible: bool = false,
 
     pub fn valid(self: @This(), descriptor: *const Descriptor) bool {
+        return self.validWithKvDType(descriptor, .f32);
+    }
+
+    /// Half key and value planes (a cross-attention cache kept at half the
+    /// bytes) with F32 queries and output; K and V share one dtype.
+    pub fn validWithKvDType(self: @This(), descriptor: *const Descriptor, kv_dtype: ml.graph.DType) bool {
+        if (kv_dtype != .f32 and kv_dtype != .f16) return false;
         if (self.num_heads == 0 or self.head_dim == 0 or self.max_key_rows == 0 or descriptor.input_count != 3) return false;
         const width = std.math.mul(i64, self.num_heads, self.head_dim) catch return false;
         if (descriptor.output_shape.dtype != .f32 or descriptor.output_shape.rank() != 2 or descriptor.output_shape.dims[0] != 1 or descriptor.output_shape.dims[1] != width) return false;
         for (descriptor.input_shapes[0..3], 0..) |shape, index| {
-            if (shape.numElements() == null or shape.dtype != .f32 or shape.rank() != 2 or shape.dims[0] != (if (index == 0) @as(i64, 1) else @as(i64, self.max_key_rows)) or shape.dims[1] != width) return false;
+            if (shape.numElements() == null or shape.dtype != (if (index == 0) .f32 else kv_dtype) or shape.rank() != 2 or shape.dims[0] != (if (index == 0) @as(i64, 1) else @as(i64, self.max_key_rows)) or shape.dims[1] != width) return false;
             const count = std.math.cast(usize, shape.numElements().?) orelse return false;
             _ = std.math.mul(usize, count, @sizeOf(f32)) catch return false;
         }

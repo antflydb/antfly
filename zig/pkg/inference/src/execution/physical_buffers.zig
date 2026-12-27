@@ -1467,6 +1467,8 @@ pub const Pool = struct {
                 };
             };
         }
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DENSE_SCHEDULE_TRACE") and child.payload_coverage != .complete)
+            std.debug.print("dense_schedule: payload coverage {any} regions={d} device_inputs={d}\n", .{ child.payload_coverage, child.regions.len, child.device_input_plans.len });
         if (child.metal_frame_dispatch and child.device_input_plans.len != 0 and (child.payload_coverage != .complete or (profile == .synchronous and child.regions.len != 0))) return null;
 
         if (profile == .unknown and child.metal_frame_dispatch and child.regions.len != 0 and child.payload_coverage != .complete) return null;

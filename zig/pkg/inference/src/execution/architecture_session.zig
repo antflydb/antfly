@@ -6453,11 +6453,13 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     self.weights = try whisper_arch.PreparedDecoderWeights.initWithSource(cb, metadata.allocator(), config, true, .{ .expected_data = data, .domain = domain });
     if (cb.kind() == .native) try NativeCompute.stampHeldF32WeightSources(cb, data, self.weights.?.fetcher.handles.items);
     trace.mark("cold.weights");
-    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) return false;
+    // On Metal the program is the decoder: a model it cannot serve is an error.
+    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) return error.MissingPreparedWhisperSchedule;
     trace.mark("cold.schedule_payload");
     const schedule = @import("dense_decoder_schedule.zig");
     const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    const source = (try whisper_arch.PreparedSingleToken.specSource(cb, data, config, geometry.encoder_rows, &self.weights.?, 1, false)) orelse return false;
+    const source = (try whisper_arch.PreparedSingleToken.specSource(cb, data, config, geometry.encoder_rows, &self.weights.?, 1, false)) orelse
+        return if (cb.kind() == .metal) error.MissingPreparedWhisperSchedule else false;
     const header = source.header();
     const shared_lookup = domain != null and schedule.sharedBackingSupported(arch.allocator);
     var preparation = try selectDensePreparationForSpec(if (shared_lookup) &arch.dense_decoder_definitions else null, &header, &source, domain, current);
@@ -6500,7 +6502,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     self.program = (whisper_arch.PreparedSingleToken.init(cb, data, metadata.allocator(), config, self.encoder.?, geometry.encoder_rows, &self.weights.?, &preparation, spec, if (owned_spec) |*storage| storage else null) catch |err| {
         if (err == error.OutOfMemory) if (preparation.shared) |shared| return shared.admissionError() orelse err;
         return err;
-    }) orelse return false;
+    }) orelse return if (cb.kind() == .metal) error.MissingPreparedWhisperSchedule else false;
     trace.mark("cold.program_init");
     const definition = self.program.?.schedule.definition;
     if (preparation.cached == null) if (definition.shared) |shared| {
@@ -6659,11 +6661,23 @@ pub fn whisperRetainedDefinitionHostBytes(session: Session) !usize {
     return std.math.add(usize, decode_bytes, initial_bytes);
 }
 
+/// On Metal the planned decoder is the only decoder of an F32 checkpoint: a
+/// declined program is the request's error, never a non-plan decoder. (A
+/// session or encoder the program cannot be prepared for at all, such as a
+/// foreign resident encoder, still prepares no program.)
+/// Quantized checkpoints (no planned decoder yet) and float16 ones (planned
+/// only with `ANTFLY_METAL_PLANNED_F16_SOURCES=1`) keep the non-plan one.
 fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, observation: *WhisperConstructionObservation, options: IncrementalDecoderAdapter.PreparationOptions) !?*ColdNativeWhisper {
+    const planned_only = session.backend() == .metal;
     const cold = prepareColdNativeWhisperWithInitial(session, allocator, control, config, geometry, base, encoder, options.expected_initial_query_rows) catch |err| {
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: planned decoder declined ({s})\n", .{@errorName(err)});
         observation.program.error_name = @import("diagnostics.zig").Text.init(@errorName(err));
+        if (planned_only and err != error.UnsupportedQuantization and err != error.UnsupportedTensorType) {
+            observation.program.outcome = .failed;
+            return err;
+        }
         switch (err) {
-            error.UnsupportedDenseSchedule, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {
+            error.UnsupportedDenseSchedule, error.UnsupportedQuantization, error.UnsupportedTensorType, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {
                 observation.program.outcome = .declined;
                 observation.sampleTemplates(session);
                 return null;

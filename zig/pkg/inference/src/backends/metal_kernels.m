@@ -2051,7 +2051,7 @@ typedef struct antfly_metal_decode_runtime {
     // walks them all.
     uint32_t attention_1x_split_min_keys;
     // The split stage over half keys and values: a cross-attention cache
-    // retained at half the bytes (`antfly_metal_cross_attention_rows_f16kv`).
+    // retained at half the bytes (`antfly_metal_cross_attention_planned_f16kv`).
     id<MTLComputePipelineState> attention_f16kv_decode_1x_hd64_split_stage_pipeline;
     // The split stage of the wide decode schedule (`attention.decode_wide`):
     // a thread a key, 256-key chunks, value rows loaded before the softmax;
@@ -49669,13 +49669,41 @@ int antfly_metal_cross_attention_f16kv_ready(antfly_metal_decode_runtime *runtim
         runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil ? 1 : 0;
 }
 
-// Cross attention of one sequence with every key visible over a half key
-// and value cache: the split stage reads half rows and keeps its scores,
-// sums and partials in F32; the reduce is the F32 schedule's. Every query
-// row (a decode step's one, or a prompt's few) splits its keys.
-int antfly_metal_cross_attention_rows_f16kv(antfly_metal_decode_runtime *runtime,
+// Split partials of the half-cache schedule below: the wide stage writes a
+// single chunk's rows directly and needs none.
+static bool antfly_metal_cross_attention_f16kv_partials(antfly_metal_decode_runtime *runtime,
+    size_t queries, size_t keys, size_t heads, size_t *bytes) {
+    const size_t split_count = runtime->attention_split_wide_f16kv_pipeline != nil
+        ? (keys + ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS
+        : (keys + ANTFLY_METAL_ATTENTION_SPLIT_CHUNK - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_CHUNK;
+    if (runtime->attention_split_wide_f16kv_pipeline != nil && split_count == 1u) {
+        *bytes = 0;
+        return true;
+    }
+    size_t per_query;
+    return antfly_metal_size_mul(heads, split_count * ANTFLY_METAL_ATTENTION_SPLIT_WORDS * sizeof(float), &per_query) &&
+        antfly_metal_size_mul(per_query, queries, bytes);
+}
+
+// Caller-owned partials for a planned half-cache cross attention over at
+// most `keys` keys (the partials grow with the key count).
+int antfly_metal_cross_attention_f16kv_workspace(antfly_metal_decode_runtime *runtime,
+    size_t queries, size_t keys, size_t heads, size_t dim, size_t *bytes) {
+    if (antfly_metal_cross_attention_f16kv_ready(runtime) == 0 || bytes == NULL) return -2;
+    if (queries == 0 || keys == 0 || heads == 0 || dim != 64u) return -3;
+    if (!antfly_metal_cross_attention_f16kv_partials(runtime, queries, keys, heads, bytes)) return -6;
+    return 0;
+}
+
+// Planned cross attention of one sequence with every key visible over a
+// half key and value cache: the split stage reads half rows and keeps its
+// scores, sums and partials in F32; the reduce is the F32 schedule's. Every
+// query row (a decode step's one, or a prompt's few) splits its keys. The
+// plan supplies the partials (`workspace`).
+int antfly_metal_cross_attention_planned_f16kv(antfly_metal_decode_runtime *runtime,
     void *q_handle, size_t q_offset, void *k_handle, size_t k_offset, void *v_handle, size_t v_offset,
-    size_t queries, size_t keys, size_t heads, size_t dim, void *output_handle, size_t output_offset) {
+    size_t queries, size_t keys, size_t heads, size_t dim, void *output_handle, size_t output_offset,
+    void *workspace_handle, size_t workspace_bytes) {
     if (antfly_metal_cross_attention_f16kv_ready(runtime) == 0) return -2;
     if (q_handle == NULL || k_handle == NULL || v_handle == NULL || output_handle == NULL) return -1;
     if (queries == 0 || keys == 0 || heads == 0 || dim != 64u) return -3;
@@ -49699,16 +49727,13 @@ int antfly_metal_cross_attention_rows_f16kv(antfly_metal_decode_runtime *runtime
             ? (keys + ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS - 1u) / ANTFLY_METAL_ATTENTION_SPLIT_WIDE_THREADS
             : (keys + split_chunk - 1u) / split_chunk;
         size_t partial_bytes;
-        if (!antfly_metal_size_mul(heads * split_count * ANTFLY_METAL_ATTENTION_SPLIT_WORDS * sizeof(float), queries, &partial_bytes)) return -6;
-        // The wide stage writes a single chunk's rows directly.
-        if (runtime->attention_split_wide_f16kv_pipeline != nil && split_count == 1u) partial_bytes = 0;
-        if (partial_bytes != 0 && (runtime->attention_split_partials_buffer == nil || runtime->attention_split_partials_capacity < partial_bytes)) {
-            id<MTLBuffer> partials = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (partials == nil) return -10;
-            runtime->attention_split_partials_buffer = partials;
-            runtime->attention_split_partials_capacity = partial_bytes;
+        if (!antfly_metal_cross_attention_f16kv_partials(runtime, queries, keys, heads, &partial_bytes)) return -6;
+        id<MTLBuffer> split_partials = nil;
+        if (workspace_bytes < partial_bytes || (workspace_handle != NULL) != (workspace_bytes != 0)) return -10;
+        if (workspace_handle != NULL) {
+            split_partials = (__bridge id<MTLBuffer>)workspace_handle;
+            if (!antfly_metal_buffer_range_valid(split_partials, 0, workspace_bytes)) return -10;
         }
-        id<MTLBuffer> split_partials = runtime->attention_split_partials_buffer;
         antfly_metal_attention_f32_params params = {
             .q_len = (uint32_t)queries,
             .kv_len = (uint32_t)keys,
@@ -55491,9 +55516,24 @@ static bool antfly_metal_dense_linear_uses_mps(
             rows >= 128 && antfly_metal_dense_mps_linear_enabled(runtime)));
 }
 
-// The F32 row-reduce and tiled schedules can write directly into the plan.
-// Vendor/MPS and reduced formats retain their separate workspace contracts.
+// A float16 slot's rows that a decoder frame's native kernels take: the
+// row GEMV up to 16 rows and the half tile from 17 (`antfly_metal_try_dense_gemv_rows`,
+// `antfly_metal_try_f16_encoder_mpp`), ahead of the vendor product.
+static bool antfly_metal_dense_linear_f16_native_rows(antfly_metal_decode_runtime *runtime, size_t slot, size_t rows) {
+    const size_t in_dim = runtime->linear_in_dims[slot];
+    const size_t out_dim = runtime->linear_out_dims[slot];
+    if (runtime->linear_weight_dtypes[slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16 ||
+        runtime->linear_glide_tensor_ops[slot] || runtime->lighton_vision_mpp_required || rows < 2u) return false;
+    if (rows <= 16u) return out_dim >= 4u && in_dim > 0u;
+    return antfly_metal_f16_encoder_mpp_shape(rows < 128u ? 128u : rows, in_dim, out_dim);
+}
+
+// The F32 row-reduce and tiled schedules, and a float16 slot's native row
+// kernels, can write directly into the plan. Vendor/MPS and reduced formats
+// retain their separate workspace contracts.
 int antfly_metal_dense_linear_direct_rows_ready(antfly_metal_decode_runtime *runtime, size_t slot, size_t rows) {
+    if (runtime != NULL && rows > 1 && rows <= UINT32_MAX && antfly_metal_linear_slot_prepared(runtime, slot) != 0 &&
+        antfly_metal_dense_linear_f16_native_rows(runtime, slot, rows)) return 1;
     return runtime != NULL && rows > 1 && rows <= UINT32_MAX &&
         antfly_metal_linear_slot_prepared(runtime, slot) != 0 &&
         runtime->linear_weight_dtypes[slot] == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32 &&

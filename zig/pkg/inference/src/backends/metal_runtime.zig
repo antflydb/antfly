@@ -3730,16 +3730,24 @@ fn denseAttentionKvHeads(geometry: DenseAttentionRows) u32 {
     return if (geometry.num_kv_heads == 0) geometry.num_heads else geometry.num_kv_heads;
 }
 
-pub fn denseAttentionPrefixWorkspaceBytes(runtime: *RawMetalDecodeRuntime, geometry: @import("../ops/kernel_descriptor.zig").DenseAttentionPrefix) !usize {
+/// `half_kv`: the key and value planes are half (a cross-attention cache
+/// kept at half the bytes), attended by the half split stage.
+pub fn denseAttentionPrefixWorkspaceBytes(runtime: *RawMetalDecodeRuntime, geometry: @import("../ops/kernel_descriptor.zig").DenseAttentionPrefix, half_kv: bool) !usize {
     var bytes: usize = 0;
-    if (antfly_metal_cross_attention_workspace(runtime, 1, geometry.max_key_rows, geometry.num_heads, geometry.head_dim, true, &bytes) != 0)
-        return error.InvalidAttentionShape;
+    const status = if (half_kv)
+        antfly_metal_cross_attention_f16kv_workspace(runtime, 1, geometry.max_key_rows, geometry.num_heads, geometry.head_dim, &bytes)
+    else
+        antfly_metal_cross_attention_workspace(runtime, 1, geometry.max_key_rows, geometry.num_heads, geometry.head_dim, true, &bytes);
+    if (status != 0) return error.InvalidAttentionShape;
     return bytes;
 }
 
-pub fn denseAttentionWorkspaceBytes(runtime: *RawMetalDecodeRuntime, geometry: DenseAttentionRows) !usize {
+pub fn denseAttentionWorkspaceBytes(runtime: *RawMetalDecodeRuntime, geometry: DenseAttentionRows, half_kv: bool) !usize {
     var bytes: usize = 0;
-    const status = if (geometry.kind == .cross)
+    if (half_kv and geometry.kind != .cross) return error.InvalidAttentionShape;
+    const status = if (half_kv)
+        antfly_metal_cross_attention_f16kv_workspace(runtime, geometry.query_rows, geometry.key_rows, geometry.num_heads, geometry.head_dim, &bytes)
+    else if (geometry.kind == .cross)
         antfly_metal_cross_attention_workspace(runtime, geometry.query_rows, geometry.key_rows, geometry.num_heads, geometry.head_dim, false, &bytes)
     else
         antfly_metal_dense_attention_workspace(runtime, geometry.query_rows, geometry.key_rows, geometry.num_heads, denseAttentionKvHeads(geometry), geometry.head_dim, geometry.sliding_window, &bytes);
@@ -3774,6 +3782,28 @@ pub fn decoderRuntimeDenseAttentionInto(
                 @import("../ops/kernel_geometry.zig").byteRangesOverlap(@intCast(operand.deviceByteOffset()), operand.deviceByteLen(), @intCast(tensor.deviceByteOffset()), workspace_bytes)) return error.InvalidAssignedAlias;
         }
     } else if (workspace_bytes != 0) return error.InvalidTensorShape;
+    const half_kv = k.dtype == .i16;
+    if (half_kv != (v.dtype == .i16) or q.dtype != .f32 or out.dtype != .f32) return error.InvalidTensorShape;
+    if (half_kv) {
+        if (geometry.kind != .cross or !geometry.all_keys_visible) return error.InvalidAttentionShape;
+        return attentionDeviceCompleted(antfly_metal_cross_attention_planned_f16kv(
+            runtime,
+            q.deviceHandle(),
+            q.deviceByteOffset(),
+            k.deviceHandle(),
+            k.deviceByteOffset(),
+            v.deviceHandle(),
+            v.deviceByteOffset(),
+            geometry.query_rows,
+            geometry.key_rows,
+            geometry.num_heads,
+            geometry.head_dim,
+            out.deviceHandle(),
+            out.deviceByteOffset(),
+            if (workspace) |tensor| tensor.deviceHandle() else null,
+            workspace_bytes,
+        ));
+    }
     if (geometry.kind == .cross) {
         if (!geometry.all_keys_visible) return error.InvalidAttentionShape;
         return attentionDeviceCompleted(antfly_metal_cross_attention_planned(
@@ -8285,35 +8315,24 @@ pub fn decoderRuntimeCastTypedDevice(self: anytype, input: MetalTensor, dtype: @
 }
 extern fn antfly_metal_decode_runtime_cast_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, count: usize, source_dtype: u32, target_dtype: u32) c_int;
 
-/// f32 <-> IEEE half on the device. Half tensors use 2-byte `.i16` storage;
-/// only this cast interprets their bits.
-/// Whether this runtime attends over a half cross-attention cache
-/// (`decoderRuntimeCrossAttentionRowsF16Kv`).
+/// Whether planned dense attention takes half key and value planes
+/// (`antfly_metal_cross_attention_planned_f16kv`).
 pub fn decoderRuntimeCrossAttentionF16KvReady(self: anytype) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     return antfly_metal_decode_runtime_ready(runtime) != 0 and antfly_metal_cross_attention_f16kv_ready(runtime) != 0;
 }
 
-/// One sequence's cross attention, every key visible, over half `[keys,
-/// heads * 64]` key and value planes (`.i16` storage) and F32 queries.
-/// Null when the runtime has no half schedule or the shape is not its own.
-pub fn decoderRuntimeCrossAttentionRowsF16Kv(self: anytype, q: MetalTensor, k: MetalTensor, v: MetalTensor, queries: usize, keys: usize, heads: usize, dim: usize) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (!decoderRuntimeCrossAttentionF16KvReady(self)) return null;
-    if (dim != 64 or q.dtype != .f32 or k.dtype != .i16 or v.dtype != .i16) return null;
-    if (!q.isDevice() or !k.isDevice() or !v.isDevice()) return null;
-    const width = std.math.mul(usize, heads, dim) catch return null;
-    if (q.elemCount() != (std.math.mul(usize, queries, width) catch return null)) return null;
-    const kv_count = std.math.mul(usize, keys, width) catch return null;
-    if (k.elemCount() != kv_count or v.elemCount() != kv_count) return null;
-    const shape = [_]i32{ std.math.cast(i32, queries) orelse return null, std.math.cast(i32, width) orelse return null };
-    var output = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .f32, .private, &shape);
-    errdefer output.deinit();
-    try attentionDeviceCompleted(antfly_metal_cross_attention_rows_f16kv(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), queries, keys, heads, dim, output.deviceHandle(), output.deviceByteOffset()));
-    return output;
-}
 extern fn antfly_metal_cross_attention_f16kv_ready(runtime: ?*anyopaque) c_int;
-extern fn antfly_metal_cross_attention_rows_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize) c_int;
+extern fn antfly_metal_cross_attention_f16kv_workspace(runtime: ?*anyopaque, queries: usize, keys: usize, heads: usize, dim: usize, bytes: *usize) c_int;
+extern fn antfly_metal_cross_attention_planned_f16kv(runtime: ?*anyopaque, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize, workspace: ?*anyopaque, workspace_bytes: usize) c_int;
+
+/// f32 to IEEE half into an existing `.i16` destination of the same count.
+pub fn decoderRuntimeCastHalfDeviceInto(self: anytype, input: MetalTensor, output: MetalTensor) !void {
+    const runtime = self.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
+    if (!input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .i16 or input.elemCount() != output.elemCount()) return error.InvalidTensorShape;
+    if (antfly_metal_decode_runtime_cast_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), input.elemCount(), 0, 7) != 0)
+        return error.PreparedDenseProjectionChanged;
+}
 
 pub fn decoderRuntimeCastHalfDevice(self: anytype, input: MetalTensor, to_half: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -46779,7 +46798,7 @@ test "metal one-row attention splits its keys from 32 keys on and a block of row
     };
     const cases: []const Case = if (antfly_metal_attention_split_wide_ready(runtime) != 0) &wide else &ordered;
     for (cases) |case| {
-        const bytes = try denseAttentionWorkspaceBytes(runtime, .{ .kind = .cross, .query_rows = case.queries, .key_rows = case.keys, .num_heads = heads, .head_dim = 64 });
+        const bytes = try denseAttentionWorkspaceBytes(runtime, .{ .kind = .cross, .query_rows = case.queries, .key_rows = case.keys, .num_heads = heads, .head_dim = 64 }, false);
         try std.testing.expectEqual(case.bytes, bytes);
     }
 }
