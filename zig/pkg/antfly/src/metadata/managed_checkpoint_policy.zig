@@ -153,14 +153,28 @@ pub fn decodeSnapshotRow(prefix: []const u8, row_key: []const u8, raw: []const u
     return current;
 }
 
-pub fn validateSnapshotRow(prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8) !void {
+/// A floor is only meaningful with its own ordered, enrolled roster. The
+/// snapshot and standby validators verify every cohort signature once, at
+/// the cohort row. Bind that exact row here before admitting the policy.
+pub fn validateSnapshotRow(metadata_group: u64, prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8, rows: anytype) !void {
     const current = try decodeSnapshotRow(prefix, row_key, raw);
     if (!std.meta.eql(current.scope.metadata_incarnation, cluster)) return error.InvalidCheckpointProofPolicy;
+    const cohort = @import("managed_replica_cohort.zig");
+    var buf: [128]u8 = undefined;
+    const address = try cohort.key(&buf, metadata_group, current.scope.data_group);
+    const bytes = if (comptime @typeInfo(@TypeOf(rows.get(address))) == .optional)
+        rows.get(address) orelse return error.InvalidCheckpointProofPolicy
+    else
+        rows.get(address) catch |err| switch (err) {
+            error.NotFound => return error.InvalidCheckpointProofPolicy,
+            else => return err,
+        };
+    if (!std.mem.eql(u8, &current.cohort, &cohort.durableDigest(bytes))) return error.InvalidCheckpointProofPolicy;
 }
 
 /// Resolve the floor for a live route from the current catalog image.
-/// The cohort at activation is evidence of rollout, while later admitted
-/// cohorts of the same group continue to inherit the strict policy.
+/// This determines the minimum policy across membership changes. A live
+/// transfer additionally checks the roster via readCohortActivation.
 pub fn requiresMldsa87(scope: Scope, raw: ?[]const u8) !bool {
     return (try readActivation(scope, raw)) != null;
 }
