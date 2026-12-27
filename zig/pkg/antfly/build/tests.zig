@@ -277,6 +277,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "protected LEANN",
             "replicated LEANN shadow retains",
             "encrypted leann shadow staging",
+            "private scratch requires a staging decision",
+            "protected directory text index publishes searchable ciphertext",
+            "cold mapped vector blocks validate every shard before admission",
+            "enrolled vector WAL protects sealed and active vectors",
+            "vector block rebuild fence survives encrypted",
+            "enrolled source vector payloads reopen encrypted",
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -379,6 +385,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, api_http_runtime_test_mod, true);
     api_http_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+
+    const cohort_recovery_filters = selectTestFilters(b, &.{
+        "backup cohort admission waits",
+        "backup cohort ambiguous publication",
+        "backup cohort discovery pins",
+        "catalog convergence checks fresh voter reports",
+        "catalog convergence blocks restoring ranges",
+    });
+    const cohort_recovery_tests = b.addTest(.{
+        .name = "protected-cohort-recovery-tests",
+        .root_module = api_http_runtime_test_mod,
+        .filters = compileFiltersWithAnchors(b, &.{"api HTTP runtime discovery"}, cohort_recovery_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const cohort_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, cohort_recovery_tests, cohort_recovery_filters);
+    cohort_recovery_run.addArg("--require-no-skips");
+    b.step("antfly-cohort-recovery-test", "Verify backup repository continuity and voter readiness during catalog recovery")
+        .dependOn(&cohort_recovery_run.step);
 
     const schema_contract_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/schema_contract_test_root.zig"),
@@ -5412,6 +5436,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "subscription receipt RPC binds internal service",
             "backup cohort admission waits",
             "backup cohort ambiguous publication",
+            "backup cohort discovery pins",
             "api session maintenance fences publication",
             "api session maintenance skips revoked",
             "catalog restore dispatch recovers after a failed wake",
@@ -5438,6 +5463,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog watch separates readiness from routing",
             "catalog watch recognizes the three extension projections",
             "catalog convergence respects the first fence",
+            "catalog convergence checks fresh voter reports",
             "catalog convergence blocks restoring ranges",
             "catalog convergence observes the dropped identity",
             "catalog convergence recovers transient reads",

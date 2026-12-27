@@ -869,7 +869,7 @@ jobs:
         run: >-
           zig build antfly-sql-managed-relation-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
-          antfly-index-proof-recovery-test
+          antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 

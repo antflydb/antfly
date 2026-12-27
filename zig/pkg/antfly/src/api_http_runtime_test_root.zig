@@ -184,6 +184,8 @@ test "api HTTP runtime discovery" {
     _ = httpx_handler;
     _ = @import("api/artifact_history_operations.zig");
     _ = @import("api/backup_cohort_driver.zig");
+    _ = @import("metadata/catalog_readiness.zig");
+    _ = @import("metadata/catalog_convergence.zig");
 }
 
 test "httpx inference gateway source discovery" {
