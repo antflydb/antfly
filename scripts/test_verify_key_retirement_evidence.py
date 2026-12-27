@@ -14188,6 +14188,126 @@ def test_overlapping_native_gcs_comparisons_must_agree(
     )
 
 
+def add_managed_gcs_member(native_gcs_fleet, reports):
+    _, audit, native, check, _, _ = native_gcs_fleet
+    archive = reports["s3"]["copies"][0]
+    archive["managed_tables"][0]["field_wrapping_key_id"] = "previous"
+    archive["required_retiring_keys"] = ["previous"]
+    reports["s3"]["status"] = evidence.DEPENDENCY
+    audit["copies"][0]["name"] = audit["copies"][0]["name"].replace(
+        "manifest.json", "objects/part.afe"
+    )
+    audit["copies"][0]["size_bytes"] = check["native_bytes"] = archive["size_bytes"]
+    native["objects"]["objects/part.afe"] = dict(
+        native["objects"].pop("manifest.json"),
+        sha256=archive["sha256"],
+        size_bytes=archive["size_bytes"],
+    )
+    return archive
+
+
+@pytest.mark.parametrize("change", [None, "member", "path", "length", "repacked"])
+def test_native_gcs_zip_mirrors_require_the_same_members(
+    native_gcs_fleet, inventories, tmp_path, change
+):
+    plan, reports, write, _ = inventories
+    entry, audit, native, check, prepare, now = native_gcs_fleet
+    add_managed_gcs_member(native_gcs_fleet, reports)
+    # Include an unrelated retained generation. A live comparison cannot
+    # remove its storage dependency, even if the two live copies disagree.
+    audit["copies"].append(dict(audit["copies"][1], generation="1", state="noncurrent"))
+    prepare()
+
+    def save(name, document):
+        raw = json.dumps(document).encode()
+        (tmp_path / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    # The same ZIP may legitimately have new provider versions and keys.
+    mirror = deepcopy(entry)
+    mirror.update(id="mirror", inventory="mirror-inventory.json", report="mirror.json")
+    plan["scopes"].append(mirror)
+    selection = deepcopy(native)
+    selection["bucket"] = mirror["scope"]["bucket"] = "replica"
+    member = selection["objects"]["objects/part.afe"]
+    member.update(generation="8", metageneration="3")
+    bundle = selection["zip"]
+    bundle.update(
+        generation="9", kms_key_name=audit["retiring_keys"][0] + "/cryptoKeyVersions/9"
+    )
+    obj, download = deepcopy(audit["copies"][:2])
+    obj.update(generation=member["generation"], metageneration=member["metageneration"])
+    download.update(
+        generation=bundle["generation"], kms_key_name=bundle["kms_key_name"]
+    )
+    if change in ("member", "repacked"):
+        member["sha256"] = "fe" * 32
+        if change == "repacked":
+            bundle["sha256"] = "fa" * 32
+    elif change == "path":
+        selection["objects"] = {"other.afe": member}
+        obj["name"] = obj["name"].replace("objects/part.afe", "other.afe")
+    elif change == "length":
+        download["size_bytes"] = bundle["size_bytes"] = 257
+
+    copies = [obj, download]
+    mirror["inventory_sha256"] = save(
+        mirror["inventory"],
+        dict(
+            version=1,
+            **mirror["scope"],
+            copies=[
+                {k: row[k] for k in ("name", "generation", "state")} for row in copies
+            ],
+        ),
+    )
+    reports["mirror"] = dict(
+        audit,
+        bucket=selection["bucket"],
+        copies=copies,
+        inventory_sha256=mirror["inventory_sha256"],
+    )
+    pin = mirror["native_copy_checks"][0]
+    pin.update(inventory="mirror-native.json", report="mirror-receipt.json")
+    pin["inventory_sha256"] = save(pin["inventory"], selection)
+    pin["report_sha256"] = save(
+        pin["report"],
+        dict(
+            check,
+            inventory_sha256=pin["inventory_sha256"],
+            zip_generation=bundle["generation"],
+            zip_bytes=bundle["size_bytes"],
+        ),
+    )
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    conflict = change not in (None, "repacked")
+    assert result["status"] == (
+        evidence.UNVERIFIED if conflict else evidence.DEPENDENCY
+    )
+    assert ("dependency_manifest" in result) is not conflict
+    assert set(result["fleet"]["unverified_scopes"]) == (
+        {"gcs", "mirror"} if conflict else set()
+    )
+    key = next(
+        row
+        for row in result["fleet"]["keys"]
+        if row["key"] == audit["retiring_keys"][0]
+    )
+    assert {(d["scope_id"], d["generation"]) for d in key["dependencies"]} == {
+        ("gcs", "1"),
+        ("gcs", "2"),
+        ("mirror", "9"),
+    }
+    # Changing the membership claim alone must not silently drop the
+    # mirror's field-key dependency or erase known uses on the source.
+    field = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
+    assert field["status"] == result["status"]
+    uses = {d["scope_id"] for d in field["dependencies"]}
+    assert {"s3", "gcs"} <= uses
+    if not conflict:
+        assert ("mirror" in uses) == (change != "repacked")
+
+
 @pytest.mark.parametrize("field", ["inventory", "report"])
 def test_native_gcs_pins_evidence_before_first_scope(
     native_gcs_fleet, tmp_path, monkeypatch, field
@@ -14234,23 +14354,11 @@ def test_gcs_native_zip_inherits_managed_field_keys_without_s3_storage_key(
     native_gcs_fleet, inventories, order
 ):
     plan, reports, _, _ = inventories
-    entry, audit, native, check, prepare, now = native_gcs_fleet
+    entry, audit, _, _, prepare, now = native_gcs_fleet
     if order == "first":
         plan["scopes"].remove(entry)
         plan["scopes"].insert(0, entry)
-    archive = reports["s3"]["copies"][0]
-    archive["managed_tables"][0]["field_wrapping_key_id"] = "previous"
-    archive["required_retiring_keys"] = ["previous"]
-    reports["s3"]["status"] = evidence.DEPENDENCY
-    audit["copies"][0]["name"] = audit["copies"][0]["name"].replace(
-        "manifest.json", "objects/part.afe"
-    )
-    audit["copies"][0]["size_bytes"] = check["native_bytes"] = archive["size_bytes"]
-    native["objects"]["objects/part.afe"] = dict(
-        native["objects"].pop("manifest.json"),
-        sha256=archive["sha256"],
-        size_bytes=archive["size_bytes"],
-    )
+    archive = add_managed_gcs_member(native_gcs_fleet, reports)
     result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
     assert result["status"] == evidence.DEPENDENCY, result["scopes"]
     key = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")

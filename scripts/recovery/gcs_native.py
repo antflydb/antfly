@@ -226,8 +226,19 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
                 inventory["backup_id"],
             )
         )
+        # A mirror can change bucket, object generations and storage keys.
+        # The same ZIP bytes still contain exactly the same paths, lengths
+        # and content. Keep the publication identity separate from the bytes.
+        archive = inventory["zip"]
+        generation = generation_digest(inventory["objects"])
+        scan.envelope_bindings.extend(
+            (
+                (("archive_size", archive["sha256"]), archive["size_bytes"]),
+                (("gcs_native_zip", archive["sha256"]), generation),
+            )
+        )
         if "signed_repository" in pin:
-            signed.append((pin, inventory, report["completed_at"]))
+            signed.append((pin, inventory, report["completed_at"], generation))
         bundles.add(bundle)
         for name, item in inventory["objects"].items():
             checked[prefix + name] = (item, pin["report_sha256"])
@@ -276,14 +287,21 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
                     "size_bytes": item["size_bytes"],
                 }
     stages = {}
-    for pin, inventory, compared_at in signed:
+    for pin, inventory, compared_at, generation in signed:
         repository = pin["signed_repository"]
         key = repository["stage"], repository["stage_sha256"]
         if key not in stages:
             stages[key] = _load(repository, "stage", sources, observations)
         stage = stages[key]
         scan.native_stages.append(
-            (repository, inventory, stage, pin["report_sha256"], compared_at)
+            (
+                repository,
+                inventory,
+                stage,
+                pin["report_sha256"],
+                compared_at,
+                generation,
+            )
         )
     return {
         "backups": len(bundles),
@@ -354,7 +372,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
     signed_members = {}
     by_scope = {}
     batches = {}
-    for pin, inventory, report, receipt, compared_at in scan.native_stages:
+    for pin, inventory, report, receipt, compared_at, generation in scan.native_stages:
         scope = pin["scope_id"]
         if scope not in reports or results[scope]["status"] == unverified:
             raise ValueError("signed repository audit unavailable")
@@ -423,7 +441,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             or objects["manifests/" + digest]["sha256"] != digest
         ):
             raise ValueError("incomplete signed native generation")
-        if staged["generation_sha256"] != generation_digest(objects):
+        if staged["generation_sha256"] != generation:
             raise ValueError(
                 "staged native generation differs from GCS bytes or local audit"
             )
