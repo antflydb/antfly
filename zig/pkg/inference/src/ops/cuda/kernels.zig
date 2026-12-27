@@ -2787,6 +2787,10 @@ pub const KernelModule = struct {
     /// Generated from `tile/attention_unmasked.zig` `flashRows`.
     attention_flash_rows_f16_d64_w4: driver_mod.CUfunction = null,
     attention_flash_rows_f16_d64_w8: driver_mod.CUfunction = null,
+    /// The hand-written head-major row attention (`head_major_attention.cu`).
+    head_major_attention_f32: driver_mod.CUfunction = null,
+    /// The hand-written eight-warp flash rows (`flash_attention_hd64_w8.cu`).
+    flash_attention_unmasked_f16_hd64_w8: driver_mod.CUfunction = null,
     add_bias_gelu_rows_f32: driver_mod.CUfunction = null,
     argmax_last_row_f32: driver_mod.CUfunction = null,
     argmax_rows_f32: driver_mod.CUfunction = null,
@@ -7966,7 +7970,32 @@ pub const KernelModule = struct {
 
     /// Head-major rows of the graph-lowered attention region
     /// (`tile/attention_unmasked.zig` `region_rows`); a null bias is absent.
+    /// Head-major row attention for the route: the hand-written kernel
+    /// (`head_major_attention.cu`). Its generated description
+    /// (`launchGeneratedRegionRows`) is bit-identical but 1.4-1.9% slower.
     pub fn launchRegionRows(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, batch_heads: usize, heads: usize, query_rows: usize, key_rows: usize, head_dim: usize, scale: f32, key_contract_last: bool, bias_strides: [4]usize) driver_mod.Error!void {
+        if (heads == 0 or batch_heads % heads != 0 or key_rows == 0 or key_rows > 1024 or head_dim == 0 or head_dim > 256) return error.InvalidCudaState;
+        const function = self.head_major_attention_f32 orelse return self.launchGeneratedRegionRows(ctx, output, q, k, v, bias, batch_heads, heads, query_rows, key_rows, head_dim, scale, key_contract_last, bias_strides);
+        var out_ptr = output.ptr;
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var bias_ptr = bias.ptr;
+        var rows = try toU32(query_rows);
+        var keys = try toU32(key_rows);
+        var heads32 = try toU32(heads);
+        var dim = try toU32(head_dim);
+        var score_scale = scale;
+        var contract: u32 = @intFromBool(key_contract_last);
+        var strides = [4]u32{ try toU32(bias_strides[0]), try toU32(bias_strides[1]), try toU32(bias_strides[2]), try toU32(bias_strides[3]) };
+        var params = [_]?*anyopaque{ @ptrCast(&out_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&bias_ptr), @ptrCast(&rows), @ptrCast(&keys), @ptrCast(&heads32), @ptrCast(&dim), @ptrCast(&score_scale), @ptrCast(&contract), @ptrCast(&strides[0]), @ptrCast(&strides[1]), @ptrCast(&strides[2]), @ptrCast(&strides[3]) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function, try toU32(batch_heads * query_rows), 1, 1, 128, 1, 1, try toU32(4 * key_rows), ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+    }
+
+    /// The generated region-rows description (`attention_unmasked.region_rows`).
+    pub fn launchGeneratedRegionRows(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, batch_heads: usize, heads: usize, query_rows: usize, key_rows: usize, head_dim: usize, scale: f32, key_contract_last: bool, bias_strides: [4]usize) driver_mod.Error!void {
         if (heads == 0 or batch_heads % heads != 0 or key_rows == 0 or key_rows > 1024 or head_dim == 0 or head_dim > 256) return error.InvalidCudaState;
         var p: tile_attention.Params = .{
             .batch = try toU32(batch_heads / heads),
@@ -9488,11 +9517,23 @@ pub const KernelModule = struct {
         // Eight warps (128 rows a CTA) unless that leaves too few CTAs to fill
         // the device; then four.
         const wide_blocks = try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + 127) / 128);
-        const wide = wide_blocks >= 2 * @as(usize, @intCast(@max(ctx.info.multiprocessor_count, 1))) and heads <= 16 and self.attention_flash_rows_f16_d64_w8 != null;
-        if (wide)
-            try self.launchFlashRows(comptime attention_unmasked.flashRows(8), self.attention_flash_rows_f16_d64_w8, ctx, dst, q, k, v, batch, seq, heads)
-        else
-            try self.launchFlashRows(comptime attention_unmasked.flashRows(4), self.attention_flash_rows_f16_d64_w4, ctx, dst, q, k, v, batch, seq, heads);
+        const wide = wide_blocks >= 2 * @as(usize, @intCast(@max(ctx.info.multiprocessor_count, 1))) and heads <= 16 and self.flash_attention_unmasked_f16_hd64_w8 != null;
+        if (wide) {
+            // The hand-written eight-warp kernel: its generated description
+            // is bit-identical but slower (see flash_attention_hd64_w8.cu).
+            var dst_ptr = dst.ptr;
+            var q_ptr = q.ptr;
+            var k_ptr = k.ptr;
+            var v_ptr = v.ptr;
+            var seq32 = try toU32(seq);
+            var heads32 = try toU32(heads);
+            var scale: f32 = 0.125;
+            var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&seq32), @ptrCast(&heads32), @ptrCast(&scale) };
+            const blocks = try toU32(try checkedTensorElements(try checkedTensorElements(batch, heads), (seq + 127) / 128));
+            try ctx.makeCurrent();
+            try ctx.launchKernel(self.flash_attention_unmasked_f16_hd64_w8.?, blocks, 1, 1, 256, 1, 1, 0, ctx.stream, &params, null);
+            ctx.noteKernelLaunch();
+        } else try self.launchFlashRows(comptime attention_unmasked.flashRows(4), self.attention_flash_rows_f16_d64_w4, ctx, dst, q, k, v, batch, seq, heads);
     }
     pub fn launchLayaPackedGegluF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, src: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
         if (rows == 0 or width == 0) return error.InvalidCudaState;

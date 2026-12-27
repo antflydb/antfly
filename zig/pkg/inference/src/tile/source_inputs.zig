@@ -98,6 +98,8 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/cuda/cross_attention_split.cu",
     "src/tile/families/native/cuda/elementwise_direct.cu",
     "src/tile/families/native/cuda/expert_projection.cu",
+    "src/tile/families/native/cuda/flash_attention_hd64_w8.cu",
+    "src/tile/families/native/cuda/head_major_attention.cu",
     "src/tile/families/native/cuda/kv_storage.cu",
     "src/tile/families/native/cuda/normalization_direct.cu",
     "src/tile/families/native/cuda/projection_direct.cu",

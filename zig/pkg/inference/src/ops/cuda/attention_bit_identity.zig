@@ -773,7 +773,7 @@ test "attention bit identity: exact encoder rows, query tiles and region rows ma
         var params = [_]?*anyopaque{ @ptrCast(&dst), @ptrCast(&qp), @ptrCast(&kp), @ptrCast(&vp), @ptrCast(&bp), @ptrCast(&rows), @ptrCast(&keys), @ptrCast(&heads), @ptrCast(&dim), @ptrCast(&scale), @ptrCast(&last), @ptrCast(&s0), @ptrCast(&s1), @ptrCast(&s2), @ptrCast(&s3) };
         try compute.ctx.makeCurrent();
         try compute.ctx.launchKernel(try frozen.function("antfly_head_major_attention_f32"), @intCast(c.batch_heads * c.queries), 1, 1, 128, 1, 1, @intCast(4 * c.keys), compute.ctx.stream, &params, null);
-        try compute.kernels.launchRegionRows(&compute.ctx, candidate_out, qd, kd, vd, if (c.bias) bd else .{}, c.batch_heads, c.heads, c.queries, c.keys, c.dim, scale, !c.columns, .{ strides[0], strides[1], strides[2], strides[3] });
+        try compute.kernels.launchGeneratedRegionRows(&compute.ctx, candidate_out, qd, kd, vd, if (c.bias) bd else .{}, c.batch_heads, c.heads, c.queries, c.keys, c.dim, scale, !c.columns, .{ strides[0], strides[1], strides[2], strides[3] });
         try compute.ctx.synchronize();
         const reference = try a.alloc(f32, qn);
         defer a.free(reference);
@@ -1021,7 +1021,7 @@ test "attention timing: migrated families against their frozen originals" {
                         var scale: f32 = 0.125;
                         var params = [_]?*anyopaque{ @ptrCast(&o), @ptrCast(&p), @ptrCast(&p), @ptrCast(&p), @ptrCast(&nul), @ptrCast(&rows), @ptrCast(&keys), @ptrCast(&heads), @ptrCast(&dim), @ptrCast(&scale), @ptrCast(&one), @ptrCast(&zero), @ptrCast(&zero), @ptrCast(&zero), @ptrCast(&zero) };
                         try frozenLaunch(&compute, try frozen.function("antfly_head_major_attention_f32"), 24 * 300, 128, 4 * 300, &params);
-                    } else try k.launchRegionRows(ctx, out, buf, buf, buf, .{}, 24, 12, 300, 300, 64, 0.125, true, .{ 0, 0, 0, 0 });
+                    } else try k.launchGeneratedRegionRows(ctx, out, buf, buf, buf, .{}, 24, 12, 300, 300, 64, 0.125, true, .{ 0, 0, 0, 0 });
                 },
                 .score_softmax32, .score_softmax1024 => {
                     const width: usize = if (case == .score_softmax32) 4096 else 2520;

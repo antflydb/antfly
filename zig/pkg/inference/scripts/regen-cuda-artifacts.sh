@@ -328,6 +328,10 @@ required_symbols=(
   antfly_gliner_qkv_rope_f32
   antfly_attention_window_tiles_f16_d64
   antfly_attention_window_tiles_f16_m64_d64
+  antfly_flash_attention_unmasked_f16_hd64_w8
+  antfly_head_major_attention_f32
+  antfly_attention_tiles_bf16_d72_token_major
+  antfly_attention_tiles_bf16_d72_head_major
   antfly_gliner_boundary_attention_f32
   antfly_gliner25_attention_softmax_f32_v2
   antfly_gliner25_attention_pointer_views_f32_v1
@@ -618,12 +622,10 @@ required_symbols=(
 # share one GELU product; no-bias and Q4_K/Q8 epilogues remain reachable.
 retired_symbols=(
   antfly_flash_attention_unmasked_f16_hd64_w4
-  antfly_flash_attention_unmasked_f16_hd64_w8
   antfly_attention_f32_bert_prefill_s256_hd64
   antfly_attention_f32_bert_prefill_s256_hd64_q8
   antfly_attention_f32_bert_prefill_s256_hd64_q16
   antfly_attention_f32_bert_prefill_s256_hd64_mma
-  antfly_head_major_attention_f32
   antfly_attention_f32
   antfly_attention_f32_block
   antfly_laya_local_attention_f32
