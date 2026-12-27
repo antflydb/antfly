@@ -5952,21 +5952,37 @@ pub const ApiHttpClient = struct {
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
 
+        // A socket timeout alone lets the participant begin new work
+        // after its caller has already started recovery. Carry the time
+        // left as a duration, never a foreign monotonic timestamp.
+        const resolving = std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix);
+        const completion = resolving or std.mem.eql(u8, suffix_name, routes.Routes.txn_acknowledge_suffix) or
+            std.mem.eql(u8, suffix_name, routes.Routes.txn_acknowledge_many_suffix);
+        const limits = @import("antfly_public_limits").Execution;
+        var digits: [16]u8 = undefined;
+        var headers: [1]http_common.RequestHeader = undefined;
+        const bounded = completion and timeout_ms != null;
+        if (bounded) {
+            if (timeout_ms.? == 0) return error.DeadlineExceeded;
+            headers[0] = .{ .name = limits.timeout_header, .value = try std.fmt.bufPrint(&digits, "{d}", .{@min(timeout_ms.?, limits.max_timeout_ms)}) };
+        }
         var resp = try self.executeRequest(.{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .body = body,
+            .headers = if (bounded) &headers else &.{},
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
-        const resolving = std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix);
-        if (unsupported_route or resolving) if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
-            if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
-        };
-        // A gateway timeout alone says nothing about participant state.
-        if (resolving) {
+        if (completion) {
+            // An uncertain dispatch takes precedence over a timeout or
+            // capability miss. Never retry it through the single-ACK fallback.
+            if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
+                if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
+            }
+            // A gateway timeout alone says nothing about participant state.
             if (resp.status == 504 and std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
             if (resp.status == 408 and std.mem.eql(u8, resp.body, "request canceled")) return error.Canceled;
             if (resp.status == 503 and std.mem.eql(u8, resp.body, "storage read temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
@@ -9335,11 +9351,12 @@ fn consumerTests() type {
         }
 
         test "api http client transports txn resolve cancellation and visibility reason" {
-            const ResolveExecutor = struct {
+            const CompletionExecutor = struct {
                 body: []const u8,
                 status: u16 = 202,
                 unknown: bool = false,
                 expected_timeout_ms: ?u32 = null,
+                expected_suffix: []const u8 = routes.Routes.txn_resolve_suffix,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
@@ -9347,8 +9364,14 @@ fn consumerTests() type {
 
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    try std.testing.expect(req.cancellation != null);
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, self.expected_suffix));
+                    try std.testing.expectEqual(std.mem.eql(u8, self.expected_suffix, routes.Routes.txn_resolve_suffix), req.cancellation != null);
                     try std.testing.expectEqual(self.expected_timeout_ms, req.timeout_ms);
+                    const remaining = req.header(@import("antfly_public_limits").Execution.timeout_header);
+                    if (self.expected_timeout_ms) |ms| {
+                        const cap = @import("antfly_public_limits").Execution.max_timeout_ms;
+                        try std.testing.expectEqual(@min(ms, cap), try std.fmt.parseUnsigned(u32, remaining orelse return error.TestUnexpectedResult, 10));
+                    } else try std.testing.expect(remaining == null);
                     if (self.unknown) return @import("http_route_helpers.zig").textResponseWithHeaders(alloc, self.status, self.body, &.{
                         .{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_unknown_v1 },
                     });
@@ -9356,7 +9379,7 @@ fn consumerTests() type {
                 }
             };
 
-            var executor = ResolveExecutor{ .body = "committed_visibility_pending" };
+            var executor = CompletionExecutor{ .body = "committed_visibility_pending" };
             var client = ApiHttpClient.init(std.testing.allocator, executor.executor());
             var cancellation = http_common.RequestCancellation{};
             try std.testing.expectError(
@@ -9368,21 +9391,54 @@ fn consumerTests() type {
                 error.EnrichmentWorkerFailed,
                 client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation),
             );
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 0, &cancellation));
             executor.expected_timeout_ms = 137;
             try std.testing.expectError(
                 error.EnrichmentWorkerFailed,
                 client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 137, &cancellation),
             );
-            inline for (.{
-                .{ 504, "request deadline exceeded", false, error.DeadlineExceeded },
-                .{ 504, "transaction outcome unknown", true, error.RaftBatchWriteOutcomeUnknown },
-                .{ 504, "gateway timeout", false, error.UnexpectedHttpStatus },
-                .{ 408, "request canceled", false, error.Canceled },
-                .{ 503, "storage read temporarily unavailable", false, error.StorageReadTemporarilyUnavailable },
+            const uri = "http://127.0.0.1:1";
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", 0));
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", 0));
+            for ([_]struct { status: u16, body: []const u8, unknown: bool = false, failure: anyerror }{
+                .{ .status = 504, .body = "request deadline exceeded", .failure = error.DeadlineExceeded },
+                .{ .status = 504, .body = "transaction outcome unknown", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 409, .body = "write outcome unknown", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 404, .body = "not found", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 504, .body = "gateway timeout", .failure = error.UnexpectedHttpStatus },
+                .{ .status = 408, .body = "request canceled", .failure = error.Canceled },
+                .{ .status = 503, .body = "storage read temporarily unavailable", .failure = error.StorageReadTemporarilyUnavailable },
+                .{ .status = 503, .body = "group leader unavailable", .failure = error.GroupLeaderUnavailable },
+                .{ .status = 409, .body = "decision conflict", .failure = error.DecisionConflict },
+                .{ .status = 405, .body = "method not allowed", .failure = error.UnsupportedOperation },
+                .{ .status = 500, .body = "internal server error", .failure = error.UnexpectedHttpStatus },
+                .{ .status = 202, .body = "pending", .failure = error.UnexpectedHttpStatus },
             }) |case| {
-                executor = .{ .status = case[0], .body = case[1], .unknown = case[2] };
-                try std.testing.expectError(case[3], client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation));
+                executor = .{ .status = case.status, .body = case.body, .unknown = case.unknown };
+                try std.testing.expectError(case.failure, client.fetchGroupTxnResolveWithControl(uri, 7, "docs", "{}", &cancellation));
+                executor.expected_timeout_ms = 137;
+                executor.expected_suffix = routes.Routes.txn_acknowledge_suffix;
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", 137));
+                executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", 137));
             }
+
+            // Only the newer batched route treats a bare 404 as a
+            // missing peer capability. An ordinary ACK names a missing group.
+            executor = .{ .status = 404, .body = "not found", .expected_suffix = routes.Routes.txn_acknowledge_suffix };
+            try std.testing.expectError(error.UnknownGroup, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}"));
+            executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+            try std.testing.expectError(error.UnsupportedOperation, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}"));
+
+            // Keep the caller's transport timeout even when the server
+            // clamps its application budget to the largest supported value.
+            const long = std.math.maxInt(u32);
+            executor = .{ .status = 200, .body = "{}", .expected_suffix = routes.Routes.txn_acknowledge_suffix, .expected_timeout_ms = long };
+            var single = try client.fetchGroupTxnAcknowledgeWithTimeout(uri, 7, "docs", "{}", long);
+            defer single.deinit(std.testing.allocator);
+            executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+            var many = try client.fetchGroupTxnAcknowledgeManyWithTimeout(uri, 7, "docs", "{}", long);
+            defer many.deinit(std.testing.allocator);
         }
 
         test "api http client preserves transaction size admission failures" {

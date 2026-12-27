@@ -736,6 +736,19 @@ pub const Cleanup = struct {
         return self.at(time.monotonicNs());
     }
 
+    /// Read-only forks are self-expiring. Repeated aliases can own many
+    /// more cursors than fences. Do not extend the deadline by 1 ms per fork.
+    pub fn nextLease(self: *@This()) ?u32 {
+        const now = time.monotonicNs();
+        if (self.deadline_ns) |end| {
+            if (end -| now < std.time.ns_per_ms) {
+                self.remaining -= 1;
+                return null;
+            }
+        }
+        return self.at(now);
+    }
+
     fn at(self: *@This(), now: u64) u32 {
         if (self.deadline_ns == null) self.deadline_ns = now +| 512 * std.time.ns_per_ms;
         const available = (self.deadline_ns.? -| now) / std.time.ns_per_ms;

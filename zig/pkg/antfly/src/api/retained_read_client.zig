@@ -74,6 +74,7 @@ pub const Client = struct {
     // A failed transport permanently invalidates the shared capability.
     poisoned: std.atomic.Value(bool) = .init(false),
     cleanup_timeout_ms: u32 = 100,
+    cleanup_next: ?*Client = null,
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
@@ -416,9 +417,20 @@ pub const Client = struct {
         }
     };
 
+    const fence_vtable: reads.StatementReadFence.VTable = .{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_snapshot_with_graphs = captureSnapshotWithGraphs, .capture_graph = captureGraph, .release = close };
+
+    fn localFence(ptr: *anyopaque) reads.StatementReadFence {
+        return .{ .graph_finalizes_validation = true, .ptr = ptr, .vtable = &fence_vtable };
+    }
+
+    fn remoteFence(fence: reads.StatementReadFence) ?*Client {
+        if (fence.vtable != &fence_vtable or fence.boundary_dispatch != localFence(fence.ptr).boundary_dispatch)
+            return null;
+        return @ptrCast(@alignCast(fence.ptr));
+    }
+
     pub fn fenceCleanupTimeout(fence: reads.StatementReadFence) *u32 {
-        std.debug.assert(fence.vtable.validate == &Client.validate);
-        const client: *Client = @ptrCast(@alignCast(fence.ptr));
+        const client = remoteFence(fence) orelse unreachable;
         return &client.cleanup_timeout_ms;
     }
 
@@ -482,7 +494,7 @@ pub const Client = struct {
             return null;
         }
         self.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-        return .{ .graph_finalizes_validation = true, .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_snapshot_with_graphs = captureSnapshotWithGraphs, .capture_graph = captureGraph, .release = close } };
+        return localFence(self);
     }
     // Bound even a lost cursor open by the remaining scan budget. Only
     // reusable snapshot retention is independent of its creating request.
@@ -775,15 +787,34 @@ pub const Client = struct {
     /// ended. Drain local readers before any transport, even for a partial
     /// last relation. All child clients share one cleanup deadline.
     pub const SnapshotCleanup = struct {
-        pub const max_owners = 256;
-        remote: [max_owners]*Client = undefined,
+        const Set = @import("../storage/relational_read_set.zig").Set;
+        pub const max_owners = Set.max_owners;
+        // Link the clients after the last borrow. Unwind cannot allocate,
+        // even for multiple cursors per owner across several relations.
+        head: ?*Client = null,
+        fence_head: ?*Client = null,
         count: usize = 0,
+
+        fn enqueue(self: *@This(), client: *Client) void {
+            client.cleanup_next = self.head;
+            self.head = client;
+            self.count += 1;
+        }
+
+        pub fn combine(alloc: std.mem.Allocator, views: []const reads.RelationalReadView, primary_order: bool) !reads.RelationalReadView {
+            return Set.createWithCleanup(@This(), alloc, views, primary_order);
+        }
+
+        pub fn releaseViews(views: []const reads.RelationalReadView) void {
+            var cleanup = @This(){};
+            cleanup.collectViews(views);
+            cleanup.finish();
+        }
 
         pub fn collect(self: *@This(), snapshots: []const RetainedSnapshot) void {
             for (snapshots) |snapshot| {
                 if (remoteSnapshot(snapshot)) |client| {
-                    self.remote[self.count] = client;
-                    self.count += 1;
+                    self.enqueue(client);
                 } else snapshot.deinit();
             }
         }
@@ -792,18 +823,44 @@ pub const Client = struct {
         // Never reinterpret a cursor from another ABI implementation.
         pub fn collectViews(self: *@This(), views: []const reads.RelationalReadView) void {
             for (views) |view| {
+                if (Set.collectIfOwned(view, self)) continue;
                 const local = reads.RelationalReadView{ .ptr = view.ptr, .vtable = &cursor_vtable };
                 if (view.vtable == local.vtable and view.boundary_dispatch == local.boundary_dispatch) {
-                    self.remote[self.count] = @ptrCast(@alignCast(view.ptr));
-                    self.count += 1;
+                    self.enqueue(@ptrCast(@alignCast(view.ptr)));
                 } else view.deinit();
             }
         }
 
+        pub fn collectFences(self: *@This(), fences: []const reads.StatementReadFence) void {
+            for (fences) |fence| {
+                if (remoteFence(fence)) |client| {
+                    client.cleanup_next = self.fence_head;
+                    self.fence_head = client;
+                    self.count += 1;
+                } else fence.deinit();
+            }
+        }
+
         pub fn finish(self: *@This()) void {
-            var budget = @import("search_cohort.zig").Cleanup{ .remaining = self.count };
-            for (self.remote[0..self.count]) |client| {
+            self.finishUntil(null);
+        }
+
+        fn finishUntil(self: *@This(), deadline_ns: ?u64) void {
+            var budget = @import("search_cohort.zig").Cleanup{ .remaining = self.count, .deadline_ns = deadline_ns };
+            // A fence can stop apply. Give each one a chance before spending
+            // any remaining allowance on immutable cursor and snapshot leases.
+            while (self.fence_head) |client| {
+                self.fence_head = client.cleanup_next;
                 client.cleanup_timeout_ms = budget.next();
+                Client.close(client);
+            }
+            while (self.head) |client| {
+                self.head = client.cleanup_next;
+                client.cleanup_timeout_ms = budget.nextLease() orelse {
+                    // The owner bounds every lease even if close is lost.
+                    client.destroy();
+                    continue;
+                };
                 Client.close(client);
             }
             self.count = 0;
@@ -1101,6 +1158,7 @@ fn consumerTests() type {
             const Fixture = struct {
                 local: usize = 0,
                 remote: usize = 0,
+                expected_fences: usize = 0,
                 first_timeout: ?u32 = null,
                 bad_order: bool = false,
 
@@ -1112,6 +1170,7 @@ fn consumerTests() type {
                 fn execute(raw: *anyopaque, _: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     if (self.local != 2 or request.cancellation != null) self.bad_order = true;
+                    if (std.mem.startsWith(u8, request.uri, "http://fence/") != (self.remote < self.expected_fences)) self.bad_order = true;
                     if (self.remote == 0) self.first_timeout = request.timeout_ms;
                     self.remote += 1;
                     return error.ConnectionResetByPeer;
@@ -1154,6 +1213,65 @@ fn consumerTests() type {
             try std.testing.expectEqual(2, fixture.local);
             try std.testing.expectEqual(128, fixture.remote);
             try std.testing.expectEqual(@as(?u32, 4), fixture.first_timeout);
+
+            // A successful open transfers its cursor handles into a merge.
+            // Closing either the transfer alone or the containing statement
+            // must not restart the timeout for each remote cursor.
+            for ([_]bool{ false, true }) |one_relation| {
+                fixture = .{};
+                var merged: [2]reads.RelationalReadView = undefined;
+                for (&merged) |*relation| {
+                    var children: [65]reads.RelationalReadView = undefined;
+                    for (children[0..64]) |*child| {
+                        const client = try Client.create(a, executor, "http://peer", "rows", route, 5, 0);
+                        client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                        child.* = .{ .ptr = client, .vtable = &Client.cursor_vtable };
+                    }
+                    children[64] = .{ .ptr = &fixture, .vtable = &.{ .next = undefined, .close = Fixture.release } };
+                    relation.* = try Client.SnapshotCleanup.combine(a, &children, true);
+                }
+                if (one_relation) {
+                    const complete = try Client.SnapshotCleanup.combine(a, &merged, true);
+                    complete.deinit();
+                } else {
+                    Client.SnapshotCleanup.releaseViews(&merged);
+                }
+                try std.testing.expect(!fixture.bad_order);
+                try std.testing.expectEqual(2, fixture.local);
+                try std.testing.expectEqual(128, fixture.remote);
+                try std.testing.expectEqual(@as(?u32, 4), fixture.first_timeout);
+            }
+
+            // A later alias failed after opening a prefix. Mirror the unwind
+            // order: prefix, shared fences, completed relation. Expiry still
+            // attempts both fences but must add no per-cursor wire delay.
+            for ([_]bool{ false, true }) |expired| {
+                fixture = .{ .expected_fences = 2 };
+                var views: [7]reads.RelationalReadView = undefined;
+                for (views[0..6]) |*view| {
+                    const client = try Client.create(a, executor, "http://peer", "rows", route, 5, 0);
+                    client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                    view.* = .{ .ptr = client, .vtable = &Client.cursor_vtable };
+                }
+                views[6] = .{ .ptr = &fixture, .vtable = &.{ .next = undefined, .close = Fixture.release } };
+                const completed = try Client.SnapshotCleanup.combine(a, views[4..], true);
+                cleanup.collectViews(views[0..4]);
+                for (0..2) |_| {
+                    const client = try Client.create(a, executor, "http://fence", "rows", route, 5, 0);
+                    client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                    cleanup.collectFences(&.{Client.localFence(client)});
+                }
+                // Sharing one callback does not confer ownership of the ABI.
+                cleanup.collectFences(&.{.{ .ptr = &fixture, .vtable = &.{ .validate = Client.validate, .open = undefined, .release = Fixture.release } }});
+                cleanup.collectViews(&.{completed});
+                try std.testing.expectEqual(2, fixture.local);
+                try std.testing.expectEqual(0, fixture.remote);
+                cleanup.finishUntil(if (expired) 0 else null);
+                cleanup.finish();
+                try std.testing.expect(!fixture.bad_order);
+                try std.testing.expectEqual(@as(usize, if (expired) 2 else 8), fixture.remote);
+                try std.testing.expectEqual(@as(?u32, if (expired) 1 else 64), fixture.first_timeout);
+            }
         }
 
         test "retained read client renews the exact snapshot and fails closed on lost acknowledgement" {

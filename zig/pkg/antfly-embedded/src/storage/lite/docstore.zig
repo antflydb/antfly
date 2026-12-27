@@ -2082,6 +2082,101 @@ test "lite reclamation creation checks disk before replacing an artifact" {
     try std.testing.expectError(error.FileNotFound, native.NativeFile.openWithIo(a, std.testing.io, path, .{}));
 }
 
+test "lite reclamation unwinds generation pins after failed reader registration" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "reader-admission-failure.aflite");
+    defer a.free(path);
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var coordinator = native.ReaderCoordinator.init(failing.allocator(), io);
+    defer coordinator.deinit();
+    var store = try Store.createWithOptions(a, path, .{ .io = io, .no_sync = true, .use_redo_log = true, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    store.file.reader_coordinator = &coordinator;
+    try store.file.putDocument("doc", "value");
+    var warm = try store.beginRead();
+    warm.abort();
+    const generation = store.read_generation.?;
+    const inode = generation.file.inode_lock_ref.load(.acquire).?;
+    const overlay = generation.file.redo.?.shared;
+    const region = (try generation.file.regionForInode()).?;
+    for (0..3) |_| {
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, store.beginRead());
+        try std.testing.expectEqual(@as(usize, 0), generation.references);
+        try std.testing.expectEqual(@as(usize, 0), generation.kernel_readers);
+        try std.testing.expectEqual(@as(?u64, null), overlay.minimumPin(io));
+        try std.testing.expectEqual(@as(?u64, null), inode_lock.minimumReaderSequence(inode, io));
+        try std.testing.expectEqual(@as(?u64, null), inode_lock.minimumMetadataReaderSequence(inode, io));
+        try std.testing.expectEqual(@as(?u64, null), region.minimumPinnedSequence());
+        failing.fail_index = std.math.maxInt(usize);
+        var retry = try store.beginRead();
+        defer retry.abort();
+        try std.testing.expectEqualStrings("value", try retry.get("doc"));
+        try std.testing.expect(overlay.minimumPin(io) != null);
+        try std.testing.expect(inode_lock.minimumReaderSequence(inode, io) != null);
+    }
+}
+
+test "lite reclamation keeps a retired descriptor alive through simultaneous reader cleanup" {
+    const Hook = struct {
+        sibling: *Txn,
+        manager: *resource_manager_mod.ResourceManager,
+        sibling_closed: bool = false,
+        observed: u64 = 0,
+
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            // Reproduce the last two releases overlapping without a timer.
+            // If the first reader already dropped its reference, record a
+            // failure without letting the sibling destroy a live descriptor.
+            if (self.sibling.read_generation.?.references != 2) return;
+            self.sibling.abort();
+            self.sibling_closed = true;
+            self.observed = self.manager.statement_retained_file_bytes.load(.acquire);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "reader-release-overlap.aflite");
+    defer a.free(path);
+    var manager = resource_manager_mod.ResourceManager.init(.{ .statement_retained_file_limit_bytes = 1 });
+    defer manager.deinit(a);
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .resource_manager = &manager, .no_sync = true, .use_redo_log = true, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    var write = try store.beginWrite();
+    try write.put("doc", "old");
+    try write.commit();
+    var first = try store.beginRead();
+    var first_open = true;
+    defer if (first_open) first.abort();
+    var sibling = try store.beginRead();
+    var hook = Hook{ .sibling = &sibling, .manager = &manager };
+    defer if (!hook.sibling_closed) sibling.abort();
+    write = try store.beginWrite();
+    try write.put("doc", "new");
+    try write.commit();
+    _ = try store.vacuum();
+    const size = manager.statement_retained_file_bytes.load(.acquire);
+    try std.testing.expect(size != 0);
+    try std.testing.expectEqualStrings("old", try first.get("doc"));
+    try std.testing.expectEqualStrings("old", try sibling.get("doc"));
+    first.read_pin.?.before_unpin = .{ .ptr = &hook, .run = Hook.run };
+    first.abort();
+    first_open = false;
+    try std.testing.expect(hook.sibling_closed);
+    try std.testing.expectEqual(size, hook.observed);
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), (try store.reclamationStatus()).retired_generations);
+    var fresh = try store.beginRead();
+    defer fresh.abort();
+    try std.testing.expectEqualStrings("new", try fresh.get("doc"));
+}
+
 test "lite reclamation counts growth once through overlapping pins and replacement" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3316,6 +3411,11 @@ const ReadPin = struct {
     sequence: u64,
     pinned_at: std.Io.Timestamp,
     kernel_reader: bool = false,
+    inode_entry: ?*inode_lock.Entry = null,
+    before_unpin: if (@import("builtin").is_test) ?struct {
+        ptr: *anyopaque,
+        run: *const fn (*anyopaque) void,
+    } else void = if (@import("builtin").is_test) null else {},
     previous: ?*ReadPin = null,
     next: ?*ReadPin = null,
 };
@@ -4636,26 +4736,15 @@ pub const Store = struct {
     // Called with read_mutex held. Pins are ordered by published sequence.
     fn pinInitializedReadGeneration(self: *Store, pin: *ReadPin) !*ReadGeneration {
         const generation = self.read_generation.?;
-        // §9.6a: register this pin's own fixed snapshot sequence with the
-        // shared redo overlay *before* any of this function's own state
-        // mutations below, so a failure here (allocation only -- `pin`
-        // itself never fails otherwise) leaves nothing to unwind. This is
-        // the in-process half of `minimumPinnedSequence`, scoped to the
-        // overlay specifically (see `SharedRedoOverlay.pin`'s own doc
-        // comment for why this is a separate, narrower tracker rather than
-        // the existing cross-process mechanism): without it, `reclaim`
-        // could drop a version this generation's own readers still need.
-        if (generation.file.redo) |*redo| try redo.shared.pin(std.heap.page_allocator, self.file.runtime(), pin.sequence);
-        // Reader-pin registry (inode_lock.Entry.reader_pins): registers
-        // this same fixed sequence as a general page-reuse pin, not just
-        // a redo-overlay one -- in-process only, so it protects this
-        // generation against *this* process's own later reclaim
-        // regardless of whether the region fence below is also taken.
-        // Registered on the same inode-keyed `Entry` `generation.file`/
-        // `self.file` both resolve to.
-        if (generation.file.inode_lock_ref.load(.acquire)) |entry| {
-            try inode_lock.pinReader(entry, self.file.runtime(), .{ .data = pin.sequence, .metadata = pin.sequence });
-        }
+        // Keep admission reversible until every required fence is in
+        // place. A failed registration removes just this attempt's pins.
+        const io = self.file.runtime();
+        if (generation.file.redo) |*redo| try redo.shared.pin(std.heap.page_allocator, io, pin.sequence);
+        errdefer if (generation.file.redo) |*redo| redo.shared.unpin(io, pin.sequence);
+        const inode = generation.file.inode_lock_ref.load(.acquire);
+        const mark = inode_lock.ReaderPin{ .data = pin.sequence, .metadata = pin.sequence };
+        if (inode) |entry| try inode_lock.pinReader(entry, io, mark);
+        errdefer if (inode) |entry| inode_lock.unpinReader(entry, io, mark);
         // perf/lwa-xproc-pagekind: the in-process pin above is invisible
         // to a *different* OS process's own reclaim frontier
         // (`shared_lock_region.Region.minimumPinnedSequence`), which only
@@ -4695,6 +4784,7 @@ pub const Store = struct {
             generation.kernel_readers += 1;
         }
         if (generation.references == 0) generation.pinned_at = pin.pinned_at;
+        pin.inode_entry = inode;
         generation.references += 1;
         pin.page_count = generation.checkpoint.page_count;
         pin.previous = generation.last_pin;
@@ -4746,6 +4836,13 @@ pub const Store = struct {
 
     fn releaseReadGeneration(self: *Store, generation: *ReadGeneration, pin: *ReadPin) void {
         const io = self.file.runtime();
+        // Keep this reference until the last use of the generation's
+        // descriptor. A sibling can finish closing the retired inode as
+        // soon as we unlink. Redo reclamation stays outside read_mutex.
+        if (@import("builtin").is_test) if (pin.before_unpin) |hook| hook.run(hook.ptr);
+        if (pin.inode_entry) |entry| inode_lock.unpinReader(entry, io, .{ .data = pin.sequence, .metadata = pin.sequence });
+        if (generation.file.redo) |*redo| redo.shared.unpinAndReclaimIfNeeded(std.heap.page_allocator, io, pin.sequence);
+
         self.read_mutex.lockUncancelable(io);
         std.debug.assert(generation.references > 0);
         if (pin.previous) |previous| previous.next = pin.next else generation.first_pin = pin.next;
@@ -4764,23 +4861,6 @@ pub const Store = struct {
         if (!generation.retired) self.reader_frontier.store(if (generation.first_pin) |first| first.sequence else std.math.maxInt(u64), .release);
         const reclaim = generation.references == 0 and generation.retired;
         self.read_mutex.unlock(io);
-        // §9.6a: mirror image of `pinInitializedReadGeneration`'s own
-        // `pin` call -- releases this pin's hold on the shared overlay,
-        // then opportunistically reclaims whatever that newly-advanced
-        // floor now permits. perf/lwa-write-overhead: `reclaim`'s own
-        // per-root, per-key walk only has anything to do when this exact
-        // release moves the floor (`unpinAndReclaimIfNeeded`'s own doc
-        // comment); unconditionally running it on every release -- the
-        // common case being a short-lived probe pinned at the current,
-        // already-durable sequence, which can never be the thing holding
-        // the floor down -- was a per-abort cost with nothing to show for
-        // it on the single-writer hot path.
-        if (generation.file.redo) |*redo| {
-            redo.shared.unpinAndReclaimIfNeeded(std.heap.page_allocator, io, pin.sequence);
-        }
-        if (generation.file.inode_lock_ref.load(.acquire)) |entry| {
-            inode_lock.unpinReader(entry, io, .{ .data = pin.sequence, .metadata = pin.sequence });
-        }
         self.readMetadataAllocator().destroy(pin);
         if (reclaim) {
             // Only the last releaser owns this unreachable generation. Preserve

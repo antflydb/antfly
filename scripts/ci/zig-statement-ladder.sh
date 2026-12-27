@@ -22,24 +22,39 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-placement-planner-test antfly-statement-frontier-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(storage-vopr-runtime-test antfly-server-db-test quepaxa-shard-http-test source-vector-contract-test statement-admission-test lsm-backend-test antfly-producer-maintenance-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+    targets+=(storage-vopr-runtime-test antfly-server-db-test quepaxa-shard-http-test source-vector-contract-test statement-admission-test lite-reclamation-test lsm-backend-test antfly-producer-maintenance-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission")
     release_checks+=(
         "external vector compatibility declaration pins complete scoped membership before ranking"
         "published text query pins standalone multiple vector lists on Lite"
         "published text query pins standalone multiple vector lists on LSM"
-        "statement repair publishes a replica local temporal generation"
-        "statement repair certifies an empty managed temporal generation"
-        "statement repair drops obsolete temporal recipes"
+        "lite reclamation unwinds generation pins after failed reader registration"
+        "lite reclamation keeps a retired descriptor alive through simultaneous reader cleanup"
+        "lsm physical usage charges a rebuilt SST until the oldest reader exits"
+        "lsm physical usage retires one file per owner independently of checkpoint pins"
+        "lsm physical usage capture unwinds allocation failures"
+        "statement repair publishes a replica local temporal generation after reopening"
+        "statement repair corrects paused temporal deletes and replacements on the pinned generation"
+        "statement repair applies identity and authority checks to a filtered replayed temporal index"
+        "time series projected batches share nested fields without array fanout"
+        "time series projected batches preserve scoped exact predicates and hourly bins across scratch resets"
+        "time series projected batches decline unsupported paths and scalar roots before counting"
+        "time series projected numeric metrics preserve exact row order on partial projection fallback"
+        "time series projected numeric array declines before materializing a large DOM"
+        "statement repair rejects incomplete temporal live coverage and older identity generations"
+        "statement repair scans a named temporal replacement without reopening its pinned primary"
+        "statement repair only admits named primary text fallback for unrestricted compatible reads"
+        "statement repair certifies an empty managed temporal generation and recovers interrupted admission"
+        "statement repair drops obsolete temporal recipes before reloading a newer schema"
         "db query capture per-index distances gate votes and grouped evidence before fusion"
-        "cold algebraic schema reconciliation shares unchanged catalog"
+        "cold algebraic schema reconciliation shares unchanged catalog and fences changes"
         "statement repair rejects mixed or unbound replica temporal recipes"
         "external vector compatibility declaration refuses index roles in stored row fallback"
         "maintenance registration signal is independent of coordinator and survives a running pass"
@@ -69,6 +84,19 @@ fi
 mkdir -p .zig-cache
 reports=$(mktemp -d "$PWD/.zig-cache/statement-ladder.XXXXXXXX")
 echo "Statement qualification reports in $reports"
+require_test_passed() {
+    local log=$1 required=$2
+    # The test runner prints warnings between the header and the result.
+    if ! awk -v required="$required" '
+        /^[0-9]+\/[0-9]+ / { selected = index($0, required "...") > 0 }
+        selected && ($0 == "OK" || /\.\.\.OK$/) { passed = 1 }
+        selected && /^(FAIL|SKIP)/ { selected = 0 }
+        END { exit !passed }
+    ' "$log"; then
+        echo "Missing passing regression in $log: $required" >&2
+        exit 1
+    fi
+}
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
 if [[ "$stage" == release ]]; then
@@ -76,8 +104,20 @@ if [[ "$stage" == release ]]; then
     zig build lib-raft-test antfly-raft-snapshot-publication-test \
         -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
+    for required in \
+        "multi raft retryable async apply acknowledges only completed groups" \
+        "multi raft completed append keeps heartbeats live while apply admission is blocked" \
+        "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds"; do
+        require_test_passed "$reports/recovery.log" "$required"
+    done
     zig build lib-httpx-test -Dtest-filter=server -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/listeners.log"
 fi
+# Only stages that deliberately stop a worker or withhold delivery need
+# fault hooks. The shorter stages exercise the ordinary traced build.
+test_faults=false
+case "$stage" in
+    isolation|recovery|topology|release) test_faults=true ;;
+esac
 zig build "${targets[@]}" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="protocol preflight" \
@@ -91,7 +131,8 @@ zig build "${targets[@]}" \
     -Dtest-filter="lsm backend sealed idle window" \
     -Dtest-filter="lsm backend recovery replay flushes incrementally" \
     -Dtest-filter="lsm backend ordered late publication" \
-    -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+    -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstatement-test-faults="$test_faults" \
+    -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
@@ -103,6 +144,7 @@ for required in \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
+    "participant resolution separates admission from ambiguous delivery across the owner deadline" \
     "participant resolution separates admission from ambiguous delivery" \
     "api http client transports txn resolve cancellation and visibility reason" \
     "internal transaction HTTP responses prove not-proposed only before decision" \
@@ -115,6 +157,18 @@ for required in \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
+    "retained read client search cohort intersects native primary pins after coordinator loss" \
+    "retained read client search cohort binds the first projection wait to the terminal owner" \
+    "graph admission reserves SQL cursor cleanup storage before opening an owner" \
+    "relational statement retries unavailable capture and releases fences before pages or deadline" \
+    "retained read client search cohort retires local snapshot forks before a shared remote cleanup" \
+    "retained read client search cohort cancels only the unacknowledged snapshot fork" \
+    "retained read client search cohort isolates lost graph and cursor acknowledgements" \
+    "retained read owner cancellation and expiry during capture or fork release unfinished resources" \
+    "statement recovery starts only on a marked eligible CREATE" \
+    "statement recovery follows the durable queue without catalog discovery" \
+    "statement recovery cursor carries only the physical queue key across the projection wire" \
+    "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
@@ -151,22 +205,16 @@ for required in \
     "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
+    "QuePaxa scheduled followers share bounded executor capacity across shards" \
+    "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" \
     "QuePaxa routed rows survive a linked owner restart" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
+    "QuePaxa two mounted groups isolate a withheld storage completion" \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
     "statement decision protocol preflight reuses votes only across same-owner progress"; do
-    # The test runner prints warnings between the header and the result.
-    if ! awk -v required="$required" '
-        /^[0-9]+\/[0-9]+ / { selected = index($0, required "...") > 0 }
-        selected && ($0 == "OK" || /\.\.\.OK$/) { passed = 1 }
-        selected && /^(FAIL|SKIP)/ { selected = 0 }
-        END { exit !passed }
-    ' "$reports/component.log"; then
-        echo "Missing passing component regression: $required" >&2
-        exit 1
-    fi
+    require_test_passed "$reports/component.log" "$required"
 done
 [[ "$stage" != component ]] || exit 0
 

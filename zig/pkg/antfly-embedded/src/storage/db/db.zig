@@ -66703,7 +66703,10 @@ pub const DB = struct {
                 if (statement.scope_bound or statement.scope != null or statement.graph_authority != null)
                     return std.json.Stringify.valueAlloc(a, decline, .{});
                 const unfiltered = statement.constraints.len == 0;
-                if (unfiltered or (reader.needs_visibility and projection.delta_after != null)) {
+                // Filtering a materialized time range does not filter identity
+                // generations. Prove coverage for both replayed and corrected
+                // rows before computing a partial, even without a hit total.
+                if (unfiltered or reader.needs_visibility) {
                     const total = try range_cardinality.loadOrProveEmptyFromTxn(&reader.txn) orelse
                         return std.json.Stringify.valueAlloc(a, decline, .{});
                     if (reader.needs_visibility and !temporalPrimaryVisible(try doc_identity.readVisibilitySummaryTxn(&reader.txn), reader.generation, total))
@@ -147622,6 +147625,56 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     try T.expectMaterialized(&before_replay);
     try T.expectExact(&before_replay);
     try T.expectMaterialized(&after_replay);
+}
+
+test "statement repair applies identity and authority checks to a filtered replayed temporal index" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-filtered");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(T.cfg);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "drop", .value = T.late },
+        .{ .key = "move", .value = T.early },
+        .{ .key = "other", .value = T.early },
+    }, .sync_level = .full_index });
+    try db.batch(.{ .writes = &.{.{ .key = "move", .value = T.late }}, .deletes = &.{"drop"}, .sync_level = .full_index });
+
+    var req = T.request;
+    req.filter_query_json =
+        \\{"date_range":{"field":"ts","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+    ;
+    var scoped = req;
+    scoped.authorization_filter_query_json = "{\"term\":{\"owner\":\"me\"}}";
+    var arena = std.heap.ArenaAllocator.init(T.a);
+    defer arena.deinit();
+    try std.testing.expect(try T.wire.temporalStatementConstraints(arena.allocator(), scoped) == null);
+    scoped.authorization_filter_query_json = "";
+    scoped.document_authority_mode = .candidates;
+    scoped.document_authority_group = 7;
+    try std.testing.expect(try T.wire.temporalStatementConstraints(arena.allocator(), scoped) == null);
+
+    var pin = try T.capture(&db, req);
+    defer pin.deinit();
+    try std.testing.expect(pin.reader.needs_visibility);
+    try std.testing.expect(pin.temporal.?.delta_after == null);
+    try std.testing.expect(pin.constraints.len > 0);
+    const encoded = try pin.temporalReduce(T.a, null);
+    defer T.a.free(encoded);
+    const shard = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
+    defer shard.deinit();
+    try std.testing.expect(shard.value.primary_total == null);
+    try std.testing.expectEqual(1, shard.value.partials[0].len);
+
+    // Model a generation preceding the deletion at the reduction boundary.
+    // The index has caught up, but it cannot answer for this identity cut.
+    pin.reader.generation = 0;
+    const reply = try pin.temporalReduce(T.a, null);
+    defer T.a.free(reply);
+    const decline = try std.json.parseFromSlice(T.wire.TemporalDecline, T.a, reply, .{});
+    defer decline.deinit();
+    try std.testing.expectEqual(T.wire.TemporalDecline.scan_temporal_materialization_declined, decline.value);
 }
 
 test "statement repair rejects incomplete temporal live coverage and older identity generations" {

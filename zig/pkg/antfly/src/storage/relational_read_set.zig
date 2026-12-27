@@ -43,7 +43,14 @@ pub const Set = struct {
     /// Ownership of views transfers only on success; the input slice remains
     /// owned by the caller. All allocations use the caller's request budget.
     pub fn create(alloc: std.mem.Allocator, views: []const View, primary_order: bool) !View {
-        if (views.len == 0 or views.len > 256) return error.SqlProgramLimitExceeded;
+        return createWithCleanup(LocalCleanup, alloc, views, primary_order);
+    }
+
+    // The transport owns cleanup policy. Storage owns the row pages and
+    // the child views. Hand them back together even after a partial scan.
+    pub const max_owners = 256;
+    pub fn createWithCleanup(comptime Cleanup: type, alloc: std.mem.Allocator, views: []const View, primary_order: bool) !View {
+        if (views.len == 0 or views.len > max_owners) return error.SqlProgramLimitExceeded;
         const required_indexes_digest = views[0].required_indexes_digest;
         for (views) |view| if (!std.meta.eql(required_indexes_digest, view.required_indexes_digest)) return error.UnsupportedSqlExecution;
         const text_digest = views[0].text_filter_digest;
@@ -56,7 +63,7 @@ pub const Set = struct {
         const heap = try alloc.alloc(usize, views.len);
         for (owners, views) |*owner, view| owner.* = .{ .view = view };
         self.* = .{ .alloc = alloc, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
-        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &.{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize } };
+        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &Disposal(Cleanup).vtable };
     }
 
     fn countRows(ptr: *anyopaque) !?u64 {
@@ -202,16 +209,45 @@ pub const Set = struct {
         return self.owners[0].view.normalize(alloc, writes);
     }
 
-    fn close(ptr: *anyopaque) void {
-        const self: *Set = @ptrCast(@alignCast(ptr));
-        for (self.owners) |*owner| {
-            if (owner.page) |*page| page.deinit();
-            if (owner.last_after) |after| self.alloc.free(after);
-            owner.view.deinit();
+    const LocalCleanup = struct {
+        pub fn collectViews(_: *@This(), views: []const View) void {
+            for (views) |view| view.deinit();
         }
-        self.alloc.free(self.owners);
-        self.alloc.free(self.heap);
-        self.alloc.destroy(self);
+        pub fn finish(_: *@This()) void {}
+    };
+
+    fn Disposal(comptime Cleanup: type) type {
+        return struct {
+            const vtable = View.VTable{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize };
+
+            fn close(ptr: *anyopaque) void {
+                var cleanup = Cleanup{};
+                drain(ptr, &cleanup);
+                cleanup.finish();
+            }
+
+            fn drain(ptr: *anyopaque, cleanup: *Cleanup) void {
+                const self: *Set = @ptrCast(@alignCast(ptr));
+                for (self.owners) |*owner| {
+                    if (owner.page) |*page| page.deinit();
+                    if (owner.last_after) |after| self.alloc.free(after);
+                    cleanup.collectViews(&.{owner.view});
+                }
+                self.alloc.free(self.owners);
+                self.alloc.free(self.heap);
+                self.alloc.destroy(self);
+            }
+        };
+    }
+
+    /// Flatten sets from the same owner so every relation shares the
+    /// statement's cleanup deadline. A foreign ABI always closes itself.
+    pub fn collectIfOwned(view: View, cleanup: anytype) bool {
+        const D = Disposal(@TypeOf(cleanup.*));
+        const local = View{ .ptr = view.ptr, .vtable = &D.vtable };
+        if (view.boundary_dispatch != local.boundary_dispatch or view.vtable != local.vtable) return false;
+        D.drain(view.ptr, cleanup);
+        return true;
     }
 };
 

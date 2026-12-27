@@ -178,48 +178,151 @@ var obsolete_path_refs = ObsoletePathRefRegistry{};
 // each generation as soon as its own last reader exits, without waiting for a
 // backend-wide reader-free instant.
 const RunSnapshotRefRegistry = struct {
+    const Manager = resource_manager_mod.ResourceManager;
+    const References = struct {
+        pins: u64 = 0,
+        forget_pending: bool = false,
+    };
+    // The path allocation is stable until its last pin drops. Several
+    // directory payloads (moves, rebuilds) can pin the same physical SST.
+    // Independent backend owners and exported checkpoints can outlive the
+    // retiring manager, so only its own directory pins carry its charge.
+    const Key = struct {
+        path: usize,
+        manager: *Manager,
+
+        fn init(owned: []const u8, manager: *Manager) Key {
+            return .{ .path = @intFromPtr(owned.ptr), .manager = manager };
+        }
+    };
+    const Usage = struct {
+        pins: u64 = 0,
+        retired_bytes: u64 = 0,
+    };
+
     mutex: std.atomic.Mutex = .unlocked,
-    refs: std.StringHashMapUnmanaged(u64) = .empty,
+    refs: std.StringHashMapUnmanaged(References) = .empty,
+    directories: std.AutoHashMapUnmanaged(Key, Usage) = .empty,
 
     fn retain(self: *RunSnapshotRefRegistry, path: []const u8) !void {
+        return self.retainDirectory(path, null);
+    }
+
+    fn retainDirectory(self: *RunSnapshotRefRegistry, path: []const u8, manager: ?*Manager) !void {
         lockWorkerMutex(&self.mutex);
         defer self.mutex.unlock();
-        if (self.refs.getPtr(path)) |count| {
-            count.* +|= 1;
-            return;
+        const allocator = std.heap.page_allocator;
+        const entry = try self.refs.getOrPut(allocator, path);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = allocator.dupe(u8, path) catch |err| {
+                self.refs.removeByPtr(entry.key_ptr);
+                return err;
+            };
+            entry.value_ptr.* = .{};
         }
-        // Cache one stable path allocation for the run generation rather than
-        // allocating a path for every read transaction.
-        const owned = try std.heap.page_allocator.dupe(u8, path);
-        errdefer std.heap.page_allocator.free(owned);
-        try self.refs.put(std.heap.page_allocator, owned, 1);
+        errdefer if (!entry.found_existing) {
+            const owned = entry.key_ptr.*;
+            self.refs.removeByPtr(entry.key_ptr);
+            allocator.free(owned);
+        };
+        if (manager) |owner| {
+            const usage = try self.directories.getOrPut(allocator, Key.init(entry.key_ptr.*, owner));
+            if (!usage.found_existing) usage.value_ptr.* = .{};
+            usage.value_ptr.pins += 1;
+        }
+        entry.value_ptr.pins += 1;
+    }
+
+    fn markRetired(self: *RunSnapshotRefRegistry, path: []const u8, manager: *Manager, bytes: u64) void {
+        lockWorkerMutex(&self.mutex);
+        defer self.mutex.unlock();
+        const entry = self.refs.getEntry(path) orelse return;
+        const usage = self.directories.getPtr(Key.init(entry.key_ptr.*, manager)) orelse return;
+        if (usage.retired_bytes != 0) return;
+        usage.retired_bytes = bytes;
+        manager.chargeRetiredFile(bytes);
     }
 
     fn release(self: *RunSnapshotRefRegistry, path: []const u8) void {
+        self.releaseDirectory(path, null);
+    }
+
+    fn releaseDirectory(self: *RunSnapshotRefRegistry, path: []const u8, manager: ?*Manager) void {
         lockWorkerMutex(&self.mutex);
         defer self.mutex.unlock();
-        const count = self.refs.getPtr(path) orelse return;
-        if (count.* > 0) {
-            count.* -= 1;
-            if (count.* == 0) _ = file_pin_release_epoch.fetchAdd(1, .release);
+        const entry = self.refs.getEntry(path) orelse return;
+        const owned = entry.key_ptr.*;
+        if (manager) |owner| {
+            const key = Key.init(owned, owner);
+            const usage = self.directories.getPtr(key) orelse unreachable;
+            usage.pins -= 1;
+            if (usage.pins == 0) {
+                if (usage.retired_bytes != 0) owner.dischargeRetiredFile(usage.retired_bytes);
+                _ = self.directories.remove(key);
+            }
+        }
+        const ref = entry.value_ptr;
+        if (ref.pins == 0) return;
+        ref.pins -= 1;
+        if (ref.pins != 0) return;
+        _ = file_pin_release_epoch.fetchAdd(1, .release);
+        if (ref.forget_pending) {
+            self.refs.removeByPtr(entry.key_ptr);
+            std.heap.page_allocator.free(owned);
         }
     }
 
     fn isRetained(self: *RunSnapshotRefRegistry, path: []const u8) bool {
         lockWorkerMutex(&self.mutex);
         defer self.mutex.unlock();
-        return if (self.refs.get(path)) |count| count > 0 else false;
+        return if (self.refs.get(path)) |ref| ref.pins > 0 else false;
     }
 
     fn forget(self: *RunSnapshotRefRegistry, path: []const u8) void {
         lockWorkerMutex(&self.mutex);
         defer self.mutex.unlock();
-        const count = self.refs.get(path) orelse return;
-        if (count != 0) return;
-        const removed = self.refs.fetchRemove(path) orelse return;
-        std.heap.page_allocator.free(removed.key);
+        const entry = self.refs.getEntry(path) orelse return;
+        if (entry.value_ptr.pins != 0) {
+            entry.value_ptr.forget_pending = true;
+            return;
+        }
+        const owned = entry.key_ptr.*;
+        self.refs.removeByPtr(entry.key_ptr);
+        std.heap.page_allocator.free(owned);
     }
 };
+
+test "lsm physical usage retires one file per owner independently of checkpoint pins" {
+    var registry: RunSnapshotRefRegistry = .{};
+    defer registry.refs.deinit(std.heap.page_allocator);
+    defer registry.directories.deinit(std.heap.page_allocator);
+    var first = resource_manager_mod.ResourceManager.init(.{});
+    defer first.deinit(std.testing.allocator);
+    var second = resource_manager_mod.ResourceManager.init(.{});
+    defer second.deinit(std.testing.allocator);
+    const path = "test-retained-run.sst";
+    try registry.retainDirectory(path, &first);
+    try registry.retainDirectory(path, &first);
+    try registry.retainDirectory(path, &second);
+    try registry.retain(path);
+    registry.markRetired(path, &first, 83);
+    registry.markRetired(path, &first, 83);
+    try std.testing.expectEqual(@as(u64, 83), first.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), second.statement_retained_file_bytes.load(.acquire));
+    registry.markRetired(path, &second, 83);
+    registry.forget(path);
+    registry.releaseDirectory(path, &first);
+    try std.testing.expectEqual(@as(u64, 83), first.statement_retained_file_bytes.load(.acquire));
+    registry.releaseDirectory(path, &first);
+    try std.testing.expectEqual(@as(u64, 0), first.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 83), second.statement_retained_file_bytes.load(.acquire));
+    registry.releaseDirectory(path, &second);
+    try std.testing.expectEqual(@as(u64, 0), second.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), registry.directories.count());
+    try std.testing.expect(registry.isRetained(path));
+    registry.release(path);
+    try std.testing.expectEqual(@as(usize, 0), registry.refs.count());
+}
 
 var run_snapshot_refs = RunSnapshotRefRegistry{};
 
@@ -7993,14 +8096,28 @@ pub const Backend = struct {
         run.version_ref_pinned = true;
     }
 
-    pub fn releaseRunSnapshotRef(_: *Backend, run: *Run) void {
-        releaseDirectoryRunSnapshotRef(run);
+    pub fn retainDirectoryRunSnapshotRef(self: *Backend, run: *Run) !?*resource_manager_mod.ResourceManager {
+        const path = run.path orelse return null;
+        const manager = self.options.resource_manager;
+        try run_snapshot_refs.retainDirectory(path, manager);
+        run.version_ref_pinned = true;
+        return manager;
     }
 
-    pub fn releaseDirectoryRunSnapshotRef(run: *Run) void {
+    pub fn releaseRunSnapshotRef(_: *Backend, run: *Run) void {
+        releaseDirectoryRunSnapshotRef(run, null);
+    }
+
+    pub fn releaseDirectoryRunSnapshotRef(run: *Run, manager: ?*resource_manager_mod.ResourceManager) void {
         if (!run.version_ref_pinned) return;
-        if (run.path) |path| run_snapshot_refs.release(path);
+        if (run.path) |path| run_snapshot_refs.releaseDirectory(path, manager);
         run.version_ref_pinned = false;
+    }
+
+    pub fn retireSnapshotFile(self: *Backend, run: *const Run) void {
+        const manager = self.options.resource_manager orelse return;
+        const path = run.path orelse return;
+        run_snapshot_refs.markRetired(path, manager, run.size_bytes);
     }
 
     pub fn forgetRunSnapshotRef(_: *Backend, run: *Run) void {
@@ -8383,7 +8500,10 @@ pub const Backend = struct {
         const retired = runs;
         // The backend's active-version ownership ends at compaction publish.
         // Snapshot readers now carry their own per-run pins.
-        for (retired.items) |*run| self.releaseRunVersionRef(run);
+        for (retired.items) |*run| {
+            self.releaseRunVersionRef(run);
+            self.retireSnapshotFile(run);
+        }
         self.obsolete_runs.appendAssumeCapacity(retired);
         self.obsolete_run_count += retired.items.len;
         self.obsolete_run_drain_remaining = self.obsolete_run_count + self.obsolete_runs.items.len + 1;

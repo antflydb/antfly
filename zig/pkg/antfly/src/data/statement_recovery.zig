@@ -352,18 +352,27 @@ fn resumeDecisionInner(driver: anytype, stats: *Recovery, hint: Probe, retry_cut
     const others = first.groups[1..first.count];
     // Trust only the live coordinator. A pre-existing seal can hide an
     // interrupted retirement, even when the incoming hint predates it.
-    const already_sealed = first.certified != 0;
+    var already_sealed = first.certified != 0;
     if (!already_sealed) {
         for (others, 1..) |group, i| {
             const member = try follower(driver, stats, first, i, .resolve);
-            if (member.retired != 0) return error.InvalidTimelineDecision;
+            if (member.retired != 0) {
+                // Foreground completion or another voter may have sealed
+                // and retired a follower since our coordinator read. Only
+                // a fresh matching coordinator seal proves that advance.
+                first = try coordinator(driver, stats, hint);
+                if (first.certified == 0) return error.InvalidTimelineDecision;
+                already_sealed = true;
+                break;
+            }
             if (member.phase == first.phase) continue;
             if (first.phase == .committed and member.phase != .prepared) return error.IncompletePrepare;
             try deliver(driver, stats, group, .resolve);
+        } else {
+            try deliver(driver, stats, leader, .seal);
+            first = try coordinator(driver, stats, hint);
+            if (first.certified == 0) return error.IncompleteDelivery;
         }
-        try deliver(driver, stats, leader, .seal);
-        first = try coordinator(driver, stats, hint);
-        if (first.certified == 0) return error.IncompleteDelivery;
     }
     if (first.retired == 0) {
         for (others, 1..) |group, i| {
@@ -454,6 +463,7 @@ test "retained read client search cohort restarts every completion phase from du
         sends: u32 = 0,
         drop: u32,
         interrupt_before_apply: bool = false,
+        race: enum { none, unsealed, conflict, follower, all } = .none,
         reads: usize = 0,
 
         pub fn beginOperation(_: *@This()) !void {}
@@ -465,6 +475,12 @@ test "retained read client search cohort restarts every completion phase from du
             try std.testing.expectEqual(2, group);
             try std.testing.expectEqual(if (self.root.retired != 0) Action.purge else if (self.root.certified != 0) Action.retire else Action.resolve, action);
             self.reads += 1;
+            if (action == .resolve and self.race != .none) {
+                self.other.retired = 1;
+                if (self.race != .unsealed) self.root.certified = 1;
+                if (self.race == .all) self.root.retired = 1;
+                if (self.race == .conflict) self.root.timestamp += 1;
+            }
             return self.other;
         }
         pub fn send(self: *@This(), group: u64, action: Action) !void {
@@ -542,6 +558,22 @@ test "retained read client search cohort restarts every completion phase from du
         try std.testing.expectEqual(4, original.sends + replacement.sends);
         try resumeDecision(&replacement, commit, 0);
         try std.testing.expectEqual(4, original.sends + replacement.sends);
+    }
+
+    // A second worker advances completion between the coordinator
+    // and follower observations. Never reseal from a partial roster.
+    var delivered = commit;
+    delivered.ordinal = 1;
+    var raced = Fake{ .root = commit, .other = delivered, .drop = 0, .race = .follower };
+    try resumeDecision(&raced, commit, 0);
+    try std.testing.expect(raced.sends == 1 and raced.root.retired == 1);
+    raced = .{ .root = commit, .other = delivered, .drop = 0, .race = .all };
+    try resumeDecision(&raced, commit, 0);
+    try std.testing.expect(raced.sends == 0 and raced.reads == 1);
+    inline for (.{ .unsealed, .conflict }) |fault| {
+        raced = .{ .root = commit, .other = delivered, .drop = 0, .race = fault };
+        try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&raced, commit, 0));
+        try std.testing.expectEqual(0, raced.sends);
     }
 
     var fresh = Fake{ .root = hint, .drop = 0 };

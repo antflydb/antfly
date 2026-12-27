@@ -106,12 +106,14 @@ test "directory accounting token charges selected payloads without pinning unrel
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.check, .{});
 }
 
+const Manager = @import("../resource_manager.zig").ResourceManager;
+
 const Payload = struct {
     refs: std.atomic.Value(usize) = .init(1),
     run: Run,
     owner: *anyopaque,
-    release_pin: *const fn (*anyopaque, *Run) void,
-    retired_manager: ?*@import("../resource_manager.zig").ResourceManager = null,
+    release_pin: *const fn (*anyopaque, *Run, ?*Manager) void,
+    manager: ?*Manager,
     account: *Account,
     bytes: usize,
 };
@@ -160,8 +162,7 @@ const Entry = struct {
     pub fn deinit(self: Entry, allocator: std.mem.Allocator) void {
         const payload = self.payload orelse return;
         if (payload.refs.fetchSub(1, .acq_rel) != 1) return;
-        payload.release_pin(payload.owner, &payload.run);
-        if (payload.retired_manager) |manager| manager.dischargeRetiredFile(payload.run.size_bytes);
+        payload.release_pin(payload.owner, &payload.run, payload.manager);
         payload.run.deinit(allocator);
         payload.account.discharge(payload.bytes);
         allocator.destroy(payload);
@@ -425,11 +426,16 @@ pub const Directory = struct {
         errdefer allocator.destroy(payload);
         var owned = try repository.cloneRunCompactionSnapshot(allocator, run);
         errdefer owned.deinit(allocator);
-        try backend.retainRunSnapshotRef(&owned);
+        const manager = if (comptime @hasDecl(@TypeOf(backend.*), "retainDirectoryRunSnapshotRef"))
+            try backend.retainDirectoryRunSnapshotRef(&owned)
+        else blk: {
+            try backend.retainRunSnapshotRef(&owned);
+            break :blk null;
+        };
         const release = struct {
-            fn call(ctx: *anyopaque, value: *Run) void {
+            fn call(ctx: *anyopaque, value: *Run, account_manager: ?*Manager) void {
                 if (comptime @hasDecl(@TypeOf(backend.*), "releaseDirectoryRunSnapshotRef")) {
-                    @TypeOf(backend.*).releaseDirectoryRunSnapshotRef(value);
+                    @TypeOf(backend.*).releaseDirectoryRunSnapshotRef(value, account_manager);
                     return;
                 }
                 const owner: @TypeOf(backend) = @ptrCast(@alignCast(ctx));
@@ -443,7 +449,7 @@ pub const Directory = struct {
         if (owned.state) |*present| bytes += @intCast(present.estimatedMemoryBytes());
         const account = self.tree.account.?;
         account.charge(bytes);
-        payload.* = .{ .run = owned, .owner = @ptrCast(backend), .release_pin = release, .account = account, .bytes = bytes };
+        payload.* = .{ .run = owned, .owner = @ptrCast(backend), .release_pin = release, .manager = manager, .account = account, .bytes = bytes };
         const domain = if (comptime @hasField(@TypeOf(backend.*), "options")) blk: {
             if (comptime @hasField(@TypeOf(backend.options), "run_partition_key")) {
                 if (backend.options.run_partition_key) |partition| break :blk partition(payload.run.smallest_key);
@@ -517,16 +523,6 @@ pub const Directory = struct {
     pub const Handle = struct {
         run: *const Run,
         revision: *const anyopaque,
-
-        // The serial publisher holds this revision through the update. The
-        // final acq_rel reference drop pairs with its subsequent release.
-        // One directory payload can be shared by many pinned generations.
-        pub fn markRetired(self: @This(), manager: *@import("../resource_manager.zig").ResourceManager) void {
-            const payload: *Payload = @ptrCast(@alignCast(@constCast(self.revision)));
-            if (payload.run.path == null or payload.retired_manager != null) return;
-            manager.chargeRetiredFile(payload.run.size_bytes);
-            payload.retired_manager = manager;
-        }
 
         pub fn retain(self: @This()) @This() {
             const payload: *Payload = @ptrCast(@alignCast(@constCast(self.revision)));

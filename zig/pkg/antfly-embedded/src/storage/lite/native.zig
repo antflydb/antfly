@@ -14008,7 +14008,10 @@ pub const NativeFile = struct {
         if (self.reader_coordinator) |coordinator| {
             self.reader_fence = try coordinator.registerEpoch(self.file, try self.regionForInode(), self.dataIdentity() orelse return error.InvalidTransactionState, sequence, owner.headerFingerprint(), false);
         }
-        errdefer if (self.reader_fence) |fence| self.reader_coordinator.?.unregister(fence);
+        errdefer if (self.reader_fence) |fence| {
+            self.reader_coordinator.?.unregister(fence);
+            self.reader_fence = null;
+        };
         // Only a fence that actually got a live region slot (`Fence
         // .hasEpoch()`, private to reader_coordinator.zig -- inlined here
         // as the `slot` check) is covered by that separate mechanism

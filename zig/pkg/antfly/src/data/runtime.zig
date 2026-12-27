@@ -1363,7 +1363,7 @@ pub const RaftTableApplyStateMachine = struct {
             }
             const prepared = &job.prepared.?;
             if (!prepared.decoded.independentStorageApply()) return;
-            if (DataServer.trace_statement_rounds and prepared.decoded.committed_participant and
+            if (DataServer.statement_test_faults and prepared.decoded.committed_participant and
                 @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT") and
                 !parked.swap(true, .acq_rel))
             {
@@ -12112,10 +12112,12 @@ pub const DataServer = struct {
         } else return error.TopologyChanged;
     }
 
+    const statement_test_faults = @hasDecl(@import("root"), "statement_test_faults") and @import("root").statement_test_faults;
+
     // Qualification can drop both the queued hint and recovery attempts
     // before dispatch. No worker sleeps or holds an admission while faulted.
     fn requireTestDelivery(self: *DataServer, comptime variable: [:0]const u8) !void {
-        if (!trace_statement_rounds) return;
+        if (!statement_test_faults) return;
         const marker = std.c.getenv(variable) orelse return;
         const runtime = self.backend_runtime orelse return error.BackendRuntimeIoUnavailable;
         const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
@@ -29212,8 +29214,10 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
         try self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
             .discovery = .catalog,
+            .cancellation = if (cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
         });
     }
@@ -31349,8 +31353,10 @@ pub const DataServer = struct {
         if (req.transaction != null and req.restore_staging_scope != null)
             return localRaftBatchGroupLocalWithPreDecisionContext(ptr, alloc, group_id, table_name, req, .{ .cancellation = cancellation });
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
         try self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
             .discovery = .cached,
+            .cancellation = if (cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
         });
     }

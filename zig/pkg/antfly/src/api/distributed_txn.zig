@@ -717,12 +717,22 @@ pub fn acknowledgeGroupLocalWithRequest(writes: table_writes.TableWriteSource, a
     if (req.restore_staging_scope != null) {
         if (req.restore_staging_plan_id == null) return error.InvalidTxnRequest;
         try cancellation.check();
-        const result = try writes.batchGroupLocal(alloc, group_id, table_name, .{
+        const result = try writes.batchGroupLocalWithCancellation(alloc, group_id, table_name, .{
             .restore_staging_scope = req.restore_staging_scope,
             .restore_staging_plan_id = req.restore_staging_plan_id,
             .sync_level = .write,
             .transaction = .{ .acknowledge = .{ .txn_id = req.txn_id, .participant = req.participant } },
-        });
+        }, cancellation);
+        try cancellation.check();
+        return result;
+    }
+    // Prefer cancellable admission when the owner supports it. Older
+    // providers may expose only the single-participant callback.
+    if (writes.vtable.batch_group_local_cancellable != null) {
+        const result = try writes.batchGroupLocalWithCancellation(alloc, group_id, table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .acknowledge = .{ .txn_id = req.txn_id, .participant = req.participant } },
+        }, cancellation);
         try cancellation.check();
         return result;
     }
@@ -774,12 +784,12 @@ pub fn resolveGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc
     }
     if (req.restore_staging_scope != null or req.statement_abort_group != 0) {
         try cancellation.check();
-        const result = try writes.batchGroupLocal(alloc, group_id, table_name, .{
+        const result = try writes.batchGroupLocalWithCancellation(alloc, group_id, table_name, .{
             .restore_staging_scope = req.restore_staging_scope,
             .restore_staging_plan_id = req.restore_staging_plan_id,
             .sync_level = req.sync_level,
             .transaction = .{ .resolve = .{ .statement_abort_group = req.statement_abort_group, .txn_id = req.txn_id, .status = req.status, .commit_version = req.commit_version, .external_decision_owner = req.external_decision_owner } },
-        });
+        }, cancellation);
         try cancellation.check();
         return result;
     }

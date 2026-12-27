@@ -25,7 +25,7 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
         const Selector = @import("json_projection_plan.zig").Selector;
         pub const capacity = 64;
         selector: *const Selector,
-        fields: []const []const u8,
+        paths: []const @import("json_projection_plan.zig").Path,
         slots: []const usize,
         columns: [][capacity]?Scalar,
         workspace: View.PreparationWorkspace,
@@ -33,18 +33,34 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
 
         pub fn init(a: Allocator, arena: Allocator, requests: anytype, filters: anytype) !?@This() {
             // Bound column memory independently of the output cell budget.
-            // Dotted paths retain the ordinary stored field traversal.
             if (requests.len > 32) return null;
             var fields: std.StringArrayHashMapUnmanaged(void) = .empty;
             const slots = try arena.alloc(usize, requests.len);
             for (requests, slots) |h, *slot| {
-                if (std.mem.indexOfScalar(u8, h.field, '.') != null) return null;
                 slot.* = (try fields.getOrPut(arena, h.field)).index;
             }
-            const selector = try filters.projectionWithFields(arena, fields.keys()) orelse return null;
+            // Split once per distinct column. Predicates and aggregates
+            // share the selector even when they share nested objects.
+            const paths = try arena.alloc(@import("json_projection_plan.zig").Path, fields.count());
+            for (fields.keys(), paths, 0..) |name, *path, i| {
+                const depth = 1 + std.mem.countScalar(u8, name, '.');
+                if (depth > 64 or name.len == 0) return null;
+                if (depth == 1) {
+                    path.* = .{ .parts = fields.keys()[i..][0..1] };
+                    continue;
+                }
+                const parts = try arena.alloc([]const u8, depth);
+                var tokens = std.mem.splitScalar(u8, name, '.');
+                for (parts) |*part| {
+                    part.* = tokens.next().?;
+                    if (part.len == 0) return null;
+                }
+                path.* = .{ .parts = parts };
+            }
+            const selector = try filters.projectionWithPaths(arena, paths) orelse return null;
             return .{
                 .selector = selector,
-                .fields = fields.keys(),
+                .paths = paths,
                 .slots = slots,
                 .columns = try arena.alloc([capacity]?Scalar, fields.count()),
                 .workspace = .init(a),
@@ -74,11 +90,20 @@ pub fn ScalarBatch(comptime Scalar: type, comptime decode: fn (std.json.Value) ?
             }) != .end_of_document) return null;
             if (!try filters.matchesView(scratch, id, &view)) return false;
             std.debug.assert(self.used < capacity);
-            for (self.fields, self.columns) |name, *column| {
-                const node = try view.field(&view.root, name) orelse {
+            columns: for (self.paths, self.columns) |path, *column| {
+                // Aggregate fields only traverse objects. A filter may use
+                // array fanout in the same projection.
+                var node = &view.root;
+                for (path.parts) |part| {
+                    if (node.kind() == '{') {
+                        if (try view.field(node, part)) |child| {
+                            node = child;
+                            continue;
+                        }
+                    }
                     column[self.used] = null;
-                    continue;
-                };
+                    continue :columns;
+                }
                 // Numeric arrays require recursive reduction. Decline
                 // before constructing a duplicate DOM in projection scratch.
                 column[self.used] = switch (node.kind()) {

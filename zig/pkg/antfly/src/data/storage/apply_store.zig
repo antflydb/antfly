@@ -220,6 +220,7 @@ pub const ApplyStore = struct {
 
     const OwnedBatch = AppliedDataBatch;
     const trace_projection = @hasDecl(@import("root"), "trace_ordered_projection") and @import("root").trace_ordered_projection;
+    const statement_test_faults = @hasDecl(@import("root"), "statement_test_faults") and @import("root").statement_test_faults;
     var parked_projection = std.atomic.Value(bool).init(false);
     const ProjectionPark = struct {
         group: u64,
@@ -3273,10 +3274,10 @@ pub const ApplyStore = struct {
                 }
             };
             // Exercise the actual unlocked I/O boundary, with the group
-            // and all cache reservations held, in traced local tests.
+            // and all cache reservations held, in fault-injection builds.
             // Use the validated participant decision that invalidates the
             // projection proof. The wire envelope may be encoded or batched.
-            if (trace_projection and metadata.invalidate_projection and
+            if (statement_test_faults and metadata.invalidate_projection and
                 @import("antfly_platform").env.getenvBool("ANTFLY_TEST_PARK_ORDERED_PROJECTION") and
                 !parked_projection.swap(true, .acq_rel))
             {

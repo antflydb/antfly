@@ -809,6 +809,45 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
     }
 }
 
+const MountedApplyGate = struct {
+    const sm = @import("raft/state_machine/mod.zig");
+    const engine = @import("raft_engine");
+    io: std.Io,
+    delegate: sm.QuePaxaCheckpointedApply.Observer,
+    pause: enum { before_storage, before_checkpoint },
+    cursor: ?*const sm.QuePaxaCheckpointedApply = null,
+    completed: u64 = 0,
+    armed: std.atomic.Value(bool) = .init(false),
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    index: u64 = 0,
+
+    fn observer(self: *@This()) sm.QuePaxaCheckpointedApply.Observer {
+        var wrapped = self.delegate;
+        wrapped.ptr = self;
+        wrapped.apply = observe;
+        return wrapped;
+    }
+
+    fn observe(ptr: *anyopaque, composite: engine.runtime.storage_iface.StateMachine, group: u64, entry: engine.core.Entry) anyerror!sm.QuePaxaCheckpointedApply.Observation {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const hold = self.armed.swap(false, .acq_rel);
+        if (hold and self.pause == .before_storage) try self.park(group, entry.index);
+        const outcome = try self.delegate.apply(self.delegate.ptr, composite, group, entry);
+        if (hold and self.pause == .before_checkpoint) try self.park(group, entry.index);
+        return outcome;
+    }
+
+    fn park(self: *@This(), group: u64, index: u64) !void {
+        // Read the cursor under the peer apply lock. The test thread
+        // may only inspect the copy published by the entry event.
+        self.completed = try self.cursor.?.appliedIndex(group);
+        self.index = index;
+        self.entered.set(self.io);
+        try self.release.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
+    }
+};
+
 test "QuePaxa routed rows survive a linked owner restart" {
     // This fixture invokes the linked native storage path directly while
     // another peer is inside checkpoint apply. Use the same stack budget
@@ -1054,33 +1093,10 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
         var results = runtime.RaftTableApplyStateMachine.QuePaxaResults{ .table = &apply };
         defer results.deinit();
         try std.testing.expect(machine.delegate.?.vtable.apply_progress == null);
-        const ApplyGate = struct {
-            const engine = @import("raft_engine");
-            delegate: sm.QuePaxaCheckpointedApply.Observer,
-            armed: std.atomic.Value(bool) = .init(false),
-            entered: std.Io.Event = .unset,
-            release: std.Io.Event = .unset,
-            index: u64 = 0,
-
-            fn observer(self: *@This()) sm.QuePaxaCheckpointedApply.Observer {
-                var wrapped = self.delegate;
-                wrapped.ptr = self;
-                wrapped.apply = observe;
-                return wrapped;
-            }
-
-            fn observe(ptr: *anyopaque, composite: engine.runtime.storage_iface.StateMachine, group: u64, entry: engine.core.Entry) anyerror!sm.QuePaxaCheckpointedApply.Observation {
-                const self: *@This() = @ptrCast(@alignCast(ptr));
-                if (self.armed.swap(false, .acq_rel)) {
-                    self.index = entry.index;
-                    self.entered.set(std.testing.io);
-                    // Bound the stall even if a shared lock blocks the sibling.
-                    try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
-                }
-                return self.delegate.apply(self.delegate.ptr, composite, group, entry);
-            }
-        };
-        var gate = ApplyGate{ .delegate = results.observer() };
+        // Exercise both sides of the real linked storage call using the two
+        // existing restart runs. In the second window native apply has returned,
+        // but the outcome journal and checkpoint still belong to the old prefix.
+        var gate = MountedApplyGate{ .io = std.testing.io, .delegate = results.observer(), .pause = if (protocol_only) .before_storage else .before_checkpoint };
         var sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, dir.dir, &log, machine.stateMachine(), if (pass == 0) .create else .recover, gate.observer());
         defer sink.deinit();
         var mount = mounted.Mount(Peer, sm.QuePaxaCheckpointedApply){ .binding = binding, .peer = &peer, .sink = &sink, .apply = &apply };
@@ -1613,9 +1629,14 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try std.testing.expectEqual(@as(u16, 409), wrong_scope.status);
                 try std.testing.expectEqual(before, log.committed);
 
-                // Park the real increment after decision but before application.
-                // Its peer mutex must not serialize the other shard's write or read.
+                // Neither a decision nor a completed storage callback alone
+                // authorizes publication. The sibling shares this table owner.
                 const io = std.testing.io;
+                const parked_reads = table_host.readSafetyBarrier();
+                const observe_prefix = parked_reads.vtable.published_prefix.?;
+                const prior_prefix = try observe_prefix(parked_reads.ptr, cfg.group, null);
+                try std.testing.expectEqual(before, prior_prefix.applied_index);
+                gate.cursor = &sink;
                 const request = app.raft.transport.HttpRequest{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment, .timeout_ms = 30_000 };
                 gate.armed.store(true, .release);
                 var writing = try io.concurrent(execute, .{ a, &api, request });
@@ -1630,6 +1651,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
                 const parked = std.Io.Clock.now(.awake, io);
                 try std.testing.expectEqual(before + 1, gate.index);
+                try std.testing.expectEqual(before, gate.completed);
                 var routes = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, "docs", null)) orelse return error.TableNotFound;
                 defer routes.deinit(a);
                 const sibling_fence = routes.fenceForRoute(routes.resolveRouteForKey("zulu").?);
@@ -1641,6 +1663,21 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 }, .none);
                 try table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "during-sibling-apply");
                 try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
+                const sibling_prefix = try observe_prefix(parked_reads.ptr, second_cfg.group, null);
+                try std.testing.expectEqual(@as(u64, 2), sibling_prefix.applied_index);
+                {
+                    var visible = (try bound.owner.readSource().lookupGroupLocal(a, second_cfg.group, binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
+                    defer visible.deinit(a);
+                    try std.testing.expectEqualStrings("{\"count\":22}", visible.json);
+                }
+                // A reader may retain the previous prefix or encounter the
+                // busy apply lock. It must never observe the unfinished entry.
+                if (observe_prefix(parked_reads.ptr, cfg.group, null)) |published| {
+                    try std.testing.expectEqualDeep(prior_prefix, published);
+                } else |err| switch (err) {
+                    error.ReadUnavailable, error.PublishedPrefixBusy => {},
+                    else => return err,
+                }
                 const elapsed = parked.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds();
                 try std.testing.expect(elapsed < 10_000);
                 try io.sleep(.fromMilliseconds(@intCast(10_000 - elapsed)), .awake);
@@ -1650,6 +1687,10 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 defer first.deinit(a);
                 try std.testing.expectEqual(@as(u16, 201), first.status);
                 try std.testing.expectEqual(before + 1, try sink.appliedIndex(cfg.group));
+                const committed_prefix = try observe_prefix(parked_reads.ptr, cfg.group, null);
+                try std.testing.expectEqual(gate.index, committed_prefix.applied_index);
+                try std.testing.expectEqualDeep(prior_prefix, try observe_prefix(parked_reads.ptr, cfg.group, prior_prefix));
+                try std.testing.expectEqualDeep(sibling_prefix, try observe_prefix(parked_reads.ptr, second_cfg.group, null));
                 const flight = @import("antfly_local_sources").api_query_contract.operation_trace.flight;
                 var recent: flight.Snapshot = undefined;
                 try std.testing.expect(flight.recorder().snapshot(.recent, &recent));
@@ -2919,14 +2960,20 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
 }
 
 test "QuePaxa two mounted groups recover a decision after coordinator replacement" {
-    try runMountedRecovery(false);
+    try runMountedRecovery(.decision);
 }
 
 test "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" {
-    try runMountedRecovery(true);
+    try runMountedRecovery(.expired);
 }
 
-fn runMountedRecovery(expire: bool) !void {
+test "QuePaxa two mounted groups isolate a withheld storage completion" {
+    try runMountedRecovery(.isolation);
+}
+
+const MountedRecovery = enum { decision, expired, isolation };
+
+fn runMountedRecovery(mode: MountedRecovery) !void {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -2935,7 +2982,7 @@ fn runMountedRecovery(expire: bool) !void {
     var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
     defer worker.deinit();
     const io = worker.io();
-    var scenario = try io.concurrent(QuePaxaWorkHandoff.recoverGroups, .{ io, dir.dir, root, expire });
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.recoverGroups, .{ io, dir.dir, root, mode });
     try scenario.await(io);
 }
 
@@ -5414,7 +5461,83 @@ const QuePaxaWorkHandoff = struct {
         }
     };
 
-    fn recoverGroups(io: std.Io, dir: std.Io.Dir, root: []const u8, expire: bool) !void {
+    fn checkMountedCompletion(io: std.Io, voter: *Voter, reads: [2]mounted.TableHost.StatementRead) !void {
+        const host = voter.table_host;
+        const left = try host.observeStatement(reads[0]);
+        const right = try host.observeStatement(reads[1]);
+        const clock = @import("antfly_local_sources").storage_db_apply_receipts.visibility.RowClock{
+            .lineage = reads[0].fence.statement_timeline.?.lineage,
+            .physical = 1234,
+        };
+        var row: [1]app.db.types.BatchWrite = undefined;
+        const action = mounted.TableHost.StatementAction{ .mutation = .{
+            .rows = batch("{\"count\":2}", &row),
+            .clock = clock,
+            .request_id = 4551,
+        } };
+
+        // Both groups have three voters and share a table and kernel owner.
+        // Intercept only this voter's first group after native storage apply.
+        const peer = &voter.replica.peer;
+        const checkpoint = &voter.replica.checkpoint;
+        peer.mutex.lockUncancelable(io);
+        var gate = MountedApplyGate{
+            .io = io,
+            .delegate = checkpoint.results.?.observer,
+            .cursor = checkpoint,
+            .pause = .before_checkpoint,
+        };
+        gate.armed.store(true, .release);
+        checkpoint.results.?.observer = gate.observer();
+        peer.mutex.unlock(io);
+        defer {
+            peer.mutex.lockUncancelable(io);
+            checkpoint.results.?.observer = gate.delegate;
+            peer.mutex.unlock(io);
+        }
+
+        var writing = try io.concurrent(mounted.TableHost.submitStatement, .{ host, reads[0], left, action });
+        var joined = false;
+        defer if (!joined) {
+            gate.release.set(io);
+            _ = writing.await(io) catch 0;
+        };
+        try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        try std.testing.expectEqual(left.proof.applied_index, gate.completed);
+        try std.testing.expectEqual(left.proof.applied_index + 1, gate.index);
+
+        // A different group must finish quorum, storage, publication and a
+        // read-index lookup before the first group can publish its receipt.
+        const sibling = try host.submitStatement(reads[1], right, .{ .mutation = .{
+            .rows = .{
+                .writes = &.{.{ .key = "z", .value = "{\"count\":3}" }},
+                .sync_level = .write,
+                .source_producer = .ordinary,
+            },
+            .clock = clock,
+            .request_id = 4552,
+        } });
+        try std.testing.expectEqual(right.proof.applied_index + 1, sibling);
+        const observed = try host.observeStatement(reads[1]);
+        try std.testing.expectEqual(sibling, observed.proof.applied_index);
+        try std.testing.expectEqual(sibling, observed.observed.progress.progress.position.index);
+        try voter.expectRowInGroup(io, reads[1].fence.route.group_id, "z", "{\"count\":3}");
+
+        gate.release.set(io);
+        joined = true;
+        const written = try writing.await(io);
+        try std.testing.expectEqual(gate.index, written);
+        try std.testing.expectError(error.PrefixChanged, host.submitStatement(reads[0], left, action));
+        const advanced = try host.observeStatement(reads[0]);
+        try std.testing.expectEqual(written, advanced.proof.applied_index);
+        try std.testing.expectEqual(written, advanced.observed.progress.progress.position.index);
+        try voter.expectRow(io, "{\"count\":2}");
+        // The identified retry cannot allocate another slot after release.
+        try std.testing.expectEqual(written, try host.submitStatement(reads[0], advanced, action));
+        try std.testing.expectEqual(written, try voter.replica.appliedIndex());
+    }
+
+    fn recoverGroups(io: std.Io, dir: std.Io.Dir, root: []const u8, mode: MountedRecovery) !void {
         var inbox = RecoveryInbox{};
         const local = @import("antfly_local_sources");
         const activation = @import("metadata/storage/statement_activation.zig");
@@ -5480,6 +5603,11 @@ const QuePaxaWorkHandoff = struct {
         }
         tables[0].statement_timeline = try plan.timeline();
         fixture.revision += 1;
+        if (mode == .isolation) {
+            stage = "isolated checkpoint publication";
+            return checkMountedCompletion(io, &voters[0], reads);
+        }
+        const expire = mode == .expired;
         const now = @as(u64, @intCast(std.Io.Clock.now(.real, io).nanoseconds)) - 9 * std.time.ns_per_day;
         const txn: [16]u8 = @splat(71);
         const names = [_][]const u8{

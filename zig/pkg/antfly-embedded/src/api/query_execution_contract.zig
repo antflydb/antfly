@@ -8045,6 +8045,10 @@ pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
 /// Only this shape can derive an exact hit total from the reduced cells.
 pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
     if (req.limit != 0 or req.offset != 0 or !canConsiderAlgebraicAggregations(req) or req.aggregations_json.len == 0) return null;
+    // Buckets describe the complete owner range. Even a fully proved time
+    // predicate cannot substitute for a separate per-document authority cut.
+    if (req.authorization_filter_query_json.len != 0 or req.document_authority_mode != .none or
+        req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or req.hierarchy_children != null) return null;
     const requests = try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_contract.freeAggregationRequests(a, requests);
     if (requests.len == 0) return null;
@@ -8054,10 +8058,7 @@ pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.Sear
     }
     // An unfiltered histogram can omit documents without timestamps.
     // An empty plan requires independent pinned primary counts on every owner.
-    if (req.query == .match_all and req.filter_text == null and req.filter_query_json.len == 0 and
-        req.authorization_filter_query_json.len == 0 and req.document_authority_mode == .none and
-        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and req.hierarchy_children == null)
-    {
+    if (req.query == .match_all and req.filter_text == null and req.filter_query_json.len == 0) {
         for (requests) |h| if (h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or h.bucket_origin.len != 0) return null;
         return &.{};
     }

@@ -169,6 +169,73 @@ test "lsm physical usage pins active files across concurrent publication" {
     try std.testing.expect(!manager.statementRetentionPressureIsHard());
 }
 
+test "lsm physical usage charges a rebuilt SST until the oldest reader exits" {
+    const runtime = @import("runtime.zig");
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = @import("../resource_manager.zig").ResourceManager.init(.{ .statement_retained_file_limit_bytes = 1 });
+    defer manager.deinit(alloc);
+    var backend = try Backend.open(alloc, "/usage-rebuilt", .{
+        .resource_manager = &manager,
+        .storage = memory.storage(),
+        .wal_enabled = false,
+        .flush_threshold = 1,
+        .compact_threshold_runs = 2,
+        .obsolete_retention_ns = 0,
+    });
+    defer backend.close();
+    try write(&backend, "original");
+    const old = try alloc.dupe(u8, backend.runs.at(0).path.?);
+    defer alloc.free(old);
+    const size = try memory.storage().fileSize(old);
+    try std.testing.expect(size != 0);
+    {
+        var oldest = try backend.beginRead();
+        defer oldest.abort();
+        try std.testing.expectEqualStrings("original", try oldest.get(.{}, "row"));
+        {
+            // A directory rebuild creates another payload for the same SST.
+            // Compaction will see the later payload only.
+            const locked = runtime.lockBackend(Backend, &backend);
+            defer runtime.unlockBackend(Backend, &backend, locked);
+            const prior = (try backend.planningDirectory()).at(0).revision;
+            backend.invalidateReadVersion();
+            const rebuilt = (try backend.planningDirectory()).at(0);
+            try std.testing.expect(prior != rebuilt.revision);
+            try std.testing.expectEqualStrings(old, rebuilt.run.path.?);
+        }
+        for (0..8) |step| {
+            var value: [32]u8 = undefined;
+            const replacement = try std.fmt.bufPrint(&value, "replacement-{d}", .{step});
+            try write(&backend, replacement);
+            {
+                const locked = runtime.lockBackend(Backend, &backend);
+                defer runtime.unlockBackend(Backend, &backend, locked);
+                try @import("compaction.zig").compactAllRuns(Backend, &backend);
+            }
+            for (0..32) |_| {
+                backend.obsolete_reclaim_retry_at_ns = 0;
+                _ = try backend.runMaintenanceStep();
+            }
+            var latest = try backend.beginRead();
+            defer latest.abort();
+            try std.testing.expectEqualStrings(replacement, try latest.get(.{}, "row"));
+            try std.testing.expectEqualStrings("original", try oldest.get(.{}, "row"));
+            try std.testing.expectEqual(size, try memory.storage().fileSize(old));
+            try std.testing.expectEqual(size, manager.statement_retained_file_bytes.load(.acquire));
+            try std.testing.expect(manager.statementRetentionPressureIsHard());
+        }
+    }
+    for (0..128) |_| {
+        backend.obsolete_reclaim_retry_at_ns = 0;
+        _ = try backend.runMaintenanceStep();
+    }
+    try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(old));
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+}
+
 test "lsm physical usage counts active ledger overlap once and checks overflow" {
     const alloc = std.testing.allocator;
     var memory = storage_io.MemoryStorage.init(alloc);

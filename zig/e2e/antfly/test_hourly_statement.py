@@ -3177,7 +3177,7 @@ def sample_parked_worker(server):
 @pytest.mark.skipif(
     os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
-    reason="requires the traced local fresh timeline binary and ordered storage",
+    reason="requires a local fresh timeline build with -Dstatement-test-faults=true",
 )
 def test_ordered_storage_managed_isolation(stateful_api):
     """A sleeping storage worker must not stall unrelated table progress."""
@@ -3185,10 +3185,15 @@ def test_ordered_storage_managed_isolation(stateful_api):
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
     assert not os.getenv("ANTFLY_STATEFUL_URL")
     enroll_local_owner(api)
-    stage = (
-        b"projection"
-        if os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") == "1"
-        else b"commit"
+    stages = [
+        operation
+        for operation in ("commit", "projection")
+        if os.getenv(f"ANTFLY_TEST_PARK_ORDERED_{operation.upper()}") == "1"
+    ]
+    assert len(stages) == 1, "select exactly one ordered worker to park"
+    stage = stages[0].encode()
+    missing_hold = (
+        f"ordered {stages[0]} hold never started, requires -Dstatement-test-faults=true"
     )
     resumed = b"ordered " + stage + b" resumed"
     parked, sibling = "hourly_parked", "hourly_sibling"
@@ -3229,7 +3234,8 @@ def test_ordered_storage_managed_isolation(stateful_api):
         elif response.status_code == 202:
             assert response.json()["status"] == "committed_pending"
         else:
-            assert released and response.status_code in (200, 201), response.text[:500]
+            assert response.status_code in (200, 201), response.text[:500]
+            assert released, missing_hold
             assert response.json()["status"] == "committed"
 
     def write():
@@ -3257,7 +3263,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
         ):
             if pending.done():
                 check_outcome(pending.result(), released=False)
-            assert time.monotonic() < deadline, "storage hold never started"
+            assert time.monotonic() < deadline, missing_hold
             evidence += trace.read()
             time.sleep(0.01)
         assert int(hold[1]) in groups[parked]

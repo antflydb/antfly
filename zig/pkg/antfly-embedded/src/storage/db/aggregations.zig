@@ -8157,13 +8157,50 @@ test "time series projected batches preserve scoped exact predicates and hourly 
     try std.testing.expectEqualDeep(try expected.finish(), bins);
 }
 
+test "time series projected batches share nested fields without array fanout" {
+    const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    const requests = [_]SearchAggregationRequest{
+        .{ .name = "hours", .type = "date_histogram", .field = "nested.at", .calendar_interval = "hour", .min_doc_count = 1 },
+        .{ .name = "days", .type = "date_histogram", .field = "nested.at", .calendar_interval = "day", .min_doc_count = 1 },
+        .{ .name = "backup", .type = "date_histogram", .field = "nested.extra.at", .calendar_interval = "hour", .min_doc_count = 1 },
+    };
+    var actual = try ExactDateHistograms.init(aa, &requests, .{});
+    var expected = try ExactDateHistograms.init(aa, &requests, .{});
+    var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &actual, &filters)).?;
+    defer batch.deinit();
+    try std.testing.expectEqual(2, batch.rows.columns.len);
+    const rows = [_][]const u8{
+        "{\"nested\":{\"at\":0,\"extra\":{\"at\":-1}}}",
+        "{\"nested.at\":100,\"nested\":{\"at\":\"2026-12-01T01:30:00Z\"}}",
+        "{\"nested\":[{\"at\":123}]}",
+        "{\"nested\":null}",
+        "{\"nested\":{\"extra\":{\"at\":0}}}",
+        "{\"nested\":{\"\\u0061t\":0}}",
+    };
+    for (rows, 0..) |row, i| {
+        const id = [_]u8{@intCast('a' + i)};
+        try expected.collect(aa, &id, row);
+        try std.testing.expect((try batch.project(&actual, &filters, aa, &id, row)).?);
+    }
+    try batch.drain(&actual);
+    const got = try actual.finish();
+    try std.testing.expectEqualDeep(try expected.finish(), got);
+    try std.testing.expectEqual(2, got[0].len);
+    try std.testing.expectEqual(2, got[2].len);
+}
+
 test "time series projected batches decline unsupported paths and scalar roots before counting" {
     const Matcher = @import("query/graph_exec.zig").PreparedPatternFilter;
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const filters = try Matcher.RowFilters.init(arena.allocator(), null, null);
-    var nested = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "nested.at", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
+    var nested = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "nested..at", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
     try std.testing.expect(try ExactDateHistograms.ProjectedBatch.init(a, &nested, &filters) == null);
     var scalar = try ExactDateHistograms.init(arena.allocator(), &.{.{ .name = "h", .type = "date_histogram", .field = "body", .calendar_interval = "hour", .min_doc_count = 1 }}, .{});
     var batch = (try ExactDateHistograms.ProjectedBatch.init(a, &scalar, &filters)).?;

@@ -335,6 +335,42 @@ test "hidden generation handoff identity requires exact scoped read-index reques
     try std.testing.expectError(error.InvalidArgument, validateHandoffReceiptLookup(invalid, .{ .catalog_route_fence_json = "{}" }));
 }
 
+test "participant resolution separates admission from ambiguous delivery across the owner deadline" {
+    const Fixture = struct {
+        observed: ?u64 = null,
+        calls: usize = 0,
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
+            return error.UnexpectedTestCall;
+        }
+        fn resolve(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, input: distributed_txn.TxnResolveRequest, token: db_mod.types.CancellationToken) anyerror!?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try token.check();
+            self.calls += 1;
+            self.observed = input.admission_deadline_ns;
+            return error.RaftBatchWriteOutcomeUnknown;
+        }
+    };
+    var fixture = Fixture{};
+    const local = Operations{
+        .reads = null,
+        .shard_db_adapter = null,
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .txn_resolve_group_local_with_request = Fixture.resolve } },
+    };
+    const a = std.testing.allocator;
+    const end = platform_time.monotonicNs() +| 30 * std.time.ns_per_s;
+    var input = distributed_txn.TxnResolveRequest{ .txn_id = @splat(1), .commit_version = 10, .topology_epoch = 1, .status = .committed, .sync_level = .full_index };
+    try std.testing.expectError(error.DeadlineExceeded, local.txnResolve(a, .{ .deadline_ns = 0 }, 7, "docs", input));
+    input.admission_deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, local.txnResolve(a, .{ .deadline_ns = end }, 7, "docs", input));
+    try std.testing.expectEqual(0, fixture.calls);
+    for ([_]?u64{ null, end - 1, end + 1 }) |limit| {
+        input.admission_deadline_ns = limit;
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, local.txnResolve(a, .{ .deadline_ns = end }, 7, "docs", input));
+        try std.testing.expectEqual(@min(limit orelse end, end), fixture.observed.?);
+    }
+    try std.testing.expectEqual(3, fixture.calls);
+}
+
 test "participant resolution separates admission from ambiguous delivery" {
     for ([_]anyerror{ error.ReadUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.StorageOwnerAdmissionPending }) |err|
         try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, Operations.acknowledgementFailure(err));
@@ -1056,12 +1092,20 @@ pub const Operations = struct {
     }
 
     pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
-        try request.ensureActive();
+        // Convert the incoming executor deadline once. The catalog and
+        // the proposal gate must both stop at the earlier local limit.
+        var ctx = try request.platformDeadline();
+        if (input.admission_deadline_ns) |limit| {
+            ctx.deadline_ns = @min(ctx.deadline_ns orelse limit, limit);
+            try ctx.ensureDeadlineActive();
+        }
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| {
+        var bounded = input;
+        bounded.admission_deadline_ns = ctx.deadline_ns;
+        _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err| {
             const mapped = resolutionFailure(err, input.status == .committed);
             if ((mapped == error.Internal or mapped == error.DeadlineExceeded or mapped == error.RaftBatchWriteOutcomeUnknown) and diagnosticDue(&next_resolution_log_ns))
-                std.log.warn("transaction resolution failed group_id={} err={s} mapped={s}", .{ group_id, @errorName(err), @errorName(mapped) });
+                std.log.warn("transaction resolution failed group_id={} sync_level={s} status={s} err={s} mapped={s}", .{ group_id, @tagName(input.sync_level), @tagName(input.status), @errorName(err), @errorName(mapped) });
             return mapped;
         }) orelse return error.NotFound;
     }
@@ -1107,14 +1151,14 @@ pub const Operations = struct {
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err|
+        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err|
+        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 

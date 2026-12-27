@@ -2606,7 +2606,7 @@ pub const PreparedPatternFilter = struct {
 
         /// Extend both predicate selectors with the fields consumed by a
         /// downstream row operator. Borrowed field names live for the scan.
-        pub fn projectionWithFields(self: *const RowFilters, arena: Allocator, fields: []const []const u8) !?*const @import("json_projection_plan.zig").Selector {
+        pub fn projectionWithPaths(self: *const RowFilters, arena: Allocator, columns: []const @import("json_projection_plan.zig").Path) !?*const @import("json_projection_plan.zig").Selector {
             const projection = @import("json_projection_plan.zig");
             var paths: std.ArrayListUnmanaged(projection.Path) = .empty;
             for ([_]?*const PreparedPatternFilter{ self.positive, self.negative }) |maybe| {
@@ -2614,7 +2614,7 @@ pub const PreparedPatternFilter = struct {
                 if (plan.selector == null) return null;
                 try plan.compiled.collectPaths(arena, &paths);
             }
-            for (fields, 0..) |_, i| try paths.append(arena, .{ .parts = fields[i..][0..1] });
+            try paths.appendSlice(arena, columns);
             return projection.compile(arena, paths.items) catch |err| switch (err) {
                 error.InvalidQueryRequest => null,
                 else => return err,

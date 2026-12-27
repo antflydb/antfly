@@ -2045,7 +2045,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     hourly_run.has_side_effects = true;
     b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
 
-    const ranked_cohort_filters = &.{ "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
+    const ranked_cohort_filters = &.{ "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
         .root_module = write_implementation_module,
@@ -2099,7 +2099,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const owner_auth_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"remote credential-filtered lookup requires owner acknowledgement"});
     owner_auth_run.addArg("--require-no-skips");
     b.step("antfly-api-owner-authorization-test", "Verify filtered projection acknowledgement at the remote owner").dependOn(&owner_auth_run.step);
-    const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "retained read client", "retained read owner" });
+    // The consumer owns relational cursors and the catalog router. The
+    // implementation-only cohort test root deliberately omits these suites.
+    const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{
+        "retained read client",  "retained read owner",                                                     "relational statement retries unavailable capture",
+        "catalog backed router", "resolve group routes uses one router-owned snapshot callback for fanout",
+    });
     retained_snapshot_run.addArg("--require-no-skips");
     b.step("antfly-api-retained-snapshot-test", "Verify retained snapshot lifetimes, authenticated renewal and ambiguous transport cleanup")
         .dependOn(&retained_snapshot_run.step);

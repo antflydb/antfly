@@ -322,7 +322,7 @@ pub const Job = struct {
                 // immutable run sizes in this existing off-lock batch. Their
                 // final directory pin discharges the file even during close.
                 for (self.inputs.?[i..end]) |handle| {
-                    if (backend.options.resource_manager) |manager| handle.markRetired(manager);
+                    backend.retireSnapshotFile(handle.run);
                     if (handle.run.path) |path| if (backend.options.cache) |cache| cache.invalidatePath(path);
                 }
                 if (backend.manifestCoordinationIo()) |io| io.sleep(.fromNanoseconds(1), .awake) catch {};

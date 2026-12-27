@@ -17,6 +17,7 @@ const local_query_contract = @import("antfly_local_sources").api_local_query_con
 const query_post_processing = @import("query_post_processing.zig");
 const aggregation_plan = @import("aggregation_plan.zig");
 const physical_local_query = if (@import("storage_source_options").control_only) struct {} else @import("antfly_source_root").antfly_sources.local_query;
+const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
 const query_authorization = @import("query_authorization.zig");
 const TestDirectory = @import("antfly_local_sources").common_test_directory.TestDirectory;
@@ -2772,7 +2773,7 @@ pub const BoundTableReadSource = struct {
 
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.views[0..self.opened]) |view| view.deinit();
+            CursorCleanup.releaseViews(self.views[0..self.opened]);
             self.alloc.free(self.views);
             self.alloc.destroy(self);
         }
@@ -2880,11 +2881,7 @@ pub const BoundTableReadSource = struct {
             const views = try alloc.alloc(View, selected_count);
             defer alloc.free(views);
             var opened: usize = 0;
-            errdefer {
-                var cleanup = @import("retained_read_client.zig").Client.SnapshotCleanup{};
-                cleanup.collectViews(views[0..opened]);
-                cleanup.finish();
-            }
+            errdefer CursorCleanup.releaseViews(views[0..opened]);
             const proofs = try alloc.alloc(OwnerProof, if (require_proofs) selected_count else 0);
             errdefer alloc.free(proofs);
             var proven: usize = 0;
@@ -2907,7 +2904,7 @@ pub const BoundTableReadSource = struct {
             // The last native open or proof can finish after cancellation.
             // Retain cleanup ownership until every participant is ready.
             try checkScanOptionsActive(input.opts);
-            const combined = try @import("../storage/relational_read_set.zig").Set.create(alloc, views, true);
+            const combined = try CursorCleanup.combine(alloc, views, true);
             opened = 0;
             return .{ .view = combined, .owner_proofs = proofs };
         }
@@ -3012,7 +3009,7 @@ pub const BoundTableReadSource = struct {
         const views = try alloc.alloc(@import("antfly_local_sources").api_table_read_source.RelationalReadView, scans.len);
         errdefer alloc.free(views);
         owner.* = .{ .alloc = alloc, .views = views };
-        errdefer for (owner.views[0..owner.opened]) |view| view.deinit();
+        errdefer CursorCleanup.releaseViews(owner.views[0..owner.opened]);
         var fence = (try self.db.tryStatementReadFence()) orelse return error.Backpressured;
         var fence_held = true;
         defer if (fence_held) fence.release();
@@ -4779,7 +4776,7 @@ pub const ProvisionedTableReadSource = struct {
         const views = try alloc.alloc(ReadView, prepared.group_ids.len);
         defer alloc.free(views);
         var opened: usize = 0;
-        errdefer for (views[0..opened]) |view| view.deinit();
+        errdefer CursorCleanup.releaseViews(views[0..opened]);
 
         const native_budget = table_catalog.RoutingBudget{ .deadline_ns = opts.execution_deadline_ns };
         var wait_budget = self.catalog.budget(self.catalog.deadlineFrom(native_budget));
@@ -4813,7 +4810,7 @@ pub const ProvisionedTableReadSource = struct {
         // All views are pinned within the same interval of frozen primary
         // and replay mutation. Revalidate every capability before publication.
         for (fences) |fence| try fence.validate();
-        const combined = try @import("../storage/relational_read_set.zig").Set.create(alloc, views, !row_query.auto_index and row_query.text_filter == null);
+        const combined = try CursorCleanup.combine(alloc, views, !row_query.auto_index and row_query.text_filter == null);
         opened = 0;
         return combined;
     }
@@ -4829,7 +4826,7 @@ pub const ProvisionedTableReadSource = struct {
 
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.views[0..self.view_count]) |view| view.deinit();
+            CursorCleanup.releaseViews(self.views[0..self.view_count]);
             for (self.prepared[0..self.prepared_count]) |*prepared| prepared.deinit();
             self.alloc.free(self.views);
             self.alloc.free(self.prepared);
@@ -4907,7 +4904,8 @@ pub const ProvisionedTableReadSource = struct {
         // Initialization above owns only allocations; from here the helper
         // releases all initialized snapshots and routing activity on failure.
         return finishRelationalStatement(self, alloc, scans, consistency, retained) catch |err| {
-            for (retained.views[0..retained.view_count]) |view| view.deinit();
+            // finishRelationalStatement retires completed and partial views
+            // together with their acquisition fences before returning an error.
             for (retained.prepared[0..retained.prepared_count]) |*prepared| prepared.deinit();
             alloc.free(statement_views);
             return err;
@@ -5350,7 +5348,10 @@ pub const ProvisionedTableReadSource = struct {
         const fences = try temporary.alloc(Fence, participants.items.len);
         var held: usize = 0;
         var capture_read_unavailable = false;
-        defer for (fences[0..held]) |fence| fence.deinit();
+        var cleanup = CursorCleanup{};
+        defer cleanup.finish();
+        errdefer cleanup.collectViews(retained.views[0..retained.view_count]);
+        defer cleanup.collectFences(fences[0..held]);
         while (true) {
             wait_budget.checkpoint() catch |err| return if (capture_read_unavailable and err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
             for (scans) |input| if (input.opts.cancellation) |token| try token.check();
@@ -5375,8 +5376,9 @@ pub const ProvisionedTableReadSource = struct {
                 held += 1;
             }
             if (held == fences.len) break;
-            for (fences[0..held]) |fence| fence.deinit();
+            cleanup.collectFences(fences[0..held]);
             held = 0;
+            cleanup.finish();
             wait_budget.sleepNs(std.time.ns_per_ms) catch |err| return if (capture_read_unavailable and err == error.CatalogRoutingSnapshotTimeout) error.SqlStatementReadUnavailable else err;
         }
         const proof_lists = try retained.proof_arena.allocator().alloc([]const table_read_source.RelationalStatementRead.OwnerRangeProof, scans.len);
@@ -5385,7 +5387,7 @@ pub const ProvisionedTableReadSource = struct {
         for (scans, mapping, 0..) |input, owner_indices, scan_index| {
             const views = try temporary.alloc(View, owner_indices.len);
             var opened: usize = 0;
-            errdefer for (views[0..opened]) |view| view.deinit();
+            errdefer cleanup.collectViews(views[0..opened]);
             const proof_groups = if (input.opts.include_range_proofs) try retained.proof_arena.allocator().alloc(table_read_source.RelationalStatementRead.OwnerRangeProof, owner_indices.len) else null;
             for (owner_indices, views, 0..) |index, *view, owner_index| {
                 try wait_budget.checkpoint();
@@ -5423,7 +5425,7 @@ pub const ProvisionedTableReadSource = struct {
                 }
                 if (span == null) return error.UnsupportedSqlExecution;
             }
-            retained.views[scan_index] = try @import("../storage/relational_read_set.zig").Set.create(alloc, views, row_query.index == null and !row_query.auto_index and row_query.text_filter == null);
+            retained.views[scan_index] = try CursorCleanup.combine(alloc, views, row_query.index == null and !row_query.auto_index and row_query.text_filter == null);
             opened = 0;
             retained.view_count += 1;
         }
@@ -5453,7 +5455,7 @@ pub const ProvisionedTableReadSource = struct {
         const views = try alloc.alloc(table_read_source.RelationalReadView, prepared.group_ids.len);
         defer alloc.free(views);
         var opened: usize = 0;
-        errdefer for (views[0..opened]) |view| view.deinit();
+        errdefer CursorCleanup.releaseViews(views[0..opened]);
         for (views, 0..) |*view, index| {
             if (input.opts.cancellation) |token| try token.check();
             const fence = prepared.fenceAt(index, input.opts.execution_deadline_ns, input.opts.cancellation);
@@ -5474,7 +5476,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             opened += 1;
         }
-        return @import("../storage/relational_read_set.zig").Set.create(alloc, views, true);
+        return CursorCleanup.combine(alloc, views, true);
     }
 
     fn openFrozenRelationalReadGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table: []const u8, binding: table_read_source.FrozenBinding, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions) !table_read_source.RelationalReadView {
@@ -22782,6 +22784,7 @@ fn consumerTests() type {
                 persistently_unavailable: bool = false,
                 opens: usize = 0,
                 opens_since_capture: usize = 0,
+                fail_second_proof: bool = false,
                 fail_final_validation: bool = false,
                 closes: usize = 0,
                 releases: usize = 0,
@@ -22822,6 +22825,7 @@ fn consumerTests() type {
                 fn proofs(ptr: *anyopaque, alloc: std.mem.Allocator) ![]@import("antfly_local_sources").storage_range_protection.Proof {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(self.held);
+                    if (self.fail_second_proof and self.opens_since_capture == 2) return error.Canceled;
                     return alloc.dupe(@import("antfly_local_sources").storage_range_protection.Proof, &.{.{ .bucket = 101, .generation = 7 }});
                 }
                 fn release(ptr: *anyopaque) void {
@@ -22881,6 +22885,16 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 3), fixture.releases);
             retried.deinit();
             try std.testing.expectEqual(@as(usize, 6), fixture.closes);
+            try std.testing.expectEqual(@as(usize, 0), admission.active);
+            try std.testing.expect(!fixture.held);
+            // Cancellation after the second fork has opened owns both the
+            // completed set and an unmerged prefix, but only one apply fence.
+            fixture.fail_second_proof = true;
+            try std.testing.expectError(error.Canceled, routed.source().openRelationalStatement(std.testing.allocator, &.{ input, input }, .stale));
+            fixture.fail_second_proof = false;
+            try std.testing.expectEqual(@as(usize, 8), fixture.opens);
+            try std.testing.expectEqual(fixture.opens, fixture.closes);
+            try std.testing.expectEqual(@as(usize, 4), fixture.releases);
             try std.testing.expectEqual(@as(usize, 0), admission.active);
             try std.testing.expect(!fixture.held);
             // A nested read attempt can time out before the SQL caller does.
