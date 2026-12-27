@@ -25,13 +25,17 @@ const metadata_transition_state = @import("transition_state.zig");
 
 pub fn placementEvidence(a: Allocator, snapshot: *const metadata_api.AdminSnapshot) !?metadata_reconciler.StoreEvidenceIndex {
     for (snapshot.placement_intents) |intent| {
-        if (intent.record.bootstrap_mode == .quepaxa_genesis) return try metadata_reconciler.StoreEvidenceIndex.init(a, .{
-            .placement_intents = snapshot.placement_intents,
-            .stores = snapshot.stores,
-            .merged_group_statuses = snapshot.merged_group_statuses,
-        });
+        if (intent.record.bootstrap_mode == .quepaxa_genesis) return try indexReports(a, snapshot);
     }
     return null;
+}
+
+fn indexReports(a: Allocator, snapshot: *const metadata_api.AdminSnapshot) !metadata_reconciler.StoreEvidenceIndex {
+    return metadata_reconciler.StoreEvidenceIndex.init(a, .{
+        .placement_intents = snapshot.placement_intents,
+        .stores = snapshot.stores,
+        .merged_group_statuses = snapshot.merged_group_statuses,
+    });
 }
 
 /// A local catalog can observe its projection before remote routing is
@@ -40,7 +44,10 @@ pub fn placementEvidence(a: Allocator, snapshot: *const metadata_api.AdminSnapsh
 pub const Requirement = enum { local, routed, backfill, write_quorum };
 
 pub fn projected(a: Allocator, snapshot: *const metadata_api.AdminSnapshot, table_id: u64, requirement: Requirement) !bool {
-    var placements = try placementEvidence(a, snapshot);
+    var placements: ?metadata_reconciler.StoreEvidenceIndex = if (requirement == .write_quorum)
+        try indexReports(a, snapshot)
+    else
+        try placementEvidence(a, snapshot);
     defer if (placements) |*index| index.deinit();
     return tableReady(snapshot, if (placements) |*index| index else null, table_id, requirement);
 }
@@ -72,9 +79,8 @@ fn groupReady(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const m
     }
     if (requirement != .local and !status.leader_known) return false;
     if (requirement == .write_quorum) {
-        const expected = countPlacementIntentsForGroup(snapshot.placement_intents, group_id);
-        if (expected == 0 or status.leader_store_id == 0) return false;
-        return countHealthyStoresReportingGroup(snapshot.stores, group_id, true) >= expected / 2 + 1;
+        const evidence = placements orelse return false;
+        return evidence.hasFreshRaftQuorum(snapshot.placement_intents, status, .{}, now_ms);
     }
     return groupHasExpectedHealthyPlacement(snapshot, group_id, status);
 }
@@ -119,7 +125,7 @@ fn groupHasExpectedHealthyPlacement(
         return status.healthy_voter_reports >= status.voter_count;
     }
     if (expected == 0) return true;
-    return countHealthyStoresReportingGroup(snapshot.stores, group_id, false) >= expected;
+    return countHealthyStoresReportingGroup(snapshot.stores, group_id) >= expected;
 }
 
 fn countPlacementIntentsForGroup(intents: anytype, group_id: u64) u16 {
@@ -130,13 +136,13 @@ fn countPlacementIntentsForGroup(intents: anytype, group_id: u64) u16 {
     return count;
 }
 
-fn countHealthyStoresReportingGroup(stores: []const metadata_table_manager.StoreRecord, group_id: u64, require_voter: bool) usize {
+fn countHealthyStoresReportingGroup(stores: []const metadata_table_manager.StoreRecord, group_id: u64) usize {
     var count: usize = 0;
     for (stores) |store| {
         if (!store.live) continue;
         if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
         for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id or (require_voter and !group_status.local_voter)) continue;
+            if (group_status.group_id != group_id) continue;
             count += 1;
             break;
         }
@@ -144,7 +150,7 @@ fn countHealthyStoresReportingGroup(stores: []const metadata_table_manager.Store
     return count;
 }
 
-test "catalog convergence uses fresh placement reports for all QuePaxa consumer paths" {
+test "catalog convergence checks fresh voter reports and relocation generations on both engines" {
     try checkPlacement(3);
     try checkPlacement(5);
 }
@@ -210,4 +216,30 @@ fn checkPlacement(comptime count: usize) !void {
     member.raft_term = 0;
     placements[0].serving_state = .draining;
     try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+
+    // Reuse the same stale minority. The raw store count stays at a
+    // majority throughout. The merged leader alone cannot vouch for it.
+    for (&placements) |*intent| intent.record.bootstrap_mode = .persisted;
+    placements[0].serving_state = .serving;
+    const leader = count - 1;
+    reports[leader].local_leader = true;
+    statuses[0].leader_known = true;
+    statuses[0].leader_store_id = stores[leader].store_id;
+    statuses[0].healthy_voter_reports = count;
+    try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
+    placements[count / 2].relocation_generation += 1;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.relocation_generation += 1;
+    try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
+    member.voter_set_fingerprint[0] ^= 1;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.voter_set_fingerprint = fingerprint;
+    stores[count / 2].node_id += count;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    stores[count / 2].node_id -= count;
+    for (&reports) |*report| report.updated_at_millis = now;
+    reports[leader].local_leader = false;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    reports[leader].local_leader = true;
+    try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
 }

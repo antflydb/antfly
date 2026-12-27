@@ -2147,6 +2147,44 @@ pub const StoreEvidenceIndex = struct {
         return topology.quepaxa;
     }
 
+    /// Count each placed voter once at its current relocation generation.
+    /// A merged status alone can outlive a move, including a move back to the
+    /// original store. Only the current leader and a fresh majority qualify.
+    pub fn hasFreshRaftQuorum(
+        self: *const StoreEvidenceIndex,
+        intents: []const raft_reconciler.PlacementIntent,
+        status: MergedGroupStatus,
+        config: Reconciler.Config,
+        now_ms: u64,
+    ) bool {
+        const topology = self.placement_topology_by_group.get(status.group_id) orelse return false;
+        if (topology.quepaxa or !topology.initialized or topology.ambiguous or topology.member_count == 0 or
+            topology.voter_count != topology.member_count or !status.leader_known or status.leader_store_id == 0)
+            return false;
+        if ((status.voter_count_known and status.voter_count != topology.voter_count) or
+            (status.voter_set_known and !std.meta.eql(status.voter_set_fingerprint, topology.voter_set_fingerprint)))
+            return false;
+        var leader = false;
+        var healthy: usize = 0;
+        for (intents) |intent| {
+            if (intent.record.group_id != status.group_id) continue;
+            if (intent.record.bootstrap_mode == .quepaxa_genesis or intent.serving_state != .serving) return false;
+            const store = self.storeForIntent(intent) orelse continue;
+            if (!healthyStore(store.*) or store.drain_requested) continue;
+            const report = self.statusForStore(status.group_id, store.store_id) orelse continue;
+            if (report.relocation_generation != intent.relocation_generation or !report.local_voter or
+                report.joint_consensus or report.transition_pending or
+                (report.replay_required and !report.replay_caught_up) or
+                (report.voter_count != 0 and report.voter_count != topology.voter_count) or
+                (report.voter_set_known and !std.meta.eql(report.voter_set_fingerprint, topology.voter_set_fingerprint)) or
+                !observationFresh(config, report.updated_at_millis, now_ms))
+                continue;
+            if (store.store_id == status.leader_store_id and report.local_leader) leader = true;
+            healthy += 1;
+        }
+        return leader and healthy >= topology.voter_count / 2 + 1;
+    }
+
     pub fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
         return self.freshQuePaxaVoters(group_id, config, now_ms, false);
     }
