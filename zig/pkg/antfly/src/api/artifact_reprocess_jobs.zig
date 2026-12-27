@@ -104,7 +104,22 @@ pub const JobState = struct {
 
 pub const BeginAdvanceResult = struct {
     encoded: []u8,
-    started: bool,
+    owner: ?struct { store: *Store, job_id: u64 } = null,
+
+    pub fn started(self: @This()) bool {
+        return self.owner != null;
+    }
+
+    pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.encoded);
+        if (self.owner) |owner| {
+            const store = owner.store;
+            lockAtomic(&store.mutex);
+            defer store.mutex.unlock();
+            const removed = store.advances.fetchRemove(owner.job_id).?;
+            if (removed.value) store.next_expiry_ms = 0;
+        }
+    }
 };
 
 pub const Store = struct {
@@ -119,6 +134,10 @@ pub const Store = struct {
     // Without a durable store this map owns every live record. With one,
     // it is a bounded cache. Large records go directly to the caller.
     jobs: std.AutoArrayHashMapUnmanaged(u64, Entry) = .empty,
+    // A slow pass can outlive the persisted timeout or its cache entry.
+    // Keep one ID per live handler. The flag asks cleanup to revisit an
+    // overdue job once its handler exits, including on an error path.
+    advances: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     next_job_id: u64 = 1,
     cached_bytes: usize = 0,
     victim: usize = 0,
@@ -143,6 +162,7 @@ pub const Store = struct {
         if (self.history_cursor) |key| self.alloc.free(key);
         for (self.jobs.values()) |value| self.alloc.free(value.bytes);
         self.jobs.deinit(self.alloc);
+        self.advances.deinit(self.alloc);
         if (self.opened_store) |store| {
             store.deinit();
             self.alloc.destroy(store);
@@ -328,17 +348,20 @@ pub const Store = struct {
         var job = record.state.value;
         const running = std.mem.eql(u8, job.phase, phaseString(.running));
         const leased = running and !leaseExpired(now_ms, job.last_updated_at_millis, running_lease_timeout_ms);
-        if (isTerminalPhase(job.phase) or leased)
-            return .{ .encoded = try alloc.dupe(u8, record.read.bytes), .started = false };
+        if (isTerminalPhase(job.phase) or leased or self.advances.contains(job.job_id))
+            return .{ .encoded = try alloc.dupe(u8, record.read.bytes) };
         if (job.cancel_requested) {
             job.last_error = "cancel_requested";
-            return .{ .encoded = try self.transitionLocked(alloc, job, .cancelled, now_ms), .started = false };
+            return .{ .encoded = try self.transitionLocked(alloc, job, .cancelled, now_ms) };
         }
         if (!running and !jobStateTransitionTokenMatches(job, expected))
-            return .{ .encoded = try alloc.dupe(u8, record.read.bytes), .started = false };
+            return .{ .encoded = try alloc.dupe(u8, record.read.bytes) };
 
+        try self.advances.ensureUnusedCapacity(self.alloc, 1);
         job.attempt_id +|= 1;
-        return .{ .encoded = try self.transitionLocked(alloc, job, .running, now_ms), .started = true };
+        const encoded = try self.transitionLocked(alloc, job, .running, now_ms);
+        self.advances.putAssumeCapacityNoClobber(job.job_id, false);
+        return .{ .encoded = encoded, .owner = .{ .store = self, .job_id = job.job_id } };
     }
 
     pub fn requestCancel(self: *Store, alloc: std.mem.Allocator, expected: JobState) ![]u8 {
@@ -361,6 +384,18 @@ pub const Store = struct {
         if (expires != 0) self.next_expiry_ms = @min(self.next_expiry_ms, expires);
     }
 
+    fn expiredLocked(self: *Store, id: u64, expires: u64, now_ms: u64) bool {
+        if (expires == 0 or expires > now_ms) {
+            self.noteExpiry(expires);
+            return false;
+        }
+        if (self.advances.getPtr(id)) |revisit| {
+            revisit.* = true;
+            return false;
+        }
+        return true;
+    }
+
     // A supervisor tick processes at most one page. Recompute the earliest
     // deadline during a pass and fold in concurrent writes between pages.
     pub fn cleanupExpiredJobs(self: *Store) void {
@@ -381,12 +416,9 @@ pub const Store = struct {
         var remaining = page_rows;
         while (index < self.jobs.count() and remaining != 0) : (remaining -= 1) {
             const expires = self.jobs.values()[index].expires_at_millis;
-            if (expires != 0 and expires <= now_ms) {
+            if (self.expiredLocked(self.jobs.keys()[index], expires, now_ms)) {
                 self.removeAtLocked(index);
-            } else {
-                self.noteExpiry(expires);
-                index += 1;
-            }
+            } else index += 1;
         }
         self.cleanup_offset = if (index == self.jobs.count()) null else index;
     }
@@ -548,13 +580,12 @@ pub const Store = struct {
                     try self.recoverAttemptLocked(store, kv, now_ms);
                     continue;
                 }
-            } else if (record.expires_at_millis != 0 and record.expires_at_millis <= now_ms) {
+                self.noteExpiry(record.expires_at_millis);
+            } else if (self.expiredLocked(record.job_id, record.expires_at_millis, now_ms)) {
                 keys[count] = kv.key;
                 ids[count] = record.job_id;
                 count += 1;
-                continue;
             }
-            self.noteExpiry(record.expires_at_millis);
         }
         if (count != 0) {
             // Invalidate even if deletion committed without an acknowledgement.
@@ -720,15 +751,15 @@ test "artifact reprocess job store guards duplicate advances and stale pass reco
     defer parsed_start.deinit();
 
     const first_begin = try store.beginAdvance(alloc, parsed_start.value);
-    defer alloc.free(first_begin.encoded);
-    try std.testing.expect(first_begin.started);
+    defer first_begin.deinit(alloc);
+    try std.testing.expect(first_begin.started());
     var parsed_running = try std.json.parseFromSlice(JobState, alloc, first_begin.encoded, .{ .ignore_unknown_fields = true });
     defer parsed_running.deinit();
     try std.testing.expectEqualStrings("running", parsed_running.value.phase);
 
     const duplicate_begin = try store.beginAdvance(alloc, parsed_start.value);
-    defer alloc.free(duplicate_begin.encoded);
-    try std.testing.expect(!duplicate_begin.started);
+    defer duplicate_begin.deinit(alloc);
+    try std.testing.expect(!duplicate_begin.started());
     var parsed_duplicate = try std.json.parseFromSlice(JobState, alloc, duplicate_begin.encoded, .{ .ignore_unknown_fields = true });
     defer parsed_duplicate.deinit();
     try std.testing.expectEqualStrings("running", parsed_duplicate.value.phase);
@@ -762,11 +793,13 @@ test "artifact reprocess job before routing leaves the original bound and respec
     defer a.free(initial);
     var queued = try std.json.parseFromSlice(JobState, a, initial, .{});
     defer queued.deinit();
-    const first = try store.beginAdvance(a, queued.value);
-    defer a.free(first.encoded);
-    var started = try std.json.parseFromSlice(JobState, a, first.encoded, .{});
-    defer started.deinit();
-    const deferred = try store.markPhase(a, started.value, .queued, null);
+    const deferred = blk: {
+        const first = try store.beginAdvance(a, queued.value);
+        defer first.deinit(a);
+        var started = try std.json.parseFromSlice(JobState, a, first.encoded, .{});
+        defer started.deinit();
+        break :blk try store.markPhase(a, started.value, .queued, null);
+    };
     defer a.free(deferred);
     var waiting = try std.json.parseFromSlice(JobState, a, deferred, .{});
     defer waiting.deinit();
@@ -774,8 +807,8 @@ test "artifact reprocess job before routing leaves the original bound and respec
     try std.testing.expectEqualStrings("abc", waiting.value.from_key);
     try std.testing.expect(waiting.value.next_key == null and waiting.value.scanned == 0);
     const retry = try store.beginAdvance(a, waiting.value);
-    defer a.free(retry.encoded);
-    try std.testing.expect(retry.started);
+    defer retry.deinit(a);
+    try std.testing.expect(retry.started());
     var second = try std.json.parseFromSlice(JobState, a, retry.encoded, .{});
     defer second.deinit();
     a.free(try store.requestCancel(a, second.value));
@@ -900,8 +933,8 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer parsed.deinit();
         try std.testing.expectEqual(@as(u64, 1), parsed.value.job_id);
         const advance = try store.beginAdvance(alloc, parsed.value);
-        defer alloc.free(advance.encoded);
-        try std.testing.expect(advance.started);
+        defer advance.deinit(alloc);
+        try std.testing.expect(advance.started());
     }
 
     {
@@ -1103,6 +1136,99 @@ test "artifact reprocess job admission does not wrap an exhausted durable sequen
     try std.testing.expectEqual(0, store.jobs.count());
 }
 
+test "artifact reprocess job allocation failure never leaves an unowned running attempt" {
+    const Fixture = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var store = Store.init(a, .{});
+            defer store.deinit();
+            const initial = try store.startJob(a, "docs", "advice", .{});
+            defer a.free(initial);
+            const queued = try std.json.parseFromSlice(JobState, a, initial, .{});
+            defer queued.deinit();
+            {
+                const claim = store.beginAdvance(a, queued.value) catch |err| {
+                    try std.testing.expectEqual(0, store.advances.count());
+                    try std.testing.expectEqualStrings(initial, store.jobs.get(queued.value.job_id).?.bytes);
+                    return err;
+                };
+                defer claim.deinit(a);
+                try std.testing.expect(claim.started());
+            }
+            try std.testing.expectEqual(0, store.advances.count());
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "artifact reprocess job keeps one owner when a page outlives the running timeout" {
+    try testOverdueAdvance(null, false);
+}
+
+test "artifact reprocess job cleanup leaves a live overdue page alone" {
+    try testOverdueAdvance(null, true);
+}
+
+test "artifact reprocess job ownership survives durable cache eviction" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/overdue", .{tmp.sub_path});
+    defer a.free(path);
+    var opened = try OpenedStore.open(a, path);
+    defer opened.deinit();
+    try testOverdueAdvance(opened.docstore, true);
+    try testOverdueAdvance(opened.docstore, false);
+}
+
+fn testOverdueAdvance(durable: ?*docstore_mod.DocStore, sweep: bool) !void {
+    const a = std.testing.allocator;
+    var store = Store.init(a, .{});
+    defer store.deinit();
+    if (durable) |db| try store.attachBorrowedStore(db);
+    const initial = try store.startJob(a, "docs", "advice", .{ .model_binding = @splat(9) });
+    defer a.free(initial);
+    const queued = try std.json.parseFromSlice(JobState, a, initial, .{});
+    defer queued.deinit();
+    const id = queued.value.job_id;
+    {
+        const claim = try store.beginAdvance(a, queued.value);
+        defer claim.deinit(a);
+        try std.testing.expect(claim.started());
+        const lease = try std.json.parseFromSlice(JobState, a, claim.encoded, .{});
+        defer lease.deinit();
+
+        // Age the durable lease while the handler still owns the pass.
+        var overdue = lease.value;
+        overdue.last_updated_at_millis = 1;
+        overdue.expires_at_millis = 1 + running_lease_timeout_ms;
+        const aged = try encodeState(a, overdue);
+        defer a.free(aged);
+        try store.storeEncoded(id, aged, null, overdue.expires_at_millis);
+        if (durable != null) store.removeAtLocked(store.jobs.getIndex(id).?);
+        if (sweep) {
+            store.cleanupExpiredJobs();
+            const saved = (try store.loadJobAlloc(a, id)) orelse return error.LiveAdvanceExpired;
+            defer a.free(saved);
+            try std.testing.expectEqualStrings(aged, saved);
+        } else {
+            const duplicate = try store.beginAdvance(a, overdue);
+            defer duplicate.deinit(a);
+            try std.testing.expect(!duplicate.started());
+            try std.testing.expectEqualStrings(aged, duplicate.encoded);
+        }
+    }
+
+    // An abandoned request must not pin its job indefinitely.
+    if (sweep) {
+        store.cleanupExpiredJobs();
+        try std.testing.expect((try store.loadJobAlloc(a, id)) == null);
+    } else {
+        const reclaimed = try store.beginAdvance(a, queued.value);
+        defer reclaimed.deinit(a);
+        try std.testing.expect(reclaimed.started());
+    }
+}
+
 test "artifact reprocess job expiry respects a live advance and preserves its stored binding" {
     const alloc = std.testing.allocator;
     var store = Store.init(alloc, .{ .artifact_reprocess_job_retention_ms = 0 });
@@ -1112,16 +1238,18 @@ test "artifact reprocess job expiry respects a live advance and preserves its st
     defer alloc.free(job);
     const queued = try std.json.parseFromSlice(JobState, alloc, job, .{});
     defer queued.deinit();
-    const lease = try store.beginAdvance(alloc, queued.value);
-    defer alloc.free(lease.encoded);
-    try std.testing.expect(lease.started);
-    store.cleanupExpiredJobs();
-    try std.testing.expectEqual(1, store.jobs.count());
-    const running = try std.json.parseFromSlice(JobState, alloc, lease.encoded, .{});
-    defer running.deinit();
-    var projection = running.value;
-    projection.model_binding = null;
-    const done = try store.recordPass(alloc, projection, .{});
+    const done = blk: {
+        const lease = try store.beginAdvance(alloc, queued.value);
+        defer lease.deinit(alloc);
+        try std.testing.expect(lease.started());
+        store.cleanupExpiredJobs();
+        try std.testing.expectEqual(1, store.jobs.count());
+        const running = try std.json.parseFromSlice(JobState, alloc, lease.encoded, .{});
+        defer running.deinit();
+        var projection = running.value;
+        projection.model_binding = null;
+        break :blk try store.recordPass(alloc, projection, .{});
+    };
     defer alloc.free(done);
     const completed = try std.json.parseFromSlice(JobState, alloc, done, .{});
     defer completed.deinit();

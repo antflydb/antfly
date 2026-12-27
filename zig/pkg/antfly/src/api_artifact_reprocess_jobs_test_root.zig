@@ -151,8 +151,8 @@ test "artifact reprocess job store applies running cancellation at pass boundary
     defer parsed_start.deinit();
 
     const begin = try store.beginAdvance(alloc, parsed_start.value);
-    defer alloc.free(begin.encoded);
-    try std.testing.expect(begin.started);
+    defer begin.deinit(alloc);
+    try std.testing.expect(begin.started());
     var parsed_running = try std.json.parseFromSlice(artifact_reprocess_jobs.JobState, alloc, begin.encoded, .{ .ignore_unknown_fields = true });
     defer parsed_running.deinit();
 
@@ -190,8 +190,8 @@ test "artifact reprocess job store records cancel requested across stale queued 
     defer parsed_start.deinit();
 
     const begin = try store.beginAdvance(alloc, parsed_start.value);
-    defer alloc.free(begin.encoded);
-    try std.testing.expect(begin.started);
+    defer begin.deinit(alloc);
+    try std.testing.expect(begin.started());
 
     const cancelling = try store.requestCancel(alloc, parsed_start.value);
     defer alloc.free(cancelling);
