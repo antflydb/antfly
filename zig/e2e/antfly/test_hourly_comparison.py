@@ -2293,7 +2293,7 @@ def test_reader_stream_unpaced_has_no_imputed_schedule():
         assert data[field] is None
 
 
-def pacing_by_intent(streams):
+def pacing_by_intent(streams, observations=None, *, origin=0, period=0):
     """Compare actual request mix with the slots offered to each reader."""
     total = sum(s["issued"] for s in streams)
     scheduled = sum(s["scheduled"] or 0 for s in streams)
@@ -2317,7 +2317,47 @@ def pacing_by_intent(streams):
             missed=offered - issued if offered is not None else None,
             issued_fraction=issued / offered if offered else None,
         )
+        if offered and observations is not None:
+            # Compare exactly against the slot deadline before histogram
+            # rounding. Missed offers have no latency or execution route.
+            limit = CLIENT_TARGET_MS[kind] * 1_000_000
+            required = (99 * offered + 99) // 100
+            on_time = sum(
+                1
+                for client, events in observations
+                if client == kind
+                for _, finished, slot, route in events
+                if route is not None and finished < origin + (slot - 1) * period + limit
+            )
+            result[kind].update(
+                offered_rank=required,
+                on_time=on_time,
+                offered_target_met=on_time >= required if issued >= required else None,
+            )
     return result
+
+
+def test_offered_p99_needs_enough_verified_slots_below_the_deadline():
+    ms = 1_000_000
+    events = [(i * 100 * ms, (i * 100 + 3) * ms, i + 1, "scan") for i in range(197)]
+
+    def observe():
+        stream = dict(kind="forced", scheduled=200, issued=len(events))
+        return pacing_by_intent([stream], [("forced", events)], period=100 * ms)[
+            "forced"
+        ]
+
+    assert observe()["offered_target_met"] is None
+    # 197 fast and one slow response pass issued p99, but two missed
+    # offers require 198 below-target completions for the offered rank.
+    events.append((19700 * ms, 20050 * ms, 198, "scan"))
+    assert observe()["offered_target_met"] is False
+    events[-1] = (19710 * ms, 19900 * ms, 198, "scan")  # dispatch delay counts
+    assert observe()["offered_target_met"] is False
+    events[-1] = (19710 * ms, 19900 * ms - 1, 198, None)
+    assert observe()["offered_target_met"] is False
+    events[-1] = (19710 * ms, 19900 * ms - 1, 198, "scan")
+    assert observe()["offered_target_met"] is True
 
 
 def test_pacing_by_intent_keeps_missed_slots_and_drained_failures_in_mix():
@@ -3269,8 +3309,16 @@ def test_operation_targets_do_not_conflate_pooled_latency_with_client_workload()
     assert not runner["unmet_targets"](metrics)
     workload = runner["workload_checks"]
     assert workload(metrics) == dict(
-        normal_including_fallbacks=False, paced_mix_acquisition=False
+        normal_including_fallbacks=False,
+        paced_mix_acquisition=False,
+        offered_deadlines=False,
     )
+    metrics["pacing_by_intent"] = dict(
+        normal=dict(offered_target_met=True), forced=dict(offered_target_met=None)
+    )
+    assert workload(metrics)["offered_deadlines"] is False
+    metrics["pacing_by_intent"]["forced"]["offered_target_met"] = True
+    assert workload(metrics)["offered_deadlines"] is True
     metrics["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 19.99
     assert workload(metrics)["paced_mix_acquisition"] is True
     metrics["admission_by_intent"].clear()
@@ -3296,6 +3344,18 @@ def test_comparison_requires_concurrent_materialization_and_complete_controls():
     }
     candidate["workload"] = "isolated"
     assert missing(coverage(runs, order)) == {"upstream": ["confirmed_commit"]}
+
+
+def test_maintenance_intervals_are_distinct_comparison_arms():
+    runner, _, _ = comparison_coverage_fixture()
+    scope = runner["qualification_kind"]
+    assert scope("release", "skewed", 100, 5) == "latency"
+    assert scope("release", "skewed", 100, 100) == "serving_default_latency"
+    assert scope("release", "skewed", 100, 60000) == "diagnostic"
+    assert (
+        scope("release", "balanced", 0, 100)
+        == "serving_default_balanced_saturation_control"
+    )
 
 
 def test_comparison_keeps_paced_demand_separate_from_issued_samples():
@@ -3537,6 +3597,77 @@ def test_comparison_sentinel_changes_final_histogram(rounds, layout):
     rows.update(hourly_documents(hours, prefixes, [0], rounds + 1))
     after = Counter(row["at"] for row in rows.values())
     assert before != after == sentinel_counts(before, hours, rounds)
+
+
+def passed_seed(initial, observed):
+    """Compare row versions on the validated, fixed roster, ignoring idle closes."""
+    if not initial.get("revisions"):
+        return False
+    seed = initial["revisions"]
+    for shard in observed["shard_reads"]:
+        floor = seed[shard["group_id"]]
+        if floor > 0 and shard["consistency"]["read_revision"] > floor:
+            return True
+    return False
+
+
+def replacement_overlap(streams, deliveries, advanced_rows, receipts, origin):
+    """Count validated replies delivered between two confirmed replacements."""
+    confirmed = [
+        origin + r["start_ns"] + r["confirmed_ns"]
+        for r in receipts
+        if "confirmed_ns" in r
+    ]
+    delivered, advanced = Counter(), Counter()
+    if len(confirmed) >= 2:
+        for (kind, events), stamps, changes in zip(
+            streams, deliveries, advanced_rows, strict=True
+        ):
+            for (_, _, _, route), stamp, changed in zip(
+                events, stamps, changes, strict=True
+            ):
+                if (
+                    route is None
+                    or stamp is None
+                    or not confirmed[0] < stamp < confirmed[-1]
+                ):
+                    continue
+                label = kind + "/" + route
+                delivered[label] += 1
+                if changed:
+                    advanced[label] += 1
+    return dict(delivered=dict(delivered), advanced=dict(advanced))
+
+
+def test_balanced_progress_requires_changed_rows_during_confirmed_writes():
+    initial = dict(revisions={1: 2, 2: 0}, instant=3)
+    final = dict(revisions={1: 3, 2: 0}, instant=5)
+    assert advanced(initial, final, final, 1)
+
+    def changed(first, second):
+        rows = [
+            dict(group_id=i, consistency=dict(read_revision=n))
+            for i, n in enumerate((first, second), 1)
+        ]
+        return passed_seed(initial, dict(shard_reads=rows))
+
+    assert not changed(2, 1) and changed(3, 0)
+    receipts = [dict(start_ns=1, confirmed_ns=9), dict(start_ns=10, confirmed_ns=20)]
+    streams = [
+        ("normal", [(100, 120, 1, "materialized_temporal")]),
+        ("forced", [(100, 121, 1, "scan"), (125, 135, 2, "scan")]),
+    ]
+    # The first arrived before the writer, the middle is still at the seed,
+    # and the last arrived at drain. Quiet cuts alone pass on this sequence.
+    overlap = replacement_overlap(
+        streams, [[101], [118, 130]], [[True], [False, True]], receipts, 100
+    )
+    assert overlap == dict(delivered={"forced/scan": 1}, advanced={})
+    overlap = replacement_overlap(
+        streams, [[119], [118, 129]], [[True], [False, True]], receipts, 100
+    )
+    assert overlap["advanced"] == {"normal/materialized_temporal": 1, "forced/scan": 1}
+    assert overlap["delivered"]["forced/scan"] == 2
 
 
 def advanced(initial, final, exact, populated):
@@ -3972,6 +4103,7 @@ def test_hourly_comparison(stateful_api):
 
     failed_windows = [[] for _ in range(4)]
     deliveries = [[] for _ in range(reader_count)]
+    advanced_rows = [bytearray() for _ in range(reader_count)]
     data_path = api._server.data_log_path
 
     def reader(index):
@@ -4015,6 +4147,11 @@ def test_hourly_comparison(stateful_api):
                 )
                 elapsed_ns = finished - started
                 deliveries[index].append(delivered)
+                # One bit of evidence per response. Reuse the parsed proof
+                # after stopping the clock. Retain no shard vectors or hits.
+                advanced_rows[index].append(
+                    active and status == "ok" and passed_seed(cuts[0], sample[0])
+                )
                 if status != "ok" and len(failed_windows[index]) < 4:
                     failed_windows[index].append(
                         (started, finished, status, offset, data_path.stat().st_size)
@@ -4202,6 +4339,9 @@ def test_hourly_comparison(stateful_api):
             if isolated and route != "failed":
                 verified[kind + "/" + route] += bins.total()
         outcomes.update(counts)
+    overlap = replacement_overlap(
+        reader_events, deliveries, advanced_rows, receipts, clock[0]
+    )
     final = [] if stopped else [quiet(1), quiet(2, True)]
     sentinel = []
     sentinel_receipts = []
@@ -4257,7 +4397,10 @@ def test_hourly_comparison(stateful_api):
         reader_clocks=reader_clocks(
             reader_events, deliveries, origin=clock[0], period=period
         ),
-        pacing_by_intent=pacing_by_intent(streams),
+        pacing_by_intent=pacing_by_intent(
+            streams, reader_events, origin=clock[0], period=period
+        ),
+        replacement_overlap=overlap,
         reader_period_ns=period,
         data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
@@ -4440,6 +4583,15 @@ def test_hourly_comparison(stateful_api):
             # A quiet probe or a response after the final write cannot
             # certify acceleration during concurrent ingestion.
             assert verified["normal/materialized_temporal"] > 0, report
+        if os.environ["ANTFLY_COMPARISON_SIZE"] == "release":
+            # Equal buckets cannot distinguish a changing publication from a
+            # cached seed. Controls without native proofs establish overlap only.
+            evidence = overlap["advanced" if active else "delivered"]
+            assert any(key.startswith("normal/") for key in evidence), overlap
+            if active:
+                assert evidence.get("normal/materialized_temporal", 0) > 0, overlap
+            if reader_mode == "mixed":
+                assert any(key.startswith("forced/") for key in evidence), overlap
     assert not isolated or outcomes.total() == 4 * rounds, report
     populated = sum(n > 0 for n in seed_rows_by_range)
     assert not active or advanced(*cuts, populated), report

@@ -61,8 +61,8 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
-- [x] Run 2114py3 passed 138 offline checks including equal scan
-  fallback rules and bounded timeout correlation. Six were skipped and
+- [x] Run 2114py5 passed 141 offline checks including timed row
+  progress, offered deadlines and maintenance cadence. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
 - [ ] Verify that the final ranked pin rejects a disconnected or
@@ -237,13 +237,22 @@ speedup. Include the release line when backport qualification begins.
 Use `--size release --reader-period-ms 100` for the paced latency gate.
 Omit the period for the separate saturation run. Both enforce the p99
 targets. Each balanced run is a control and cannot qualify the original
-skewed workload. Other cadences are diagnostic.
+skewed workload. The 5 ms maintenance tick is the comparison reference.
+The 100 ms serving default has its own control label. Other cadences
+are diagnostic. During the concurrent release run require both normal
+and forced replies delivered strictly between the first and last
+confirmed replacements. For the native arm, both a materialized reply
+and a forced scan must show a higher seeded row revision during that
+interval. A later quiet read cannot substitute for this evidence.
 The paced reader drops overdue slots. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
 Require each stream to issue at least the nearest rank of the offered
 p99. For 100 slots that is 99 requests. A reader issuing only four of
 six slots can report its own response times but cannot qualify that
-cadence. The harness never assigns latencies to missing requests.
+cadence. Also require enough validated replies before their scheduled
+deadlines in each reader class. With 200 offers and 198 attempts,
+all 198 must finish in time to cover rank 198. A shortfall in attempts
+means insufficient evidence. Missing slots receive no latency or route.
 Compare dispatch delay and scheduled-to-finish times for issued slots
 in `reader_clocks`. Compare delivery times across arms separately
 from client validation because the fresh arm checks additional proofs.

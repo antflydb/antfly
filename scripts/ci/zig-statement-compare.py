@@ -68,13 +68,18 @@ def comparable(load, previous, cpus):
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
 
 
-def qualification_kind(size, layout, reader_period_ms):
+def qualification_kind(size, layout, reader_period_ms, data_control_tick_ms):
     # A lower request rate can hide stalls. Only the original fixed-rate
     # and saturation workloads have release targets. Keep controls separate.
-    if size != "release" or reader_period_ms not in (0, 100):
+    if (
+        size != "release"
+        or reader_period_ms not in (0, 100)
+        or data_control_tick_ms not in (5, 100)
+    ):
         return "diagnostic"
     kind = "latency" if reader_period_ms else "saturation"
-    return kind if layout == "skewed" else "balanced_" + kind + "_control"
+    scope = kind if layout == "skewed" else "balanced_" + kind + "_control"
+    return scope if data_control_tick_ms == 5 else "serving_default_" + scope
 
 
 def unmet_targets(metrics):
@@ -95,6 +100,15 @@ def workload_checks(metrics):
     mix = metrics.get("admission_by_intent", {}).get("fixed_3_to_1_p99_ms")
     paced = metrics.get("reader_mode") == "mixed" and metrics.get("reader_period_ns")
     return {
+        # Require enough actual on-time responses for each stream type's
+        # offered rank as well as the separate issued-service percentile.
+        "offered_deadlines": all(
+            metrics.get("pacing_by_intent", {}).get(kind, {}).get("offered_target_met")
+            is True
+            for kind in ("normal", "forced")
+        )
+        if paced
+        else None,
         # Keep the original normal-client check including all declines.
         "normal_including_fallbacks": bool(normal.get("samples"))
         and normal.get("below_target") is True,
@@ -284,7 +298,9 @@ def main():
         parser.error("Data control interval must be 1..60000 ms")
     if args.reader_period_ms < 0:
         parser.error("Reader cadence cannot be negative")
-    scope = qualification_kind(args.size, args.layout, args.reader_period_ms)
+    scope = qualification_kind(
+        args.size, args.layout, args.reader_period_ms, args.data_control_tick_ms
+    )
     check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
     base = git(ROOT, "rev-parse", args.base_ref)
