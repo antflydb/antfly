@@ -9,6 +9,20 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2113 on `9ee49b07c1` includes upstream `2070d57fa3` and
+  passed all eight filtered Raft tests. The later inline receipt,
+  remount, scan and scheduling changes through `9bfd1e8866` require a
+  separate Zig run. A remount can occur after the worker detaches its
+  final goal. A later physical sample alone cannot reconstruct a higher
+  logical counter at the same tick.
+- Run 2113py4 passed 133 offline checks in the hourly comparison,
+  statement and participant loss modules. Six were skipped and 36
+  cluster cases excluded. The joined OpenAPI and Rust spec checks
+  and 14 OpenAPI path and graph error tests passed. At `098ccc52dc`
+  the Go SDK and Sources package suites passed with `GOWORK=off
+  go test -p 1 -count=1 ./...` in each module. Twelve SDK packages
+  and four Sources packages contained tests. These results cover
+  the shared public contract independently of live cluster behavior.
 - Run 2110d checked 2,506 reads across 100 replacements on 12,000
   rows and 16 shards. All 2,092 materialized and 414 forced results
   matched. Compilation overlapped the run. Among 1,788 acquisitions

@@ -61,12 +61,17 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed at `9ee49b07c1`.
-- [x] Run 2113py2 passed 132 offline checks including the two route
-  timing regressions. Six were skipped and 36 cluster tests excluded.
+- [x] Run 2113py4 passed 133 offline checks. Six were skipped and
+  36 cluster cases excluded. The joined OpenAPI and Rust mirror
+  matched. Fourteen schema tests and 16 Go package suites passed.
 - [ ] Verify decision receipts with handoff disabled, normal handoff,
   remote forwarding and all four restart cases. Both completed and
-  pending decisions need a usable revision. An observation failure
-  cannot erase a confirmed decision or weaken an indexed write.
+  pending decisions need a usable revision. Check empty, mismatched
+  and lost replies as well as cancellation during final confirmation.
+  No failed observation may erase a commit or weaken an indexed write.
+- [ ] Remount the final QuePaxa owner at a fixed physical clock.
+  Reject the stale proof, then advance through the pending logical
+  counter exactly once without a new user write.
 - [ ] Separate routing lookup and descriptor loading within admission.
   Report both for skewed and balanced runs using one build throughout.
 - [ ] Rerun the data-runtime suite after the typed predicate compile
