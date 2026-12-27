@@ -300,10 +300,12 @@ pub const HealthServer = struct {
     }
 
     fn refreshMetricsCacheSync(self: *HealthServer) !void {
+        // Include rendering time in the published age. A slow writer can
+        // otherwise make observations taken before a commit appear fresh.
+        const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
         const body = try buildMetricsBody(std.heap.page_allocator, self.metrics);
         errdefer std.heap.page_allocator.free(body);
 
-        const now_ms: u64 = @intCast(@divTrunc(platform_time.monotonicNs(), std.time.ns_per_ms));
         lockAtomic(&self.metrics_cache_mutex);
         const old = self.metrics_cache_body;
         self.metrics_cache_body = body;
@@ -381,6 +383,7 @@ const FakeReady = struct {
 
 const FakeMetrics = struct {
     call_count: usize = 0,
+    observed_ms: u64 = 0,
 
     fn iface(self: *FakeMetrics) MetricsWriter {
         return .{
@@ -392,6 +395,7 @@ const FakeMetrics = struct {
     fn writeMetrics(ptr: *anyopaque, writer: *std.Io.Writer) anyerror!void {
         const self: *FakeMetrics = @ptrCast(@alignCast(ptr));
         self.call_count += 1;
+        self.observed_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
         try appendPromMetric(writer, "antfly_test_metric_total", "counter", "Test metric", 42);
     }
 };
@@ -469,6 +473,7 @@ test "health server metrics serves cached payload within ttl" {
     try hs.refreshMetricsCacheSync();
     var refreshed = try hs.executeForTest(.GET, "/metrics");
     defer refreshed.deinit();
+    try testing.expect(hs.metrics_cache_built_at_ms <= fake.observed_ms);
     try testing.expectEqualStrings("2", refreshed.headers.get("X-Antfly-Metrics-Generation").?);
     try testing.expectEqualStrings("1", resp_a.headers.get("X-Antfly-Metrics-Generation").?);
 }

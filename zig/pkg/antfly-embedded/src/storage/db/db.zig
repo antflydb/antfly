@@ -8399,6 +8399,9 @@ pub const DB = struct {
     // owners, then drop apply admission before touching any backend mutex.
     // A busy backend invalidates the whole optional observation.
     fn tryLsmStatus(self: *DB, comptime mode: lsm_backend_mod.Backend.StatusMode) ?lsm_backend_mod.Backend.Status {
+        // Date the roster as well as the counters. A write can arrive
+        // between dropping apply admission and sampling the first backend.
+        const started_ns = if (mode == .all) platform_time.monotonicNs() else 0;
         var local: [16]*lsm_backend_mod.Backend = undefined;
         var pins = StatusPins{ .items = &local };
         defer if (pins.items.ptr != local[0..].ptr) std.heap.page_allocator.free(pins.items);
@@ -8411,7 +8414,12 @@ pub const DB = struct {
             self.sampleLsmOwnersLocked(&pins);
         }
         const cleanup: u64 = @intFromBool(self.source_pin_cleanup.epoch.load(.acquire) != 0);
-        var aggregate = lsm_backend_mod.Backend.Status{ .maintenance_score = cleanup, .maintenance_debt_hint = cleanup };
+        if (mode == .all and pins.len == 0) return null;
+        var aggregate = lsm_backend_mod.Backend.Status{
+            .sample_started_ns = started_ns,
+            .maintenance_score = cleanup,
+            .maintenance_debt_hint = cleanup,
+        };
         for (pins.items[0..pins.len]) |backend| {
             if (!backend.tryAccumulateStatus(&aggregate, mode)) return null;
         }
@@ -181145,7 +181153,9 @@ test "independent maintenance status and foreground admission survive a stalled 
     try completed;
     try std.testing.expect(probe.skipped);
     try std.testing.expectEqual(0, backend.status_pins.load(.acquire));
+    const started_ns = platform_time.monotonicNs();
     const idle = db.trySnapshotLsmStatus() orelse return error.MissingStats;
+    try std.testing.expect(idle.sample_started_ns >= started_ns and idle.sample_started_ns <= platform_time.monotonicNs());
     try std.testing.expectEqual(expected, DB.storageChangeFingerprint(idle.write));
     try std.testing.expectEqual(db.snapshotLsmMaintenanceStats().total_runs, idle.maintenance.total_runs);
     try std.testing.expect(admitted);

@@ -365,7 +365,7 @@ fn indexRepairScanDue(immediate_wake: bool, dirty: bool, last_run_at_ms: u64, fi
 // Linked storage already maintains a status summary. Read it once per
 // metrics publication, just like the write counters. Only the direct
 // backend walks open databases and needs a separate scrape budget.
-const metrics_lsm_maintenance_snapshot_ttl_ns: u64 = if (linked_storage) 0 else 60 * std.time.ns_per_s;
+const metrics_lsm_maintenance_snapshot_ttl_ns: u64 = 60 * std.time.ns_per_s;
 const data_raft_batch_leader_wait_ns: u64 = @as(u64, antfly.public_api.internal_batch_forwarding.max_remaining_ms) * std.time.ns_per_ms;
 const data_raft_batch_leader_retry_sleep_ns: u64 = 50 * std.time.ns_per_ms;
 const data_raft_metadata_resync_interval_ns: u64 = 500 * std.time.ns_per_ms;
@@ -3882,6 +3882,7 @@ pub const HealthSource = struct {
     fn writeMetrics(ptr: *anyopaque, writer: *std.Io.Writer) anyerror!void {
         const self: *HealthSource = @ptrCast(@alignCast(ptr));
         const runtime_summary = self.data_server.provisioned_storage.runtime_status_cache.summary();
+        const summary_collected_ns = if (comptime linked_storage) platform_time.monotonicNs() else 0;
         const read_cache_stats: OwnerCacheStats = if (comptime linked_storage) blk: {
             if (self.data_server.kernel_owner_source) |source| {
                 const stats = source.cacheStats();
@@ -4226,7 +4227,15 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_lsm_maintenance_background_bulk_deferred_total", "counter", "Data server LSM maintenance background wake cycles deferred behind active bulk ingest", self.data_server.lsm_maintenance_bulk_deferred.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_lsm_maintenance_background_lock_deferred_total", "counter", "Data server LSM maintenance background wake cycles deferred behind foreground locks", self.data_server.lsm_maintenance_lock_deferred.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_lsm_maintenance_background_next_eligible_ns", "gauge", "Monotonic timestamp when background LSM maintenance can next run", self.data_server.lsm_maintenance_next_eligible_ns.load(.monotonic));
-        const lsm_maintenance_stats = self.cachedLsmMaintenanceStats();
+        // Linked storage already published these observations in one
+        // summary. Use that same copy for coverage, debt and write totals.
+        if (comptime linked_storage) {
+            try health_metrics.appendPromMetric(writer, "antfly_lsm_observed_groups", "gauge", "Runtime groups with a cached LSM owner observation", runtime_summary.lsm_storage_observed);
+            try health_metrics.appendPromMetric(writer, "antfly_lsm_oldest_sample_ns", "gauge", "Monotonic start of the oldest LSM owner observation, zero when unknown", runtime_summary.lsm_oldest_sample_ns);
+            try health_metrics.appendPromMetric(writer, "antfly_lsm_newest_sample_ns", "gauge", "Monotonic start of the newest LSM owner observation", runtime_summary.lsm_newest_sample_ns);
+            try health_metrics.appendPromMetric(writer, "antfly_lsm_summary_collected_ns", "gauge", "Monotonic time when the cached LSM owner summary was read", summary_collected_ns);
+        }
+        const lsm_maintenance_stats = self.cachedLsmMaintenanceStats(&runtime_summary);
         try writeLsmMaintenanceSnapshotMetrics(writer, lsm_maintenance_stats);
         try writeLsmMaintenanceMetrics(writer, lsm_maintenance_stats.stats);
         const lsm_owner_stats = try live_write_source.lsmOwnerStatsBestEffortAlloc(self.data_server.alloc);
@@ -4237,7 +4246,7 @@ pub const HealthSource = struct {
         try writeLsmOwnerCloneMetrics(writer, lsm_owner_stats);
         try health_metrics.appendPromMetric(writer, "antfly_lsm_owner_clone_registry_dropped_total", "counter", "LSM owner metric observations discarded after bounded runtime registry capacity", live_write_source.lsmOwnerCloneStatsDroppedTotal());
         try health_metrics.appendPromMetric(writer, "antfly_lsm_owner_clone_labels_collapsed_total", "counter", "Distinct retired LSM owner labels folded into bounded typed overflow attribution", live_write_source.lsmOwnerCloneLabelsCollapsedTotal());
-        try writeLsmWriteMetrics(writer, live_write_source.lsmWriteStatsBestEffort());
+        try writeLsmWriteMetrics(writer, if (comptime linked_storage) runtime_summary.lsm_storage.write else live_write_source.lsmWriteStatsBestEffort());
         try writeTextMergeMetrics(writer, live_write_source.textMergeStatsBestEffort());
         var async_indexing_stats = live_write_source.asyncIndexingStatsBestEffort();
         applyProcessDerivedRetryStats(
@@ -4313,7 +4322,21 @@ pub const HealthSource = struct {
         }
     }
 
-    fn cachedLsmMaintenanceStats(self: *HealthSource) CachedLsmMaintenanceStats {
+    fn cachedLsmMaintenanceStats(self: *HealthSource, summary: *const runtime_status.TableRuntimeSummary) CachedLsmMaintenanceStats {
+        if (comptime linked_storage) {
+            // The linked provider maintains a published summary. A
+            // concurrent render must never substitute another summary's
+            // gauges for the group roster and timestamps we already read.
+            lockAtomic(&self.lsm_maintenance_metrics_mutex);
+            defer self.lsm_maintenance_metrics_mutex.unlock();
+            self.lsm_maintenance_metrics_refreshes += 1;
+            return .{
+                .stats = summary.lsm_storage.maintenance,
+                .age_ns = if (summary.lsm_oldest_sample_ns != 0) ageSinceNs(platform_time.monotonicNs(), summary.lsm_oldest_sample_ns) else 0,
+                .last_refresh_duration_ns = 0,
+                .refreshes = self.lsm_maintenance_metrics_refreshes,
+            };
+        }
         const now_ns = self.data_server.backgroundMonotonicNs();
         var should_refresh = false;
         lockAtomic(&self.lsm_maintenance_metrics_mutex);
@@ -72822,6 +72845,22 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_data_provisioned_write_cache_misses_total") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_metrics_lsm_snapshot_age_seconds") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_metrics_lsm_snapshot_refreshes_total 1") != null);
+            if (comptime linked_storage) {
+                // Simulate another render while publishing two distinct
+                // summary snapshots. The first response must stay immutable.
+                var observation: runtime_status.TableRuntimeSummary = .{};
+                health.lsm_maintenance_metrics_refreshing = true;
+                observation.lsm_storage_observed = 1;
+                observation.lsm_storage.maintenance.immutable_memtables = 7;
+                const first = health.cachedLsmMaintenanceStats(&observation);
+                try std.testing.expectEqual(7, first.stats.immutable_memtables);
+                observation.lsm_storage.maintenance.immutable_memtables = 8;
+                const second = health.cachedLsmMaintenanceStats(&observation);
+                try std.testing.expectEqual(8, second.stats.immutable_memtables);
+                try std.testing.expectEqual(7, first.stats.immutable_memtables);
+                try std.testing.expectEqual(first.refreshes + 1, second.refreshes);
+                health.lsm_maintenance_metrics_refreshing = false;
+            }
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_metrics_lsm_snapshot_last_refresh_duration_ns") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_lsm_mutable_bytes 0") != null);
             try std.testing.expect(std.mem.indexOf(u8, output, "antfly_lsm_immutable_memtables 0") != null);

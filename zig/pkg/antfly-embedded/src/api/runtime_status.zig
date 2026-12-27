@@ -217,6 +217,8 @@ pub const TableRuntimeSummary = struct {
     async_indexing: db_mod.types.AsyncIndexingStats = .{},
     lsm_storage: LsmStorageStats = .{},
     lsm_storage_observed: usize = 0,
+    lsm_oldest_sample_ns: u64 = 0,
+    lsm_newest_sample_ns: u64 = 0,
 };
 
 /// Stable status-plane failure classes. This deliberately does not import
@@ -3323,6 +3325,13 @@ pub const TableRuntimeSnapshotCache = struct {
                 db_mod.types.accumulateTextMergeStats(&result.text_merge, status.stats.text_merge);
                 db_mod.types.accumulateAsyncIndexingStats(&result.async_indexing, status.stats.async_indexing);
                 if (status.lsm_storage_stats) |lsm_storage| {
+                    // Unknown timestamps stay unknown even if every other
+                    // group returned a fresh observation.
+                    result.lsm_oldest_sample_ns = if (result.lsm_storage_observed == 0)
+                        lsm_storage.sample_started_ns
+                    else
+                        @min(result.lsm_oldest_sample_ns, lsm_storage.sample_started_ns);
+                    result.lsm_newest_sample_ns = @max(result.lsm_newest_sample_ns, lsm_storage.sample_started_ns);
                     result.lsm_storage_observed += 1;
                     lsm_backend.Backend.accumulateMaintenanceStats(
                         &result.lsm_storage.maintenance,
@@ -12030,6 +12039,7 @@ fn consumerTests() type {
             docs_items[0] = .{
                 .group_id = 7,
                 .lsm_storage_stats = .{
+                    .sample_started_ns = 71,
                     .maintenance = .{ .mutable_entries = 11, .total_runs = 2 },
                     .write = .{ .flushes = 3, .table_file_compression_codec_mask = 0b001 },
                     .maintenance_score = 4,
@@ -12057,6 +12067,7 @@ fn consumerTests() type {
             docs_items[1] = .{
                 .group_id = 8,
                 .lsm_storage_stats = .{
+                    .sample_started_ns = 42,
                     .maintenance = .{
                         .mutable_entries = 6,
                         .total_runs = 4,
@@ -12119,6 +12130,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 6), summary.outstanding_replay_sequences);
             try std.testing.expectEqual(@as(u64, 3), summary.max_index_replay_backlog);
             try std.testing.expectEqual(@as(usize, 2), summary.lsm_storage_observed);
+            try std.testing.expectEqual(42, summary.lsm_oldest_sample_ns);
+            try std.testing.expectEqual(71, summary.lsm_newest_sample_ns);
+            try std.testing.expectEqual(summary.lsm_oldest_sample_ns, cache.summary().lsm_oldest_sample_ns);
             try std.testing.expectEqual(@as(u64, 17), summary.lsm_storage.maintenance.mutable_entries);
             try std.testing.expectEqual(@as(u64, 6), summary.lsm_storage.maintenance.total_runs);
             try std.testing.expectEqual(@as(u64, 5), summary.lsm_storage.write.flushes);
