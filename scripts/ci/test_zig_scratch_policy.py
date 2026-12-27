@@ -352,14 +352,22 @@ def shared_proof_sources(zig):
 def primitive_proof_operations(source, *, signing=False):
     """Track primitive proof references, including imports renamed in the file."""
     operations = (
-        {"KeyPair", "SecretKey"} if signing else {"verify", "Signature", "init"}
+        {"KeyPair", "SecretKey", "Signer", "key_blinding"}
+        if signing
+        else {"verify", "Signature", "Verifier", "init", "verifyBatch", "BatchElement"}
     )
-    markers = operations if signing else ("verify", "Signature", "PqVerifier")
+    markers = operations if signing else (operations - {"init"}) | {"PqVerifier"}
     if not any(token in source for token in markers):
         return
     aliases = {
         "storage_db_root_signing_identity": "root",
         "Ed25519": "ed25519",
+        "EcdsaP256Sha256": "ecdsa",
+        "EcdsaP256Sha3_256": "ecdsa",
+        "EcdsaP384Sha384": "ecdsa",
+        "EcdsaP384Sha3_384": "ecdsa",
+        "EcdsaSecp256k1Sha256": "ecdsa",
+        "EcdsaSecp256k1Sha256oSha256": "ecdsa",
         "MLDSA44": "mldsa44",
         "MLDSA65": "mldsa65",
         "MLDSA87": "mldsa87",
@@ -427,9 +435,17 @@ def primitive_proof_operations(source, *, signing=False):
     for owner, name, operation in references:
         kind = aliases.get(name)
         if signing:
-            if kind in {"ed25519", "mldsa44", "mldsa65", "mldsa87"}:
+            if kind in {"ed25519", "ecdsa", "mldsa44", "mldsa65", "mldsa87"}:
                 yield owner, kind
-        elif kind and operation == operations_by_kind.get(kind, "Signature"):
+        elif kind in operations_by_kind:
+            if operation == operations_by_kind[kind]:
+                yield owner, kind
+        elif kind and operation in {
+            "Signature",
+            "Verifier",
+            "verifyBatch",
+            "BatchElement",
+        }:
             yield owner, kind
 
 
@@ -685,6 +701,41 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(
             list(primitive_proof_operations(source, signing=True)),
             [("make", "ed25519"), ("make", "ed25519")],
+        )
+
+    def test_classical_streaming_and_batch_proof_operations(self):
+        # Callers can receive a prebuilt stream or batch from another module.
+        # These entry points need review even without a local signature decode.
+        for member, signing in (
+            ("Signer", True),
+            ("key_blinding", True),
+            ("Verifier", False),
+            ("verifyBatch", False),
+            ("BatchElement", False),
+        ):
+            with self.subTest(member=member):
+                source = f"""
+                    const Ed = @import("std").crypto.sign.Ed25519;
+                    fn receipt() void {{ _ = @field(Ed, "{member}"); }}
+                """
+                self.assertEqual(
+                    list(primitive_proof_operations(source, signing=signing)),
+                    [("receipt", "ed25519")],
+                )
+
+    def test_ecdsa_proof_adapters_require_review(self):
+        source = """
+            const Scheme: type = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+            fn issue() void { _ = Scheme.KeyPair; }
+            fn accept() void { _ = Scheme.Signature.fromBytes; }
+            test "fixture" { _ = Scheme.KeyPair; }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source, signing=True)),
+            [("issue", "ecdsa")],
+        )
+        self.assertEqual(
+            list(primitive_proof_operations(source)), [("accept", "ecdsa")]
         )
 
     def test_pq_signers_outside_policy_require_review(self):
@@ -1446,7 +1497,17 @@ class HybridProofPolicy(unittest.TestCase):
         boot = function_flow((zig / fixture).read_text(), "exerciseCatalogRuntime")
         self.assertIn("}).sign(signing_root);tryboot_claim.countersignBoot(&pq);", boot)
         # TLS authenticates transport certificates independently of durable
-        # proofs. Restrict its exceptions to the existing verification methods.
+        # proofs. Pin its two ephemeral key-exchange fields independently.
+        # The token walker attributes these struct fields to the preceding fn.
+        client = "lib/httpx/src/tls/client_compat.zig"
+        client_source = (zig / client).read_text()
+        for curve, scheme in (
+            ("secp256r1", "EcdsaP256Sha256"),
+            ("secp384r1", "EcdsaP384Sha384"),
+        ):
+            self.assertIn(
+                f"{curve}_kp: crypto.sign.ecdsa.{scheme}.KeyPair,", client_source
+            )
         tls = "lib/httpx/src/tls/certificate_compat.zig"
         self.assertCountEqual(
             observed,
@@ -1455,6 +1516,8 @@ class HybridProofPolicy(unittest.TestCase):
                 (fixture, "exerciseCatalogRuntime", "sign:)/1"),
                 (tls, "verifyMldsa87", "mldsa87"),
                 (tls, "verifyEd25519", "ed25519"),
+                (client, "clientHello", "sign:ecdsa"),
+                (client, "clientHello", "sign:ecdsa"),
                 # Conditional cursors use a scoped HMAC. The tile operation
                 # is the numeric sign function.
                 ("lib/objectstore/src/conditional_root.zig", "observe", "sign:self/1"),

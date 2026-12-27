@@ -2956,6 +2956,33 @@ def test_artifact_vector_search_requires_source_access(
         _as(api, reader, reader)
         assert_search_denied()
 
+    # The owner warmed all indexes with an unrestricted credential. Restrict
+    # just this key on the upstream table, leaving the output table public
+    # to it. Neither cached owner admission nor a public candidate may grant
+    # access to the derived chunks, seed export, reranker or aggregate counts.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    keys = "/auth/v1/users/vector_reader/api-keys"
+    scoped = api.post(
+        keys,
+        {
+            "name": "restricted-vector-input",
+            "row_filter": {"vector_inputs": {"term": {"org": "public"}}},
+        },
+    )
+    try:
+        api.s.headers["Authorization"] = f"Bearer {scoped['encoded']}"
+        assert_search_denied()
+        brief = (
+            "/tables/vector_outputs/documents/generated?fields=body,_artifacts.brief"
+        )
+        assert api.get(brief) == {"body": "public owner"}
+        _as(api, "vector_reader", "vector_reader")
+        assert_projections(allowed=True)
+        assert vector_ready(search)
+    finally:
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.delete(f"{keys}/{scoped['key_id']}")
+
     filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
     # Use distinct query text to force a provider call even with a warm
     # embedding cache. A grant revision during query embedding must cut off
