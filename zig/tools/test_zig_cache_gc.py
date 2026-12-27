@@ -76,8 +76,8 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
 
     def test_previous_profiles_do_not_pin_new_outputs(self):
-        old_index = self.cache / "antfly-outputs-v4.json"
-        old_journal = self.cache / f"antfly-observed-v4-{OTHER}.json"
+        old_index = self.cache / "antfly-outputs-v5.json"
+        old_journal = self.cache / f"antfly-observed-v5-{OTHER}.json"
         old_index.write_text("legacy index")
         old_journal.write_text("legacy journal")
         with mock.patch.object(gc, "idle", return_value=True):
@@ -477,6 +477,71 @@ pub fn build(b: *std.Build) void {
                         p: p.stat().st_mtime_ns
                         for p in (root / ".zig-cache/o").glob("*/probe")
                     }
+                    self.assertEqual(len(outputs), count)
+                    self.assertLessEqual(cached.items(), outputs.items())
+                    cached = outputs
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_native_paths_and_c_flags_survive_switching(self):
+        zig = os.environ.get("ZIG", "zig")
+        if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
+            self.skipTest("requires Zig 0.17.0 cache-cat")
+        parent = ROOT / ".zig-cache"
+        parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            root = Path(tmp)
+            self.install_recorder(root)
+            (root / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host, .link_libc = true,
+    });
+    const exe = b.addExecutable(.{ .name = "probe", .root_module = mod });
+    exe.linkage = .dynamic;
+    mod.addRPath(b.graph.cwdRelativePath(b.option([]const u8, "lib", "lib") orelse "/opt/one"));
+    mod.addCSourceFile(.{ .file = b.path("a.c"), .flags = &.{
+        if (b.option(bool, "single", "single") orelse false) "-DVAL=2" else "-DVAL=1",
+    } });
+    mod.addCSourceFiles(.{ .files = &.{"b.c"}, .flags = &.{
+        if (b.option(bool, "group", "group") orelse false) "-DVAL=4" else "-DVAL=0",
+    } });
+    b.installArtifact(exe);
+}
+""")
+            (root / "main.zig").write_text("""
+extern fn a() c_int;
+extern fn b() c_int;
+pub fn main() u8 { return @intCast(a() + b()); }
+""")
+            for name in ("a", "b"):
+                (root / f"{name}.c").write_text(f"int {name}(void) {{ return VAL; }}")
+
+            def build():
+                return subprocess.call(
+                    [zig, "build", "-Drecord-compiler-outputs", *flags], cwd=root
+                )
+
+            cache = root / ".zig-cache"
+            cached = {}
+            with (
+                mock.patch.object(gc, "idle", return_value=True),
+                mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
+            ):
+                os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
+                for flags, expected, count in [
+                    ([], 1, 1),
+                    (["-Dlib=/opt/two"], 1, 2),
+                    (["-Dsingle"], 2, 3),
+                    (["-Dgroup"], 5, 4),
+                    ([], 1, 4),
+                ]:
+                    self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                    self.assertEqual(
+                        subprocess.call([root / "zig-out/bin/probe"]), expected
+                    )
+                    outputs = {p: p.stat().st_mtime_ns for p in cache.glob("o/*/probe")}
                     self.assertEqual(len(outputs), count)
                     self.assertLessEqual(cached.items(), outputs.items())
                     cached = outputs

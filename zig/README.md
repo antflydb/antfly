@@ -11,15 +11,18 @@ On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
 and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
 enable [compiler output records](build_support/antfly/cache_records.zig).
 The first successful build establishes a baseline for each target in
-`.zig-cache/antfly-outputs-v5.json`. Older indexes and journals are ignored.
+`.zig-cache/antfly-outputs-v6.json`. Older indexes and journals are ignored.
 A cache hit can bring an existing output under management when its manifest
 is unique. Other untracked files stay in place.
 
 Each compiler step has its own retention profile. It includes target and
 linker settings, test filters on that step, the modules it imports, and
-the profiles of linked dependencies. For example, switching frame-pointer
-settings keeps two reusable binaries. Changing a filter on an unrelated
-test leaves the executable's profile unchanged.
+the profiles of linked dependencies. It preserves the order of include,
+library and runtime search paths, framework settings, and per-file and
+grouped C compiler flags. Switching frame-pointer settings or changing
+`-Dblas-root` on a target that uses it keeps both binaries reusable.
+Changing a filter on an unrelated test leaves the executable's profile
+unchanged.
 
 Generated options and inline module sources distinguish build variants.
 The recorder treats top-level `[32]u8` options ending in `_digest` as source

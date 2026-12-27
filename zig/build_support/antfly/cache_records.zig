@@ -92,6 +92,75 @@ fn compilerProfile(hash: *Hash, artifact: *Compile) void {
     hash.add(target.ofmt);
 }
 
+// Generated paths only resolve at execution time. Identify their producer
+// and relative path without including the output digest of a source revision.
+fn addPath(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{UnknownPath}!void {
+    hash.add(std.meta.activeTag(source));
+    if (paths.authored(b, source)) |path| return hash.addBytes(path);
+    const producer = paths.producer(b, source) orelse return error.UnknownPath;
+    hash.add(producer.tag);
+    hash.addBytes(producer.name);
+    hash.add(source.generated.up);
+    hash.addBytes(source.generated.sub_path);
+}
+
+fn nativeInputs(b: *std.Build, hash: *Hash, module: *std.Build.Module) error{UnknownPath}!void {
+    // Preserve search and link order, including the kind of each path.
+    hash.add(module.include_dirs.items.len);
+    for (module.include_dirs.items) |dir| {
+        hash.add(std.meta.activeTag(dir));
+        switch (dir) {
+            .other_step => |compile| hash.addBytes(compile.out_filename),
+            .config_header_step => |header| hash.addBytes(header.step.name),
+            inline else => |path| try addPath(b, hash, path),
+        }
+    }
+    hash.add(module.lib_paths.items.len);
+    for (module.lib_paths.items) |path| try addPath(b, hash, path);
+    hash.add(module.rpaths.items.len);
+    for (module.rpaths.items) |rpath| {
+        hash.add(std.meta.activeTag(rpath));
+        switch (rpath) {
+            .lazy_path => |path| try addPath(b, hash, path),
+            .special => |bytes| hash.addBytes(bytes),
+        }
+    }
+    hash.add(module.frameworks.count());
+    for (module.frameworks.keys(), module.frameworks.values()) |name, options| {
+        hash.addBytes(name);
+        settings(hash, options, .{ "needed", "weak" });
+    }
+    hash.add(module.link_objects.items.len);
+    for (module.link_objects.items) |link| {
+        hash.add(std.meta.activeTag(link));
+        switch (link) {
+            .system_lib => |lib| {
+                hash.addBytes(lib.name);
+                settings(hash, lib, .{ "needed", "weak", "use_pkg_config", "preferred_link_mode", "search_strategy" });
+            },
+            .other_step => |compile| hash.addBytes(compile.out_filename),
+            .static_path, .assembly_file => |path| try addPath(b, hash, path),
+            .c_source_file => |src| {
+                try addPath(b, hash, src.file);
+                hash.addOptional(src.language);
+                hash.addListOfBytes(src.flags);
+            },
+            .c_source_files => |src| {
+                try addPath(b, hash, src.root);
+                hash.addListOfBytes(src.files);
+                hash.addOptional(src.language);
+                hash.addListOfBytes(src.flags);
+            },
+            .win32_resource_file => |src| {
+                try addPath(b, hash, src.file);
+                hash.addListOfBytes(src.flags);
+                hash.add(src.include_paths.len);
+                for (src.include_paths) |path| try addPath(b, hash, path);
+            },
+        }
+    }
+}
+
 fn moduleProfile(b: *std.Build, hash: *Hash, module: *std.Build.Module) bool {
     settings(hash, module, .{
         "optimize",      "dwarf_format",             "strip",
@@ -104,22 +173,10 @@ fn moduleProfile(b: *std.Build, hash: *Hash, module: *std.Build.Module) bool {
     });
     hash.addListOfBytes(module.c_macros.items);
     hash.addListOfBytes(module.export_symbol_names);
-    for (module.link_objects.items) |link| {
-        if (link == .system_lib) {
-            hash.addBytes(link.system_lib.name);
-            settings(hash, link.system_lib, .{ "needed", "weak", "use_pkg_config", "preferred_link_mode", "search_strategy" });
-        }
-    }
+    nativeInputs(b, hash, module) catch return false;
     const source = module.root_source_file orelse return true;
-    if (paths.authored(b, source)) |path| {
-        hash.addBytes(path);
-        return true;
-    }
-    const producer = paths.producer(b, source) orelse return false;
-    hash.add(producer.tag);
-    hash.addBytes(producer.name);
-    hash.add(source.generated.up);
-    hash.addBytes(source.generated.sub_path);
+    addPath(b, hash, source) catch return false;
+    const producer = paths.producer(b, source) orelse return true;
     if (producer.cast(std.Build.Step.Options)) |options| return addOptions(hash, options);
     if (producer.cast(std.Build.Step.WriteFile)) |files| {
         // Only this module's inline file, not unrelated siblings.

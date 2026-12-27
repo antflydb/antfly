@@ -36,7 +36,7 @@ OUTPUT = re.compile(rb'^    \.discovered_hash = "([0-9a-f]{32})",$', re.MULTILIN
 INPUT = re.compile(rb'^    \.input_hash = "([0-9a-f]{32})",$', re.MULTILINE)
 ACTIVITY = Path(__file__).resolve().parents[2] / "scripts/cache_gc_activity.sh"
 # Incompatible profile identities must not keep outputs rooted in a new index.
-PROFILE_VERSION = "v5"
+PROFILE_VERSION = "v6"
 INDEX = f"antfly-outputs-{PROFILE_VERSION}.json"
 OBSERVED = f"antfly-observed-{PROFILE_VERSION}-"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
