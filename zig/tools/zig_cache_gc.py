@@ -179,6 +179,16 @@ def read_index(index: Path) -> tuple[dict[str, Entry], Targets, Outputs]:
     return entries, targets, pending
 
 
+def write_index(
+    index: Path, entries: dict[str, Entry], targets: Targets, pending: Outputs
+) -> None:
+    data = {"entries": entries, "targets": targets, "pending": pending}
+    with tempfile.TemporaryDirectory(dir=index.parent) as tmp:
+        staged = Path(tmp) / INDEX
+        staged.write_text(json.dumps(data))
+        staged.replace(index)
+
+
 def observations(cache: Path) -> set[Path]:
     return {
         p
@@ -265,6 +275,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             entries[key] = entry._replace(tracked=True)
 
     objects = cache / "o"
+    confirmed = set()
     for target, versions in current.items():
         if not versions or not all(compiler_files(objects / d) for d in versions):
             continue
@@ -272,6 +283,12 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             if digest not in versions:
                 merge_inputs(pending, digest, inputs)
         targets[target] = versions
+        confirmed.update(versions)
+
+    # A revert can make a pending output current again. Resolve this after
+    # all replacements so shared digests are independent of target order.
+    for digest in confirmed:
+        pending.pop(digest, None)
 
     # Partial cache cleanup can remove a consumer without rebuilding it.
     # Forget only absent versions with neither a manifest nor a current record.
@@ -327,23 +344,31 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         for digest in order:
             print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
         return
-    # Invalidate stale link manifests before removing binaries, including
-    # when a revert would otherwise hit a manifest for a missing output.
-    for key in [k for k, entry in entries.items() if entry.output in candidates]:
-        (cache / "h" / key).unlink()
-        del entries[key]
+    # Each candidate has at most one manifest. Save its otherwise lost
+    # dependencies before unlinking it so an interrupted sweep can retry.
+    links = {}
+    for key, entry in entries.items():
+        if entry.output in candidates:
+            links[entry.output] = key
+            merge_inputs(pending, entry.output, entry.inputs)
+    if links:
+        write_index(index, entries, targets, pending)
+        if cache.is_symlink() or manifests(cache) != stamps:
+            return
+
     for digest in order:
         path = objects / digest
         if not compiler_files(path):
             return
+        # Invalidate only this output's manifest, immediately before removal.
+        if digest in links:
+            key = links[digest]
+            (cache / "h" / key).unlink()
+            del entries[key]
         shutil.rmtree(path)
         print(f"Zig cache: retired {path}", file=sys.stderr)
         del pending[digest]
-    data = {"entries": entries, "targets": targets, "pending": pending}
-    with tempfile.TemporaryDirectory(dir=cache) as tmp:
-        staged = Path(tmp) / INDEX
-        staged.write_text(json.dumps(data))
-        staged.replace(index)
+    write_index(index, entries, targets, pending)
     for journal in backlog:
         journal.unlink()
 

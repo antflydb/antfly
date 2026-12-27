@@ -45,7 +45,10 @@ Failed and overlapping builds contribute their observed inputs. Only a
 successful build of the same target can replace that input list. A
 superseded output keeps its dependencies while another consumer still
 needs it, even when the dependencies appear only in the build graph.
-Cleanup removes consumers before their inputs and skips dependency cycles.
+When a successful build reuses a pending output, its current dependencies
+replace the pending list. Cleanup removes consumers before their inputs and
+skips dependency cycles. It saves dependencies from manifests in the index
+before unlinking them so an interrupted cleanup can safely retry.
 Existing v9 indexes remain readable. For outputs already pending in an
 older index, only dependencies still recorded in manifests or rediscovered
 by later builds are available.

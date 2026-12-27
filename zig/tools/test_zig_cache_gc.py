@@ -221,6 +221,65 @@ class CacheTest(unittest.TestCase):
             self.assertTrue(self.new.exists())
             self.assertFalse(gc.read_index(self.cache / gc.INDEX)[2])
 
+    def test_reactivated_consumer_replaces_pending_inputs(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, _ = self.register_consumer()
+            parent = "2" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
+            _, targets, pending = gc.read_index(self.cache / gc.INDEX)
+            self.assertNotIn(consumer.name, pending)
+            self.assertEqual(targets[OTHER][consumer.name], [NEW])
+            self.assertFalse(self.old.exists())
+            self.assertTrue(consumer.exists())
+            self.assertTrue(self.new.exists())
+
+    def test_checkpoint_failure_preserves_manifest_and_outputs(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            link.write_text(f"o/{OLD}/test_zcu.o")
+            index = self.cache / gc.INDEX
+            before = index.read_bytes()
+            with mock.patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertEqual(index.read_bytes(), before)
+            self.assertTrue(link.exists())
+            self.assertTrue(consumer.exists())
+            self.assertTrue(self.old.exists())
+
+    def test_interrupted_removal_keeps_manifest_only_dependency(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            link.write_text(f"o/{OLD}/test_zcu.o")
+            gc.collect("zig", self.cache, {OTHER: {consumer.name: []}})
+            self.assertTrue(self.old.exists())
+
+            # Fail after invalidating the manifest but before removing the
+            # consumer. The next build still needs that consumer.
+            remove = shutil.rmtree
+
+            def interrupt(path, *args, **kwargs):
+                if path == consumer:
+                    self.assertFalse(link.exists())
+                    raise OSError("interrupted removal")
+                return remove(path, *args, **kwargs)
+
+            with mock.patch.object(shutil, "rmtree", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interrupted removal"):
+                    gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+
+            parent = "2" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+            self.assertTrue(consumer.exists())
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {parent: {NEW: []}, OTHER: {NEW: []}})
+            self.assertFalse(consumer.exists())
+            self.assertFalse(self.old.exists())
+            self.assertTrue(self.new.exists())
+
     def test_retirement_orders_mixed_dependencies_and_keeps_cycles(self):
         # A graph edge followed by a manifest edge, in reverse digest order.
         pending = {NEW: [OLD], OLD: [], "1" * 32: []}
