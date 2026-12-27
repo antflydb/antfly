@@ -146,6 +146,22 @@ const Clock = struct {
     }
 };
 
+/// Cheap negative check for speculative readers. The clock advances on
+/// the first ordered append. The selected head catches up on publication.
+/// Let the foreground owner reconcile a gap, including after owner restart.
+/// A retired attempt can also leave a gap, so this is never a reuse proof.
+pub fn extractionMayBeStaged(alloc: std.mem.Allocator, txn: anytype, document: []const u8, producer: []const u8) !bool {
+    const key = try scopes.extractionKeyAlloc(alloc, document, producer);
+    defer alloc.free(key);
+    const kind = keys.findComponentTerminator(key, 1).? + 2;
+    key[kind] = keys.extraction_generation_clock_kind;
+    const clock = try Clock.decode(txn.get(key) catch |err| if (err == error.NotFound) return false else return err);
+    key[kind] = keys.extraction_generation_head_kind;
+    const head = try Spec.decode(txn.get(key) catch |err| if (err == error.NotFound) return true else return err);
+    return clock.incarnation != head.incarnation or clock.epoch != head.authority.epoch or
+        !std.mem.eql(u8, &clock.namespace, &head.authority.namespace) or !std.mem.eql(u8, &clock.scope_digest, &head.scope_digest);
+}
+
 /// Read-only proposal in the producer's pinned input snapshot. Begin performs
 /// the reservation atomically; competing proposals must retry on conflict.
 pub fn proposeIncarnation(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, scope: []const u8) !u64 {

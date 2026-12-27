@@ -14720,18 +14720,43 @@ const SharedPdfWindowScheduler = struct {
 
     const TextAdmission = enum { local, ordered, defer_to_owner };
 
-    // Check before any template can start a remote fetch. A partial seed
-    // determines its own page selection. An ordered append can outlive
-    // its worker or be waiting for admission even on the first generation.
     fn textAdmission(self: *const @This(), request: enrichment_types.GeneratedEnrichmentRequest) !TextAdmission {
-        const runtime = self.runtime;
+        return speculativeAdmission(self.runtime, request, if (self.precommit != null) .precommit else .shared);
+    }
+
+    const Speculation = union(enum) {
+        precommit,
+        shared,
+        lookahead: *const enrichment_worker.PendingDocumentGroup,
+    };
+
+    // Resolve recovery ownership before any template or source fetch.
+    // Only the foreground worker can settle a partial seed, a refused or
+    // in-flight append, or a staged generation awaiting publication.
+    fn speculativeAdmission(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, mode: Speculation) !TextAdmission {
+        const a = runtime.alloc;
         const name = requestArtifactName(request);
+        const document = request.doc_key;
         {
             var read = try runtime.store.beginProbe();
             defer read.abort();
-            if (try hasPartialExtraction(runtime.alloc, &read, request.doc_key, name)) return .defer_to_owner;
-            if (self.precommit != null or
+            if (mode == .lookahead) {
+                const key = try internal_keys.artifactNamedPrefixAlloc(a, document, "asset", name);
+                defer a.free(key);
+                if (try read.contains(key)) return .defer_to_owner;
+                if (mode.lookahead.receiptConsumers(name) != null) {
+                    const state = try assetStateKeyAlloc(a, document, name);
+                    defer a.free(state);
+                    if (try read.contains(state)) return .defer_to_owner;
+                }
+                const receipt = try reprocess_intent.receiptKeyAlloc(a, document, name);
+                defer a.free(receipt);
+                if (try read.contains(receipt)) return .defer_to_owner;
+            }
+            if (try hasPartialExtraction(a, &read, document, name)) return .defer_to_owner;
+            if (mode == .precommit or
                 (runtime.artifact_publication_dispatcher == null and !try read.contains(ordered_publication.authority_key))) return .local;
+            if (try @import("../artifact_chunk_generation.zig").extractionMayBeStaged(a, &read, document, name)) return .defer_to_owner;
         }
         if (comptime builtin.os.tag != .freestanding) {
             if (try runtime.publication_flights.awaitingTrackedReceipt(runtime, logicalRequestFingerprint(request)) or
@@ -15825,11 +15850,79 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
             try std.testing.expectEqualStrings("pending", intent);
             try std.testing.expect(!ordered_peer.enabled and !ordered_peer.completed);
             runtime.next_spool_retirement.store(0, .monotonic);
+            {
+                var txn = try runtime.store.beginWrite();
+                errdefer txn.abort();
+                try txn.delete(manifest_key);
+                try txn.commit();
+            }
             try std.testing.expectEqual(.defer_to_owner, try scheduler.textAdmission(request));
+
+            // Lookahead can dispatch even an always-on reader. Neither a
+            // refused first append nor an applied append awaiting selection
+            // may start a second read, including after a worker restart.
+            const primary = try internal_keys.documentKeyAlloc(alloc, "source");
+            defer alloc.free(primary);
+            try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{.{ .key = primary, .value =
+                \\{"url":"data:application/pdf;base64,JVBERi0="}
+            }}, &.{});
+            var prefetch = request;
+            prefetch.producer_json =
+                \\{"type":"document_extraction","config":{"content_type":"application/pdf","ocr":{"mode":"always","reader":{"provider":"antfly","model":"test-reader"}}}}
+            ;
+            runtime.config.io = std.testing.io;
+            defer runtime.config.io = null;
+            var pipeline = DocumentPreparationPipeline{ .runtime = &runtime, .guard = .{} };
+            defer pipeline.deinit();
+            var plans: std.ArrayListUnmanaged(RequestPlanCacheEntry) = .empty;
+            defer plans.deinit(alloc);
+            try plans.append(alloc, .{ .doc_key = @constCast("source"), .requests = &.{prefetch} });
+            try plans.append(alloc, .{ .doc_key = @constCast("current"), .requests = &.{} });
+            const current = enrichment_worker.PendingDocumentGroup{ .doc_key = "current", .sequence = 6 };
+            const next = enrichment_worker.PendingDocumentGroup{ .doc_key = "source", .sequence = 7 };
+            const lookahead = SharedPdfWindowScheduler.Speculation{ .lookahead = &next };
+            try std.testing.expectEqual(.defer_to_owner, try SharedPdfWindowScheduler.speculativeAdmission(&runtime, prefetch, lookahead));
+            try pipeline.startNext(current, next, &plans, &cache);
+            try std.testing.expect(pipeline.jobs[0] == null);
             try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{}, &.{cursor});
             try std.testing.expectEqual(.ordered, try scheduler.textAdmission(request));
+            try std.testing.expectEqual(.ordered, try SharedPdfWindowScheduler.speculativeAdmission(&runtime, prefetch, lookahead));
+
+            const generations = @import("../artifact_chunk_generation.zig");
+            const stream = try @import("../artifact_generation_scope.zig").extractionKeyAlloc(alloc, "source", "reader");
+            defer alloc.free(stream);
+            const authority = ordered_publication.Authority{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(3) };
+            const spec = try generations.Spec.init(authority, stream, @splat(4), @import("../artifact_chunk_manifest.zig").Builder.init().finish(), 1);
+            var plan = try generations.Plan.init(alloc, stream, spec);
+            defer plan.deinit();
+            {
+                var txn = try runtime.store.beginWrite();
+                errdefer txn.abort();
+                try std.testing.expect(try plan.begin(&txn));
+                try txn.commit();
+            }
+            runtime.next_spool_retirement.store(std.math.maxInt(u64), .monotonic);
+            try std.testing.expectEqual(.defer_to_owner, try scheduler.textAdmission(request));
+            try std.testing.expectEqual(.defer_to_owner, try SharedPdfWindowScheduler.speculativeAdmission(&runtime, prefetch, lookahead));
+            try pipeline.startNext(current, next, &plans, &cache);
+            try std.testing.expect(pipeline.jobs[0] == null);
+            {
+                var txn = try runtime.store.beginWrite();
+                errdefer txn.abort();
+                const Guard = struct {
+                    pub fn validate(_: @This(), _: anytype) !void {}
+                };
+                try std.testing.expect(try plan.publish(&txn, null, Guard{}));
+                try txn.commit();
+            }
+            try std.testing.expectEqual(.ordered, try scheduler.textAdmission(request));
             try std.testing.expectEqual(calls_before, harness.capability_calls);
-            try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{}, &.{ ordered_publication.authority_key, @import("../artifact_activation_boundary.zig").key });
+            {
+                var txn = try runtime.store.beginWrite();
+                errdefer txn.abort();
+                for ([_][]const u8{ primary, plan.head_key, plan.clock_key, plan.state_key, ordered_publication.authority_key, @import("../artifact_activation_boundary.zig").key }) |key| try txn.delete(key);
+                try txn.commit();
+            }
         }
 
         const terminal_manifest = try std.json.Stringify.valueAlloc(alloc, .{
@@ -17821,26 +17914,7 @@ const DocumentPreparationPipeline = struct {
             defer cfg.deinit(self.runtime.alloc);
             if (cfg.type != .document_extraction) continue;
             if (self.runtime.retry_scheduler) |scheduler| if (try scheduler.rootDelayed(self.runtime, next, requests, request)) continue;
-            // Presence is enough to defer to the foreground owner. Do not
-            // copy a manifest or seeded pages just to decline prefetch.
-            {
-                const a = self.runtime.alloc;
-                const name = requestArtifactName(request);
-                var read = try self.runtime.store.beginProbe();
-                defer read.abort();
-                const key = try internal_keys.artifactNamedPrefixAlloc(a, next.doc_key, "asset", name);
-                defer a.free(key);
-                if (try read.contains(key)) continue;
-                if (next.receiptConsumers(name) != null) {
-                    const state = try assetStateKeyAlloc(a, next.doc_key, name);
-                    defer a.free(state);
-                    if (try read.contains(state)) continue;
-                }
-                const receipt = try @import("../artifact_reprocess_intent.zig").receiptKeyAlloc(a, next.doc_key, name);
-                defer a.free(receipt);
-                if (try read.contains(receipt)) continue;
-                if (try hasPartialExtraction(a, &read, next.doc_key, name)) continue;
-            }
+            if (try SharedPdfWindowScheduler.speculativeAdmission(self.runtime, request, .{ .lookahead = &next }) == .defer_to_owner) continue;
             if (!selected and !checked_scope and requests.len > 1 and next.sequence != 0 and !next.coalesced) {
                 checked_scope = true;
                 for (requests) |candidate| {
@@ -22091,14 +22165,11 @@ fn resubmitPendingAssetOutputs(
     var served: usize = 0;
     for (items, 0..) |*item, index| {
         const key = submittedOutputKey(item) orelse continue;
+        // Reserve release bookkeeping before taking ownership of any
+        // deferred output so a growth failure cannot discard paid work.
+        try claimed.ensureUnusedCapacity(runtime.alloc, 1);
         var acquired = try runtime.submitted_outputs.acquire(runtime.alloc, key);
-        if (acquired == .claimed or acquired == .deferred) {
-            claimed.append(runtime.alloc, key) catch |err| {
-                runtime.submitted_outputs.release(key);
-                if (acquired == .deferred) acquired.deferred.deinit(runtime.alloc);
-                return err;
-            };
-        }
+        if (acquired == .claimed or acquired == .deferred) claimed.appendAssumeCapacity(key);
         if (acquired == .claimed and trackDirectSubmission(runtime, item) and
             try runtime.publication_flights.awaitingTrackedReceipt(runtime, logicalRequestFingerprint(item.request)))
             acquired = .busy;
@@ -22110,7 +22181,6 @@ fn resubmitPendingAssetOutputs(
             acquired = .{ .output = item.retained_output.? };
             item.retained_output = null;
         }
-        if (acquired == .unclaimed) continue;
         if (acquired == .busy and item.producer_context == null) continue;
         std.mem.swap(AssetProducerBatchItem, &items[served], &items[index]);
         const current = &items[served];
