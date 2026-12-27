@@ -554,14 +554,14 @@ pub const Planned = struct {
         defer f.free(k_raw);
         const v_raw = if (att.v) |w| try f.linearNoBias(normed, w, rows, width, kv_width) else k_raw;
         defer if (att.v != null) f.free(v_raw);
-        const query = (try f.rmsNormHeadsRope(q_raw, att.q_norm, rows, q_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1)) orelse return error.UnsupportedBackendOp;
+        const query = try need(try f.rmsNormHeadsRope(q_raw, att.q_norm, rows, q_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1), "rmsNormHeadsRope");
         defer f.free(query);
-        const key = (try f.rmsNormHeadsRope(k_raw, att.k_norm, rows, kv_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1)) orelse return error.UnsupportedBackendOp;
+        const key = try need(try f.rmsNormHeadsRope(k_raw, att.k_norm, rows, kv_width, att.dim, att.rotary_dim, att.epsilon, att.theta, 1, position, rows, false, 1), "rmsNormHeadsRope");
         var key_owned = true;
         defer if (key_owned) f.free(key);
         const v_lanes = try f.primReshape(v_raw, &.{ @intCast(rows * att.kv_heads), att.dim });
         defer f.free(v_lanes);
-        const v_normed = (try f.rmsNormBare(v_lanes, att.dim, att.epsilon)) orelse return error.UnsupportedBackendOp;
+        const v_normed = try need(try f.rmsNormBare(v_lanes, att.dim, att.epsilon), "rmsNormBare");
         defer f.free(v_normed);
         const value = try f.primReshape(v_normed, &.{ @intCast(rows), @intCast(kv_width) });
         var value_owned = true;
@@ -583,7 +583,7 @@ pub const Planned = struct {
         var shifted_buf: [64][2]u32 = undefined;
         const shifted = shifted_buf[0..spans.len];
         for (spans, shifted) |span, *out| out.* = .{ span[0] + @as(u32, @intCast(prefix.kept)), span[1] + @as(u32, @intCast(prefix.kept)) };
-        const mixed = (try f.groupedAttention(&.{
+        const mixed = try need(try f.groupedAttention(&.{
             .query = query,
             .keys = keys[0..segments],
             .values = values[0..segments],
@@ -594,7 +594,7 @@ pub const Planned = struct {
             .causal = encoder,
             .window = if (encoder) att.sliding_window else 0,
             .spans = if (encoder) shifted else &.{},
-        })) orelse return error.UnsupportedBackendOp;
+        }), "groupedAttention");
         defer f.free(mixed);
         const projected = try f.linearNoBias(mixed, att.output, rows, q_width, width);
         defer f.free(projected);
@@ -679,7 +679,7 @@ pub const Planned = struct {
         const ffn = layer.ffn;
         const moe = layer.moe;
         const width = ffn.width;
-        const bare = (try f.rmsNormBare(residual, width, ffn.epsilon)) orelse return error.UnsupportedBackendOp;
+        const bare = try need(try f.rmsNormBare(residual, width, ffn.epsilon), "rmsNormBare");
         defer f.free(bare);
         const product = try f.multiply(bare, ffn.router_scale);
         defer f.free(product);
@@ -687,14 +687,14 @@ pub const Planned = struct {
         defer f.free(router_input);
         const logits = try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts);
         defer f.free(logits);
-        const routes = (try f.moeSelectRoutesTensor(&.{
+        const routes = try need(try f.moeSelectRoutesTensor(&.{
             .layer_index = index,
             .router_logits = logits,
             .total = rows,
             .num_experts = ffn.experts,
             .top_k = ffn.top_k,
             .expert_scale = self.expert_scales[index],
-        })) orelse return error.UnsupportedBackendOp;
+        }), "moeSelectRoutesTensor");
         defer f.free(routes.ids);
         defer f.free(routes.weights);
         const normalized = try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon);
@@ -705,7 +705,7 @@ pub const Planned = struct {
         // both route ops: a backend applies it once (CUDA in the selection,
         // Metal in the routed sum).
         const streamed = if (self.streamed) |banks| banks[index] else null;
-        const mixed = (try f.moeRoutedExperts(&.{
+        const mixed = try need(try f.moeRoutedExperts(&.{
             .layer_index = index,
             .input = normalized,
             .route_ids = routes.ids,
@@ -721,11 +721,20 @@ pub const Planned = struct {
             .top_k = ffn.top_k,
             .activation = .gelu_new,
             .packed_gate_up = streamed == null,
-        })) orelse return error.UnsupportedBackendOp;
+        }), "moeRoutedExperts");
         defer f.free(mixed);
         return f.rmsNorm(mixed, moe.post_norm, width, moe.epsilon);
     }
 };
+
+/// An optional op's result, or `error.UnsupportedBackendOp` naming the op
+/// the backend declined.
+fn need(value: anytype, comptime op: []const u8) !@typeInfo(@TypeOf(value)).optional.child {
+    return value orelse {
+        std.log.err("diffusiongemma planned forward: the backend declined {s}", .{op});
+        return error.UnsupportedBackendOp;
+    };
+}
 
 fn scaled(f: *const ComputeBackend, x: CT, factor: f32) !CT {
     if (try f.multiplyScalar(x, factor)) |value| return value;
@@ -762,14 +771,14 @@ fn gatedGelu(f: *const ComputeBackend, input: CT, gate_w: CT, up_w: CT, down_w: 
 /// gated-GELU MLP of the prior pass's signal when there is one.
 fn selfConditioning(f: *const ComputeBackend, text: *const model.TextModel, embeddings: CT, soft: ?CT, rows: usize) !CT {
     const c = text.conditioning;
-    const signal = soft orelse return (try f.rmsNormBare(embeddings, c.width, c.epsilon)) orelse error.UnsupportedBackendOp;
+    const signal = soft orelse return need(try f.rmsNormBare(embeddings, c.width, c.epsilon), "rmsNormBare");
     const normalized = try f.rmsNorm(signal, c.pre_norm, c.width, c.epsilon);
     defer f.free(normalized);
     const projected = try gatedGelu(f, normalized, c.gate, c.up, c.down, rows, c.width, c.intermediate);
     defer f.free(projected);
     const combined = try f.add(embeddings, projected);
     defer f.free(combined);
-    return (try f.rmsNormBare(combined, c.width, c.epsilon)) orelse error.UnsupportedBackendOp;
+    return need(try f.rmsNormBare(combined, c.width, c.epsilon), "rmsNormBare");
 }
 
 fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize) !CT {
