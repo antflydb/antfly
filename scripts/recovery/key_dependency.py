@@ -19,7 +19,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import metadata_role, require_generation_selector
+from .quepaxa import require_generation_selector
 from .replica_directories import (
     WORKFLOW_ROLES,
     workflow_owner,
@@ -46,6 +46,16 @@ BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
 # An offline scan of a repair shadow proves the envelope and frames only.
 # It must never satisfy retained inventory or committed WAL membership.
 DIRECTORY_PHYSICAL_ONLY = frozenset({"directory_index_wal_frames"})
+DIRECTORY_POLICY_FIELDS = ("index_format", "required_wal_cipher")
+PRIMARY_DIRECTORY_OWNER_PREFIXES = (
+    "antfly/metadata-raft/",
+    "antfly/auth-store/",
+    "antfly/data-raft/wal/v1/",
+    "antfly/data-raft/apply/v1/",
+    "antfly/data-sessions/v1/",
+    "quepaxa-wal/",
+    "quepaxa-metadata/",
+)
 DIRECTORY_REPORTS = frozenset(
     {
         "directory_key",
@@ -440,13 +450,12 @@ class EnvelopeDependency:
         directory, table = replica_table_path(path)
         if table and row["index_format"] != "graph":
             raise ValueError("indexed replica requires graph enrollment")
-        # Generic archive names are arbitrary. Use the authenticated owner
-        # for detached catalogs and agents and the native layout for mounted replicas.
+        # Generic archive names are arbitrary. Classify detached consensus
+        # stores by their authenticated role even after a disk is renamed.
         if (
-            metadata_role(owner) is not None
-            or (
+            (
                 isinstance(owner, str)
-                and owner.startswith(("antfly/metadata-raft/", "antfly/auth-store/"))
+                and owner.startswith(PRIMARY_DIRECTORY_OWNER_PREFIXES)
             )
             or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
             or directory == "wal"
@@ -466,6 +475,14 @@ class EnvelopeDependency:
         if row.get("format") != "directory_key":
             raise ValueError("invalid directory protection policy")
         cls.check_replica_policy(row, path, owner=owner)
+        return {field: row[field] for field in DIRECTORY_POLICY_FIELDS}
+
+    @classmethod
+    def retained_directory_policy(cls, row, *, path="", owner=None, required=False):
+        """An older key-only audit may omit both settings, never just one."""
+        if not required and not any(field in row for field in DIRECTORY_POLICY_FIELDS):
+            return None
+        return cls.check_directory_policy(row, path=path, owner=owner)
 
     @classmethod
     def directory_receipt(cls, row, *, owner, path):

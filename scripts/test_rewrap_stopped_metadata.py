@@ -234,6 +234,8 @@ def _inventory(root, targets, plan, final):
                 object_id=row["store_id"],
                 wrapping_key_id=key,
                 key_dependency=row["key_dependency"],
+                index_format=row["index_format"],
+                required_wal_cipher=row["required_wal_cipher"],
             )
         )
         member["stores"][role] = key
@@ -274,6 +276,9 @@ def _inventory(root, targets, plan, final):
         "role",
         "key",
         "audit",
+        "index_format",
+        "required_wal_cipher",
+        "partial_policy",
         "payload",
         "group",
         "missing",
@@ -300,6 +305,10 @@ def test_fleet_matches_both_successors_to_cold_member(rotated_catalog, fault):
         member["stores"]["metadata"] = "metadata-0"
     elif fault == "audit":
         rows[1]["object_id"] = "f" * 32
+    elif fault in ("index_format", "required_wal_cipher"):
+        rows[1][fault] = "graph" if fault == "index_format" else "unknown"
+    elif fault == "partial_policy":
+        del rows[1]["index_format"]
     elif fault == "payload":
         final["payload_generation_sha256"] = "0" * 64
     elif fault == "group":

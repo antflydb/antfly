@@ -2064,7 +2064,8 @@ def test_native_repository_generation_pins_one_signer_pair_across_scopes(
 
 
 @pytest.mark.parametrize(
-    "changed", ["object_id", "wrapping_key_id", "owner", "envelope_cipher"]
+    "changed",
+    ["object_id", "wrapping_key_id", "owner", "envelope_cipher", "index_format"],
 )
 def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed):
     from copy import deepcopy
@@ -2076,7 +2077,11 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     scope.update(id="second", inventory="second.inventory.json", report="second.json")
     scope["scope"]["directory_envelope_roots"] = [root]
     plan["scopes"].append(scope)
-    reports["local"]["copies"][0]["envelope_cipher"] = "aes256-gcm"
+    reports["local"]["copies"][0].update(
+        envelope_cipher="aes256-gcm",
+        index_format="primary",
+        required_wal_cipher="aes256-gcm",
+    )
     report = reports["second"] = deepcopy(reports["local"])
     report["directory_envelope_coverage"][0]["path"] = root
     raw = (tmp_path / original["inventory"]).read_bytes()
@@ -2085,6 +2090,8 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
     if changed == "envelope_cipher":
         report["copies"][0][changed] = "unsupported"
+    elif changed == "index_format":
+        report["copies"][0][changed] = "graph"
     elif changed == "owner":
         inventory = json.loads(raw)
         inventory["copies"][0]["owner"] = "another voter"
@@ -4539,7 +4546,11 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
     document = json.loads(inventory.read_bytes())
     copies = reports["local"]["copies"]
     live = copies[0]
-    live["envelope_cipher"] = "aes256-gcm"
+    live.update(
+        envelope_cipher="aes256-gcm",
+        index_format="graph",
+        required_wal_cipher="aes256-gcm",
+    )
     for ref in ("cut", "mirror"):
         item = dict(
             ref=ref,
@@ -4584,6 +4595,12 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         return evidence.reconcile(write(), lambda: now)
 
     assert reconcile()["status"] == evidence.CLEAR
+    if change == "mirror":
+        live["index_format"] = "primary"
+        assert reconcile()["status"] == (
+            evidence.UNVERIFIED if index else evidence.CLEAR
+        )
+        live["index_format"] = "graph"
     if change == "manifest":
         del row["manifest_sha256"]
         assert reconcile()["status"] == evidence.UNVERIFIED
@@ -6518,6 +6535,13 @@ def test_restored_store_reconciles_owner_across_rewraps(snapshot_plan):
     # A historical wrapper and its live successor can share a store ID
     # under the same owner even though both key ID and envelope changed.
     restored["wrapping_key_id"] = "historical"
+    live.update(index_format="graph", required_wal_cipher="aes256-gcm")
+    restored.update(index_format="primary", required_wal_cipher="aes256-gcm")
+    result = reconcile("node-1")
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", mounted}
+    assert result["fleet"]["snapshot_recovery"]["status"] == evidence.UNVERIFIED
+    restored["index_format"] = "graph"
     assert reconcile("node-1")["status"] == evidence.CLEAR
     assert reconcile("node-2")["status"] == evidence.UNVERIFIED
 
@@ -6537,7 +6561,7 @@ def test_restored_store_reconciles_owner_across_rewraps(snapshot_plan):
 
     # Data-key replacement creates a fresh store ID. It may have its own
     # owner, and a single owner can have several historical generations.
-    restored["object_id"] = "a1" * 16
+    restored.update(object_id="a1" * 16, index_format="primary")
     assert reconcile("node-2")["status"] == evidence.DEPENDENCY
 
 
@@ -8371,7 +8395,22 @@ def test_pinned_native_descriptors_replayed_against_each_fleet_inventory(
         cipher=row["envelope_cipher"],
         recovery="cold_reopen_and_read" if scope == "local" else "restore_and_read",
     )
-    if scope == "s3":
+    if scope == "local":
+        assert verdict() == evidence.UNVERIFIED
+        policy = dict(index_format="primary", required_wal_cipher="aes256-gcm")
+        row.update(policy)
+        result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        (resource,) = manifest_scopes(result)["local"]["resources"]
+        assert resource["directory_policy"] == policy
+        # Only the enrollment was verified, not the historical WAL frames.
+        assert resource["cipher_scope_complete"] is None
+        for field in policy:
+            row[field] = "unknown"
+            assert verdict() == evidence.UNVERIFIED
+            del row[field]
+            assert verdict() == evidence.UNVERIFIED
+            row.update(policy)
+    else:
         assert verdict() == evidence.UNVERIFIED
         for i, table in enumerate(row["managed_tables"], 1):
             describe_managed_table(table, i)
@@ -16889,6 +16928,10 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "live_frozen",
         "archive_ok",
         "archive_wrong_owner",
+        "archive_primary_only",
+        "journal_primary_only",
+        "table_primary_only",
+        "indexed_apply",
         "live_staged_wal",
         "wal_as_apply_owner",
         "wal_as_session_owner",
@@ -16956,10 +16999,10 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
         directories[
             f"{primary}.frozen-import-{'ac' * 32}.generation-images/{'ab' * 32}"
         ] = "historical"
-    if change in ("archive_ok", "archive_wrong_owner"):
+    if change in ("archive_ok", "archive_wrong_owner", "archive_primary_only"):
         archive = f"{primary}/frozen-archive-{'ac' * 32}"
         directories[archive] = table_owners(
-            backend, root, group, frozen=change == "archive_ok"
+            backend, root, group, frozen=change != "archive_wrong_owner"
         )[0]
         archived.add(archive)
     if change == "live_frozen":
@@ -16987,6 +17030,14 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
             if change == "live_staged_wal":
                 name += ".restore-stage-1-b"
         folder = 2 if change == "swap_disk" and name == journal else 1
+        indexed = name.startswith(primary)
+        if (
+            (change == "archive_primary_only" and name in archived)
+            or (change == "journal_primary_only" and name == journal)
+            or (change == "table_primary_only" and name == primary)
+            or (change == "indexed_apply" and name == "data-apply-store")
+        ):
+            indexed = not indexed
         ref, digest, store = f"disk-{i}", f"{i:02x}" * 32, f"{i:02x}" * 16
         documents["copies"].append(
             dict(
@@ -17005,6 +17056,8 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
                 object_id=store,
                 wrapping_key_id="new",
                 status="verified_other_key",
+                index_format="graph" if indexed else "primary",
+                required_wal_cipher="aes256-gcm",
             )
         )
         coverage["envelope_count"] += 1
@@ -17095,6 +17148,9 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
         stores = [r for r in resources if r["resource"]["ref"].startswith("disk-")]
         assert len(stores) == len(directories)
         assert all(r["voter_recovery"]["node_id"] == 1 for r in stores)
+        assert (
+            sum(r["directory_policy"]["index_format"] == "graph" for r in stores) == 2
+        )
     else:
         assert result["status"] == evidence.UNVERIFIED
         assert "dependency_manifest" not in result

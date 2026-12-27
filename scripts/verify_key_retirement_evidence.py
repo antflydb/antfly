@@ -824,7 +824,15 @@ class FleetEvidence:
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
-    def components(self, dependencies, *, digest, repository=None, **resource):
+    def components(
+        self,
+        dependencies,
+        *,
+        digest,
+        repository=None,
+        directory_policy=None,
+        **resource,
+    ):
         if self.archive_components is not None:
             gcs_native.index_archives(
                 self.archive_components, dependencies, digest, repository
@@ -844,6 +852,8 @@ class FleetEvidence:
             cipher_scope_complete=dependencies.cipher_scope_complete,
         )
         if self.receipts is not None:
+            if directory_policy is not None:
+                row["directory_policy"] = directory_policy
             self.receipts.register(row)
 
     def native_member(self, components, resource, digest, origins, receipt):
@@ -1219,6 +1229,11 @@ def local_status(report, scope, keys, ciphers, fleet):
         dependencies = application_dependencies(
             local_components, copy, ciphers, fleet and fleet.fleet_ciphers
         )
+        policy = None
+        if copy["format"] == "directory_key":
+            policy = EnvelopeDependency.retained_directory_policy(
+                copy, owner=copy.get("key_dependency", {}).get("member")
+            )
         if fleet:
             if fleet.azure_mirrors is not None and copy["format"] in (
                 "afe",
@@ -1232,6 +1247,7 @@ def local_status(report, scope, keys, ciphers, fleet):
                 repository=copy["wrappers"]
                 if copy["format"] == "native_repository"
                 else None,
+                directory_policy=policy,
                 ref=copy["ref"],
                 format=copy["format"],
             )
@@ -1709,6 +1725,15 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if item["format"] == "directory_key":
+            # Replay the authenticated mount policy against the independent
+            # physical inventory, including detached and retained generations.
+            parent = Path(
+                os.path.abspath((inventory_dir or Path()) / item["path"])
+            ).parent
+            EnvelopeDependency.retained_directory_policy(
+                row, path=parent, owner=item["owner"], required=require_voter_controls
+            )
         if raft_packages is not None:
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":

@@ -42,7 +42,7 @@ from .quepaxa import (
     parse_consensus_owner,
 )
 from .replica_directories import WORKFLOW_ROLES, raft_catalog_location, replica_wal_path
-from .key_dependency import EnvelopeDependency, valid_name
+from .key_dependency import DIRECTORY_POLICY_FIELDS, EnvelopeDependency, valid_name
 
 
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -97,6 +97,12 @@ def audit_envelope(key, row, owner, receipt, reference):
         or row["object_id"] != receipt["store_id"]
         or row["wrapping_key_id"] != reference
         or row["key_dependency"] != receipt["key_dependency"]
+        or (
+            any(field in row for field in DIRECTORY_POLICY_FIELDS)
+            and any(
+                row.get(field) != receipt[field] for field in DIRECTORY_POLICY_FIELDS
+            )
+        )
     ):
         raise ValueError("voter rotation differs from audited envelope")
 

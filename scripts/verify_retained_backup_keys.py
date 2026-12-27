@@ -1450,7 +1450,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
-            EnvelopeDependency.check_directory_policy(
+            directory_policy = EnvelopeDependency.check_directory_policy(
                 report,
                 path=Path(os.path.abspath(source_path)).parent,
                 owner=copy["owner"],
@@ -1573,6 +1573,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
         "wrapping_key_id": key,
         "object_id": object_id,
     }
+    if fmt == "directory_key":
+        result.update(directory_policy)
     if fmt in ("afe", "aflite", "managed_afe", "auth_seed"):
         result["size_bytes"] = initial.st_size
     if fmt == "aflite":

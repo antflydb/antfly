@@ -219,6 +219,7 @@ def directory_bindings(item, row):
             owner = owners[primary["group_id"]]
             yield digest, ("directory_key", owner, primary["wrapping_key_id"])
         return
+    index_format = None
     if fmt == "directory_key":
         for scope, spool in row.get("restore_spools", {}).items():
             yield (
@@ -226,24 +227,46 @@ def directory_bindings(item, row):
                 ("restore_spool_key", item["owner"], scope, spool["wrapping_key_id"]),
             )
         digest = item["sha256"]
+        index_format = row.get("index_format")
     elif fmt.startswith("directory_") and "envelope_sha256" in row:
         digest = row["envelope_sha256"]
+        # Match indexProtection and deriveEnrolled in the native verifier.
+        # Parent runs, repair intents, online source archives and the fixed
+        # change journal can use a primary without named index enrollment.
+        if (
+            row.get("lsm_scope") not in (None, "change_journal")
+            or fmt
+            in (
+                "directory_index_wal",
+                "directory_index_control",
+                "directory_source_control",
+            )
+            or (
+                fmt == "directory_index_artifact"
+                and row["kind"] not in ("directory_run", "index_repair", "lsm_run")
+            )
+        ):
+            index_format = "graph"
     else:
         return
     owner = item["owner"]
     store = row["object_id"]
     if not re.fullmatch("[0-9a-f]{32}", store):
         raise ValueError("invalid directory store identity")
-    yield from directory_identity(digest, owner, row["wrapping_key_id"], store)
+    yield from directory_identity(
+        digest, owner, row["wrapping_key_id"], store, index_format
+    )
 
 
-def directory_identity(digest, owner, key, store):
+def directory_identity(digest, owner, key, store, index_format=None):
     """Use one namespace for standalone, checkpoint and Raft directory keys."""
     yield digest, ("directory_key", owner, key)
     yield ("store_id", digest), store
-    # A rewrap preserves physical identity and owner. An owner may have
-    # several retained generations with different store IDs.
+    # A rewrap preserves physical identity, owner and index enrollment.
+    # Data-key replacement creates a new store with an independent policy.
     yield ("store_owner", store), owner
+    if index_format is not None:
+        yield ("store_index_format", store), index_format
 
 
 def history_bindings(item, row):
@@ -541,11 +564,14 @@ def local_copy_bindings(copy):
                 envelope = wrapper["envelope_sha256"]
                 yield ("envelope_sha256", digest, role, member), envelope
                 if role in RAFT_DIRECTORY_ROLES:
+                    # Scan.auditDirectoryKey accepts only primary enrollment
+                    # for the WAL, projection sentinel and apply group.
                     yield from directory_identity(
                         envelope,
                         wrapper["key_dependency"]["member"],
                         wrapper["wrapping_key_id"],
                         wrapper["store_id"],
+                        "primary",
                     )
                     yield ("envelope_cipher", envelope), wrapper["cipher"]
                 else:

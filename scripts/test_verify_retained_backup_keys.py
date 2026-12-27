@@ -991,6 +991,11 @@ def test_directory_envelope_coverage(
     )
     report = json.loads(capsys.readouterr().out)
     (coverage,) = report["directory_envelope_coverage"]
+    if scenario == "complete":
+        for row in report["copies"]:
+            if row["format"] == "directory_key":
+                assert row["index_format"] == "graph"
+                assert row["required_wal_cipher"] == "aes256-gcm"
     if scenario == "shared_store_id":
         assert report["reason"] == "conflicting_directory_evidence"
         assert report["status"] == "unverified"
@@ -7827,6 +7832,11 @@ def test_retained_quepaxa_donors_remain_independent_in_fleet(
     assert decision["status"] == fleet.DEPENDENCY, decision
     manifest = decision["dependency_manifest"]
     resources = manifest["scopes"][0]["resources"]
+    for row in resources:
+        assert row["directory_policy"] == {
+            "index_format": "primary",
+            "required_wal_cipher": "aes256-gcm",
+        }
     for key in keys:
         refs = [
             resources[use["resource_index"]]["resource"]["ref"]

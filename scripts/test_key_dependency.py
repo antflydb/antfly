@@ -1279,9 +1279,19 @@ def test_retained_roles_reject_unregistered_cipher_layers(role, extra):
         retained_model.retained_dependencies(copy, False)
 
 
-@pytest.mark.parametrize("role", ["wal", "apply"])
-def test_detached_raft_catalog_enrollment_requires_primary(role):
-    owner = f"antfly/metadata-raft/{role}/v1/9223372036854775809/3"
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "antfly/metadata-raft/wal/v1/9223372036854775809/3",
+        "antfly/metadata-raft/apply/v1/9223372036854775809/3",
+        f"antfly/data-raft/wal/v1/{'ab' * 16}/42/3",
+        f"antfly/data-raft/apply/v1/{'ab' * 16}/root",
+        f"antfly/data-raft/apply/v1/{'ab' * 16}/group-42",
+        f"antfly/data-sessions/v1/{'ab' * 16}",
+        f"quepaxa-wal/{'cd' * 32}/7/42/1/3",
+    ],
+)
+def test_detached_replica_enrollment_requires_primary(owner):
     row = {"index_format": "primary", "required_wal_cipher": "aes256-gcm"}
     EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
     row["index_format"] = "graph"
@@ -1289,6 +1299,37 @@ def test_detached_raft_catalog_enrollment_requires_primary(role):
         EnvelopeDependency.check_replica_policy(row, "detached", owner=owner)
     with pytest.raises(ValueError, match="standalone replica"):
         EnvelopeDependency.check_replica_policy(row, "replicas/metadata-apply-store")
+
+
+@pytest.mark.parametrize(
+    "fmt,details,indexed",
+    [
+        ("directory_index_artifact", {"kind": "leann_graph"}, True),
+        ("directory_index_artifact", {"kind": "exact_vector_block"}, True),
+        ("directory_index_artifact", {"kind": "directory_run"}, False),
+        ("directory_index_artifact", {"kind": "index_repair"}, False),
+        ("directory_wal_segment", {"lsm_scope": "graph_reverse"}, True),
+        ("directory_wal_segment", {"lsm_scope": "change_journal"}, False),
+        ("directory_index_wal", {}, True),
+        ("directory_index_control", {}, True),
+        ("directory_source_control", {}, True),
+        ("directory_source_artifact", {}, False),
+    ],
+)
+def test_retained_enrollment_matches_native_child_requirements(fmt, details, indexed):
+    from recovery.retained_bindings import directory_bindings
+
+    digest = "cc" * 32
+    row = dict(
+        object_id="12" * 16,
+        wrapping_key_id="current",
+        envelope_sha256=digest,
+        **details,
+    )
+    bindings = dict(directory_bindings(dict(format=fmt, owner="voter"), row))
+    assert bindings.get(("store_index_format", row["object_id"])) == (
+        "graph" if indexed else None
+    )
 
 
 def test_archive_vault_references_preserve_unknown_versions():
@@ -1373,6 +1414,10 @@ def test_raft_envelope_matches_standalone_directory(ordinary, role):
     def conflict():
         return retention_conflict([generation, item], [generation, standalone])
 
+    assert conflict() is None
+    standalone.update(index_format="graph", required_wal_cipher="aes256-gcm")
+    assert conflict() == "conflicting_directory_evidence"
+    standalone["index_format"] = "primary"
     assert conflict() is None
     for name, replacement in (("object_id", "cf" * 16), ("wrapping_key_id", "other")):
         previous = standalone[name]
