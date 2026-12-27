@@ -3255,26 +3255,6 @@ pub const StatusSource = struct {
                 try Call.invoke(ptr, request, @import("../metadata/lake_index_lifecycle.zig").mutateOnService, .{ arena.allocator(), @import("../metadata/lake_index_lifecycle.zig").Write{ .table_id = table_id, .expected_revision = revision, .mutation = mutation }, request });
             }
 
-            fn getBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, job_id: u64, request: api_operation.RequestContext) !?[]u8 {
-                var call = Call.init(ptr, request);
-                const svc = call.servicePtr();
-                try svc.ensureLinearizableReadWithContext(request);
-                const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-                return store.getBackupCohort(alloc, svc.metadata_group_id, job_id);
-            }
-
-            fn listBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: api_operation.RequestContext) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
-                var call = Call.init(ptr, request);
-                const svc = call.servicePtr();
-                try svc.ensureLinearizableReadWithContext(request);
-                const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-                return store.listBackupCohorts(alloc, svc.metadata_group_id, after, limit);
-            }
-
-            fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
-                return Call.invoke(ptr, request, @import("../metadata/backup_cohort_control.zig").compareAndSet, .{ alloc, write, request });
-            }
-
             fn getRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) !?[]u8 {
                 var call = Call.init(ptr, request);
                 const svc = call.servicePtr();
@@ -3426,6 +3406,7 @@ pub const StatusSource = struct {
         // prove ownership and submit system-catalog commands. Every hosted
         // service installs the operations below from the same definition.
         const Projection = if (@hasDecl(T, "PublicProjection")) T.PublicProjection else Gen;
+        const Cohorts = @import("backup_cohort_catalog.zig").Callbacks(Call.systemCatalog);
         return .{
             .system_catalog = Call.systemCatalog,
             .status = Projection.status,
@@ -3444,9 +3425,9 @@ pub const StatusSource = struct {
             .replace_table_definition_stamped = Gen.replaceTableDefinitionStamped,
             .get_lake_index_lifecycle = Gen.getLakeIndexLifecycle,
             .mutate_lake_index_lifecycle = Gen.mutateLakeIndexLifecycle,
-            .get_backup_cohort = Gen.getBackupCohort,
-            .list_backup_cohorts = Gen.listBackupCohorts,
-            .compare_and_set_backup_cohort = Gen.compareAndSetBackupCohort,
+            .get_backup_cohort = Cohorts.get,
+            .list_backup_cohorts = Cohorts.list,
+            .compare_and_set_backup_cohort = Cohorts.compareAndSet,
             .get_restore_staging = Gen.getRestoreStaging,
             .get_restore_staging_authority = Projection.getRestoreStagingAuthority,
             .get_restore_staging_progress = Gen.getRestoreStagingProgress,

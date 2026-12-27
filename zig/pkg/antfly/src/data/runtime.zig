@@ -49234,6 +49234,7 @@ const RemoteMetadataSource = struct {
     }
 
     fn statusSource(self: *RemoteMetadataSource) antfly.public_api.http_server.StatusSource {
+        const Cohorts = @import("../api/backup_cohort_catalog.zig").Callbacks(remoteSystemCatalog);
         return .{
             .ptr = self,
             .routing = self.catalogSource().routingSource() catch unreachable,
@@ -49249,9 +49250,9 @@ const RemoteMetadataSource = struct {
                 .acquire_join_planning = remoteAcquireJoinPlanning,
                 .cached_admin_snapshot = remoteCachedAdminSnapshot,
                 .linearizable_snapshot = remoteLinearizableSnapshot,
-                .get_backup_cohort = remoteGetBackupCohort,
-                .list_backup_cohorts = remoteListBackupCohorts,
-                .compare_and_set_backup_cohort = remoteCompareAndSetBackupCohort,
+                .get_backup_cohort = Cohorts.get,
+                .list_backup_cohorts = Cohorts.list,
+                .compare_and_set_backup_cohort = Cohorts.compareAndSet,
                 .apply_restore_staging = remoteApplyRestoreStaging,
                 .get_restore_staging = remoteGetRestoreStaging,
                 .get_restore_staging_authority = remoteGetRestoreStagingAuthority,
@@ -49309,48 +49310,6 @@ const RemoteMetadataSource = struct {
             return response;
         }
         return last_error;
-    }
-
-    fn remoteGetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, id: u64, request: antfly.public_api.operation.RequestContext) !?[]u8 {
-        const bytes = try remoteSystemCatalog(ptr, alloc, request, .{ .backup_cohort_read = id });
-        if (!std.mem.eql(u8, bytes, "null")) return bytes;
-        alloc.free(bytes);
-        return null;
-    }
-
-    fn remoteListBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: antfly.public_api.operation.RequestContext) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
-        if (limit == 0 or limit > 64) return error.InvalidBackupCohort;
-        var rows: std.ArrayList(@import("antfly_local_sources").storage_docstore.OwnedKVPair) = .empty;
-        errdefer {
-            for (rows.items) |row| {
-                alloc.free(row.key);
-                alloc.free(row.value);
-            }
-            rows.deinit(alloc);
-        }
-        var cursor = after;
-        while (rows.items.len < limit) {
-            const bytes = try remoteSystemCatalog(ptr, alloc, request, .{ .backup_cohort_first = .{ .after = cursor } });
-            defer alloc.free(bytes);
-            var parsed = try std.json.parseFromSlice(?@import("antfly_local_sources").storage_docstore.OwnedKVPair, alloc, bytes, .{});
-            defer parsed.deinit();
-            const row = parsed.value orelse break;
-            try rows.ensureUnusedCapacity(alloc, 1);
-            const key = try alloc.dupe(u8, row.key);
-            errdefer alloc.free(key);
-            const value = try alloc.dupe(u8, row.value);
-            rows.appendAssumeCapacity(.{ .key = key, .value = value });
-            cursor = key;
-        }
-        return rows.toOwnedSlice(alloc);
-    }
-
-    fn remoteCompareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: antfly.public_api.operation.RequestContext) !void {
-        var authorized = request;
-        authorized.setting_admin = true;
-        const bytes = try remoteSystemCatalog(ptr, alloc, authorized, .{ .backup_cohort_write = write });
-        defer alloc.free(bytes);
-        if (!std.mem.eql(u8, bytes, "true")) return error.MetadataMutationOutcomeUnknown;
     }
 
     fn remoteApplyRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, command_json: []const u8, request: antfly.public_api.operation.RequestContext) ![]u8 {
