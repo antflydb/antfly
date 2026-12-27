@@ -97,10 +97,22 @@ Use the existing status and cancel routes.
 Cancellation stops subsequent admission. It leaves the model installed.
 Check actual page results and publication receipts before promotion.
 
-Catalog replacement and job creation commit separately. A 503 reporting
-job creation failure can leave the model installed. Save the job ID from
-a 202 response so you can inspect or resume the job on the accepting API
-server. If the response was lost, check the provenance of a fresh output
+Catalog replacement and job creation commit separately. On a standalone
+server, PATCH also waits for active local publishers to load the new
+policy before creating a job. Replacing an existing producer with PUT
+or removing one with DELETE also waits for active publishers. A 503
+reporting pending local projection means the catalog changed and the
+server could not confirm that all active publishers had caught up.
+Repeating the PATCH checks them again.
+A 503 reporting job creation failure can also leave the model installed.
+
+Save the job ID from a 202 response so you can inspect or resume the job
+on the accepting API server. With persistent storage, that server recovers
+queued jobs and their cursors on restart. Distributed job IDs and history
+are local to the accepting server. Each gateway starts its durable counter
+at an independently chosen offset within the safe integer range for JSON
+clients. Route subsequent calls back to the accepting gateway.
+If the response was lost, check the provenance of a fresh output
 before deciding which work remains. Repeating the same change does not
 create another job or reveal the first ID. The public catalog omits the
 private binding.
@@ -147,8 +159,9 @@ assets, `incomplete` selects missing outputs. A local direct producer retains
 the original input digest and attaches the model and output digests to it.
 An identical source can reuse the result after a replacement. Manual edits,
 old input-only receipts and unproven results cannot establish model identity.
-Ordered execution records the dispatched model on fresh direct results once
-the catalog has activated effect protocol 29. Earlier proofs have no model
+Ordered execution records the dispatched model and a digest of the rendered
+input on fresh direct results once the catalog has activated effect
+protocol 29. Earlier proofs have no model
 digest, even on a new cluster using an older catalog protocol. The first
 replacement can therefore skip those results with `previous_model`. Use
 `all` if those machine outputs need a fresh invocation.
@@ -161,16 +174,26 @@ version. Local replay checks both revisions and the selected provenance
 under the write lock. A reader named on an operator repair does not prove
 model execution. A stale proof cannot select a document.
 
+For a local direct asset, a model job journals one bounded page per shard.
+It leaves document versions and expiry times intact. The worker checks
+the selected model, source revision, output and receipt before calling
+the provider and again before publishing. Readers can continue to use
+the prior output while inference is pending. An intervening source edit,
+model change or manual replacement can supersede the work.
+
 For a replicated direct asset, each shard submits the selected IDs and
 their source, output and model digests in one ordered request per page.
 The scanner releases its snapshot before submission. Each voter appends
 the work and its acceptance receipt together. Only the current owner can
 invoke the provider. It checks the binding and the source and output
 revisions again before dispatch. A later edit can supersede the work.
-Dependents refresh from accepted output. A successful advance reports
-admission, so verify published content separately.
+Dependents refresh from accepted output.
 
-A model page stops at the requested limit or a 512 KiB budget for IDs,
+On both paths, a successful advance reports admission. The job's
+`reprocessed` count includes work still awaiting inference or publication.
+Verify published content separately.
+
+Reprocess pages stop at the requested limit or a 512 KiB budget for IDs,
 producer names and digests. One longer ID can fill a page by itself.
 Continue until the job finishes, even when a page is short or skipped
 every document.
@@ -189,8 +212,10 @@ caller-owned direct asset alone. Partial PDF seeds and reviewed pages stay
 bound while eligible machine pages can change. The ordered path carries
 a full-pass request with publication preconditions so a concurrent repair
 cannot turn it into an unconditional overwrite. A conflicting `keep` or
-identical seed preserves the existing producer receipt. An accepted
-replacement changes ownership.
+identical seed preserves the existing producer receipt. For a direct
+asset, the seed must match the producer input. Validation can compare
+a new input with the recorded digest without fetching an old URL again.
+An accepted replacement changes ownership.
 
 ### Named inference providers
 

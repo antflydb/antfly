@@ -18,7 +18,13 @@ const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const platform_time = @import("antfly_platform").time;
 
+pub const NodeDirectory = struct {
+    root: []const u8,
+    issuer: enum { metadata, data },
+};
+
 pub const StoreConfig = struct {
+    issuer_seed: ?u52 = null,
     artifact_reprocess_job_store_path: ?[]const u8 = null,
     artifact_reprocess_job_retention_ms: ?u64 = null,
 };
@@ -104,7 +110,11 @@ pub const BeginAdvanceResult = struct {
 pub const Store = struct {
     alloc: std.mem.Allocator,
     cfg: StoreConfig,
+    // A standalone server can borrow its repair database. Only a dedicated
+    // store owns the handle and closes it after the last request has drained.
+    docstore: ?*docstore_mod.DocStore = null,
     opened_store: ?*OpenedStore = null,
+    node_path: ?[]u8 = null,
     mutex: std.atomic.Mutex = .unlocked,
     // Without a durable store this map owns every live record. With one,
     // it is a bounded cache. Large records go directly to the caller.
@@ -129,6 +139,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.node_path) |path| self.alloc.free(path);
         if (self.history_cursor) |key| self.alloc.free(key);
         for (self.jobs.values()) |value| self.alloc.free(value.bytes);
         self.jobs.deinit(self.alloc);
@@ -146,9 +157,42 @@ pub const Store = struct {
     pub fn attachOpenedStore(self: *Store, opened: *OpenedStore) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        try self.attachLocked(opened.docstore);
         self.opened_store = opened;
-        errdefer self.opened_store = null;
-        try self.recoverPersistedJobsLocked(opened);
+    }
+
+    pub fn attachBorrowedStore(self: *Store, store: *docstore_mod.DocStore) !void {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        try self.attachLocked(store);
+    }
+
+    fn attachLocked(self: *Store, store: *docstore_mod.DocStore) !void {
+        if (self.docstore != null or self.jobs.count() != 0) return error.AlreadyInitialized;
+        try self.recoverPersistedJobsLocked(store);
+        self.docstore = store;
+    }
+
+    // Distributed API issuers without a shared local job database only open
+    // a dedicated LSM when the first job is submitted or looked up. Recovery
+    // precedes ID allocation and reads under the same lock.
+    pub fn configureNodeDirectory(self: *Store, dir: NodeDirectory) !void {
+        if (self.node_path != null or self.docstore != null or self.jobs.count() != 0) return error.AlreadyInitialized;
+        self.node_path = try std.fs.path.join(self.alloc, &.{ dir.root, switch (dir.issuer) {
+            .metadata => "metadata-api-artifact-reprocess-jobs",
+            .data => "api-artifact-reprocess-jobs",
+        } });
+    }
+
+    fn ensureStoreLocked(self: *Store) !void {
+        if (self.docstore != null) return;
+        const path = self.node_path orelse return;
+        const opened = try self.alloc.create(OpenedStore);
+        errdefer self.alloc.destroy(opened);
+        opened.* = try OpenedStore.open(self.alloc, path);
+        errdefer opened.deinit();
+        try self.attachLocked(opened.docstore);
+        self.opened_store = opened;
     }
 
     pub fn startJob(
@@ -235,7 +279,7 @@ pub const Store = struct {
         if (!jobStateTransitionTokenMatches(job, previous)) return alloc.dupe(u8, record.read.bytes);
         job.cancel_requested = job.cancel_requested or previous.cancel_requested or phase == .cancelled;
         job.last_error = if (job.cancel_requested) "cancel_requested" else last_error;
-        return self.transitionLocked(alloc, job, phase, now_ms);
+        return self.transitionLocked(alloc, job, if (job.cancel_requested and phase == .queued) .cancelled else phase, now_ms);
     }
 
     pub fn recordPass(
@@ -327,8 +371,8 @@ pub const Store = struct {
             if (self.next_expiry_ms > now_ms) return;
             self.next_expiry_ms = std.math.maxInt(u64);
         }
-        if (self.opened_store) |opened| {
-            self.historyPageLocked(opened, now_ms, .expire) catch {
+        if (self.docstore) |store| {
+            self.historyPageLocked(store, now_ms, .expire) catch {
                 self.next_expiry_ms = 0;
             };
             return;
@@ -359,7 +403,7 @@ pub const Store = struct {
     }
 
     fn cacheLocked(self: *Store, id: u64, owned: []u8, expires: u64) void {
-        if (self.opened_store != null) {
+        if (self.docstore != null) {
             if (self.jobs.getIndex(id)) |index| self.removeAtLocked(index);
             while (self.jobs.count() != 0 and (self.jobs.count() >= page_rows or self.cached_bytes +| owned.len > page_bytes)) {
                 self.removeAtLocked(self.victim % self.jobs.count());
@@ -381,6 +425,17 @@ pub const Store = struct {
     fn reserveJobId(self: *Store) !ReservedJobId {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        try self.ensureStoreLocked();
+        // Gateways have independent durable counters. Starting each at 1
+        // would let a misrouted advance or cancellation mutate another job.
+        // Seed once, after recovering any legacy IDs, and commit the next
+        // value with the job as usual. Leave at least 2^51 exact JSON integers
+        // above even the largest initial value for subsequent reservations.
+        if (self.cfg.issuer_seed) |seed| {
+            const first: u64 = 1 << 51;
+            if (self.next_job_id < first) self.next_job_id = first + seed;
+            if (self.next_job_id > std.math.maxInt(u53)) return error.JobIdExhausted;
+        }
         const job_id = self.next_job_id;
         self.next_job_id = std.math.add(u64, job_id, 1) catch return error.JobIdExhausted;
         return .{
@@ -397,32 +452,40 @@ pub const Store = struct {
 
     fn storeEncodedLocked(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64, expires: u64) !void {
         // Finish every fallible cache operation before the durable commit.
-        const cache = self.opened_store == null or encoded.len <= page_bytes;
+        const cache = self.docstore == null or encoded.len <= page_bytes;
         const owned = if (cache) try self.alloc.dupe(u8, encoded) else null;
         errdefer if (owned) |body| self.alloc.free(body);
         if (cache) try self.reserveLocked(job_id);
-        if (self.opened_store) |opened| {
-            const key = try jobKey(self.alloc, job_id);
-            defer self.alloc.free(key);
-            if (next_job_id) |next| {
-                const durable_next = @max(next, self.next_job_id);
-                const next_raw = try encodeNextJobId(self.alloc, durable_next);
-                defer self.alloc.free(next_raw);
-                const writes = [_]docstore_mod.KVPair{
-                    .{ .key = key, .value = encoded },
-                    .{ .key = next_job_id_key, .value = next_raw },
-                };
-                try opened.docstore.putBatch(&writes, &.{});
-            } else {
-                try opened.docstore.put(key, encoded);
-            }
-        }
+        if (self.docstore) |store| try self.persistLocked(store, job_id, encoded, next_job_id);
         if (owned) |body| {
             self.cacheLocked(job_id, body, expires);
         } else if (self.jobs.getIndex(job_id)) |index| {
             self.removeAtLocked(index);
         }
         self.noteExpiry(expires);
+    }
+
+    fn persistLocked(self: *Store, store: anytype, job_id: u64, encoded: []const u8, next_job_id: ?u64) !void {
+        const key = try jobKey(self.alloc, job_id);
+        defer self.alloc.free(key);
+        // A commit error can arrive after the new attempt is visible. The
+        // next reader must resolve the durable state before issuing a lease.
+        errdefer {
+            if (self.jobs.getIndex(job_id)) |index| self.removeAtLocked(index);
+            self.next_expiry_ms = 0;
+        }
+        if (next_job_id) |next| {
+            const durable_next = @max(next, self.next_job_id);
+            const next_raw = try encodeNextJobId(self.alloc, durable_next);
+            defer self.alloc.free(next_raw);
+            const writes = [_]docstore_mod.KVPair{
+                .{ .key = key, .value = encoded },
+                .{ .key = next_job_id_key, .value = next_raw },
+            };
+            try store.putBatch(&writes, &.{});
+        } else {
+            try store.put(key, encoded);
+        }
     }
 
     const Read = struct { bytes: []u8, owned: bool };
@@ -443,12 +506,13 @@ pub const Store = struct {
     }
 
     fn readLocked(self: *Store, output: ?std.mem.Allocator, job_id: u64) !?Read {
+        try self.ensureStoreLocked();
         const alloc = output orelse self.alloc;
         if (self.jobs.get(job_id)) |cached| return .{ .bytes = cached.bytes, .owned = false };
-        const opened = self.opened_store orelse return null;
+        const store = self.docstore orelse return null;
         const key = try jobKey(alloc, job_id);
         defer alloc.free(key);
-        const body = opened.docstore.get(alloc, key) catch |err| switch (err) {
+        const body = store.get(alloc, key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
@@ -464,10 +528,9 @@ pub const Store = struct {
         return .{ .bytes = body, .owned = false };
     }
 
-    // Borrow each page until the durable changes succeed. Cache eviction
-    // and the exclusive resume key follow the commit, so failures can retry.
-    fn historyPageLocked(self: *Store, opened: *OpenedStore, now_ms: u64, mode: enum { recover, expire }) !void {
-        const page = try opened.docstore.scanPrefixPageBytes(self.alloc, job_key_prefix, self.history_cursor, page_rows, page_bytes);
+    // Only advance the exclusive resume key after a successful commit.
+    fn historyPageLocked(self: *Store, store: *docstore_mod.DocStore, now_ms: u64, mode: enum { recover, expire }) !void {
+        const page = try store.scanPrefixPageBytes(self.alloc, job_key_prefix, self.history_cursor, page_rows, page_bytes);
         defer docstore_mod.DocStore.freeResults(self.alloc, page.entries);
         var keys: [page_rows][]const u8 = undefined;
         var ids: [page_rows]u64 = undefined;
@@ -482,7 +545,7 @@ pub const Store = struct {
             if (mode == .recover) {
                 self.next_job_id = @max(self.next_job_id, record.job_id +| 1);
                 if (std.mem.eql(u8, record.phase, phaseString(.running))) {
-                    try self.recoverAttemptLocked(opened, kv, now_ms);
+                    try self.recoverAttemptLocked(store, kv, now_ms);
                     continue;
                 }
             } else if (record.expires_at_millis != 0 and record.expires_at_millis <= now_ms) {
@@ -494,8 +557,9 @@ pub const Store = struct {
             self.noteExpiry(record.expires_at_millis);
         }
         if (count != 0) {
-            try opened.docstore.putBatch(&.{}, keys[0..count]);
-            for (ids[0..count]) |id| if (self.jobs.getIndex(id)) |index| self.removeAtLocked(index);
+            // Invalidate even if deletion committed without an acknowledgement.
+            defer for (ids[0..count]) |id| if (self.jobs.getIndex(id)) |index| self.removeAtLocked(index);
+            try store.putBatch(&.{}, keys[0..count]);
         }
         const next = if (page.byte_limited or page.entries.len == page_rows)
             try self.alloc.dupe(u8, page.entries[page.entries.len - 1].key)
@@ -505,25 +569,25 @@ pub const Store = struct {
         self.history_cursor = next;
     }
 
-    fn recoverPersistedJobsLocked(self: *Store, opened: *OpenedStore) !void {
+    fn recoverPersistedJobsLocked(self: *Store, store: *docstore_mod.DocStore) !void {
         errdefer if (self.history_cursor) |key| {
             self.alloc.free(key);
             self.history_cursor = null;
         };
         const now_ms = nowMillis();
         while (true) {
-            try self.historyPageLocked(opened, now_ms, .recover);
+            try self.historyPageLocked(store, now_ms, .recover);
             if (self.history_cursor == null) break;
         }
-        const persisted = loadPersistedNextJobId(self.alloc, opened.docstore) catch |err| switch (err) {
+        const persisted = loadPersistedNextJobId(self.alloc, store) catch |err| switch (err) {
             error.NotFound => 1,
             else => return err,
         };
         self.next_job_id = @max(self.next_job_id, persisted);
-        try persistNextJobId(opened.docstore, self.alloc, self.next_job_id);
+        if (persisted < self.next_job_id) try persistNextJobId(store, self.alloc, self.next_job_id);
     }
 
-    fn recoverAttemptLocked(self: *Store, opened: *OpenedStore, kv: docstore_mod.OwnedKVPair, now_ms: u64) !void {
+    fn recoverAttemptLocked(self: *Store, store: *docstore_mod.DocStore, kv: docstore_mod.OwnedKVPair, now_ms: u64) !void {
         const parsed = std.json.parseFromSlice(JobState, self.alloc, kv.value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return,
@@ -538,7 +602,7 @@ pub const Store = struct {
         job.expires_at_millis = now_ms +| self.retentionMillis();
         const encoded = try encodeState(self.alloc, job);
         defer self.alloc.free(encoded);
-        try opened.docstore.put(kv.key, encoded);
+        try store.put(kv.key, encoded);
         self.noteExpiry(job.expires_at_millis);
     }
 };
@@ -688,6 +752,131 @@ test "artifact reprocess job store guards duplicate advances and stale pass reco
     defer parsed_stale.deinit();
     try std.testing.expectEqualStrings("succeeded", parsed_stale.value.phase);
     try std.testing.expectEqual(@as(usize, 2), parsed_stale.value.scanned);
+}
+
+test "artifact reprocess job before routing leaves the original bound and respects a concurrent cancellation" {
+    const a = std.testing.allocator;
+    var store = Store.init(a, .{});
+    defer store.deinit();
+    const initial = try store.startJob(a, "docs", "advice", .{ .from_key = "abc", .limit = 7 });
+    defer a.free(initial);
+    var queued = try std.json.parseFromSlice(JobState, a, initial, .{});
+    defer queued.deinit();
+    const first = try store.beginAdvance(a, queued.value);
+    defer a.free(first.encoded);
+    var started = try std.json.parseFromSlice(JobState, a, first.encoded, .{});
+    defer started.deinit();
+    const deferred = try store.markPhase(a, started.value, .queued, null);
+    defer a.free(deferred);
+    var waiting = try std.json.parseFromSlice(JobState, a, deferred, .{});
+    defer waiting.deinit();
+    try std.testing.expectEqualStrings("queued", waiting.value.phase);
+    try std.testing.expectEqualStrings("abc", waiting.value.from_key);
+    try std.testing.expect(waiting.value.next_key == null and waiting.value.scanned == 0);
+    const retry = try store.beginAdvance(a, waiting.value);
+    defer a.free(retry.encoded);
+    try std.testing.expect(retry.started);
+    var second = try std.json.parseFromSlice(JobState, a, retry.encoded, .{});
+    defer second.deinit();
+    a.free(try store.requestCancel(a, second.value));
+    const result = try store.markPhase(a, second.value, .queued, null);
+    defer a.free(result);
+    var cancelled = try std.json.parseFromSlice(JobState, a, result, .{});
+    defer cancelled.deinit();
+    try std.testing.expectEqualStrings("cancelled", cancelled.value.phase);
+}
+
+test "artifact reprocess job store borrows an independent keyspace without closing its owner" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/shared", .{tmp.sub_path});
+    defer alloc.free(path);
+    var opened = try OpenedStore.open(alloc, path);
+    defer opened.deinit();
+    const repair_key = "__api_table_repair_jobs__:1";
+    try opened.docstore.put(repair_key, "repair");
+    {
+        var store = Store.init(alloc, .{});
+        defer store.deinit();
+        try store.attachBorrowedStore(opened.docstore);
+        alloc.free(try store.startJob(alloc, "docs", "advice", .{}));
+    }
+    var store = Store.init(alloc, .{});
+    defer store.deinit();
+    try store.attachBorrowedStore(opened.docstore);
+    alloc.free((try store.loadJobAlloc(alloc, 1)) orelse return error.TestUnexpectedResult);
+    const repair = try opened.docstore.get(alloc, repair_key);
+    defer alloc.free(repair);
+    try std.testing.expectEqualStrings("repair", repair);
+}
+
+test "artifact reprocess job store opens per issuer on first use and restores before reads and reservations" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(path);
+    const dir = NodeDirectory{ .root = path, .issuer = .data };
+    {
+        var store = Store.init(alloc, .{});
+        defer store.deinit();
+        try store.configureNodeDirectory(dir);
+        store.cleanupExpiredJobs();
+        try std.testing.expect(store.docstore == null);
+        alloc.free(try store.startJob(alloc, "docs", "advice", .{}));
+    }
+    {
+        var store = Store.init(alloc, .{});
+        defer store.deinit();
+        try store.configureNodeDirectory(dir);
+        alloc.free((try store.loadJobAlloc(alloc, 1)) orelse return error.TestUnexpectedResult);
+    }
+    var store = Store.init(alloc, .{});
+    defer store.deinit();
+    try store.configureNodeDirectory(dir);
+    alloc.free(try store.startJob(alloc, "docs", "second", .{}));
+    alloc.free((try store.loadJobAlloc(alloc, 2)) orelse return error.TestUnexpectedResult);
+    var other = Store.init(alloc, .{});
+    defer other.deinit();
+    try other.configureNodeDirectory(.{ .root = path, .issuer = .metadata });
+    try std.testing.expect(try other.loadJobAlloc(alloc, 1) == null);
+}
+
+test "artifact reprocess job issuer preserves legacy jobs and its exact integer sequence after restart" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/issuer", .{tmp.sub_path});
+    defer a.free(path);
+    var opened = try OpenedStore.open(a, path);
+    defer opened.deinit();
+    {
+        var store = Store.init(a, .{});
+        defer store.deinit();
+        try store.attachBorrowedStore(opened.docstore);
+        a.free(try store.startJob(a, "docs", "advice", .{}));
+    }
+    const first: u64 = (1 << 51) + 17;
+    for ([_]u52{ 17, std.math.maxInt(u52) }, 0..) |seed, i| {
+        var store = Store.init(a, .{ .issuer_seed = seed });
+        defer store.deinit();
+        try store.attachBorrowedStore(opened.docstore);
+        a.free((try store.loadJobAlloc(a, 1)) orelse return error.TestUnexpectedResult);
+        const body = try store.startJob(a, "docs", "advice", .{});
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(JobState, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(first + i, parsed.value.job_id);
+        a.free((try store.loadJobAlloc(a, first)) orelse return error.TestUnexpectedResult);
+    }
+    var other = Store.init(a, .{ .issuer_seed = std.math.maxInt(u52) });
+    defer other.deinit();
+    const id = (try other.reserveJobId()).job_id;
+    try std.testing.expect(id != first and id < std.math.maxInt(u53));
+    other.next_job_id = std.math.maxInt(u53);
+    try std.testing.expectEqual(std.math.maxInt(u53), (try other.reserveJobId()).job_id);
+    try std.testing.expectError(error.JobIdExhausted, other.reserveJobId());
 }
 
 test "artifact reprocess job store recovers durable jobs and reseeds ids" {
@@ -866,6 +1055,43 @@ test "artifact reprocess job admission cannot fail cache allocation after publis
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "artifact reprocess job cache reloads a committed transition after an ambiguous failure" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ambiguous", .{tmp.sub_path});
+    defer a.free(path);
+    var opened = try OpenedStore.open(a, path);
+    defer opened.deinit();
+    var jobs = Store.init(a, .{});
+    defer jobs.deinit();
+    try jobs.attachBorrowedStore(opened.docstore);
+    const first = try jobs.startJob(a, "docs", "brief", .{});
+    defer a.free(first);
+    const job = try std.json.parseFromSlice(JobState, a, first, .{});
+    defer job.deinit();
+    var advanced = job.value;
+    advanced.attempt_id = 1;
+    advanced.next_key = "resume";
+    const encoded = try encodeState(a, advanced);
+    defer a.free(encoded);
+    const LostAck = struct {
+        db: *docstore_mod.DocStore,
+        fn put(self: @This(), key: []const u8, value: []const u8) !void {
+            try self.db.put(key, value);
+            return error.TestLostAcknowledgement;
+        }
+        fn putBatch(_: @This(), _: []const docstore_mod.KVPair, _: []const []const u8) !void {
+            return error.UnexpectedBatch;
+        }
+    };
+    try std.testing.expect(jobs.jobs.contains(advanced.job_id));
+    try std.testing.expectError(error.TestLostAcknowledgement, jobs.persistLocked(LostAck{ .db = opened.docstore }, advanced.job_id, encoded, null));
+    const current = (try jobs.loadJobAlloc(a, advanced.job_id)) orelse return error.TestUnexpectedResult;
+    defer a.free(current);
+    try std.testing.expectEqualStrings(encoded, current);
 }
 
 test "artifact reprocess job admission does not wrap an exhausted durable sequence" {

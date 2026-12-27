@@ -15573,6 +15573,9 @@ pub const DataServer = struct {
     pub fn initApiServer(self: *DataServer) !void {
         if (self.http_server != null) return;
         var api_server_cfg = self.api_server_cfg;
+        if (api_server_cfg.artifact_reprocess_job_directory == null and api_server_cfg.deployment_mode == .distributed and
+            self.remote_metadata != null and self.write_source.replica_root_dir.len != 0)
+            api_server_cfg.artifact_reprocess_job_directory = .{ .root = self.write_source.replica_root_dir, .issuer = .data };
         if (api_server_cfg.pgwire) |wire| if (wire.replication_spool) |spool| {
             if (api_server_cfg.pgwire_spool_store != null) return error.PgSpoolStorageUnsupported;
             self.pgwire_spool_files = try @import("../serverless/artifacts/fs_store.zig").FsStore.openReplicationSpool(self.alloc, spool.directory, spool.keyring_path);

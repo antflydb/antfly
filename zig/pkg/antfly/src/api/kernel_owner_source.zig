@@ -3107,6 +3107,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .capture_hot_standby_seed_snapshot_group_local = captureHotStandbySeedSnapshotGroupLocal,
                 .find_median_key_group_local = findMedianKeyGroupLocal,
                 .reconcile_table_group_local = reconcileTableGroupLocal,
+                .refresh_artifact_publishers = refreshArtifactPublishers,
                 .reconcile_table_group_local_transient = reconcileTableGroupLocalTransient,
                 .retire_table_group_local = retireTableGroupLocal,
                 .reconcile_table_group_local_observed = reconcileTableGroupLocalObserved,
@@ -5818,6 +5819,102 @@ pub const ProvisionedKernelOwnerSource = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         return self.entries.items.len;
+    }
+
+    // The registry remembers the latest observed revision even for a
+    // closed owner. A delayed lookup may borrow an unchanged live owner
+    // but must never reopen one from its earlier definition.
+    fn observeCatalogLocked(self: *ProvisionedKernelOwnerSource, group: u64, incoming: metadata_api.CatalogRoutingChangeToken) !bool {
+        const slot = try self.catalog_observations.getOrPut(self.alloc, group);
+        if (slot.found_existing) {
+            const current = slot.value_ptr.*;
+            if (incoming.authorityEql(current) and incoming.revision < current.revision) return false;
+        }
+        slot.value_ptr.* = incoming;
+        return true;
+    }
+
+    /// A structural queue entry alone leaves a window for retired models
+    /// to publish. Fence delayed descriptor admissions, then refresh just
+    /// the running publishers using one point snapshot for the whole table.
+    fn refreshArtifactPublishers(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, table_id: u64, request: request_operation.RequestContext) !void {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        const context = try platformDeadlineContext(request);
+        const controls = ReadControls{ .execution_deadline_ns = context.deadline_ns, .cancellation = context.cancellation };
+        // A concurrent acquisition can advance the catalog observation
+        // between the point capture and lease admission, even for a change
+        // to another table. Drop *all* leases and the old snapshot before
+        // taking a fresh cut. Never replay the catalog mutation.
+        const budget = controls.catalogBudget(self.catalog);
+        for (0..3) |_| {
+            try controls.check();
+            if (try self.refreshArtifactPublishersOnce(alloc, table, table_id, controls, budget)) return;
+        }
+        return error.StorageKernelOwnerStaleDescriptor;
+    }
+
+    fn refreshArtifactPublishersOnce(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        table_id: u64,
+        controls: ReadControls,
+        budget: table_catalog.RoutingBudget,
+    ) !bool {
+        var snapshot = try table_catalog.captureOwnerTable(self.catalog, table, budget);
+        defer snapshot.deinit();
+        const record = table_catalog.findTableByName(snapshot.value.tables, table) orelse return error.TableNotFound;
+        if (record.table_id != table_id) return error.StorageKernelOwnerStaleDescriptor;
+        const observation = table_catalog.ownerObservation(snapshot.value);
+
+        // Keep lock holds short even for many cold shards. Take the census
+        // after all updates so it includes any open that raced the fence.
+        var groups = std.mem.window(@import("../metadata/table_manager.zig").RangeRecord, snapshot.value.ranges, 64, 64);
+        while (groups.next()) |ranges| {
+            try controls.check();
+            lock(&self.mutex.state);
+            defer self.mutex.unlock();
+            if (self.quiescing) return error.Canceled;
+            for (ranges) |range| {
+                // A newer observation already fences delayed cold opens.
+                // Live publishers still require exact descriptor admission.
+                if (range.table_id == table_id) _ = try self.observeCatalogLocked(range.group_id, observation);
+            }
+        }
+
+        var targets: std.AutoHashMapUnmanaged(u64, bool) = .empty;
+        defer targets.deinit(alloc);
+        {
+            lock(&self.mutex.state);
+            defer self.mutex.unlock();
+            if (self.quiescing) return error.Canceled;
+            for (self.mutex.reservations.openings) |slot| {
+                const active = slot orelse continue;
+                if (active.table_id == table_id) try targets.put(alloc, active.group, false);
+            }
+            for (self.entries.items) |entry| {
+                if (entry.identity.table_id != table_id or !std.mem.eql(u8, entry.table_name, table)) continue;
+                try targets.put(alloc, entry.group_id, entry.resident);
+            }
+        }
+        for (snapshot.value.ranges) |range| {
+            if (targets.count() == 0) break;
+            if (range.table_id != table_id) continue;
+            const target = targets.fetchRemove(range.group_id) orelse continue;
+            try controls.check();
+            var projection = try table_catalog.descriptorProjectionFromTableRange(self.alloc, record.*, range);
+            projection.catalog_observation = observation;
+            var descriptor = try self.loadDescriptorFromProjection(self.alloc, range.group_id, projection);
+            defer descriptor.deinit(self.alloc);
+            var lease = self.acquireDescriptorWithMode(range.group_id, table, descriptor.path, descriptor.view(), false, if (target.value) .resident else .transient, descriptor.readControls(controls)) catch |err| switch (err) {
+                error.StorageKernelOwnerStaleDescriptor => return false,
+                else => return err,
+            };
+            defer lease.deinit();
+            if (!target.value) lease.requestTransientRetirement();
+        }
+        if (targets.count() != 0) return error.StorageKernelOwnerStaleDescriptor;
+        return true;
     }
 
     /// Pre-open the same resident owner used by reads and writes. Warmup must
@@ -12101,14 +12198,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return error.SqlRelationRecoveryIncomplete;
         };
         if (!controls.historical_raft_apply) if (controls.catalog_observation) |incoming| {
-            const observation = try self.catalog_observations.getOrPut(self.alloc, group_id);
-            var stale = false;
-            if (observation.found_existing) {
-                const current = observation.value_ptr.*;
-                if (incoming.authorityEql(current) and incoming.revision < current.revision)
-                    stale = true;
-            }
-            if (stale) {
+            if (!try self.observeCatalogLocked(group_id, incoming)) {
                 // Unrelated catalog changes need not invalidate a warm read.
                 // Only reuse an exact live contract; a missing/changed owner
                 // would let the delayed capture mutate durable definitions.
@@ -12119,8 +12209,6 @@ pub const ProvisionedKernelOwnerSource = struct {
                         descriptorMatches(entry, descriptor, true)) break true;
                 } else false;
                 if (!unchanged) return error.StorageKernelOwnerStaleDescriptor;
-            } else {
-                observation.value_ptr.* = incoming;
             }
         };
         // Return to the caller rather than waiting with a descriptor captured
@@ -14682,7 +14770,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         cancellation_fn: ?abi.CancellationCheckFn,
         defer_durable_index_repair_execution: bool,
     ) !client.Response {
-        var lease = try self.acquire(group_id, table_name);
+        var lease = self.acquire(group_id, table_name) catch |err| switch (operation) {
+            .reprocess_document_range, .reprocess_document => return table_writes.artifactReplayAdmissionError(err),
+            else => return err,
+        };
         defer lease.deinit();
         return try lease.owner().artifactOperationJson(
             table_name,
@@ -18236,6 +18327,91 @@ test "cold schema open waits outside admission and rechecks catalog after replay
     }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
     try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
     try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+}
+
+test "owner descriptor catalog watermark fences delayed model replay opens without warming cold shards" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        captures: u32 = 0,
+        releases: u32 = 0,
+        revision: u64 = 42,
+        catch_up: bool = false,
+        const old_tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"old\":{}}" }};
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{
+            .{ .table_id = 1, .group_id = 2, .range_id = 2, .start_key = "", .end_key = "m" },
+            .{ .table_id = 1, .group_id = 3, .range_id = 3, .start_key = "m" },
+        };
+        fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.captures += 1;
+            const revision = self.revision;
+            if (self.catch_up) self.revision = 42;
+            return .{ .metadata_group_id = 11, .catalog_revision = revision, .tables = @constCast(if (revision < 42) &old_tables else &tables), .ranges = @constCast(&ranges) };
+        }
+        fn release(ptr: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+        }
+    };
+    var f: Fixture = .{};
+    var vtable = table_catalog.emptyCatalogSource().vtable.*;
+    vtable.linearizable_table_routing_snapshot = Fixture.capture;
+    vtable.free_routing_snapshot = Fixture.release;
+    var source = Source.init(a, "/unused", .{ .ptr = &f, .vtable = &vtable }, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+
+    try Source.refreshArtifactPublishers(&source, a, "docs", 1, .{});
+    try std.testing.expectEqual(@as(u32, 1), f.captures);
+    try std.testing.expectEqual(f.captures, f.releases);
+    try std.testing.expectEqual(0, source.entries.items.len);
+    for ([_]u64{ 2, 3 }) |group| {
+        const current = source.catalog_observations.get(group) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(f.revision, current.revision);
+        try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(group, "docs", "/unused", .{
+            .lsm_root_generation = 7,
+            .identity = .{ .table_id = 1, .shard_id = group, .range_id = group },
+            .schema_json = "{}",
+            .indexes_json = "{\"old\":{}}",
+        }, .shared, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 41 } }));
+    }
+    // A racing admission has already moved the floor past our capture.
+    // Cold groups have no publisher to refresh and must stay cold.
+    f.revision = 40;
+    try Source.refreshArtifactPublishers(&source, a, "docs", 1, .{});
+    try std.testing.expectEqual(@as(u32, 2), f.captures);
+    try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(2).?.revision);
+    try std.testing.expectEqual(0, source.entries.items.len);
+
+    // A resident publisher, however, must see a matching descriptor. It
+    // takes a fresh point snapshot after dropping the stale admission.
+    var entry: Source.Entry = .{
+        .group_id = 2,
+        .table_name = @constCast("docs"),
+        .generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .schema_json = @constCast("{}"),
+        .indexes_json = @constCast("{}"),
+        .restore_bootstrap_json = @constCast(""),
+        .initial_child_bootstrap_json = @constCast(""),
+        .owner = undefined,
+        .table_storage = Fixture.tables[0].storage,
+        .initial_range = .{ .start = "", .end = "m" },
+        .active_users = 1,
+        .resident = true,
+    };
+    try source.entries.append(a, &entry);
+    defer _ = source.entries.pop();
+    f.catch_up = true;
+    try Source.refreshArtifactPublishers(&source, a, "docs", 1, .{});
+    try std.testing.expectEqual(@as(u32, 4), f.captures);
+    try std.testing.expect(!entry.retired and entry.active_users == 1);
+    f.catch_up = false;
+    f.revision = 40;
+    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, Source.refreshArtifactPublishers(&source, a, "docs", 1, .{}));
+    try std.testing.expectEqual(f.captures, f.releases);
+    try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(2).?.revision);
 }
 
 test "owner descriptor catalog watermark fences index-only regressions across owner close" {

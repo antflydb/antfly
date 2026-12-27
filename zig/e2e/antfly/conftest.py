@@ -427,7 +427,7 @@ def wait_for_listener(url: str, timeout: float = 5.0) -> bool:
 
 
 def _start_stateful_server_with_retry(
-    binary: str, port: int
+    binary: str, port: int, *, raft_data_config: dict | None = None
 ) -> PublicAntflyServer | StandaloneAntflyServer | StatefulAntflyServer:
     if Path(binary).name != "antfly":
         return PublicAntflyServer(binary, "127.0.0.1", port)
@@ -435,8 +435,13 @@ def _start_stateful_server_with_retry(
     last_error: RuntimeError | None = None
     for _ in range(3):
         try:
-            if os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1":
-                return StatefulAntflyServer(binary, "127.0.0.1", port)
+            if (
+                raft_data_config is not None
+                or os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+            ):
+                return StatefulAntflyServer(
+                    binary, "127.0.0.1", port, data_config=raft_data_config
+                )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
             last_error = exc
@@ -1948,7 +1953,9 @@ class PdfOcrE2EServer:
         self.truncate_reads = False
         self.read_failures: list[tuple[int, dict] | None] = []
         self.reader_release = threading.Event()
+        self.generator_release = threading.Event()
         self.reader_release.set()
+        self.generator_release.set()
         self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
@@ -2045,6 +2052,20 @@ class PdfOcrE2EServer:
                 self.end_headers()
                 self.wfile.write(pdf)
 
+            def _send_generation(self, reply: bytes) -> None:
+                if not outer.generator_release.wait(60):
+                    self.send_error(504)
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A crash or model change can close a blocked request.
+                    return
+
             def do_POST(self) -> None:
                 if self.path == "/v1/chat/completions":
                     payload = json.loads(
@@ -2065,11 +2086,7 @@ class PdfOcrE2EServer:
                             ]
                         }
                     ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_generation(body)
                     return
                 if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
                     payload = json.loads(
@@ -2101,11 +2118,7 @@ class PdfOcrE2EServer:
                             }
                         )
                     reply = json.dumps({"data": results}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(reply)))
-                    self.end_headers()
-                    self.wfile.write(reply)
+                    self._send_generation(reply)
                     return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
@@ -2302,6 +2315,7 @@ class PdfOcrE2EServer:
 
     def stop(self) -> None:
         self.reader_release.set()
+        self.generator_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
@@ -3469,7 +3483,14 @@ def stateful_api(request: pytest.FixtureRequest):
             )
             if not Path(binary).exists():
                 pytest.skip(f"Public API binary not found: {binary}")
-            server = _start_stateful_server_with_retry(binary, find_free_port())
+            fresh = request.node.get_closest_marker("fresh_antfly_process")
+            server = _start_stateful_server_with_retry(
+                binary,
+                find_free_port(),
+                raft_data_config=fresh.kwargs.get("raft_data_config")
+                if fresh
+                else None,
+            )
         base_url = server.url
         if default_root is None and Path(binary).name == "antfly":
             default_root = ANTFLY_PUBLIC_API_ROOT
@@ -3538,6 +3559,10 @@ def stateful_api(request: pytest.FixtureRequest):
             if not response.content:
                 return {}
             return response.json()
+
+        @property
+        def uses_stateful_raft(self) -> bool:
+            return isinstance(self._server, StatefulAntflyServer)
 
         @property
         def supports_restart(self) -> bool:

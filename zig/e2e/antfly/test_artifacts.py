@@ -1339,11 +1339,58 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert [call["model"] for call in calls] == [primary] + [alternate] * 3
 
 
-def _rotation_generator(stateful_api, pdf_ocr_e2e_server, table=None, *, create=True):
+def _advance_generator_job(api, endpoint):
+    def advance():
+        job = api.post(endpoint, {})
+        if api.uses_stateful_raft and job["phase"] == "queued":
+            return None
+        return job
+
+    job = wait_until(advance, timeout_s=20, interval_s=0.2)
+    assert job and job["phase"] == "succeeded", (job, api.debug_logs())
+    return job
+
+
+def _activate_ordered_generator(api, path, rotate, revision):
+    # A metadata commit can precede ordered activation. A no-work scan
+    # proves the shard has installed this binding and invocation receipts.
+    response = rotate(revision, reprocess={"selection": "incomplete"})
+    assert response.status_code == 202, response.text
+    endpoint = path + f"/reprocess-jobs/{response.json()['job_id']}/advance"
+    job = _advance_generator_job(api, endpoint)
+    assert job["reprocessed"] == 0 and job["failed"] == 0, job
+
+
+def _rotation_generator_config(server, model):
+    return {
+        "kind": "asset",
+        "field": "body",
+        "content_type": "text/plain",
+        "producer": {
+            "type": "generator",
+            "config": {
+                "provider": "antfly",
+                "model": model,
+                "api_url": server.reader_api_url,
+                "api_key": "test-key",
+            },
+        },
+    }
+
+
+def _rotation_generator(
+    stateful_api,
+    pdf_ocr_e2e_server,
+    table=None,
+    *,
+    create=True,
+    num_shards=1,
+    template=None,
+):
     api = stateful_api
     table = table or f"generator_rotation_{time.time_ns()}"
     if create:
-        api.create_table(table, num_shards=1)
+        api.create_table(table, num_shards=num_shards)
     path = _table_artifact_path(table, "advice")
 
     def model(revision):
@@ -1360,23 +1407,13 @@ def _rotation_generator(stateful_api, pdf_ocr_e2e_server, table=None, *, create=
     def calls():
         return [entry["model"] for entry in server.generator_calls]
 
-    api.put(
-        path + "/enrichment",
-        {
-            "kind": "asset",
-            "field": "body",
-            "content_type": "text/plain",
-            "producer": {
-                "type": "generator",
-                "config": {
-                    "provider": "antfly",
-                    "model": model("a"),
-                    "api_url": server.reader_api_url,
-                    "api_key": "test-key",
-                },
-            },
-        },
-    )
+    ordered = api.uses_stateful_raft and create
+    initial = model("f" if ordered else "a")
+    config = _rotation_generator_config(server, initial)
+    if template is not None:
+        del config["field"]
+        config["template"] = template
+    api.put(path + "/enrichment", config)
 
     def rotate(revision, **options):
         return api._request(
@@ -1390,6 +1427,9 @@ def _rotation_generator(stateful_api, pdf_ocr_e2e_server, table=None, *, create=
             },
         )
 
+    if ordered:
+        _activate_ordered_generator(api, path, rotate, "a")
+
     def wait_for(revision):
         assert wait_until(lambda: model(revision) in calls(), timeout_s=20), calls()
 
@@ -1398,8 +1438,149 @@ def _rotation_generator(stateful_api, pdf_ocr_e2e_server, table=None, *, create=
             table, inserts={key: {"body": "sample " + key}}, sync_level="full_index"
         )
         wait_for(revision)
+        if ordered:
+            raw = _document_artifact_path(table, key, "advice") + "?detail=raw"
+            assert wait_until(lambda: api._request("GET", raw).ok, timeout_s=20)
 
     return api, server, table, path, model, calls, rotate, wait_for, insert
+
+
+@pytest.mark.parametrize("during", ["none", "rotate", "put", "recreate", "seed"])
+def test_generator_rotation_admits_without_waiting_for_inference(
+    stateful_api, pdf_ocr_e2e_server, during
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api, server, table, path, model, calls, rotate, wait_for, insert = (
+        _rotation_generator(stateful_api, pdf_ocr_e2e_server)
+    )
+    insert("one", "a")
+    doc = f"/tables/{table}/documents/one"
+    raw = _document_artifact_path(table, "one", "advice") + "?detail=raw"
+
+    def current():
+        return api.get(raw)["manifest_json"]
+
+    version = api._request("GET", doc).headers["X-Antfly-Version"]
+    assert current() == "First suggestion"
+    server.generator_model = model("b")
+    server.generator_text = "replacement"
+    queued = rotate("b", reprocess={"selection": "previous_model"})
+    assert queued.status_code == 202, queued.text
+    advance = path + f"/reprocess-jobs/{queued.json()['job_id']}/advance"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        server.generator_release.clear()
+        try:
+            submitted = pool.submit(_advance_generator_job, api, advance)
+            wait_for("b")
+            job = submitted.result(timeout=5)
+            assert job["phase"] == "succeeded" and job["reprocessed"] == 1, job
+            assert api._request("GET", doc).headers["X-Antfly-Version"] == version
+            assert current() == "First suggestion"
+            if during in {"rotate", "put", "recreate"}:
+                server.generator_model = model("c")
+                if during == "recreate":
+                    api._request("DELETE", path + "/enrichment").raise_for_status()
+                if during != "rotate":
+                    initial = model("e" if api.uses_stateful_raft else "c")
+                    api.put(
+                        path + "/enrichment",
+                        _rotation_generator_config(server, initial),
+                    )
+                if api.uses_stateful_raft:
+                    _activate_ordered_generator(api, path, rotate, "c")
+                elif during == "rotate":
+                    assert rotate("c").status_code == 200
+            elif during == "seed":
+                response = api._request(
+                    "POST",
+                    f"/tables/{table}/batch",
+                    {
+                        "transforms": [
+                            {
+                                "key": "one",
+                                "expected_version": version,
+                                "upsert": False,
+                                "operations": [
+                                    {
+                                        "op": "$set",
+                                        "path": "_artifacts.advice",
+                                        "value": {"value": "manual"},
+                                    }
+                                ],
+                            }
+                        ],
+                        "seed_conflict": "replace",
+                        "sync_level": "write",
+                    },
+                )
+                assert response.ok, response.text
+                assert current() == "manual"
+        finally:
+            server.generator_release.set()
+
+    if during == "none":
+        assert wait_until(lambda: current() == "replacement", timeout_s=20)
+        assert api._request("GET", doc).headers["X-Antfly-Version"] == version
+    else:
+        # Drain the same shard past the blocked invocation.
+        revision = "b" if during == "seed" else "c"
+        insert("later", revision)
+        assert calls() == [model("a"), model("b"), model(revision)]
+        assert current() == ("manual" if during == "seed" else "First suggestion")
+
+
+@pytest.mark.fresh_antfly_process
+@pytest.mark.parametrize("stage", ["queued", "in_flight"])
+def test_generator_rotation_job_resumes_after_restart(
+    stateful_api, pdf_ocr_e2e_server, stage
+):
+    if not stateful_api.supports_restart:
+        pytest.skip("requires a locally managed API server")
+    if stage == "in_flight" and stateful_api.uses_stateful_raft:
+        pytest.skip("requires the standalone replay journal")
+    api, server, table, path, model, calls, rotate, wait_for, insert = (
+        _rotation_generator(stateful_api, pdf_ocr_e2e_server)
+    )
+    insert("one", "a")
+    doc = f"/tables/{table}/documents/one"
+    version = api._request("GET", doc).headers["X-Antfly-Version"]
+    raw = _document_artifact_path(table, "one", "advice") + "?detail=raw"
+    server.generator_model = model("b")
+    server.generator_text = "after restart"
+    queued = rotate("b", reprocess={"selection": "previous_model"})
+    assert queued.status_code == 202, queued.text
+    url = path + f"/reprocess-jobs/{queued.json()['job_id']}"
+    if stage == "queued":
+        api.restart_server()
+        restored = api.get(url)
+        assert restored["phase"] == "queued" and "model_binding" not in restored
+        job = _advance_generator_job(api, url + "/advance")
+    else:
+        # Once admission succeeds the journal owns the work, even if the
+        # provider hasn't responded. Recovery must not require a new advance.
+        server.generator_text = "before crash"
+        server.generator_release.clear()
+        try:
+            admitted = api.post(url + "/advance", {})
+            assert admitted["phase"] == "succeeded", admitted
+            wait_for("b")
+            assert api.get(raw)["manifest_json"] == "First suggestion"
+            api._server.pause(crash=True)
+        finally:
+            server.generator_text = "after restart"
+            server.generator_release.set()
+        api.resume_server()
+        job = api.get(url)
+        assert job == admitted
+    assert job["phase"] == "succeeded" and job["reprocessed"] == 1, job
+    assert "model_binding" not in job
+    assert wait_until(
+        lambda: api.get(raw)["manifest_json"] == "after restart", timeout_s=20
+    )
+    assert api._request("GET", doc).headers["X-Antfly-Version"] == version
+    attempts = 2 if stage == "in_flight" else 1
+    assert calls() == [model("a")] + [model("b")] * attempts
 
 
 def test_generator_rotation_job_rejects_recreated_table(
@@ -1589,6 +1770,126 @@ def test_generator_seed_overlap(stateful_api, pdf_ocr_e2e_server, mode):
         assert calls() == [model("a"), model("b")]
     else:
         assert current() == seed and model("b") not in calls()
+
+
+@pytest.mark.fresh_antfly_process(
+    raft_data_config={"remote_content": {"security": {"block_private_ips": False}}}
+)
+def test_generator_rotation_seed_validates_without_refetching_old_input(
+    stateful_api, pdf_ocr_e2e_server
+):
+    from test_sparse import _TextServer
+    from test_transactions import _seeded_value
+
+    api, server, table, _, _, calls, _, _, _ = _rotation_generator(
+        stateful_api,
+        pdf_ocr_e2e_server,
+        template="{{#if source}}{{remoteText url=source}}{{else}}{{body}}{{/if}}",
+    )
+    server.generator_text = "generated"
+
+    class Responses(dict):
+        reads = 0
+
+        def get(self, *args):
+            self.reads += 1
+            return super().get(*args)
+
+    text = Responses({"/input": (200, "text/plain", "sample")})
+    remote = _TextServer(text)
+    try:
+        api.batch_write(
+            table,
+            inserts={"one": {"source": remote.url + "/input"}},
+            sync_level="write",
+        )
+        assert wait_until(
+            lambda: _seeded_value(api, table, "one", "advice") == "generated",
+            timeout_s=20,
+        ), calls()
+        assert text.reads
+        text.clear()
+        text.reads = 0
+        for body, outcome in (("sample", "conflict"), ("different", "accepted")):
+            plan = api.post(
+                f"/tables/{table}/batch",
+                {
+                    "inserts": {
+                        "one": {
+                            "body": body,
+                            "_artifacts": {"advice": {"value": "operator"}},
+                        }
+                    },
+                    "sync_level": "write",
+                    "seed_conflict": "keep",
+                    "validate_only": True,
+                },
+            )
+            assert plan["seeds"][0]["outcome"] == outcome, plan
+        assert text.reads == 0
+    finally:
+        remote.stop()
+
+
+@pytest.mark.fresh_antfly_process(raft_data_config={})
+def test_generator_rotation_seed_keep_uses_ordered_inputs(
+    stateful_api, pdf_ocr_e2e_server
+):
+    from test_transactions import _seeded_value
+
+    api = stateful_api
+    _, server, table, path, model, calls, rotate, _, _ = _rotation_generator(
+        api, pdf_ocr_e2e_server
+    )
+    server.generator_text = "generated"
+    keys = ("keep", "unchanged", "different")
+    api.batch_write(
+        table, inserts={key: {"body": key} for key in keys}, sync_level="full_index"
+    )
+
+    def read(key):
+        return _seeded_value(api, table, key, "advice")
+
+    assert wait_until(
+        lambda: all(read(key) == "generated" for key in keys), timeout_s=20
+    )
+
+    # Only the input to the producer matters. An unrelated column changes,
+    # while a new body accepts its own seed even under keep.
+    def row(body, value):
+        return {"body": body, "tag": 1, "_artifacts": {"advice": {"value": value}}}
+
+    payload = {
+        "inserts": {
+            "keep": row("keep", "operator"),
+            "unchanged": row("unchanged", "generated"),
+            "different": row("new input", "operator"),
+        },
+        "sync_level": "write",
+        "seed_conflict": "keep",
+    }
+    url = f"/tables/{table}/batch"
+    plan = api.post(url, {**payload, "validate_only": True})["seeds"]
+    assert {item["key"]: item["outcome"] for item in plan} == {
+        "keep": "conflict",
+        "unchanged": "unchanged",
+        "different": "accepted",
+    }, plan
+    api.post(url, payload)
+    assert [read(key) for key in keys] == ["generated", "generated", "operator"]
+
+    server.generator_model = model("b")
+    server.generator_text = "rotated"
+    change = rotate("b", reprocess={"selection": "all"})
+    assert change.status_code == 202, change.text
+    job = _advance_generator_job(
+        api, path + f"/reprocess-jobs/{change.json()['job_id']}/advance"
+    )
+    assert job["reprocessed"] == 2 and job["skipped"] == 1, job
+    assert wait_until(
+        lambda: [read(key) for key in keys] == ["rotated", "rotated", "operator"],
+        timeout_s=20,
+    ), calls()
 
 
 @pytest.mark.parametrize(
