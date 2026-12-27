@@ -298,6 +298,25 @@ pub const HistogramOutputBudget = struct {
     }
 };
 
+/// Extract the one histogram that can be proved by a temporal plan.
+/// The exact implementation uses field for scalars and fields for tuples.
+pub fn temporalHistogram(request: SearchAggregationRequest) ?SearchAggregationRequest {
+    if (std.mem.eql(u8, request.type, "date_histogram")) return request;
+    if (!std.mem.eql(u8, request.type, "terms") or !request.exclude_null or request.aggregations.len != 1 or
+        request.background_query != null or request.term_prefix.len != 0 or request.term_pattern.len != 0 or
+        request.algebraic_join != null or (request.fields.len == 0 and request.field.len == 0) or
+        (request.fields.len == 1 and !std.mem.eql(u8, request.fields[0], request.field))) return null;
+    const child = request.aggregations[0];
+    return if (std.mem.eql(u8, child.type, "date_histogram")) child else null;
+}
+
+/// Only an unclipped root histogram partitions all rows of a bounded time
+/// predicate. Terms can omit missing groups, be paginated or use a top K.
+pub fn needsTemporalMatchCount(requests: []const SearchAggregationRequest) bool {
+    for (requests) |request| if (std.mem.eql(u8, request.type, "date_histogram")) return false;
+    return requests.len != 0;
+}
+
 pub fn validateTemporalRequests(requests: []const SearchAggregationRequest) anyerror!void {
     for (requests) |request| {
         if (std.mem.eql(u8, request.type, "date_histogram")) {

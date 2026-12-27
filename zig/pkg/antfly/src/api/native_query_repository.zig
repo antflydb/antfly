@@ -268,7 +268,7 @@ pub const Repository = struct {
         var guard: ?cut.Guard = null;
         defer if (guard) |*held| held.deinit();
         if (mode == .chunked and request.requires_pending) {
-            const client = self.store.opened.fs_client orelse return error.CatalogGenerationChanged;
+            const client = self.linkableFilesystem() orelse return error.CatalogGenerationChanged;
             guard = try self.lockGeneration(a, client.io, request, namespace, try self.linkedNamespace(a, namespace), cancellation);
         }
         try store.reserve(self.a, .{ .id = request.id[0..64].*, .namespace = namespace, .expires_ms = request.expires_ms, .bytes = bytes, .inventory = manifestChecksum(identity), .linked = mode == .linked }, cancellation);
@@ -325,12 +325,18 @@ pub const Repository = struct {
     /// suspended first page must never become the target of a shared alias.
     pub fn beginFirstPage(self: *Repository, request: cut.Request, cancellation: Cancellation) !cut.Request {
         try cancellation.check();
-        const io = (self.store.opened.fs_client orelse return request).io;
         if (!request.create) return error.InvalidQueryRequest;
         try request.validate(cut.nowMs());
         const control = cut.Control.forRequest(request, cancellation);
         const token = control.token();
         try token.check();
+        // Only linkable filesystems have namespace markers. A protected
+        // filesystem publishes chunks, like a remote bucket. It cannot
+        // mint or honor a hard-link binding.
+        const io = if (self.linkableFilesystem()) |client| client.io else {
+            if (request.requires_pending) return error.CatalogGenerationChanged;
+            return request;
+        };
         var marked: usize = 0;
         // Only unwind the prefix we created. Cancellation of the query
         // must not cancel cleanup or remove a colliding request's marker.
@@ -361,7 +367,7 @@ pub const Repository = struct {
     /// A busy lease, ambiguous publication or cleanup fault stays charged
     /// until expiry. Never let cleanup replace the original query failure.
     pub fn finishFirstPage(self: *Repository, request: cut.Request, exposed: bool) void {
-        const io = (self.store.opened.fs_client orelse return).io;
+        const io = (self.linkableFilesystem() orelse return).io;
         self.finishBindings(io, request, request.cover.len, exposed);
     }
 
@@ -1527,10 +1533,12 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        if (self.store.opened.fs_client) |client| try self.requireLive(a, client.io, request, namespace);
         // Creation is idempotent: a committed generation is authoritative,
         // even when its local cache/hint disappeared or live rows changed.
-        if (self.linkableFilesystem() != null) {
+        const filesystem = self.linkableFilesystem();
+        if (request.requires_pending and filesystem == null) return error.CatalogGenerationChanged;
+        if (filesystem) |client| {
+            try self.requireLive(a, client.io, request, namespace);
             // A committed generation or an alias of one both bind the id.
             if (try self.resolveLinked(a, io, request, namespace)) |generation| {
                 const value = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
@@ -2344,6 +2352,31 @@ test "external lake native repository setup round trips protocol-specific connec
     try std.testing.expectEqualStrings("alias/retained-cuts", recovered.connections.get("amazon").?.external_io.?.sse_kms_key_id.?);
     try std.testing.expectEqualStrings("yes", recovered.connections.get("http").?.external_io.?.headers.get("X-Fixture").?);
     try std.testing.expectEqualStrings("/tmp/fixture", recovered.connections.get("files").?.external_io.?.root.?);
+}
+
+test "external lake native protected first page uses chunked retention without link markers" {
+    const a = std.testing.allocator;
+    var directory = try local.common_test_directory.TestDirectory.init("native-cut-protected-page");
+    defer directory.cleanup();
+    var repository = try protectedRepository(a, directory.path());
+    defer repository.deinit();
+    try std.testing.expect(repository.linkableFilesystem() == null);
+    var request = cut.Request{
+        .id = &@as([64]u8, @splat('f')),
+        .table_id = 7,
+        .expires_ms = cut.nowMs() + 300000,
+        .create = true,
+        .cover = &.{.{ .group_id = 1, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 }, .start_key = "" }},
+        .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" },
+    };
+    const admitted = try repository.beginFirstPage(request, .none);
+    try std.testing.expect(!admitted.requires_pending);
+    repository.finishFirstPage(admitted, false);
+    request.requires_pending = true;
+    try std.testing.expectError(error.CatalogGenerationChanged, repository.beginFirstPage(request, .none));
+    request.requires_pending = false;
+    request.timeout_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, repository.beginFirstPage(request, .none));
 }
 
 test "external lake native repository opens retained vector storage after local cache loss" {

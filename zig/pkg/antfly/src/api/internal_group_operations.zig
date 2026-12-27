@@ -342,6 +342,15 @@ test "participant resolution separates admission from ambiguous delivery across 
         fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
             return error.UnexpectedTestCall;
         }
+        fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, batch_req: db_mod.types.BatchRequest, token: db_mod.types.CancellationToken) anyerror!?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const command = batch_req.transaction orelse return error.UnexpectedTestCall;
+            if (command != .acknowledge and command != .acknowledge_many) return error.UnexpectedTestCall;
+            try std.testing.expect(token.ptr != null);
+            try token.check();
+            self.calls += 1;
+            return error.RaftBatchWriteOutcomeUnknown;
+        }
         fn resolve(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, input: distributed_txn.TxnResolveRequest, token: db_mod.types.CancellationToken) anyerror!?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try token.check();
@@ -354,7 +363,7 @@ test "participant resolution separates admission from ambiguous delivery across 
     const local = Operations{
         .reads = null,
         .shard_db_adapter = null,
-        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .txn_resolve_group_local_with_request = Fixture.resolve } },
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .batch_group_local_cancellable = Fixture.acknowledge, .txn_resolve_group_local_with_request = Fixture.resolve } },
     };
     const a = std.testing.allocator;
     const end = platform_time.monotonicNs() +| 30 * std.time.ns_per_s;
@@ -369,6 +378,17 @@ test "participant resolution separates admission from ambiguous delivery across 
         try std.testing.expectEqual(@min(limit orelse end, end), fixture.observed.?);
     }
     try std.testing.expectEqual(3, fixture.calls);
+    const peer = "table:docs:group:42";
+    var single = distributed_txn.TxnAcknowledgeRequest{ .txn_id = input.txn_id, .participant = peer, .admission_deadline_ns = 0 };
+    var many = distributed_txn.TxnAcknowledgeManyRequest{ .txn_id = input.txn_id, .participants = &.{peer}, .admission_deadline_ns = 0 };
+    try std.testing.expectError(error.DeadlineExceeded, local.txnAcknowledge(a, .{ .deadline_ns = end }, 7, "docs", single));
+    try std.testing.expectError(error.DeadlineExceeded, local.txnAcknowledgeMany(a, .{ .deadline_ns = end }, 7, "docs", many));
+    try std.testing.expectEqual(3, fixture.calls);
+    single.admission_deadline_ns = end;
+    many.admission_deadline_ns = end;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, local.txnAcknowledge(a, .{}, 7, "docs", single));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, local.txnAcknowledgeMany(a, .{}, 7, "docs", many));
+    try std.testing.expectEqual(5, fixture.calls);
 }
 
 test "participant resolution separates admission from ambiguous delivery" {
@@ -1091,14 +1111,20 @@ pub const Operations = struct {
         };
     }
 
-    pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
-        // Convert the incoming executor deadline once. The catalog and
-        // the proposal gate must both stop at the earlier local limit.
+    // The receiver owns the clock. Convert the executor budget once and
+    // clamp it to any earlier in-process limit before entering the catalog.
+    // Neither an opaque vote nor its acknowledgement rebases the budget.
+    fn terminalContext(request: operation.RequestContext, local_limit: ?u64) Error!operation.RequestContext {
         var ctx = try request.platformDeadline();
-        if (input.admission_deadline_ns) |limit| {
+        if (local_limit) |limit| {
             ctx.deadline_ns = @min(ctx.deadline_ns orelse limit, limit);
             try ctx.ensureDeadlineActive();
         }
+        return ctx;
+    }
+
+    pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
+        const ctx = try terminalContext(request, input.admission_deadline_ns);
         const writes = self.writes orelse return error.NotFound;
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
@@ -1149,16 +1175,20 @@ pub const Operations = struct {
     }
 
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
-        try request.ensureActive();
+        const ctx = try terminalContext(request, input.admission_deadline_ns);
+        var bounded = input;
+        bounded.admission_deadline_ns = ctx.deadline_ns;
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err|
+        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
-        try request.ensureActive();
+        const ctx = try terminalContext(request, input.admission_deadline_ns);
+        var bounded = input;
+        bounded.admission_deadline_ns = ctx.deadline_ns;
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err|
+        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, bounded, ctx.deadlineCancellation()) catch |err|
             return acknowledgementFailure(err)) orelse return error.NotFound;
     }
 

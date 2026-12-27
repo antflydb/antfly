@@ -807,8 +807,8 @@ pub fn Server(comptime voters: usize) type {
             var cursor: Service.ActivationCursor = .{};
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
-                Owner.step(group, self.service_auth.primary, &cursor) catch |err| {
-                    if (err == error.Canceled or err == error.Cancelled) return;
+                Owner.step(group, self.service_auth.primary, &cursor, .fromAtomic(&self.stopping)) catch |err| {
+                    if (err == error.Canceled or err == error.Cancelled or self.stopping.load(.acquire)) return;
                     if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
                         std.log.warn("QuePaxa statement activation deferred err={s}", .{@errorName(err)});
                     last_error = err;
@@ -816,7 +816,8 @@ pub fn Server(comptime voters: usize) type {
                     continue;
                 };
                 last_error = null;
-                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+                if (self.stopping.load(.acquire)) return;
+                std.Io.sleep(io, .fromNanoseconds(cursor.takeRetryDelayNs()), .awake) catch return;
             }
         }
 
@@ -996,7 +997,7 @@ fn StatementOwner(comptime Group: type) type {
         internal_service_secret: []const u8,
         internal_service_issuer: []const u8,
 
-        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor) !void {
+        fn step(group: *Group, credentials: auth.Config, cursor: *Service.ActivationCursor, cancellation: @import("antfly_local_sources").api_operation.CancellationToken) !void {
             var owner = Owner{
                 .group = group,
                 .token = try group.acquireWork(),
@@ -1005,7 +1006,7 @@ fn StatementOwner(comptime Group: type) type {
                 .internal_service_secret = credentials.secret,
                 .internal_service_issuer = credentials.issuer,
             };
-            try Service.resumeStatementFor(&owner, cursor, .{ .ptr = &owner, .deliver = deliver }, .none);
+            try Service.resumeStatementFor(&owner, cursor, .{ .ptr = &owner, .deliver = deliver }, cancellation);
         }
 
         fn deliver(ptr: *anyopaque, intent: Activation.Intent, digest: [32]u8, range: Activation.Range, request: Request) anyerror!Activation.Ack {

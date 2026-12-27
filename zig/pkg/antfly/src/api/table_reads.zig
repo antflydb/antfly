@@ -9416,8 +9416,9 @@ pub const HostedProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
         initial_route: table_router.GroupRoute,
     ) !?LookupResponse {
-        const nodes = (try self.router.withBudget(.fromRequest(opts)).groupNodeIds(alloc, group_id)) orelse blk: {
-            var snapshot = try self.catalog.adminSnapshot();
+        const bounded_router = self.router.withBudget(.fromRequest(opts));
+        const nodes = (try bounded_router.groupNodeIds(alloc, group_id)) orelse blk: {
+            var snapshot = try table_router.routingSnapshot(self.catalog, bounded_router.budget);
             defer self.catalog.freeAdminSnapshot(&snapshot);
             const placements = try metadata_admin.listGroupPlacement(alloc, &snapshot, group_id);
             defer metadata_admin.freePlacementRefs(alloc, placements);
@@ -9465,10 +9466,10 @@ pub const HostedProvisionedTableReadSource = struct {
                 continue;
             }
             if (node_id == tried_remote_node_id) continue;
-            if (self.router.nodeStatus(node_id, group_id)) |status| {
+            if (try bounded_router.nodeStatusChecked(node_id, group_id)) |status| {
                 if (status != .active) continue;
             }
-            const base_uri = (try self.router.withBudget(.fromRequest(opts)).nodeBaseUriForGroup(alloc, group_id, node_id)) orelse continue;
+            const base_uri = (try bounded_router.nodeBaseUriForGroup(alloc, group_id, node_id)) orelse continue;
             defer alloc.free(base_uri);
             if (lookupRemote(self.internalExecutor(), alloc, base_uri, group_id, table_name, key, opts, consistency)) |result| {
                 return result;
@@ -12832,7 +12833,9 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     var used: usize = 0;
     var decline: ?anyerror = null;
     const unfiltered = unfilteredTemporal(req);
-    var primary_total: u64 = 0;
+    const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
+    const grouped_only = !unfiltered and aggregation_contract.needsTemporalMatchCount(requests);
+    var proved_total: u64 = 0;
     const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, null, io_impl);
     for (payloads, 0..) |data, i| {
         try checkQueryDeadline(req);
@@ -12846,9 +12849,11 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
         };
         const shard = try std.json.parseFromSliceLeaky(local_query_contract.TemporalShard, a, data, .{});
         try checkQueryDeadline(req);
-        if (unfiltered) {
-            primary_total = try std.math.add(u64, primary_total, shard.primary_total orelse return error.StatementScanRequired);
-        } else if (shard.primary_total != null) return error.InvalidRemoteResponse;
+        if ((!unfiltered and shard.primary_total != null) or (!grouped_only and shard.matched_total != null)) return error.InvalidRemoteResponse;
+        if (unfiltered or grouped_only) {
+            const total = if (unfiltered) shard.primary_total else shard.matched_total;
+            proved_total = try std.math.add(u64, proved_total, total orelse return error.StatementScanRequired);
+        }
         // A signature mismatch invalidates the whole accelerated fold.
         // Membership in the fold follows the actual response, never the
         // readiness hint captured before journal coverage was checked.
@@ -12863,7 +12868,6 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     if (decline) |err| {
         if (used == 0) return err;
         for (readers) |entry| if (entry.proof.range_digest == null) return err;
-        const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
         if (!additiveHistograms(requests)) return err;
     }
     try checkQueryDeadline(req);
@@ -12880,17 +12884,24 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     if (meta.aggregation_results.len == 0 or meta.aggregation_results.len != shards[0].partials.len) return error.InvalidRemoteResponse;
     var result = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
     errdefer result.deinit();
-    if (unfiltered) {
-        result.total_hits = std.math.cast(@TypeOf(result.total_hits), primary_total) orelse return error.QueryCandidateBudgetExceeded;
-    } else for (meta.aggregation_results, 0..) |histogram, i| {
+    if (requests.len != 0 and requests.len != meta.aggregation_results.len) return error.InvalidRemoteResponse;
+    var matched: ?u64 = if (unfiltered or grouped_only) proved_total else null;
+    for (meta.aggregation_results, 0..) |histogram, i| {
+        if (requests.len != 0 and (!std.mem.eql(u8, histogram.type, requests[i].type) or
+            !std.mem.eql(u8, histogram.name, requests[i].name))) return error.InvalidRemoteResponse;
+        // Only full root histograms partition the matching rows. Terms can
+        // omit missing groups and be clipped or paginated after merging.
+        if (unfiltered or std.mem.eql(u8, histogram.type, "terms")) continue;
+        if (!std.mem.eql(u8, histogram.type, "date_histogram")) return error.InvalidRemoteResponse;
         var count: u64 = 0;
         for (histogram.buckets, 0..) |bucket, index| {
             if (index % 64 == 0) try checkQueryDeadline(req);
             count = try std.math.add(u64, count, std.math.cast(u64, bucket.count) orelse return error.InvalidRemoteResponse);
         }
-        if (i != 0 and result.total_hits != count) return error.InvalidRemoteResponse;
-        result.total_hits = std.math.cast(@TypeOf(result.total_hits), count) orelse return error.QueryCandidateBudgetExceeded;
+        if (matched) |expected| if (expected != count) return error.InvalidRemoteResponse;
+        matched = count;
     }
+    result.total_hits = std.math.cast(@TypeOf(result.total_hits), matched orelse return error.StatementScanRequired) orelse return error.QueryCandidateBudgetExceeded;
     if (decline) |err| {
         const reason = temporalScanReason(err) orelse return err;
         return .{ .mixed = .{
@@ -37282,25 +37293,57 @@ fn implementationTests() type {
             try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
         }
 
-        test "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" {
-            const Pin = struct {
-                primary_total: ?u64 = null,
-                pub fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
-                    if (body != null) return a.dupe(u8,
-                        \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"0","count":1}]}]
-                    );
-                    const signature = try a.alloc(u8, 256 * 1024);
-                    @memset(signature, 'x');
-                    return std.json.Stringify.valueAlloc(a, .{ .signature = signature, .primary_total = self.primary_total, .partials = .{.{}} }, .{});
-                }
-                pub fn identity(_: *@This()) ?u64 {
-                    return 1;
-                }
-                pub fn revision(_: *@This()) u64 {
-                    return 7;
-                }
+        const TemporalProofPin = struct {
+            matched_total: ?u64 = null,
+            primary_total: ?u64 = null,
+            pub fn temporalReduceTraced(self: *@This(), a: std.mem.Allocator, body: ?[]const u8, _: query_contract.operation_trace.Context) ![]u8 {
+                if (body != null and self.matched_total != null) return a.dupe(u8,
+                    \\[{"name":"regions","field":"region","type":"terms","buckets":[{"key_json":"\"west\"","count":3}]}]
+                );
+                if (body != null) return a.dupe(u8,
+                    \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"0","count":1}]}]
+                );
+                const signature = try a.alloc(u8, 256 * 1024);
+                @memset(signature, 'x');
+                return std.json.Stringify.valueAlloc(a, .{ .signature = signature, .matched_total = self.matched_total, .primary_total = self.primary_total, .partials = .{.{}} }, .{});
+            }
+            pub fn identity(_: *@This()) ?u64 {
+                return 1;
+            }
+            pub fn revision(_: *@This()) u64 {
+                return 7;
+            }
+        };
+
+        test "aggregation completeness over pinned ranked rows requires proof for every clipped group count" {
+            var readers = [_]struct { value: TemporalProofPin, proof: struct { target_revision: u64 = 7, group_id: u64, range_digest: ?u64 = null } }{
+                .{ .value = .{ .matched_total = 5 }, .proof = .{ .group_id = 21 } },
+                .{ .value = .{}, .proof = .{ .group_id = 22 } },
             };
-            var readers = [_]struct { value: Pin, proof: struct { target_revision: u64, group_id: u64 = 21, range_digest: ?u64 = null } }{.{ .value = .{}, .proof = .{ .target_revision = 7 } }};
+            const req = db_mod.types.SearchRequest{
+                .limit = 0,
+                .filter_query_json =
+                \\{"date_range":{"field":"at","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+                ,
+                .aggregations_json =
+                \\{"regions":{"type":"terms","field":"region","size":1,"exclude_null":true,"sub_aggregations":{"h":{"type":"date_histogram","field":"at","calendar_interval":"hour","min_doc_count":1}}}}
+                ,
+            };
+            const a = std.testing.allocator;
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            var budget = local_query_contract.TemporalTransferBudget{};
+            try std.testing.expectError(error.StatementScanRequired, reducePinnedTemporal(.{}, null, a, req, &.{ 21, 22 }, &readers, &budget, &meta));
+            readers[1].value.matched_total = 2;
+            var result = (try reducePinnedTemporal(.{}, null, a, req, &.{ 21, 22 }, &readers, &budget, &meta)).complete;
+            defer result.deinit();
+            try std.testing.expectEqual(7, result.total_hits);
+            try std.testing.expectEqual(3, meta.aggregation_results[0].buckets[0].count);
+            try std.testing.expectEqual(2, meta.shard_reads.len);
+        }
+
+        test "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" {
+            var readers = [_]struct { value: TemporalProofPin, proof: struct { target_revision: u64, group_id: u64 = 21, range_digest: ?u64 = null } }{.{ .value = .{}, .proof = .{ .target_revision = 7 } }};
             var request = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer request.deinit();
             const a = request.allocator();

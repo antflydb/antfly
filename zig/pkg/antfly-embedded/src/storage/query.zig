@@ -577,6 +577,7 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
 /// arena. Always use the same primary transaction for the physical cells.
 pub const TemporalProjection = struct {
     primary_total: ?u64 = null,
+    require_matched_total: bool = false,
     delta_after: ?u64 = null,
     changes: ?[]const db_mod.algebraic.index.TemporalChange = null,
     name: []const u8,
@@ -644,7 +645,30 @@ pub const TemporalProjection = struct {
             if (@import("db/write_stall_trace.zig").enabled())
                 std.log.info("antfly_temporal_delta keys={d} cells={d}", .{ changes.len, total_cells });
         }
-        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{ .signature = signature, .partials = partials, .primary_total = projection.primary_total }, .{ .emit_null_optional_fields = false });
+        // Terms need a separate partition of the input, including rows with
+        // no group key. Use the same snapshot, delta and shared scan budget.
+        // The planner rejects layouts with unproved extra group dimensions.
+        const matched_total: ?u64 = if (projection.require_matched_total) total: {
+            if (requests.len == 0 or requests[0].aggregations.len != 1 or ctx.statement_txn == null) return error.UnsupportedQueryRequest;
+            const counts = (try db_mod.aggregations.temporalPartialsAlloc(a, &index, store, requests[0].aggregations[0], constraints, ctx)) orelse
+                return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_materialization_declined, .{});
+            if (counts.len > contract.temporal_max_cells - total_cells)
+                return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
+            var sum: u64 = 0;
+            for (counts) |cell| {
+                try execution.check();
+                if (cell.law_id != .count) return error.InvalidAggregation;
+                const count = std.fmt.parseInt(u64, cell.value, 10) catch return error.InvalidAggregation;
+                sum = try std.math.add(u64, sum, count);
+            }
+            break :total sum;
+        } else null;
+        const response = try std.json.Stringify.valueAlloc(alloc, contract.TemporalShard{
+            .signature = signature,
+            .partials = partials,
+            .primary_total = projection.primary_total,
+            .matched_total = matched_total,
+        }, .{ .emit_null_optional_fields = false });
         if (response.len > contract.temporal_max_bytes) {
             alloc.free(response);
             return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});

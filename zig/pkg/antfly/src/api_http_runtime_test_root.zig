@@ -149,6 +149,8 @@ test {
     _ = @import("api/native_query_repository.zig");
     _ = @import("api/lake_query_metrics.zig");
     _ = @import("api/lake_index_native_text.zig");
+    _ = @import("api/lake_index_native_files.zig");
+    _ = @import("antfly_local_sources").serverless_query_lake_parquet_cursor;
     _ = @import("api/lake_index_text_query.zig");
     _ = @import("api/lake_index_ordered_rows.zig");
     _ = @import("api/lake_index_sort_stream.zig");

@@ -17,7 +17,6 @@
 
 import os
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -26,7 +25,7 @@ import requests
 import test_backup_restore as backup
 from helpers import wait_until
 from test_hourly_failover import activation_errors
-from test_hourly_statement import activated_read, record_tag_time
+from test_hourly_statement import fresh_roster, record_tag_time
 
 replicated_cluster = backup.three_by_three_backup_cluster
 ROUNDS = 8
@@ -124,16 +123,8 @@ def test_hourly_ranked_reachable_replacements(replicated_cluster):
             timeout_s=60,
         )
 
-        # Probe plain text until activation. Every graph read below must
-        # succeed on its first attempt, including reads racing a writer.
-        deadline = time.monotonic() + 90
-        while True:
-            response = reads.post(urls[1] + "/query", json=text, timeout=15)
-            if activated_read(response, len(groups)) == "active":
-                break
-            assert time.monotonic() < deadline, activation_errors(cluster)
-            time.sleep(0.25)
-
+        # The indexed seed is complete. Do not warm the timeline with a
+        # plain text query before the first scoped graph read.
         def read(node, floor=None):
             payload = query.copy()
             if floor is not None:
@@ -142,14 +133,10 @@ def test_hourly_ranked_reachable_replacements(replicated_cluster):
                     "minimum_revision_token": floor[0],
                 }
             response = reads.post(urls[node] + "/query", json=payload, timeout=60)
-            assert activated_read(response, len(groups)) == "active", (
-                response.text[:512],
-                activation_errors(cluster),
-            )
+            mode = "at_least" if floor is not None else "published"
+            assert fresh_roster(response, len(groups), mode=mode) == groups
             body = response.json()
             result = body.get("responses", [body])[0]
-            proofs = result["shard_reads"]
-            assert {int(proof["group_id"]) for proof in proofs} == groups, proofs
             instant = int(result["profile"]["statement_read_time"])
             if floor is not None:
                 assert instant >= floor[1]
@@ -209,9 +196,7 @@ def test_hourly_ranked_reachable_replacements(replicated_cluster):
             if excluded:
                 payload["exclusion_query"] = {"doc_id": {"ids": excluded}}
             response = reads.post(urls[node] + "/query", json=payload, timeout=60)
-            assert activated_read(response, len(groups)) == "active", response.text[
-                :512
-            ]
+            assert fresh_roster(response, len(groups), mode="at_least") == groups
             body = response.json()
             result = body.get("responses", [body])[0]
             assert int(result["profile"]["statement_read_time"]) >= floor[1]

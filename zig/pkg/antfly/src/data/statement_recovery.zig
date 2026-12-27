@@ -456,6 +456,58 @@ test "retained read client search cohort recovers through a delayed completed pr
     try std.testing.expectEqual(15 * 350 * std.time.ns_per_ms, driver.now);
 }
 
+test "retained read client search cohort resumes a single participant after either lost ACK" {
+    const local = @import("antfly_local_sources");
+    const ordered = @import("statement_entry.zig");
+    const Driver = struct {
+        record: Probe,
+        ack: local.storage_db_types.BatchRequest,
+        drop: ?Action = null,
+        sent: usize = 0,
+
+        pub fn coordinator(self: *@This()) !Probe {
+            return self.record;
+        }
+        pub fn beginOperation(_: *@This()) !void {}
+        pub fn read(_: *@This(), _: u64, _: Action) !Probe {
+            return error.UnexpectedFollower;
+        }
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            try std.testing.expectEqual(7, group);
+            try std.testing.expect(!try ordered.terminalReplay(std.testing.allocator, "docs", group, self.ack, self.record));
+            switch (action) {
+                .seal => {
+                    try std.testing.expectEqual(0, self.record.certified);
+                    self.record.certified = 1;
+                },
+                .retire => {
+                    try std.testing.expectEqual(1, self.record.certified);
+                    self.record.retired = 1;
+                },
+                else => return error.UnexpectedDelivery,
+            }
+            self.sent += 1;
+            if (action == self.drop) return error.LostReply;
+        }
+    };
+    const name = try local.api_local_transaction_contract.participantIdForGroup(std.testing.allocator, "docs", 7);
+    defer std.testing.allocator.free(name);
+    // On a one-shard roster, the seal and retirement ACK are byte-identical.
+    // Only the durable decision determines which effect is still outstanding.
+    const ack = local.storage_db_types.BatchRequest{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{ .txn_id = @splat(7), .participants = &.{name} } } };
+    var hint = Probe{ .count = 1, .timestamp = 9, .phase = .committed, .logical = @splat(8) };
+    hint.groups[0] = 7;
+    for ([_]Action{ .seal, .retire }) |cut| {
+        var before = Driver{ .record = hint, .ack = ack, .drop = cut };
+        try std.testing.expectError(error.LostReply, resumeDecision(&before, hint, 0));
+        var after = Driver{ .record = before.record, .ack = ack };
+        try resumeDecision(&after, hint, 0);
+        try resumeDecision(&after, hint, 0);
+        try std.testing.expectEqual(2, before.sent + after.sent);
+        try std.testing.expect(try ordered.terminalReplay(std.testing.allocator, "docs", 7, ack, after.record));
+    }
+}
+
 test "retained read client search cohort restarts every completion phase from durable state" {
     const Fake = struct {
         root: Probe,
@@ -584,6 +636,104 @@ test "retained read client search cohort restarts every completion phase from du
     fresh.root.timestamp = 10;
     try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&fresh, hint, 11));
     try std.testing.expectEqual(4, fresh.sends);
+}
+
+test "retained read client search cohort recovers a partial roster without satisfying a full index wait" {
+    const ordered = @import("statement_entry.zig");
+    const types = @import("antfly_local_sources").storage_db_types;
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    const id: [16]u8 = @splat(81);
+    const Owners = struct {
+        records: [3]Probe,
+        fail_after: ?Action = null,
+        sends: usize = 0,
+        indexed: bool = false,
+        waits: usize = 0,
+
+        pub fn coordinator(self: *@This()) !Probe {
+            return self.records[0];
+        }
+        pub fn beginOperation(_: *@This()) !void {}
+        pub fn read(self: *@This(), group: u64, _: Action) !Probe {
+            return self.records[@intCast(group - 1)];
+        }
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            const local = &self.records[@intCast(group - 1)];
+            switch (action) {
+                .resolve => {
+                    try std.testing.expect(local.phase == .prepared and group != 1);
+                    const ordinal = local.ordinal;
+                    local.* = self.records[0];
+                    local.ordinal = ordinal;
+                },
+                .seal, .retire => {
+                    // Use the same roster checks as the receiving owner.
+                    _ = try ordered.DecisionPlan.collectCompletion(id, group, local.*, View{ .records = &self.records });
+                    if (action == .seal) {
+                        try std.testing.expect(group == 1 and local.certified == 0);
+                        local.certified = 1;
+                    } else local.retired = 1;
+                },
+                .purge => return error.UnexpectedPurge,
+            }
+            self.sends += 1;
+            if (group == 2 and self.fail_after == action) return error.LostReply;
+        }
+        pub fn waitForCurrentSyncGroupLocalWithContext(_: *@This(), _: u64, _: []const u8, _: types.SyncLevel, _: Context) !void {
+            return error.MissingOwnerFence;
+        }
+        pub fn waitForSyncGroupLocalAtRoot(self: *@This(), group: u64, table: []const u8, level: types.SyncLevel, ctx: Context, root: ?u128) !void {
+            try ctx.cancellation.check();
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(group == 2 and level == .full_index and self.records[1].retired == 1);
+            if (root != 42) return error.StorageKernelOwnerStaleDescriptor;
+            self.waits += 1;
+            if (!self.indexed) return error.EnrichmentRetryInProgress;
+        }
+
+        const View = struct {
+            records: *const [3]Probe,
+            pub fn read(self: @This(), group: u64, key: [16]u8) !Probe {
+                try std.testing.expectEqualDeep(id, key);
+                return self.records[@intCast(group - 1)];
+            }
+            pub fn readCurrent(self: @This(), group: u64, key: [16]u8) !Probe {
+                return self.read(group, key);
+            }
+        };
+    };
+    var first = Probe{ .phase = .committed, .timestamp = 91, .count = 3, .logical = @splat(7) };
+    first.groups[0..3].* = .{ 1, 2, 3 };
+    var second = first;
+    second.phase = .prepared;
+    second.logical = @splat(5);
+    second.ordinal = 1;
+    var third = second;
+    third.ordinal = 2;
+    const wait = @import("visibility_wait.zig").VisibilityWait{ .clock = .{}, .cancellation = .none };
+    for ([_]Action{ .resolve, .retire }) |phase| {
+        var old = Owners{ .records = .{ first, second, third }, .fail_after = phase };
+        // Foreground collects its decision before the background worker wins.
+        const plan = try ordered.DecisionPlan.collect(id, true, first.timestamp, second, Owners.View{ .records = &old.records });
+        try std.testing.expectError(error.LostReply, resumeDecision(&old, first, 0));
+        // Only the first follower advanced. Discard all coordinator state.
+        try std.testing.expect(old.records[1].phase != old.records[2].phase or old.records[1].retired != old.records[2].retired);
+        var next = Owners{ .records = old.records };
+        try resumeDecision(&next, first, 0);
+        try resumeDecision(&next, first, 0);
+        try std.testing.expectEqual(6, old.sends + next.sends);
+        for (next.records) |member| try std.testing.expect(sameDecision(first, member) and member.retired == 1);
+
+        // A recovered terminal record covers application only. The original
+        // foreground request still needs the projection on the proven root.
+        const req = types.BatchRequest{ .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = first.timestamp } }, .sync_level = .full_index };
+        try std.testing.expect(try ordered.confirmReplay(std.testing.allocator, "docs", 2, req, next.records[1], &plan, Owners.View{ .records = &next.records }));
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 42));
+        next.indexed = true;
+        try std.testing.expectError(error.EnrichmentRetryInProgress, wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 43));
+        try wait.waitAppliedOwner(&next, 2, "docs", req.sync_level, 42);
+        try std.testing.expectEqual(2, next.waits);
+    }
 }
 
 /// Wall time only permits proposing an abort. It never decides visibility.

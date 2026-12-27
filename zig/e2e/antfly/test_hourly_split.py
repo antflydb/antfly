@@ -18,7 +18,6 @@
 import os
 import re
 import threading
-import time
 from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
@@ -32,7 +31,7 @@ from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from test_hourly_failover import activation_errors
 from test_hourly_statement import (
-    activated_read,
+    fresh_roster,
     cluster_terminal_events,
     histogram_errors,
     record_tag_time,
@@ -923,17 +922,11 @@ def run_split(
             return observed
 
         table_id, before = topology(3)
-        deadline = time.monotonic() + 90
-        while True:
-            response = s.post(urls[0] + "/query", json=query, timeout=10)
-            state = activated_read(response, len(before))
-            if state == "active":
-                break
-            assert time.monotonic() < deadline, (state, activation_errors(cluster))
-            time.sleep(0.25)
+        # A pending CREATE has already been resolved. The first query
+        # must see the installed timeline without warming any owner.
+        response = s.post(urls[0] + "/query", json=query, timeout=10)
+        assert fresh_roster(response, len(before)) == before
 
-        # No query or batch retries after activation. A 503 or an inner
-        # query failure must survive even if the next coordinator is healthy.
         def write(tag, batch_keys=keys):
             docs = {
                 key: {"at": hours[2 * tag], "other": hours[2 * tag + 1]}
@@ -983,10 +976,9 @@ def run_split(
                     response.text[:512],
                     activation_errors(cluster),
                 )
-                assert activated_read(response, len(groups)) == "active"
+                assert fresh_roster(response, len(groups)) == groups
                 body = response.json()
                 row = body.get("responses", [body])[0]
-                assert {int(x["group_id"]) for x in row["shard_reads"]} == groups
                 record_tag_time(
                     windows, tag, int(row["profile"]["statement_read_time"])
                 )

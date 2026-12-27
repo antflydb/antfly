@@ -236,6 +236,66 @@ test "lsm physical usage charges a rebuilt SST until the oldest reader exits" {
     try std.testing.expect(!manager.statementRetentionPressureIsHard());
 }
 
+test "lsm physical usage reclaims a cancelled checkpoint after closing and reopening its owner" {
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const root = "/usage-checkpoint";
+    const options = @import("../lsm_backend.zig").Options{
+        .storage = memory.storage(),
+        .wal_enabled = false,
+        .flush_threshold = 1,
+        .compact_threshold_runs = 2,
+        .obsolete_retention_ns = 0,
+    };
+    var checkpoint: ?Backend.NativeCheckpoint = null;
+    defer if (checkpoint) |*cut| cut.deinit();
+    {
+        var manager = @import("../resource_manager.zig").ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        var managed = options;
+        managed.resource_manager = &manager;
+        var backend = try Backend.open(alloc, root, managed);
+        defer backend.close();
+        try write(&backend, "original");
+        checkpoint = try backend.pinNativeCheckpoint();
+        try std.testing.expectEqual(@as(usize, 1), checkpoint.?.run_paths.len);
+        try write(&backend, "replacement");
+        {
+            const runtime = @import("runtime.zig");
+            const locked = runtime.lockBackend(Backend, &backend);
+            defer runtime.unlockBackend(Backend, &backend, locked);
+            try @import("compaction.zig").compactAllRuns(Backend, &backend);
+        }
+        try backend.persistManifest();
+        try std.testing.expect(backend.obsolete_paths.contains(checkpoint.?.run_paths[0]));
+    }
+
+    // Only the export now owns the old run. The old resource manager is
+    // gone, and the new owner must keep the run until the export releases it.
+    var reopened = try Backend.open(alloc, root, options);
+    defer reopened.close();
+    const old = try alloc.dupe(u8, checkpoint.?.run_paths[0]);
+    defer alloc.free(old);
+    for (0..16) |_| _ = try reopened.runMaintenanceStep();
+    try std.testing.expectEqual(checkpoint.?.run_sizes[0], try memory.storage().fileSize(old));
+    try std.testing.expect(reopened.obsolete_paths.contains(old));
+    const cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, checkpoint.?.seal(std.testing.io, "unused-checkpoint", .fromAtomic(&cancelled)));
+    checkpoint.?.deinit();
+    checkpoint = null;
+    // No extra writes, clock advancement or manual retry reset.
+    for (0..128) |_| {
+        _ = try reopened.runMaintenanceStep();
+        if (!reopened.obsolete_paths.contains(old)) break;
+    }
+    try std.testing.expect(!reopened.obsolete_paths.contains(old));
+    try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(old));
+    var current = try reopened.beginRead();
+    defer current.abort();
+    try std.testing.expectEqualStrings("replacement", try current.get(.{}, "row"));
+}
+
 test "lsm physical usage counts active ledger overlap once and checks overflow" {
     const alloc = std.testing.allocator;
     var memory = storage_io.MemoryStorage.init(alloc);

@@ -22,25 +22,57 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-targets=(antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+# Keep developer benchmark controls and fault markers out of the
+# component executables as well as the later server processes. Only
+# individual cases below opt into delays or alternate diagnostics.
+for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@}" \
+    "${!ANTFLY_HOURLY_@}" "${!ANTFLY_COMPARISON_@}"; do
+    unset "$key"
+done
+unset ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
+    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
+    ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
+targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-data-runtime-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(storage-vopr-runtime-test antfly-server-db-test quepaxa-shard-http-test source-vector-contract-test statement-admission-test lite-reclamation-test lsm-backend-test antfly-producer-maintenance-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+    targets+=(antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission")
     release_checks+=(
+        "time series pinned scalar coverage follows structural path facts across reopen and replay"
+        "time series pinned numeric coverage survives replay and declines lossy generations"
+        "time series pinned numeric minimum drops signed zero support on replay"
+        "time series pinned numeric timestamps share signed nanosecond projection across replay"
+        "metadata table topology protocol requires timeline decoding before fresh CREATE"
+        "statement recovery drains only completed fresh activations and yields on a bounded budget"
+        "dense query bundle preserves serving owners on denied replacement until slow readers release"
+        "selected owner readiness compiled statement base owns the whole route"
+        "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys"
+        "external lake native protected first page uses chunked retention without link markers"
+        "external lake native repository opens retained vector storage after local cache loss"
+        "external lake native Parquet cursor observes expiry during row-only projection without I/O"
+        "external lake native block transport observes statement cancellation and permits a fresh retry"
+        "time series pinned pending changes correct hourly partials without observing subsequent replay"
+        "time series pinned pending grouped hourly counts match exact rows across region changes and replay"
         "external vector compatibility declaration pins complete scoped membership before ranking"
         "published text query pins standalone multiple vector lists on Lite"
         "published text query pins standalone multiple vector lists on LSM"
         "lite reclamation unwinds generation pins after failed reader registration"
+        "lite reclamation advances the shared reader floor without a reader-free instant"
+        "lite reclamation advances a rolling floor only as its slot aliases permit"
         "lite reclamation keeps a retired descriptor alive through simultaneous reader cleanup"
         "lsm physical usage charges a rebuilt SST until the oldest reader exits"
         "lsm physical usage retires one file per owner independently of checkpoint pins"
+        "lsm physical usage releases unpublished paths when preparing a directory fails"
+        "lsm physical usage retries a released file behind a bounded sweep without a timer"
         "lsm physical usage capture unwinds allocation failures"
+        "lsm physical usage reclaims a cancelled checkpoint after closing and reopening its owner"
+        "statement repair full index resolution drains once at the confirmed transaction without chasing later writes"
         "statement repair publishes a replica local temporal generation after reopening"
+        "statement repair pins a grouped hourly count before clipping and through pending changes"
         "statement repair corrects paused temporal deletes and replacements on the pinned generation"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
         "time series projected batches share nested fields without array fanout"
@@ -64,6 +96,7 @@ if [[ "$stage" == release ]]; then
         "transaction recovery never sends a timeline abort through a version-only resolver"
         "context host does not retain declarations without cross-table readers"
         "portable activation retry and primary maintenance keep independent probes"
+        "lsm backend physical retirement drops late cache entries without moving live borrows"
         "lsm backend sealed idle window keeps large WAL replay off the detached lane until open returns"
         "lsm backend sealed idle window rearms sleeping worker on final bulk exit"
         "lsm backend sealed idle window leaves new mutable and older deadline independent"
@@ -100,6 +133,15 @@ require_test_passed() {
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
 if [[ "$stage" == release ]]; then
+    # The CLI inventory audits every requested filter. Runtime/storage
+    # filters belong only to their own suites.
+    zig build antfly-cmd-test -Dstatement-timeline=fresh -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
+    require_test_passed "$reports/cli.log" "table create observes committed readiness without replay on both catalog paths"
+    require_test_passed "$reports/cli.log" "table create bounds a delayed status read and never accepts a replacement"
+    # Curated server and maintenance suites also check their own inventories.
+    zig build antfly-server-db-test antfly-producer-maintenance-test \
+        -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
+        -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/maintenance.log"
     # Exercise unfiltered recovery and scheduler suites before fault injection.
     zig build lib-raft-test antfly-raft-snapshot-publication-test \
         -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
@@ -118,7 +160,11 @@ test_faults=false
 case "$stage" in
     isolation|recovery|topology|release) test_faults=true ;;
 esac
-zig build "${targets[@]}" \
+# Keep the instrumented server and its linked storage runtime together.
+# A local qualification must never replace the normal installation or
+# silently use a server left over from an earlier build.
+prefix="$reports/install"
+zig build "${targets[@]}" --prefix "$prefix" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
@@ -126,13 +172,11 @@ zig build "${targets[@]}" \
     -Dtest-filter="published Raft prefix survives driver contention" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
-    -Dtest-filter="apply rw lock VOPR ordered worker" \
-    -Dtest-filter="portable activation retry and primary maintenance" \
-    -Dtest-filter="lsm backend sealed idle window" \
-    -Dtest-filter="lsm backend recovery replay flushes incrementally" \
-    -Dtest-filter="lsm backend ordered late publication" \
     -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstatement-test-faults="$test_faults" \
     -Dstrip=true -j1 2>&1 | tee "$reports/component.log"
+if [[ "$stage" == release ]]; then
+    cat "$reports/maintenance.log" >> "$reports/component.log"
+fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.
 for required in \
@@ -144,6 +188,10 @@ for required in \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
+    "catalog backed router routes metadata-owned writes to placement leader api url" \
+    "retained read client search cohort resumes a single participant after either lost ACK" \
+    "retained read client search cohort recovers a partial roster without satisfying a full index wait" \
+    "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" \
     "participant resolution separates admission from ambiguous delivery across the owner deadline" \
     "participant resolution separates admission from ambiguous delivery" \
     "api http client transports txn resolve cancellation and visibility reason" \
@@ -180,6 +228,7 @@ for required in \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
     "retained read client search cohort rediscovers missing leaders only before capture" \
+    "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" \
     "retained read client search cohort participant binds the post-quorum prefix" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
     "retained read client admission retries require an exact unpublished owner rejection" \
@@ -213,23 +262,19 @@ for required in \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
+    "aggregation completeness over pinned ranked rows requires proof for every clipped group count" \
+    "source owner visibility wait bounds descriptor acquisition" \
+    "retained read client search cohort ordinary status keeps one deadline through admission and owner readback" \
+    "statement participant protocol preflight skips busy voters inside one fenced observation" \
     "statement decision protocol preflight reuses votes only across same-owner progress"; do
     require_test_passed "$reports/component.log" "$required"
 done
 [[ "$stage" != component ]] || exit 0
 
-# A diagnostic shell can carry alternate executables or a different
-# write guarantee. Every local gate must exercise the binary built above.
+# Every role must use the binary built above and a disposable local endpoint.
 unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN ANTFLY_E2E_QUEPAXA \
-    ANTFLY_COMPARISON_READERS ANTFLY_COMPARISON_SYNC ANTFLY_COMPARISON_PAUSE_MS \
-    ANTFLY_COMPARISON_PAUSE_EVERY \
-    ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL
-unset ANTFLY_HOURLY_MEMORY_TRACE ANTFLY_HOURLY_RECOVER_BIN ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEMENT_PHASES \
-    ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_PROJECTION \
-    ANTFLY_BENCH_WRITE_STALL_TRACE ANTFLY_HOURLY_STRESS_REPEAT \
-    ANTFLY_HOURLY_STRESS_READERS ANTFLY_HOURLY_CRASH_DECISION \
-    ANTFLY_HOURLY_BATCHES ANTFLY_HOURLY_PENDING ANTFLY_HOURLY_RESOURCES
-export ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+    ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEFUL_API_ROOT
+export ANTFLY_BIN="$prefix/bin/antfly" \
     ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 \
     ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
     ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
@@ -276,6 +321,8 @@ PY
 run_profile() {
     run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
 }
+run_case test_pending_create_waits_for_statement_readiness pending-create
+run_case test_activation_requires_a_complete_statement activation-proof
 for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
 done
@@ -309,14 +356,17 @@ ANTFLY_LOG_FLIGHT_RECORDER=1 ANTFLY_TEST_PARK_ORDERED_PROJECTION=1 run_case test
 run_profile activation-0-4-0
 run_profile activation_paced-0-4-0
 run_profile restart_indexed-960-4-8
-# Run identical cross-coordinator token and cold-read checks on both engines.
-# Keep Raft-only fixture settings out of the QuePaxa subprocesses.
+run_case 'test_distributed_minimum_revisions[1]' minimum-single test_aggregations
+run_case 'test_distributed_minimum_revisions[3]' minimum-multi test_aggregations
+run_case 'test_grouped_hourly_statement[1]' grouped-hourly-1 test_aggregations
+run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
+# Keep the fresh-timeline opt-in on both engines. The general QuePaxa
+# suite can run without compiling fresh activation.
 (
-    unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
-        ANTFLY_E2E_STATEFUL_RAFT
-    unset ANTFLY_E2E_QUEPAXA
+    unset ANTFLY_E2E_STATEFUL_RAFT
+    run_case 'test_single_range_hourly_activation[raft]' single-raft test_mounted_statement
+    ANTFLY_E2E_QUEPAXA=1 run_case 'test_single_range_hourly_activation[quepaxa]' single-quepaxa test_mounted_statement
     run_case test_raft_hourly_activation raft-voters test_mounted_statement
-    unset ANTFLY_HOURLY_TIMELINE_TABLE
     ANTFLY_E2E_QUEPAXA=1 run_case test_mounted_hourly_activation mounted test_mounted_statement
 )
 [[ "$stage" != isolation ]] || exit 0
@@ -346,12 +396,19 @@ unset ANTFLY_HOURLY_CRASH_DECISION
 # Every role must run the qualified artifact. Require the individual
 # fault variants by name so a narrowed parameter list fails the gate.
 (
-    unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN \
-        ANTFLY_E2E_STATEFUL_RAFT ANTFLY_E2E_QUEPAXA
+    unset ANTFLY_E2E_STATEFUL_RAFT
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
     for cut in commit prepare proposal lost_ack unchanged index_ddl; do
         ANTFLY_E2E_QUEPAXA=1 run_case "test_disjoint_completion[$cut-three_by_three_backup_cluster0-transaction_resolve]" "disjoint-$cut" test_hourly_participant_loss
     done
+    # Every scoped predicate, join and projected field must stay on the
+    # same cut through replacement, interrupted admission and revocation.
+    run_case test_hourly_ranked_reachable_replacements scoped-replacement test_hourly_reachable
+    for relation in self distinct; do
+        run_case "test_hourly_pinned_ranked_join[$relation]" "join-$relation" test_pinned_joins
+    done
+    run_case 'test_revoke_during_remote_join[join_delivery]' join-revocation test_pinned_joins
+    run_case 'test_displaced_join_admission[join_delivery]' join-displacement test_pinned_joins
     for action in owner_replacement restore_forks_timeline catalog_activation; do
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done

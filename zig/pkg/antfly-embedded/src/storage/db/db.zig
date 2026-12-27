@@ -46922,6 +46922,9 @@ pub const DB = struct {
     /// The budget is checked before each pass, while waiting for the apply
     /// lock, and after each merge, so no pass starts past it.
     pub fn drainScheduledTextMergesWithin(self: *DB, wait: derived_executor_mod.VisibilityWait) !void {
+        if (builtin.is_test) if (test_publication_wait) |probe| {
+            probe.merge_drains += 1;
+        };
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // The browser can make progress inline, but cannot wait for work
         // outside this call to release a lock or publish a newer snapshot.
@@ -48026,7 +48029,13 @@ pub const DB = struct {
         try self.runDerivedUntilWithOptions(sequence, .{});
     }
 
+    const PublicationWaitProbe = struct { last_target: u64 = 0, merge_drains: usize = 0 };
+    threadlocal var test_publication_wait: ?*PublicationWaitProbe = null;
+
     fn runDerivedUntilWithVisibilityWait(self: *DB, sequence: u64, wait: derived_executor_mod.VisibilityWait) !void {
+        if (builtin.is_test) if (test_publication_wait) |probe| {
+            probe.last_target = sequence;
+        };
         if (sequence == 0) return;
         if (!self.executor.hasWorkers()) {
             try wait.check();
@@ -48395,14 +48404,6 @@ pub const DB = struct {
         if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
         self.notifyResolverReplayRuntimes(sequence);
         try self.waitForSyncLevelWithPublicationCut(sync_level, sequence, sync_targets, cancellation, false, publication_cut);
-        if (sync_level == .full_index and self.text_merge_runtime == null) {
-            // See the identical drain in `waitForSyncLevelWithPublicationCut`'s
-            // own `.full_index` branch and `write_amplification_trace.zig`'s
-            // `.text_merge_drain` doc comment.
-            const wal_trace_scope = wal_trace.scope(.text_merge_drain);
-            defer wal_trace_scope.end();
-            try self.drainScheduledTextMergesWithin(self.defaultVisibilityWait(cancellation));
-        }
     }
 
     fn currentManagedSyncTargets(self: *DB, sync_level: types.SyncLevel) !ManagedSyncTargets {
@@ -53232,6 +53233,10 @@ pub const DB = struct {
                     const published_cut = captured_cut orelse @max(effective_sequence, self.core.nextDerivedSequence());
                     if (publication_cut) |cut| if (captured_cut == null) cut.capture(published_cut);
                     try self.runMaintenanceUntilWithEnrichmentCompletion(published_cut, sync_targets, cancellation, deadline_ns, .published_cut);
+                } else if (self.enrichment_runtime == null) {
+                    // No producer can append a dependent document after this
+                    // commit. Later writes own their own publication barriers.
+                    try self.runMaintenanceUntilWithEnrichmentCompletion(sequence, sync_targets, cancellation, deadline_ns, .published_cut);
                 } else try self.runMaintenanceUntilWithCancellation(sequence, sync_targets, cancellation, deadline_ns);
                 if (self.text_merge_runtime == null) {
                     try wait.check();
@@ -66703,6 +66708,7 @@ pub const DB = struct {
                 if (statement.scope_bound or statement.scope != null or statement.graph_authority != null)
                     return std.json.Stringify.valueAlloc(a, decline, .{});
                 const unfiltered = statement.constraints.len == 0;
+                projection.require_matched_total = !unfiltered and aggregations_mod.contract.needsTemporalMatchCount(statement.aggregates);
                 // Filtering a materialized time range does not filter identity
                 // generations. Prove coverage for both replayed and corrected
                 // rows before computing a partial, even without a hit total.
@@ -67968,6 +67974,7 @@ pub const DB = struct {
         // obtained by a query. Lite must use its post-replay mapping root.
         if (reader == null or reader.?.revision == frontier.target) {
             for (entries[0..n]) |entry| {
+                try db_query_search.checkSearchRequestDeadline(req);
                 var pin: ?VectorPin = null;
                 if (entry.index.supportsNamespaceRead()) {
                     if (entry.acquireStatement(if (text) |owner| owner.instance_id else null)) |value| {
@@ -67978,11 +67985,16 @@ pub const DB = struct {
                             pin = try pair.forkDense(entry);
                     }
                     if (pin == null) pin = try manager.captureNamespaceDense(entry, frontier.target);
+                } else if (n > 1 or (reader != null and reader.?.peers.len != 0)) {
+                    // Publication is all-or-nothing for a statement. Until the
+                    // other lists align, this capture owns no eviction rights.
+                    pin = try manager.reserveDenseSnapshot(entry, frontier.target);
                 } else pin = try manager.captureDenseReadSnapshotWithPrimary(entry, frontier.target, true);
                 pins[opened] = pin orelse break;
                 opened += 1;
             }
             if (opened == n) {
+                try db_query_search.checkSearchRequestDeadline(req);
                 if (!manager.textCutPressure()) {
                     if (text == null) {
                         for (pins) |*pin| pin.entry.publishVector(pin, frontier.generation, self.core.root_generation, self.core.schemaNamespaceGeneration(), manager.activeSchemaVersion());
@@ -68006,6 +68018,7 @@ pub const DB = struct {
         const pairs = try scratch.alloc(index_manager_mod.IndexManager.HybridCut, n);
         for ([_]bool{ false, true }) |common| {
             if (common and n == 1 and (reader == null or reader.?.peers.len == 0)) break;
+            try db_query_search.checkSearchRequestDeadline(req);
             var held: usize = 0;
             defer for (pairs[0..held], entries[0..held]) |*pair, entry| pair.release(entry);
             {
@@ -68149,8 +68162,10 @@ pub const DB = struct {
     fn captureRankedStatement(self: *DB, a: Allocator, req: types.SearchRequest, fence: ?*const StatementReadFence) !RankedStatement {
         const direct = db_query_search.simpleTextQuery(req.query);
         const multi_text = req.full_text_queries.len > 1;
+        // Profiling observes the same pinned lists. The coordinator reports
+        // the statement cut and computes page contributions from their scores.
         if (multi_text and ((req.dense_queries.len != 0 and req.limit == 0 and req.aggregations_json.len == 0) or (req.primary_text_index_name != null and !RankedStatement.hasBackgroundAnchor(req)) or req.distributed_text_stats.len != 0 or
-            (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
+            (req.return_mode != .parent and req.return_mode != .member))) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
             req.dense != null or (direct == null and req.query != .match_all) or (req.doc_filter_bindings.len != 0 and fence == null) or
@@ -68193,7 +68208,7 @@ pub const DB = struct {
         const hybrid = req.dense_queries.len != 0;
         if (hybrid) {
             for (req.dense_queries) |list| if (list.index_name.len == 0) return error.UnsupportedQueryRequest;
-            if ((req.return_mode != .parent and req.return_mode != .member) or req.profile) return error.UnsupportedQueryRequest;
+            if (req.return_mode != .parent and req.return_mode != .member) return error.UnsupportedQueryRequest;
             shape.dense_queries = &.{};
             // Fusion runs entirely on the two pinned components.
             shape.merge_config = null;
@@ -139926,6 +139941,36 @@ test "db full text match_all applies exclusion_query" {
     try std.testing.expectEqual(@as(usize, 2), bool_result.hits.len);
 }
 
+test "statement repair full index resolution drains once at the confirmed transaction without chasing later writes" {
+    const alloc = std.testing.allocator;
+    var dir = try TestDirectory.init("resolved-publication");
+    defer dir.cleanup();
+    var db = try DB.open(alloc, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expect(db.enrichment_runtime == null and db.text_merge_runtime == null);
+    try db.batch(.{ .writes = &.{.{ .key = "txn", .value = "{\"content\":\"committed\"}" }}, .sync_level = .write });
+    const committed = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"content\":\"unrelated\"}" }}, .sync_level = .write });
+    try std.testing.expect(committed != 0 and db.core.nextDerivedSequence() > committed);
+    var probe = DB.PublicationWaitProbe{};
+    {
+        DB.test_publication_wait = &probe;
+        defer DB.test_publication_wait = null;
+        try db.waitForResolvedTransactionSyncWithCancellation(.full_index, committed, .none);
+    }
+    try std.testing.expectEqual(committed, probe.last_target);
+    try std.testing.expectEqual(@as(usize, 1), probe.merge_drains);
+    var results = try db.search(alloc, .{
+        .index_name = "ft",
+        .full_text = .{ .match = .{ .field = "content", .text = "committed" } },
+        .limit = 10,
+    });
+    defer results.deinit();
+    try std.testing.expectEqual(@as(usize, 1), results.hits.len);
+    try std.testing.expectEqualStrings("txn", results.hits[0].id);
+}
+
 test "db full_index delete waits for full text visibility" {
     const alloc = std.testing.allocator;
 
@@ -147627,6 +147672,80 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     try T.expectMaterialized(&after_replay);
 }
 
+test "statement repair pins a grouped hourly count before clipping and through pending changes" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-temporal-grouped");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    var config = T.cfg;
+    config.config_json =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"region","path":"region","type":"string"}],"time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"by_region","op":"count","time":"ts","group_by":["region"],"bucket":"hour"},{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    ;
+    try db.addIndex(config);
+    var req = T.request;
+    req.aggregations_json =
+        \\{"regions":{"type":"terms","field":"region","size":1,"exclude_null":true,"sub_aggregations":{"h":{"type":"date_histogram","field":"ts","calendar_interval":"hour","min_doc_count":1}}}}
+    ;
+    var arena = std.heap.ArenaAllocator.init(T.a);
+    defer arena.deinit();
+    try std.testing.expect(try T.wire.temporalStatementConstraints(arena.allocator(), req) == null);
+    req.filter_query_json =
+        \\{"date_range":{"field":"ts","start":"2026-11-06T13:00:00Z","end":"2026-11-06T14:00:00Z","inclusive_start":true,"inclusive_end":false}}
+    ;
+    const east = "{\"ts\":\"2026-11-06T13:02:00Z\",\"region\":\"east\"}";
+    const west = "{\"ts\":\"2026-11-06T13:04:00Z\",\"region\":\"west\"}";
+    try db.batch(.{ .writes = &.{
+        .{ .key = "outside", .value = T.early },
+        .{ .key = "sparse", .value = T.late },
+        .{ .key = "stay", .value = east },
+        .{ .key = "move", .value = west },
+        .{ .key = "drop", .value = west },
+    }, .sync_level = .full_index });
+    var pin = blk: {
+        try std.testing.expect(try db.executor.pauseWorker(config.name));
+        defer db.executor.resumeWorker(config.name);
+        try db.batch(.{ .writes = &.{
+            .{ .key = "move", .value = east },
+            .{ .key = "new", .value = west },
+            .{ .key = "missing", .value = T.late },
+        }, .deletes = &.{"drop"}, .sync_level = .write });
+        break :blk try T.capture(&db, req);
+    };
+    defer pin.deinit();
+    try std.testing.expect(pin.temporal.?.delta_after != null);
+    // The pinned count must ignore the later insert and the resurrected key.
+    try db.batch(.{ .writes = &.{ .{ .key = "drop", .value = west }, .{ .key = "later", .value = west } }, .sync_level = .full_index });
+    const encoded = try pin.temporalReduce(T.a, null);
+    defer T.a.free(encoded);
+    if (encoded[0] == '"') {
+        std.debug.print("grouped temporal encoded declined: {s}\n", .{encoded});
+        return error.MissingTemporalPlan;
+    }
+    const shard = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
+    defer shard.deinit();
+    try std.testing.expect(shard.value.primary_total == null);
+    try std.testing.expectEqual(5, shard.value.matched_total.?);
+    const shards = try std.json.Stringify.valueAlloc(T.a, &[_]T.wire.TemporalShard{shard.value}, .{});
+    defer T.a.free(shards);
+    const folded = try pin.temporalReduce(T.a, shards);
+    defer T.a.free(folded);
+    if (folded[0] == '"') {
+        std.debug.print("grouped temporal folded declined: {s}\n", .{folded});
+        return error.MissingTemporalPlan;
+    }
+    const results = try std.json.parseFromSlice([]aggregations_mod.SearchAggregationResult, T.a, folded, .{});
+    defer results.deinit();
+    const groups = results.value[0].buckets;
+    try std.testing.expectEqual(1, groups.len);
+    try std.testing.expectEqualStrings("\"east\"", groups[0].key_json);
+    try std.testing.expectEqual(2, groups[0].count);
+    const hours = groups[0].aggregations[0].buckets;
+    try std.testing.expectEqual(1, hours.len);
+    try std.testing.expectEqualStrings("\"" ++ T.late_hour ++ "\"", hours[0].key_json);
+    try std.testing.expectEqual(2, hours[0].count);
+}
+
 test "statement repair applies identity and authority checks to a filtered replayed temporal index" {
     const T = StatementTemporalCoverageTest;
     var tmp = try TestDirectory.init("statement-temporal-filtered");
@@ -151536,6 +151655,45 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     var first = try db.search(a, req);
     defer first.deinit();
     try check.run(first, 1, 1, if (vector) 23 else 12);
+    // At-least admission keeps the floor on the coordinator. Each owner
+    // receives a profiled published request and returns both lists' scores.
+    {
+        var profiled = req;
+        profiled.profile = true;
+        profiled.read_mode = .published;
+        profiled.limit = 5;
+        profiled.aggregations_json = "";
+        profiled.merge_config = .{};
+        if (vector) {
+            profiled.index_name = "left";
+            profiled.full_text = req.full_text_queries[0].query;
+            profiled.full_text_queries = &.{};
+        }
+        var owner = blk: {
+            var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, profiled, &fence);
+        };
+        defer owner.deinit();
+        const stats = @import("../../search/distributed_stats.zig");
+        const left = try owner.componentStats(a, 0);
+        defer stats.deinitTextFieldStats(a, left);
+        const right: @FieldType(types.SearchRequest, "distributed_text_stats") = if (vector) &.{} else try owner.componentStats(a, 1);
+        defer if (!vector) stats.deinitTextFieldStats(a, right);
+        var page = try owner.searchShard(a, if (vector) &.{left} else &.{ left, right });
+        defer page.result.deinit();
+        try std.testing.expect(page.request.profile);
+        try std.testing.expectEqual(@as(?u64, 1), page.result.read_revision);
+        try std.testing.expectEqual(page.result.read_revision, page.result.target_revision);
+        var saw_left = false;
+        var saw_right = false;
+        for (page.result.hits) |hit| {
+            try std.testing.expect(hit.index_scores.len > 0);
+            if (std.mem.eql(u8, hit.id, "a")) saw_left = true;
+            if (std.mem.eql(u8, hit.id, if (vector) "d" else "b")) saw_right = true;
+        }
+        try std.testing.expect(saw_left and saw_right);
+    }
     var highlighted = req;
     highlighted.limit = 8;
     highlighted.include_stored = false;

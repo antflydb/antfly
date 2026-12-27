@@ -89,6 +89,12 @@ def main():
         "--size", choices=("small", "medium", "release"), default="small"
     )
     parser.add_argument(
+        "--layout",
+        choices=("skewed", "balanced"),
+        default="skewed",
+        help="preserve the original sparse hot ranges or seed all initial ranges evenly",
+    )
+    parser.add_argument(
         "--release-line",
         type=Path,
         help="additional clean origin/v0.3.x checkout for upgrade comparisons",
@@ -160,6 +166,7 @@ def main():
         release_line=controls["v03"][1] if args.release_line else None,
         candidate=candidate,
         size=args.size,
+        layout=args.layout,
         workload="serial"
         if args.serial
         else "isolated"
@@ -314,6 +321,7 @@ def main():
                     ANTFLY_COMPARISON_WORKLOAD=manifest["workload"],
                     ANTFLY_READER_PERIOD_MS=str(args.reader_period_ms),
                     ANTFLY_COMPARISON_SIZE=args.size,
+                    ANTFLY_COMPARISON_LAYOUT=args.layout,
                     ANTFLY_COMPARISON_REPORT=str(report),
                 ),
                 stdout=log,

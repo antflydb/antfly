@@ -855,6 +855,11 @@ pub fn Group(comptime Peer: type) type {
         pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             if (owner) |token| try self.requireWorkAfter(token, cut);
             try self.requireReadCut(cut, .historical);
+            // Enroll before the first irreversible reservation. The enrollment
+            // consumes a slot, so the caller must rederive the create against
+            // the new prefix. No user request has been submitted in that case.
+            if (command.reservesStatementTimeline() and try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
+                return error.PrefixChanged;
             if (command == .apply_transaction_sessions and owner == null) {
                 // Remote compares must match the exact observed projection.
                 // Plain proposals and maintenance work cannot use this path.
@@ -1237,6 +1242,15 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null or !try self.decoderCapabilityReady(mounted_split_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                 try self.peer.requireDecoderQuorum(version);
             }
+            const needs_timeline = switch (command) {
+                .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => true,
+                else => command.reservesStatementTimeline(),
+            };
+            if (needs_timeline) {
+                const version = topology_protocol.quepaxa_statement_activation_version;
+                if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                try self.peer.requireDecoderQuorum(version);
+            }
             switch (command) {
                 .advance_statement_split => |step| {
                     if (prefix == null) return error.WrongCatalogCut;
@@ -1246,11 +1260,6 @@ pub fn Group(comptime Peer: type) type {
                         if (step.parents.len == 0) return error.InvalidSplitAdmission;
                         try self.peer.requireDecoderVersion(topology_protocol.quepaxa_statement_parents_version);
                     }
-                },
-                .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => {
-                    const version = topology_protocol.quepaxa_statement_activation_version;
-                    if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;
-                    try self.peer.requireDecoderQuorum(version);
                 },
                 else => {},
             }

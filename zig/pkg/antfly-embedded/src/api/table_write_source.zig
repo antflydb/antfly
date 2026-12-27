@@ -1305,7 +1305,10 @@ pub const TableWriteSource = struct {
     }
 
     pub fn batchGroupLocalRouted(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence) !?void {
-        if (self.vtable.batch_group_local_routed) |apply| return apply(self.ptr, alloc, group_id, table_name, req, route);
+        try route.admission_cancellation.check();
+        try (operation.RequestContext{ .deadline_ns = route.admission_deadline_ns, .deadline_io = route.admission_deadline_io }).ensureDeadlineActive();
+        if (self.vtable.batch_group_local_routed) |apply|
+            return BoundaryAbi.call("batch_group_local_routed", self.boundary_dispatch, apply, .{ self.ptr, alloc, group_id, table_name, req, route });
         if (route.route.execution == .native_local) return error.StorageKernelOwnerUnavailable;
         return self.batchGroupLocal(alloc, group_id, table_name, req);
     }
@@ -1398,6 +1401,7 @@ pub const TableWriteSource = struct {
 
     pub fn txnResolveGroupLocalWithRequest(self: TableWriteSource, alloc: std.mem.Allocator, group: u64, table: []const u8, req: distributed_txn.TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
         try cancellation.check();
+        try (operation.RequestContext{ .deadline_ns = req.admission_deadline_ns }).ensureDeadlineActive();
         if (self.vtable.txn_resolve_group_local_with_request) |callback|
             return try BoundaryAbi.call("txn_resolve_group_local_with_request", self.boundary_dispatch, callback, .{ self.ptr, alloc, group, table, req, cancellation });
         if (req.external_decision_owner != null) return error.ExternalTransactionDecisionRequired;

@@ -3653,6 +3653,7 @@ pub const Index = struct {
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
     ) !void {
+        if (txn.bytes == 0) try self.seedTemporalScalarCoverageTxn(txn);
         var maintenance_context = try self.buildBatchMaintenanceContext(txn, options);
         defer if (maintenance_context) |*ctx| {
             self.clearAccumulatorResourceUsage(&self.maintenance_accumulator_resource_bytes);
@@ -12660,6 +12661,144 @@ pub const Index = struct {
         if (scanned >= (self.config().max_planner_scan_rows orelse std.math.maxInt(usize)) or width > budget.remaining_cells) return error.QueryCandidateBudgetExceeded;
     }
 
+    /// The path lookup combines integers, floats and oversized numeric
+    /// literals. A presence marker certifies this field has never received
+    /// a number that its typed projection could omit or change.
+    fn temporalScalarMarkerAlloc(self: *Index, field: FieldConfig, class: FieldClass) ![]u8 {
+        return self.keyAlloc(&.{ "temporal-scalar-ready:v1", @tagName(class), field.name, field.path, field.type });
+    }
+
+    fn temporalProjectionEmpty(self: *Index, cursor: *backend_erased.Cursor) !bool {
+        const facts = try self.docFactPrefixAlloc();
+        defer self.alloc.free(facts);
+        if (try cursor.seekAtOrAfter(facts)) |entry| if (std.mem.startsWith(u8, entry.key, facts)) return false;
+        const tuples = try tupleStoragePrefixAlloc(self.alloc, self.storage_namespace);
+        defer self.alloc.free(tuples);
+        if (try cursor.seekAtOrAfter(tuples)) |entry| if (std.mem.startsWith(u8, entry.key, tuples)) return false;
+        return true;
+    }
+
+    /// An absent byte counter alone cannot certify an older generation.
+    /// Seed only before the first projection into an empty namespace.
+    fn seedTemporalScalarCoverageTxn(self: *Index, txn: anytype) !void {
+        const cfg = self.config();
+        if (cfg.time_fields.len == 0 or cfg.materializations.len == 0) return;
+        {
+            var cursor = txn.openCursor() catch |err| switch (err) {
+                error.CursorUnsupported, error.Unsupported => return,
+                else => return err,
+            };
+            defer cursor.close();
+            cursor.setKeysOnly();
+            if (!try self.temporalProjectionEmpty(&cursor)) return;
+        }
+        inline for (.{ FieldClass.group, FieldClass.measure, FieldClass.time }) |class| {
+            const fields = switch (class) {
+                .group => cfg.group_fields,
+                .measure => cfg.measure_fields,
+                .time => cfg.time_fields,
+                .any => unreachable,
+            };
+            for (fields) |field| {
+                const key = try self.temporalScalarMarkerAlloc(field, class);
+                defer self.alloc.free(key);
+                try txn.put(key, "");
+            }
+        }
+    }
+
+    fn temporalScalarCompatible(field: FieldConfig, class: FieldClass, value: std.json.Value) bool {
+        const kind = value_mod.kindFromFieldType(field.type);
+        if (class == .measure) return switch (value) {
+            .integer => kind == .integer or kind == .number,
+            .float => |v| kind == .number and std.math.isFinite(v),
+            .number_string => false,
+            else => true,
+        };
+        return switch (value) {
+            // A number token cannot reconstruct the JSON type for a
+            // composite term. Integer fields also omit floats entirely.
+            .float, .number_string => false,
+            .integer => |v| switch (kind) {
+                .number => v >= -9_007_199_254_740_991 and v <= 9_007_199_254_740_991,
+                .datetime => false,
+                else => true,
+            },
+            // The fresh writer skips these strings, but stored facts can
+            // coerce them. A later replacement can keep identical facts.
+            .string => kind != .integer and kind != .number,
+            else => true,
+        };
+    }
+
+    fn revokeLossyTemporalCoverageTxn(self: *Index, txn: anytype, root: std.json.Value) !void {
+        const cfg = self.config();
+        if (cfg.time_fields.len == 0 or cfg.materializations.len == 0) return;
+        inline for (.{ FieldClass.group, FieldClass.measure }) |class| {
+            const fields = if (class == .group) cfg.group_fields else cfg.measure_fields;
+            for (fields) |field| {
+                const value = valueAtPath(root, field.path) orelse continue;
+                if (temporalScalarCompatible(field, class, value)) continue;
+                const key = try self.temporalScalarMarkerAlloc(field, class);
+                defer self.alloc.free(key);
+                if ((try txn.valueLength(key)) != null) try txn.delete(key);
+            }
+        }
+    }
+
+    fn temporalPathHasKind(self: *Index, cursor: *backend_erased.Cursor, path: []const u8, kind: pathfact_mod.Kind, budget: *TemporalScanBudget) !bool {
+        try budget.control.check();
+        const prefix = try self.pathLookupKindPrefixAlloc(path, kind);
+        defer self.alloc.free(prefix);
+        const entry = (try cursor.seekAtOrAfter(prefix)) orelse return false;
+        return std.mem.startsWith(u8, entry.key, prefix);
+    }
+
+    /// A scalar expression omits arrays, but row predicates and terms can
+    /// match their elements. Check the structural lookup rows written with
+    /// the expression, including arrays above a dotted field. These rows
+    /// are maintained even when adaptive path profiles are disabled.
+    fn temporalFieldCovered(self: *Index, cursor: *backend_erased.Cursor, name: []const u8, class: FieldClass, budget: *TemporalScanBudget) !bool {
+        const field = self.fieldConfig(name, class) orelse return false;
+        if (!std.mem.eql(u8, field.name, name)) return false;
+        if (class == .time and value_mod.kindFromFieldType(field.type) != .datetime) return false;
+        {
+            try budget.control.check();
+            const key = try self.temporalScalarMarkerAlloc(field, class);
+            defer self.alloc.free(key);
+            const entry = try cursor.seekAtOrAfter(key);
+            if (entry == null or !std.mem.eql(u8, entry.?.key, key)) return self.temporalProjectionEmpty(cursor);
+        }
+        var path = std.ArrayListUnmanaged(u8).empty;
+        defer path.deinit(self.alloc);
+        var parts = std.mem.splitScalar(u8, field.path, '.');
+        while (parts.next()) |part| {
+            if (part.len == 0) return false;
+            try path.append(self.alloc, '/');
+            for (part) |byte| switch (byte) {
+                '~' => try path.appendSlice(self.alloc, "~0"),
+                '/' => try path.appendSlice(self.alloc, "~1"),
+                else => try path.append(self.alloc, byte),
+            };
+            if (try self.temporalPathHasKind(cursor, path.items, .array, budget)) return false;
+        }
+        // fieldMeasureAlloc parses numeric text, but the exact numeric
+        // reducer ignores JSON strings, even if they resemble numbers.
+        if (class == .measure and try self.temporalPathHasKind(cursor, path.items, .string, budget)) return false;
+        // Grouping an object produces a JSON term in the exact reducer.
+        // Typed fields can also omit incompatible scalars on insert or
+        // coerce them differently when applying a replacement from facts.
+        const unsupported: []const pathfact_mod.Kind = if (class == .group) switch (value_mod.kindFromFieldType(field.type)) {
+            .integer, .number => &.{ .object, .bool, .string },
+            .boolean => &.{ .object, .number, .string },
+            .datetime => &.{ .object, .bool, .number },
+            .bytes => return false,
+            .string => &.{.object},
+        } else &.{.object};
+        for (unsupported) |kind| if (try self.temporalPathHasKind(cursor, path.items, kind, budget)) return false;
+        return true;
+    }
+
     /// Borrow the statement transaction. Every expression and namespace
     /// must be observed through the same cursor visibility boundary.
     pub fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
@@ -12674,6 +12813,23 @@ pub const Index = struct {
             const mat_idx = self.materializationIndex(name) orelse return null;
             if (!sameLayoutShape(first_mat, self.config().materializations[mat_idx])) return null;
         }
+        // This must precede the empty-expression shortcut. A document with
+        // an array-valued dimension may have produced no count cells at all.
+        if (budget) |limit| if (first_mat.time) |time| {
+            var probe = try txn.openCursor();
+            defer probe.close();
+            probe.setKeysOnly();
+            if (!try self.temporalFieldCovered(&probe, time, .time, limit)) return null;
+            for (first_mat.group_by) |field| if (!try self.temporalFieldCovered(&probe, field, .group, limit)) return null;
+            var last_measure: ?[]const u8 = null;
+            for (materializations) |name| {
+                const mat = self.config().materializations[self.materializationIndex(name).?];
+                const field = mat.measure orelse continue;
+                if (last_measure) |prior| if (std.mem.eql(u8, field, prior)) continue;
+                if (!try self.temporalFieldCovered(&probe, field, .measure, limit)) return null;
+                last_measure = field;
+            }
+        };
         const first = (try self.prepareMaterializedExpressionRead(first_mat)) orelse return null;
         defer self.alloc.free(first.expression_id);
         const first_law_id = first.law_id;
@@ -16643,6 +16799,7 @@ pub const Index = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return false;
 
+        try self.revokeLossyTemporalCoverageTxn(txn, parsed.value);
         var new_facts = try self.projectAllDocFactsAlloc(parsed.value);
         defer new_facts.deinit(self.alloc);
         const new_fact_payload = try fact_mod.encodeListAlloc(self.alloc, new_facts.facts);
@@ -16736,9 +16893,13 @@ pub const Index = struct {
     }
 
     fn writeDocFacts(self: *Index, txn: anytype, doc_key: []const u8, value: []const u8, maintenance_context: ?*BatchMaintenanceContext) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return;
+        try self.revokeLossyTemporalCoverageTxn(txn, parsed.value);
         var facts = try self.projectAllDocFactsAlloc(parsed.value);
         defer facts.deinit(self.alloc);
         const encoded = try fact_mod.encodeListAlloc(self.alloc, facts.facts);
@@ -17522,7 +17683,8 @@ pub const Index = struct {
     }
 
     fn applyDocDelta(self: *Index, txn: anytype, doc_key: []const u8, value: []const u8, sign: i8, maintenance_context: ?*BatchMaintenanceContext) !void {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, value, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
             try self.recordError(doc_key, "invalid_json");
             return;
         };
@@ -18057,6 +18219,7 @@ pub const Index = struct {
                             if (std.mem.indexOfScalar(u8, field.path, '.') != null) return null;
                             continue :changed;
                         };
+                        if (!temporalScalarCompatible(field, .group, value)) return null;
                         const direct = (try token.scalarTokenFromFieldValueAlloc(tmp, field.type, value)) orelse return null;
                         const scalar = fact_mod.findScalar(projected.facts, .group, name) orelse return null;
                         if (!std.mem.eql(u8, direct, scalar)) return null;
@@ -20611,13 +20774,26 @@ pub const Index = struct {
     fn fieldStringAlloc(self: *Index, root: std.json.Value, field_name: []const u8, class: FieldClass) !?[]u8 {
         const cfg = self.fieldConfig(field_name, class) orelse return null;
         const value = valueAtPath(root, cfg.path) orelse return null;
+        // Initial cylinder writes must see the same signed nanoseconds as
+        // the replay facts, including integers wider than i64.
+        if (class == .time and (value == .integer or value == .number_string) and
+            value_mod.kindFromFieldType(cfg.type) == .datetime)
+        {
+            const scalar = (try value_mod.scalarFromJsonAlloc(self.alloc, cfg.type, value)) orelse return null;
+            defer self.alloc.free(scalar);
+            return try token.scalarTokenTextAlloc(self.alloc, scalar);
+        }
         return try jsonScalarToStringAlloc(self.alloc, value);
     }
 
     fn fieldMeasureAlloc(self: *Index, root: std.json.Value, field_name: []const u8) !?MeasureValue {
         const cfg = self.fieldConfig(field_name, .measure) orelse return null;
         const value = valueAtPath(root, cfg.path) orelse return null;
-        const support_token = switch (value) {
+        // Min/max support is keyed by token bytes. Use the same numeric
+        // canonicalization as the stored facts that remove this value.
+        const support_token = if (value_mod.kindFromFieldType(cfg.type) == .number)
+            (try value_mod.scalarFromJsonAlloc(self.alloc, cfg.type, value)) orelse return null
+        else switch (value) {
             .string => |text| token.scalarTokenFromFieldTextAlloc(self.alloc, cfg.type, text) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
@@ -31051,6 +31227,285 @@ test "algebraic adaptive backfill supports configured join tensors" {
     var expr_after_delete = (try idx.adaptiveMaterializedExpressionRawValueForRecommendationAlloc(&store, recommendation, axes, null)).?;
     defer expr_after_delete.deinit(idx.alloc);
     try std.testing.expectEqual(@as(f64, 32), try algebra.parseF64(expr_after_delete.raw.?));
+}
+
+test "time series pinned numeric minimum drops signed zero support on replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"v","path":"v","type":"number"}],
+        \\ "materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"},
+        \\                     {"name":"smallest","op":"min","measure":"v","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",\"v\":";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "zero", .cleaned_value = at ++ "-0.0}" },
+        .{ .key = "next", .cleaned_value = at ++ "2}" },
+    } });
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "quoted", .cleaned_value = at ++ "\"-0\"}" }} });
+    try index.applyBatch(&store, .{ .deleted_keys = &.{ "zero", "quoted" } });
+    var budget = TemporalScanBudget{};
+    const names: []const []const u8 = &.{ "rows", "smallest" };
+    const before = (try index.scanMaterializedExpressionRowsBudgetedTxn(&pinned, names, &budget)).?;
+    defer {
+        for (before) |*row| row.deinit(a);
+        a.free(before);
+    }
+    try std.testing.expectEqual(1, before.len);
+    try std.testing.expectEqualStrings("2", before[0].values[0].?);
+    try std.testing.expectEqualStrings("0", before[0].values[1].?);
+    const after = (try index.scanMaterializedExpressionRowsBounded(&store, names, &budget)).?;
+    defer {
+        for (after) |*row| row.deinit(a);
+        a.free(after);
+    }
+    try std.testing.expectEqual(1, after.len);
+    try std.testing.expectEqualStrings("1", after[0].values[0].?);
+    try std.testing.expectEqualStrings("2", after[0].values[1].?);
+}
+
+test "time series pinned numeric timestamps share signed nanosecond projection across replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "early", .cleaned_value = "{\"ts\":-1}" },
+        .{ .key = "wide", .cleaned_value = "{\"ts\":9223372036854775808}" },
+    } });
+    var pinned = try store.beginReadTxn();
+    defer pinned.abort();
+    try index.applyBatch(&store, .{
+        .deleted_keys = &.{"early"},
+        .documents = &.{.{ .key = "wide", .cleaned_value = "{\"ts\":\"2262-04-11T23:47:16.854775808Z\"}" }},
+    });
+    var budget = TemporalScanBudget{};
+    const before = (try index.scanMaterializedExpressionRowsBudgetedTxn(&pinned, &.{"rows"}, &budget)).?;
+    defer {
+        for (before) |*row| row.deinit(a);
+        a.free(before);
+    }
+    try std.testing.expectEqual(2, before.len);
+    try std.testing.expectEqualStrings("1969-12-31T23:00:00Z", (try token.componentAt(before[0].group_key, 0)).payload);
+    try std.testing.expectEqualStrings("2262-04-11T23:00:00Z", (try token.componentAt(before[1].group_key, 0)).payload);
+    const after = (try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)).?;
+    defer {
+        for (after) |*row| row.deinit(a);
+        a.free(after);
+    }
+    try std.testing.expectEqual(1, after.len);
+    try std.testing.expectEqualStrings(before[1].group_key, after[0].group_key);
+    try std.testing.expectEqualStrings("1", after[0].values[0].?);
+}
+
+test "time series pinned numeric coverage survives replay and declines lossy generations" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const config_json =
+        \\{"version":1,"table":"readings","adaptive":{"observe":false},
+        \\ "group_fields":[{"name":"tier","path":"tier","type":"integer"},{"name":"score","path":"score","type":"number"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"units","path":"units","type":"integer"}],
+        \\ "materializations":[{"name":"tiers","op":"count","group_by":["tier"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"scores","op":"count","group_by":["score"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"rows","op":"count","time":"ts","bucket":"hour"},
+        \\                     {"name":"total","op":"sum","measure":"units","time":"ts","bucket":"hour"}]}
+    ;
+    const Check = struct {
+        fn cell(index: *Index, read: *docstore_mod.DocStore.Txn, metric: []const u8, expected: ?[]const u8) !void {
+            var budget = TemporalScanBudget{};
+            const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(read, &.{metric}, &budget)) orelse {
+                try std.testing.expect(expected == null);
+                return;
+            };
+            defer {
+                for (rows) |*row| row.deinit(index.alloc);
+                index.alloc.free(rows);
+            }
+            try std.testing.expect(expected != null);
+            try std.testing.expectEqual(1, rows.len);
+            try std.testing.expectEqualStrings(expected.?, rows[0].values[0].?);
+        }
+
+        pub fn accept(_: @This(), _: Allocator, _: []const u8) !bool {
+            return true;
+        }
+    };
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const clean = at ++ "\"tier\":-3,\"score\":-2,\"units\":2}";
+    const quoted = at ++ "\"tier\":\"-3\",\"score\":-2,\"units\":2}";
+    const lossy = at ++ "\"tier\":-3,\"score\":9007199254740993,\"units\":2.5}";
+    var pinned = blk: {
+        var index = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+        defer index.close();
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = clean }} });
+        break :blk try store.beginReadTxn();
+    };
+    defer pinned.abort();
+    {
+        var index = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+        defer index.close();
+        var budget = TemporalScanBudget{};
+        const change = TemporalChange{ .key = "b", .document = lossy, .allow_missing_base = true };
+        try std.testing.expect((try index.temporalCountDeltaAlloc(a, &pinned, "scores", &.{}, &.{change}, &budget, Check{})) == null);
+        try index.applyBatchWithOptions(&store, .{ .documents = &.{.{ .key = "b", .cleaned_value = quoted }} }, .{ .batch_options = .{ .mode = .bulk_ingest } });
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "b", .cleaned_value = clean }} });
+        // Identical stored facts suppress a replacement delta. Both rows
+        // now contain -3 but the original quoted value had no count cell.
+        const raw = (try index.scanMaterializedExpressionRows(&store, &.{"tiers"})).?;
+        defer {
+            for (raw) |*row| row.deinit(a);
+            a.free(raw);
+        }
+        try std.testing.expectEqual(1, raw.len);
+        try std.testing.expectEqualStrings("1", raw[0].values[0].?);
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Check.cell(&index, &read, "tiers", null);
+        try Check.cell(&index, &read, "scores", "2");
+        try Check.cell(&index, &read, "total", "4");
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = lossy }} });
+    }
+    var reopened = try Index.openWithStorageNamespace(a, "series", "live", config_json);
+    defer reopened.close();
+    var current = try store.beginReadTxn();
+    defer current.abort();
+    try Check.cell(&reopened, &current, "tiers", null);
+    try Check.cell(&reopened, &current, "scores", null);
+    try Check.cell(&reopened, &current, "total", null);
+    try Check.cell(&reopened, &current, "rows", "2");
+    try Check.cell(&reopened, &pinned, "tiers", "1");
+    try Check.cell(&reopened, &pinned, "scores", "1");
+    try Check.cell(&reopened, &pinned, "total", "2");
+
+    // A rebuilt namespace can certify clean input again. Simulate an older
+    // copy without the marker or accounting counter, then replay one row.
+    var rebuilt = try Index.openWithStorageNamespace(a, "series", "rebuilt", config_json);
+    defer rebuilt.close();
+    try rebuilt.applyBatch(&store, .{ .documents = &.{ .{ .key = "a", .cleaned_value = clean }, .{ .key = "b", .cleaned_value = clean } } });
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try Check.cell(&rebuilt, &read, "tiers", "2");
+    }
+    {
+        const key = try rebuilt.temporalScalarMarkerAlloc(rebuilt.config().group_fields[0], .group);
+        defer a.free(key);
+        const counter = try storageBytesKeyAlloc(a, rebuilt.storage_namespace);
+        defer a.free(counter);
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try write.delete(key);
+        try write.delete(counter);
+        try write.commit();
+    }
+    try rebuilt.applyBatch(&store, .{ .documents = &.{.{ .key = "c", .cleaned_value = clean }} });
+    var legacy = try store.beginReadTxn();
+    defer legacy.abort();
+    try Check.cell(&rebuilt, &legacy, "tiers", null);
+    try Check.cell(&rebuilt, &legacy, "scores", "3");
+}
+
+test "time series pinned scalar coverage follows structural path facts across reopen and replay" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const config_json =
+        \\{"version":1,"table":"readings","adaptive":{"observe":false},
+        \\ "group_fields":[{"name":"active","path":"active","type":"boolean"},{"name":"region","path":"scope.zone/~label","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "measure_fields":[{"name":"v","path":"v","type":"number"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["active","region"],"time":"ts","bucket":"hour"},
+        \\                     {"name":"total","op":"sum","measure":"v","group_by":["active","region"],"time":"ts","bucket":"hour"}]}
+    ;
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const valid = at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\",\"unrelated\":[1]},\"v\":2}";
+    var unsafe_pin = blk: {
+        var original = try Index.openWithStorageNamespace(a, "series", "repaired", config_json);
+        defer original.close();
+        try original.applyBatch(&store, .{ .documents = &.{
+            .{ .key = "a", .cleaned_value = at ++ "\"active\":true,\"scope\":{\"zone/~label\":[\"west\"]}}" },
+        } });
+        // The path lookup contains a matching element even without an
+        // adaptive profile or a corresponding scalar count cell.
+        const ids = try original.docIdsForIndexedDocFactPrefixAlloc(&store, try original.pathLookupPrefixAlloc("/scope/zone~1~0label", .string, "west"));
+        defer original.freeDocIds(ids);
+        try std.testing.expectEqual(1, ids.len);
+        try std.testing.expectEqualStrings("a", ids[0]);
+        const raw = (try original.scanMaterializedExpressionRows(&store, &.{"rows"})).?;
+        defer {
+            for (raw) |*row| row.deinit(a);
+            a.free(raw);
+        }
+        try std.testing.expectEqual(0, raw.len);
+        break :blk try store.beginReadTxn();
+    };
+    defer unsafe_pin.abort();
+    var index = try Index.openWithStorageNamespace(a, "series", "repaired", config_json);
+    defer index.close();
+    var budget = TemporalScanBudget{};
+    try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)) == null);
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .cleaned_value = valid },
+        .{ .key = "missing", .cleaned_value = at ++ "\"active\":true}" },
+        .{ .key = "null", .cleaned_value = at ++ "\"active\":true,\"scope\":{\"zone/~label\":null}}" },
+    } });
+    try std.testing.expect((try index.scanMaterializedExpressionRowsBudgetedTxn(&unsafe_pin, &.{"rows"}, &budget)) == null);
+    var clean_pin = try store.beginReadTxn();
+    defer clean_pin.abort();
+    for ([_][]const u8{
+        at ++ "\"active\":true,\"scope\":[{\"zone/~label\":\"west\"}]}",
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":{\"name\":\"west\"}}}",
+        at ++ "\"active\":\"true\",\"scope\":{\"zone/~label\":\"west\"}}",
+        "{\"ts\":[\"2026-11-06T12:01:00Z\"],\"active\":true,\"scope\":{\"zone/~label\":\"west\"}}",
+    }) |doc| {
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "other", .cleaned_value = doc }} });
+        try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)) == null);
+        try index.applyBatch(&store, .{ .deleted_keys = &.{"other"} });
+    }
+    // The quoted replacement has the same typed measure fact as the
+    // original number. Only the path records expose the change in type.
+    for ([_][]const u8{
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\"},\"v\":\"2\"}",
+        at ++ "\"active\":true,\"scope\":{\"zone/~label\":\"west\"},\"v\":[1,2]}",
+    }) |doc| {
+        try index.applyBatch(&store, .{ .documents = &.{.{ .key = "a", .cleaned_value = doc }} });
+        try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "total" }, &budget)) == null);
+    }
+    const rows = (try index.scanMaterializedExpressionRowsBudgetedTxn(&clean_pin, &.{ "rows", "total" }, &budget)).?;
+    defer {
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("1", rows[0].values[0].?);
+    try std.testing.expectEqualStrings("2", rows[0].values[1].?);
+    const counts = (try index.scanMaterializedExpressionRowsBounded(&store, &.{"rows"}, &budget)).?;
+    defer {
+        for (counts) |*row| row.deinit(a);
+        a.free(counts);
+    }
+    try std.testing.expectEqual(1, counts.len);
+    try std.testing.expectEqualStrings("1", counts[0].values[0].?);
+    try std.testing.expectEqual(1_000_000 - 3, budget.remaining_cells);
 }
 
 test "time series pinned count delta applies compound group selection to each contribution" {

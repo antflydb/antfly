@@ -70,7 +70,7 @@ def enroll_local_owner(api):
 
 
 def pending_primary_rows(api, name, docs, deadline):
-    # Large seed batches interleave twelve key prefixes. Verify every
+    # Large seed batches interleave key prefixes. Verify every
     # value through bounded primary scans, without consulting the index
     # under test. Check gaps and stale values by key below. Small rotations
     # keep their original point-read workload.
@@ -279,7 +279,7 @@ def failure_category(response):
     return "unknown"
 
 
-def activation_observation(response, shards):
+def activation_observation(response, shards, *, mode="published"):
     """Return the readiness result and the participant set for a fixed topology."""
     if response.status_code == 503:
         return "http_503", None
@@ -292,24 +292,30 @@ def activation_observation(response, shards):
     instant = result.get("profile", {}).get("statement_read_time")
     if instant is None:
         return "legacy", None
+    statement_read_time(result, shards, mode)
+    return "active", frozenset(row["group_id"] for row in result["shard_reads"])
+
+
+def statement_read_time(result, shards, mode, *, minimum=0):
+    """Require a logical instant and the physical proof for every routed range."""
+    instant = result.get("profile", {}).get("statement_read_time")
     assert valid_instant(instant)
-    assert result["revision_token"].startswith("rev3_")
-    observations = result.get("shard_reads") or []
-    groups = [row["group_id"] for row in observations]
-    assert all(type(group) is int and 0 < group < 2**64 for group in groups)
-    roster = frozenset(groups)
-    assert len(groups) == len(roster) == shards
-    return "active", roster
+    token = result.get("revision_token")
+    assert isinstance(token, str) and token.startswith("rev3_") and token[5:]
+    issue = shard_proof_error(result.get("shard_reads"), shards, mode)
+    assert issue is None, issue
+    assert int(instant) >= minimum, "statement below requested floor"
+    return int(instant)
 
 
-def activated_read(response, shards):
-    return activation_observation(response, shards)[0]
+def activated_read(response, shards, *, mode=None):
+    return activation_observation(response, shards, mode=mode)[0]
 
 
-def fresh_roster(response, shards):
+def fresh_roster(response, shards, *, mode="published"):
     # finish_create_table already handles a 202. Retrying the first query
     # after a completed CREATE would conceal an availability failure.
-    state, groups = activation_observation(response, shards)
+    state, groups = activation_observation(response, shards, mode=mode)
     assert state == "active", state
     return groups
 
@@ -380,15 +386,41 @@ def test_activation_requires_a_complete_statement():
     with pytest.raises(AssertionError):
         activated_read(probe, 2)
     probe.result["shard_reads"][1]["group_id"] = 2
-    assert activated_read(probe, 2) == "active"
-    roster = fresh_roster(probe, 2)
-    assert roster == {1, 2}
+    # A complete roster alone does not prove that any shard pinned a read.
+    with pytest.raises(AssertionError, match="invalid_shard_proof"):
+        fresh_roster(probe, 2)
     for row in probe.result["shard_reads"]:
         row.update(
             consistency=dict(mode="published", read_revision=1),
             freshness=dict(caught_up=True, target_revision=1),
         )
+    roster = fresh_roster(probe, 2)
+    assert roster == {1, 2}
+    # A single replicated range still needs a routed statement proof.
+    single = dict(probe.result, shard_reads=probe.result["shard_reads"][:1])
+    assert statement_read_time(single, 1, "published", minimum=103) == 103
+    with pytest.raises(AssertionError, match="below requested floor"):
+        statement_read_time(single, 1, "published", minimum=104)
+    with pytest.raises(AssertionError, match="missing_shard_proof"):
+        statement_read_time(dict(single, shard_reads=[]), 1, "published")
+    with pytest.raises(AssertionError):
+        statement_read_time(dict(single, revision_token="rev2_legacy"), 1, "published")
     rows = probe.result["shard_reads"][::-1]
+    rows[0]["freshness"]["target_revision"] = 2
+    with pytest.raises(AssertionError, match="invalid_shard_proof"):
+        fresh_roster(probe, 2)
+    # A published view may lag if its freshness identifies the gap.
+    rows[0]["freshness"]["caught_up"] = False
+    assert fresh_roster(probe, 2) == roster
+    rows[0]["consistency"]["mode"] = "at_least"
+    with pytest.raises(AssertionError, match="invalid_shard_proof"):
+        activated_read(probe, 2)
+    rows[1]["consistency"]["mode"] = "at_least"
+    with pytest.raises(AssertionError, match="invalid_shard_proof"):
+        fresh_roster(probe, 2)
+    assert fresh_roster(probe, 2, mode="at_least") == roster
+    for row in rows:
+        row["consistency"]["mode"] = "published"
     assert shard_proof_error(rows, 2, "published", expected_groups=roster) is None
     rows[0]["group_id"] = 3
     assert (
@@ -743,6 +775,12 @@ def shard_proof_error(
         freshness = item.get("freshness") or {}
         if not isinstance(observed, dict) or not isinstance(freshness, dict):
             return "invalid_shard_proof"
+        # Some probes can follow either a published read or a carried
+        # minimum. All participating owners must report the same mode.
+        if mode is None:
+            mode = observed.get("mode")
+            if mode not in ("published", "at_least"):
+                return "invalid_shard_proof"
         read = observed.get("read_revision")
         target = freshness.get("target_revision")
         if (
@@ -1903,8 +1941,9 @@ def hourly_fields():
 
 
 def hourly_documents(hours, prefixes, ids, shift, tagged=False):
+    period = len(prefixes)
     return {
-        prefixes[i % 12] + str(i): {
+        prefixes[i % period] + str(i): {
             "at": hours[2 * shift if tagged else (i + shift) % 24],
             "other": hours[2 * shift + 1 if tagged else 0],
         }

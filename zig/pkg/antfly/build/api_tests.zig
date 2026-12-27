@@ -1250,10 +1250,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         api_table_reads_docid_test_mod,
         write_implementation_module,
         api_transactions_docid_test_mod,
-        options.api_http_runtime_test_mod,
     }, .{
         &[_][]const u8{ "authoritative write routing pins keys and identity", "decision dispatch uses an epoch-bound candidate" },
-        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases" },
+        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
             "api http client transports txn resolve cancellation and visibility reason",
@@ -1261,10 +1260,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn retries an ambiguous coordinator decision under the same id",
             "distributed txn bounds unresolved coordinator decision retries",
-        },
-        &[_][]const u8{
-            "internal transaction HTTP responses prove not-proposed only before decision",
-            "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
         },
     }) |admission_module, admission_filters| {
         const focused = b.addTest(.{
@@ -1274,6 +1269,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         });
         statement_admission.dependOn(&addFilteredTestRunArtifact(b, focused).step);
     }
+    // The descriptor deadline regression calls the real owner write source
+    // and needs its ABI. Keep the archive off unrelated HTTP closures.
+    const owner_admission = @import("linked_tests.zig").add(b, .{
+        .name = "statement-owner-admission-tests",
+        .root_module = options.api_http_runtime_test_mod,
+        .filters = &.{
+            "internal transaction HTTP responses prove not-proposed only before decision",
+            "source owner visibility wait bounds descriptor acquisition",
+            "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
+        },
+    });
+    statement_admission.dependOn(&owner_admission.run(b).step);
     const api_transactions_docid_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
         .filters = &.{
@@ -3931,7 +3938,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .hosted_recovery_tests = hosted_recovery_tests,
         .hosted_recovery_step = hosted_recovery_step,
         // Alias metadata fixtures exercise native WAL calls just like table reads.
-        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
+        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ owner_admission.executable, public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
         .run_api_public_table_http_docid_tests = run_api_public_table_http_docid_tests,
         .run_raft_transition_runtime_docid_tests = run_raft_transition_runtime_docid_tests,
         .run_api_table_writes_production_regression_unit_tests = run_api_table_writes_production_regression_unit_tests,

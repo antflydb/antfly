@@ -36,17 +36,17 @@ after voter replacement and a resolver timeout during the indexed seed.
 
 | Workstream | Main implementation under test | Required evidence |
 | --- | --- | --- |
-| Completion | Preserve index barriers after lost decisions. Check the physical owner on the first wait. Require durable evidence for concurrent retirement. | Replace owners and race retirement. Both engines must avoid early acknowledgments, missing writes and duplicate decisions. |
-| Aggregation | Only uncovered ranges scan pinned rows. Corrections require live identity. | Compare mixed and exact buckets and revisions after filtered deletes, updates, named index replacement and replay. |
-| Lifetime | Register in-flight work, isolate child connections and share one remote cleanup budget. | Cancel or expire construction, drop cursor and fork replies, reject late pages and verify reclamation and sibling survival. |
-| Simplification | Remove coordinator history and name-based activation. | Use a new coordinator, check the first read on both engines, restart with recovery only and verify Lite compatibility. |
+| Completion | Carry one deadline through voter selection, decision recovery and participant delivery. Wait for the requested index revision once. | Replace owners and race retirement. Both engines must avoid early acknowledgments, missing writes and duplicate decisions. |
+| Aggregation | Require a compatible count layout for grouped hourly results. Charge the pinned scan and replay corrections to one budget. | Compare mixed and exact buckets and revisions after filtered deletes, updates, named index replacement and replay. |
+| Lifetime | Account for overlapping Lite pins and physical LSM retirement. Bound remote cleanup and Lake reads. | Cancel or expire construction, drop cursor and fork replies, reject late pages and verify reclamation and sibling survival. |
+| Simplification | Use the replicated activation queue and a decoder floor for fresh tables. Remove coordinator history and table-name nomination. | Use a new coordinator, check the first read on both engines, restart with recovery only and verify Lite compatibility. |
 
 | Qualification step | Required observation |
 | --- | --- |
 | Local storage | Reject an unpublished index even at a current replay cursor. Resume a paused replica build after reopening. Preserve recipes through schema changes. Verify global, negative and per-list filters at the pinned revision. Keep member-backed requests on one compatible reader or reject an unsupported explicit guarantee. |
 | Fresh distributed tables | Require a confirmed indexed seed. Distinguish unavailable owners, deadlines and ambiguous proposals through the callback and HTTP boundaries. Restore participant delivery during a single in-flight query. No second write or client retry. Verify exact results, one observation of every replacement voter through its own revision, then accelerated reads on every frontend. |
 | Sustained workload | Pass [#2164](https://github.com/antflydb/antfly/issues/2164) with the 120,000-row, 16-shard fixture. Check read-only, mixed and slow-reader execution, transaction retirement, zero leaked pins and eventual replay convergence. |
-| Performance | Report p99 in milliseconds for acquisition, materialized histogram, exact histogram and indexed commit against objectives of 20, 50, 200 and 250. Require comparable builds and host load, with enough capacity for all storage workers. |
+| Performance | Measure acquisition, materialized, exact and full-index commit p99 against 20, 50, 200 and 250 ms. Use identical optimized flags, 120k rows, 16 ranges, 1,200 replacements and four readers at 100 ms. Report the original distribution and a separate balanced control. Exclude runs overlapping compilation from timing claims. |
 | Stack | Repeat public Sources and CLI tests. Verify AJ and Boris receive only currently authorized results. Test delegated Slack separately from the four indexed sources. |
 
 **Release gates** require no mixed revisions, unauthorized delivery, leaks,
@@ -57,6 +57,20 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
+- [ ] Requalify statement admission, grouped counts, profiled hybrid reads
+  and LSM retirement after the Run 2103 failures. Confirm materialization
+  in the execution profile and compare the result with the exact scan.
+- [x] The original and balanced fixtures pass the offline checks and a
+  four-shard Debug smoke run. Repeat both in ReleaseFast with controlled
+  load before reporting a latency improvement.
+
+- [x] Run 2101 verified that an indexed wait drains only through its
+  confirmed transaction. The Lake reopen case failed and is recorded in
+  the [experiment archive](published-search-reads-evidence.md). All 95
+  native repository tests passed after the storage path fix in Run 2102.
+- [ ] Exercise single-range restart and opaque minimum revisions on real
+  replicated owners. Compare clipped grouped counts with pinned exact
+  scans, including pending corrections and sparse groups.
 - [x] Main `6f5734db1f` passed 286 of 286 build steps in Run 2099.
   Fifteen suite summaries recorded 441 passes with zero skips or leaks.
   The linked consumer ran the relational cancellation case and the catalog

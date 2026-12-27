@@ -25278,7 +25278,34 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
-        return txnStatusGroupLocalOrdinary(ptr, alloc, group_id, table_name, txn_id);
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
+        defer self.endGroupOperation(table_name, group_id);
+        return self.txnStatusGroupLocalOrdinary(alloc, group_id, table_name, txn_id, null);
+    }
+
+    // The caller has already established read safety. Going through this
+    // source's replicated batcher here would re-enter that same barrier.
+    pub fn txnStatusGroupLocalUntil(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        txn_id: db_mod.types.TxnId,
+        deadline_ns: u64,
+    ) anyerror!?db_mod.types.TxnStatus {
+        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        const status = admitted: {
+            self.beginDecisionOperation(table_name, group_id, context.deadlineCancellation()) catch |err| return switch (err) {
+                error.DeadlineExceeded => error.Timeout,
+                else => err,
+            };
+            defer self.endGroupOperation(table_name, group_id);
+            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            break :admitted self.txnStatusGroupLocalOrdinary(alloc, group_id, table_name, txn_id, deadline_ns);
+        };
+        if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+        return status;
     }
 
     fn txnStatusGroupLocalWithRequest(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: distributed_txn.TxnStatusRequest, context: @import("antfly_local_sources").api_operation.RequestContext) !?db_mod.types.TxnStatus {
@@ -25288,22 +25315,24 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn txnStatusGroupLocalOrdinary(
-        ptr: *anyopaque,
+        self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
         txn_id: db_mod.types.TxnId,
+        deadline_ns: ?u64,
     ) !?db_mod.types.TxnStatus {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        self.beginGroupOperation(table_name, group_id, @src().fn_name);
-        defer self.endGroupOperation(table_name, group_id);
-        if (comptime control_only_storage_sources) {
-            const owner = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            return try owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        if (self.local_write_source) |owner| {
+            if (deadline_ns) |deadline|
+                return owner.txnStatusGroupAuthoritativeLocalUntil(alloc, group_id, table_name, txn_id, deadline);
+            return owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
         }
-        if (self.groupLocalWriteSource()) |owner|
-            return try owner.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
+        if (self.local_write_owner) |owner| {
+            if (deadline_ns) |deadline|
+                return owner.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline);
+            return owner.source().txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
+        }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         if (self.write_cache) |cache| {
@@ -25341,11 +25370,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.replicated_batcher orelse {
-            const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-            return status;
-        };
+        const batcher = self.replicated_batcher orelse
+            return self.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
         return try batcher.txnStatusGroupUntil(alloc, group_id, table_name, txn_id, deadline_ns);
     }
 
@@ -25372,11 +25398,8 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.replicated_batcher orelse {
-            const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-            return status;
-        };
+        const batcher = self.replicated_batcher orelse
+            return self.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
         return try batcher.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns);
     }
 
@@ -35502,6 +35525,49 @@ test "cold serving write admission with a pinned reader and queued transition" {
     probe.calls = 0;
     try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null));
     try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7001));
+}
+
+test "retained read client search cohort ordinary status keeps one deadline through admission and owner readback" {
+    const Fixture = struct {
+        calls: usize = 0,
+        deadline: u64 = 0,
+        late: bool = false,
+
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, id: db_mod.types.TxnId, deadline: u64) anyerror!?db_mod.types.TxnStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, group);
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(@as(db_mod.types.TxnId, @splat(3)), id);
+            self.calls += 1;
+            self.deadline = deadline;
+            if (self.late) platform_time.sleepNs((deadline -| platform_time.monotonicNs()) + std.time.ns_per_ms);
+            return .committed;
+        }
+    };
+    const a = std.testing.allocator;
+    const id: db_mod.types.TxnId = @splat(3);
+    var owner: Fixture = .{};
+    var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    _ = source.withLocalWriteSource(.{ .ptr = &owner, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.read } });
+    try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, 0));
+    {
+        source.testingMarkGroupOperationActive("docs", 7);
+        defer source.endGroupOperation("docs", 7);
+        try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, platform_time.monotonicNs() + std.time.ns_per_ms));
+        try std.testing.expectEqual(0, source.testingGroupOperationWaiterCount("docs", 7));
+    }
+    try std.testing.expectEqual(0, owner.calls);
+    // A durable status that arrives after the read budget is not a receipt.
+    owner.late = true;
+    const end = platform_time.monotonicNs() + 50 * std.time.ns_per_ms;
+    try std.testing.expectError(error.Timeout, source.txnStatusGroupLocalUntil(a, 7, "docs", id, end));
+    try std.testing.expectEqual(end, owner.deadline);
+    owner.late = false;
+    const next = platform_time.monotonicNs() + std.time.ns_per_s;
+    try std.testing.expectEqual(db_mod.types.TxnStatus.committed, (try source.source().txnStatusGroupAuthoritativeLocalUntil(a, 7, "docs", id, next)).?);
+    try std.testing.expectEqual(next, owner.deadline);
+    try std.testing.expectEqual(2, owner.calls);
 }
 
 test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {

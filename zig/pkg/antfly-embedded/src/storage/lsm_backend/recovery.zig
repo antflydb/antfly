@@ -376,7 +376,6 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
     for (0..@import("run_store.zig").count(backend)) |rank| {
         const run = @import("run_store.zig").at(backend, rank);
         if (@hasDecl(BackendType, "releaseRunVersionRef")) backend.releaseRunVersionRef(run);
-        if (@hasDecl(BackendType, "forgetRunSnapshotRef")) backend.forgetRunSnapshotRef(run);
         if (comptime @TypeOf(backend.runs) != @import("run_store.zig").Store) run.deinit(backend.allocator);
     }
     backend.runs.deinit(backend.allocator);
@@ -390,7 +389,6 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
         for (backend.obsolete_runs.items) |*runs| {
             for (runs.items) |*run| {
                 if (@hasDecl(BackendType, "releaseRunVersionRef")) backend.releaseRunVersionRef(run);
-                if (@hasDecl(BackendType, "forgetRunSnapshotRef")) backend.forgetRunSnapshotRef(run);
                 run.deinit(backend.allocator);
             }
             runs.deinit(backend.allocator);

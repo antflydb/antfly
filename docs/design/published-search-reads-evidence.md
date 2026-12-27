@@ -9,6 +9,43 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Performance baseline 2104 uses main candidate `961ee720ce` plus the
+  Zig worktree diff (binary patch SHA-256
+  `326369430bd4f980c44ebebaa1397f7fe06fdae42fd97f6b14055b500d14405d`).
+  Run `zig build antfly --release=fast -Dstatement-terminal-trace=false -Dstatement-timeline=fresh -Dstrip=true -j1`.
+  The original 120k fixture puts 30k, 10k, 20k and 60k rows on four
+  different ranges. Four successive groups of four readers each contain
+  a single populated range. Run 1920 spent about 292 ms on a sampled
+  forced scan, with about 292 ms of cumulative worker CPU. A separate
+  `--layout balanced` run places 7,500 rows on each range. Keep the
+  original layout as the primary comparison. The balanced control changes
+  how many shards participate in each transaction as well as scan skew.
+  Run 2104py passed 93 offline checks including the partial-commit oracle.
+  The two 960-row, four-shard Debug controls against server 2103 gave
+  508 correct reads and 40 confirmed indexed replacements in total.
+  Both drained. These loaded controls establish correctness only.
+- Run 2103 passed 217/226 steps. Grouped hourly counts declined before
+  JSON decoding. Both the one- and three-range cases chose a scan.
+  Check group coverage before selecting a count layout. The retirement
+  test lacked an immutable source and the owner-deadline test lacked
+  the linked runtime. Run 2103cli passed 19/19 steps separately.
+- Run 2102 passed the Raft and QuePaxa replacement tests with index DDL,
+  and both single-range cases. Both profiled minimum-revision tests gave
+  HTTP 422. Repeat them after permitting profiles on pinned ranked reads.
+
+- Run 2100 stopped at compile time. Run 2101 passed 203 of 205 steps
+  after the fixes. It exercised 66 storage admission tests including
+  one bounded full-index drain despite later writes, 85 ranked cohort
+  tests and 73 Lite reclamation tests. The external Lake vector reopen
+  test failed with `Unsupported` after local cache loss. A protected
+  filesystem backed by chunks attempted to use a filesystem link marker.
+  Run 2102 uses the same filesystem eligibility check for publication
+  and reopen. Its native repository suite passed all 95 cases, including
+  expiry on cached reads. The 72 statement admission tests covered numeric
+  precision, signed epochs, unsupported shapes and dense replacement
+  pressure. Run 2103's 44 Python oracle checks cover both one and multiple
+  ranges. They exercise the assertions independently of a running server.
+
 - [x] Run 2094 reproduced an unnecessary pending response after a lost
   decision acknowledgment. Run 2096 passed all 134 steps including that
   regression, mixed temporal fallback, isolated snapshot cancellation and

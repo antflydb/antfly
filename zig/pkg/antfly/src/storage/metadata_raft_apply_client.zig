@@ -494,7 +494,7 @@ pub const RaftApplyStore = struct {
         const input = contract.CatalogProjectionRequest{ .statement_split_base = .{ .table = table, .ids = ids } };
         var base = try self.controlledProjection(?contract.StatementSplitBase, arena.allocator(), group, input, budget) orelse return null;
         if (base.ranges.len != ids.len) return error.StorageKernelFailure;
-        for (ids, base.ranges) |id, item| if (item.group != id or item.previous != null) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, item| if (item.group != id) return error.StorageKernelFailure;
         const activation = @import("../metadata/storage/statement_activation.zig");
         const receipt = try activation.Receipt.read(&base.receipt) orelse return error.StorageKernelFailure;
         if (receipt.table != table or !std.meta.eql(receipt.digest, activation.Intent.cutDigest(receipt.incarnation, receipt.definition, group, table, receipt.generation, receipt.baseline, base.ranges))) return error.StorageKernelFailure;

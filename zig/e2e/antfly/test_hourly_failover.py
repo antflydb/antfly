@@ -193,18 +193,15 @@ def test_hourly_owner_replacement(replicated_cluster):
                     "minimum_revision_token": floor,
                 }
             r = s.post(urls[node] + "/query", json=payload, timeout=30)
-            assert r.ok, (r.status_code, r.text[:256])
+            mode = "at_least" if floor else "published"
+            assert fresh_roster(r, len(groups), mode=mode) == groups
             body = r.json()
             result = body.get("responses", [body])[0]
-            assert result["status"] == 200
             instant = int(result["profile"]["statement_read_time"])
-            assert instant > 0
             token = result["revision_token"]
-            assert token.startswith("rev3_")
             if floor:
                 assert instant >= issued[floor]
             assert issued.setdefault(token, instant) == instant
-            assert {int(item["group_id"]) for item in result["shard_reads"]} == groups
             assert not list(
                 histogram_errors(
                     "h", result["aggregations"]["h"]["buckets"], {hour: len(keys)}
@@ -316,27 +313,19 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
         deadline = time.monotonic() + 90
         while True:
             reply = session.post(urls[node] + "/query", json=body, timeout=30)
-            if restoring:
-                state = activated_read(reply, 3)
-                if state != "active":
-                    assert (
-                        state in ("http_503", "query_503")
-                        and time.monotonic() < deadline
-                    ), (
-                        state,
-                        activation_errors(cluster),
-                    )
-                    time.sleep(0.25)
-                    continue
-            assert reply.status_code == 200, reply.text[:256]
-            data = reply.json()
-            row = data.get("responses", [data])[0]
-            status = row.get("status", reply.status_code)
-            assert status == 200 and row.get("profile", {}).get("statement_read_time")
-            break
+            mode = "at_least" if minimum else "published"
+            state = activated_read(reply, 3, mode=mode)
+            if state == "active":
+                break
+            assert (
+                restoring
+                and state in ("http_503", "query_503")
+                and time.monotonic() < deadline
+            ), (state, activation_errors(cluster))
+            time.sleep(0.25)
+        data = reply.json()
+        row = data.get("responses", [data])[0]
         token = row["revision_token"]
-        assert token.startswith("rev3_")
-        assert len({item["group_id"] for item in row["shard_reads"]}) == 3
         if hour:
             assert not list(
                 histogram_errors("h", row["aggregations"]["h"]["buckets"], {hour: 3})

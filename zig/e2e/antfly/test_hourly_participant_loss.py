@@ -36,7 +36,6 @@ from test_hourly_statement import (
     failure_category,
     histogram_errors,
     print_admission_failure,
-    shard_proof_error,
     slow_operation_summary,
 )
 
@@ -46,11 +45,11 @@ debt_cluster = split.debt_cluster
 three_by_three_backup_cluster = backup.three_by_three_backup_cluster
 
 
-def participant_read(response, shards, cluster, node):
+def participant_read(response, shards, cluster, node, *, mode="published"):
     # Diagnose the original failure before teardown discards the logs.
     # Never print the response body.
     try:
-        return fresh_roster(response, shards)
+        return fresh_roster(response, shards, mode=mode)
     except AssertionError:
         report_participant_failure(response, cluster, node)
         raise
@@ -626,22 +625,18 @@ def exercise_participant_loss(
                     "minimum_revision_token": minimum,
                 }
             response = session.post(urls[node] + "/query", json=request, timeout=30)
-            participant_read(response, len(groups), cluster, node)
+            mode = "at_least" if minimum is not None else "published"
+            assert (
+                participant_read(response, len(groups), cluster, node, mode=mode)
+                == groups
+            )
             body = response.json()
             result = body.get("responses", [body])[0]
-            assert {int(row["group_id"]) for row in result["shard_reads"]} == groups
             total = result["hits"]["total"]
             assert total["relation"] == "exact" and total["value"] == len(keys)
             buckets = result["aggregations"]["h"]["buckets"]
             assert not list(histogram_errors("h", buckets, {hour: len(keys)})), buckets
             if cut in ("unchanged", "index_ddl"):
-                issue = shard_proof_error(
-                    result["shard_reads"],
-                    len(groups),
-                    "published",
-                    expected_groups=groups,
-                )
-                assert issue is None, issue
                 if floors is not None:
                     for row in result["shard_reads"]:
                         floors[int(row["group_id"])] = row["consistency"][

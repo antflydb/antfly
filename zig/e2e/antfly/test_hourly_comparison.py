@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import time
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
@@ -1990,6 +1991,75 @@ def test_comparison_route_rates_share_wall_time():
     assert route_rates({}, 0) is None
 
 
+def comparison_fields(layout):
+    hours, prefixes = hourly_fields()
+    assert layout in ("skewed", "balanced"), layout
+    if layout == "balanced":
+        # The decimal suffix starts at '0' or higher, so each one-character
+        # hex prefix lands at or above the corresponding ASCII boundary.
+        prefixes = list("0123456789abcdef")
+    return hours, prefixes
+
+
+def initial_boundaries(shards):
+    # tables.zig compares raw key bytes with lowercase ASCII hex boundaries.
+    # Both comparison shard counts divide 256 so the low byte is omitted.
+    assert shards in (4, 16)
+    return [f"{i * 256 // shards:02x}".encode("ascii") for i in range(1, shards)]
+
+
+def count_seed_ranges(counts, keys):
+    boundaries = initial_boundaries(len(counts))
+    for key in keys:
+        counts[bisect_right(boundaries, key.encode("utf-8"))] += 1
+
+
+@pytest.mark.parametrize("rows,shards", [(960, 4), (12000, 16), (120000, 16)])
+@pytest.mark.parametrize("layout", ["skewed", "balanced"])
+def test_comparison_seed_distribution(layout, rows, shards):
+    hours, prefixes = comparison_fields(layout)
+    counts = [0] * shards
+    bins = Counter()
+    for start in range(0, rows, 5000):
+        ids = range(start, min(start + 5000, rows))
+        docs = hourly_documents(hours, prefixes, ids, 0)
+        if layout == "skewed":
+            legacy = hourly_fields()[1]
+            assert list(docs) == [legacy[i % 12] + str(i) for i in ids]
+        count_seed_ranges(counts, docs)
+        bins.update(doc["at"] for doc in docs.values())
+        assert all(doc["other"] == hours[0] for doc in docs.values())
+    assert bins == Counter({h: rows // 24 for h in hours})
+    if layout == "balanced":
+        assert counts == [rows // shards] * shards
+    else:
+        owners = [0, 1, 2, 3] if shards == 4 else [0, 7, 9, 15]
+        assert [i for i, n in enumerate(counts) if n] == owners
+        assert [counts[i] for i in owners] == [rows // 12 * n for n in (3, 1, 2, 6)]
+
+
+def test_balanced_comparison_detects_every_torn_rotation():
+    hours, prefixes = comparison_fields("balanced")
+    boundaries = initial_boundaries(16)
+    docs = hourly_documents(hours, prefixes, range(120), 0)
+    expected = Counter({h: 5 for h in hours})
+    for shift, size in ((1, 24), (2, 120)):
+        updates = hourly_documents(hours, prefixes, range(size), shift)
+        parity = [0] * 16
+        for key, new in updates.items():
+            owner = bisect_right(boundaries, key.encode("utf-8"))
+            parity[owner] ^= 1 << hours.index(docs[key]["at"])
+            parity[owner] ^= 1 << hours.index(new["at"])
+        # Enumerate every subset of owners. Only empty and complete commits
+        # preserve the parity of all hourly counts.
+        subsets = [0]
+        for delta in parity:
+            subsets += [bits ^ delta for bits in subsets]
+        assert subsets[0] == subsets[-1] == 0 and all(subsets[1:-1])
+        docs.update(updates)
+        assert Counter(doc["at"] for doc in docs.values()) == expected
+
+
 def sentinel_counts(expected, hours, rounds):
     # All profiles finish with an even round replacing the first 120 rows.
     # Moving just row zero one hour makes stale seed/final histograms detectable.
@@ -2001,8 +2071,9 @@ def sentinel_counts(expected, hours, rounds):
 
 
 @pytest.mark.parametrize("rounds", [20, 100, 1200])
-def test_comparison_sentinel_changes_final_histogram(rounds):
-    hours, prefixes = hourly_fields()
+@pytest.mark.parametrize("layout", ["skewed", "balanced"])
+def test_comparison_sentinel_changes_final_histogram(rounds, layout):
+    hours, prefixes = comparison_fields(layout)
     rows = hourly_documents(hours, prefixes, range(120), rounds)
     before = Counter(row["at"] for row in rows.values())
     rows.update(hourly_documents(hours, prefixes, [0], rounds + 1))
@@ -2115,7 +2186,9 @@ def test_hourly_comparison(stateful_api):
         "medium": (12000, 16, 100),
         "release": (120000, 16, 1200),
     }[os.environ["ANTFLY_COMPARISON_SIZE"]]
-    hours, prefixes = hourly_fields()
+    layout = os.getenv("ANTFLY_COMPARISON_LAYOUT", "skewed")
+    hours, prefixes = comparison_fields(layout)
+    seed_rows_by_range = [0] * shards
     expected = Counter({h: rows // 24 for h in hours})
     active = arm == "fresh"
     api.s.headers["Connection"] = "keep-alive"
@@ -2162,18 +2235,23 @@ def test_hourly_comparison(stateful_api):
 
     sync = os.getenv("ANTFLY_COMPARISON_SYNC", "full_index")
     assert sync in ("write", "full_index")
+    seed_keys = None
 
     def write(ids, shift, on_ack=None):
+        nonlocal seed_keys
         # Keep setup and the final visibility sentinel fully indexed.
         # Only the timed replacement loop varies the acknowledgment level.
+        docs = hourly_documents(hours, prefixes, ids, shift)
         confirm_batch(
             api,
             name,
-            hourly_documents(hours, prefixes, ids, shift),
+            docs,
             indexed=True,
             wait_for_index=sync == "full_index" or shift == 0 or shift > rounds,
             on_ack=on_ack,
         )
+        if shift == 0:
+            seed_keys = docs.keys()
 
     seed_receipts = []
     for start in range(0, rows, 5000):
@@ -2187,6 +2265,8 @@ def test_hourly_comparison(stateful_api):
                         arm=arm,
                         rows=rows,
                         shards=shards,
+                        layout=layout,
+                        seed_rows_by_range=seed_rows_by_range,
                         seed_receipts=seed_receipts,
                         stopped=dict(failure, seed_offset=start),
                         admission=admission_evidence(api._server.data_log_path),
@@ -2197,6 +2277,15 @@ def test_hourly_comparison(stateful_api):
                 )
             )
             pytest.fail(f"seed failed {failure}")
+        # Count confirmed keys outside the receipt's latency interval.
+        assert seed_keys is not None
+        count_seed_ranges(seed_rows_by_range, seed_keys)
+        seed_keys = None
+
+    print(f"layout={layout} seed_rows_by_range={seed_rows_by_range}", flush=True)
+    assert sum(seed_rows_by_range) == rows
+    if layout == "balanced":
+        assert seed_rows_by_range == [rows // shards] * shards
 
     workload = os.getenv("ANTFLY_COMPARISON_WORKLOAD", "concurrent")
     assert workload in ("serial", "isolated", "concurrent")
@@ -2495,6 +2584,8 @@ def test_hourly_comparison(stateful_api):
         / max(1, clock[1] - writer_start - pause_ns),
         pause_seconds=pause_ns / 1e9,
         replacement_sync=sync,
+        layout=layout,
+        seed_rows_by_range=seed_rows_by_range,
         reader_mode=reader_mode,
         pauses=pauses,
         debt=snapshots,

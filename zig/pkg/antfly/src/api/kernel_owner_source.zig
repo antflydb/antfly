@@ -1807,12 +1807,26 @@ test "source owner visibility wait bounds descriptor acquisition" {
             .free_routing_snapshot = Fixture.freeRouting,
         },
     }, read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
 
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.waitForCurrentSyncGroupLocalWithContext(7, "rows", .enrichments, .{
         .deadline_ns = fixture.deadline,
     }));
     try std.testing.expectError(error.DeadlineExceeded, source.waitForCurrentSyncGroupLocalWithContext(7, "rows", .enrichments, .{ .deadline_ns = 0 }));
     try std.testing.expectEqual(@as(usize, 1), fixture.captures);
+
+    const source_write = source.writeSource();
+    const id: db_types.TxnId = @splat(1);
+    try std.testing.expectError(error.Timeout, source_write.txnStatusGroupAuthoritativeLocalUntil(std.testing.allocator, 7, "rows", id, 0));
+    {
+        // The participant lookup may not wait behind a registry holder.
+        ProvisionedKernelOwnerSource.lock(&source.mutex);
+        defer source.mutex.unlock();
+        try std.testing.expectError(error.StorageOwnerAdmissionPending, source_write.txnStatusGroupAuthoritativeLocalUntil(std.testing.allocator, 7, "rows", id, fixture.deadline));
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.captures);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source_write.txnStatusGroupAuthoritativeLocalUntil(std.testing.allocator, 7, "rows", id, fixture.deadline));
+    try std.testing.expectEqual(@as(usize, 2), fixture.captures);
 }
 
 test "source owner routed admission preserves the fence clock" {
@@ -3144,6 +3158,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .txn_resolve_group_local_with_request = txnResolveGroupLocalWithRequest,
                 .txn_resolve_group_local_with_cancellation = txnResolveGroupLocalWithCancellation,
                 .txn_status_group_local = txnStatusGroupLocal,
+                .txn_status_group_authoritative_local_until = txnStatusGroupAuthoritativeLocalUntil,
                 .txn_status_group_local_with_request = txnStatusGroupLocalWithRequest,
                 .txn_acknowledge_group_local = txnAcknowledgeGroupLocal,
                 .begin_bulk_ingest_group_local = beginBulkIngestGroupLocal,
@@ -15983,10 +15998,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer response.deinit();
     }
 
-    fn acquireHiddenTransactionOwner(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8) !?Lease {
+    fn acquireHiddenTransactionOwner(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, bounded: bool) !?Lease {
         const generation = self.visibleRootGeneration(group_id);
-        lock(&self.mutex);
+        if (bounded) {
+            // Only inspect an existing hidden owner. A cold open on a
+            // different group must not hold up the participant status probe.
+            if (!self.mutex.state.tryLock()) return error.StorageOwnerAdmissionPending;
+        } else lock(&self.mutex);
         defer self.mutex.unlock();
+        if (self.mutex.reservations.forGroup(group_id) != null) return error.StorageOwnerAdmissionPending;
         for (self.entries.items) |entry| {
             if (entry.frozen_population_scope != null or entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name) or entry.restore_bootstrap_json.len == 0) continue;
             if (entry.retired or entry.closing or entry.generation != generation or !tryReserveEntryLeaseLocked(entry, .shared)) return error.StorageOwnerAdmissionPending;
@@ -16035,7 +16055,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation, .native_published_restore = try publishedRestoreBatchSelection(alloc, group_id, descriptor.view(), req) });
         }
         if (req.transaction) |txn| switch (txn) {
-            .resolve, .acknowledge, .acknowledge_many => if (try self.acquireHiddenTransactionOwner(group_id, table_name)) |lease| return lease,
+            .resolve, .acknowledge, .acknowledge_many => if (try self.acquireHiddenTransactionOwner(group_id, table_name, false)) |lease| return lease,
             else => {},
         };
         var controls: ReadControls = .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation };
@@ -16189,7 +16209,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .restore_staging_plan_id = request.restore_staging_plan_id,
             .sync_level = request.sync_level,
             .transaction = .{ .resolve = .{ .txn_id = request.txn_id, .status = request.status, .commit_version = request.commit_version, .external_decision_owner = request.external_decision_owner } },
-        }, .{ .cancellation = cancellation }, request.route_fence, decision_epoch);
+        }, .{ .cancellation = cancellation, .deadline_ns = request.admission_deadline_ns }, request.route_fence, decision_epoch);
         return {};
     }
 
@@ -16201,9 +16221,32 @@ pub const ProvisionedKernelOwnerSource = struct {
         txn_id: db_types.TxnId,
     ) !?db_types.TxnStatus {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        var lease = (try self.acquireHiddenTransactionOwner(group_id, table_name)) orelse try self.acquire(group_id, table_name);
-        defer lease.deinit();
-        return switch (try lease.owner().transactionStatus(table_name, txn_id)) {
+        return try self.ordinaryTransactionStatus(group_id, table_name, txn_id, .{});
+    }
+
+    fn txnStatusGroupAuthoritativeLocalUntil(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        txn_id: db_types.TxnId,
+        deadline_ns: u64,
+    ) !?db_types.TxnStatus {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        return try self.ordinaryTransactionStatus(group_id, table_name, txn_id, .{ .execution_deadline_ns = deadline_ns, .recovery = .join });
+    }
+
+    fn ordinaryTransactionStatus(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, txn_id: db_types.TxnId, controls: ReadControls) !db_types.TxnStatus {
+        try controls.check();
+        const status = held: {
+            var lease = (try self.acquireHiddenTransactionOwner(group_id, table_name, controls.execution_deadline_ns != null)) orelse
+                try self.acquireWithControls(group_id, table_name, controls);
+            defer lease.deinit();
+            try controls.check();
+            break :held try lease.owner().transactionStatus(table_name, txn_id);
+        };
+        try controls.check();
+        return switch (status) {
             .pending => .pending,
             .committed => .committed,
             .aborted => .aborted,

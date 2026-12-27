@@ -39,16 +39,11 @@ pub const Participant = struct {
     }
 };
 
-/// Captured before data fences, from one metadata transaction. A sampled
-/// projection is provisional until replicated apply validates it. Only
-/// the recovery path may consume a linearizably confirmed head.
-/// The caller owns the range slice. An absent predecessor requires a
-/// second route check under the apply transaction before replacing a head.
+/// The installation basis is the complete current route at one metadata
+/// transaction. No query history can establish the initial visibility cut.
+/// Apply validates this route again before accepting the installation.
 pub const Base = struct {
     pub const Range = struct {
-        /// Copied from the matching head under the same storage read
-        /// as predecessor. Never compare sequence numbers across domains.
-        previous: ?struct { domain: [16]u8, revision: u64, identity: u64 } = null,
         group: u64,
         shard: u64,
         range: u64,
@@ -57,7 +52,6 @@ pub const Base = struct {
 
     generation: u64,
     definition: [32]u8,
-    predecessor: ?[32]u8,
     ranges: []const Range,
 };
 

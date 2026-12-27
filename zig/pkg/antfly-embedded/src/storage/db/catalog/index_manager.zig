@@ -2830,6 +2830,10 @@ pub const IndexManager = struct {
         }
 
         fn acquire(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot, budget: *resource_manager_mod.DenseFileBudget) ?*Slot {
+            return self.acquireForCapture(source, ann, budget, null);
+        }
+
+        fn acquireForCapture(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot, budget: *resource_manager_mod.DenseFileBudget, replace: ?*DenseIndex) ?*Slot {
             while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             const shared = self.shareLocked(source, ann);
             self.mu.unlock();
@@ -2839,15 +2843,24 @@ pub const IndexManager = struct {
             var installed = false;
             defer if (!installed) source.alloc.destroy(fresh);
             fresh.* = .{ .source = source, .ann = ann, .budget = budget };
+            const admitted = self.insert(fresh) orelse blk: {
+                const entry = replace orelse return null;
+                break :blk entry.replaceIdleHead(fresh) orelse return null;
+            };
+            installed = admitted == fresh;
+            return admitted;
+        }
+
+        fn insert(self: *@This(), fresh: *Slot) ?*Slot {
             while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             defer self.mu.unlock();
-            if (self.shareLocked(source, ann)) |pin| return pin;
+            if (self.shareLocked(fresh.source, fresh.ann)) |pin| return pin;
             // Order by sequence even when two concurrent captures finish in
             // reverse. The newest pair is the serving baseline. Charge each
             // predecessor exactly once until it retires or becomes the head.
             var link = &self.head;
             while (link.*) |pin| {
-                if (pin.ann.sourceSequence() <= ann.sourceSequence()) break;
+                if (pin.ann.sourceSequence() <= fresh.ann.sourceSequence()) break;
                 link = &pin.next;
             }
             const older = if (link == &self.head) self.head else fresh;
@@ -2858,7 +2871,6 @@ pub const IndexManager = struct {
             }
             fresh.next = link.*;
             link.* = fresh;
-            installed = true;
             return fresh;
         }
 
@@ -3150,6 +3162,50 @@ pub const IndexManager = struct {
             if (install) self.hybrid_cut = HybridCut.retain(self, text, blocks, dense.ann);
             self.hybrid_mutex.unlock();
             if (install) if (old) |*pair| pair.release(self);
+        }
+
+        // A denied reservation can replace the uncharged head only when
+        // all its users are idle owner pins. Detaching those pins while a
+        // statement still needs the slot would save no bytes and leave the
+        // next reader without a publication. Follow acquirePair lock order.
+        fn replaceIdleHead(self: *DenseIndex, fresh: *DenseSnapshotPins.Slot) ?*DenseSnapshotPins.Slot {
+            var retired: [2]?HybridCut = .{ null, null };
+            defer for (&retired) |*item| if (item.*) |*pair| pair.release(self);
+            var detached: ?*DenseSnapshotPins.Slot = null;
+            defer if (detached) |slot| slot.source.alloc.destroy(slot);
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.hybrid_mutex.unlock();
+            const pins = &self.snapshot_pins;
+            while (!pins.mu.tryLock()) std.atomic.spinLoopHint();
+            defer pins.mu.unlock();
+            if (pins.shareLocked(fresh.source, fresh.ann)) |shared| return shared;
+            if (pins.head) |head| {
+                const revision = fresh.ann.sourceSequence();
+                if (head.ann.sourceSequence() >= revision) return null;
+                // A background refresh of one list must preserve a joint
+                // publication for as long as its cohort is requested.
+                if (self.cohort_cut) |cohort| {
+                    if (cohort.slot == head and (self.cohort_until.load(.acquire) >= revision or
+                        self.text_cohort_revision.load(.acquire) == revision)) return null;
+                }
+                const owners = [_]*?HybridCut{ &self.hybrid_cut, &self.cohort_cut };
+                var users: usize = 0;
+                for (owners) |owner| {
+                    if (owner.* != null and owner.*.?.slot == head) users += 1;
+                }
+                if (head.users != users) return null;
+                std.debug.assert(head.charged == 0);
+                for (owners, &retired) |owner, *old| {
+                    if (owner.* == null or owner.*.?.slot != head) continue;
+                    old.* = owner.*;
+                    old.*.?.slot = null; // The detached slot is destroyed once.
+                    owner.* = null;
+                }
+                detached = head;
+                fresh.next = head.next;
+            }
+            pins.head = fresh;
+            return fresh;
         }
 
         fn retireHybrid(self: *DenseIndex, before: ?u64, instance: ?u64) void {
@@ -22547,14 +22603,10 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse blk: {
-            // A lagging ANN cut cannot replace an exact statement cohort.
-            if (policy == .reserve or append) return declineSnapshotCapture("pin_budget", sequence);
-            // Drop an idle owner reference before retrying admission.
-            // References held by active statements remain valid.
-            entry.retireHybrid(sequence, null);
-            break :blk entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse return declineSnapshotCapture("pin_budget", sequence);
-        };
+        // Neither speculative cohorts nor lagging ANN cuts may displace a serving pair.
+        const replace = if (policy == .replace and !append) entry else null;
+        const pin_slot = entry.snapshot_pins.acquireForCapture(generation, ann, self.denseFileBudget(), replace) orelse
+            return declineSnapshotCapture("pin_budget", sequence);
         if (!retain_primary) txn.abort();
         txn_owned = false;
         ann_owned = false;
@@ -62297,6 +62349,14 @@ test "native member bindings preserve updates deletes old readers and restart" {
 }
 
 test "dense query bundle pins primary metadata and exact source through replacement" {
+    try checkDenseBundleReplacement(false);
+}
+
+test "dense query bundle preserves serving owners on denied replacement until slow readers release" {
+    try checkDenseBundleReplacement(true);
+}
+
+fn checkDenseBundleReplacement(deny_replacement: bool) !void {
     if (IndexManager.denseVectorBlockPreferredEncoding() != .float32) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -62342,7 +62402,12 @@ test "dense query bundle pins primary metadata and exact source through replacem
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root)));
     try std.testing.expect((try manager.captureDenseReadSnapshot(entry, 0)) == null);
     var captured = (try manager.captureDenseReadSnapshot(entry, 1)) orelse return error.MissingDenseQueryBundle;
-    defer captured.deinit();
+    var held = true;
+    defer if (held) captured.deinit();
+    if (deny_replacement) {
+        entry.publishVector(&captured, 1, 1, 1, null);
+        entry.cohort_cut = entry.acquireStatement(null) orelse return error.MissingFirstPublication;
+    }
     try primary.put(mapping_key, "replacement");
     const replacement = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &.{ 9, 10 });
     defer alloc.free(replacement);
@@ -62354,6 +62419,36 @@ test "dense query bundle pins primary metadata and exact source through replacem
         try writer.appendBatch(2, &.{.{ .kind = .upsert, .key = artifact_key, .source_sequence = 2, .revision = 2, .vector = &.{ 9, 10 } }}, 2, .{});
     }
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root)));
+    if (deny_replacement) {
+        try entry.index.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+        const budget = manager.denseFileBudget();
+        const before = budget.stats();
+        const spare = before.max_bytes - before.used_bytes;
+        try std.testing.expect(budget.tryReserve(spare));
+        defer budget.release(spare);
+        try std.testing.expect((try manager.captureDenseReadSnapshot(entry, 2)) == null);
+        try std.testing.expect(budget.stats().rejected_reservations > before.rejected_reservations);
+        for ([_]bool{ false, true }) |common| {
+            var old = entry.acquirePair(null, common) orelse return error.PrematureServingEviction;
+            defer old.release(entry);
+            try std.testing.expectEqual(@as(u64, 1), old.text.revision);
+        }
+        captured.deinit();
+        held = false;
+        // A speculative statement or one peer's replay cannot retire the
+        // last common generation, even after every active reader releases.
+        try std.testing.expect((try manager.reserveDenseSnapshot(entry, 2)) == null);
+        entry.cohort_until.store(2, .release);
+        try std.testing.expect((try manager.captureDenseReadSnapshot(entry, 2)) == null);
+        try std.testing.expect(entry.hybrid_cut != null and entry.cohort_cut != null);
+        entry.cohort_until.store(0, .release);
+        var next = (try manager.captureDenseReadSnapshot(entry, 2)) orelse return error.MissingIdleReplacement;
+        defer next.deinit();
+        try std.testing.expectEqual(@as(u64, 2), next.ann.sourceSequence());
+        try std.testing.expect(entry.hybrid_cut == null and entry.cohort_cut == null);
+        try std.testing.expectEqual(before.max_bytes, budget.stats().used_bytes);
+        return;
+    }
     captured.activate();
     defer captured.deactivate();
     const key = (try captured.lookupDocKey(1)).?;

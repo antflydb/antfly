@@ -266,6 +266,188 @@ def parse_owner_control(body, path):
     return control
 
 
+class ResolutionEvidence:
+    """Correlate owner attempts without logging request data or raw replies."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.start = time.monotonic()
+        # A burst of status probes must not evict the resolution they follow.
+        self.writes = deque(maxlen=32)
+        self.probes = deque(maxlen=32)
+        self.labels = {}
+
+    def alias(self, kind, value):
+        # Correlate a participant read with the write without printing IDs.
+        if isinstance(value, list) and len(value) == 32:
+            try:
+                value = bytes(value).decode("ascii")
+            except (ValueError, TypeError, OverflowError):
+                return None
+        if not isinstance(value, str) or not 0 < len(value) <= 32:
+            return None
+        key = (kind, value)
+        if len(self.labels) < 128:
+            self.labels.setdefault(key, len(self.labels) + 1)
+        return self.labels.get(key)
+
+    def begin(self, index, path, headers, body):
+        parts = path.partition("?")[0].split("/")
+        op = parts[-1]
+        if (
+            len(parts) != 8
+            or parts[:4] != ["", "internal", "v1", "groups"]
+            or op
+            not in (
+                "txn-begin",
+                "txn-prepare",
+                "txn-resolve",
+                "txn-status",
+                "txn-acknowledge",
+                "txn-acknowledge-many",
+                "batch-routed-v1",
+            )
+        ):
+            return None
+        txn = body.get("_transaction") or body
+        event = {"owner": index, "op": op, "transport": "at_gate"}
+        if op == "txn-status":
+            version = headers.get("X-Antfly-Statement-Participant")
+            event["probe"] = {
+                None: "decision",
+                "1": "participant",
+                "handoff-1": "handoff",
+            }.get(version, "unknown")
+            if event["probe"] == "handoff":
+                txn = body.get("coordinator", {})
+        if not isinstance(txn, dict):
+            txn = {}
+        if op == "batch-routed-v1":
+            phase = txn.get("phase")
+            if phase in ("begin", "prepare", "resolve", "acknowledge"):
+                event["phase"] = phase
+        if txn.get("status") in ("committed", "aborted"):
+            event["requested"] = txn["status"]
+        sync = txn.get("sync_level", body.get("sync_level"))
+        if sync in ("propose", "write", "full_text", "enrichments", "full_index"):
+            event["sync"] = sync
+        for header in (
+            "X-Antfly-Txn-Status-Remaining-Ms",
+            "X-Antfly-Txn-Pre-Decision-Remaining-Ms",
+            "X-Antfly-Raft-Batch-Remaining-Ms",
+            "x-antfly-timeout-ms",
+        ):
+            budget = headers.get(header, "")
+            if 0 < len(budget) <= 7 and budget.isascii() and budget.isdecimal():
+                event["budget_ms"] = int(budget)
+                break
+        with self.lock:
+            event["group"] = self.alias("group", parts[4])
+            event["txn"] = self.alias(
+                "txn", txn.get("txn_id", txn.get("participant_id_hex"))
+            )
+            event["at_ms"] = round((time.monotonic() - self.start) * 1000)
+            queue = (
+                self.probes
+                if event.get("probe") in ("decision", "participant")
+                else self.writes
+            )
+            queue.append(event)
+        return event
+
+    @staticmethod
+    def owner_fields(event, response):
+        code = response.status_code
+        fields = {
+            "owner_http": code,
+            "owner_ms": round(response.elapsed.total_seconds() * 1000),
+        }
+        content = response.content or b""
+        if response.headers.get("X-Antfly-Catalog-Route-Fence-Ack") == "1":
+            fields["fence_ack"] = True
+        # HTTP status alone cannot prove which side of proposal a failure
+        # happened on. A successful resolve is also not a status observation.
+        outcome = response.headers.get("X-Antfly-Raft-Batch-Outcome")
+        if (
+            response.headers.get("X-Antfly-Txn-Pre-Decision-Outcome")
+            == "not-proposed-v1"
+        ):
+            fields["pre_decision"] = "not_proposed"
+        if outcome in (
+            "not-proposed-v1",
+            "unknown-v1",
+            "committed-visibility-pending-v1",
+            "committed-repair-required-v1",
+        ):
+            fields["outcome"] = outcome
+        if code != 200 and len(content) < 128:
+            cause = {
+                (409, b"decision not proposed"): "decision_not_proposed",
+                (202, b"committed_visibility_pending"): "visibility_pending",
+                (202, b"committed_repair_required"): "repair_required",
+                (500, b"internal server error"): "internal",
+                (503, b"statement participant busy"): "participant_busy",
+                (503, b"statement participant unavailable"): "participant_unavailable",
+                (503, b"decision delivery unavailable"): "delivery_unavailable",
+                (503, b"storage read temporarily unavailable"): "storage_busy",
+                (503, b"group leader unavailable"): "leader_unavailable",
+                (
+                    503,
+                    b"routed raft batch admission unavailable",
+                ): "admission_unavailable",
+                (504, b"request deadline exceeded"): "deadline",
+                (504, b"transaction outcome unknown"): "outcome_unknown",
+            }.get((code, content))
+            if cause:
+                fields["cause"] = cause
+        elif (
+            code == 200
+            and event.get("probe") in ("decision", "participant")
+            and len(content) <= 4096
+        ):
+            try:
+                data = json.loads(content)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict):
+                if event["probe"] == "decision":
+                    if data.get("status") in ("pending", "committed", "aborted"):
+                        fields["observed"] = data["status"]
+                else:
+                    # StatementParticipantResponse carries the numeric ABI phase.
+                    phases = ("absent", "begun", "prepared", "committed", "aborted")
+                    phase = data.get("phase")
+                    if type(phase) is int and 0 <= phase < len(phases):
+                        fields["observed"] = phases[phase]
+                        ordinal = data.get("ordinal")
+                        if phase and type(ordinal) is int and 0 <= ordinal < 64:
+                            fields["role"] = (
+                                "coordinator" if ordinal == 0 else "participant"
+                            )
+                        for flag in ("certified", "retired"):
+                            if data.get(flag) in (0, 1):
+                                fields[flag] = bool(data[flag])
+        return fields
+
+    def mark(self, event, transport, response=None, **fields):
+        if event is None:
+            return
+        if response is not None:
+            fields.update(self.owner_fields(event, response))
+        with self.lock:
+            elapsed = round((time.monotonic() - self.start) * 1000) - event["at_ms"]
+            event.update(transport=transport, elapsed_ms=elapsed, **fields)
+
+    def snapshot(self):
+        with self.lock:
+            now = round((time.monotonic() - self.start) * 1000)
+            events = [row.copy() for row in (*self.writes, *self.probes)]
+            for event in events:
+                if event["transport"] in ("at_gate", "forwarding"):
+                    event["pending_ms"] = now - event["at_ms"]
+            return sorted(events, key=lambda row: row["at_ms"])
+
+
 class OwnerLinkFault:
     def __init__(self, window):
         self.window = window
@@ -296,6 +478,9 @@ class OwnerLinkFault:
         self.interrupted_follower = None
         self.redelivered_follower = threading.Event()
         self.transaction_observations = []
+        self.resolution_evidence = (
+            ResolutionEvidence() if window == "transaction_resolve" else None
+        )
         # Diagnostic only: retain bounded failures after fault healing too.
         # Never change matching, forwarding, or decision tracking below.
         self.failed_owner_responses = deque(maxlen=128)
@@ -428,7 +613,7 @@ class OwnerLinkFault:
                 self.merge_work_discoveries.append((index, path, response.status_code))
             if "/internal/" in path and hasattr(response, "elapsed"):
                 operation = body.get("operation", {})
-                label = path.rsplit("/", 1)[-1]
+                label = path.partition("?")[0].rsplit("/", 1)[-1]
                 if label == "restore-owner":
                     label += ":" + str(body.get("action"))
                 elif label == "retained-read":
@@ -542,14 +727,20 @@ class OwnerLinkFault:
                     )
                 except ValueError:
                     pass
-            if response.status_code >= 400 and path.endswith(
-                (
-                    "/restore-owner",
-                    "/txn-prepare",
-                    "/txn-resolve",
-                    "/batch-routed-v1",
-                    "/online-merge-io",
-                    "/quepaxa/online-merge-write",
+            # ResolutionEvidence replaces raw failure paths and bodies in
+            # participant-loss tests, including during the pre-fault seed.
+            if (
+                self.resolution_evidence is None
+                and response.status_code >= 400
+                and path.endswith(
+                    (
+                        "/restore-owner",
+                        "/txn-prepare",
+                        "/txn-resolve",
+                        "/batch-routed-v1",
+                        "/online-merge-io",
+                        "/quepaxa/online-merge-write",
+                    )
                 )
             ):
                 detail = response.text[:256]
@@ -587,9 +778,12 @@ class OwnerLinkFault:
             txn_id, group = identity
             path = body.get("_fault_path", "")
             if len(self.transaction_observations) < 32:
-                self.transaction_observations.append(
-                    (index, path, response.status_code, response.text[:256])
-                )
+                if self.resolution_evidence is None:
+                    self.transaction_observations.append(
+                        (index, path, response.status_code, response.text[:256])
+                    )
+                else:
+                    self.transaction_observations.append((index, response.status_code))
             if (
                 path.endswith("/txn-resolve")
                 and body.get("status") == "committed"
@@ -898,6 +1092,101 @@ def test_owner_link_fault_targets_committed_dag_source_resolution():
     assert fault.drop_reply(1, wide)
     assert fault.reply_dropped.is_set()
     assert not fault.drop_reply(0, narrow)
+
+
+def test_owner_link_resolution_evidence_separates_transport_from_owner_outcome():
+    fault = OwnerLinkFault("transaction_resolve")
+    fault.heal()
+    trace = fault.resolution_evidence
+    path = "/internal/v1/groups/73/tables/private/txn-resolve"
+    body = {
+        "_fault_path": path,
+        "txn_id": "a" * 32,
+        "status": "committed",
+        "sync_level": "full_index",
+    }
+    response = requests.Response()
+    response.status_code = 500
+    response._content = b"private owner exception"
+    fault.observe_response(1, body, response)
+    event = trace.begin(1, path + "?private=1", {"x-antfly-timeout-ms": "5000"}, body)
+    assert event["budget_ms"] == 5000 and "pending_ms" in trace.snapshot()[0]
+    trace.mark(event, "owner_response", response)
+    trace.mark(event, "connection_lost")
+    assert event["owner_http"] == 500 and event["transport"] == "connection_lost"
+    assert event["requested"] == "committed" and event["sync"] == "full_index"
+    assert not {"outcome", "observed", "pre_decision"} & event.keys()
+    assert not fault.failed_responses()
+
+    prepare = trace.begin(1, path.replace("txn-resolve", "txn-prepare"), {}, {})
+    response.status_code = 504
+    response.headers["X-Antfly-Txn-Pre-Decision-Outcome"] = "not-proposed-v1"
+    trace.mark(prepare, "reply_sent", response)
+    assert prepare["pre_decision"] == "not_proposed"
+    response.headers.clear()
+    blocked = trace.begin(1, path, {}, body)
+    trace.mark(blocked, "blocked_before_send", proxy_http=503)
+    assert "owner_http" not in blocked
+    pending = trace.begin(1, path, {}, body)
+    response.status_code = 202
+    response._content = b"committed_visibility_pending"
+    trace.mark(pending, "owner_response", response)
+    trace.mark(pending, "reply_dropped")
+    assert pending["cause"] == "visibility_pending" and pending["owner_http"] == 202
+
+    batch = trace.begin(
+        1,
+        path.replace("txn-resolve", "batch-routed-v1"),
+        {},
+        {"_transaction": dict(body, phase="resolve")},
+    )
+    response.status_code = 503
+    response._content = b"routed raft batch admission unavailable"
+    response.headers["X-Antfly-Raft-Batch-Outcome"] = "not-proposed-v1"
+    trace.mark(batch, "reply_sent", response)
+    assert batch["outcome"] == "not-proposed-v1" and batch["phase"] == "resolve"
+    assert batch["cause"] == "admission_unavailable"
+    assert "private" not in repr(trace.snapshot())
+    assert body["txn_id"] not in repr(trace.snapshot())
+
+
+def test_owner_link_resolution_evidence_distinguishes_status_and_participant():
+    trace = ResolutionEvidence()
+    txn = "a" * 32
+    path = "/internal/v1/groups/73/tables/private/txn-status"
+    headers = {
+        "X-Antfly-Statement-Participant": "1",
+        "X-Antfly-Txn-Status-Remaining-Ms": "5000",
+    }
+    participant = {"participant_id_hex": list(txn.encode())}
+    decision = trace.begin(2, path, {}, {"txn_id": txn})
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"status":"committed"}'
+    trace.mark(decision, "reply_sent", response)
+    observed = trace.begin(2, path, headers, participant)
+    response._content = (
+        b'{"phase":2,"ordinal":1,"certified":0,"retired":0,"logical_hex":"private"}'
+    )
+    trace.mark(observed, "reply_sent", response)
+    assert decision["observed"] == "committed" and observed["observed"] == "prepared"
+    assert observed["budget_ms"] == 5000 and observed["certified"] is False
+    assert observed["role"] == "participant"
+    assert decision["txn"] == observed["txn"] and observed["txn"] is not None
+    headers["X-Antfly-Statement-Participant"] = "handoff-1"
+    handoff = trace.begin(2, path, headers, {"coordinator": participant})
+    trace.mark(handoff, "reply_sent", response)
+    assert handoff["probe"] == "handoff" and "observed" not in handoff
+    headers["X-Antfly-Statement-Participant"] = "1"
+    response.status_code = 503
+    response._content = b"statement participant busy"
+    for _ in range(80):
+        busy = trace.begin(2, path, headers, participant)
+        trace.mark(busy, "reply_sent", response)
+    snapshot = trace.snapshot()
+    assert len(snapshot) == 33 and handoff in snapshot
+    assert busy["cause"] == "participant_busy"
+    assert "private" not in repr(snapshot) and txn not in repr(snapshot)
 
 
 def test_owner_link_failed_response_diagnostics_survive_heal_and_stay_bounded():
@@ -1778,6 +2067,9 @@ def owner_link_fault(request, monkeypatch):
                             index,
                             self.headers.get("X-Antfly-Catalog-Route-Fence"),
                         )
+                trace = fault.resolution_evidence if is_owner else None
+                if trace:
+                    event = trace.begin(index, self.path, self.headers, control)
                 raft_blocked = not is_owner and (
                     fault.raft_cut.is_set() or fault.block_peer(self.path, body)
                 )
@@ -1786,6 +2078,8 @@ def owner_link_fault(request, monkeypatch):
                     if fault.interrupt_follower(control):
                         # The coordinator has committed. This participant has
                         # received no decision and still holds its intent.
+                        if trace:
+                            trace.mark(event, "interrupted_before_send", proxy_http=500)
                         self.send_response(500)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
@@ -1798,6 +2092,8 @@ def owner_link_fault(request, monkeypatch):
                 if raft_blocked:
                     fault.raft_seen.set()
                 if is_owner and fault.reject_before_proposal(index, control):
+                    if trace:
+                        trace.mark(event, "rejected_before_proposal", proxy_http=503)
                     self.send_response(503)
                     self.send_header("X-Antfly-Raft-Batch-Outcome", "not-proposed-v1")
                     self.send_header("Content-Length", "0")
@@ -1805,6 +2101,8 @@ def owner_link_fault(request, monkeypatch):
                     self.end_headers()
                     return
                 if raft_blocked or (is_owner and fault.block(index, control)):
+                    if trace:
+                        trace.mark(event, "blocked_before_send", proxy_http=503)
                     if fault.window == "release" and self.path.endswith(
                         "/quepaxa/online-merge-write"
                     ):
@@ -1839,11 +2137,15 @@ def owner_link_fault(request, monkeypatch):
                 try:
                     if isinstance(fault, DagActivationFenceProbe):
                         fault.probe(control, body, send, before=True)
+                    if trace:
+                        trace.mark(event, "forwarding")
                     with send(body) as response:
                         if isinstance(fault, DagActivationFenceProbe) and response.ok:
                             fault.probe(control, body, send, before=False)
                         if is_owner:
                             fault.observe_response(index, control, response)
+                        if trace:
+                            trace.mark(event, "owner_response", response)
                         if (
                             is_owner
                             and 200 <= response.status_code < 300
@@ -1867,6 +2169,8 @@ def owner_link_fault(request, monkeypatch):
                             # The owner accepted the effect. Close without its
                             # successful reply so recovery sees an ambiguous
                             # outcome, not a rejected request.
+                            if trace:
+                                trace.mark(event, "reply_dropped")
                             self.close_connection = True
                             return
                         self.send_response(response.status_code)
@@ -1886,11 +2190,20 @@ def owner_link_fault(request, monkeypatch):
                             self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(response.content)
+                        if trace:
+                            trace.mark(event, "reply_sent")
                 except (
                     requests.RequestException,
                     BrokenPipeError,
                     ConnectionResetError,
-                ):
+                ) as exc:
+                    if trace:
+                        if isinstance(exc, requests.Timeout):
+                            trace.mark(event, "owner_timeout")
+                        elif isinstance(exc, requests.RequestException):
+                            trace.mark(event, "owner_transport_error")
+                        else:
+                            trace.mark(event, "connection_lost")
                     # A killed owner or timed-out caller must experience a real
                     # ambiguous transport failure, not a fabricated success.
                     self.close_connection = True
@@ -1965,7 +2278,14 @@ def owner_link_fault(request, monkeypatch):
         finally:
             print(f"restore owner progress: {list(fault.owner_progress)}")
             print(f"online merge progress: {list(fault.merge_progress)}")
-            print(f"recent owner failures: {fault.failed_responses()}")
+            if fault.resolution_evidence is not None:
+                print(
+                    "transaction owner evidence",
+                    fault.resolution_evidence.snapshot(),
+                    flush=True,
+                )
+            else:
+                print(f"recent owner failures: {fault.failed_responses()}")
             print(
                 f"restore owner timings (count/total/max seconds): {fault.owner_timings}"
             )

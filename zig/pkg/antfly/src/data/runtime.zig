@@ -11964,7 +11964,7 @@ pub const DataServer = struct {
 
     fn finishStatementActivation(ptr: *anyopaque) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        self.statement_activation_retry_ns.store(self.dataRaftMonotonicNs() +| std.time.ns_per_s, .release);
+        self.statement_activation_retry_ns.store(self.dataRaftMonotonicNs() +| self.statement_activation_after.takeRetryDelayNs(), .release);
         self.statement_activation_busy.store(false, .release);
     }
 
@@ -11974,12 +11974,16 @@ pub const DataServer = struct {
         const svc = self.metadata_http_service orelse return;
         // Keep the cursors independent. An unavailable split participant
         // must not prevent a different table from finishing activation.
-        const parent_result = if (self.store_registration) |registration| svc.resumeStatementParents(&self.statement_parent_after, .{
+        const due = self.statement_activation_after.siblingRecoveryDue(self.dataRaftMonotonicNs());
+        const parent_registration = if (due) self.store_registration else null;
+        const parent_result = if (parent_registration) |registration| svc.resumeStatementParents(&self.statement_parent_after, .{
             .ptr = self,
             .node = registration.node_id,
             .deliver = receiveStatementParent,
         }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect, .copy_local = LocalInstallation.inspectCopy, .barrier_local = LocalInstallation.inspectBarrier }, .fromAtomic(&self.background_jobs_shutdown)) else {};
-        const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit }, .fromAtomic(&self.background_jobs_shutdown));
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        const split_result = if (due) svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit }, .fromAtomic(&self.background_jobs_shutdown)) else {};
+        if (self.background_jobs_shutdown.load(.acquire)) return;
         try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect }, .fromAtomic(&self.background_jobs_shutdown));
         try split_result;
         try parent_result;
@@ -12649,26 +12653,70 @@ pub const DataServer = struct {
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
             if (observation.here) return readStatementParticipantControlled(server, self.alloc, group, self.table, id, peer, self.deadline, self.cancellation);
-            // Follow the hint once, then traverse eligible voters in node order.
-            // Each lookup refreshes placement. Only repeat the read-only proof,
-            // always against the original fence and within its deadline.
-            var first: ?u64 = null;
-            var previous: ?u64 = null;
-            while (platform_time.monotonicNs() < self.deadline) {
+            const endpoint_source = server.remote_metadata orelse return error.LeaderUnavailable;
+            const budget = antfly.public_api.table_router.RouteBudget{
+                .clock = .{ .deadline_ns = self.deadline },
+                .cancellation = self.cancellation,
+            };
+            var peers = try endpoint_source.acquireControlReadGeneration(budget);
+            defer peers.release();
+            var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
+            _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
+            const rpc = ParticipantRpc{ .client = &client };
+            return self.readVoters(peers, observation.node, observation.leader, peer, id, rpc) catch |err| {
+                if (err != error.LeaderUnavailable) return err;
+                // Endpoint hints are not authority. After a placement miss,
+                // try a newer roster once, retaining the exact same fence.
+                const updated = try endpoint_source.refreshControlReadGenerationAfterMiss(peers, budget);
+                const changed = peers != updated;
+                peers.release();
+                peers = updated;
+                if (!changed) return err;
+                return self.readVoters(peers, observation.node, observation.leader, peer, id, rpc);
+            };
+        }
+
+        const ParticipantRpc = struct {
+            client: *antfly.public_api.ApiHttpClient,
+
+            fn fetch(self: @This(), url: []const u8, table: []const u8, peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@import("statement_entry.zig").ParticipantProbe {
+                return antfly.public_api.distributed_txn.fetchStatementParticipant(self.client, url, peer.route.group_id, table, id, peer, deadline, cancellation);
+            }
+        };
+
+        // Voters can return busy while applying the very decision awaiting
+        // confirmation. Check each candidate once before retrying admission.
+        // Only a validated read of this participant can satisfy the caller.
+        fn readVoters(self: *const @This(), peers: *const ControlReadGeneration, local_node: u64, leader: ?u64, peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8, rpc: anytype) !@import("statement_entry.zig").ParticipantProbe {
+            const group = peers.groups.get(peer.route.group_id) orelse return error.LeaderUnavailable;
+            const candidates = group.forward_candidates.items;
+            const preferred = leader orelse group.forward_leader;
+            var busy = false;
+            for (0..candidates.len + 1) |i| {
                 try self.cancellation.check();
-                const remote = try server.localRaftTxnStatusTargetUri(self.alloc, group, observation.node, observation.leader, previous, self.deadline) orelse return error.LeaderUnavailable;
-                defer self.alloc.free(remote.base_uri);
-                if (first == remote.node_id or previous == remote.node_id) return error.LeaderUnavailable;
-                if (first == null) first = remote.node_id;
-                previous = remote.node_id;
-                var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
-                _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
-                return antfly.public_api.distributed_txn.fetchStatementParticipant(&client, remote.base_uri, group, self.table, id, peer, self.deadline, self.cancellation) catch |err| {
+                if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+                const node = if (i == 0) blk: {
+                    const hint = preferred orelse continue;
+                    if (std.mem.indexOfScalar(u64, candidates, hint) == null) continue;
+                    break :blk hint;
+                } else candidates[i - 1];
+                if (node == local_node or (i != 0 and preferred == node)) continue;
+                const url = peers.forwarding_nodes.get(node) orelse continue;
+                if (url.len == 0) continue;
+                const value = rpc.fetch(url, self.table, peer, id, self.deadline, self.cancellation) catch |err| {
+                    try self.cancellation.check();
+                    if (err == error.ReadUnavailable) {
+                        busy = true;
+                        continue;
+                    }
                     if (err == error.GroupLeaderUnavailable or err == error.NotLeader or isRetryableControlPlaneTransportError(err)) continue;
                     return err;
                 };
+                try self.cancellation.check();
+                if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+                return value;
             }
-            return error.Timeout;
+            return if (busy) error.ReadUnavailable else error.LeaderUnavailable;
         }
     };
 
@@ -22899,8 +22947,8 @@ pub const DataServer = struct {
             .vtable = &.{
                 .local_node_id = dataReadRouterLocalNodeId,
                 .local_status = dataReadRouterLocalStatus,
-                .group_leader_node_id = dataReadRouterGroupLeaderNodeId,
-                .node_status = dataReadRouterNodeStatus,
+                .lookup_group_leader = dataReadRouterGroupLeaderNodeId,
+                .lookup_node_status = dataReadRouterNodeStatus,
                 .node_base_uri = dataReadRouterNodeBaseUri,
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
@@ -25531,7 +25579,7 @@ pub const DataServer = struct {
             defer peers.release();
             return peers.readingNodes(alloc, group_id);
         }
-        var snapshot = try self.read_source.catalog.adminSnapshot();
+        var snapshot = try antfly.public_api.table_router.routingSnapshot(self.read_source.catalog, budget);
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         var nodes: std.ArrayListUnmanaged(u64) = .empty;
         errdefer nodes.deinit(alloc);
@@ -25559,7 +25607,7 @@ pub const DataServer = struct {
         return raft.host.http_host.host.status(group_id);
     }
 
-    fn dataReadRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+    fn dataReadRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.mountedReadCoordinator(group_id)) |node| return node;
         const raft = self.data_raft orelse return null;
@@ -25572,11 +25620,11 @@ pub const DataServer = struct {
             return raft.host.http_host.host.leaderId(group_id);
 
         if (self.remote_metadata) |metadata| {
-            const peers = metadata.acquireControlReadGeneration(.{}) catch return null;
+            const peers = try metadata.acquireControlReadGeneration(budget);
             defer peers.release();
             return (peers.groups.get(group_id) orelse return null).leader;
         }
-        var snapshot = self.read_source.catalog.adminSnapshot() catch return null;
+        var snapshot = try antfly.public_api.table_router.routingSnapshot(self.read_source.catalog, budget);
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         const status = findMergedSnapshotGroupStatus(snapshot.merged_group_statuses, group_id) orelse return null;
         if (!status.leader_known or status.leader_store_id == 0) return null;
@@ -25585,16 +25633,16 @@ pub const DataServer = struct {
         return store.node_id;
     }
 
-    fn dataReadRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) antfly.raft.host.HostedReplicaStatus {
+    fn dataReadRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: antfly.public_api.table_router.RouteBudget) !antfly.raft.host.HostedReplicaStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (node_id == dataReadRouterLocalNodeId(ptr)) return dataReadRouterLocalStatus(ptr, group_id);
         if (self.remote_metadata) |metadata| {
-            const peers = metadata.acquireControlReadGeneration(.{}) catch return .absent;
+            const peers = try metadata.acquireControlReadGeneration(budget);
             defer peers.release();
             return if (peers.readable(group_id, node_id) and peers.nodes.contains(node_id)) .active else .absent;
         }
         var router = @import("../api/table_router.zig").CatalogBackedGroupRouter.init(self.read_source.catalog, dataReadRouterLocalNodeId(ptr));
-        return router.router().nodeStatus(node_id, group_id) orelse .absent;
+        return (try router.router().withBudget(budget).nodeStatusChecked(node_id, group_id)) orelse .absent;
     }
 
     fn dataReadRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
@@ -25620,7 +25668,7 @@ pub const DataServer = struct {
             if (!peers.readable(group_id, node_id)) return null;
             return peers.nodeUri(alloc, node_id);
         }
-        var snapshot = try self.read_source.catalog.adminSnapshot();
+        var snapshot = try antfly.public_api.table_router.routingSnapshot(self.read_source.catalog, budget);
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         var readable_placement = false;
         for (snapshot.placement_intents) |intent| {
@@ -31448,26 +31496,21 @@ pub const DataServer = struct {
         deadline_ns: u64,
     ) !antfly.db.types.TxnStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
-            .mounted => |mounted| {
-                const remaining_ns = deadline_ns -| platform_time.monotonicNs();
-                if (remaining_ns == 0) return error.Timeout;
-                const timeout_ms: u32 = @intCast(@min(std.math.maxInt(u32), @max(1, remaining_ns / std.time.ns_per_ms)));
-                try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "", .{ .timeout_ms = timeout_ms });
-                if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-                const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
-                return (try apply_sm.write_source.source().txnStatusGroupLocal(alloc, group_id, table_name, txn_id)) orelse error.UnknownGroup;
-            },
-            .unavailable => return error.ReadUnavailable,
-            .raft => {},
+        const apply_sm = ready: {
+            if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+                .mounted => |mounted| {
+                    const remaining_ns = deadline_ns -| platform_time.monotonicNs();
+                    if (remaining_ns == 0) return error.Timeout;
+                    const timeout_ms: u32 = @intCast(@min(std.math.maxInt(u32), @max(1, remaining_ns / std.time.ns_per_ms)));
+                    try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "", .{ .timeout_ms = timeout_ms });
+                    break :ready self.data_raft_apply orelse return error.UnsupportedOperation;
+                },
+                .unavailable => return error.ReadUnavailable,
+                .raft => {},
+            };
+            break :ready try self.readTransactionBarrier(group_id, deadline_ns);
         };
-        const apply_sm = try self.readTransactionBarrier(group_id, deadline_ns);
-        return (try apply_sm.write_source.source().txnStatusGroupLocal(
-            alloc,
-            group_id,
-            table_name,
-            txn_id,
-        )) orelse error.UnknownGroup;
+        return (try apply_sm.write_source.txnStatusGroupLocalUntil(alloc, group_id, table_name, txn_id, deadline_ns)) orelse error.UnknownGroup;
     }
 
     fn readTransactionBarrier(self: *DataServer, group_id: u64, deadline_ns: u64) !*RaftTableApplyStateMachine {
@@ -75649,6 +75692,79 @@ fn consumerTests() type {
             try std.testing.expectError(error.UnorderedProjection, machine.stateMachine().applyReady(91, null, &entries, &.{}));
         }
 
+        test "statement participant protocol preflight skips busy voters inside one fenced observation" {
+            const a = std.testing.allocator;
+            const Fence = antfly.metadata_api.CatalogRouteFence;
+            const Probe = @import("statement_entry.zig").ParticipantProbe;
+            const Reader = struct {
+                calls: usize = 0,
+                visited: [3]u8 = @splat(0),
+                mode: enum { success, busy, conflict, lost } = .success,
+                expected: Fence,
+                until: u64,
+
+                fn fetch(self: *@This(), url: []const u8, table: []const u8, peer: Fence, id: [16]u8, deadline: u64, _: antfly.db.types.CancellationToken) !Probe {
+                    try std.testing.expectEqualStrings("docs", table);
+                    try std.testing.expectEqualDeep(self.expected, peer);
+                    try std.testing.expectEqual(@as([16]u8, @splat(7)), id);
+                    try std.testing.expectEqual(self.until, deadline);
+                    try std.testing.expect(self.calls < self.visited.len);
+                    self.visited[self.calls] = url[0];
+                    self.calls += 1;
+                    if (self.mode == .lost) return error.NotLeader;
+                    if (self.mode == .conflict) return error.TopologyChanged;
+                    if (self.mode == .busy or url[0] != 'c') return error.ReadUnavailable;
+                    return .{ .phase = .prepared, .ordinal = 1, .count = 2 };
+                }
+            };
+            var roster: ControlReadGeneration = .{ .alloc = a };
+            defer roster.groups.deinit(a);
+            defer roster.forwarding_nodes.deinit(a);
+            var names = [_]u8{ 'a', 'b', 'c' };
+            for (0..names.len) |i| try roster.forwarding_nodes.put(a, i + 1, names[i..][0..1]);
+            var voters: std.ArrayListUnmanaged(u64) = .empty;
+            defer voters.deinit(a);
+            try voters.appendSlice(a, &.{ 1, 2, 3, 4 });
+            try roster.groups.put(a, 6, .{ .forward_candidates = voters, .forward_leader = 2 });
+            const inc: [32]u8 = @splat('a');
+            const Timeline = @typeInfo(@FieldType(Fence, "statement_timeline")).optional.child;
+            const fence = Fence{
+                .metadata_group_id = 1,
+                .metadata_incarnation = inc,
+                .catalog_revision = 2,
+                .table_id = 3,
+                .topology_epoch = 4,
+                .statement_timeline = try Timeline.derive(inc, 3, 1),
+                .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
+            };
+            const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+            var peers = DataServer.StatementPeers{ .server = undefined, .alloc = a, .table = "docs", .fence = fence, .deadline = deadline };
+            var reader = Reader{ .expected = fence, .until = deadline };
+            const result = try peers.readVoters(&roster, 4, null, fence, @splat(7), &reader);
+            try std.testing.expect(result.phase == .prepared);
+            try std.testing.expectEqualStrings("bac", &reader.visited);
+            reader.calls = 0;
+            reader.mode = .busy;
+            try std.testing.expectError(error.ReadUnavailable, peers.readVoters(&roster, 1, 3, fence, @splat(7), &reader));
+            try std.testing.expectEqualStrings("cb", reader.visited[0..reader.calls]);
+            reader.calls = 0;
+            reader.mode = .lost;
+            try std.testing.expectError(error.LeaderUnavailable, peers.readVoters(&roster, 4, 2, fence, @splat(7), &reader));
+            try std.testing.expectEqual(3, reader.calls);
+            reader.calls = 0;
+            reader.mode = .conflict;
+            try std.testing.expectError(error.TopologyChanged, peers.readVoters(&roster, 4, 1, fence, @splat(7), &reader));
+            try std.testing.expectEqual(1, reader.calls);
+            reader.calls = 0;
+            var stop = std.atomic.Value(bool).init(true);
+            peers.cancellation = .fromAtomic(&stop);
+            try std.testing.expectError(error.Canceled, peers.readVoters(&roster, 4, null, fence, @splat(7), &reader));
+            stop.store(false, .release);
+            peers.deadline = 0;
+            try std.testing.expectError(error.Timeout, peers.readVoters(&roster, 4, null, fence, @splat(7), &reader));
+            try std.testing.expectEqual(0, reader.calls);
+        }
+
         test "statement decision protocol preflight reuses votes only across same-owner progress" {
             const T = @import("antfly_local_sources").storage_statement_read_fence.timeline.Time;
             var original: DataServer.StatementWrite = .{
@@ -79796,7 +79912,7 @@ fn consumerTests() type {
                 defer _ = shards.groups.remove(78);
                 try std.testing.expectEqual(antfly.raft.host.HostedReplicaStatus.absent, DataServer.dataReadRouterLocalStatus(&server, 78));
                 shards.publish(78, replica, null);
-                try std.testing.expectEqual(@as(?u64, 1), DataServer.dataReadRouterGroupLeaderNodeId(&server, 78));
+                try std.testing.expectEqual(@as(?u64, 1), try DataServer.dataReadRouterGroupLeaderNodeId(&server, 78, .{}));
                 try std.testing.expectEqual(@as(?u64, 1), pinned.router().groupLeaderNodeId(78));
                 var router = pinned.router();
                 var vtable = router.vtable.*;

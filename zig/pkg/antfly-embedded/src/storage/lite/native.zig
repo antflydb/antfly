@@ -14049,6 +14049,10 @@ pub const NativeFile = struct {
         self.reader_fence = fence;
     }
 
+    pub fn advanceReaderFence(self: *NativeFile, sequence: u64) void {
+        if (self.reader_fence) |fence| self.reader_coordinator.?.advanceGeneration(fence, sequence);
+    }
+
     pub fn releaseReaderFence(self: *NativeFile) void {
         if (self.reader_fence) |fence| self.reader_coordinator.?.unregister(fence);
         self.reader_fence = null;

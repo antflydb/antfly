@@ -8041,8 +8041,8 @@ pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
 
 /// A range can be eliminated from the document predicate only when every output
 /// uses that exact range and both boundaries are complete materialized buckets.
-/// A complete histogram partitions every matching timestamp once.
-/// Only this shape can derive an exact hit total from the reduced cells.
+/// Only a root histogram can supply the hit total directly. Grouped-only
+/// reductions prove the same predicate on an independent count layout.
 pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
     if (req.limit != 0 or req.offset != 0 or !canConsiderAlgebraicAggregations(req) or req.aggregations_json.len == 0) return null;
     // Buckets describe the complete owner range. Even a fully proved time
@@ -8052,14 +8052,16 @@ pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.Sear
     const requests = try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_contract.freeAggregationRequests(a, requests);
     if (requests.len == 0) return null;
-    for (requests) |h| {
-        if (!std.mem.eql(u8, h.type, "date_histogram") or h.min_doc_count > 1 or h.size != 0 or h.from != 0 or
+    for (requests) |request| {
+        const h = db_mod.aggregations.temporalHistogram(request) orelse return null;
+        if (h.min_doc_count > 1 or h.size != 0 or h.from != 0 or
             h.algebraic_join != null or h.aggregations.len != 0) return null;
     }
     // An unfiltered histogram can omit documents without timestamps.
     // An empty plan requires independent pinned primary counts on every owner.
     if (req.query == .match_all and req.filter_text == null and req.filter_query_json.len == 0) {
-        for (requests) |h| if (h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or h.bucket_origin.len != 0) return null;
+        for (requests) |h| if (!std.mem.eql(u8, h.type, "date_histogram") or
+            h.date_bounds_start.len != 0 or h.date_bounds_end.len != 0 or h.bucket_origin.len != 0) return null;
         return &.{};
     }
     return temporalMaterializedConstraintsAlloc(a, req);
@@ -8073,11 +8075,8 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
     var field: []const u8 = "";
     var range: ?db_mod.algebraic.ir.TimeRange = null;
     for (requests) |request| {
-        const hist = if (std.mem.eql(u8, request.type, "date_histogram")) request else blk: {
-            if (!std.mem.eql(u8, request.type, "terms") or request.aggregations.len != 1) return null;
-            break :blk request.aggregations[0];
-        };
-        if (!std.mem.eql(u8, hist.type, "date_histogram") or hist.bucket_origin.len != 0) return null;
+        const hist = db_mod.aggregations.temporalHistogram(request) orelse return null;
+        if (hist.bucket_origin.len != 0) return null;
         const dt = @import("../datetime.zig");
         const source_range = try temporalSourceRangeAlloc(a, req, hist.field) orelse return null;
         const first = source_range.start_ns;
@@ -8282,6 +8281,9 @@ fn collectTemporalTextPredicate(a: std.mem.Allocator, query: db_mod.types.TextQu
 /// storage owner. Shards export complete algebraic states, never local top-N.
 pub const TemporalShard = struct {
     primary_total: ?u64 = null,
+    /// Number of primary rows satisfying a filtered, grouped-only statement.
+    /// Absent proof always requires an exact read on the same pinned readers.
+    matched_total: ?u64 = null,
     signature: []const u8,
     partials: [][]const db_mod.algebraic.distributed.Partial,
 };

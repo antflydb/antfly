@@ -15544,6 +15544,22 @@ pub const TransitionCommand = union(enum) {
     apply_extension_lifecycle: ExtensionLifecycleDelta,
     apply_extension_lifecycle_v2: ExtensionLifecycleDelta,
 
+    /// ASR1 reserves a table for activation. A catalog accepting that
+    /// obligation must be able to deliver the timeline even if no client
+    /// sends a second request. Ordinary updates to active tables are not
+    /// new reservations. CAS cannot change the requirement of an existing ID.
+    pub fn reservesStatementTimeline(self: TransitionCommand) bool {
+        switch (self) {
+            .apply_table_topology => |op| return op == .create and op.create.table.requires_statement_timeline,
+            .upsert_table => |table| return table.requires_statement_timeline and table.statement_timeline == null,
+            .apply_extension_lifecycle, .apply_extension_lifecycle_v2 => |delta| {
+                for (delta.upsert_tables) |table| if (table.requires_statement_timeline and table.statement_timeline == null) return true;
+            },
+            else => {},
+        }
+        return false;
+    }
+
     /// Classify the envelope identically during admission, catalog proposal
     /// and durable apply, even if a delayed step will be a semantic no-op.
     pub fn requiresMountedSplitDecoder(self: TransitionCommand, allocator: std.mem.Allocator) !bool {
@@ -17578,11 +17594,14 @@ fn checkStatementColdOpen(marked: bool) !void {
     const base = try reopened.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
     try std.testing.expectEqual(head.generation, base.generation);
     try std.testing.expectEqual(head.definition, base.definition);
-    try std.testing.expectEqual(statement_frontier.digest(first), base.predecessor.?);
-    for (base.ranges, rows) |range, row| {
-        try std.testing.expectEqual(row.revision, range.previous.?.revision);
-        try std.testing.expectEqual(row.domain, range.previous.?.domain);
-        try std.testing.expectEqual(row.identity, range.previous.?.identity);
+    // Check the archived bytes directly. A fresh route description
+    // must not inherit a coordinator's previous observation.
+    {
+        var archive = try statement_frontier.decode(a, recovered);
+        defer archive.deinit();
+        try std.testing.expectEqualDeep(head, archive.value);
+        try std.testing.expect(!@hasField(statement_frontier.Base, "predecessor"));
+        try std.testing.expect(!@hasField(statement_frontier.Base.Range, "previous"));
     }
     try std.testing.expectEqual(rows[0].shard, ranges[0].shard);
     try std.testing.expectEqual(rows[0].range, ranges[0].range);
@@ -17694,8 +17713,8 @@ fn checkStatementColdOpen(marked: bool) !void {
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     try std.testing.expectEqual(@as(?u64, 1), (try replica.statementProtocol(group, .{})).checkpoint);
     const reset = try replica.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementFrontier;
-    try std.testing.expect(reset.predecessor == null);
-    for (reset.ranges) |range| try std.testing.expect(range.previous == null);
+    try std.testing.expectEqual(head.definition, reset.definition);
+    for (reset.ranges, rows) |range, row| try std.testing.expectEqual(row.group, range.group);
     try replica.applyStandaloneCommand(group, .{ .publish_statement_frontier = first });
     try std.testing.expect(try replica.getStatementFrontier(a, group, 9) == null);
     {
@@ -43943,7 +43962,7 @@ pub const ApplyStore = struct {
         if (cutover) |cut| {
             if (prior_epoch.?.finish() != cut.split.prior_epoch or next_epoch.?.finish() != cut.split.next_epoch) return null;
         }
-        return .{ .generation = fence.generation, .definition = definition, .ranges = ranges, .predecessor = null };
+        return .{ .generation = fence.generation, .definition = definition, .ranges = ranges };
     }
 
     fn statementRouteMatches(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, head: statement_frontier.Head) !bool {
@@ -44019,23 +44038,10 @@ pub const ApplyStore = struct {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        var base = try self.statementRouteTxn(&txn, group, incarnation, table_id, ids, ranges, budget) orelse return null;
-        var buf: [192]u8 = undefined;
-        if (try stagingGet(&txn, try statementFrontierKey(&buf, group, table_id))) |bytes| {
-            const digest = statement_frontier.digest(bytes);
-            var prior = try statement_frontier.decode(self.alloc, bytes);
-            defer prior.deinit();
-            if (prior.value.table != table_id) return error.InvalidTableTransitionFence;
-            if (try self.statementRouteMatchesBudget(&txn, group, prior.value, budget)) {
-                if (prior.value.participants.len != ranges.len) return error.InvalidTableTransitionFence;
-                for (ranges, prior.value.participants) |*route, old| {
-                    try budget.checkpoint();
-                    if (route.group != old.group) return error.InvalidTableTransitionFence;
-                    route.previous = .{ .domain = old.domain, .revision = old.revision, .identity = old.identity };
-                }
-                base.predecessor = digest;
-            }
-        }
+        // Installation and split preparation depend only on the current
+        // owner cover. The retired command decoder remains available to
+        // replay metadata logs independently of this projection.
+        const base = try self.statementRouteTxn(&txn, group, incarnation, table_id, ids, ranges, budget) orelse return null;
         try budget.checkpoint();
         return base;
     }
@@ -61029,6 +61035,18 @@ pub const ApplyStore = struct {
             var init_buf: [192]u8 = undefined;
             const init_key = try statementInitializationKey(&init_buf, group_id, definition.table_id);
             if (previous == null) {
+                // Persist the decoder floor together with the first marker,
+                // before the worker can issue PREPARE. Replay of historical
+                // unbound projections must not invent a cluster incarnation.
+                var identity_buf: [192]u8 = undefined;
+                if (try stagingGet(txn, try metadataIncarnationKeyForGroup(&identity_buf, group_id))) |identity_bytes| {
+                    var current = try decodeMetadataIncarnationRecord(identity_bytes);
+                    if (!current.statement_timeline) {
+                        current.statement_frontier = true;
+                        current.statement_timeline = true;
+                        try writeMetadataIncarnationRecordTxn(txn, group_id, current);
+                    }
+                }
                 try txn.put(init_key, "1");
             } else if (previous.?.statement_timeline == null and definition.statement_timeline != null) {
                 try txn.delete(init_key);

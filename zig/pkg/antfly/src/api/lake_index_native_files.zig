@@ -540,20 +540,21 @@ pub const Reader = struct {
         };
         self.block_bytes = 0;
     }
+    // Pooled readers rebind context for every statement. Borrow its controls
+    // only during a synchronous lookup or joined block load, including when
+    // the candidate has no cache to carry a context to the artifact store.
+    fn readGuard(self: *Reader) artifacts.ReadCancellation {
+        return .{ .parent = self.cancellation, .context = self.context };
+    }
     fn loadBlock(self: *Reader, ref: artifacts.ChunkRef) !local.index.SegmentData {
+        const guard = self.readGuard();
         // Concurrent loaders never allocate through the native owner's arena.
         const a = std.heap.page_allocator;
         var mapped = if (self.cache) |cached| @import("lake_index_native_text.zig").CachedSegments{ .store = self.store, .cache = .{ .cache = cached.cache, .scope = cached.scope, .context = self.context } } else null;
-        return (if (mapped) |*loader| loader.loader().load(loader, a, ref, self.cancellation) else owned: {
-            const bytes = artifacts.readArtifact(a, self.store, ref, self.cancellation, null) catch |err| break :owned err;
+        return (if (mapped) |*loader| loader.loader().load(loader, a, ref, guard.token()) else owned: {
+            const bytes = artifacts.readArtifact(a, self.store, ref, guard.token(), null) catch |err| break :owned err;
             break :owned local.index.SegmentData.fromOwnedHeap(bytes);
-        }) catch |err| switch (err) {
-            // A declared file exists in the immutable generation. Missing
-            // backing chunks are unavailable derived artifacts, not missing
-            // logical files that an LSM open may initialize as an empty store.
-            error.FileNotFound, error.NotFound, error.ObjectNotFound => error.LakeIndexArtifactUnavailable,
-            else => err,
-        };
+        }) catch |err| self.immutableFailure(err);
     }
     fn awaitBlock(self: *Reader, block: *Block) !*Block {
         errdefer block.release();
@@ -651,7 +652,11 @@ pub const Reader = struct {
         try self.context.ensureActive();
         try self.cancellation.check();
     }
-    fn immutableFailure(err: anyerror) anyerror {
+    fn immutableFailure(self: *Reader, err: anyerror) anyerror {
+        // Restore precise deadline and lease failures after a transport
+        // reports a generic cancellation. A missing declared chunk cannot
+        // be treated as an absent logical file when opening an LSM reader.
+        self.check() catch |cause| return cause;
         return switch (err) {
             error.FileNotFound, error.NotFound, error.ObjectNotFound => error.LakeIndexArtifactUnavailable,
             else => err,
@@ -660,7 +665,9 @@ pub const Reader = struct {
     fn file(self: *Reader, path: []const u8) !File {
         try self.check();
         if (!std.mem.startsWith(u8, path, self.prefix) or path.len <= self.prefix.len or path[self.prefix.len] != '/') return error.FileNotFound;
-        const found = self.navigation.lookup(self.root, self.store, path[self.prefix.len + 1 ..], self.cancellation, self.cache) catch |err| return immutableFailure(err);
+        const guard = self.readGuard();
+        const found = self.navigation.lookup(self.root, self.store, path[self.prefix.len + 1 ..], guard.token(), self.cache) catch |err| return self.immutableFailure(err);
+        try guard.check();
         return found orelse error.FileNotFound;
     }
     fn readInto(raw: *anyopaque, path: []const u8, offset: u64, out: []u8) !void {
@@ -672,7 +679,8 @@ pub const Reader = struct {
         if (out.len == 0) return;
         const first: usize = @intCast(offset / chunk_bytes);
         const last: usize = @intCast((offset + out.len - 1) / chunk_bytes);
-        const refs = self.navigation.chunks(metadata.allocator(), self.root, self.store, entry, first, last - first + 1, self.cancellation, self.cache) catch |err| return immutableFailure(err);
+        const guard = self.readGuard();
+        const refs = self.navigation.chunks(metadata.allocator(), self.root, self.store, entry, first, last - first + 1, guard.token(), self.cache) catch |err| return self.immutableFailure(err);
         // Start at most two requested successor chunks, and join them before
         // returning so no task can outlive this request's reader/context.
         var tasks: [2]?local.sql_parallel_scheduler.Task(anyerror!void) = @splat(null);
@@ -758,7 +766,14 @@ pub const Reader = struct {
         if (!std.mem.startsWith(u8, path, self.prefix) or (path.len != self.prefix.len and path[self.prefix.len] != '/')) return error.FileNotFound;
         const relative = if (path.len == self.prefix.len) "" else path[self.prefix.len + 1 ..];
         if (relative.len != 0 and !validPath(relative)) return error.FileNotFound;
-        return native_directory.names(a, self.root, self.store, relative, dirs, self.cancellation, self.cache);
+        const guard = self.readGuard();
+        const names = native_directory.names(a, self.root, self.store, relative, dirs, guard.token(), self.cache) catch |err| {
+            try guard.check();
+            return err;
+        };
+        errdefer Storage.freeFileNames(a, names);
+        try guard.check();
+        return names;
     }
     const vtable: Storage.VTable = .{ .list_file_names_alloc = list, .list_directory_names_alloc = directories, .create_dir_path = create, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .sync_contents_absolute = syncContents, .write_file_absolute = write, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = erase, .now_ns = now, .root_identity_alloc = identity };
 };
@@ -766,6 +781,8 @@ pub const Reader = struct {
 /// Every writable native build owns disposable encrypted local storage.
 /// Only a seeded candidate can read from the immutable generation.
 pub fn candidateStorage(a: A, seed: ?Root, store: stores.ArtifactStore, path: []const u8, context: local.serverless_query_lake_read_context.Context, cancellation: Cancellation) !Storage.Lease {
+    try context.ensureActive();
+    try cancellation.check();
     if (seed) |root| {
         const overlay = try Overlay.create(a, root, store, path, context, cancellation);
         defer overlay.release();
@@ -1398,6 +1415,66 @@ test "external lake native chunk flights overlap distinct loads and share identi
     }
     try std.testing.expectEqual(@as(usize, 2), spy.loads.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), reader.block_bytes);
+}
+
+test "external lake native block transport observes statement cancellation and permits a fresh retry" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        expired: bool = false,
+        polled: bool = false,
+        fn canceled(raw: *const anyopaque) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(raw))).expired;
+        }
+        fn check(raw: *anyopaque) !void {
+            if (canceled(raw)) return error.DeadlineExceeded;
+        }
+        fn read(raw: *anyopaque, _: A, _: []const u8, _: usize, token: Cancellation) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.expired = true;
+            self.polled = token.isCancelled();
+            return error.Canceled;
+        }
+    };
+    var directory = try local.common_test_directory.TestDirectory.init("native-lake-context");
+    defer directory.cleanup();
+    var fs = try @import("../serverless/artifacts/fs_store.zig").FsStore.init(a, directory.path());
+    defer fs.deinit();
+    var backing = fs.artifactStore();
+    backing.upload_scope = try stores.UploadScope.forPublication(@splat(7), 1, std.testing.io);
+    var stored = try backing.put("a");
+    defer stored.deinit(a);
+    const ref: artifacts.ChunkRef = .{ .artifact_id = stored.artifact_id, .checksum = stored.checksum, .byte_len = 1 };
+    var table = backing.vtable.*;
+    table.get_bounded_alloc_with_cancellation = Probe.read;
+    try std.testing.expectError(error.DeadlineExceeded, candidateStorage(a, null, backing, "/candidate", .{ .deadline_ns = 0 }, .none));
+    for ([_]bool{ false, true }) |cached| {
+        var probe: Probe = .{};
+        var cache = local.serverless_query_lake_serving_cache.Cache.init(a);
+        defer cache.deinit();
+        var reader: Reader = .{
+            .root = .{ .domain = @splat(7), .files = &.{.{ .path = "run", .bytes = 1, .chunks = &.{ref} }} },
+            .prefix = "/native",
+            .store = .{ .allocator = a, .ptr = &probe, .vtable = &table },
+            .context = .{ .io = std.testing.io, .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.canceled } },
+            .cache = if (cached) .{ .cache = &cache, .scope = @splat(7), .context = .{} } else null,
+            .scratch = a,
+            .max_block_bytes = 1024,
+        };
+        defer reader.deinit();
+        var byte: [1]u8 = undefined;
+        try std.testing.expectError(error.Canceled, reader.storage().readFileRangeInto(a, "/native/run", 0, &byte));
+        try std.testing.expect(probe.polled);
+        try std.testing.expectEqual(@as(usize, 0), reader.block_bytes);
+        probe = .{};
+        reader.context = .{ .io = std.testing.io, .checkpoint = .{ .ptr = &probe, .check = Probe.check } };
+        try std.testing.expectError(error.DeadlineExceeded, reader.storage().readFileRangeInto(a, "/native/run", 0, &byte));
+        try std.testing.expect(!probe.polled);
+        try std.testing.expectEqual(@as(usize, 0), reader.block_bytes);
+        reader.context = .{ .io = std.testing.io };
+        reader.store = backing;
+        try reader.storage().readFileRangeInto(a, "/native/run", 0, &byte);
+        try std.testing.expectEqualStrings("a", &byte);
+    }
 }
 
 test "external lake chunk wait observes its own deadline" {

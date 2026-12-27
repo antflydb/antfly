@@ -16975,12 +16975,8 @@ const TemporalShape = struct {
 };
 
 fn temporalShape(request: SearchAggregationRequest) ?TemporalShape {
-    const histogram = if (std.mem.eql(u8, request.type, "date_histogram")) request else blk: {
-        if (!std.mem.eql(u8, request.type, "terms") or !request.exclude_null or request.aggregations.len != 1 or (request.fields.len == 0 and request.field.len == 0)) return null;
-        if (request.background_query != null or request.term_prefix.len != 0 or request.term_pattern.len != 0 or request.algebraic_join != null) return null;
-        break :blk request.aggregations[0];
-    };
-    if (!std.mem.eql(u8, histogram.type, "date_histogram") or histogram.algebraic_join != null or algebraicBucketName(histogram) == null) return null;
+    const histogram = contract.temporalHistogram(request) orelse return null;
+    if (histogram.algebraic_join != null or algebraicBucketName(histogram) == null) return null;
     for (histogram.aggregations) |child| if (!isAlgebraicFoldMetricType(child.type)) return null;
     return .{ .request = request, .histogram = histogram };
 }
@@ -17051,6 +17047,15 @@ const TemporalPlan = struct {
 };
 
 fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, request: SearchAggregationRequest, constraints: []const FixedConstraint) !?TemporalPlan {
+    // A valid equality predicate need not be expressible in the materialized
+    // field's scalar domain. Let the pinned scan evaluate it in that case.
+    return compileTemporalPlanAlloc(a, index, request, constraints) catch |err| switch (err) {
+        error.IncompatibleTemporalPredicate => null,
+        else => return err,
+    };
+}
+
+fn compileTemporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, request: SearchAggregationRequest, constraints: []const FixedConstraint) !?TemporalPlan {
     const shape = temporalShape(request) orelse return null;
     const time = index.fieldConfig(shape.histogram.field, .time) orelse return null;
     var fixed = std.ArrayList(FixedConstraint).empty;
@@ -17077,7 +17082,10 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
                 a.free(parts);
             };
             const value = if (std.mem.startsWith(u8, constraint.field, "/")) blk: {
-                decoded = algebraic_mod.token.decodeTupleAlloc(a, constraint.value) catch return null;
+                decoded = algebraic_mod.token.decodeTupleAlloc(a, constraint.value) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return null,
+                };
                 const parts = decoded.?;
                 if (parts.len != 2) return null;
                 const kind = algebraic_mod.value.kindFromFieldType(group.type);
@@ -17109,8 +17117,9 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
         .aggregation_name = shape.histogram.name,
         .time_field = time.name,
         .time_bucket = algebraicBucketName(shape.histogram),
-        .bucket_fields = request.fields,
+        .bucket_fields = if (shape.groupCount() > 0) request.fields else &.{},
         .bucket_field = if (shape.groupCount() > 0 and request.fields.len == 0) request.field else null,
+        .require_group_coverage = true,
         .constraints = fixed.items,
         .child_metrics = metrics,
     });
@@ -17126,24 +17135,6 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
             return null;
         }
     }
-    // A materialization omits documents missing one of its group fields. An
-    // extra dimension may be reduced only when the source predicate proves its
-    // presence; a schema mapping alone is not a required-field coverage proof.
-    for (count.materialization.group_by) |materialized_field| {
-        var covered = false;
-        for (0..shape.groupCount()) |i| if (std.mem.eql(u8, materialized_field, index.fieldConfig(shape.groupField(i), .group).?.name)) {
-            covered = true;
-            break;
-        };
-        for (fixed.items) |constraint| if (std.mem.eql(u8, materialized_field, constraint.field)) {
-            covered = true;
-            break;
-        };
-        if (!covered) {
-            plan.deinit(a);
-            return null;
-        }
-    }
     // Compile dimension predicates once, rather than canonicalizing tokens and
     // allocating for every maintained row during export and final folding.
     const predicates = try a.alloc(TemporalPredicateToken, fixed.items.len);
@@ -17155,7 +17146,10 @@ fn temporalPlanAlloc(a: Allocator, index: *const algebraic_mod.index.Index, requ
     for (fixed.items, 0..) |constraint, i| {
         predicates[i] = .{
             .position = fieldPosition(count.materialization.group_by, constraint.field).?,
-            .token = try index.constraintTokenAlloc(a, constraint.field, constraint.value),
+            .token = index.constraintTokenAlloc(a, constraint.field, constraint.value) catch |err| switch (err) {
+                error.InvalidCharacter, error.Overflow, error.InvalidScalarToken => return error.IncompatibleTemporalPredicate,
+                else => return err,
+            },
         };
         initialized += 1;
     }
@@ -17188,12 +17182,12 @@ const TemporalGroup = struct {
     }
 };
 
-fn temporalSortKeyAlloc(a: Allocator, key_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, key_json, .{});
-    defer parsed.deinit();
-    // Scalar terms rank by their public text, while composite terms rank by
-    // their canonical JSON tuple. Escaping must not change scalar tie order.
-    return a.dupe(u8, if (parsed.value == .string) parsed.value.string else key_json);
+fn temporalTermKeyAlloc(a: Allocator, index: *const algebraic_mod.index.Index, encoded: []const u8) ![]const u8 {
+    const scalar = try algebraic_mod.value.parseScalarAlloc(a, encoded);
+    if (scalar.kind == .string or scalar.kind == .datetime) return scalar.canonical;
+    defer algebraic_mod.value.deinitScalar(a, scalar);
+    // Numeric and boolean tokens already render as unquoted term text.
+    return try index.scalarTokenJsonAlloc(a, encoded);
 }
 
 const TemporalAxis = struct {
@@ -17267,11 +17261,14 @@ fn foldTemporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, pl
         const decoded = axis.group;
         const projected = try tmp.alloc([]const u8, shape.groupCount());
         for (projected, 0..) |*value, i| value.* = decoded[fieldPosition(count_plan.materialization.group_by, index.fieldConfig(shape.groupField(i), .group).?.name).?];
-        const group_key = try algebraic_mod.token.canonicalTupleAlloc(tmp, projected);
+        // Single-field terms group by public text, even when two physical
+        // types spell the same term. Composite keys retain their JSON types.
+        const scalar = projected.len == 1;
+        const group_key = if (scalar) try temporalTermKeyAlloc(tmp, index, projected[0]) else try algebraic_mod.token.canonicalTupleAlloc(tmp, projected);
         const group_index = by_group.get(group_key) orelse blk: {
-            const key_json = if (projected.len == 1) try index.scalarTokenJsonAlloc(a, projected[0]) else try compositeTermsKeyJsonAlloc(a, index, group_key);
+            const key_json = if (scalar) try std.json.Stringify.valueAlloc(a, group_key, .{}) else try compositeTermsKeyJsonAlloc(a, index, group_key);
             errdefer a.free(key_json);
-            const sort_key = try temporalSortKeyAlloc(a, key_json);
+            const sort_key = try a.dupe(u8, if (scalar) group_key else key_json);
             errdefer a.free(sort_key);
             const owned_key = try a.dupe(u8, group_key);
             errdefer a.free(owned_key);
@@ -17482,6 +17479,28 @@ test "time series signed origins and request wide gap budget" {
     try std.testing.expectError(error.InvalidAggregation, computeSearchAggregations(a, &.{invalid}, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, .{}));
     var budget = contract.HistogramOutputBudget{ .remaining_cells = 6 };
     try std.testing.expectError(error.QueryCandidateBudgetExceeded, computeSearchAggregations(a, &.{ request, request }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, .{ .histogram_output_budget = &budget }));
+}
+
+test "statement repair proves input coverage before choosing a named or ambiguous time layout" {
+    const a = std.testing.allocator;
+    const config =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"region","path":"region","type":"string"}],"time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"materializations":[{"name":"by_region","op":"count","time":"ts","group_by":["region"],"bucket":"hour"},{"name":"rows","op":"count","time":"ts","bucket":"hour"}]}
+    ;
+    var index = try algebraic_mod.index.Index.open(a, "hours", config);
+    defer index.close();
+    // A histogram's user-visible label cannot make it safe to omit records
+    // which have a timestamp but no region.
+    for ([_][]const u8{ "by_region", "alias", "rows" }) |name| {
+        const request: SearchAggregationRequest = .{ .name = name, .type = "date_histogram", .field = "ts", .calendar_interval = "hour", .min_doc_count = 1 };
+        const all = (try temporalMaterializationsAlloc(a, &index, request, &.{})) orelse return error.MissingTemporalPlan;
+        defer freeAlgebraicDistributedMaterializations(a, all);
+        try std.testing.expectEqual(1, all.len);
+        try std.testing.expectEqualStrings("rows", all[0]);
+        const west = (try temporalMaterializationsAlloc(a, &index, request, &.{.{ .field = "region", .value = "west" }})) orelse return error.MissingTemporalPlan;
+        defer freeAlgebraicDistributedMaterializations(a, west);
+        try std.testing.expectEqual(1, west.len);
+        try std.testing.expectEqualStrings("by_region", west[0]);
+    }
 }
 
 test "time series grouped materializations merge globally and reduce extra dimensions" {
@@ -17992,6 +18011,222 @@ test "time series pinned pending changes correct hourly partials without observi
         .statement_txn = &txn,
         .temporal_changes = &.{.{ .key = "unknown", .document = null }},
     })) == null);
+}
+
+test "time series pinned pending grouped hourly counts match exact rows across region changes and replay" {
+    const a = std.testing.allocator;
+    var keys = std.heap.ArenaAllocator.init(a);
+    defer keys.deinit();
+    const tmp = keys.allocator();
+    const primary = @import("../internal_keys.zig").documentKeyAlloc;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"region","path":"region","type":"string"},{"name":"device","path":"device","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["region","device"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const a12 = "{\"region\":\"west\",\"device\":\"a\",\"ts\":\"2026-11-06T12:01:00Z\"}";
+    const a13 = "{\"region\":\"west\",\"device\":\"a\",\"ts\":\"2026-11-06T13:02:00Z\"}";
+    const b12 = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T12:03:00Z\"}";
+    const b13 = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T13:04:00Z\"}";
+    const east = "{\"region\":\"east\",\"device\":\"a\",\"ts\":\"2026-11-06T12:05:00Z\"}";
+    const base = [_]derived_types.DerivedDocument{
+        .{ .key = "keep", .cleaned_value = a12 },
+        .{ .key = "move", .cleaned_value = a12 },
+        .{ .key = "drop", .cleaned_value = a13 },
+        .{ .key = "enter", .cleaned_value = east },
+        .{ .key = "leave", .cleaned_value = a13 },
+        .{ .key = "end", .cleaned_value = east },
+    };
+    for (base) |doc| try store.put(try primary(tmp, doc.key), doc.cleaned_value.?);
+    try index.applyBatch(&store, .{ .documents = &base });
+    const pending = [_]derived_types.DerivedDocument{
+        .{ .key = "move", .cleaned_value = b13 },
+        .{ .key = "enter", .cleaned_value = b13 },
+        .{ .key = "leave", .cleaned_value = east },
+        .{ .key = "end", .cleaned_value = "{\"region\":\"west\",\"device\":\"b\",\"ts\":\"2026-11-06T14:00:00Z\"}" },
+        .{ .key = "insert", .cleaned_value = b12 },
+    };
+    for (pending) |doc| try store.put(try primary(tmp, doc.key), doc.cleaned_value.?);
+    try store.delete(try primary(tmp, "drop"));
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+
+    // Replay replaces the old facts. A later write also moves the only
+    // remaining row for device a, so a fresh read would lose that group.
+    try index.applyBatch(&store, .{ .documents = &pending, .deleted_keys = &.{"drop"} });
+    try store.put(try primary(tmp, "keep"), b13);
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "keep", .cleaned_value = b13 }} });
+    const request: SearchAggregationRequest = .{ .name = "devices", .type = "terms", .field = "device", .exclude_null = true, .aggregations = &.{
+        .{ .name = "hours", .type = "date_histogram", .field = "ts", .fixed_interval = "1h", .min_doc_count = 1 },
+    } };
+    const dt = @import("../../datetime.zig");
+    const constraints = [_]FixedConstraint{
+        .{ .field = "region", .value = "west" },
+        .{ .field = "ts", .value = "", .time_range = .{
+            .start_ns = dt.parseRfc3339ToSignedNs("2026-11-06T12:00:00Z").?,
+            .end_ns = dt.parseRfc3339ToSignedNs("2026-11-06T14:00:00Z").?,
+        } },
+    };
+    var current = (try computeTemporalMaterializedAggregation(a, &index, &store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+    defer current.deinit(a);
+    try std.testing.expectEqual(1, current.buckets.len);
+    try std.testing.expectEqualStrings("\"b\"", current.buckets[0].key_json);
+    try std.testing.expectEqual(4, current.buckets[0].count);
+
+    try std.testing.expectError(error.NotFound, txn.get(try primary(tmp, "drop")));
+    var changes: [pending.len + 1]algebraic_mod.index.TemporalChange = undefined;
+    changes[0] = .{ .key = "drop", .document = null };
+    for (pending, changes[1..]) |doc, *change| change.* = .{
+        .key = doc.key,
+        .document = try txn.get(try primary(tmp, doc.key)),
+        .allow_missing_base = std.mem.eql(u8, doc.key, "insert"),
+    };
+    const ctx = Context{ .statement_txn = &txn, .temporal_changes = &changes };
+    const partials = (try temporalPartialsAlloc(a, &index, &store, request, &constraints, ctx)) orelse return error.MissingTemporalResult;
+    defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+    try std.testing.expectEqual(3, partials.len);
+    var merged = try algebraic_mod.distributed.mergePartialsAlloc(a, partials);
+    defer merged.deinit(a);
+    var result = (try temporalAggregationFromDistributedPartialsAlloc(a, &index, request, &constraints, merged, ctx)) orelse return error.MissingTemporalResult;
+    defer result.deinit(a);
+
+    // Reduce the four matching primary rows independently of the index.
+    const ids = [_][]const u8{ "keep", "move", "enter", "insert" };
+    var hits: [ids.len]types.SearchHit = undefined;
+    for (ids, &hits) |id, *hit| hit.* = .{ .id = @constCast(id), .stored_data = @constCast(try txn.get(try primary(tmp, id))) };
+    var exact = try computeTermsAggregation(a, request, &hits, .{});
+    defer exact.deinit(a);
+    for ([_]SearchAggregationResult{ exact, result }) |got| {
+        try std.testing.expectEqual(2, got.buckets.len);
+        try std.testing.expectEqualStrings("\"b\"", got.buckets[0].key_json);
+        try std.testing.expectEqual(3, got.buckets[0].count);
+        const b_hours = got.buckets[0].aggregations[0].buckets;
+        try std.testing.expectEqual(2, b_hours.len);
+        try std.testing.expectEqualStrings("\"2026-11-06T12:00:00Z\"", b_hours[0].key_json);
+        try std.testing.expectEqual(1, b_hours[0].count);
+        try std.testing.expectEqualStrings("\"2026-11-06T13:00:00Z\"", b_hours[1].key_json);
+        try std.testing.expectEqual(2, b_hours[1].count);
+        try std.testing.expectEqualStrings("\"a\"", got.buckets[1].key_json);
+        try std.testing.expectEqual(1, got.buckets[1].count);
+        const a_hours = got.buckets[1].aggregations[0].buckets;
+        try std.testing.expectEqual(1, a_hours.len);
+        try std.testing.expectEqualStrings("\"2026-11-06T12:00:00Z\"", a_hours[0].key_json);
+        try std.testing.expectEqual(1, a_hours[0].count);
+    }
+
+    // A fact published after the pin cannot prove absence at the base.
+    for (&changes) |*change| change.allow_missing_base = false;
+    try std.testing.expect((try temporalPartialsAlloc(a, &index, &store, request, &constraints, ctx)) == null);
+}
+
+test "time series pinned pending replacements rank scalar terms by text and preserve typed composite keys" {
+    const a = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try algebraic_mod.index.Index.open(a, "series",
+        \\{"version":1,"table":"readings",
+        \\ "group_fields":[{"name":"active","path":"active","type":"boolean"},{"name":"tier","path":"tier","type":"integer"},{"name":"device","path":"device","type":"string"}],
+        \\ "time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],
+        \\ "materializations":[{"name":"rows","op":"count","group_by":["active","device","tier"],"time":"ts","bucket":"hour"}]}
+    );
+    defer index.close();
+    const at = "{\"ts\":\"2026-11-06T12:01:00Z\",";
+    const prefix = at ++ "\"active\":true,\"tier\":-3,\"device\":";
+    const text = prefix ++ "\"-2\"}";
+    const numeric = prefix ++ "-2}";
+    const newline = prefix ++ "\"\\n\"}";
+    const bang = prefix ++ "\"!\"}";
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "text", .cleaned_value = text },
+        .{ .key = "move", .cleaned_value = prefix ++ "\"old\"}" },
+        .{ .key = "newline", .cleaned_value = newline },
+        .{ .key = "bang", .cleaned_value = bang },
+        .{ .key = "other", .cleaned_value = at ++ "\"active\":true,\"tier\":3,\"device\":\"!\"}" },
+        .{ .key = "off", .cleaned_value = at ++ "\"active\":false,\"tier\":-3,\"device\":\"!\"}" },
+    } });
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    try index.applyBatch(&store, .{ .documents = &.{.{ .key = "move", .cleaned_value = numeric }} });
+    const tier = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "number", "-3" });
+    defer a.free(tier);
+    const active = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "bool", "true" });
+    defer a.free(active);
+    const dt = @import("../../datetime.zig");
+    const constraints = [_]FixedConstraint{
+        .{ .field = "/tier", .value = tier },
+        .{ .field = "/active", .value = active },
+        .{ .field = "ts", .value = "", .time_range = .{
+            .start_ns = dt.parseRfc3339ToSignedNs("2026-11-06T12:00:00Z").?,
+            .end_ns = dt.parseRfc3339ToSignedNs("2026-11-06T13:00:00Z").?,
+        } },
+    };
+    const hits = [_]types.SearchHit{
+        .{ .id = @constCast("text"), .stored_data = @constCast(text) },
+        .{ .id = @constCast("move"), .stored_data = @constCast(numeric) },
+        .{ .id = @constCast("newline"), .stored_data = @constCast(newline) },
+        .{ .id = @constCast("bang"), .stored_data = @constCast(bang) },
+    };
+    for ([_]bool{ false, true }) |composite| {
+        const request = SearchAggregationRequest{
+            .name = "devices",
+            .type = "terms",
+            .field = "device",
+            .fields = if (composite) &.{ "device", "active" } else &.{},
+            .size = if (composite) 4 else 2,
+            .exclude_null = true,
+            .aggregations = &.{.{ .name = "hours", .type = "date_histogram", .field = "ts", .fixed_interval = "1h", .min_doc_count = 1 }},
+        };
+        // Compile the boolean first so refusing an out-of-domain integer
+        // also exercises cleanup of a partially prepared predicate list.
+        for ([_][]const u8{ "-2.5", "9223372036854775808" }) |number| {
+            const encoded = try algebraic_mod.token.canonicalTupleAlloc(a, &.{ "number", number });
+            defer a.free(encoded);
+            const unsupported = [_]FixedConstraint{ constraints[1], .{ .field = "/tier", .value = encoded }, constraints[2] };
+            try std.testing.expect(try temporalMaterializationsAlloc(a, &index, request, &unsupported) == null);
+        }
+        var exact = try computeTermsAggregation(a, request, &hits, .{});
+        defer exact.deinit(a);
+        if (composite) {
+            try std.testing.expectEqual(4, exact.buckets.len);
+        } else {
+            // The numeric replacement joins "-2" before ranking. A raw
+            // newline sorts before ! even though its JSON escape sorts later.
+            try std.testing.expectEqual(2, exact.buckets.len);
+            try std.testing.expectEqualStrings("\"-2\"", exact.buckets[0].key_json);
+            try std.testing.expectEqual(2, exact.buckets[0].count);
+            try std.testing.expectEqualStrings("\"\\n\"", exact.buckets[1].key_json);
+        }
+        const partials = (try temporalPartialsAlloc(a, &index, &store, request, &constraints, .{
+            .statement_txn = &txn,
+            .temporal_changes = &.{.{ .key = "move", .document = numeric }},
+        })) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(partials));
+        try std.testing.expectEqual(4, partials.len);
+        var merged = try algebraic_mod.distributed.mergePartialsAlloc(a, partials);
+        defer merged.deinit(a);
+        var corrected = (try temporalAggregationFromDistributedPartialsAlloc(a, &index, request, &constraints, merged, .{})) orelse return error.MissingTemporalResult;
+        defer corrected.deinit(a);
+        var replayed = (try computeTemporalMaterializedAggregation(a, &index, &store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+        defer replayed.deinit(a);
+        for ([_]SearchAggregationResult{ corrected, replayed }) |result| {
+            try std.testing.expectEqual(exact.buckets.len, result.buckets.len);
+            for (exact.buckets, result.buckets) |want, got| {
+                try std.testing.expectEqualStrings(want.key_json, got.key_json);
+                try std.testing.expectEqual(want.count, got.count);
+                const hours = got.aggregations[0].buckets;
+                try std.testing.expectEqual(1, hours.len);
+                try std.testing.expectEqual(want.count, hours[0].count);
+            }
+        }
+    }
 }
 
 test "time series projected numeric metrics preserve exact row order on partial projection fallback" {

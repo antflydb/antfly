@@ -179,10 +179,6 @@ var obsolete_path_refs = ObsoletePathRefRegistry{};
 // backend-wide reader-free instant.
 const RunSnapshotRefRegistry = struct {
     const Manager = resource_manager_mod.ResourceManager;
-    const References = struct {
-        pins: u64 = 0,
-        forget_pending: bool = false,
-    };
     // The path allocation is stable until its last pin drops. Several
     // directory payloads (moves, rebuilds) can pin the same physical SST.
     // Independent backend owners and exported checkpoints can outlive the
@@ -201,7 +197,7 @@ const RunSnapshotRefRegistry = struct {
     };
 
     mutex: std.atomic.Mutex = .unlocked,
-    refs: std.StringHashMapUnmanaged(References) = .empty,
+    refs: std.StringHashMapUnmanaged(u64) = .empty,
     directories: std.AutoHashMapUnmanaged(Key, Usage) = .empty,
 
     fn retain(self: *RunSnapshotRefRegistry, path: []const u8) !void {
@@ -218,7 +214,7 @@ const RunSnapshotRefRegistry = struct {
                 self.refs.removeByPtr(entry.key_ptr);
                 return err;
             };
-            entry.value_ptr.* = .{};
+            entry.value_ptr.* = 0;
         }
         errdefer if (!entry.found_existing) {
             const owned = entry.key_ptr.*;
@@ -230,7 +226,7 @@ const RunSnapshotRefRegistry = struct {
             if (!usage.found_existing) usage.value_ptr.* = .{};
             usage.value_ptr.pins += 1;
         }
-        entry.value_ptr.pins += 1;
+        entry.value_ptr.* += 1;
     }
 
     fn markRetired(self: *RunSnapshotRefRegistry, path: []const u8, manager: *Manager, bytes: u64) void {
@@ -261,34 +257,19 @@ const RunSnapshotRefRegistry = struct {
                 _ = self.directories.remove(key);
             }
         }
-        const ref = entry.value_ptr;
-        if (ref.pins == 0) return;
-        ref.pins -= 1;
-        if (ref.pins != 0) return;
+        entry.value_ptr.* -= 1;
+        if (entry.value_ptr.* != 0) return;
+        // A prepared directory may be discarded before its writer adopts a
+        // run. Only pins own the path. No later writer cleanup is guaranteed.
+        self.refs.removeByPtr(entry.key_ptr);
+        std.heap.page_allocator.free(owned);
         _ = file_pin_release_epoch.fetchAdd(1, .release);
-        if (ref.forget_pending) {
-            self.refs.removeByPtr(entry.key_ptr);
-            std.heap.page_allocator.free(owned);
-        }
     }
 
     fn isRetained(self: *RunSnapshotRefRegistry, path: []const u8) bool {
         lockWorkerMutex(&self.mutex);
         defer self.mutex.unlock();
-        return if (self.refs.get(path)) |ref| ref.pins > 0 else false;
-    }
-
-    fn forget(self: *RunSnapshotRefRegistry, path: []const u8) void {
-        lockWorkerMutex(&self.mutex);
-        defer self.mutex.unlock();
-        const entry = self.refs.getEntry(path) orelse return;
-        if (entry.value_ptr.pins != 0) {
-            entry.value_ptr.forget_pending = true;
-            return;
-        }
-        const owned = entry.key_ptr.*;
-        self.refs.removeByPtr(entry.key_ptr);
-        std.heap.page_allocator.free(owned);
+        return self.refs.contains(path);
     }
 };
 
@@ -310,7 +291,6 @@ test "lsm physical usage retires one file per owner independently of checkpoint 
     try std.testing.expectEqual(@as(u64, 83), first.statement_retained_file_bytes.load(.acquire));
     try std.testing.expectEqual(@as(u64, 0), second.statement_retained_file_bytes.load(.acquire));
     registry.markRetired(path, &second, 83);
-    registry.forget(path);
     registry.releaseDirectory(path, &first);
     try std.testing.expectEqual(@as(u64, 83), first.statement_retained_file_bytes.load(.acquire));
     registry.releaseDirectory(path, &first);
@@ -322,6 +302,72 @@ test "lsm physical usage retires one file per owner independently of checkpoint 
     try std.testing.expect(registry.isRetained(path));
     registry.release(path);
     try std.testing.expectEqual(@as(usize, 0), registry.refs.count());
+}
+
+test "lsm physical usage releases unpublished paths when preparing a directory fails" {
+    const allocator = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(allocator);
+    var backend = Backend.init(allocator, .{ .resource_manager = &manager });
+    defer backend.close();
+    const path = "/usage-cancelled-directory/runs/1.tbl";
+    const first = Run{
+        .id = 1,
+        .level = 0,
+        .size_bytes = 100,
+        .path = @constCast(path),
+        .smallest_namespace_name = null,
+        .smallest_key = @constCast("row"),
+        .largest_namespace_name = null,
+        .largest_key = @constCast("row"),
+        .entry_count = 1,
+        .bloom_filter = null,
+        .state = null,
+        .owns_metadata = false,
+    };
+    // The first insertion pins the physical path. The second fails before
+    // either run reaches the active writer, as on an aborted split.
+    var duplicate = first;
+    duplicate.level = 1;
+    try std.testing.expectError(error.DuplicateRun, backend.prepareRunDirectoryChange(null, &.{ first, duplicate }));
+    lockWorkerMutex(&run_snapshot_refs.mutex);
+    defer run_snapshot_refs.mutex.unlock();
+    try std.testing.expect(!run_snapshot_refs.refs.contains(path));
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+}
+
+test "lsm physical usage retries a released file behind a bounded sweep without a timer" {
+    const allocator = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(allocator);
+    defer memory.deinit();
+    var backend = try Backend.open(allocator, "/usage-sweep", .{ .storage = memory.storage(), .obsolete_retention_ns = 0 });
+    defer backend.close();
+    try backend.persistManifest();
+    try std.testing.expect(backend.mu.tryLock());
+    defer backend.mu.unlock();
+
+    // The first probe visits 128 pinned entries. Simulate a checkpoint
+    // releasing the first file between that probe and its resumed suffix.
+    var names: [129][48]u8 = undefined;
+    var paths: [names.len][]const u8 = undefined;
+    var first: usize = 0;
+    var held: usize = 0;
+    defer for (paths[first..held]) |path| run_snapshot_refs.release(path);
+    for (&names, 0..) |*name, i| {
+        const path = try std.fmt.bufPrint(name, "/usage-sweep/runs/{d:0>6}.tbl", .{i + 1000});
+        paths[i] = path;
+        try run_snapshot_refs.retain(path);
+        held += 1;
+        try backend.queueObsoleteFilePath(try allocator.dupe(u8, path));
+    }
+    try std.testing.expect(!backend.hasReclaimableObsoletePathsLocked());
+    try std.testing.expect(backend.obsolete_reclaim_after != null);
+    run_snapshot_refs.release(paths[0]);
+    first = 1;
+    try std.testing.expect(!backend.hasReclaimableObsoletePathsLocked());
+    try std.testing.expect(backend.obsolete_reclaim_after == null);
+    try std.testing.expectEqual(@as(?u64, 0), backend.nextObsoleteReclaimDelayNsLocked());
+    try std.testing.expect(backend.hasReclaimableObsoletePathsLocked());
 }
 
 var run_snapshot_refs = RunSnapshotRefRegistry{};
@@ -1518,19 +1564,22 @@ pub const Backend = struct {
 
         run_id: u64,
         path: []u8,
-        value: Value,
+        // A pinned run may use this after releasing the directory lock.
+        // Growth and eviction of other paths must leave its address stable.
+        value: *Value,
 
         pub fn deinit(self: *CachedRunState, allocator: Allocator) void {
             allocator.free(self.path);
-            switch (self.value) {
+            switch (self.value.*) {
                 .owned => |*owned_state| owned_state.deinit(allocator),
                 .shared => |*handle| handle.release(),
             }
+            allocator.destroy(self.value);
             self.* = undefined;
         }
 
         pub fn state(self: *const CachedRunState) *const State {
-            return switch (self.value) {
+            return switch (self.value.*) {
                 .owned => |*owned| owned,
                 .shared => |*handle| handle.runState(),
             };
@@ -1557,19 +1606,22 @@ pub const Backend = struct {
 
         run_id: u64,
         path: []u8,
-        value: Value,
+        // A pinned run may use this after releasing the directory lock.
+        // Growth and eviction of other paths must leave its address stable.
+        value: *Value,
 
         pub fn deinit(self: *CachedRunTable, allocator: Allocator) void {
             allocator.free(self.path);
-            switch (self.value) {
+            switch (self.value.*) {
                 .owned => |*owned_table| owned_table.deinit(allocator),
                 .shared => |*shared| shared.deinit(),
             }
+            allocator.destroy(self.value);
             self.* = undefined;
         }
 
         pub fn table(self: *const CachedRunTable) *const lsm_table_file.BorrowedDecoded {
-            return switch (self.value) {
+            return switch (self.value.*) {
                 .owned => |*owned| owned,
                 .shared => |*shared| &shared.table,
             };
@@ -2720,6 +2772,7 @@ pub const Backend = struct {
         /// Persist the retained generation using immutable file links. Unlike
         /// process-local run refs, this tree survives owner restart and GC.
         pub fn seal(self: *const NativeCheckpoint, io: std.Io, destination_root: []const u8, cancellation: CancellationToken) !u64 {
+            try cancellation.check();
             if (!self.storage.supportsHostPathGenerationPublication()) return error.NativeBackupStorageBackendUnsupported;
             try fs_paths.createDirPathPortable(io, destination_root);
             var total = try self.writeControlFiles(io, destination_root, null);
@@ -8120,10 +8173,6 @@ pub const Backend = struct {
         run_snapshot_refs.markRetired(path, manager, run.size_bytes);
     }
 
-    pub fn forgetRunSnapshotRef(_: *Backend, run: *Run) void {
-        if (run.path) |path| run_snapshot_refs.forget(path);
-    }
-
     pub fn releaseRunVersionRef(self: *Backend, run: *Run) void {
         _ = self;
         const owned = run.versionOwner();
@@ -8134,7 +8183,6 @@ pub const Backend = struct {
 
     fn destroyOwnedRun(run: *Run, allocator: Allocator) void {
         if (run.version_ref_pinned) if (run.path) |path| obsolete_path_refs.release(path);
-        if (run.path) |path| run_snapshot_refs.forget(path);
         run.deinit(allocator);
     }
 
@@ -8522,6 +8570,8 @@ pub const Backend = struct {
 
         const cached_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(cached_path);
+        const payload = try self.allocator.create(CachedRunState.Value);
+        errdefer self.allocator.destroy(payload);
 
         if (self.options.cache) |cache| {
             const generation = self.root_generation;
@@ -8534,10 +8584,11 @@ pub const Backend = struct {
                 break try cache.putRunState(path, run_id, generation, loaded);
             };
             errdefer handle.release();
+            payload.* = .{ .shared = handle };
             try self.run_state_cache.append(self.allocator, .{
                 .run_id = run_id,
                 .path = cached_path,
-                .value = .{ .shared = handle },
+                .value = payload,
             });
             return self.run_state_cache.items.len - 1;
         }
@@ -8547,10 +8598,11 @@ pub const Backend = struct {
             var state = loaded;
             state.deinit(self.allocator);
         }
+        payload.* = .{ .owned = loaded };
         try self.run_state_cache.append(self.allocator, .{
             .run_id = run_id,
             .path = cached_path,
-            .value = .{ .owned = loaded },
+            .value = payload,
         });
         return self.run_state_cache.items.len - 1;
     }
@@ -8599,6 +8651,8 @@ pub const Backend = struct {
 
         const cached_path = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(cached_path);
+        const payload = try self.allocator.create(CachedRunTable.Value);
+        errdefer self.allocator.destroy(payload);
 
         if (self.options.cache) |cache| {
             const generation = self.root_generation;
@@ -8636,34 +8690,37 @@ pub const Backend = struct {
                     return err;
                 };
                 errdefer loaded.deinit(self.allocator);
+                payload.* = .{ .owned = loaded };
                 try self.run_table_cache.append(self.allocator, .{
                     .run_id = run_id,
                     .path = cached_path,
-                    .value = .{ .owned = loaded },
+                    .value = payload,
                 });
                 raw_handle.release();
                 index_handle.release();
                 return self.run_table_cache.items.len - 1;
             }
 
+            payload.* = .{ .shared = .{
+                .raw = raw_handle,
+                .index = index_handle,
+                .table = lsm_table_file.borrowDecoded(raw_handle.runTableRaw(), index_handle.runTableIndex()),
+            } };
             try self.run_table_cache.append(self.allocator, .{
                 .run_id = run_id,
                 .path = cached_path,
-                .value = .{ .shared = .{
-                    .raw = raw_handle,
-                    .index = index_handle,
-                    .table = lsm_table_file.borrowDecoded(raw_handle.runTableRaw(), index_handle.runTableIndex()),
-                } },
+                .value = payload,
             });
             return self.run_table_cache.items.len - 1;
         }
 
         var loaded = try repository_mod.loadRunTableBorrowedAllocWithStorage(run_reads.storage(self).?, self.allocator, path);
         errdefer loaded.deinit(self.allocator);
+        payload.* = .{ .owned = loaded };
         try self.run_table_cache.append(self.allocator, .{
             .run_id = run_id,
             .path = cached_path,
-            .value = .{ .owned = loaded },
+            .value = payload,
         });
         return self.run_table_cache.items.len - 1;
     }
@@ -10352,6 +10409,12 @@ pub const Backend = struct {
             self.retainReaderKind(.other);
             self.mu.unlock();
             const deleted = repository_mod.deleteFileAbsoluteWithStorage(self.storage.?, path);
+            // Releasing a source can call into the storage provider. Keep it
+            // outside both the backend lock and the source directory lock.
+            self.evictRunSource(path);
+            // Readers of the retired generation were allowed to repopulate
+            // the cache while the file was retained. No version pins remain
+            // at this boundary, so remove any such late entries as well.
             if (self.options.cache) |cache| cache.invalidatePath(path);
             _ = runtime_mod.lockBackend(Backend, self);
             self.releaseReaderKind(.other);
@@ -10367,10 +10430,10 @@ pub const Backend = struct {
                     continue;
                 },
             };
-            // Readers of the retired generation were allowed to repopulate
-            // the cache while the file was retained. No version pins remain
-            // at this boundary, so remove any such late entries as well.
-            run_snapshot_refs.forget(path);
+            // Owned-tree publication retires paths without enqueuing Run
+            // objects. Drop any locally cached handles populated by the last
+            // snapshot too. The path is owned across the off-lock deletion.
+            self.evictRunPayloads(path, null);
             self.obsolete_paths.removePrepared(path);
             self.obsolete_manifest_dirty = true;
         }
@@ -10383,7 +10446,10 @@ pub const Backend = struct {
         const now_ns = self.nowNs();
         const epoch = file_pin_release_epoch.load(.acquire);
         if (epoch != self.obsolete_reclaim_pin_epoch) {
-            self.obsolete_reclaim_pin_epoch = epoch;
+            // A release behind this sweep's bookmark must invalidate the
+            // next full pass too. Finish the suffix without restarting it on
+            // every release, then consume the epoch at the next fresh pass.
+            if (self.obsolete_reclaim_after == null) self.obsolete_reclaim_pin_epoch = epoch;
             self.obsolete_reclaim_retry_at_ns = 0;
         }
         if (now_ns < self.obsolete_reclaim_retry_at_ns) return false;
@@ -10585,6 +10651,11 @@ pub const Backend = struct {
     }
 
     fn evictLocalCachesForRun(self: *Backend, path: []const u8, run_id: u64) void {
+        self.evictRunSource(path);
+        self.evictRunPayloads(path, run_id);
+    }
+
+    fn evictRunSource(self: *Backend, path: []const u8) void {
         @import("antfly_platform").sync.lockYielding(&self.run_source_mutex);
         self.run_source_epoch +%= 1;
         var retired_source: ?RunSource = null;
@@ -10594,46 +10665,27 @@ pub const Backend = struct {
         };
         self.run_source_mutex.unlock();
         if (retired_source) |*removed| removed.deinit(self.allocator);
-        self.evictCachedRunStateForRun(path, run_id);
-        self.evictCachedRunIndexForRun(path, run_id);
-        self.evictCachedRunBlocksForRun(path, run_id);
-        self.evictCachedRunTableForRun(path, run_id);
     }
 
-    fn evictCachedRunStateForRun(self: *Backend, path: []const u8, run_id: u64) void {
-        var i: usize = 0;
-        while (i < self.run_state_cache.items.len) : (i += 1) {
-            const cached = &self.run_state_cache.items[i];
-            if (cached.run_id != run_id or !std.mem.eql(u8, cached.path, path)) continue;
-            var removed = self.run_state_cache.orderedRemove(i);
-            removed.deinit(self.allocator);
-            return;
-        }
+    fn evictRunPayloads(self: *Backend, path: []const u8, run_id: ?u64) void {
+        self.evictRunEntries(&self.run_state_cache, path, run_id);
+        self.evictRunEntries(&self.run_index_cache, path, run_id);
+        self.evictRunEntries(&self.run_block_cache, path, run_id);
+        self.evictRunEntries(&self.run_table_cache, path, run_id);
     }
 
-    fn evictCachedRunIndexForRun(self: *Backend, path: []const u8, run_id: u64) void {
+    fn evictRunEntries(self: *Backend, entries: anytype, path: []const u8, run_id: ?u64) void {
         var i: usize = 0;
-        while (i < self.run_index_cache.items.len) {
-            const cached = &self.run_index_cache.items[i];
-            if (cached.run_id != run_id or !std.mem.eql(u8, cached.path, path)) {
+        while (i < entries.items.len) {
+            const cached = &entries.items[i];
+            if ((run_id != null and cached.run_id != run_id.?) or !std.mem.eql(u8, cached.path, path)) {
                 i += 1;
                 continue;
             }
-            var removed = self.run_index_cache.orderedRemove(i);
-            removed.deinit(self.allocator);
-        }
-    }
-
-    fn evictCachedRunBlocksForRun(self: *Backend, path: []const u8, run_id: u64) void {
-        var i: usize = 0;
-        while (i < self.run_block_cache.items.len) {
-            const cached = &self.run_block_cache.items[i];
-            if (cached.run_id != run_id or !std.mem.eql(u8, cached.path, path)) {
-                i += 1;
-                continue;
-            }
-            var removed = self.run_block_cache.orderedRemove(i);
-            self.run_block_cache_bytes -= removed.payload.bytes.len;
+            // Run indices are hints validated against the path and id. The
+            // payloads live outside this array, so unrelated borrows survive.
+            var removed = entries.swapRemove(i);
+            if (@TypeOf(removed) == CachedRunBlock) self.run_block_cache_bytes -= removed.payload.bytes.len;
             removed.deinit(self.allocator);
         }
     }
@@ -10657,17 +10709,6 @@ pub const Backend = struct {
         const victim = self.run_block_cache.orderedRemove(victim_index orelse return null);
         self.run_block_cache_bytes -= victim.payload.bytes.len;
         return victim;
-    }
-
-    fn evictCachedRunTableForRun(self: *Backend, path: []const u8, run_id: u64) void {
-        var i: usize = 0;
-        while (i < self.run_table_cache.items.len) : (i += 1) {
-            const cached = &self.run_table_cache.items[i];
-            if (cached.run_id != run_id or !std.mem.eql(u8, cached.path, path)) continue;
-            var removed = self.run_table_cache.orderedRemove(i);
-            removed.deinit(self.allocator);
-            return;
-        }
     }
 };
 
@@ -21372,6 +21413,109 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 1), backend.run_index_cache.items.len);
         }
 
+        test "lsm backend physical retirement drops late cache entries without moving live borrows" {
+            const a = std.testing.allocator;
+            var backing = storage_io.MemoryStorage.init(a);
+            defer backing.deinit();
+            // MemoryStorage supports ordinary range reads only. Give this
+            // fixture an immutable lease that also survives unlink.
+            const LeasedRun = struct {
+                allocator: Allocator,
+                data: []u8,
+
+                fn open(ptr: *anyopaque, allocator: Allocator, path: []const u8) !@import("../segment_source.zig").Source {
+                    const memory: *storage_io.MemoryStorage = @ptrCast(@alignCast(ptr));
+                    const run = try allocator.create(@This());
+                    errdefer allocator.destroy(run);
+                    run.* = .{ .allocator = allocator, .data = try memory.storage().readFileAlloc(allocator, path, 1 << 20) };
+                    return .{ .ranges = .{ .ptr = run, .length = run.data.len, .read_into = read, .close = close } };
+                }
+
+                fn read(ptr: *anyopaque, offset: u64, out: []u8) !void {
+                    const run: *const @This() = @ptrCast(@alignCast(ptr));
+                    const start: usize = @intCast(offset);
+                    @memcpy(out, run.data[start..][0..out.len]);
+                }
+
+                fn close(ptr: *anyopaque) void {
+                    const run: *@This() = @ptrCast(@alignCast(ptr));
+                    run.allocator.free(run.data);
+                    run.allocator.destroy(run);
+                }
+            };
+            var storage = backing.storage();
+            var vtable = storage.vtable.*;
+            vtable.open_leased_immutable_source = LeasedRun.open;
+            storage.vtable = &vtable;
+            const root = "/memory/lsm-retired-payload";
+            var backend = try Backend.open(a, root, .{
+                .storage = storage,
+                .flush_threshold = 1,
+                .compact_threshold_runs = 999,
+                .obsolete_retention_ns = 0,
+            });
+            defer backend.close();
+            var runtime = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer runtime.deinit();
+            {
+                var txn = try runtime.beginWrite();
+                try txn.put("key", "live");
+                try txn.commit();
+            }
+            var reader = try runtime.beginRead();
+            defer reader.abort();
+            const old = try repository_mod.runPath(a, root, 500);
+            defer a.free(old);
+            // An owned-tree retirement publishes only a path in the ledger.
+            // A pinned old reader can still warm it after publication.
+            {
+                try std.testing.expect(backend.mu.tryLock());
+                defer backend.mu.unlock();
+                const run = backend.runs.at(0);
+                const current = run.path.?;
+                const bytes = try storage.readFileAlloc(a, current, 1 << 20);
+                defer a.free(bytes);
+                try storage.writeFileAbsolute(old, bytes);
+                {
+                    try run_snapshot_refs.retain(old);
+                    defer run_snapshot_refs.release(old);
+                    try backend.queueObsoleteFilePath(try a.dupe(u8, old));
+                    // Visit the pinned path and reach the end of the ledger
+                    // so the next turn starts a new pass after release.
+                    try backend.reconcileObsoletePathsWithBudget(2, null);
+                    try std.testing.expect(backend.obsolete_paths.contains(old));
+                    _ = try backend.getCachedRunState(old, 500);
+                    _ = try backend.getCachedRunTable(old, 500);
+                    _ = try backend.getCachedRunIndex(old, 500);
+                    _ = try backend.putCachedRunBlock(old, 500, 0, 4, try a.dupe(u8, "late"));
+                    const header = try backend.readRunRangeAlloc(a, old, 0, 4);
+                    defer a.free(header);
+                    try std.testing.expectEqualSlices(u8, bytes[0..4], header);
+                }
+                const state = try backend.getCachedRunState(current, run.id);
+                const table = try backend.getCachedRunTable(current, run.id);
+                const index = try backend.getCachedRunIndex(current, run.id);
+                const pinned = backend.retainCachedRunBlock(old, 500, 0, 4) orelse return error.MissingBlock;
+                defer pinned.release();
+                const held = backend.retainCachedRunSource(old) orelse return error.MissingRunSource;
+                defer held.release();
+                try backend.reconcileObsoletePathsWithBudget(2, null);
+                try std.testing.expect(!backend.obsolete_paths.contains(old));
+                try std.testing.expectError(error.FileNotFound, storage.readFileAlloc(a, old, 1 << 20));
+                inline for (.{ backend.run_state_cache, backend.run_table_cache, backend.run_index_cache, backend.run_block_cache, backend.run_sources }) |entries| {
+                    for (entries.items) |entry| try std.testing.expect(!std.mem.eql(u8, entry.path, old));
+                }
+                try std.testing.expectEqualStrings("late", pinned.bytes);
+                var header: [4]u8 = undefined;
+                try held.source.readInto(0, &header);
+                try std.testing.expectEqualSlices(u8, bytes[0..4], &header);
+                try std.testing.expect(state == try backend.getCachedRunState(current, run.id));
+                try std.testing.expect(table == try backend.getCachedRunTable(current, run.id));
+                try std.testing.expect(index == try backend.getCachedRunIndex(current, run.id));
+            }
+            try std.testing.expectEqualStrings("live", try reader.get("key"));
+        }
+
         test "lsm backend refreshes stale cached run state indexes after eviction" {
             const alloc = std.testing.allocator;
             var backing = storage_io.MemoryStorage.init(alloc);
@@ -21406,7 +21550,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(?usize, 1), backend.runs.at(1).*.cached_state_index);
 
             const first_path = backend.runs.at(0).*.path orelse return error.TestUnexpectedResult;
-            backend.evictCachedRunStateForRun(first_path, backend.runs.at(0).*.id);
+            backend.evictRunEntries(&backend.run_state_cache, first_path, backend.runs.at(0).*.id);
             try std.testing.expectEqual(@as(usize, 1), backend.run_state_cache.items.len);
 
             const second_state = try backend.resolveRunState(backend.runs.at(1));
@@ -29402,7 +29546,6 @@ fn implementationTests() type {
             defer {
                 for (paths.items) |path| {
                     run_snapshot_refs.release(path);
-                    run_snapshot_refs.forget(path);
                     allocator.free(path);
                 }
                 paths.deinit(allocator);
@@ -31916,7 +32059,7 @@ test "lsm local decoded block borrowing survives eviction and performs no warm a
     }
     try std.testing.expectEqual(baseline, budget.live);
     try std.testing.expectEqual(calls, budget.alloc_calls);
-    backend.evictCachedRunBlocksForRun("/run", 1);
+    backend.evictRunEntries(&backend.run_block_cache, "/run", 1);
     try std.testing.expectEqualStrings("data", pinned.bytes[0..4]);
     budget.limit = std.math.maxInt(usize);
     std.debug.print("lite local block probe: 4096 warm hits, reference payload allocation=134217728 bytes/4096 calls, borrowed payload allocation=0 bytes/0 calls\n", .{});
@@ -32009,7 +32152,9 @@ test "lsm local point reads pack returned values and batch results retain local 
     try std.testing.expectEqual(copies, backend.read_stats.cursor_value_copies.load(.monotonic));
     while (backend.run_block_cache.items.len != 0) {
         const cached = backend.run_block_cache.items[0];
-        backend.evictCachedRunBlocksForRun(cached.path, cached.run_id);
+        const path_copy = try std.testing.allocator.dupe(u8, cached.path);
+        defer std.testing.allocator.free(path_copy);
+        backend.evictRunEntries(&backend.run_block_cache, path_copy, cached.run_id);
     }
     try std.testing.expectEqualStrings("value", values[0].?);
     try std.testing.expectEqualStrings("other", values[1].?);
@@ -32512,7 +32657,9 @@ test "lsm local writer batches borrow within owner limits and preserve mutable r
     try std.testing.expectEqual(@as(usize, 4), metadata.alloc_calls);
     const borrowed = values[0].?;
     const cached = backend.run_block_cache.items[0];
-    backend.evictCachedRunBlocksForRun(cached.path, cached.run_id);
+    const path_copy = try std.testing.allocator.dupe(u8, cached.path);
+    defer std.testing.allocator.free(path_copy);
+    backend.evictRunEntries(&backend.run_block_cache, path_copy, cached.run_id);
     try std.testing.expectEqualStrings("value", borrowed);
     // A current mutable hit must be copied before its captured tip is released.
     backend.options.flush_threshold = std.math.maxInt(usize);

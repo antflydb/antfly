@@ -53,6 +53,9 @@ pub const Query = struct {
     aggregation_name: []const u8,
     bucket_field: ?[]const u8 = null,
     bucket_fields: []const []const u8 = &.{},
+    // A sparse materialization cannot account for inputs missing a group
+    // dimension. Require each physical dimension to be selected or fixed.
+    require_group_coverage: bool = false,
     bucket_interval: f64 = 0,
     time_field: ?[]const u8 = null,
     time_bucket: ?[]const u8 = null,

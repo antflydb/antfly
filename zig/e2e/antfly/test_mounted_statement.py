@@ -34,7 +34,8 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+    os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
+    or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires a disposable QuePaxa cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
@@ -58,7 +59,8 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+    os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
+    or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
     reason="requires a disposable QuePaxa cluster and a fresh timeline build",
 )
 @pytest.mark.parametrize(
@@ -69,13 +71,38 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
 def test_disjoint_hourly_activation(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
-    _exercise_hourly_activation(cluster, disjoint=True)
+    _exercise_hourly_activation(cluster, shards=2, disjoint=True)
 
 
-def _exercise_hourly_activation(cluster, *, disjoint=False):
-    """Three catalog voters and three data voters must agree on a single cut."""
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires a disposable replicated cluster",
+)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        pytest.param(
+            {"backend": "quepaxa"},
+            id="quepaxa",
+            marks=pytest.mark.skipif(
+                os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="requires a disposable QuePaxa cluster",
+            ),
+        ),
+    ],
+    indirect=True,
+)
+def test_single_range_hourly_activation(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    _exercise_hourly_activation(cluster, shards=1)
+
+
+def _exercise_hourly_activation(cluster, *, shards=3, disjoint=False):
+    """Catalog and data voters must agree on a single cut, even for one range."""
     name = "hourly_mounted"
-    shards = 2 if disjoint else 3
     config, _ = hourly_config(shards, "distributed")
     with requests.Session() as session:
         session.headers["Connection"] = "close"
@@ -127,6 +154,14 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
             end = bytes.fromhex(route["end_key"] or "")
             assert any(start <= key and (not end or key < end) for key in keys)
         token, instant = None, 0
+        if shards == 1:
+            payload = response.json()
+            empty = payload.get("responses", [payload])[0]
+            assert empty["hits"]["total"] == {"relation": "exact", "value": 0}
+            # The public serializer omits an empty bucket array.
+            assert empty["aggregations"]["h"].get("buckets", []) == []
+            token = empty["revision_token"]
+            instant = int(empty["profile"]["statement_read_time"])
         observations = []
 
         def check_read(coordinator, hour, *, fresh=False):
@@ -144,7 +179,9 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
                 pytest.fail(
                     f"read {response.status_code} {response.text[:300]} prior={observations}\n{cluster.debug_logs()}"
                 )
-            state = activated_read(response, len(groups))
+            state = activated_read(
+                response, len(groups), mode="at_least" if token else "published"
+            )
             if state != "active":
                 pytest.fail(f"{state} {response.text[:500]}\n{cluster.debug_logs()}")
             payload = response.json()
@@ -154,6 +191,8 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
                 for item in result["shard_reads"]
             }
             assert set(cut) == groups
+            if shards == 1:
+                assert all(revision > 0 for revision in cut.values()), result
             observed = int(result["profile"]["statement_read_time"])
             observations.append((hour, coordinator, observed, cut))
             assert observed >= instant, observations
@@ -181,7 +220,10 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
             # outcomes confirmed later by point reads pass this gate.
             batch = session.post(
                 f"{cluster.data_api_urls[0]}/tables/{name}/batch",
-                json={"sync_level": "write", "inserts": docs},
+                json={
+                    "sync_level": "full_index" if shards == 1 else "write",
+                    "inserts": docs,
+                },
                 timeout=30,
                 allow_redirects=False,
             )
@@ -230,7 +272,8 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
             if any(cut != cuts[0] for cut in cuts[1:]):
                 print("replica-local sequences", hour, cuts)
 
-        if os.getenv("ANTFLY_HOURLY_RETIREMENT"):
+        # Only multi-range decisions have coordinator retirement records.
+        if shards > 1 and os.getenv("ANTFLY_HOURLY_RETIREMENT"):
 
             def settled():
                 events = cluster_terminal_events(cluster.data_log_paths)

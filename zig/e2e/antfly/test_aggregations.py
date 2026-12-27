@@ -23,8 +23,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
-from conftest import finish_create_table
+from conftest import StatefulAntflyServer, finish_create_table
 from helpers import independent_batch, read_during_write, wait_until
+from test_hourly_statement import (
+    confirm_batch,
+    enroll_local_owner,
+    hourly_config,
+    hourly_fields,
+    shard_proof_error,
+    statement_read_time,
+)
 
 
 def _check_age_aggregation(payload, kind):
@@ -858,7 +866,17 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
     api = stateful_api
     name = f"minimum_{time.time_ns()}"
+    isolated_raft = (
+        isinstance(api._server, StatefulAntflyServer)
+        and api._server.metadata_auth_enabled
+    )
+    if isolated_raft:
+        enroll_local_owner(api)
     _create_domain_table(api, name, shards, _spread_key)
+    timeline = api.get_table(name).get("statement_ready") is True
+    if isolated_raft:
+        assert timeline, "replicated CREATE did not activate its statement timeline"
+    issued_times = {}
     search = {
         "full_text_search": {"match": "needle", "field": "body"},
         "fields": ["key"],
@@ -867,6 +885,8 @@ def test_distributed_minimum_revisions(stateful_api, shards):
 
     def read(body, floors=None, timeout_ms=5000):
         data = dict(body, timeout_ms=timeout_ms)
+        if timeline:
+            data["profile"] = True
         if floors is not None:
             data["consistency"] = {
                 "mode": "at_least",
@@ -877,11 +897,18 @@ def test_distributed_minimum_revisions(stateful_api, shards):
             return response.status_code, {"error": response.text[:512]}
         result = response.json()
         result = result.get("responses", [result])[0]
-        return result.get("status", response.status_code), result
+        status = result.get("status", response.status_code)
+        if timeline and status == 200:
+            mode = "published" if floors is None else "at_least"
+            instant = statement_read_time(
+                result, shards, mode, minimum=issued_times.get(floors, 0)
+            )
+            assert issued_times.setdefault(result["revision_token"], instant) == instant
+        return status, result
 
     def revisions(result, mode):
         proofs = result.get("shard_reads", [])
-        if shards == 1:
+        if shards == 1 and not timeline:
             assert not proofs and result["consistency"]["mode"] == mode, result
             return {0: result["consistency"]["read_revision"]}
         assert len(proofs) == shards, result
@@ -925,6 +952,14 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     )
     status, fused = read(hybrid, future)
     assert status == 200 and revisions(fused, "at_least") == observed, fused
+    if timeline:
+        # The same profile that proves the statement time must describe
+        # the vector votes on this page, even when several shards voted.
+        profile = fused["profile"]["dense_indexes"]["va"]
+        votes = sum(
+            "va" in (hit.get("_index_scores") or {}) for hit in fused["hits"]["hits"]
+        )
+        assert 0 < votes == profile["page_hits"]
     aggregate = dict(
         search,
         limit=0,
@@ -937,7 +972,12 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     for options in ({}, {"consistency": {"mode": "published"}}):
         status, page = read(dict(aggregate, **options))
         assert status == 200 and revisions(page, "published") == observed, page
-        assert page["revision_token"] == future
+        # Idle closures may advance logical time without changing any
+        # physical versions. Standalone tokens must remain byte-identical.
+        if timeline:
+            assert issued_times[page["revision_token"]] >= issued_times[future]
+        else:
+            assert page["revision_token"] == future
     status, reduced = read(aggregate, future)
     assert status == 200 and revisions(reduced, "at_least") == observed, reduced
     assert (
@@ -974,11 +1014,15 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     # Equal names, cardinalities and revision counters must not make an old
     # floor usable after a new physical incarnation replaces the table.
     if api.supports_restart:
-        assert floors.startswith("rev2_")
+        assert floors.startswith("rev3_" if timeline else "rev2_")
         if shards == 1:
             api.restart_server()
             status, reopened = read(search, future)
-            assert status == 200 and reopened["revision_token"] == future, reopened
+            assert status == 200 and revisions(reopened, "at_least") == observed, (
+                reopened
+            )
+            if not timeline:
+                assert reopened["revision_token"] == future, reopened
         api.delete_table(name)
         _create_domain_table(api, name, shards, _spread_key)
         status, replacement = read(search)
@@ -990,3 +1034,157 @@ def test_distributed_minimum_revisions(stateful_api, shards):
             assert not {"hits", "shard_reads", "aggregations"} & rejected.keys()
             status, accepted = read(shape, replacement["revision_token"])
             assert status == 200, accepted
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("shards", [1, 3])
+def test_grouped_hourly_statement(stateful_api, shards):
+    """Rank the merged series and count every matching row at one revision."""
+    api = stateful_api
+    isolated_raft = (
+        isinstance(api._server, StatefulAntflyServer)
+        and api._server.metadata_auth_enabled
+    )
+    if isolated_raft:
+        enroll_local_owner(api)
+    name = f"grouped_hourly_{shards}_{time.time_ns()}"
+    config, recipe = hourly_config(shards, "indexed")
+    properties = config["schema"]["document_schemas"]["trip"]["schema"]["properties"]
+    for field in ("device", "region"):
+        properties[field] = {
+            "type": "string",
+            "x-antfly-field": {"type": "keyword", "sortable": True},
+        }
+    # The filtered total also covers a row with no device.
+    count = recipe["aggregates"][0]
+    config["indexes"]["counts"]["aggregates"] = [
+        dict(count, name="devices", group_by=["device", "region"]),
+        dict(count, name="regions", group_by=["region"]),
+    ]
+    finish_create_table(api, name, api._request("POST", f"/tables/{name}", config))
+    timeline = api.get_table(name).get("statement_ready") is True
+    if isolated_raft:
+        assert timeline, "replicated CREATE did not activate its statement timeline"
+
+    hours, _ = hourly_fields()
+    bounds = {"start": hours[0], "end": hours[3]}
+    query = {
+        "limit": 0,
+        "count": True,
+        "profile": True,
+        "query": {
+            "bool": {
+                "filter": [
+                    dict(bounds, field="at", inclusive_start=True, inclusive_end=False),
+                    {"field": "region", "equals": "west"},
+                ]
+            }
+        },
+        "aggregations": {
+            "series": {
+                "type": "terms",
+                "fields": ["device"],
+                "exclude_null": True,
+                "size": 1,
+                "sub_aggregations": {
+                    "points": {
+                        "type": "date_histogram",
+                        "field": "at",
+                        "calendar_interval": "hour",
+                        "date_bounds": bounds,
+                        "min_doc_count": 0,
+                    }
+                },
+            }
+        },
+    }
+    token = None
+    instant = 0
+
+    def read(scan):
+        nonlocal token, instant
+        mode = "published" if token is None else "at_least"
+        body = dict(query, consistency={"mode": mode})
+        if token is not None:
+            body["consistency"]["minimum_revision_token"] = token
+        if scan:
+            # Every match is already west. An exclusion forces the row scan.
+            body["exclusion_query"] = {"term": {"path": "/region", "value": "east"}}
+        payload = api.query_table(name, body)
+        result = payload.get("responses", [payload])[0]
+        assert result.get("status", 200) == 200 and not result.get("error"), payload
+        route = result["profile"]["aggregation_execution"]
+        if scan:
+            assert route == "scan" or route.startswith("scan_"), result
+        else:
+            assert route == "materialized_temporal", result
+        token = result["revision_token"]
+        assert isinstance(token, str) and token
+        if timeline:
+            instant = statement_read_time(result, shards, mode, minimum=instant)
+        if shards == 1 and not timeline:
+            assert result["consistency"]["mode"] == mode, result
+            revisions = {0: result["consistency"]["read_revision"]}
+        else:
+            proofs = result["shard_reads"]
+            assert shard_proof_error(proofs, shards, mode, quiet=True) is None, result
+            revisions = {
+                p["group_id"]: p["consistency"]["read_revision"] for p in proofs
+            }
+        return result, revisions
+
+    def compare(total, winner, counts):
+        indexed, revisions = read(scan=False)
+        exact, observed = read(scan=True)
+        assert observed == revisions
+        assert indexed["aggregations"] == exact["aggregations"]
+        for result in (indexed, exact):
+            hits = result["hits"]
+            assert not hits.get("hits")
+            assert (
+                hits["total"]["relation"] == "exact" and hits["total"]["value"] == total
+            ), hits
+        (series,) = indexed["aggregations"]["series"]["buckets"]
+        assert (series["key"], series["doc_count"]) == (winner, sum(counts))
+        points = series["sub_aggregations"]["points"]["buckets"]
+        assert [(b["key"], b["doc_count"]) for b in points] == list(
+            zip(hours[:3], counts, strict=True)
+        )
+        return revisions
+
+    def row(device, hour, region="west"):
+        return {"device": device, "region": region, "at": hours[hour]}
+
+    def key(i):
+        # The initial three-range split points are "5555" and "aaaa".
+        return f"{('0', 'Z', '愛')[i % 3]}:{i:05d}"
+
+    # Each prefix has a local leader with three rows. The shared series
+    # contributes only two there and wins with six after the global merge.
+    docs = {
+        key(3 * slot + lane): row("shared" if slot < 2 else f"local{lane}", hour)
+        for lane in range(3)
+        for slot, hour in enumerate((0, 1, 0, 1, 1))
+    }
+    docs[key(15)] = {"region": "west", "at": hours[1]}
+    docs[key(16)] = row("shared", 0, "east")
+    docs[key(17)] = row("shared", 3)
+    confirm_batch(api, name, docs, indexed=True)
+    before = compare(16, "shared", [3, 3, 0])
+
+    api.batch_write(
+        name,
+        inserts={key(i): row("local0", 2) for i in (1, 2)},
+        deletes=[key(3)],
+        sync_level="full_index",
+    )
+    after = compare(15, "local0", [1, 2, 2])
+    assert after.keys() == before.keys()
+    assert all(after[g] > before[g] for g in before)
+
+    # Removing just the ungrouped row changes only the hit count.
+    api.batch_write(name, deletes=[key(15)], sync_level="full_index")
+    final = compare(14, "local0", [1, 2, 2])
+    assert final.keys() == after.keys()
+    assert all(final[g] >= after[g] for g in after)
+    assert sum(final[g] > after[g] for g in after) == 1

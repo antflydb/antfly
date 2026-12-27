@@ -7157,7 +7157,7 @@ test "selected owner readiness compiled statement base owns the whole route" {
     try std.testing.expect(try store.statementBase(group, identity, 9, &.{ 302, 301 }, &ranges, .{}) == null);
     const base = try store.statementBase(group, identity, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementBase;
     try std.testing.expect(base.ranges.ptr == ranges[0..].ptr);
-    try std.testing.expect(base.predecessor == null);
+    try std.testing.expect(!@hasField(@TypeOf(base), "predecessor"));
     try std.testing.expectEqual(@as(u64, 301), base.ranges[0].group);
     try std.testing.expectEqual(@as(u64, 302), base.ranges[1].group);
     try std.testing.expect(!std.meta.eql(base.ranges[0].bounds, base.ranges[1].bounds));
@@ -7238,9 +7238,16 @@ test "selected owner readiness compiled frontier survives store replacement with
     try std.testing.expectEqualSlices(u8, bytes, recovered);
     var ranges: [2]frontier.Base.Range = undefined;
     const next = try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) orelse return error.MissingStatementBase;
-    try std.testing.expectEqualDeep(frontier.digest(bytes), next.predecessor.?);
-    try std.testing.expectEqual(@as(u64, 105), next.ranges[0].previous.?.revision);
-    try std.testing.expectEqual(@as(u64, 207), next.ranges[1].previous.?.revision);
+    var legacy = try frontier.decode(a, recovered);
+    defer legacy.deinit();
+    try std.testing.expectEqual(@as(u64, 105), legacy.value.participants[0].revision);
+    try std.testing.expectEqual(@as(u64, 207), legacy.value.participants[1].revision);
+    try std.testing.expectEqual(legacy.value.definition, next.definition);
+    try std.testing.expectEqual(legacy.value.generation, next.generation);
+    for (next.ranges, legacy.value.participants) |range, item| {
+        try std.testing.expectEqual(range.group, item.group);
+        try std.testing.expectEqual(range.bounds, item.bounds);
+    }
 }
 
 test "selected owner readiness compiled projections retain independent query control versions" {

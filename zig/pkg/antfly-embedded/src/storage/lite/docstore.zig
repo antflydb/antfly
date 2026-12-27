@@ -2177,6 +2177,57 @@ test "lite reclamation keeps a retired descriptor alive through simultaneous rea
     try std.testing.expectEqualStrings("new", try fresh.get("doc"));
 }
 
+test "lite reclamation advances the shared reader floor without a reader-free instant" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "continuous-read-pins.aflite");
+    defer a.free(path);
+    var manager = resource_manager_mod.ResourceManager.init(.{ .statement_retained_file_limit_bytes = 4096 });
+    defer manager.deinit(a);
+    var coordinator = native.ReaderCoordinator.init(a, std.testing.io);
+    defer coordinator.deinit();
+    var store = try Store.createWithOptions(a, path, .{ .resource_manager = &manager, .no_sync = true, .io = std.testing.io, .use_redo_log = false, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    store.file.reader_coordinator = &coordinator;
+    var write = try store.beginWrite();
+    try write.put("doc", "initial");
+    try write.commit();
+    const region = (try store.file.regionForInode()).?;
+    var current = try store.beginRead();
+    var active = true;
+    defer if (active) current.abort();
+    const slot = current.read_generation.?.file.reader_fence.?.slot.?;
+    for (0..8) |i| {
+        const before = current.read_pin.?.sequence;
+        var value: [65536]u8 = @splat('a');
+        value[0] = @intCast('a' + i);
+        write = try store.beginWrite();
+        try write.put("doc", &value);
+        try write.commit();
+        var next = try store.beginRead();
+        var transferred = false;
+        defer if (!transferred) next.abort();
+        const after = next.read_pin.?.sequence;
+        try std.testing.expect(after > before);
+        try std.testing.expectEqual(@as(?u64, before), region.minimumPinnedSequence());
+        try std.testing.expectEqual(if (i == 0) @as(u8, 'i') else value[0] - 1, (try current.get("doc"))[0]);
+        try std.testing.expectEqualStrings(&value, try next.get("doc"));
+        current.abort();
+        current = next;
+        transferred = true;
+        try std.testing.expectEqual(slot, current.read_generation.?.file.reader_fence.?.slot.?);
+        try std.testing.expectEqual(@as(?u64, after), region.minimumPinnedSequence());
+        try std.testing.expectEqual(@as(u64, 0), manager.statement_pinned_growth_bytes.load(.acquire));
+    }
+    current.abort();
+    active = false;
+    try std.testing.expectEqual(@as(?u64, null), region.minimumPinnedSequence());
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+}
+
 test "lite reclamation counts growth once through overlapping pins and replacement" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4856,7 +4907,13 @@ pub const Store = struct {
             if (generation.kernel_readers == 0) generation.file.releaseReaderFence();
         }
         generation.references -= 1;
-        if (generation.first_pin) |first| generation.pinned_at = first.pinned_at;
+        if (generation.first_pin) |first| {
+            generation.pinned_at = first.pinned_at;
+            // Readers may overlap indefinitely. Keep the shared reclaim
+            // frontier aligned with the oldest surviving cut in that window.
+            if (pin.previous == null and generation.kernel_readers != 0 and first.sequence > pin.sequence)
+                generation.file.advanceReaderFence(first.sequence);
+        }
         if (!generation.retired and pin.previous == null) self.refreshPinnedGrowth(generation);
         if (!generation.retired) self.reader_frontier.store(if (generation.first_pin) |first| first.sequence else std.math.maxInt(u64), .release);
         const reclaim = generation.references == 0 and generation.retired;
