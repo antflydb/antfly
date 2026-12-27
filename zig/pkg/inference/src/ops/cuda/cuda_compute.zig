@@ -3092,6 +3092,14 @@ pub const CudaCompute = struct {
         return false;
     }
 
+    /// Work a graph cannot hold met a capture. A decode-graph capture then
+    /// stops capturing for the process; a plan segment's recording only
+    /// fails its frame (the plan reruns that segment unframed), so it leaves
+    /// decode graphs on.
+    fn noteCaptureUnsafe(self: *CudaCompute) void {
+        if (!self.plan_frame.active) self.debug_cuda_graph_capture_disabled = true;
+    }
+
     pub fn lightOnBf16VisionEnabled(cb: *const ops.ComputeBackend) bool {
         if (!owns(cb)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -13344,7 +13352,7 @@ fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, b
 pub fn copyFromHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8) !void {
     if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         std.log.warn("cuda_graph_capture_probe: unsafe_h2d_copy bytes={d} disabled=1", .{bytes.len});
         return error.CudaGraphCaptureUnsafeHostCopy;
     }
@@ -14661,7 +14669,7 @@ fn flushDeferredDecodeScalarUpload(self: *CudaCompute) !void {
 fn checkHostDownloadCapture(self: *CudaCompute, bytes: usize) !void {
     if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         std.log.warn("cuda_graph_capture_probe: unsafe_d2h_copy bytes={d} disabled=1", .{bytes});
         return error.CudaGraphCaptureUnsafeHostCopy;
     }
@@ -17267,7 +17275,7 @@ pub fn allocRetainedDeviceBuffer(self: *CudaCompute, bytes: usize) !buffer_mod.D
     if (bytes == 0) return .{};
     if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeTempAlloc;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         return error.CudaGraphCaptureUnsafeTempAlloc;
     }
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -17398,7 +17406,7 @@ fn allocDeviceBufferWithRole(self: *CudaCompute, len: usize, policy: TempAllocPo
         // address that can be reused immediately after capture. Captures with
         // a pinned arena therefore fail closed on any slot miss or ABI drift.
         if (self.temp_slot_config.autoplan_enabled) self.temp_arena_planner.markPinnedValidationFailure();
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         std.log.warn("cuda_graph_capture_probe: unpinned_temp_during_capture seq={d} bytes={d} disabled=1", .{ seq, len });
         return error.CudaGraphCaptureUnsafeTempAlloc;
     }
@@ -17465,7 +17473,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
         return handed;
     }
     if (self.debug_cuda_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         std.log.warn("cuda_graph_capture_probe: unsafe_temp_alloc seq={d} bytes={d} disabled=1", .{ seq, len });
         return error.CudaGraphCaptureUnsafeTempAlloc;
     }
@@ -18859,6 +18867,21 @@ fn disarmSplitkOnlineDecodeReplay(self: *CudaCompute) void {
     self.debug_cuda_graph_capture_inhibit_once = true;
 }
 
+test "a plan segment's failed recording leaves decode graph capture on" {
+    var self = metadataOnlyTestCompute();
+    self.debug_cuda_graph_capture_disabled = false;
+    self.debug_cuda_graph_capture_active = true;
+    // Inside a plan frame the recording fails and the plan reruns the
+    // segment unframed; decode graphs stay available.
+    self.plan_frame.active = true;
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, self.allocRetainedDeviceBuffer(64));
+    try std.testing.expect(!self.debug_cuda_graph_capture_disabled);
+    // A decode-graph capture that meets the same work stops capturing.
+    self.plan_frame.active = false;
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, self.allocRetainedDeviceBuffer(64));
+    try std.testing.expect(self.debug_cuda_graph_capture_disabled);
+}
+
 test "split-K replay rejection cannot leave a prepared graph or stale scalars" {
     var self = metadataOnlyTestCompute();
 
@@ -18909,7 +18932,7 @@ fn preparePersistentCudaBufferReallocation(self: *CudaCompute) !void {
 }
 fn preparePersistentCudaBufferReallocationWithCleanup(self: *CudaCompute, current: CacheCleanup) !void {
     if (self.debug_cuda_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         return error.CudaGraphCaptureUnsafeTempAlloc;
     }
     invalidateDebugFinalHiddenGraphWithCleanup(self, current);
@@ -43871,7 +43894,7 @@ fn allocatePhysicalRequest(ctx: *anyopaque, request: ops.physical_storage.Reques
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (byte_size == 0 or byte_size % @sizeOf(f32) != 0) return error.InvalidShape;
     if (self.debug_cuda_graph_capture_active) {
-        self.debug_cuda_graph_capture_disabled = true;
+        self.noteCaptureUnsafe();
         return error.CudaGraphCaptureUnsafeTempAlloc;
     }
     const shape = try self.allocator.dupe(i64, &.{@intCast(byte_size / @sizeOf(f32))});
