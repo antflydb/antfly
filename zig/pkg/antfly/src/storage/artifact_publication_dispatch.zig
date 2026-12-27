@@ -58,7 +58,7 @@ pub const Queue = struct {
             if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
         }
     };
-    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false };
+    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), inventory_page: bool = false, reserved: bool = false };
     mutex: std.Io.Mutex = .init,
     slots: [capacity]Slot = @splat(.{}),
     bytes: usize = 0,
@@ -72,7 +72,7 @@ pub const Queue = struct {
     control_bytes: usize = 16 * 1024 * 1024,
     pub const Job = struct { alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []u8, slot: usize };
 
-    /// Null means the proposal (or an earlier baseline for the same owner) is
+    /// Null means the proposal (or an earlier inventory page for this owner) is
     /// already queued. It never certifies a committed result.
     pub fn reserve(self: *Queue, io: std.Io, alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []const u8) !?*Job {
         return self.reserveClass(io, alloc, group_id, namespace, command, .producer);
@@ -91,7 +91,7 @@ pub const Queue = struct {
     pub fn reserveForWork(self: *Queue, io: std.Io, alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []const u8, class: Class, work: ?WorkToken, out: ?*Receipt) !?*Job {
         if (group_id == 0 or std.mem.allEqual(u8, &namespace, 0) or command.len == 0) return error.InvalidBatchRequest;
         const reserved = class == .control and self.control_slots != 0 and command.len <= self.control_bytes / self.control_slots;
-        const baseline = class == .control and @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.baselineAdmissionHint(command);
+        const inventory_page = class == .control and @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.inventoryPageHint(command);
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(&namespace);
         hash.update(command);
@@ -110,7 +110,9 @@ pub const Queue = struct {
                         if (out) |receipt| receipt.* = try self.observe(alloc, i);
                         return null;
                     }
-                    if (baseline and entry.baseline and std.mem.eql(u8, &entry.namespace, &namespace)) return null;
+                    // The untracked sweep reads the applied cursor again on
+                    // every pass. A tracked caller needs the exact digest.
+                    if (out == null and inventory_page and entry.inventory_page and std.mem.eql(u8, &entry.namespace, &namespace)) return null;
                 }
                 if (entry.occupied and !entry.reserved) producer_jobs += 1;
                 if (!entry.occupied and free == null) free = i;
@@ -125,7 +127,7 @@ pub const Queue = struct {
             }
             // Large control identities borrow shared capacity; the reservation
             // remains available to ordinary small control messages.
-            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved };
+            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .inventory_page = inventory_page, .reserved = reserved };
             if (out != null) observed = self.observe(alloc, index) catch |err| {
                 self.slots[index] = .{};
                 return err;
@@ -313,6 +315,49 @@ test "privacy large control identities borrow shared queue capacity without exce
     const small = (try queue.reserveClass(io, a, 3, @splat(3), &@as([20]u8, @splat(3)), .control)).?;
     defer queue.release(io, small);
     try std.testing.expectEqual(@as(usize, 80), queue.bytes);
+}
+
+test "ordered artifact inventory publication queue coalesces untracked validation pages until apply" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
+    const publication = @import("antfly_local_sources").storage_db_artifact_publication;
+    var command: publication.Command = .{
+        .mode = .validate_inputs,
+        .namespace = @splat(1),
+        .authority_epoch = 2,
+        .catalog_digest = @splat(3),
+        .producer_name = "",
+        .producer_generation = 0,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+        .validation = .{ .mutation_epoch = 9, .expected_cursor = "a", .next_cursor = "b", .at_end = false, .repair_documents = &.{} },
+    };
+    command.publication_digest = command.digest();
+    const first = try codec.encodeAlloc(a, command);
+    defer a.free(first);
+    // Two time-bounded sweeps can choose different ends for the same page.
+    command.validation.?.next_cursor = "c";
+    command.publication_digest = command.digest();
+    const second = try codec.encodeAlloc(a, command);
+    defer a.free(second);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    var queue: Queue = .{};
+    defer queue.deinit();
+    const job = (try queue.reserveClass(io, a, 1, command.namespace, first, .control)).?;
+    try std.testing.expect((try queue.reserveClass(io, a, 1, command.namespace, second, .control)) == null);
+    try std.testing.expectEqual(@as(usize, 1), queue.jobs);
+    const other = (try queue.reserveClass(io, a, 2, command.namespace, second, .control)).?;
+    defer queue.release(io, other);
+    var receipt: Receipt = .{};
+    defer receipt.release();
+    const tracked = (try queue.reserveTracked(io, a, 1, command.namespace, second, .control, &receipt)).?;
+    queue.finish(io, tracked, .{ .state = .ordered, .term = 4, .index = 5 });
+    try std.testing.expectEqual(@as(u64, 5), receipt.observe().?.index);
+    queue.release(io, job);
+    const retry = (try queue.reserveClass(io, a, 1, command.namespace, second, .control)).?;
+    defer queue.release(io, retry);
 }
 
 test "privacy publication queue coalesces changing baseline watermarks until apply" {

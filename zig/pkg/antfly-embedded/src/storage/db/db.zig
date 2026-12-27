@@ -193249,23 +193249,68 @@ fn protectedModelBackfillProbe(document_count: usize, dimensions: u32, chunk_siz
     try std.testing.expectEqual(privacy_before_reopen, probe.privacy_calls.load(.acquire));
 }
 
+// A checked build can take several minutes to cross the vector bootstrap
+// boundary. Only a new high-water mark in published documents buys time.
+// Queries, duplicate pages and oscillating counts cannot hide a stalled owner.
+const ProtectedBackfillWatch = struct {
+    const stall_ns = 120 * std.time.ns_per_s;
+    const limit_ns = 4 * stall_ns;
+    started_ns: u64,
+    advanced_ns: u64,
+    published: u64 = 0,
+
+    fn init(now_ns: u64) @This() {
+        return .{ .started_ns = now_ns, .advanced_ns = now_ns };
+    }
+
+    fn expired(self: *@This(), now_ns: u64, published: u64) bool {
+        if (now_ns -| self.started_ns >= limit_ns or now_ns -| self.advanced_ns >= stall_ns) return true;
+        if (published > self.published) {
+            self.published = published;
+            self.advanced_ns = now_ns;
+        }
+        return false;
+    }
+};
+
+test "privacy protected backfill watch requires new coverage and bounds total wait" {
+    const second = std.time.ns_per_s;
+    var watch = ProtectedBackfillWatch.init(0);
+    try std.testing.expect(!watch.expired(90 * second, 32));
+    try std.testing.expect(!watch.expired(150 * second, 0));
+    try std.testing.expect(!watch.expired(200 * second, 32));
+    try std.testing.expect(watch.expired(210 * second, 32));
+    watch = ProtectedBackfillWatch.init(0);
+    for (1..6) |i| try std.testing.expect(!watch.expired(i * 90 * second, i));
+    try std.testing.expect(watch.expired(ProtectedBackfillWatch.limit_ns, 6));
+}
+
 // Status/inspection/search only: no explicit replay or maintenance driver may
 // make this owner complete. This exercises the real bootstrap/debounce policy.
 fn waitForProtectedBackfillWithoutDrain(a: Allocator, db: *DB, name: []const u8, document: []const u8, count: usize, keep_a_serving: bool) !void {
-    const deadline = monotonicTimeNs() + 120 * std.time.ns_per_s;
+    var watch = ProtectedBackfillWatch.init(monotonicTimeNs());
     var next_a_check_ns: u64 = 0;
     var availability_queries: usize = 0;
     var availability_query_ns: u64 = 0;
     while (true) {
         var covered = false;
+        var published: u64 = 0;
         const stats = try db.stats(a);
         defer types.freeDBStats(a, stats);
         for (stats.indexes) |index| if (std.mem.eql(u8, index.name, name)) {
+            published = @min(index.doc_count, index.coverage_produced_count, count);
             covered = index.doc_count == count and index.coverage_produced_count == count and index.coverage_terminal_failed_count == 0;
         };
         db.core.index_manager.catalog_mutex.lockShared();
         const native_ready = db.core.index_manager.vectorBlockReadyForDenseIndex(name);
         db.core.index_manager.catalog_mutex.unlockShared();
+        const now_ns = monotonicTimeNs();
+        if (watch.expired(now_ns, published)) {
+            const diagnostic = try std.json.Stringify.valueAlloc(a, .{ .indexes = stats.indexes, .enrichment = stats.enrichment }, .{});
+            defer a.free(diagnostic);
+            std.debug.print("PROTECTED-BACKFILL timeout index={s} covered={} native_ready={} peak={} stalled_ms={} availability_queries={d} query_wall_ms={d} state={s}\n", .{ name, covered, native_ready, watch.published, (now_ns -| watch.advanced_ns) / std.time.ns_per_ms, availability_queries, availability_query_ns / std.time.ns_per_ms, diagnostic });
+            return error.ProtectedBackfillTimedOut;
+        }
         if (covered and native_ready) {
             if (db.getDocumentArtifactManifest(a, document, name) catch |err| switch (err) {
                 error.StorageReadTemporarilyUnavailable => null,
@@ -193328,12 +193373,6 @@ fn waitForProtectedBackfillWithoutDrain(a: Allocator, db: *DB, name: []const u8,
             // Bound observation to 10% of wall time even when exact fallback
             // searches are slow under the checked Debug allocator.
             next_a_check_ns = monotonicTimeNs() +| @max(std.time.ns_per_s, query_ns *| 9);
-        }
-        if (monotonicTimeNs() >= deadline) {
-            const diagnostic = try std.json.Stringify.valueAlloc(a, .{ .indexes = stats.indexes, .enrichment = stats.enrichment }, .{});
-            defer a.free(diagnostic);
-            std.debug.print("PROTECTED-BACKFILL timeout index={s} covered={} native_ready={} availability_queries={d} query_wall_ms={d} state={s}\n", .{ name, covered, native_ready, availability_queries, availability_query_ns / std.time.ns_per_ms, diagnostic });
-            return error.ProtectedBackfillTimedOut;
         }
         sleepNs(100 * std.time.ns_per_ms);
     }
