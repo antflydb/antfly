@@ -106,7 +106,6 @@ const LightOnNormRecord = CudaCompute.LightOnNormRecord;
 const create = CudaCompute.create;
 const deinit = CudaCompute.deinit;
 const inputProjectionGeometry = CudaCompute.inputProjectionGeometry;
-const lightOnBf16VisionEnabled = CudaCompute.lightOnBf16VisionEnabled;
 const lightOnNormCacheKey = CudaCompute.lightOnNormCacheKey;
 const lightOnProjectionFusionEnabled = CudaCompute.lightOnProjectionFusionEnabled;
 const lightOnProjectionResidualEnabled = CudaCompute.lightOnProjectionResidualEnabled;
@@ -403,99 +402,6 @@ pub fn lightOnAdjustedNormWeight(cb: *const ops.ComputeBackend, weight: CT, dim:
     }
     // A denied cache reservation keeps the ordinary owned result.
     return adjusted;
-}
-
-pub fn lightOnBf16VisionBlock(cb: *const ops.ComputeBackend, input_ct: CT, weights: [12]CT, positions: []const u32, rows: usize, hidden: usize, intermediate: usize, batch: usize, eps: f32, theta: f32) !?CT {
-    if (!lightOnBf16VisionEnabled(cb)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const compact = @import("../../../encoder_block_bf16.zig");
-    // A page past the vendor attention's sequence bound (a full-size page)
-    // takes the F32 tower, whose attention streams over keys.
-    if (batch != 0 and rows % batch == 0 and rows / batch > cudnn_sdpa_mod.max_ocr_vision_sequence) return null;
-    const layout = try compact.Layout.init(rows, hidden, intermediate, 0);
-    if (!compact.validRowGeometry(rows, batch) or positions.len != try checkedMul(rows, 2)) return error.InvalidShape;
-    if (!std.math.isFinite(eps) or eps <= 0 or !std.math.isFinite(theta) or theta <= 0) return error.InvalidShape;
-    const input = tensorFromCt(input_ct);
-    if (input.strict_resident_training or input.quant_type != null or (input.dtype != .f32 and input.dtype != .bf16)) return error.UnsupportedTensorType;
-    const count = try checkedMul(rows, hidden);
-    try ensureCount(input, count);
-    if (input.buffer.ptr == 0 or input.buffer.len < try checkedMul(count, input.dtype.byteSize())) return error.InvalidShape;
-    var w: [12]buffer_mod.DeviceBuffer = undefined;
-    var bias_bytes: usize = 0;
-    const weight_counts = [_]usize{ hidden, hidden, 3 * hidden * hidden, 3 * hidden, hidden * hidden, hidden, hidden, hidden, hidden * intermediate, intermediate, intermediate * hidden, hidden };
-    for (weights, 0..) |weight, index| {
-        const tensor = tensorFromCt(weight);
-        if (tensor.quant_type != null or tensor.strict_resident_training) return error.UnsupportedTensorType;
-        try ensureCount(tensor, weight_counts[index]);
-        const norm = index == 0 or index == 1 or index == 6 or index == 7;
-        if (norm) {
-            try ensureF32(tensor);
-            try ensureCount(tensor, hidden);
-            w[index] = tensor.buffer;
-        } else if (tensor.dtype == .bf16) {
-            w[index] = tensor.buffer;
-        } else {
-            // BF16 checkpoint biases are expanded by the general weight
-            // loader. This profile explicitly rounds any F32 bias once.
-            if (index != 3 and index != 5 and index != 9 and index != 11) return error.UnsupportedTensorType;
-            try ensureF32(tensor);
-            if (tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(weight_counts[index], 4)) return error.InvalidShape;
-            const bytes = try checkedMul(weight_counts[index], 2);
-            if (!tensor.owned_by_tensor and tensor.bf16_mirror.ptr != 0 and tensor.bf16_mirror.len >= bytes) {
-                w[index] = tensor.bf16_mirror;
-            } else {
-                bias_bytes = try std.math.add(usize, bias_bytes, bytes);
-                w[index] = tensor.buffer;
-            }
-        }
-    }
-    if (self.embedding_gemma2.cudnn_unavailable) return error.CudnnFailure;
-    if (self.embedding_gemma2.cudnn == null) self.embedding_gemma2.cudnn = try cudnn_sdpa_mod.Module.init(self.ctx.stream);
-    const attention = &self.embedding_gemma2.cudnn.?;
-    const key = cudnn_sdpa_mod.Key{ .batch = batch, .q_heads = hidden / 64, .kv_heads = hidden / 64, .sequence = rows / batch, .dim = 64, .scale = 0.125, .ocr_vision = true, .dtype = .bf16 };
-    const workspace_bytes = (try attention.workspaceBytesFor(key)) orelse return error.CudnnFailure;
-    if (workspace_bytes > try @import("../../../vision_memory_contract.zig").vendorWorkspaceLimit(rows, hidden)) return null;
-    // Retain the existing vendor-workspace admission and retirement
-    // policy; encoder temporaries create no additional retained pool.
-    if (self.run_budget) |budget| {
-        const limit = budget.limits.scratch_limit_bytes;
-        const growth = workspace_bytes -| self.embedding_gemma2.cudnn_attention_scratch.buffer.len;
-        if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return error.MemoryBudgetExceeded;
-    }
-    const vendor_workspace = try self.embedding_gemma2.cudnn_attention_scratch.acquire(&self.ctx, workspace_bytes);
-    const cached = try cachedLightOnMropePositions(self, positions);
-    const scratch_layout = try buffer_mod.WorkspaceLayout(4).init(.{
-        layout.bytes,
-        bias_bytes,
-        if (input.dtype == .f32) try checkedMul(count, 2) else 0,
-        if (cached == null) try checkedMul(positions.len, 4) else 0,
-    });
-    var backing = try allocOperationScratch(self, scratch_layout.bytes);
-    defer releaseDeviceBuffer(self, &backing);
-    const arena, const bias_pack, const converted, const local_positions = try scratch_layout.bind(backing);
-    const source = if (input.dtype == .bf16) input.buffer else converted;
-    const position_buffer = cached orelse local_positions;
-    const shape = try allocShape2(self.allocator, rows, hidden);
-    errdefer self.allocator.free(shape);
-    var output = try allocDeviceBuffer(self, try checkedMul(count, 2));
-    errdefer releaseDeviceBuffer(self, &output);
-    // After uploads/launches, all temporaries remain alive until a drain
-    // on failure. A failed reduced-precision block cannot fall back.
-    errdefer self.ctx.synchronize() catch {};
-    var bias_offset: usize = 0;
-    for ([_]usize{ 3, 5, 9, 11 }) |index| {
-        const tensor = tensorFromCt(weights[index]);
-        if (tensor.dtype != .f32 or w[index].ptr != tensor.buffer.ptr) continue;
-        const bias_count = weight_counts[index];
-        const destination = try bias_pack.borrowRange(bias_offset, bias_count * 2);
-        try self.kernels.launchF32ToBf16(&self.ctx, destination, tensor.buffer, bias_count);
-        w[index] = destination;
-        bias_offset += destination.len;
-    }
-    if (input.dtype == .f32) try self.kernels.launchF32ToBf16(&self.ctx, converted, input.buffer, count);
-    if (cached == null) try copyFromHostTracked(self, position_buffer, std.mem.sliceAsBytes(positions));
-    try self.lighton.vision_bf16.block(&self.ctx, &self.cublaslt.?, attention, key, arena, layout, cublasLtWorkspace(self), .{ .input = source, .output = output, .weights = w, .positions = position_buffer, .rows = rows, .hidden = hidden, .intermediate = intermediate, .batch = batch, .epsilon = eps, .theta = theta, .attention_workspace = vendor_workspace, .fused_mlp = self.lighton.fused_vision_mlp_enabled });
-    return createTensorWithDType(self, output, shape, count, .bf16);
 }
 
 /// Token IDs stay on the CUDA stream until the complete bounded burst

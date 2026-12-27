@@ -3100,46 +3100,6 @@ pub const CudaCompute = struct {
         if (!self.plan_frame.active) self.debug_cuda_graph_capture_disabled = true;
     }
 
-    pub fn lightOnBf16VisionEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!owns(cb)) return false;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.capability_profile == .lightonocr3 and self.lighton.precision == .bf16_vision and
-            !self.resident_training_cache and self.lazy_host_store == null and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
-            @import("encoder_block_bf16.zig").deviceSupported(lightOnDevice(self)) and self.cublaslt != null;
-    }
-
-    /// Called by the unpublished model loader after mandatory weights exist.
-    /// Every mirror has the same lifetime and ledger entry as an ordinary
-    /// model-owned BF16 weight. An unfunded bias is rounded in request scratch.
-    pub fn prepareCompactVisionBiases(self: *CudaCompute, biases: []const *CudaTensor) !void {
-        if (self.capability_profile != .lightonocr3 or self.lighton.precision != .bf16_vision or self.strict_f32_weights or
-            self.resident_training_cache or self.lazy_host_store != null or self.cublaslt == null or
-            !@import("encoder_block_bf16.zig").deviceSupported(lightOnDevice(self)) or self.kernels.f32_to_bf16 == null) return;
-        var pending = false;
-        errdefer if (pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        for (biases) |weight| {
-            if (weight.dtype != .f32 or weight.quant_type != null or weight.shape.len != 1 or weight.bf16_mirror.ptr != 0) continue;
-            if (weight.strict_resident_training or weight.owned_by_tensor or !weight.owns_buffer or
-                weight.shape[0] <= 0 or @as(usize, @intCast(weight.shape[0])) != weight.elem_count or weight.buffer.ptr == 0 or
-                weight.buffer.len < try checkedMul(weight.elem_count, 4)) return error.InvalidShape;
-            // Exact-size optional storage cannot take an oversized activation
-            // buffer from the pool. Both physical and process limits apply.
-            var mirror = buffer_mod.DeviceBuffer.alloc(&self.ctx, weight.elem_count * @sizeOf(u16)) catch |err| switch (err) {
-                error.CudaMemoryLimitExceeded => break,
-                else => return err,
-            };
-            errdefer discardUnpublishedDeviceBuffer(self, &mirror);
-            try self.kernels.launchF32ToBf16(&self.ctx, mirror, weight.buffer, weight.elem_count);
-            pending = true;
-            weight.bf16_mirror = mirror;
-            weight.owns_bf16_mirror = true;
-            self.noteDeviceBytes(mirror.len);
-            self.stats.device_alloc_calls += 1;
-            self.stats.resident_weight_bytes += mirror.len;
-        }
-        if (pending) try self.ctx.synchronize();
-    }
-
     pub fn boundedFusedHeadAvailable(cb: *const ops.ComputeBackend, head: CT, rows: usize, hidden: usize, vocab: usize) bool {
         if (!acceptsPhysicalImplementation(cb.vtable)) return false;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -10063,7 +10023,6 @@ pub const CudaCompute = struct {
     pub const snapshotLightOnNormFunding = lightonocr_family.snapshotLightOnNormFunding;
     pub const validateLightOnNormFundingForEpoch = lightonocr_family.validateLightOnNormFundingForEpoch;
     pub const lightOnAdjustedNormWeight = lightonocr_family.lightOnAdjustedNormWeight;
-    pub const lightOnBf16VisionBlock = lightonocr_family.lightOnBf16VisionBlock;
     pub const LightOnTokenBurst = lightonocr_family.LightOnTokenBurst;
     pub const beginLightOnTokenBurst = lightonocr_family.beginLightOnTokenBurst;
     pub const lightOnAttentionInputs = lightonocr_family.lightOnAttentionInputs;
@@ -49823,65 +49782,6 @@ test "CUDA vision automatic policy consumes resolved settings without a second e
     compute.capability_profile = null;
     try std.testing.expect(!compute.lightOnVisionQkvEnabled());
     try std.testing.expect(!compute.lightOnVisionMlpEnabled());
-}
-
-test "LightOnOCR3 CUDA compact vision bias is resident rounded once and optional under pressure" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    compute.capability_profile = .lightonocr3;
-    compute.lighton.precision = .bf16_vision;
-    const cb = compute.computeBackend();
-    if (!CudaCompute.lightOnBf16VisionEnabled(&cb)) return error.SkipZigTest;
-    const key = "model.visual.blocks.0.attn.proj.bias";
-    var values: [768]f32 = undefined;
-    for (&values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.013);
-    const host_weight = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(&values), .dtype = .f32, .shape = &.{values.len}, .name = key, .allocator = a, .owns_data = false, .owns_shape = false };
-    try compute.insertWeightFromTensor(try a.dupe(u8, key), &host_weight);
-    const weight = compute.resident_weights.getPtr(key).?;
-    const physical = compute.ctx.device_allocations.snapshot();
-    const resident = compute.stats.resident_weight_bytes;
-    try compute.ctx.device_allocations.setLimit(physical.live);
-    defer compute.ctx.device_allocations.setLimit(physical.limit) catch unreachable;
-    try compute.prepareCompactVisionBiases(&.{weight});
-    try std.testing.expectEqual(@as(u64, 0), weight.bf16_mirror.ptr);
-    try compute.ctx.device_allocations.setLimit(physical.limit);
-    try compute.prepareCompactVisionBiases(&.{weight});
-    const mirror = weight.bf16_mirror;
-    try std.testing.expect(mirror.ptr != 0 and weight.owns_bf16_mirror);
-    try compute.prepareCompactVisionBiases(&.{weight});
-    try std.testing.expectEqual(mirror.ptr, weight.bf16_mirror.ptr);
-    try std.testing.expectEqual(resident + values.len * 2, compute.stats.resident_weight_bytes);
-    var compact: [values.len]u16 = undefined;
-    try mirror.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&compact));
-    var source: [values.len]f32 = undefined;
-    try weight.buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&source));
-    try compute.ctx.synchronize();
-    try std.testing.expectEqualSlices(f32, &values, &source);
-    for (values, compact) |x, bits| try std.testing.expectEqual(f32ToBf16BitsRoundNearestEven(x), bits);
-}
-
-test "LightOn BF16 vision capability includes the portable artifact driver contract" {
-    var compute = metadataOnlyTestCompute();
-    compute.capability_profile = .lightonocr3;
-    compute.lighton.precision = .bf16_vision;
-    compute.ctx.debug_graph_capture_active = false;
-    compute.ctx.info.compute_major = 8;
-    compute.ctx.info.compute_minor = 0;
-    compute.ctx.info.driver_version = 12090;
-    compute.cublaslt = @as(cublaslt_mod.CublasLt, undefined);
-    // The capability reads the context, so it asks for this backend's own
-    // table rather than anything reporting the CUDA kind.
-    const cb = ops.ComputeBackend{ .ptr = &compute, .vtable = &vtable };
-    try std.testing.expect(!CudaCompute.lightOnBf16VisionEnabled(&cb));
-    compute.ctx.info.driver_version = 13000;
-    try std.testing.expect(CudaCompute.lightOnBf16VisionEnabled(&cb));
-    compute.ctx.info.compute_major = 7;
-    try std.testing.expect(!CudaCompute.lightOnBf16VisionEnabled(&cb));
-    compute.ctx.info.compute_major = 8;
-    compute.cublaslt = null;
-    try std.testing.expect(!CudaCompute.lightOnBf16VisionEnabled(&cb));
 }
 
 test "CUDA assigned gather index precondition preserves integers above F32 precision" {
