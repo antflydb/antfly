@@ -62,6 +62,9 @@ pub const Assistant = struct {
     config: gpt_mod.Config,
     /// Score the head over the best centroid clusters.
     screened: bool,
+    /// Prefix of the assistant's own (non-model) weight names on the
+    /// backend that runs it.
+    name_prefix: []const u8 = companion_prefix,
 
     pub fn init(mapped: gpt_mod.Config, screened: bool) Assistant {
         var config = mapped;
@@ -354,12 +357,13 @@ fn draftStep(
     const vocab: usize = cfg.vocab_size;
     const joined = try backend.concat(embedding, activation, 1, backbone, backbone);
     defer backend.free(joined);
-    const pre_w = try backend.getWeight(companion_prefix ++ "pre_projection.weight");
+    var name_buf: [128]u8 = undefined;
+    const pre_w = try backend.getWeight(try std.fmt.bufPrint(&name_buf, "{s}pre_projection.weight", .{assistant.name_prefix}));
     defer backend.free(pre_w);
     const input = try backend.linearNoBias(joined, pre_w, 1, backbone * 2, draft_hidden);
     const hidden = try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(backend, allocator, cfg, input, .{}, 1, ctx.total_sequence_len, ctx, null);
     defer backend.free(hidden);
-    const post_w = try backend.getWeight(companion_prefix ++ "post_projection.weight");
+    const post_w = try backend.getWeight(try std.fmt.bufPrint(&name_buf, "{s}post_projection.weight", .{assistant.name_prefix}));
     defer backend.free(post_w);
     const projected = try backend.linearNoBias(hidden, post_w, 1, draft_hidden, backbone);
     errdefer backend.free(projected);
@@ -367,9 +371,9 @@ fn draftStep(
     defer backend.free(lm_w);
     const token = token: {
         if (assistant.screened) screen: {
-            const centroids = backend.getWeight(companion_prefix ++ "masked_embedding.centroids.weight") catch break :screen;
+            const centroids = backend.getWeight(std.fmt.bufPrint(&name_buf, "{s}masked_embedding.centroids.weight", .{assistant.name_prefix}) catch break :screen) catch break :screen;
             defer backend.free(centroids);
-            const ordering = backend.getWeight(companion_prefix ++ "masked_embedding.token_ordering") catch break :screen;
+            const ordering = backend.getWeight(std.fmt.bufPrint(&name_buf, "{s}masked_embedding.token_ordering", .{assistant.name_prefix}) catch break :screen) catch break :screen;
             defer backend.free(ordering);
             const clusters: usize = cfg.mtp_num_centroids;
             if (try backend.clusterScreenedArgmaxTensor(&.{

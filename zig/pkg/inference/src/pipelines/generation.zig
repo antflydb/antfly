@@ -7833,6 +7833,7 @@ pub const NativeGenerationPipeline = struct {
         const on_target = try planned_speculation.debugDraftToken(&self.cb, allocator, self.gpt_config, &planned.assistant, &plain.cache, start, start, scaled, planned.activation);
         var plain_assistant = planned.assistant;
         plain_assistant.config.weight_prefix = "";
+        plain_assistant.name_prefix = "";
         const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
         var draft_view = (try gpt_arch.PlainKvCache.initPaged(&draft_cb, allocator, &self.gpt_config, manager, decode_state.kv_storage, decode_state.sequence_id.?, decode_state.pool_id.?, .{})) orelse return error.UnsupportedOperation;
         defer draft_view.deinit(&draft_cb);
