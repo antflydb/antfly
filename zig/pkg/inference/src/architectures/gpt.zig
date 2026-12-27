@@ -1560,6 +1560,32 @@ pub fn forwardLogitsTensor(
     return (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, effective_decode_context, ple_vectors)).logits;
 }
 
+/// The final-norm hidden rows of `input_ids` (the LM head's input), with the
+/// same arithmetic `forwardLogitsTensor` takes before its head. A speculative
+/// verify step keeps these rows: the row that chose a token is the drafter's
+/// next input.
+pub fn forwardFinalHiddenRows(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+) !CT {
+    const hidden_size = config.hidden_size;
+    const query_seq_len = actualQuerySeqLen(seq_len, decode_context);
+    const total = batch * query_seq_len;
+    const embed_w = try getEmbeddingWeight(cb, config);
+    defer cb.free(embed_w);
+    const embedded = try cb.embeddingLookup(embed_w, input_ids, total, hidden_size);
+    const hidden = try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, total, hidden_size);
+    const ple_vectors = try computePleVectors(cb, allocator, config, input_ids, hidden, total);
+    defer if (ple_vectors) |pv| cb.free(pv);
+    const result = try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors);
+    return result.hidden;
+}
+
 /// Run embeddings and transformer layers for KV/cache side effects without
 /// projecting logits or materializing anything on the host.
 pub fn forwardHiddenOnly(

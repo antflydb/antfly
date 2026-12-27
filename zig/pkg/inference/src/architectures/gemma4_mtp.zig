@@ -236,6 +236,22 @@ fn targetKvDonorLayer(target_config: gpt_mod.Config, wants_sliding: bool) ?u32 {
     return donor;
 }
 
+/// The assistant's config with its layers mapped to the target's KV donor
+/// layers (the env-selected donor mode, `shared_type` by default).
+pub fn assistantConfigForTarget(target_config: gpt_mod.Config, draft_config: gpt_mod.Config) !gpt_mod.Config {
+    if (!draft_config.gemma4_mtp_assistant or draft_config.mtp_backbone_hidden_size == 0) return error.InvalidDraftModelForGeneration;
+    if (target_config.hidden_size != draft_config.mtp_backbone_hidden_size) return error.IncompatibleDraftModel;
+    var cfg = draft_config;
+    try prepareDraftConfigForMtp(target_config, &cfg, kvDonorModeFromEnv());
+    return cfg;
+}
+
+/// Whether the assistant scores its head over centroid clusters
+/// (`ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING=1`, ordered embeddings).
+pub fn screenedHead(draft_config: gpt_mod.Config) bool {
+    return wantsMaskedEmbeddingArgmax(draft_config);
+}
+
 fn prepareDraftConfigForMtp(
     target_config: gpt_mod.Config,
     draft_config: *gpt_mod.Config,
