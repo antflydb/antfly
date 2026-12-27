@@ -11370,6 +11370,7 @@ pub const ApiHttpServer = struct {
         route: std.json.Parsed(?managed_birth.PointRoute),
         lookup: managed_birth.PointRouteRequest,
         grant: []u8,
+        fence: ManagedReadFence,
 
         fn deinit(self: *ManagedSqlPoint) void {
             std.crypto.secureZero(u8, self.grant);
@@ -11601,7 +11602,6 @@ pub const ApiHttpServer = struct {
     }
 
     fn readManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, minimum_index: u64, decrypt: ManagedSqlDecryption, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, context: api_operation.RequestContext) !?managed_client.OwnedRow {
-        const fence = try ManagedReadFence.capture(identity);
         var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, .select, mutation, decrypt, false, context);
         defer admitted.deinit();
         const route = admitted.route.value.?;
@@ -11613,11 +11613,11 @@ pub const ApiHttpServer = struct {
             .minimum_index = minimum_index,
             .decrypt = decrypt != .none,
         }, context)) orelse {
-            try fence.confirm(context);
+            try admitted.fence.confirm(context);
             return null;
         };
         errdefer result.deinit();
-        try fence.confirm(context);
+        try admitted.fence.confirm(context);
         if (result.row.version == null or (decrypt != .none and result.row.private_value == null)) return error.InvalidManagedReadResult;
         return result;
     }
@@ -11739,12 +11739,16 @@ pub const ApiHttpServer = struct {
 
     fn readAdmittedManagedOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, admitted: *const ManagedSqlPoint, operation: ManagedOperation.Operation, context: api_operation.RequestContext) !ManagedOperation.QualifiedObservation {
         const route = admitted.route.value.?;
-        return (try self.managedPointClient()).readOperation(alloc, route, .{
+        const observation = try (try self.managedPointClient()).readOperation(alloc, route, .{
             .lookup = admitted.lookup,
             .expected = route.range,
             .grant = admitted.grant,
             .operation = operation,
         }, context);
+        // Preparation also reads the operation window. Neither a new ticket
+        // nor an old decision may be released under a changed admission.
+        try admitted.fence.confirm(context);
+        return observation;
     }
 
     fn verifyManagedOperationTicket(self: *const ApiHttpServer, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, route: managed_birth.PointRoute, action: ManagedOperationTicket.Action, ticket: ManagedOperationTicketInput) !ManagedOperation.Operation {
@@ -11773,6 +11777,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: ManagedSqlDecryption, tracked: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
+        const fence = try ManagedReadFence.capture(identity);
         const principal = try self.managedSqlPrincipal(identity, decrypt, context);
         var serving = lookup;
         serving.require_serving = true;
@@ -11792,7 +11797,7 @@ pub const ApiHttpServer = struct {
             .decrypt = decrypt,
             .tracked = tracked,
         });
-        return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant };
+        return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant, .fence = fence };
     }
 
     const SqlPrincipal = @import("antfly_local_sources").system_catalog_privileges.Principal;
@@ -47501,6 +47506,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         transport_error: ?anyerror = null,
         decrypted: usize = 0,
         revoke_on_read: ?*usermgr.UserManager = null,
+        replace_on_observation: ?*usermgr.UserManager = null,
         planned_ranges: usize = 0,
         streamed_ranges: usize = 0,
         confirmed_ranges: usize = 0,
@@ -47987,6 +47993,11 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 defer parsed.deinit();
                 if (parsed.value.operation) |operation| {
                     try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write, false, operation);
+                    if (self.replace_on_observation) |manager| {
+                        self.replace_on_observation = null;
+                        try manager.setRowFilter("clinician", "docs", "{}");
+                        try manager.removeRowFilter("clinician", "docs");
+                    }
                     const result: tracked_storage.QualifiedObservation = if (self.committed_operation) |committed| .{
                         .observation = if (std.meta.eql(committed, operation))
                             .{ .committed = .{ .term = 3, .index = 9, .outcome = self.tracked_outcome } }
@@ -48318,8 +48329,17 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqualStrings("visits", result.columns[0].name);
         try std.testing.expectEqual(before, fixture.decrypted);
     }
+    // reverse is a recognized text function. Even a reader with decrypt
+    // permission must not fetch the bytea column for this invalid call.
+    {
+        const calls_before = fixture.delivered;
+        req.statement = "SELECT reverse(notes) FROM research.records WHERE _id = 'row'";
+        try std.testing.expectError(error.SqlTypeMismatch, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+        try std.testing.expectEqual(calls_before, fixture.delivered);
+        try std.testing.expectEqual(before, fixture.decrypted);
+    }
     for ([_]struct { sql: []const u8, predicate: bool = false }{
-        .{ .sql = "SELECT reverse(notes) FROM research.records WHERE _id = 'row'" },
+        .{ .sql = "SELECT missing_column FROM research.records WHERE _id = 'row'" },
         .{ .sql = "SELECT length(notes) FROM research.records WHERE _id = 'row'", .predicate = true },
         .{ .sql = "SELECT digest(notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
         .{ .sql = "SELECT hmac('public', notes, 'sha256') FROM research.records WHERE _id = 'row'", .predicate = true },
@@ -48525,6 +48545,18 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .descriptors = changed_descriptors,
     } });
     try std.testing.expectError(error.Forbidden, rebound.observe(&adapter, ra, &prepared_ticket));
+
+    // Restoring the identical access policy does not retroactively authorize
+    // the old read. A new read under the restored policy is permitted.
+    const before_observations = fixture.tracked_writes;
+    fixture.replace_on_observation = &auth.manager;
+    try std.testing.expectError(error.Forbidden, prepared_binding.prepare(&adapter, ra));
+    try std.testing.expect(fixture.replace_on_observation == null);
+    fixture.replace_on_observation = &auth.manager;
+    try std.testing.expectError(error.Forbidden, prepared_binding.observe(&adapter, ra, &prepared_ticket));
+    try std.testing.expect(fixture.replace_on_observation == null);
+    try std.testing.expect((try prepared_binding.observe(&adapter, ra, &prepared_ticket)).observation == .unknown);
+    try std.testing.expectEqual(before_observations, fixture.tracked_writes);
 
     // Lose a tracked INSERT reply. Recover only a confirmed commit under
     // a fresh grant, and never send the mutation a second time.
