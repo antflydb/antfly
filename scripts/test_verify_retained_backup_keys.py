@@ -5912,6 +5912,11 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "recheck_budget",
         "recheck_keyring_change",
         "recheck_signature",
+        *(
+            f"sync_{phase}_{member}"
+            for phase in ("renamed", "released")
+            for member in ("keyring", "blob", "reference", "refs", "root")
+        ),
         "published",
         "retained_ref",
         "stale_inventory",
@@ -6141,6 +6146,52 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()
         }
         assert not checked
+        return
+    if case.startswith("sync_"):
+        from recovery import staging as workspace
+
+        _, phase, member = case.split("_")
+        sync = workspace.sync_directory
+        changed = []
+
+        def change_during_sync(path):
+            sync(path)
+            if path != dest or not (dest / "refs").exists():
+                return
+            marker = list(dest.glob(".antfly-stage-*"))
+            if bool(marker) != (phase == "renamed"):
+                return
+            target = {
+                "keyring": tmp_path / "shards",
+                "blob": next((dest / "blobs/sha256").iterdir()),
+                "reference": dest / "refs/daily",
+                "refs": dest / "refs/late",
+                "root": dest / "late",
+            }[member]
+            previous = target.read_bytes() if target.exists() else None
+            changed.append((target, previous))
+            target.write_bytes(b"x" * len(previous) if previous else b"late")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace, "sync_directory", change_during_sync)
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out
+        assert len(changed) == 1
+        assert (dest / "refs").is_dir()
+        assert bool(list(dest.glob(".antfly-stage-*"))) == (phase == "renamed")
+        # A lost reply after either sync can be resolved by reauthenticating
+        # the exact original selection. No archive bytes need recopying.
+        target, previous = changed[0]
+        if previous is None:
+            target.unlink()
+        else:
+            target.write_bytes(previous)
+        rechecking = True
+        mode = "--resume" if phase == "renamed" else "--verify-published"
+        assert staging.main([*arguments, mode]) == 0
+        assert json.loads(capsys.readouterr().out)["verified_object_count"] == 2
+        assert checked == ["verify-manifest", "verify", "verify"]
+        assert not list(dest.glob(".antfly-stage-*"))
         return
     if case == "recheck_final_sync":
         import errno
@@ -6424,6 +6475,29 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert (dest / "preserve").read_text() == "keep"
         else:
             assert not dest.exists()
+
+
+def test_native_staging_preserves_published_copy_on_lost_refs(tmp_path, monkeypatch):
+    from recovery import staging
+
+    root = tmp_path / "stage"
+    stage = staging.NativeStage(root, "selection", False, None)
+    sync = staging.sync_directory
+
+    def lose_refs(path):
+        sync(path)
+        if path == root and (root / "refs").exists():
+            (root / "refs").rename(tmp_path / "detached")
+
+    monkeypatch.setattr(staging, "sync_directory", lose_refs)
+    with pytest.raises(ValueError, match="directory changed"), stage.locked():
+        stage.metadata(stage.refs / "daily", b"approved")
+        stage.metadata("blobs/sha256/object", b"archive")
+        stage.publish(lambda: True)
+    # A lost selection after rename must never trigger fresh-copy cleanup.
+    assert stage.marker.is_dir()
+    assert (root / "blobs/sha256/object").read_bytes() == b"archive"
+    assert (tmp_path / "detached/daily").read_bytes() == b"approved"
 
 
 def test_native_staging_cancellation_lost_reply(tmp_path):

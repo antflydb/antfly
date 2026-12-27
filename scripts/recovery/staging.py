@@ -56,6 +56,7 @@ class NativeStage:
         self.resume = resume
         self.directories = {}
         self.files = set()
+        self.references = {}
         self._buffer = None
 
     def transfer_buffer(self):
@@ -172,6 +173,7 @@ class NativeStage:
                 if (
                     creating
                     and not interrupted
+                    and not self.published
                     and not (self.root / "refs").exists()
                     and os.path.samestat(info, self.root.lstat())
                 ):
@@ -217,6 +219,11 @@ class NativeStage:
             yield stream
             if not self.published:
                 stream.flush()
+            if path.parent == self.root / self.refs:
+                # The enclosing directory will move from refs.pending to
+                # refs. Pin the file by name relative to that inode.
+                self.references[path.name] = file_generation(os.fstat(fd))
+            if not self.published:
                 os.fsync(fd)
 
     def published_metadata(self, relative, observed, limit):
@@ -289,6 +296,33 @@ class NativeStage:
     def sync(self):
         for path in reversed(self.directories):
             sync_directory(path)
+        self.check_references()
+
+    def check_references(self):
+        refs = self.root / self.refs
+        for name, generation in self.references.items():
+            try:
+                info = self.check(refs / name, stat.S_ISREG)
+            except FileNotFoundError as exc:
+                raise ValueError("staging directory changed") from exc
+            if info.st_nlink != 1 or file_generation(info) != generation:
+                raise ValueError("staged reference changed")
+
+    def _changed_directory(self, scanned, path, names):
+        # Only the root and refs may change during publication. Keep the
+        # original inode and check exact names before accepting new timestamps.
+        info = self.check(path, stat.S_ISDIR)
+        if info.st_ino != scanned[path][1]:
+            raise ValueError("staging directory changed")
+        scanned[path] = file_generation(info)
+        remaining = set(names)
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name not in remaining:
+                    raise ValueError("unexpected staged entry")
+                remaining.remove(entry.name)
+        if remaining:
+            raise ValueError("missing staged entries")
 
     def publish(self, validate):
         # Compare actual names, including their spelling on case-folding
@@ -299,6 +333,7 @@ class NativeStage:
         # a second full tree or retaining unexpected entries in memory.
         directories = set(self.directories) - {self.root}
         scanned = {}
+        root_names = set()
         for path, inode in self.directories.items():
             info = self.check(path, stat.S_ISDIR)
             if info.st_ino != inode:
@@ -315,20 +350,43 @@ class NativeStage:
                         self.files.remove(child)
                     else:
                         raise ValueError("unexpected staged entry")
+                    if path == self.root:
+                        root_names.add(entry.name)
         if self.files or directories:
             raise ValueError("missing staged entries")
-        if not validate():
-            raise ValueError("recovery inputs changed")
-        # The verifier pins individual files, so it cannot see a new ref
-        # added after enumeration. Recheck each directory generation after
-        # the potentially long verification pass, including on receipt replay.
-        for path, generation in scanned.items():
-            if file_generation(self.check(path, stat.S_ISDIR)) != generation:
-                raise ValueError("staging directory changed")
+
+        def confirm():
+            if not validate():
+                raise ValueError("recovery inputs changed")
+            self.check_references()
+            # File pins alone cannot see an additional ref or object.
+            for path, generation in scanned.items():
+                if file_generation(self.check(path, stat.S_ISDIR)) != generation:
+                    raise ValueError("staging directory changed")
+
+        confirm()
         if self.verify_published:
             return
         if not self.published:
-            (self.root / self.refs).rename(self.root / "refs")
+            pending = self.root / self.refs
+            published = self.root / "refs"
+            pending.rename(published)
+            self.refs = Path("refs")
+            self.published = True
+            scanned[published] = scanned.pop(pending)
+            root_names.remove(pending.name)
+            root_names.add(published.name)
+            self._changed_directory(scanned, published, self.references)
+            self._changed_directory(scanned, self.root, root_names)
             sync_directory(self.root)
+            # Keep the marker for --resume until the renamed selection
+            # and its verification inputs have survived directory sync.
+            confirm()
         self.marker.rmdir()
+        del scanned[self.marker]
+        root_names.remove(self.marker.name)
+        self._changed_directory(scanned, self.root, root_names)
         sync_directory(self.root)
+        # No receipt on uncertainty here. The next process must use
+        # --verify-published and authenticate the selection from scratch.
+        confirm()

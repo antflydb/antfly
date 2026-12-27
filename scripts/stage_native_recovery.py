@@ -251,6 +251,7 @@ def stage(args):
             prepared.append(result)
         # No trust survives a restart. Authenticate only when the full set
         # is present, so pending batches never rescan earlier archives.
+        workspace.check_references()
         if not current_generations(observed):
             raise ValueError("recovery inputs changed during transfer")
         verified_pins = set()
@@ -315,8 +316,7 @@ def copy_generation(args, copy, workspace, observed, copied):
     del manifest
     signature_path = args.destination.absolute() / signature_member
     if workspace is not None and not detached:
-        unpublished = workspace.metadata(workspace.refs / backup_id, ref)
-        observed.append(recovery_generation(unpublished))
+        workspace.metadata(workspace.refs / backup_id, ref)
         workspace.metadata(manifest_member, encoded)
         staged_seal = workspace.metadata(Path("seals") / digest, seal)
         observed.append(recovery_generation(staged_seal))
