@@ -3298,7 +3298,7 @@ def test_released_auth_directory_enrollment(
             source.rename(source.with_name("original-auth"))
             protected.rename(source)
             monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(new))
-            server.command[0] = binary
+            server.command = (binary, *server.command[1:])
             for _ in range(2):
                 server.restart()
                 api.s.headers["Authorization"] = "Bearer " + key["encoded"]

@@ -101,23 +101,40 @@ def test_released_enrollment_and_hybrid_successor(storage, tmp_path, vector):
     )
     verifier = (new_row[0] + b":mldsa87", public)
     marker = (new_row[0] + b":native-restore-mldsa87", pin)
-    original = archive_helpers._checkpoint([old_row, new_row, verifier, marker])
+    # The archive contains public verifiers. The private checkpoint must
+    # independently authorize both the decoder and the root-specific policy.
+    incarnation = previous["metadata_incarnation"].encode()
+    activation = archive_helpers._activation(version=339, owner=incarnation)
+    rows = [old_row, new_row, verifier, marker]
+    original = archive_helpers._checkpoint([activation, *rows])
     digest = hashlib.sha256(original).hexdigest()
     checkpoint = tmp_path / "checkpoint"
     archive = tmp_path / "public"
     restored = tmp_path / "restored"
+    # Use the digest of each candidate to isolate activation from integrity.
+    for private in (
+        [],
+        [archive_helpers._activation(version=338, owner=incarnation)],
+        [archive_helpers._activation(version=339, owner=b"2" * 32)],
+    ):
+        candidate = archive_helpers._checkpoint([*private, *rows])
+        checkpoint.write_bytes(candidate)
+        storage(checkpoint, archive, hashlib.sha256(candidate).hexdigest(), reject=True)
     checkpoint.write_bytes(original)
     storage(checkpoint, archive, digest, pq_verifiers=1)
 
     # Missing activation policy or a conflicting enrollment must block recovery.
-    checkpoint.write_bytes(archive_helpers._checkpoint([]))
-    storage(checkpoint, restored, digest, archive=archive, reject=True)
+    for surviving in ([activation], [marker]):
+        checkpoint.write_bytes(archive_helpers._checkpoint(surviving, flags=1))
+        storage(checkpoint, restored, digest, archive=archive, reject=True)
     substituted = _identity_row(
         dict(previous, public_key=list(bytes.fromhex(identity["public_key"])))
     )
-    checkpoint.write_bytes(archive_helpers._checkpoint([substituted, marker]))
+    checkpoint.write_bytes(
+        archive_helpers._checkpoint([activation, substituted, marker])
+    )
     storage(checkpoint, restored, digest, archive=archive, reject=True)
-    checkpoint.write_bytes(archive_helpers._checkpoint([marker]))
+    checkpoint.write_bytes(archive_helpers._checkpoint([activation, marker]))
     report = storage(checkpoint, restored, digest, archive=archive, pq_verifiers=1)
     assert report["restored_rows"] == 3
     assert restored.read_bytes() == original
