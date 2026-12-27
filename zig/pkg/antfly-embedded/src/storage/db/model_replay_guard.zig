@@ -50,6 +50,109 @@ pub const KeyPage = struct {
     }
 };
 
+/// A replay limit counts visible rows. A range can contain arbitrarily
+/// many expired documents or unpublished privacy projections. Keep these
+/// point results off the snapshot's transaction-lifetime read cache.
+pub const Visibility = struct {
+    const Scope = @import("../backend_erased.zig").ReadScope;
+    const Txn = @import("../docstore.zig").DocStore.Txn;
+    const max_rows = 64;
+    const max_bytes = 64 * 1024;
+    const Timestamps = struct {
+        ids: [max_rows][]const u8 = undefined,
+        keys: [max_rows][]const u8 = undefined,
+        count: usize = 0,
+        bytes: usize = 0,
+        retained: usize = 0,
+        window: usize = 1,
+        scratch: std.heap.ArenaAllocator,
+    };
+
+    page: *KeyPage,
+    txn: *Txn,
+    alloc: std.mem.Allocator,
+    now: u64,
+    duration: u64,
+    keys_only: bool,
+    scope: ?Scope = null,
+    pending: ?*Timestamps = null,
+
+    pub fn deinit(self: *Visibility) void {
+        if (self.scope) |*s| s.close();
+        if (self.pending) |batch| {
+            batch.scratch.deinit();
+            self.alloc.destroy(batch);
+        }
+    }
+
+    /// Reuse one result scope per protected row or sorted timestamp batch.
+    pub fn nextScope(self: *Visibility) !*Scope {
+        if (self.scope) |*s| {
+            s.reset() catch |err| {
+                if (err != error.ReadScopeResetUnsupported) return err;
+                s.close();
+                self.scope = null;
+            };
+        }
+        if (self.scope == null) self.scope = try self.txn.openReadScope(self.alloc);
+        return &self.scope.?;
+    }
+
+    pub fn queueTimestamp(self: *Visibility, primary: []const u8, id: []const u8) !bool {
+        if (self.pending == null) {
+            const batch = try self.alloc.create(Timestamps);
+            batch.* = .{ .scratch = .init(self.alloc) };
+            self.pending = batch;
+        }
+        const batch = self.pending.?;
+        // The decoder borrows unescaped IDs directly from the primary.
+        // Only escaped IDs need storage beyond the timestamp key copy.
+        const borrowed = id.ptr == primary[1..].ptr;
+        const size = primary.len +| (if (borrowed) 0 else id.len);
+        if (batch.bytes +| size > max_bytes and !try self.flush()) return false;
+        const a = batch.scratch.allocator();
+        // A primary and its timestamp share the escaped owner prefix.
+        // Replacing the final kind preserves cursor order, even for NUL IDs.
+        const ttl = try a.dupe(u8, primary);
+        ttl[ttl.len - 1] = @import("../internal_keys.zig").ttl_kind;
+        batch.keys[batch.count] = ttl;
+        batch.ids[batch.count] = if (borrowed) ttl[1..][0..id.len] else try a.dupe(u8, id);
+        batch.bytes +|= size;
+        batch.retained +|= publication.InvocationPage.retainedBytes(self.page.name, id);
+        batch.count += 1;
+        // A dense range needs only one lookahead, even if the page
+        // ended exactly on the preceding batch boundary.
+        const full = batch.count > self.page.limit -| self.page.keys.items.len or batch.retained > self.page.remaining;
+        if (batch.count == max_rows or batch.bytes >= max_bytes or (full and batch.count >= batch.window)) return self.flush();
+        return true;
+    }
+
+    pub fn flush(self: *Visibility) !bool {
+        const ttl = @import("../ttl.zig");
+        if (self.page.more) return false;
+        const batch = self.pending orelse return true;
+        if (batch.count == 0) return true;
+        const scope = try self.nextScope();
+        var values: [max_rows]?[]const u8 = undefined;
+        try scope.getManySorted(batch.keys[0..batch.count], values[0..batch.count]);
+        const before = self.page.keys.items.len;
+        for (batch.ids[0..batch.count], values[0..batch.count]) |id, value| {
+            if (value) |raw| if (ttl.sourceTimestamp(raw)) |instant| {
+                if (ttl.isExpired(instant, self.duration, self.now)) continue;
+            };
+            if (!try self.page.append(id)) return false;
+        }
+        // An expired run should still benefit from sorted reads for a
+        // one-row page. Never speculate past a protected projection.
+        batch.window = if (self.keys_only and before == self.page.keys.items.len) @min(max_rows, 2 * batch.count) else 1;
+        batch.count = 0;
+        batch.bytes = 0;
+        batch.retained = 0;
+        if (!batch.scratch.reset(.{ .retain_with_limit = max_bytes })) _ = batch.scratch.reset(.free_all);
+        return true;
+    }
+};
+
 test "content aware OCR model replay bounds long keys before copying the next ID" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
