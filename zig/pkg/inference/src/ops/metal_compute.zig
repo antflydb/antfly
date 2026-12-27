@@ -20698,6 +20698,94 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try self.takeTensor(output);
     }
 
+    /// `ComputeBackend.groupedAttention` (token-major operands) through the
+    /// segment attention kernels (`decoderRuntimeSegmentAttentionGroupedF32Device`,
+    /// widths 256 and 512): the key segments are joined on the device, and
+    /// each query row's visibility is one or two key ranges, the causal window
+    /// ending at the row and, inside a visible span, the span's later keys.
+    fn groupedAttentionOp(ctx: *anyopaque, request: *const ops.GroupedAttentionRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const r = request;
+        if (r.head_major_operands) return null;
+        if (r.dim != 256 and r.dim != 512) return null;
+        if (r.keys.len == 0 or r.keys.len != r.values.len or r.rows == 0 or r.kv_heads == 0 or r.heads % r.kv_heads != 0) return error.InvalidShape;
+        const cb = self.computeBackend();
+        const kv_width = r.kv_heads * r.dim;
+        var keys: usize = 0;
+        var segment_rows: [8]usize = undefined;
+        if (r.keys.len > segment_rows.len) return null;
+        for (r.keys, 0..) |key, i| {
+            const shape = (try cb.tensorShapeFixed(2, key)) orelse return error.InvalidShape;
+            if (shape[1] != kv_width or shape[0] <= 0) return error.InvalidShape;
+            segment_rows[i] = @intCast(shape[0]);
+            keys += segment_rows[i];
+        }
+        if (r.causal and keys < r.rows) return error.InvalidShape;
+        // One key and one value tensor: the segments in order.
+        var joined: [2]?CT = .{ null, null };
+        defer for (joined) |maybe| if (maybe) |t| cb.free(t);
+        for ([_][]const CT{ r.keys, r.values }, 0..) |segments, which| {
+            if (segments.len == 1) continue;
+            var acc = segments[0];
+            var acc_rows = segment_rows[0];
+            var owned = false;
+            for (segments[1..], segment_rows[1..segments.len]) |next, rows| {
+                const out = try cb.primConcatPrim(acc, next, 0, &.{ @intCast(acc_rows), @intCast(kv_width) }, &.{ @intCast(rows), @intCast(kv_width) });
+                if (owned) cb.free(acc);
+                acc = out;
+                owned = true;
+                acc_rows += rows;
+            }
+            joined[which] = acc;
+        }
+        const key = joined[0] orelse r.keys[0];
+        const value = joined[1] orelse r.values[0];
+        const ranges = try self.allocator.alloc(u32, r.rows * 6);
+        defer self.allocator.free(ranges);
+        const query_positions = try self.allocator.alloc(i32, r.rows);
+        defer self.allocator.free(query_positions);
+        const key_positions = try self.allocator.alloc(i32, keys);
+        defer self.allocator.free(key_positions);
+        for (key_positions, 0..) |*position, i| position.* = @intCast(i);
+        const first = keys - r.rows;
+        for (0..r.rows) |row| {
+            const slot = ranges[row * 6 ..][0..6];
+            @memset(slot, 0);
+            query_positions[row] = @intCast(if (r.causal) first + row else row);
+            if (!r.causal) {
+                slot[1] = @intCast(keys);
+                continue;
+            }
+            const position = first + row;
+            const lo = if (r.window == 0) 0 else (position + 1) -| r.window;
+            slot[0] = @intCast(lo);
+            slot[1] = @intCast(position + 1);
+            for (r.spans) |span| {
+                if (position >= span[0] and position < span[1]) {
+                    if (span[1] > keys or (r.window != 0 and span[1] - span[0] > r.window)) return null;
+                    // The window still bounds the keys before the row, as
+                    // on CUDA; a span no longer than the window starts
+                    // inside it.
+                    slot[2] = @intCast(position + 1);
+                    slot[3] = span[1];
+                }
+            }
+        }
+        return segmentAttentionGroupedOp(ctx, r.query, key, value, &.{
+            .visibility = .{
+                .ranges = ranges,
+                .query_positions = query_positions,
+                .key_positions = key_positions,
+                .queries = r.rows,
+                .keys = keys,
+                .num_heads = r.heads,
+                .head_dim = r.dim,
+            },
+            .num_kv_heads = r.kv_heads,
+            .score_scale = r.score_scale,
+        });
+    }
+
     fn embeddingComposeRowsOp(ctx: *anyopaque, wrappers: ?CT, media: CT, map: []const i32, width: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (map.len == 0 or width == 0 or try std.math.mul(usize, map.len, width) > std.math.maxInt(u32)) return error.InvalidTensorShape;
@@ -43108,6 +43196,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.scaledDotProductAttention = scaledDotProductAttentionOp;
         vt.segmentAttention = segmentAttentionOp;
         vt.segmentAttentionGrouped = segmentAttentionGroupedOp;
+        vt.groupedAttention = groupedAttentionOp;
         vt.maskedMeanRows = maskedMeanRowsOp;
         vt.maskedMeanNormalizedRows = maskedMeanNormalizedRowsOp;
         vt.regions.vision.splitRotaryQkv = splitRotaryQkvOp;
@@ -66626,4 +66715,110 @@ test "metal_compute: block-scaled routed experts match the routed FFN stages" {
     var nonzero = false;
     for (expected) |v| nonzero = nonzero or (v & 0x7fff) != 0;
     try std.testing.expect(nonzero);
+}
+
+test "metal_compute: grouped attention over token-major key segments agrees with an F64 oracle" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var metal_ws = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&metal_ws);
+        metal_ws.lazy_weights.deinit(a);
+    }
+    var metal_compute = try MetalCompute.init(a, &metal_ws, null);
+    defer metal_compute.deinit();
+    const cb = metal_compute.computeBackend();
+    // A prompt chunk after a retained sliding prefix (causal, window, an
+    // image span), a global chunk (no window, two spans), and a canvas over a
+    // prefix (unmasked).
+    const Case = struct { kv_heads: usize, dim: usize, rows: usize, prefix: usize, causal: bool, window: usize, spans: []const [2]u32 };
+    for ([_]Case{
+        .{ .kv_heads = 8, .dim = 256, .rows = 96, .prefix = 70, .causal = true, .window = 64, .spans = &.{.{ 90, 140 }} },
+        .{ .kv_heads = 2, .dim = 512, .rows = 48, .prefix = 30, .causal = true, .window = 0, .spans = &.{ .{ 35, 45 }, .{ 50, 70 } } },
+        .{ .kv_heads = 2, .dim = 512, .rows = 64, .prefix = 77, .causal = false, .window = 0, .spans = &.{} },
+    }) |case| {
+        const heads: usize = 16;
+        const keys = case.prefix + case.rows;
+        const kv_width = case.kv_heads * case.dim;
+        var prng = std.Random.DefaultPrng.init(keys * 7 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.rows * heads * case.dim);
+        defer a.free(q);
+        const k = try a.alloc(f32, keys * kv_width);
+        defer a.free(k);
+        const v = try a.alloc(f32, keys * kv_width);
+        defer a.free(v);
+        for (q) |*x| x.* = random.floatNorm(f32) * 0.08;
+        for (k, v) |*x, *y| {
+            x.* = random.floatNorm(f32);
+            y.* = random.floatNorm(f32);
+        }
+        const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q, &.{ @intCast(case.rows), @intCast(heads * case.dim) }));
+        defer cb.free(query);
+        var segments: [4]CT = undefined;
+        var count: usize = 0;
+        defer for (segments[0..count]) |t| cb.free(t);
+        const split = [_]usize{ 0, case.prefix, keys };
+        for ([_][]f32{ k, v }) |source| {
+            for (0..2) |part| {
+                segments[count] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(source[split[part] * kv_width .. split[part + 1] * kv_width], &.{ @intCast(split[part + 1] - split[part]), @intCast(kv_width) }));
+                count += 1;
+            }
+        }
+        const mixed = (try cb.groupedAttention(&.{
+            .query = query,
+            .keys = segments[0..2],
+            .values = segments[2..4],
+            .rows = case.rows,
+            .heads = heads,
+            .kv_heads = case.kv_heads,
+            .dim = case.dim,
+            .causal = case.causal,
+            .window = case.window,
+            .spans = case.spans,
+        })) orelse return error.SkipZigTest;
+        defer cb.free(mixed);
+        const actual = try cb.toFloat32(mixed, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        const scores = try a.alloc(f64, keys);
+        defer a.free(scores);
+        for ([_]usize{ 0, 1, 7, 15, 20, 33, case.rows - 1 }) |row| {
+            if (row >= case.rows) continue;
+            const position = case.prefix + row;
+            for (0..heads) |head| {
+                const kv_head = head / (heads / case.kv_heads);
+                var maximum: f64 = -std.math.inf(f64);
+                for (0..keys) |token| {
+                    var visible = !case.causal or (token <= position and (case.window == 0 or position - token < case.window));
+                    if (case.causal) for (case.spans) |span| {
+                        if (position >= span[0] and position < span[1] and token > position and token < span[1]) visible = true;
+                    };
+                    if (!visible) {
+                        scores[token] = -std.math.inf(f64);
+                        continue;
+                    }
+                    var dot: f64 = 0;
+                    for (0..case.dim) |d| dot += @as(f64, q[(row * heads + head) * case.dim + d]) * @as(f64, k[token * kv_width + kv_head * case.dim + d]);
+                    scores[token] = dot;
+                    maximum = @max(maximum, dot);
+                }
+                var denominator: f64 = 0;
+                for (scores) |*score| {
+                    score.* = if (std.math.isInf(score.*)) 0 else @exp(score.* - maximum);
+                    denominator += score.*;
+                }
+                for (0..case.dim) |d| {
+                    var numerator: f64 = 0;
+                    for (0..keys) |token| numerator += scores[token] * @as(f64, v[token * kv_width + kv_head * case.dim + d]);
+                    worst = @max(worst, @abs(@as(f64, actual[(row * heads + head) * case.dim + d]) - numerator / denominator));
+                }
+            }
+        }
+        std.testing.expect(worst < 4e-3) catch |err| {
+            std.debug.print("metal grouped attention case kv_heads={d} dim={d} causal={} worst={e}\n", .{ case.kv_heads, case.dim, case.causal, worst });
+            return err;
+        };
+    }
 }
