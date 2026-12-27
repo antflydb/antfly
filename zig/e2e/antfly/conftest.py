@@ -3052,7 +3052,9 @@ def protected_index_cluster(request, monkeypatch):
     if engine_only:
         if _env_truthy("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"):
             pytest.fail("storage-only index tests cannot qualify encrypted volumes")
-        root = request.getfixturevalue("tmp_path") / "protected-index"
+        root = (
+            request.getfixturevalue("tmp_path").resolve(strict=True) / "protected-index"
+        )
         root.mkdir(mode=0o700)
         _isolate_owner_workspace(monkeypatch, root)
     else:
@@ -3076,6 +3078,9 @@ def protected_index_cluster(request, monkeypatch):
         )
         try:
             if engine_only:
+                # Only this fixture can opt out of the host mount check. Never
+                # infer an exception for unrelated drills from the environment.
+                cluster.index_storage_workspace = root
                 backups._assert_workspace_paths(root, *backups._owner_paths(cluster))
             else:
                 backups._assert_owner_device(root, cluster)

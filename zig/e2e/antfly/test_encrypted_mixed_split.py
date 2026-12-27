@@ -19,66 +19,22 @@ import os
 import random
 import struct
 import time
-from collections import Counter
-from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 import requests
 import test_backup_restore as backups
-from conftest import internal_service_headers
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
     _check_generated_coverage,
     _interrupt_journal_publication,
-    _recover_and_audit,
+    _check_local_postings,
+    _owned,
+    _ranges,
+    _recover_placement_indexes,
 )
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
-
-
-def _ranges(cluster, placement):
-    table_id, groups = placement
-    settled = None
-    for snapshot in cluster.last_metadata_snapshots:
-        assert snapshot is not None, "missing split metadata snapshot"
-        ranges = sorted(
-            (r for r in snapshot["ranges"] if r["table_id"] == table_id),
-            key=lambda r: r["start_key"],
-        )
-        assert len(ranges) == len(groups) and {r["group_id"] for r in ranges} == groups
-        if ranges[0]["start_key"] != "" or ranges[-1]["end_key"] is not None:
-            pytest.fail("split does not cover the original keyspace")
-        if not all(
-            left["end_key"] == right["start_key"] > left["start_key"]
-            for left, right in zip(ranges, ranges[1:])
-        ):
-            pytest.fail("missing or overlapping split range")
-        current = {r["group_id"]: (r["start_key"], r["end_key"]) for r in ranges}
-        if settled is not None and current != settled:
-            pytest.fail("metadata replicas disagree on split ownership")
-        settled = current
-    assert settled
-    return settled
-
-
-def _owned(keys, bounds):
-    start, end = bounds
-    return {key for key in keys if start <= key and (end is None or key < end)}
-
-
-def _ownership_error(hits, expected, retired):
-    # Report counts only. Document IDs, vectors and bodies remain private.
-    counts = Counter(backups._source_id(hit) for hit in hits)
-    if counts == Counter(expected):
-        return None
-    return (
-        f"owned={len(expected)} observed={len(hits)} missing={len(expected - counts.keys())} "
-        f"duplicate={sum(n - 1 for n in counts.values())} "
-        f"retired={len(retired & counts.keys())} "
-        f"unowned={len(counts.keys() - expected - retired)}"
-    )
 
 
 def _check_split_postings(
@@ -93,92 +49,23 @@ def _check_split_postings(
     retired,
     deadline,
 ):
-    # Routed top-k can hide duplicate rows under a winning ID. Read each
-    # group directly, with positive scores for both sides and for deleted
-    # terms. Ask for more than all the live rows, even on a single shard.
-    (physical,) = [
-        item["name"]
-        for item in cluster.last_metadata_snapshots[0]["tables"]
-        if item["table_id"] == placement[0]
-    ]
     terms = sorted({v["indices"][0] for n, v, _ in probes if n == "terms"})
-    vectors = {
-        "generated": [1.0, 1.0, 0.0],
-        "profiles": next(v for n, v, _ in probes if n == "profiles"),
-        "terms": {"indices": terms, "values": [1.0] * len(terms)},
-    }
-    pending = {}
-    for side, group in zip(("left-parent", "right-child"), ranges, strict=True):
-        for name in vectors:
-            expected = _owned(generated if name == "generated" else rows, ranges[group])
-            label = f"group={group} side={side} index={name}"
-            if len(expected) != 1:
-                pytest.fail(f"{label} owned={len(expected)} expected=1")
-            for i in voters:
-                url = (
-                    f"{cluster.data_urls[i]}/internal/v1/groups/{group}/tables/"
-                    f"{quote(physical, safe='')}/query"
-                )
-                pending[f"{label} node={cluster.data_node_ids[i]}"] = (
-                    url,
-                    name,
-                    expected,
-                )
-
-    # A short final poll may time out after a long run of HTTP 503s.
-    # Retain bounded per-probe counts so a deadline cannot hide that history.
-    attempts = {label: {} for label in pending}
-    mismatches = {}
-
-    def observe(label, outcome):
-        counts = attempts[label]
-        counts[outcome] = counts.get(outcome, 0) + 1
-
-    def settled():
-        for label, (url, name, expected) in list(pending.items()):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            try:
-                response = session.post(
-                    url,
-                    headers={"Authorization": None, **internal_service_headers()},
-                    json={
-                        "embeddings": {name: vectors[name]},
-                        "indexes": [name],
-                        "limit": 4,
-                    },
-                    timeout=min(5, remaining / len(pending)),
-                    allow_redirects=False,
-                )
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                observe(label, type(exc).__name__)
-                continue
-            if response.status_code in (404, 409, 503):
-                observe(label, f"HTTP {response.status_code}")
-                continue
-            if response.status_code != 200:
-                pytest.fail(f"{label} HTTP {response.status_code}")
-            (result,) = response.json()["responses"]
-            if result.get("error"):
-                pytest.fail(f"{label} group query failed")
-            error = _ownership_error(result["hits"]["hits"], expected, retired)
-            if error:
-                observe(label, "ownership mismatch")
-                mismatches[label] = error
-            else:
-                del pending[label]
-        return not pending
-
-    if not wait_until(settled, timeout_s=deadline - time.monotonic(), interval_s=0.25):
-        failures = {
-            label: (
-                attempts[label] or "not reached",
-                mismatches.get(label, "owned=1 observed=unknown"),
-            )
-            for label in pending
-        }
-        pytest.fail(f"split postings did not settle: {failures}")
+    assert terms
+    _check_local_postings(
+        cluster,
+        session,
+        placement,
+        ranges,
+        voters,
+        {
+            "generated": ([1.0, 1.0, 0.0], generated),
+            "profiles": (next(v for n, v, _ in probes if n == "profiles"), rows),
+            "terms": ({"indices": terms, "values": [1.0] * len(terms)}, rows),
+        },
+        retired,
+        deadline,
+        phase="split",
+    )
 
 
 @pytest.mark.parametrize("recover", [False, True])
@@ -212,8 +99,10 @@ def test_split_posting_diagnostics(monkeypatch, recover):
         result = {"responses": [{"hits": {"hits": hits}}]}
         return SimpleNamespace(status_code=200, json=lambda: result)
 
-    monkeypatch.setitem(globals(), "internal_service_headers", lambda: {"auth": "ok"})
-    monkeypatch.setitem(globals(), "wait_until", lambda fn, **kwargs: fn() or fn())
+    import test_encrypted_mixed_rejoin as mixed
+
+    monkeypatch.setattr(mixed, "internal_service_headers", lambda: {"auth": "ok"})
+    monkeypatch.setattr(mixed, "wait_until", lambda fn, **kwargs: fn() or fn())
 
     def check():
         _check_split_postings(
@@ -599,74 +488,5 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         check((1, 2))
         assert all(not path.exists() for path in staged)
 
-    ring = Path(
-        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
-    )
-    stores = []
-    for node in cluster.data_node_ids:
-        root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
-        identity = (root / "root_identity.checkpoint").read_bytes()
-        for group in split[1]:
-            (primary, owner), (_, journal_owner) = backups._table_directory_stores(
-                root, group, identity, cluster.backend
-            )
-            stores.append((primary, owner, journal_owner))
-
-    def scan():
-        pending = set()
-        notes = {}
-        for node in cluster.data_node_ids:
-            assert_voter_no_cleartext(cluster.data_volumes[node - 4], node, markers)
-        for primary, owner, _ in stores:
-            backups.verify_index_lsm(
-                cluster.cli_binary, primary, owner, ring, "terms", "sparse"
-            )
-            pending.update(
-                backups.verify_dense_postings(
-                    cluster.cli_binary,
-                    primary,
-                    owner,
-                    ring,
-                    "generated",
-                    recovery_notes=notes,
-                )
-            )
-        for path in sorted(pending):
-            print("split WAL recovery", path, notes[path], flush=True)
-        return pending
-
-    def audit():
-        from collect_vector_inventory import collect
-
-        backups._assert_table_protection(cluster, split[1], markers)
-        replicated = cluster.backend == "quepaxa"
-        for primary, owner, journal_owner in stores:
-            backups.verify_leann_files(
-                cluster.cli_binary,
-                primary,
-                owner,
-                ring,
-                "profiles",
-                replicated=replicated,
-            )
-            copies = collect(
-                cluster.cli_binary,
-                primary,
-                owner,
-                ring,
-                profile="primary",
-                journal_owner=journal_owner,
-            )["copies"]
-            backups.verify_vector_inventory([primary], copies)
-            backups.verify_sparse_inventory([primary], copies)
-            backups.verify_leann_inventory(
-                [primary],
-                copies,
-                "profiles",
-                replicated=replicated,
-                binary=cluster.cli_binary,
-                keyring_profiles={"primary": {"keyring": ring}},
-            )
-
-    _recover_and_audit(cluster, scan, audit, check)
+    _recover_placement_indexes(cluster, split[1], markers, check, sparse=True)
     return cut

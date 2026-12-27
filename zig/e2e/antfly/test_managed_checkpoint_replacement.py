@@ -33,7 +33,11 @@ import requests
 from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
 from e2e_scheduler import e2e_resource
 from helpers import wait_until, write_private_fixture
-from recovery_files import assert_no_cleartext, embedded_markers
+from recovery_files import (
+    assert_no_cleartext,
+    assert_voter_no_cleartext,
+    embedded_markers,
+)
 from test_backup_restore import _quepaxa_backend
 from test_managed_enrollment import (
     ManagedEnrollmentCluster,
@@ -123,10 +127,17 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
     latest = {}
 
     def observe():
-        worker = cluster.metadata_work_owner_once(request_timeout_s=1)
-        if worker is None:
+        try:
+            worker = cluster.metadata_work_owner_once(request_timeout_s=1)
+            if worker is None:
+                return None
+            response = cluster.metadata_snapshot_response(worker, request_timeout_s=1)
+        except (requests.Timeout, requests.ConnectionError):
             return None
-        stores = cluster.metadata_snapshot(worker)["stores"]
+        if response.status_code in (503, 504):
+            return None
+        response.raise_for_status()
+        stores = response.json()["stores"]
         reports = [
             (int(store["store_id"]), status)
             for store in stores
@@ -144,6 +155,8 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
                 "applied": int(status["raft_applied_index"]),
                 "joint": status["joint_consensus"],
                 "transition": status["transition_pending"],
+                "replaying": status.get("replay_required", False)
+                and not status.get("replay_caught_up", False),
                 "matched": _binary_hex(status["voter_set_fingerprint"]) == fingerprint,
             }
         if tuple(sorted(node for node, _ in reports)) != voters:
@@ -153,8 +166,9 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
             or int(status["voter_count"]) != 3
             or status["joint_consensus"]
             or status["transition_pending"]
+            or latest[node]["replaying"]
             or _binary_hex(status["voter_set_fingerprint"]) != fingerprint
-            for _, status in reports
+            for node, status in reports
         ):
             return None
         cuts = {
@@ -177,6 +191,47 @@ def _ready(cluster, group, voters, *, after=0, ballot=None):
     result = wait_until(observe, timeout_s=60, interval_s=0.25)
     assert result is not None, (group, voters, after, latest)
     return result
+
+
+def _require_enrolled_root(cluster, identity):
+    root = cluster.enrolled[int(identity["node_id"])]
+    assert int(identity["store_id"]) == int(root["store_id"])
+    assert int(identity["root_incarnation"]) == int(root["root_incarnation"])
+    assert _binary_hex(identity["public_key"]) == root["public_key"]
+    if identity.get("pq_key_id") is not None:
+        assert _binary_hex(identity["pq_key_id"]) == root["pq_key_id"]
+    return root
+
+
+def _require_activation_roster(cluster, cohort, voters):
+    # The enrollment pin is optional on routed identities. Every signed
+    # activation still binds the exact verifier on its original voter slot.
+    for member, node in zip(cohort["replicas"], voters, strict=True):
+        assert int(member["identity"]["node_id"]) == node
+        root = _require_enrolled_root(cluster, member["identity"])
+        assert _binary_hex(member["activation_key_id"]) == root["pq_key_id"]
+
+
+def test_activation_roster_checks_the_enrolled_verifier_on_each_slot():
+    from types import SimpleNamespace
+
+    cluster = SimpleNamespace(enrolled={})
+    cohort = {"replicas": []}
+    voters = (4, 6, 7)
+    for node in voters:
+        root = dict(node_id=node, store_id=node, root_incarnation=10 + node)
+        key, pin = [node] * 32, [node + 1] * 32
+        cluster.enrolled[node] = dict(
+            root, public_key=bytes(key).hex(), pq_key_id=bytes(pin).hex()
+        )
+        cohort["replicas"].append(
+            dict(identity=dict(root, public_key=key), activation_key_id=pin)
+        )
+    _require_activation_roster(cluster, cohort, voters)
+    first, _, last = cohort["replicas"]
+    last["activation_key_id"] = first["activation_key_id"]
+    with pytest.raises(AssertionError):
+        _require_activation_roster(cluster, cohort, voters)
 
 
 def _enroll(cluster, psycopg):
@@ -234,12 +289,7 @@ def _enroll(cluster, psycopg):
     assert int(route["publication"]["copies"]) == 3
     assert _binary_hex(route["primary_policy"]) == policy
     for replica in route["replicas"]:
-        identity = cluster.enrolled[int(replica["node_id"])]
-        assert int(replica["store_id"]) == int(identity["store_id"])
-        assert int(replica["root_incarnation"]) == int(identity["root_incarnation"])
-        assert _binary_hex(replica["public_key"]) == identity["public_key"]
-        if replica.get("pq_key_id") is not None:
-            assert _binary_hex(replica["pq_key_id"]) == identity["pq_key_id"]
+        _require_enrolled_root(cluster, replica)
     return route
 
 
@@ -587,7 +637,7 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
         ).digest()
     )
 
-    def snapshot(term, leader, index, *, joint=False, missing=None):
+    def snapshot(term, leader, index, *, joint=False, missing=None, replay=None):
         return {
             "stores": [
                 {
@@ -601,6 +651,8 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
                             "raft_applied_index": str(index),
                             "joint_consensus": joint,
                             "transition_pending": False,
+                            "replay_required": node == 7 and replay is not None,
+                            "replay_caught_up": node == 7 and replay is True,
                             "voter_set_known": True,
                             "voter_count": 3,
                             "voter_set_fingerprint": fingerprint,
@@ -617,24 +669,33 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
         catalog_incarnation = "a" * 32
         samples = iter(
             [
+                requests.ReadTimeout(),
+                503,
                 snapshot(8, 6, 42, missing=7),
                 snapshot(8, 6, 42, joint=True),
                 snapshot(7, 6, 42),
                 snapshot(8, 4, 42),
                 snapshot(8, 6, 41),
-                snapshot(8, 6, 42),
+                snapshot(8, 6, 42, replay=False),
+                snapshot(8, 6, 42, replay=True),
             ]
         )
 
         def metadata_work_owner_once(self, **kwargs):
             return 0
 
-        def metadata_snapshot(self, index):
-            assert index == 0
-            return next(self.samples)
+        def metadata_snapshot_response(self, index, *, request_timeout_s):
+            assert index == 0 and request_timeout_s == 1
+            sample = next(self.samples)
+            if isinstance(sample, Exception):
+                raise sample
+            response = requests.Response()
+            response.status_code = sample if isinstance(sample, int) else 200
+            response.json = lambda: sample
+            return response
 
     def poll(observe, **kwargs):
-        for _ in range(5):
+        for _ in range(8):
             assert observe() is None
         return observe()
 
@@ -803,12 +864,7 @@ class _Change:
             ("previous", case.voters),
             ("successor", self.successors),
         ):
-            identities = [r["identity"] for r in plan[role]["replicas"]]
-            assert tuple(int(r["node_id"]) for r in identities) == expected
-            for identity, node in zip(identities, expected, strict=True):
-                assert int(identity["root_incarnation"]) == int(
-                    case.cluster.enrolled[node]["root_incarnation"]
-                )
+            _require_activation_roster(case.cluster, plan[role], expected)
         self.operator = _Operator(case, plan)
         self.ref = self.operator.ref
 
@@ -1058,6 +1114,9 @@ class _Change:
                 )
         op = self.operator
         op.current = response["current"]
+        _require_activation_roster(
+            self.case.cluster, op.current["successor"], self.successors
+        )
         op.run("refresh", "install", slot=1)
         op.confirm(installed, "file", self.successors, self.staged)
         # File receipts do not guarantee metadata has seen the post-exit
@@ -1140,6 +1199,88 @@ def test_proposal_only_repeats_an_explicit_wait_on_the_same_raft_cut():
         assert (driver.calls, driver.checks) == (1, 0)
 
 
+def _audit_stopped_successors(case):
+    markers = [
+        raw
+        for row in case.rows.values()
+        for raw in embedded_markers(row["notes"].encode())
+    ]
+    for node in case.cluster.data_node_ids:
+        volume = case.cluster._data_volume(node)
+        staging = volume / f"data-{node}-replicas" / "managed-checkpoint-staging"
+        if staging.exists():
+            assert staging.is_dir() and not any(staging.iterdir())
+        # Include the outgoing voter and any retained or staged siblings.
+        assert_voter_no_cleartext(volume, node, markers)
+
+
+def test_stopped_successors_cover_retained_payloads_and_staging(tmp_path):
+    import base64
+    from types import SimpleNamespace
+
+    cluster = SimpleNamespace(
+        data_node_ids=(4, 5, 6, 7),
+        _data_volume=lambda node: tmp_path / str(node),
+    )
+    for node in cluster.data_node_ids:
+        replica = cluster._data_volume(node) / f"data-{node}-replicas"
+        replica.mkdir(parents=True)
+        (replica / "store").write_bytes(b"opaque")
+    notes = "protected-" + secrets.token_hex(24)
+    case = SimpleNamespace(cluster=cluster, rows={"visit-d": {"notes": notes}})
+    _audit_stopped_successors(case)
+    retained = cluster._data_volume(5) / "data-5-retained"
+    retained.write_bytes(base64.b64encode(b"XX" + notes.encode() + b"suffix"))
+    with pytest.raises(AssertionError, match="cleartext found"):
+        _audit_stopped_successors(case)
+    retained.write_bytes(b"opaque")
+    staging = replica / "managed-checkpoint-staging"
+    staging.mkdir()
+    (staging / "unfinished").touch()
+    with pytest.raises(AssertionError):
+        _audit_stopped_successors(case)
+
+
+def _reopen_successors(case, change, floor, *, after):
+    cluster = case.cluster
+    cluster.cold_restart_data_voters(
+        before_start=lambda: _audit_stopped_successors(case)
+    )
+    assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
+    change.operator.verify()
+    leader, applied = _ready(cluster, case.group, change.successors, after=after)
+    route = wait_until(
+        lambda: cluster.catalog_read(
+            {
+                "managed_table_point_route": {
+                    "target": {"table": _TABLE},
+                    "key_hex": b"visit-a".hex(),
+                    "require_serving": True,
+                }
+            }
+        ),
+        timeout_s=30,
+    )
+    assert route and route["cohort_digest"] == floor["cohort"]
+    assert int(route["range"]["group_id"]) == case.group
+    assert route["scope"]["table_id"] == case.route["scope"]["table_id"]
+    assert route["primary_policy"] == case.route["primary_policy"]
+    assert tuple(int(m["node_id"]) for m in route["replicas"]) == change.successors
+    for replica in route["replicas"]:
+        _require_enrolled_root(cluster, replica)
+    assert route["publication"].get("grant_revision", 1) == case.route[
+        "publication"
+    ].get("grant_revision", 1)
+    assert (
+        route["publication"]["installation"]
+        != case.route["publication"]["installation"]
+    )
+    for node in cluster.data_node_ids:
+        root = cluster._data_volume(node) / f"data-{node}-replicas"
+        assert not list((root / "managed-checkpoint-staging").iterdir())
+    return leader, applied, route["publication"]["installation"]
+
+
 def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replacement):
     case = managed_checkpoint_replacement
     # The operator may have sampled both followers before choosing the
@@ -1156,44 +1297,9 @@ def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replaceme
     cluster = case.cluster
     cluster.cold_restart_metadata_voters()
 
-    def audit_stopped_successors():
-        markers = [r["notes"].encode() for r in case.rows.values()]
-        for node in cluster.data_node_ids:
-            root = cluster._data_volume(node) / f"data-{node}-replicas"
-            assert root.is_dir()
-            staging = root / "managed-checkpoint-staging"
-            if staging.exists():
-                assert staging.is_dir() and not any(staging.iterdir())
-            assert_no_cleartext(root, markers)
-
-    cluster.cold_restart_data_voters(before_start=audit_stopped_successors)
-    assert wait_until(cluster.all_data_nodes_registered, timeout_s=60)
-    change.operator.verify()
-    leader, _ = _ready(cluster, case.group, change.successors, after=case.applied)
-    route = wait_until(
-        lambda: cluster.catalog_read(
-            {
-                "managed_table_point_route": {
-                    "target": {"table": _TABLE},
-                    "key_hex": b"visit-a".hex(),
-                    "require_serving": True,
-                }
-            }
-        ),
-        timeout_s=30,
+    leader, applied, installation = _reopen_successors(
+        case, change, floor, after=case.applied
     )
-    assert route and route["cohort_digest"] == floor["cohort"]
-    assert tuple(int(m["node_id"]) for m in route["replicas"]) == change.successors
-    assert route["publication"].get("grant_revision", 1) == case.route[
-        "publication"
-    ].get("grant_revision", 1)
-    assert (
-        route["publication"]["installation"]
-        != case.route["publication"]["installation"]
-    )
-    for node in cluster.data_node_ids:
-        root = cluster._data_volume(node) / f"data-{node}-replicas"
-        assert not list((root / "managed-checkpoint-staging").iterdir())
     # Verify both the transferred prefix and a normal write made through
     # the published successor. The incoming voter must enforce the same
     # field grant as the survivors, including after its local revocation.
@@ -1216,5 +1322,12 @@ def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replaceme
             params={"role": _ROLES[2]},
             timeout=10,
         ).raise_for_status()
+    for node in change.successors:
+        case.check_rows(node, revoked=True)
+
+    # A second cold open must retain the post-transfer write, the same
+    # successor installation, and each listener's durable role revocation.
+    _, _, reopened = _reopen_successors(case, change, floor, after=applied)
+    assert reopened == installation
     for node in change.successors:
         case.check_rows(node, revoked=True)

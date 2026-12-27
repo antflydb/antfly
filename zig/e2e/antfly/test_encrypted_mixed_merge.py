@@ -18,8 +18,8 @@
 import os
 import secrets
 import struct
+import time
 from functools import partial
-from pathlib import Path
 
 import pytest
 import requests
@@ -30,7 +30,9 @@ from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
     _check_generated_coverage,
     _interrupt_journal_publication,
-    _recover_and_audit,
+    _check_local_postings,
+    _ranges,
+    _recover_placement_indexes,
 )
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault
@@ -123,7 +125,7 @@ def _interrupt_adoption(fault, cluster, table_id, donor, receiver, _table, docum
     def inspect_stopped():
         markers = backups._retained_row_markers(documents["0:small"])
         for member in cluster.data_node_ids:
-            assert_voter_no_cleartext(cluster.root, member, markers)
+            assert_voter_no_cleartext(cluster._data_volume(member), member, markers)
 
     try:
         # A lost 204 is ambiguous. Wait for the receiver's certified finish
@@ -290,27 +292,19 @@ def _merge_and_rejoin(
         timeout_s=90,
     )
     assert topology, cluster.debug_logs()
-    table_id, groups = topology
+    _, groups = topology
 
-    def placement(snapshot):
-        return {
-            (item["group_id"], item["start_key"], item["end_key"])
-            for item in snapshot["ranges"]
-            if item["table_id"] == table_id
-        }
-
-    settled = placement(cluster.last_metadata_snapshots[0])
-    assert all(
-        placement(snapshot) == settled for snapshot in cluster.last_metadata_snapshots
-    )
+    ranges = _ranges(cluster, topology)
     (profile_group,) = [
-        item["group_id"]
-        for item in cluster.last_metadata_snapshots[0]["ranges"]
-        if item["table_id"] == table_id
-        and item["start_key"] <= old
-        and (item["end_key"] is None or old < item["end_key"])
+        group
+        for group, (start, end) in ranges.items()
+        if start <= old and (end is None or old < end)
     ]
-    assert profile_group in groups
+    markers = backups._retained_row_markers(dict(enumerate([*profiles, new])))
+    for key in generated:
+        markers.extend(backups._retained_row_markers(documents[key]))
+    for i in profiles.values():
+        markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(i))))
     rankings(table, all_voters)
     provider.deny_requests()
     cut = provider.stats()
@@ -324,12 +318,30 @@ def _merge_and_rejoin(
     expected.update(documents)
 
     def check(voters):
+        assert {
+            i for i, proc in enumerate(cluster.data_procs) if proc.poll() is None
+        } == set(voters)
         backups._assert_group_local_rows(cluster, topology, expected, voters=voters)
         rankings(table, voters)
-        for index in voters:
-            backups._wait_for_active_leann(
-                cluster, profile_group, cluster.data_node_ids[index], "profiles"
-            )
+        _check_local_postings(
+            cluster,
+            session,
+            topology,
+            ranges,
+            voters,
+            {
+                "profiles": (_leann_vector(7), profiles),
+                "generated": ([1.0, 1.0, 1.0], generated),
+            },
+            retired,
+            time.monotonic() + 45,
+            phase="rollback" if rollback else "merge",
+        )
+        for group in groups:
+            for index in voters:
+                backups._wait_for_active_leann(
+                    cluster, group, cluster.data_node_ids[index], "profiles"
+                )
         assert provider.stats() == cut
 
     check(all_voters)
@@ -339,9 +351,10 @@ def _merge_and_rejoin(
     node = cluster.data_node_ids[2]
     cluster.data_procs[2].kill()
     cluster.data_procs[2].wait(timeout=10)
-    replica = cluster.root / f"data-{node}-replicas"
+    replica = cluster._data_volume(node) / f"data-{node}-replicas"
     primary = replica / f"group-{profile_group}/table-db"
     staged = _interrupt_journal_publication(primary)
+    assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
     profiles[new] = profiles.pop(old)
     retired.add(old)
     batch = backups._batch_cluster_docs_when_writable(
@@ -361,62 +374,82 @@ def _merge_and_rejoin(
     cluster.restart_cold_majority(metadata=False, voters=(1, 2))
     check((1, 2))
     assert all(not path.exists() for path in staged)
-    ring = Path(
-        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
-    )
-    identity = (replica / "root_identity.checkpoint").read_bytes()
-    (_, owner), (_, journal_owner) = backups._table_directory_stores(
-        replica, profile_group, identity, cluster.backend
-    )
-    markers = backups._retained_row_markers(dict(enumerate([old, new])))
-    markers.extend(backups._retained_row_markers(documents["0:small"]))
-    markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(profiles[new]))))
-
-    def scan():
-        for member in cluster.data_node_ids:
-            assert_voter_no_cleartext(cluster.root, member, markers)
-        return backups.verify_dense_postings(
-            cluster.cli_binary, primary, owner, ring, "generated"
-        )
-
-    def audit():
-        from collect_vector_inventory import collect
-
-        backups._assert_table_protection(cluster, groups, markers)
-        backups.verify_leann_files(
-            cluster.cli_binary,
-            primary,
-            owner,
-            ring,
-            "profiles",
-            replicated=cluster.backend == "quepaxa",
-        )
-        copies = collect(
-            cluster.cli_binary,
-            primary,
-            owner,
-            ring,
-            profile="primary",
-            journal_owner=journal_owner,
-        )["copies"]
-        backups.verify_vector_inventory([primary], copies)
-        backups.verify_leann_inventory(
-            [primary],
-            copies,
-            "profiles",
-            replicated=cluster.backend == "quepaxa",
-            binary=cluster.cli_binary,
-            keyring_profiles={"primary": {"keyring": ring}},
-        )
-
-    _recover_and_audit(cluster, scan, audit, check)
+    _recover_placement_indexes(cluster, groups, markers, check)
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
         timeout_s=90,
     )
     assert restored == topology, cluster.debug_logs()
-    assert all(
-        placement(snapshot) == settled for snapshot in cluster.last_metadata_snapshots
-    )
+    assert _ranges(cluster, restored) == ranges
     check(all_voters)
     return cut
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "duplicate", "retired", "unowned"])
+def test_merged_postings_check_each_voter_and_owner(monkeypatch, fault):
+    from types import SimpleNamespace
+
+    import test_encrypted_mixed_rejoin as mixed
+
+    cluster = SimpleNamespace(
+        last_metadata_snapshots=[{"tables": [{"name": "physical", "table_id": 42}]}],
+        data_urls=["http://a", "http://b"],
+        data_node_ids=[4, 6],
+    )
+    ranges = {20: ("", "m"), 30: ("m", None)}
+    indexes = {
+        "profiles": ([1.0], {"a-private", "b-private", "z-private"}),
+        "generated": ([2.0], {"c-private", "d-private", "y-private"}),
+    }
+    calls = set()
+
+    def post(url, *, headers, json, timeout, allow_redirects):
+        assert headers["Authorization"] == "service" and not allow_redirects
+        assert json["limit"] >= 5
+        (name,) = json["indexes"]
+        calls.add((url, name))
+        merged = "/groups/20/" in url
+        keys = sorted(indexes[name][1])
+        keys = keys[:2] if merged else keys[2:]
+        if merged and name == "profiles" and url.startswith("http://b/"):
+            if fault == "missing":
+                keys.pop()
+            elif fault is not None:
+                keys.append(
+                    {
+                        "duplicate": "a-private",
+                        "retired": "e-private",
+                        "unowned": "z-private",
+                    }[fault]
+                )
+        hits = [{"_id": key} for key in keys]
+        result = {"responses": [{"hits": {"hits": hits}}]}
+        return SimpleNamespace(status_code=200, json=lambda: result)
+
+    monkeypatch.setattr(
+        mixed, "internal_service_headers", lambda: {"Authorization": "service"}
+    )
+    monkeypatch.setattr(mixed, "wait_until", lambda observe, **kwargs: observe())
+
+    def check():
+        _check_local_postings(
+            cluster,
+            SimpleNamespace(post=post),
+            (42, set(ranges)),
+            ranges,
+            (0, 1),
+            indexes,
+            {"e-private"},
+            time.monotonic() + 45,
+            phase="merge",
+        )
+
+    if fault is None:
+        check()
+    else:
+        with pytest.raises(pytest.fail.Exception) as failure:
+            check()
+        report = str(failure.value)
+        assert "group=20 side=0 index=profiles node=6" in report
+        assert f"{fault}=1" in report and "private" not in report
+    assert len(calls) == 8

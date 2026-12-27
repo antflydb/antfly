@@ -2489,6 +2489,7 @@ class ThreeByThreeBackupCluster:
     quorum_ranked_sql = False
     auth_enabled = False
     enroll_quepaxa_roots = False
+    index_storage_workspace: Path | None = None
 
     @property
     def data_status_requires_auth(self) -> bool:
@@ -4369,7 +4370,10 @@ def _assert_owner_device(mount, cluster):
 
 def _owner_paths(cluster):
     roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
-    if cluster.backend == "quepaxa":
+    if (
+        cluster.backend == "quepaxa"
+        or "ANTFLY_RAFT_METADATA_KEYRING" in cluster.process_env
+    ):
         roles.append("METADATA")
     return (
         cluster.root,
@@ -6116,6 +6120,23 @@ def test_retained_marker_scan_detects_embedded_rows(tmp_path):
             _assert_markers_absent(tmp_path, markers)
 
 
+def _assert_table_workspace(cluster):
+    # The engine-only fixture still requires every owner role and its
+    # scratch to stay inside the same private workspace through recovery.
+    workspace = cluster.index_storage_workspace
+    if workspace is not None:
+        assert cluster.root.parent == workspace
+        assert cluster.process_env["TMPDIR"] == str(workspace)
+        _assert_workspace_paths(
+            workspace, *_owner_paths(cluster), *cluster.voter_primary_keyrings.values()
+        )
+    elif cluster.backend == "raft":
+        # Host qualification always requires a mounted encrypted image.
+        volume = cluster.root.parent
+        assert volume.is_mount()
+        assert cluster.process_env["TMPDIR"] == str(volume)
+
+
 def _assert_table_protection(
     cluster,
     groups,
@@ -6127,6 +6148,7 @@ def _assert_table_protection(
     raft_key_ids=None,
     quepaxa_epoch=1,
 ):
+    _assert_table_workspace(cluster)
     if cluster.backend == "quepaxa":
         return _assert_quepaxa_table_protection(
             cluster,
@@ -6138,11 +6160,6 @@ def _assert_table_protection(
             epoch=quepaxa_epoch,
         )
     assert cluster.backend == "raft"
-    # Raft always requires host volume protection. Check both ranges on
-    # every disk, including the voter that missed the replacement.
-    volume = cluster.root.parent
-    assert volume.is_mount()
-    assert cluster.process_env["TMPDIR"] == str(volume)
     ring = cluster.process_env.get("ANTFLY_RAFT_PRIMARY_KEYRING")
     projection_ring = cluster.process_env.get("ANTFLY_RAFT_DATA_KEYRING")
     wal_ring = cluster.process_env.get("ANTFLY_RAFT_WAL_KEYRING")

@@ -19,11 +19,15 @@ import json
 import os
 import secrets
 import struct
+import time
+from collections import Counter
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
 import test_backup_restore as backups
+from conftest import internal_service_headers
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, file_sha256, vector_markers
@@ -128,6 +132,7 @@ def _recover_mixed_indexes(cluster, session, provider):
     )
     assert topology, cluster.debug_logs()
     (group,) = topology[1]
+    ranges = _ranges(cluster, topology)
     keys = [secrets.token_hex(24) for _ in range(6)]
     old, new, anchor, extra, first_source, second_source = keys
     markers = backups._retained_row_markers(dict(enumerate(keys)))
@@ -182,6 +187,20 @@ def _recover_mixed_indexes(cluster, session, provider):
             apis=[cluster.data_api_urls[i] for i in voters],
             retired_sources=retired,
         )
+        _check_local_postings(
+            cluster,
+            session,
+            topology,
+            ranges,
+            voters,
+            {
+                "profiles": (_leann_vector(7), profiles),
+                "generated": ([1.0, 1.0, 0.0], generated),
+            },
+            retired,
+            time.monotonic() + 45,
+            phase="rejoin",
+        )
         for i in voters:
             backups._wait_for_active_leann(
                 cluster, group, cluster.data_node_ids[i], "profiles"
@@ -208,7 +227,7 @@ def _recover_mixed_indexes(cluster, session, provider):
     node = cluster.data_node_ids[2]
     cluster.data_procs[2].kill()
     cluster.data_procs[2].wait(timeout=10)
-    replica = cluster.root / f"data-{node}-replicas"
+    replica = cluster._data_volume(node) / f"data-{node}-replicas"
     primary = replica / f"group-{group}/table-db"
     ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
@@ -219,7 +238,7 @@ def _recover_mixed_indexes(cluster, session, provider):
     )
     cluster.voter_primary_keyrings[node] = successor
     staged = _interrupt_journal_publication(primary)
-    assert_voter_no_cleartext(cluster.root, node, markers)
+    assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
 
     profiles[new] = profiles.pop(old)
     retired.add(old)
@@ -242,22 +261,11 @@ def _recover_mixed_indexes(cluster, session, provider):
     check((1, 2))
     assert provider.stats() == cut
 
-    def scan():
-        for member in cluster.data_node_ids:
-            assert_voter_no_cleartext(cluster.root, member, markers)
+    def audit_rotation():
         for name, receipt in receipts.items():
             assert (
                 file_sha256(replica / name / "directory.key").hex() == receipt["sha256"]
             )
-        identity = (replica / "root_identity.checkpoint").read_bytes()
-        _, owner = backups._table_directory_stores(
-            replica, group, identity, cluster.backend
-        )[0]
-        return backups.verify_dense_postings(
-            cluster.cli_binary, primary, owner, successor, "generated"
-        )
-
-    def audit():
         copies = json.loads(inspect("--inventory-profile", "rotated"))["copies"]
         assert any(
             row["format"] == "directory_index_control"
@@ -289,8 +297,246 @@ def _recover_mixed_indexes(cluster, session, provider):
         check(voters)
         assert provider.stats() == cut
 
-    _recover_and_audit(cluster, scan, audit, check_reopened)
+    raft_ids = None
+    if cluster.backend == "raft":
+        raft_ids = {
+            Path(cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"]): "test"
+            for role in ("PRIMARY", "WAL", "DATA")
+        }
+        raft_ids[successor] = "rejoined"
+
+    _recover_placement_indexes(
+        cluster,
+        topology[1],
+        markers,
+        check_reopened,
+        audit_rotation=audit_rotation,
+        raft_key_ids=raft_ids,
+    )
     return cut
+
+
+def _ranges(cluster, placement):
+    table_id, groups = placement
+    settled = None
+    for snapshot in cluster.last_metadata_snapshots:
+        assert snapshot is not None, "missing placement metadata snapshot"
+        ranges = sorted(
+            (r for r in snapshot["ranges"] if r["table_id"] == table_id),
+            key=lambda r: r["start_key"],
+        )
+        assert len(ranges) == len(groups) and {r["group_id"] for r in ranges} == groups
+        if ranges[0]["start_key"] != "" or ranges[-1]["end_key"] is not None:
+            pytest.fail("ranges do not cover the original keyspace")
+        if not all(
+            left["end_key"] == right["start_key"] > left["start_key"]
+            for left, right in zip(ranges, ranges[1:])
+        ):
+            pytest.fail("missing or overlapping range")
+        current = {r["group_id"]: (r["start_key"], r["end_key"]) for r in ranges}
+        if settled is not None and current != settled:
+            pytest.fail("metadata replicas disagree on range ownership")
+        settled = current
+    assert settled
+    return settled
+
+
+def _owned(keys, bounds):
+    start, end = bounds
+    return {key for key in keys if start <= key and (end is None or key < end)}
+
+
+def _ownership_error(hits, expected, retired):
+    # Report counts only. Document IDs, vectors and bodies remain private.
+    counts = Counter(backups._source_id(hit) for hit in hits)
+    if counts == Counter(expected):
+        return None
+    return (
+        f"owned={len(expected)} observed={len(hits)} missing={len(expected - counts.keys())} "
+        f"duplicate={sum(n - 1 for n in counts.values())} "
+        f"retired={len(retired & counts.keys())} "
+        f"unowned={len(counts.keys() - expected - retired)}"
+    )
+
+
+def _check_local_postings(
+    cluster, session, placement, ranges, voters, indexes, retired, deadline, *, phase
+):
+    # Routed top-k can hide duplicate or foreign postings. Probe each group
+    # directly and leave room for a stale posting alongside all live owners.
+    (physical,) = [
+        item["name"]
+        for item in cluster.last_metadata_snapshots[0]["tables"]
+        if item["table_id"] == placement[0]
+    ]
+    assert set(ranges) == placement[1] and ranges and indexes and voters
+    pending = {}
+    for pos, (group, bounds) in enumerate(ranges.items()):
+        side = ("left-parent", "right-child")[pos] if phase == "split" else pos
+        for name, (vector, sources) in indexes.items():
+            expected = _owned(sources, bounds)
+            label = f"group={group} side={side} index={name}"
+            if not expected or (phase == "split" and len(expected) != 1):
+                pytest.fail(f"{label} unexpected owner count={len(expected)}")
+            for i in voters:
+                url = (
+                    f"{cluster.data_urls[i]}/internal/v1/groups/{group}/tables/"
+                    f"{quote(physical, safe='')}/query"
+                )
+                pending[f"{label} node={cluster.data_node_ids[i]}"] = (
+                    url,
+                    name,
+                    expected,
+                )
+
+    # A short final poll may time out after a long run of HTTP 503s.
+    # Retain bounded per-probe counts so a deadline cannot hide that history.
+    attempts = {label: {} for label in pending}
+    mismatches = {}
+
+    def observe(label, outcome):
+        counts = attempts[label]
+        counts[outcome] = counts.get(outcome, 0) + 1
+
+    def settled():
+        for label, (url, name, expected) in list(pending.items()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            vector, sources = indexes[name]
+            try:
+                response = session.post(
+                    url,
+                    headers={"Authorization": None, **internal_service_headers()},
+                    json={
+                        "embeddings": {name: vector},
+                        "indexes": [name],
+                        "limit": max(4, len(sources) + len(retired) + 1),
+                    },
+                    timeout=min(5, remaining / len(pending)),
+                    allow_redirects=False,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                observe(label, type(exc).__name__)
+                continue
+            if response.status_code in (404, 409, 503):
+                observe(label, f"HTTP {response.status_code}")
+                continue
+            if response.status_code != 200:
+                pytest.fail(f"{label} HTTP {response.status_code}")
+            (result,) = response.json()["responses"]
+            if result.get("error"):
+                pytest.fail(f"{label} group query failed")
+            error = _ownership_error(result["hits"]["hits"], expected, retired)
+            if error:
+                observe(label, "ownership mismatch")
+                mismatches[label] = error
+            else:
+                del pending[label]
+        return not pending
+
+    if not wait_until(settled, timeout_s=deadline - time.monotonic(), interval_s=0.25):
+        failures = {
+            label: (
+                attempts[label] or "not reached",
+                mismatches.get(
+                    label, f"owned={len(pending[label][2])} observed=unknown"
+                ),
+            )
+            for label in pending
+        }
+        pytest.fail(f"{phase} postings did not settle: {failures}")
+
+
+def _recover_placement_indexes(
+    cluster,
+    groups,
+    markers,
+    check,
+    *,
+    sparse=False,
+    audit_rotation=None,
+    raft_key_ids=None,
+):
+    """Audit every active group on every disk, including unchanged ranges."""
+    assert groups and cluster.data_node_ids
+    default_ring = Path(
+        cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    )
+    stores = []
+    for node in cluster.data_node_ids:
+        ring = cluster.voter_primary_keyrings.get(node, default_ring)
+        root = cluster._data_volume(node) / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        for group in sorted(groups):
+            (primary, owner), (_, journal_owner) = backups._table_directory_stores(
+                root, group, identity, cluster.backend
+            )
+            stores.append((primary, owner, ring, journal_owner))
+
+    def scan():
+        pending = set()
+        notes = {}
+        for node in cluster.data_node_ids:
+            assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+        for primary, owner, ring, _ in stores:
+            if sparse:
+                backups.verify_index_lsm(
+                    cluster.cli_binary, primary, owner, ring, "terms", "sparse"
+                )
+            pending.update(
+                backups.verify_dense_postings(
+                    cluster.cli_binary,
+                    primary,
+                    owner,
+                    ring,
+                    "generated",
+                    recovery_notes=notes,
+                )
+            )
+        for path in sorted(pending):
+            print("mixed index WAL recovery", path, notes[path], flush=True)
+        return pending
+
+    def audit():
+        from collect_vector_inventory import collect
+
+        backups._assert_table_protection(
+            cluster, groups, markers, raft_key_ids=raft_key_ids
+        )
+        if audit_rotation is not None:
+            audit_rotation()
+        replicated = cluster.backend == "quepaxa"
+        for primary, owner, ring, journal_owner in stores:
+            backups.verify_leann_files(
+                cluster.cli_binary,
+                primary,
+                owner,
+                ring,
+                "profiles",
+                replicated=replicated,
+            )
+            copies = collect(
+                cluster.cli_binary,
+                primary,
+                owner,
+                ring,
+                profile="primary",
+                journal_owner=journal_owner,
+            )["copies"]
+            backups.verify_vector_inventory([primary], copies)
+            if sparse:
+                backups.verify_sparse_inventory([primary], copies)
+            backups.verify_leann_inventory(
+                [primary],
+                copies,
+                "profiles",
+                replicated=replicated,
+                binary=cluster.cli_binary,
+                keyring_profiles={"primary": {"keyring": ring}},
+            )
+
+    _recover_and_audit(cluster, scan, audit, check)
 
 
 def _recover_and_audit(cluster, scan, audit, check_reopened):
@@ -356,3 +602,129 @@ def test_mixed_rejoin_writer_recovery_gate(case):
         _recover_and_audit(cluster, scan, audit, check)
         assert scan.call_count == check.call_count == (3 if case == "replay" else 1)
         audit.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, backend):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import collect_vector_inventory
+
+    volumes = {node: tmp_path / str(node) for node in (4, 5, 6)}
+    groups = {11, 29}
+    default, rotated = tmp_path / "default", tmp_path / "rotated"
+    expected = {}
+    for node, volume in volumes.items():
+        replica = volume / f"data-{node}-replicas"
+        replica.mkdir(parents=True)
+        (replica / "root_identity.checkpoint").write_bytes(
+            b"AFROOTI1" + node.to_bytes(24, "little")
+        )
+        for group in groups:
+            path = replica / f"group-{group}"
+            path.mkdir()
+            (path / "table-directory-key.enrolled").touch()
+            expected[path / "table-db"] = rotated if node == 6 else default
+    cluster = SimpleNamespace(
+        cli_binary=tmp_path / "antfly",
+        backend=backend,
+        process_env={f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING": str(default)},
+        voter_primary_keyrings={6: rotated},
+        data_node_ids=tuple(volumes),
+        _data_volume=volumes.__getitem__,
+        restart_cold_majority=lambda *, inspect_stopped, **kw: inspect_stopped(),
+    )
+    monkeypatch.setattr(backups, "verify_dense_postings", Mock(return_value=set()))
+    monkeypatch.setattr(backups, "_assert_table_protection", Mock())
+    monkeypatch.setattr(backups, "verify_leann_files", Mock())
+    monkeypatch.setattr(backups, "verify_vector_inventory", Mock())
+    monkeypatch.setattr(backups, "verify_leann_inventory", Mock())
+    monkeypatch.setattr(
+        collect_vector_inventory, "collect", Mock(return_value={"copies": []})
+    )
+    check = Mock()
+    markers = (b"private-row-marker",)
+    rotation = Mock()
+    raft_ids = {default: "test", rotated: "rejoined"} if backend == "raft" else None
+    _recover_placement_indexes(
+        cluster, groups, markers, check, audit_rotation=rotation, raft_key_ids=raft_ids
+    )
+    check.assert_called_once_with((0, 1, 2))
+    rotation.assert_called_once_with()
+    backups._assert_table_protection.assert_called_once_with(
+        cluster, groups, markers, raft_key_ids=raft_ids
+    )
+    for probe in (
+        backups.verify_dense_postings,
+        backups.verify_leann_files,
+        collect_vector_inventory.collect,
+    ):
+        assert probe.call_count == len(expected)
+        assert {call.args[1]: call.args[3] for call in probe.call_args_list} == expected
+    for probe in (backups.verify_vector_inventory, backups.verify_leann_inventory):
+        assert probe.call_count == len(expected)
+        assert {call.args[0][0] for call in probe.call_args_list} == set(expected)
+    for call in backups.verify_leann_inventory.call_args_list:
+        assert call.kwargs["replicated"] == (backend == "quepaxa")
+        assert (
+            call.kwargs["keyring_profiles"]["primary"]["keyring"]
+            == expected[call.args[0][0]]
+        )
+
+
+def test_index_storage_only_is_scoped_to_the_fixture(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import conftest
+    import encrypted_volumes
+
+    request = SimpleNamespace(
+        getfixturevalue=lambda name: tmp_path,
+        node=SimpleNamespace(user_properties=[]),
+    )
+    record = Mock()
+    monkeypatch.setattr(encrypted_volumes, "record_volume_evidence", record)
+    monkeypatch.setenv("ANTFLY_E2E_INDEX_STORAGE_ONLY", "1")
+    monkeypatch.setenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES", "1")
+    setup = conftest.protected_index_cluster.__wrapped__
+    with pytest.raises(pytest.fail.Exception, match="cannot qualify"):
+        setup(request, monkeypatch)
+    monkeypatch.delenv("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES")
+
+    def create(binary, *, backend, root_parent, **options):
+        root = root_parent / "cluster"
+        root.mkdir()
+        env = {"TMPDIR": os.environ["TMPDIR"]}
+        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
+            (root / role).touch()
+            env[f"ANTFLY_RAFT_{role}_KEYRING"] = str(root / role)
+        return SimpleNamespace(
+            root=root,
+            backend=backend,
+            data_volumes=[root],
+            process_env=env,
+            voter_primary_keyrings={},
+            stop=Mock(),
+        )
+
+    monkeypatch.setattr(backups, "ThreeByThreeBackupCluster", create)
+    with setup(request, monkeypatch)("raft") as cluster:
+        backups._assert_table_workspace(cluster)
+        cluster.voter_primary_keyrings[6] = tmp_path.resolve()
+        with pytest.raises(AssertionError):
+            backups._assert_table_workspace(cluster)
+        cluster.voter_primary_keyrings.clear()
+        with monkeypatch.context() as patch:
+            patch.setitem(
+                cluster.process_env, "ANTFLY_RAFT_METADATA_KEYRING", str(tmp_path)
+            )
+            with pytest.raises(AssertionError):
+                backups._assert_table_workspace(cluster)
+        cluster.index_storage_workspace = None
+        # The environment switch cannot waive the normal host mount check.
+        with pytest.raises(AssertionError):
+            backups._assert_table_workspace(cluster)
+    assert request.node.user_properties == [("index_storage_only", "raft")]
+    record.assert_not_called()
