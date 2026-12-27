@@ -1529,6 +1529,23 @@ def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("require_volume", [False, True])
+def test_standby_rerun_still_requires_a_verifier_remount(tmp_path, require_volume):
+    matrix = {
+        "test_standby": {
+            "test_standby_promotion_preserves_ranked_graph_grants": (None,),
+        }
+    }
+    path = tmp_path / "results.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    local.verify_results(path, matrix, require_volume=require_volume)
+    _, marker = volume_evidence(suite[0])
+    marker.set("name", "encrypted_checkpoint_volume")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, require_volume=require_volume)
+
+
 def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[local.STANDBY_FOCUS]
@@ -2381,6 +2398,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "query_builder_coordinated_revocation[encrypted-quepaxa]",
             "submit_query",
             [403] * 4,
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_ranked_graph_grants",
+            "disconnected-key",
+            [503, 401, 503, 404, 401],
         ),
         (
             local.STANDBY_FOCUS,

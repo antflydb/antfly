@@ -4200,6 +4200,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     # invalidate a plan. The inherited filter is the sole grant change.
     pending.check_research_resume(api, inherited_key, prior=research)
     streamed_key = api.post(credentials, {"name": "withdraw-after-seed"})
+    interrupted_key = api.post(credentials, {"name": "withdraw-without-receiver"})
     sibling = api.post(credentials, {"name": "research-same-account"})
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
@@ -4331,14 +4332,18 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         _check_ranked_graph_path(client, middle=True)
         denied(client)
 
-    def check_streamed_withdrawal(client):
-        client.s.headers["Authorization"] = f"Bearer {streamed_key['encoded']}"
+    def withdrawn_ranked_read(client, token):
+        client.s.headers["Authorization"] = f"Bearer {token['encoded']}"
         before = inference_reranker_server.requests_received
         rejected = client.request_raw(
             "POST", "/tables/outputs/query", json=ranked_alias
         )
         _assert_query_withheld(rejected, ("moon", *keys, *answer_ids), (401,))
         assert inference_reranker_server.requests_received == before
+        return rejected
+
+    def check_streamed_withdrawal(client):
+        rejected = withdrawn_ranked_read(client, streamed_key)
         role = "primary" if client is api else "promoted"
         _record_revocation(request, f"{role}-ranked-key", rejected)
 
@@ -4384,8 +4389,46 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     )
     pending.withdraw(cluster, answer_ids)
     check_revoked(api, denied)
-    promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
+
+    # A withdrawal takes effect locally before the disconnected standby
+    # can confirm it. Check both the query and the administrator's receipt.
+    api.s.headers["Authorization"] = f"Bearer {interrupted_key['encoded']}"
+    check(api, status=200)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    path = f"{credentials}/{interrupted_key['key_id']}"
+    before = _primary_lsn(cluster)
+    _wait_for_primary_slot_applied(cluster, "standby-a", before)
+    cluster.standby.stop()
+    pending_reply = api.request_raw("DELETE", path, timeout=60)
+    assert pending_reply.status_code == 503, pending_reply.status_code
+    assert pending_reply.json() == {"code": "key_withdrawal_outcome_unknown"}
+    committed = _primary_lsn(cluster)
+    assert committed > before
+    denied_locally = withdrawn_ranked_read(api, interrupted_key)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    # This key is already absent. Confirming it must neither append a
+    # second event nor report a definite result with the receiver offline.
+    still_pending = api.request_raw("DELETE", path, timeout=60)
+    assert still_pending.status_code == 503, still_pending.status_code
+    assert still_pending.json() == pending_reply.json()
+    assert _primary_lsn(cluster) == committed
+    cluster.standby.restart()
+    _wait_for_standby_applied(cluster, committed, require_live_replication=True)
+    _wait_for_primary_slot_applied(cluster, "standby-a", committed)
+    confirmed = api.request_raw("DELETE", path, timeout=60)
+    assert confirmed.status_code == 404, confirmed.status_code
+    assert _primary_lsn(cluster) == committed
+    promoted = _promote_context_standby(cluster, committed, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    _record_revocation(
+        request,
+        "disconnected-key",
+        pending_reply,
+        denied_locally,
+        still_pending,
+        confirmed,
+        withdrawn_ranked_read(promoted, interrupted_key),
+    )
     check_streamed_withdrawal(promoted)
     pending.check_revoked(promoted, answer_ids)
     pending.check_research_resume(promoted, inherited_key, prior=research)

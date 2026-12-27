@@ -780,6 +780,10 @@ TENANT_FLEET_COLD = {
     ).items()
 }
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
+ARCHIVE_REMOUNT_CASES = expected_cases(FOCUSED[NATIVE_FOCUS])
+STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
+    FOCUSED[STANDBY_UPGRADE_FOCUS]
+)
 TENANT_CHAIN_CASES = {
     f"test_tenant_failover.py::test_protected_tenant_chain_receipt[{route}]": endpoints
     for route, endpoints in TENANT_STORAGE_ROUTES.items()
@@ -1254,6 +1258,7 @@ def query_revocation_steps(test):
             steps["embedding-key"] = withdrawn
             steps["summary-key"] = ("200:401:401",)
         else:
+            steps["disconnected-key"] = ("503:401:503:404:401",)
             steps["pending-research"] = ("401", "403")
             steps["pending-research-stream"] = ("401", "403", "200")
         return steps
@@ -1498,12 +1503,7 @@ def verify_results(path, matrix, *, require_volume=False):
     checkpoint_marker = "encrypted_checkpoint_volume"
     standby_marker = "encrypted_standby_verifier_remount"
     metadata_marker = "encrypted_standby_metadata_key_remount"
-    marker = None
-    if matrix == FOCUSED[NATIVE_FOCUS]:
-        marker = archive_marker
-    elif matrix in (FOCUSED[STANDBY_FOCUS], FOCUSED[STANDBY_UPGRADE_FOCUS]):
-        marker = standby_marker
-    elif require_volume or matrix in (
+    mounted = require_volume or matrix in (
         FOCUSED[RAFT_UPGRADE_FOCUS],
         FOCUSED[INDEX_UPGRADE_FOCUS],
         FOCUSED[DERIVED_FOCUS],
@@ -1516,8 +1516,7 @@ def verify_results(path, matrix, *, require_volume=False):
         FOCUSED[TENANT_VOLUME_FOCUS],
         FOCUSED[OWNER_FOCUS],
         FOCUSED[PEER_DISK_FOCUS],
-    ):
-        marker = checkpoint_marker
+    )
     seen = set()
     timings = {}
     report = ET.parse(path)
@@ -1558,12 +1557,16 @@ def verify_results(path, matrix, *, require_volume=False):
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
-        if marker:
-            expected_marker = (
-                metadata_marker
-                if name == f"test_standby.py::{STANDBY_METADATA_CASE}"
-                else marker
-            )
+        # The remounted owner is a property of the case. A focused rerun
+        # must exercise the same storage path as a complete matrix.
+        expected_marker = checkpoint_marker if mounted else None
+        if name in ARCHIVE_REMOUNT_CASES:
+            expected_marker = archive_marker
+        elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
+            expected_marker = metadata_marker
+        elif name in STANDBY_REMOUNT_CASES:
+            expected_marker = standby_marker
+        if expected_marker:
             markers = [
                 (prop.get("name"), prop.get("value"))
                 for prop in case.findall("./properties/property")
