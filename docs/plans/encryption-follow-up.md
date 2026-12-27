@@ -3028,3 +3028,27 @@ One reached the final receiver page before a cold majority restart.
 The other repeatedly reported a busy donor while reading status. A
 separate local run of the same server passed the donor seal retry and two
 fixture checks in 51 seconds.
+
+### December 27 fleet cancellation and provider rerun
+
+At `003695ad2a` and `652fd64cfd`, the local lifecycle, generation and
+architecture suites passed 708 tests and 977 subtests. With the retirement
+stop, 485 lifecycle and inventory cases passed. Eight focused cases at
+`d889e35706` included document and relational imports, verified cancellation,
+retained-file recovery and subsequent reclaim under a new plan. The native
+tests used the worktree's macOS embedded library.
+
+The 18-suite offline provider, transport, recovery and retirement run on
+the same revision passed 4,199 tests and 310 subtests. It used local
+fixtures and the stripped Debug server `fbd96d0bebe2` for packaged
+recovery against a simulated GCS service. These results cover neither
+production IAM nor a deployed network path. AWS checks used fixtures only.
+
+### December 27 sparse protected joins
+
+On spiderbeetle, stripped Debug server `fbd96d0bebe2` passed
+[`test_clustered_managed_relational_range_reads`](../../zig/e2e/antfly/test_managed_enrollment.py)
+in 863 seconds with 256 rows and the sparse wide join. The run included
+ordering by an unprojected protected column, leader failover and grant
+withdrawal. The dense and sparse passes are correctness checks. Use
+stripped ReleaseFast builds for throughput comparisons.
