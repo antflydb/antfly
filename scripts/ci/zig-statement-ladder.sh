@@ -482,6 +482,9 @@ for phase in live live-inline restart restart-visible restart-indexed restart-co
 done
 # Exercise idle ranges and confirm ordinary seed and rotation decisions
 # retire on both indexed and scan routes. Include replacement through DDL.
+# Reproduce the single-shard backfill before comparing distributed reads.
+# The fixed timeline fixture is valid only for multi-shard tables.
+ANTFLY_HOURLY_TIMELINE_TABLE= ANTFLY_HOURLY_ENROLL_LOCAL=1 run_profile backfill-8192-1-0
 for profile in tagged-960-16-10 empty_ranges-960-4-0 backfill-8192-4-0 \
     indexed-8192-4-40 bounded_scan-8192-4-40 plain-8192-4-40; do
     run_profile "$profile"
@@ -540,5 +543,8 @@ unset ANTFLY_HOURLY_CRASH_DECISION
 # Keep resource convergence separate from the release timings. A scrape
 # may reuse observations, so require independent per-owner samples.
 run_convergence drain medium concurrent 100
+# With no temporal index, the bounded histogram must stream beyond the
+# flat candidate budget and exclude rows outside the requested window.
+run_profile bounded_scan-120000-16-0
 export ANTFLY_HOURLY_BATCHES=1200 ANTFLY_HOURLY_RESOURCES=1
 run_profile distributed-120000-16-20
