@@ -446,6 +446,29 @@ digest of each selected event's sorted JSON. Differences outside the
 reported TLS fields also invalidate a repeated event ID. Memory still
 grows with the number of IDs and reported attempts.
 
+### Checking a KMS wrap and unwrap offline
+
+Supply exported CloudTrail management events for the writer's Encrypt
+request and the recovery principal's Decrypt request. Obtain the two event
+IDs, principal ARNs, Region and key ARN from the approved recovery record.
+The logs may be JSON or gzip files with a CloudTrail `Records` array.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" kms-tls \
+  --key-arn "$KMS_KEY_ARN" --tls-policy require_hybrid \
+  --writer-event-id "$WRAP_EVENT_ID" --writer-principal "$WRITER_PRINCIPAL_ARN" \
+  --recovery-event-id "$UNWRAP_EVENT_ID" --recovery-principal "$RECOVERY_PRINCIPAL_ARN" \
+  --cloudtrail-log "$WRITER_LOG" --cloudtrail-log "$RECOVERY_LOG"
+```
+
+One or more `--cloudtrail-log` arguments select offline verification.
+The command checks both TLS sessions, the key, callers and shared Antfly
+envelope binding. It consumes the complete input and rejects missing events,
+conflicting duplicates and truncated logs without falling back to AWS.
+Omitting the log arguments selects live Event History lookup. Keep the
+original exports in trusted storage. A successful replay covers the two
+selected events and does not establish current access to a retained backup.
+
 ### Restoring a retained portable backup
 
 Run `s3-restore` inside the isolated recovery workload with an encrypted

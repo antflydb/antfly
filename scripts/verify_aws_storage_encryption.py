@@ -50,7 +50,12 @@ from recovery.authority import (
     load_recovery_profiles,
 )
 from recovery.aws import aws, bounded_request, complete_listing
-from recovery.cloudtrail import cloudtrail_records, verify_kms_tls, verify_s3_tls
+from recovery.cloudtrail import (
+    cloudtrail_records,
+    verify_kms_tls,
+    verify_kms_tls_records,
+    verify_s3_tls,
+)
 from recovery.transport import HYBRID_GROUPS
 from recovery.drills import (
     ArchiveRecovery,
@@ -1420,6 +1425,11 @@ def main(argv=None):
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
     )
     kms_tls.add_argument("--key-arn", required=True)
+    kms_tls.add_argument(
+        "--cloudtrail-log",
+        action="append",
+        help="Verify offline using exported management logs (.json or .json.gz, repeatable). Omit to query CloudTrail Event History.",
+    )
     s3_tls = modes.add_parser(
         "s3-tls", help="verify hybrid TLS on an S3 upload and recovery download"
     )
@@ -1502,14 +1512,18 @@ def main(argv=None):
             else:
                 report = verify_s3_lite_restore(audit, recover, args)
         elif args.mode == "kms-tls":
-            report = verify_kms_tls(
-                audit,
+            pins = (
                 args.region,
                 args.key_arn,
                 (args.writer_event_id, args.writer_principal),
                 (args.recovery_event_id, args.recovery_principal),
                 args.tls_policy,
             )
+            if args.cloudtrail_log is None:
+                report = verify_kms_tls(audit, *pins)
+            else:
+                with cloudtrail_records(args.cloudtrail_log) as records:
+                    report = verify_kms_tls_records(records, *pins)
         elif args.mode == "s3-tls":
             if (args.upload_id is None) != (args.part_count is None):
                 raise VerificationError("provide both --upload-id and --part-count")

@@ -198,15 +198,18 @@ def _transfer_scope(service, writer, recovery):
     return {writer[0], recovery[0]}
 
 
+def _event_digest(event):
+    try:
+        return canonical_json_sha256(event)
+    except (ValueError, TypeError, RecursionError):
+        raise VerificationError("invalid CloudTrail event") from None
+
+
 def _transfer_evidence(event):
     # Multipart uploads can have thousands of events. Retain the fields
     # needed for admission and a commitment to the entire original event
     # so even a difference in discarded metadata invalidates a duplicate.
-    try:
-        digest = canonical_json_sha256(event)
-    except (ValueError, TypeError, RecursionError):
-        raise VerificationError("invalid CloudTrail event") from None
-    evidence = {"sha256": digest}
+    evidence = {"sha256": _event_digest(event)}
     for field in (
         "eventSource",
         "eventName",
@@ -420,12 +423,16 @@ def verify_s3_tls(
 
 
 def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
-    _transfer_scope("KMS", writer, recovery)
+    """Fetch the requested management events and validate their lookup wrappers."""
+    records = _kms_lookups(audit, writer, recovery)
+    return verify_kms_tls_records(
+        records, region, key_arn, writer, recovery, tls_policy
+    )
 
-    def verify_event(operation, event_id, principal):
+
+def _kms_lookups(audit, writer, recovery):
+    for operation, (event_id, _) in (("Encrypt", writer), ("Decrypt", recovery)):
         label = f"KMS {operation} event"
-        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", event_id):
-            raise VerificationError(f"{label} requires a CloudTrail event ID")
         result = audit(
             "cloudtrail",
             "lookup-events",
@@ -442,12 +449,32 @@ def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
         ):
             raise VerificationError(f"expected one CloudTrail record for {label}")
         event = _event(_decode(events[0].get("CloudTrailEvent")))
+        if events[0].get("EventId") != event_id or event.get("eventID") != event_id:
+            raise VerificationError(
+                f"{label} differs from the expected direct KMS call"
+            )
+        yield event
+
+
+def verify_kms_tls_records(records, region, key_arn, writer, recovery, tls_policy):
+    """Verify the same pinned KMS pair in a lookup stream or exported logs."""
+    _transfer_scope("KMS", writer, recovery)
+    expected = {
+        writer[0]: ("Encrypt", writer[1]),
+        recovery[0]: ("Decrypt", recovery[1]),
+    }
+    for event_id, (operation, _) in expected.items():
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", event_id):
+            raise VerificationError(
+                f"KMS {operation} event requires a CloudTrail event ID"
+            )
+
+    def verify_event(event, event_id, operation, principal):
+        label = f"KMS {operation} event"
         identity = event.get("userIdentity") or {}
         resources = event.get("resources") or []
         if (
-            events[0].get("EventId") != event_id
-            or event.get("eventID") != event_id
-            or event.get("eventSource") != "kms.amazonaws.com"
+            event.get("eventSource") != "kms.amazonaws.com"
             or event.get("eventName") != operation
             or event.get("awsRegion") != region
             or event.get("eventType") != "AwsApiCall"
@@ -480,8 +507,23 @@ def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
             **verify_cloudtrail_tls(event, label, tls_policy),
         }
 
-    wrapped, wrap = verify_event("Encrypt", *writer)
-    unwrapped, unwrap = verify_event("Decrypt", *recovery)
+    # Overlapping exports may repeat an event. Check the entire stream for
+    # conflicting copies while retaining only the two digests and receipts.
+    digests = {}
+    verified = {}
+    for event in records:
+        event_id = event.get("eventID")
+        if event_id not in expected:
+            continue
+        digest = _event_digest(event)
+        if digests.setdefault(event_id, digest) != digest:
+            raise VerificationError("conflicting CloudTrail records for a KMS event ID")
+        if event_id not in verified:
+            verified[event_id] = verify_event(event, event_id, *expected[event_id])
+    if verified.keys() != expected.keys():
+        raise VerificationError("missing CloudTrail record for a KMS event")
+    wrapped, wrap = verified[writer[0]]
+    unwrapped, unwrap = verified[recovery[0]]
     if wrapped != unwrapped:
         raise VerificationError("KMS events name different Antfly envelope bindings")
     return {"key_arn": key_arn, "wrap": wrap, "unwrap": unwrap}

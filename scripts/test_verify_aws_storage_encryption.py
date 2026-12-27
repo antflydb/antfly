@@ -1664,7 +1664,8 @@ class AwsEncryptionTest(unittest.TestCase):
                 },
             )
 
-    def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
+    @staticmethod
+    def _kms_pair():
         key = "arn:aws:kms:us-west-2:123456789012:key/example"
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
         recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
@@ -1685,6 +1686,13 @@ class AwsEncryptionTest(unittest.TestCase):
                 "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
             }
 
+        wrap = event("Encrypt", writer, "SecP384r1MLKEM1024")
+        unwrap = event("Decrypt", recovery, "X25519MLKEM768")
+        return key, writer, recovery, wrap, unwrap
+
+    def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
+        key, writer, recovery, wrap, unwrap = self._kms_pair()
+
         def page(record):
             return {
                 "Events": [
@@ -1694,9 +1702,6 @@ class AwsEncryptionTest(unittest.TestCase):
                     }
                 ],
             }
-
-        wrap = event("Encrypt", writer, "SecP384r1MLKEM1024")
-        unwrap = event("Decrypt", recovery, "X25519MLKEM768")
 
         def check(*pages, policy="require_hybrid"):
             audit = Mock(side_effect=pages)
@@ -1750,7 +1755,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 check(page(wrap), malformed)
         with self.assertRaisesRegex(VerificationError, "separate"):
             verify_kms_tls(Mock(), "us-west-2", key, writer, writer, "require_hybrid")
-        stronger_unwrap = event("Decrypt", recovery, "SecP384r1MLKEM1024")
+        stronger_unwrap = dict(unwrap, tlsDetails=wrap["tlsDetails"])
         check(page(wrap), page(stronger_unwrap), policy="require_mlkem1024")
 
         for key_name, wrong in {
@@ -1792,6 +1797,108 @@ class AwsEncryptionTest(unittest.TestCase):
             VerificationError, "expected one CloudTrail record"
         ):
             check(page(wrap), {"Events": []})
+
+    def test_kms_tls_offline_matches_lookup_without_aws(self):
+        key, writer, recovery, wrap, unwrap = self._kms_pair()
+        argv = [
+            "--region",
+            "us-west-2",
+            "kms-tls",
+            "--key-arn",
+            key,
+            "--writer-event-id",
+            writer[0],
+            "--writer-principal",
+            writer[1],
+            "--recovery-event-id",
+            recovery[0],
+            "--recovery-principal",
+            recovery[1],
+        ]
+        pages = [
+            {
+                "Events": [
+                    {"EventId": row["eventID"], "CloudTrailEvent": json.dumps(row)}
+                ]
+            }
+            for row in (wrap, unwrap)
+        ]
+        with (
+            patch("verify_aws_storage_encryption.aws", side_effect=pages) as audit,
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main(argv), 0)
+            self.assertEqual(audit.call_count, 2)
+            expected = json.loads(output.call_args.args[0])
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch(
+                "verify_aws_storage_encryption.aws",
+                side_effect=AssertionError("unexpected AWS request"),
+            ),
+        ):
+            first = Path(temp) / "first.json"
+            second = Path(temp) / "second.json.gz"
+            first.write_text(json.dumps({"Records": [wrap]}))
+            unrelated = dict(unwrap, eventID="unrelated", tlsDetails={})
+            repeated = dict(reversed(list(wrap.items())))
+
+            def write_log(*rows):
+                second.write_bytes(
+                    gzip.compress(json.dumps({"Records": rows}).encode())
+                )
+
+            def replay(*flags, reverse=False, success=False):
+                args = argv.copy()
+                for path in (second, first) if reverse else (first, second):
+                    args.extend(["--cloudtrail-log", str(path)])
+                with patch("builtins.print") as output:
+                    self.assertEqual(main([*args, *flags]), 0 if success else 1)
+                    output.assert_called_once()
+                    line = output.call_args.args[0]
+                    self.assertNotIn("a" * 64, line)
+                    if success:
+                        self.assertEqual(json.loads(line), expected)
+                    else:
+                        self.assertIn("verification failed", line)
+
+            # A missing log cannot trigger a fallback to the ambient AWS identity.
+            replay()
+            write_log(unrelated, unwrap, repeated)
+            replay(success=True)
+            replay(reverse=True, success=True)
+            replay("--tls-policy", "require_mlkem1024")
+            replay("--writer-principal", "another-writer")
+            replay("--key-arn", "another-key")
+            replay("--writer-event-id", "invalid-id")
+            replay("--writer-event-id", recovery[0])
+            second.write_bytes(second.read_bytes()[:-4])
+            replay()
+            # A record can conflict even when its TLS fields are identical.
+            write_log(unwrap, dict(wrap, requestID="different"))
+            replay()
+            replay(reverse=True)
+            write_log(unrelated, wrap)
+            replay()
+            for field, value in (
+                ("eventName", "Encrypt"),
+                ("eventSource", "s3.amazonaws.com"),
+                ("awsRegion", "us-east-1"),
+                ("errorCode", "AccessDenied"),
+                ("userIdentity", dict(arn=recovery[1], invokedBy="s3.amazonaws.com")),
+                ("tlsDetails", dict(tlsVersion="TLSv1.3", keyExchange="X25519")),
+                (
+                    "requestParameters",
+                    dict(
+                        unwrap["requestParameters"],
+                        encryptionContext={"antfly-envelope-v1": "b" * 64},
+                    ),
+                ),
+            ):
+                with self.subTest(field=field):
+                    write_log(dict(unwrap, **{field: value}))
+                    replay()
 
     def test_node_checks_each_disk_and_rechecks_attachment(self):
         attachments = {
