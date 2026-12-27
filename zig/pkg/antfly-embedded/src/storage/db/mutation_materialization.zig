@@ -5293,14 +5293,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return false;
         }
 
-        pub fn assetStateKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) ![]u8 {
-            var list = std.ArrayListUnmanaged(u8).empty;
-            defer list.deinit(alloc);
-            try internal_keys.appendDocumentPrefix(&list, alloc, doc_key);
-            try list.append(alloc, internal_keys.asset_state_kind);
-            try internal_keys.appendEncodedComponent(&list, alloc, artifact_name);
-            return try list.toOwnedSlice(alloc);
-        }
+        pub const assetStateKeyAlloc = internal_keys.assetStateKeyAlloc;
 
         pub fn assetStateValueAlloc(
             alloc: Allocator,
@@ -7166,19 +7159,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 null;
             defer if (state_value) |value| alloc.free(value);
-            if (!force_reprocess and state_key != null and state_value != null) {
-                const existing_state = try S.ownerField(db, "core").*.getStoreValue(alloc, state_key.?);
-                defer if (existing_state) |value| alloc.free(value);
-                if (existing_state != null and asset_producer_mod.ModelReceipt.sameInput(existing_state.?, state_value.?)) {
-                    const existing_asset = try S.ownerField(db, "core").*.getStoreValue(alloc, key);
-                    defer if (existing_asset) |value| alloc.free(value);
-                    if (existing_asset) |value| {
-                        try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
-                        try appendInlineFullTextDocument(alloc, documents, key, value, text_indexes);
-                        try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
-                        return;
-                    }
-                }
+            if (!force_reprocess and state_key != null and state_value != null) cached: {
+                // Probe the small state first so a miss never loads a large
+                // old output. A live probe alone cannot pair the two values.
+                const store = S.ownerField(db, "core").*.store;
+                const prior = store.get(alloc, state_key.?) catch |err| if (err == error.NotFound) break :cached else return err;
+                defer alloc.free(prior);
+                if (!asset_producer_mod.ModelReceipt.sameInput(prior, state_value.?)) break :cached;
+                comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
+                var values: [2]?[]const u8 = undefined;
+                var pair = try store.readManyConsistent(&.{ key, state_key.? }, &values);
+                defer pair.abort();
+                const value = values[0] orelse break :cached;
+                if (!asset_producer_mod.ModelReceipt.sameInput(values[1] orelse break :cached, state_value.?)) break :cached;
+                try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
+                try appendInlineFullTextDocument(alloc, documents, key, value, text_indexes);
+                try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
+                return;
             }
 
             try asset_producer_mod.applyBinding(alloc, &producer_cfg, request.execution_json);

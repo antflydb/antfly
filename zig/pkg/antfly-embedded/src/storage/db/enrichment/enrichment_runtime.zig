@@ -4382,13 +4382,9 @@ const ScopedReplay = struct {
                         error.NotFound => continue,
                         else => return err,
                     };
-                    if (reprocess_intent.orderedDigest(raw) != null) {
-                        const updated = reprocess_intent.withOrderedRetry(raw, event.sequence, event.observation) orelse continue;
-                        try txn.put(event.key, &updated);
-                        continue;
-                    }
-                    const updated = reprocess_intent.withRetry(raw, event.sequence, event.observation) orelse continue;
-                    try txn.put(event.key, &updated);
+                    var buf: reprocess_intent.RetryBuffer = undefined;
+                    const updated = reprocess_intent.retryInto(&buf, raw, event.sequence, event.observation) orelse continue;
+                    try txn.put(event.key, updated);
                 }
             }
         };
@@ -20378,6 +20374,18 @@ const ProducerWork = union(enum) {
     }
 };
 
+fn bindModelReplay(alloc: Allocator, token: *@import("../artifact_producer_context.zig").Token, request: enrichment_types.GeneratedEnrichmentRequest, target: *const [32]u8) !bool {
+    if (request.execution_json.len == 0) return false;
+    const policy = try enrichment_types.parseExecutionPolicyJson(alloc, request.execution_json);
+    const model = policy.invocation_model orelse return false;
+    const binding = types.ModelRotation.activeBinding(types.ModelRotation.invocation, request.producer_json, policy);
+    if (!try @import("../model_replay_guard.zig").Guard.matchesInvocation(target, binding[33..], token.source, token.preconditions.items)) return false;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(model.slice(), &digest, .{});
+    token.invocation_digest = digest;
+    return true;
+}
+
 fn processAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -20397,32 +20405,30 @@ fn processAsset(
     var context = try captureAssetProducerContext(runtime, request, doc_store_key, observed, work);
     var context_owned = true;
     defer if (context_owned) if (context) |*value| value.deinit();
+    // Only an explicit, still-current direct replay can supersede an
+    // accepted asset. Index repair and ordinary replay remain model agnostic.
+    // Test the original precondition before resolving any provider inputs.
+    var superseded = false;
+    if (runtime.shared_pdf_windows) |shared| if (shared.receipt_group) |group| {
+        if (group.modelTarget(requestArtifactName(request))) |target| {
+            const token = if (context) |*value| value else return error.ArtifactPublicationPending;
+            superseded = !try bindModelReplay(runtime.alloc, token, request, target);
+        }
+    };
     var prior_input: ?@import("group_prior_input.zig").Input = null;
     defer if (prior_input) |*value| value.deinit();
     // A context-source dependent's acceptance is bound to the context it was
     // built from, known only after resolution below.
     const context_bound = request.context_sources_json.len != 0 and observed != null;
     const accepted = if (context) |*value| accepted: {
-        if (context_bound) break :accepted false;
+        if (context_bound and !superseded) break :accepted false;
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        // A targeted replay may replace an accepted result once. Ordinary
-        // maintenance preserves receipts even after a binding changes.
-        if (observed != null and request.execution_json.len != 0) {
-            const policy = try enrichment_types.parseExecutionPolicyJson(runtime.alloc, request.execution_json);
-            if (policy.invocation_model) |*model| {
-                if (runtime.shared_pdf_windows) |shared| if (shared.receipt_group) |group| {
-                    value.execution_bound = group.producers != null and group.includesProducer(requestArtifactName(request));
-                };
-                if (value.execution_bound) {
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(model.slice(), &digest, .{});
-                    value.execution_identity = digest;
-                }
-            }
-        }
         break :accepted try value.accepted(runtime.alloc, &read);
     } else false;
+    // An accepted replacement advances the output too. Let the normal
+    // completion path recover its graph and retire downstream checkpoints.
+    if (superseded and !accepted) return;
     if (accepted) {
         // Asset acceptance is not graph completion. Retry the ordered graph
         // consumer without reinvoking the provider, including accepted absence
@@ -20818,7 +20824,7 @@ fn processAsset(
     defer if (state_value_owned) runtime.alloc.free(state_value);
     var retained_output: ?[]u8 = null;
     defer if (retained_output) |value| runtime.alloc.free(value);
-    if (context != null and !context.?.execution_bound and !@import("../../../privacy/document.zig").isArtifactName(artifact_name) and
+    if (context != null and !context.?.execution_bound and context.?.invocation_digest == null and !@import("../../../privacy/document.zig").isArtifactName(artifact_name) and
         @import("../../../privacy/document.zig").consumerPolicyVersion(artifact_name) == null and
         try shouldSkipAssetProducer(runtime, state_key, state_value))
     {
@@ -20894,16 +20900,11 @@ fn processAsset(
             producer_cfg.config_json = updated;
         }
     }
-    // Only record an actual dispatch. Old clusters and reused results
-    // keep their existing attribution. A receipt cannot invent provenance.
+    // The captured authority already checked the catalog protocol. A
+    // cache hit or a legacy publication cannot invent dispatch provenance.
     if (context) |*token| {
-        if (producer_cfg.invocation_digest != null and token.execution_identity == null and retained_output == null and !context_bound) {
-            var read = try runtime.store.beginProbe();
-            defer read.abort();
-            const active = (try ordered_publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
-            if (try @import("../artifact_catalog_activation.zig").modelFenced(&read, active))
-                token.execution_identity = producer_cfg.invocation_digest;
-        }
+        if (token.effect_protocol >= @import("../artifact_inventory.zig").model_rotation_protocol and retained_output == null)
+            token.invocation_digest = producer_cfg.invocation_digest;
     }
     const config_json = producer_cfg.config_json;
     producer_cfg.config_json = "";
@@ -21808,6 +21809,10 @@ fn submittedOutputKey(item: *AssetProducerBatchItem) !?[32]u8 {
     if (privacy.isArtifactName(name) or privacy.consumerPolicyVersion(name) != null) return null;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("antfly-submitted-output-v4\x00");
+    // A pending result belongs to this input and selected output cut.
+    // Identical configuration and source text alone cannot identify it.
+    if (item.producer_context) |*token| if (token.invocation_digest != null)
+        hash.update(&token.inputCommand().inputDigest());
     const work = if (item.producer_context) |context| context.work_token else null;
     hash.update(&.{@intFromBool(work != null)});
     if (work) |token| hash.update(&token);
@@ -33457,6 +33462,67 @@ pub fn matchesPreviousModel(a: std.mem.Allocator, binding: types.ModelRotation.B
     return std.mem.eql(u8, binding[1..33], &hash.finalResult());
 }
 
+test "content aware OCR model rotation carries a failed caption outside the selection without another read" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest: [64]u8 = @splat('a');
+    var saved = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:000001"),
+        .unit_type = @constCast("page"),
+        .page_number = 1,
+        .method = @constCast("visual_pending"),
+        .text = @constCast(""),
+        .extraction_status = @constCast("failed_ocr"),
+        .ocr_attempted = true,
+        .source_sha256 = @constCast(&digest),
+    };
+    const key = try internal_keys.documentUnitArtifactKeyAlloc(a, "doc", "units", saved.unit_id);
+    const fp = try documentExtractionUnitFingerprintAlloc(a, saved);
+    try db.core.store.put(key, try @import("document_unit_payload.zig").encodeAlloc(a, "doc", "units", saved, fp, "source.pdf", "application/pdf", .{ .range_id = "r" }));
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var fingerprints: std.ArrayListUnmanaged([]const u8) = .empty;
+    var lengths: std.ArrayListUnmanaged(usize) = .empty;
+    var tracker = RuntimeDocumentExtractionResourceTracker{ .manager = null };
+    var generated = RuntimeGeneratedUnitCache{};
+    var ctx = RuntimeDocumentExtractionCollectContext{
+        .alloc = a,
+        .runtime = db.enrichment_runtime.?,
+        .config = .{ .ocr_enabled = true, .ocr_mode = .visual_descriptions },
+        .doc_key = "doc",
+        .artifact_name = "units",
+        .source_url = "source.pdf",
+        .source_bytes = "",
+        .source_fingerprint = "source",
+        .comparison_units = &.{.{ .key = key, .fingerprint = fp }},
+        .previous_binding = types.ModelRotation.bind(false, "old", "recipe", "new", ""),
+        .fresh_pdf_sha256 = digest,
+        .batch_policy = .{ .max_items = 4, .max_bytes = 1024 * 1024 },
+        .desired_unit_keys = &keys,
+        .desired_unit_fingerprints = &fingerprints,
+        .unit_text_lengths = &lengths,
+        .resource_tracker = &tracker,
+        .generated_units = &generated,
+    };
+    defer ctx.deinit();
+    ctx.fresh_pdf_sha256 = @as([64]u8, @splat('b'));
+    try t.expectError(error.OcrEvidenceRegression, RuntimeDocumentExtractionCollectContext.onUnit(&ctx, &saved));
+    ctx.fresh_pdf_sha256 = digest;
+    try RuntimeDocumentExtractionCollectContext.onUnit(&ctx, &saved);
+    try RuntimeDocumentExtractionCollectContext.onEnd(&ctx);
+    try t.expectEqual(1, ctx.compared);
+    try t.expectEqual(1, ctx.ocr_failed_count);
+    try t.expectEqual(0, generated.entries.items.len);
+    saved.extraction_status = @constCast("completed");
+    try t.expect(!ctx.shouldCompare(&saved, false));
+    try t.expect(ctx.shouldCompare(&saved, true));
+}
+
 test "content aware OCR model rotation requires exact evidence for the selected role" {
     var page = document_extraction_mod.Unit{ .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .method = @constCast("ocr_text"), .text = @constCast("invoice") };
     const primary = types.ModelRotation.bind(false, "owner/read@1", "recipe", "new", "");
@@ -33613,6 +33679,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (number == 0 or number > self.comparison_units.len) return error.OcrEvidenceRegression;
             var saved = try self.previousPage(self.comparison_units[number - 1], unit, true) orelse return error.OcrEvidenceRegression;
             defer saved.deinit();
+            if (saved.unit.page_number != number or
+                !std.mem.eql(u8, saved.unit.source_sha256 orelse return error.OcrEvidenceRegression, &(self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression)) or
+                !std.meta.eql(saved.unit.page_bbox, unit.page_bbox) or !document_extraction_mod.sameRotation(saved.unit.page_rotation, unit.page_rotation))
+                return error.OcrEvidenceRegression;
             if (!try matchesPreviousModel(self.alloc, binding, saved.unit)) return self.acceptUnit(&saved.unit, null);
             if (generated_kind == null) {
                 var pending = pendingRetryPage(unit.*) orelse return error.OcrResumeRequiresFullReprocess;
@@ -33665,8 +33735,19 @@ const RuntimeDocumentExtractionCollectContext = struct {
         };
     }
 
-    fn comparePage(self: *@This(), candidate: *const document_extraction_mod.Unit) !void {
+    fn comparePage(self: *@This(), candidate: *const document_extraction_mod.Unit, carried: ?*const document_extraction_mod.Unit) !void {
         if (self.compared >= self.comparison_units.len or (candidate.page_number orelse return error.OcrEvidenceRegression) != self.compared + 1) return error.OcrEvidenceRegression;
+        // Selective replay authenticated this page against its descriptor
+        // before batching. Check its original source before rebinding and
+        // avoid a second storage read, decode and comparison of identical
+        // evidence. An unrelated failed caption can be carried unchanged.
+        if (carried) |prior| {
+            if (prior.page_number != candidate.page_number or !std.mem.eql(u8, prior.unit_type, "page") or
+                !std.mem.eql(u8, prior.source_sha256 orelse return error.OcrEvidenceRegression, &(self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression)))
+                return error.OcrEvidenceRegression;
+            self.compared += 1;
+            return;
+        }
         var saved = try self.previousPage(self.comparison_units[self.compared], candidate, true) orelse return error.OcrEvidenceRegression;
         defer saved.deinit();
         if (saved.unit.page_number != candidate.page_number or
@@ -33992,7 +34073,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     }
 
     fn shouldCompare(self: *@This(), unit: *const document_extraction_mod.Unit, generated: bool) bool {
-        return (generated or self.resume_units.len == 0) and
+        return (generated or (self.resume_units.len == 0 and self.previous_binding == null)) and
             !std.mem.eql(u8, unit.method, "reviewed_transcript") and
             !(@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) and
             !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr");
@@ -34111,7 +34192,10 @@ const RuntimeDocumentExtractionCollectContext = struct {
             // and abstentions to the same source proof as failures.
             resolved.source_sha256 = digest;
         }
-        if (self.comparison_units.len != 0) try self.comparePage(&resolved);
+        if (self.comparison_units.len != 0) {
+            const carried = self.previous_binding != null and !generated and candidate == original;
+            try self.comparePage(&resolved, if (carried) original else null);
+        }
         if (self.retry_literal and generated) {
             // Only failed pages enter inference during an incomplete retry.
             // Reload their bound evidence after batching, before staging the
@@ -41105,6 +41189,7 @@ fn finishAcceptedAssetGraph(runtime: *EnrichmentRuntime, request: enrichment_typ
 }
 
 fn enqueueAssetProducerOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, token: *@import("../artifact_producer_context.zig").Token, key: []const u8, payload: ?[]const u8, failure_scope: ?*FailureScope) !void {
+    if (payload == null) token.invocation_digest = null;
     try enqueueProducerEffects(runtime, token, &.{.{ .family = .document_artifact, .key = key, .value = payload, .source_index = 0 }}, failure_scope);
     // Acceptance can race enqueue, including a deferred provider callback.
     // Consume the accepted bytes, never this callback's uncommitted response.
@@ -45688,14 +45773,7 @@ fn shouldSkipAssetProducer(runtime: *EnrichmentRuntime, state_key: []const u8, e
     return false;
 }
 
-fn assetStateKeyAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(alloc);
-    try internal_keys.appendDocumentPrefix(&list, alloc, doc_key);
-    try list.append(alloc, internal_keys.asset_state_kind);
-    try internal_keys.appendEncodedComponent(&list, alloc, artifact_name);
-    return try list.toOwnedSlice(alloc);
-}
+const assetStateKeyAlloc = internal_keys.assetStateKeyAlloc;
 
 fn assetStateValueAlloc(
     alloc: Allocator,
@@ -51665,6 +51743,50 @@ fn declaredSourceBase(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []cons
     return proof;
 }
 
+test "model replay validates the input of a retained local model receipt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try ExtractionReplayTest.open(&tmp);
+    defer db.close();
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"first\"}}" });
+    const runtime = db.enrichment_runtime.?;
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    const record = "{\"body\":\"body\"}";
+    try db.core.store.put(primary, record);
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "summary");
+    defer a.free(key);
+    const state = try assetStateKeyAlloc(a, "doc", "summary");
+    defer a.free(state);
+    const local = @import("../artifact_local_publication.zig");
+    const receipt = try local.key(a, key);
+    defer a.free(receipt);
+    const recipe = local.recipe(runtime.index_manager.getEnrichment(.asset, "summary").?);
+    try db.core.store.put(key, "value");
+    try db.core.store.put(receipt, &local.encode(recipe, "body", "value"));
+    const input = sourceRecordDigest("prompt");
+    const guard = LocalSourceFence{
+        .doc_key = "doc",
+        .digest = sourceRecordDigest(record),
+        .producer_name = "summary",
+        .artifact_key = key,
+        .artifact_fence = .{ .digest = sourceRecordDigest("value") },
+        .retained = &.{ .state = .{ .key = state, .value = &input }, .parent = sourceRecordDigest("body") },
+    };
+    var model = asset_producer_mod.ModelReceipt{};
+    for ([_][]const u8{ &input, model.encode(&input, sourceRecordDigest("first"), "value") }) |stored| {
+        try db.core.store.put(state, stored);
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        try validateLocalSourceFence(runtime, &read, guard);
+    }
+    try db.core.store.put(state, model.encode(&sourceRecordDigest("other prompt"), sourceRecordDigest("first"), "value"));
+    var changed = try runtime.store.beginProbe();
+    defer changed.abort();
+    try std.testing.expectError(error.EnrichmentSourceChanged, validateLocalSourceFence(runtime, &changed, guard));
+}
+
 fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: LocalSourceFence) !void {
     if (try @import("../../source_authority.zig").maintenanceMode(txn) != .local) return error.ArtifactPublicationPending;
     if (guard.artifact_fence) |fence| {
@@ -51675,7 +51797,7 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
             // A legacy graph receipt alone binds just the primary. Its
             // skip state must still match the exact resolved prompt.
             const state = txn.get(retained.state.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
-            if (!std.mem.eql(u8, state, retained.state.value)) return error.EnrichmentSourceChanged;
+            if (!asset_producer_mod.ModelReceipt.sameInput(state, retained.state.value)) return error.EnrichmentSourceChanged;
             if (retained.restored) |seed| {
                 const marker = txn.get(seed.key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
                 if (!std.mem.eql(u8, marker, &seed.marker) or
@@ -57091,8 +57213,8 @@ test "ordered artifact inventory deferred asset callback completes graph without
 }
 
 fn testOrderedAssetCallback(generated: bool, graph: bool) !void {
-    try testOrderedAssetLifecycle(generated, graph, false);
-    try testOrderedAssetLifecycle(generated, graph, true);
+    try testOrderedAssetLifecycle(generated, graph, .retire);
+    try testOrderedAssetLifecycle(generated, graph, .delete);
 }
 
 const OrderedMixedAction = enum { pending, retry_document, retry_text, serial_retry_text, cancel_text, stale_text };
@@ -57339,7 +57461,12 @@ fn testOrderedMixedOutcomes(source_count: usize, document_mask: u8, action: Orde
     try std.testing.expectEqual(source_count, harness.commands.items.len);
 }
 
-fn testOrderedAssetLifecycle(generated: bool, graph: bool, delete_live: bool) !void {
+test "content aware OCR ordered artifact inventory model replay distinguishes explicit jobs from index repair" {
+    try testOrderedAssetLifecycle(true, false, .rotate);
+}
+
+fn testOrderedAssetLifecycle(generated: bool, graph: bool, scenario: enum { retire, delete, rotate }) !void {
+    const delete_live = scenario == .delete;
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const alloc = std.testing.allocator;
     const Harness = struct {
@@ -57383,7 +57510,8 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, delete_live: bool) !v
     });
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
-    try db.addEnrichment(.{ .name = "copy", .kind = .asset, .field = "body", .content_type = if (graph) "application/json" else "text/plain", .producer_json = if (generated) "{\"type\":\"generator\",\"config\":{\"provider\":\"ollama\",\"model\":\"fixture\"}}" else "" });
+    var definition: types.EnrichmentConfig = .{ .name = "copy", .kind = .asset, .field = "body", .content_type = if (graph) "application/json" else "text/plain", .producer_json = if (generated) "{\"type\":\"generator\",\"config\":{\"provider\":\"ollama\",\"model\":\"fixture\"}}" else "" };
+    try db.addEnrichment(definition);
     try db.addEnrichment(.{ .name = "downstream", .kind = .asset, .source_artifact_name = "copy", .content_type = "text/plain" });
     if (graph) try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{\"sources\":[{\"artifact\":\"copy\"}]}" });
     const asset_body = if (graph) "{\"type\":\"mentions\",\"target\":\"other\"}" else "hello";
@@ -57397,6 +57525,19 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, delete_live: bool) !v
     var activation: ordered_publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
     try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = 3 });
+    if (scenario == .rotate) {
+        // A model-only update changes the operational overlay. The reader
+        // floor must advance even though the frozen recipe bytes do not.
+        definition.execution = .{ .invocation_model = types.ExecutionModelName.init("replacement") };
+        try std.testing.expect(try db.upsertEnrichment(definition) == .updated);
+        var upgrade = try db.artifactInventoryCommand(alloc);
+        defer upgrade.catalogs.deinit(alloc);
+        try std.testing.expectEqual(@import("../artifact_inventory.zig").model_rotation_protocol, upgrade.binding.effect_protocol);
+        try std.testing.expectEqual(catalog.binding.epoch, upgrade.binding.epoch);
+        try std.testing.expectEqual(catalog.binding.digest, upgrade.binding.digest);
+        try std.testing.expectEqualStrings(catalog.catalogs.enrichments, upgrade.catalogs.enrichments);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = upgrade }, .{ .term = 1, .index = 4 });
+    }
     try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true, .asset_producer = if (generated) .{ .ptr = &harness, .vtable = &.{
         .produce = Harness.produce,
         .can_produce_batch = Harness.canBatch,
@@ -57423,6 +57564,91 @@ fn testOrderedAssetLifecycle(generated: bool, graph: bool, delete_live: bool) !v
     var scope: FailureScope = .{};
     const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc", "asset", "copy");
     defer alloc.free(key);
+    if (scenario == .rotate) {
+        // Finish a call captured before the change. Its proof must survive
+        // ordered apply without a context-source intent.
+        var old = request;
+        old.execution_json = "";
+        try processAsset(runtime, old, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+        const codec = @import("../artifact_publication_transport_codec.zig");
+        {
+            var first = try codec.decodeBorrowed(alloc, harness.encoded.?);
+            defer first.deinit();
+            try std.testing.expect(first.command.invocation_digest != null and first.command.execution_identity == null);
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = first.command }, .{ .term = 1, .index = 5 });
+        }
+
+        var index = enrichment_worker.PendingDocumentGroup{ .doc_key = "doc", .sequence = 5, .producers = .empty };
+        defer index.producers.?.deinit(alloc);
+        try index.producers.?.put(alloc, "copy", .{ .one = "text" });
+        var scheduler = SharedPdfWindowScheduler.init(runtime, &.{request}, 5);
+        defer scheduler.deinit();
+        runtime.shared_pdf_windows = &scheduler;
+        defer runtime.shared_pdf_windows = null;
+        scheduler.receipt_group = &index;
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
+
+        const binding = types.ModelRotation.bindRole(types.ModelRotation.invocation, "fixture", request.producer_json, "", "", "", "replacement");
+        const selection = types.DocumentArtifactTableReprocessRequest{ .selection = .previous_model, .model_binding = binding };
+        const replay = db.core.replaySource();
+        const before = try replay.latestMatchingSequence(alloc, 0, .enrichment);
+        var result = try db.reprocessDocumentArtifactRange(alloc, "copy", selection);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), result.reprocessed);
+        const wave = try replay.collectEnrichmentDocumentGroupsWindow(alloc, before, .{ .resumable = true });
+        defer @import("../derived/replay_source.zig").freePendingDocumentGroups(alloc, wave.groups);
+        try std.testing.expectEqual(@as(usize, 1), wave.groups.len);
+        try std.testing.expect(wave.groups[0].modelTarget("copy") != null);
+        scheduler.receipt_group = &wave.groups[0];
+        // A second change while queued must not retarget this selection.
+        var newer = request;
+        newer.execution_json = "{\"invocation_model\":\"newer\"}";
+        try processAsset(runtime, newer, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
+
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
+        try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+        var next = try codec.decodeBorrowed(alloc, harness.encoded.?);
+        defer next.deinit();
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("replacement", &expected, .{});
+        try std.testing.expectEqual(expected, next.command.invocation_digest.?);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = next.command }, .{ .term = 1, .index = 6 });
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
+        try std.testing.expectEqual(@as(usize, 2), harness.provider_calls);
+        var again = try db.reprocessDocumentArtifactRange(alloc, "copy", selection);
+        defer again.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), again.skipped);
+
+        // An explicit full replay can select an output already made by
+        // this model. A new output revision permits one fresh invocation,
+        // even when the result bytes and the provider ID remain identical.
+        const prior_digest = next.command.publication_digest;
+        const previous = try replay.latestMatchingSequence(alloc, 0, .enrichment);
+        const single = try db.reprocessDocumentArtifactAcceptance(alloc, "doc", "copy");
+        try std.testing.expect(single.handled and single.accepted_sequence != null);
+        const manual = try replay.collectEnrichmentDocumentGroupsWindow(alloc, previous, .{ .resumable = true });
+        defer @import("../derived/replay_source.zig").freePendingDocumentGroups(alloc, manual.groups);
+        try std.testing.expectEqual(@as(usize, 1), manual.groups.len);
+        try std.testing.expect(manual.groups[0].modelTarget("copy") != null);
+        scheduler.receipt_group = &manual.groups[0];
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 1), batch.items.items.len);
+        try std.testing.expectError(error.ArtifactPublicationPending, batch.flush(runtime, &window, &scope));
+        try std.testing.expectEqual(@as(usize, 3), harness.provider_calls);
+        var repeat = try codec.decodeBorrowed(alloc, harness.encoded.?);
+        defer repeat.deinit();
+        try std.testing.expect(!std.mem.eql(u8, &prior_digest, &repeat.command.publication_digest));
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = repeat.command }, .{ .term = 1, .index = 7 });
+        try processAsset(runtime, request, &batch, &prepared_sources, &window, &scope);
+        try std.testing.expectEqual(@as(usize, 0), batch.items.items.len);
+        try std.testing.expectEqual(@as(usize, 3), harness.provider_calls);
+        return;
+    }
     const calls_per_pass: usize = if (graph) 3 else 2;
     const entries_per_pass: usize = if (graph) 4 else 3;
     const streams = @import("../artifact_stream_progress.zig");

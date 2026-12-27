@@ -240,6 +240,9 @@ pub const Command = struct {
     producer_name: []const u8,
     producer_generation: u64,
     execution_identity: ?Digest = null,
+    /// Identity of an actual direct provider invocation. Independent of
+    /// vector revisions and rendered context, which can change separately.
+    invocation_digest: ?Digest = null,
     producer_artifact_name: []const u8 = "",
     /// Empty for document-wide work; otherwise the exact logical chunk/unit
     /// input guard. Distinct units never replace each other's receipts.
@@ -259,6 +262,10 @@ pub const Command = struct {
 
     pub fn planAuthority(self: Command) Authority {
         return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
+    }
+
+    pub fn requiresModelReader(self: Command) bool {
+        return self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
     }
 
     pub fn requiresLocalPlan(self: Command) bool {
@@ -317,6 +324,10 @@ pub const Command = struct {
             hash.update("execution-identity-v1\x00");
             hash.update(&value);
         }
+        if (self.invocation_digest) |value| {
+            hash.update("direct-invocation-v1\x00");
+            hash.update(&value);
+        }
         number(&hash, self.sources.len);
         for (self.sources) |source| {
             bytes(&hash, source.document_key);
@@ -325,22 +336,8 @@ pub const Command = struct {
             number(&hash, source.timestamp);
             hash.update(&positionBytes(source.input_position));
         }
-        number(&hash, self.artifact_sources.len);
-        for (self.artifact_sources) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |digest_value| hash.update(&digest_value);
-            hash.update(&positionBytes(source.input_position));
-        }
-        number(&hash, self.mutation_preconditions.len);
-        for (self.mutation_preconditions) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |digest_value| hash.update(&digest_value);
-            hash.update(&positionBytes(source.input_position));
-        }
+        hashArtifactSources(&hash, self.artifact_sources);
+        hashArtifactSources(&hash, self.mutation_preconditions);
         number(&hash, self.mutations.len);
         for (self.mutations) |mutation| {
             bytes(&hash, @tagName(mutation.family));
@@ -400,6 +397,17 @@ pub const Command = struct {
         return out;
     }
 
+    fn hashArtifactSources(hash: *std.crypto.hash.Blake3, inputs: []const ArtifactSource) void {
+        number(hash, inputs.len);
+        for (inputs) |source| {
+            bytes(hash, source.key);
+            number(hash, source.source_index);
+            hash.update(&.{@intFromBool(source.content_digest != null)});
+            if (source.content_digest) |digest_value| hash.update(&digest_value);
+            hash.update(&positionBytes(source.input_position));
+        }
+    }
+
     /// Provider outputs are deliberately excluded. A winning result is
     /// canonical only for this complete immutable input read-set.
     pub fn inputDigest(self: Command) Digest {
@@ -407,6 +415,10 @@ pub const Command = struct {
         hash.update("antfly-producer-input-set-v1\x00");
         if (self.execution_identity) |value| {
             hash.update("execution-identity-v1\x00");
+            hash.update(&value);
+        }
+        if (self.invocation_digest) |value| {
+            hash.update("direct-invocation-v1\x00");
             hash.update(&value);
         }
         number(&hash, self.sources.len);
@@ -417,14 +429,12 @@ pub const Command = struct {
             number(&hash, source.timestamp);
             hash.update(&positionBytes(source.input_position));
         }
-        number(&hash, self.artifact_sources.len);
-        for (self.artifact_sources) |source| {
-            bytes(&hash, source.key);
-            number(&hash, source.source_index);
-            hash.update(&.{@intFromBool(source.content_digest != null)});
-            if (source.content_digest) |value| hash.update(&value);
-            hash.update(&positionBytes(source.input_position));
-        }
+        hashArtifactSources(&hash, self.artifact_sources);
+        // A model replay selects an output revision. Two attempts against
+        // that revision must agree, but a later explicit full replay can
+        // legitimately run the same model against its successor. Ordinary
+        // producers retain their original precondition-independent identity.
+        if (self.invocation_digest != null) hashArtifactSources(&hash, self.mutation_preconditions);
         var result: Digest = undefined;
         hash.final(&result);
         return result;
@@ -433,6 +443,12 @@ pub const Command = struct {
     /// Structural validation is shared by proposal and apply. Family-specific
     /// codecs and catalog consumer authorization are checked by the owner too.
     pub fn validate(self: Command, alloc: std.mem.Allocator) !void {
+        return self.validatePublication(alloc, .proposal);
+    }
+
+    /// A prepared direct write commits source and output in one transaction.
+    /// Only its local proof builder may omit the asynchronous output guard.
+    pub fn validatePublication(self: Command, alloc: std.mem.Allocator, mode: enum { proposal, prepared }) !void {
         if (self.extraction_model_binding) |binding| {
             if (binding[0] > @import("types.zig").ModelRotation.detector or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
         }
@@ -440,6 +456,17 @@ pub const Command = struct {
             self.extraction_digest_only or self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
         if (self.extraction_digest_only and self.extraction_review_mask != null) return error.InvalidBatchRequest;
         if ((self.extraction_review_mask != null or self.extraction_digest_only) and (self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
+        if (self.invocation_digest != null) {
+            if (self.mode != .publish or self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.mutations.len != 1 or self.mutations[0].family != .document_artifact or self.mutations[0].value == null or
+                !keys.isAssetArtifactKey(self.mutations[0].key) or !keys.matchesAssetArtifactName(self.mutations[0].key, self.producer_artifact_name)) return error.InvalidBatchRequest;
+            switch (mode) {
+                .proposal => if (self.mutation_preconditions.len != 1 or
+                    !std.mem.eql(u8, self.mutations[0].key, self.mutation_preconditions[0].key)) return error.InvalidBatchRequest,
+                .prepared => if (self.mutation_preconditions.len != 0 or self.artifact_sources.len != 0 or
+                    self.sources.len != 1 or self.execution_identity != null) return error.InvalidBatchRequest,
+            }
+        }
         if (self.execution_identity != null) {
             // Index vectors bind the deployed model revision; enrichment
             // assets built from context sources bind the rendered context.

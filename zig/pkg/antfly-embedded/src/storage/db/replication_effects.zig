@@ -323,6 +323,14 @@ const graph_adoption_version: u32 = 26;
 
 fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 {
     var payload = input;
+    // Capability checks at proposal time cannot protect a new standby
+    // streaming retained records. Mark the enclosing record as well. The
+    // independent apply version still owns all receipt/graph semantics.
+    if (db_types.requiresModelRotationReader(input.request)) {
+        payload.apply_schema_version = input.schema_version;
+        payload.schema_version = model_rotation_reader;
+        return std.json.Stringify.valueAlloc(alloc, payload, .{});
+    }
     // The audience formats independently require a decoder that understands
     // the whole page. The graph wrapper accepts only legacy inner versions.
     if (payload.schema_version != merge_context_audience_version and payload.schema_version != merge_context_audience_tail_version and
@@ -356,6 +364,15 @@ fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
         version.* = apply;
         inner.* = null;
     } else if (inner.* != null) return error.UnsupportedBatchMutationPayloadVersion;
+}
+
+fn unwrapModelReader(version: *u32, inner: *?u32) !void {
+    if (version.* != model_rotation_reader) return;
+    const apply = inner.* orelse return error.UnsupportedBatchMutationPayloadVersion;
+    if (apply == 0 or apply >= model_rotation_reader or apply == 20 or apply == graph_apply_envelope_version)
+        return error.UnsupportedBatchMutationPayloadVersion;
+    version.* = apply;
+    inner.* = null;
 }
 
 fn unwrapGraphApplyEnvelope(payload: *BatchMutationPayload) !void {
@@ -1244,6 +1261,56 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
     }
 }
 
+test "storage.hot_standby ordered artifact inventory model rotation fences retained records and keeps the original apply contract" {
+    const t = std.testing;
+    const a = t.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const cut: inventory.Catalogs = .{};
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 1, .index = 7 };
+    var request: db_types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = cut,
+        .binding = .{ .epoch = 1, .digest = cut.digest(), .semantic_digest = try cut.semanticDigest(a), .effect_protocol = 15 },
+    } };
+    for ([_]u16{ 15, inventory.model_rotation_protocol }) |floor| {
+        request.artifact_catalog.?.binding.effect_protocol = floor;
+        const encoded = try encodeArtifactCatalogMutationRequestAlloc(a, request, entry);
+        defer a.free(encoded);
+        try t.expectEqual(@as(u32, if (floor == 15) 12 else model_rotation_reader), try batchMutationEnvelopeVersion(a, encoded));
+        var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = encoded };
+        var decoded = try decodeBatchMutationRequest(a, record);
+        defer decoded.deinit();
+        try t.expectEqual(@as(u32, 12), decoded.value.schema_version);
+        try t.expectEqualDeep(entry, decoded.value.artifact_catalog_raft_entry.?);
+        try t.expectEqualDeep(request, decoded.value.request);
+        try t.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+        if (floor == 15) continue;
+        const downgraded = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
+        defer a.free(downgraded);
+        record.payload = downgraded;
+        try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+    }
+    const fragmented: db_types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .begin,
+        .model_reader = true,
+        .standby_journal = true,
+        .namespace = @splat(1),
+        .publication_digest = @splat(2),
+        .command_digest = @splat(2),
+        .encoded_len = 64,
+        .chunk_hashes = &.{@splat(3)},
+    } };
+    const bytes = try encodeArtifactPublicationTransportMutationRequestAlloc(a, fragmented, entry);
+    defer a.free(bytes);
+    try t.expectEqual(model_rotation_reader, try batchMutationEnvelopeVersion(a, bytes));
+    const record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = bytes };
+    var decoded = try decodeBatchMutationRequest(a, record);
+    defer decoded.deinit();
+    try t.expectEqual(artifact_upload_journal_version, decoded.value.schema_version);
+    try t.expectEqualDeep(fragmented, decoded.value.request);
+    try t.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+}
+
 test "storage.hot_standby ordered artifact inventory standby finalization carries only the upload control and exact Raft identity" {
     const alloc = std.testing.allocator;
     const request: db_types.BatchRequest = .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) } };
@@ -1547,6 +1614,9 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    if ((parsed.value.schema_version == model_rotation_reader) != db_types.requiresModelRotationReader(parsed.value.request))
+        return error.UnsupportedBatchMutationPayloadVersion;
+    try unwrapModelReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null) {
         if (parsed.value.schema_version != dag_receipt_release_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
         const strict = std.json.parseFromSlice(DagReceiptReleaseEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -1833,6 +1903,9 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    // The full decoder has already authorized the original apply. Preserve
+    // the projection for duplicate publications, including large assets.
+    try unwrapModelReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null or
         parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null or
         parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or
@@ -1972,7 +2045,7 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.merge_proof_adoption_raft_entry != null or parsed.value.request.merge_proof_adoption != null or
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version or parsed.value.schema_version == restore_context_audience_version or parsed.value.schema_version == restore_owner_audience_version or parsed.value.schema_version == restore_missing_audience_version) {
+    if (parsed.value.schema_version == 12 or parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version or parsed.value.schema_version == restore_context_audience_version or parsed.value.schema_version == restore_owner_audience_version or parsed.value.schema_version == restore_missing_audience_version) {
         // Validate these bounded control records before accepting a duplicate.
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();

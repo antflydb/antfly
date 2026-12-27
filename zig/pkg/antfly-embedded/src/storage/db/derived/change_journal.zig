@@ -247,9 +247,17 @@ fn appendUniqueStringIndexed(alloc: Allocator, list: *std.ArrayListUnmanaged([]c
 const producer_prefix = "\x00\x00__source_replay_v1__:";
 const admission_prefix = "\x00\x00__index_replay_v1__:";
 const selection_prefix = "\x00\x00__producer_replay_v2__:";
+// Only explicit direct replay may replace a current provider result.
+// Index/graph backfill shares the queue but never carries such authority.
+const model_prefix = "\x00\x00__model_replay_v1__:";
+pub const ModelTarget = [32]u8;
+
+fn isSelection(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, selection_prefix) or std.mem.startsWith(u8, key, model_prefix);
+}
 
 pub fn isEnrichmentReplayKey(key: []const u8) bool {
-    return internal_keys.isAssetReprocessReceiptKey(key) or std.mem.startsWith(u8, key, selection_prefix) or
+    return internal_keys.isAssetReprocessReceiptKey(key) or isSelection(key) or
         std.mem.startsWith(u8, key, producer_prefix) or std.mem.startsWith(u8, key, admission_prefix);
 }
 
@@ -290,29 +298,37 @@ pub const ReplayProducer = struct {
 pub const ReplaySelections = struct {
     cursor: BinaryCursor,
     index: ?[]const u8,
+    model: ?*const ModelTarget = null,
 
     fn present(record: Record) bool {
-        return record.changed_artifact_keys.len != 0 and std.mem.startsWith(u8, record.changed_artifact_keys[0], selection_prefix);
+        return record.changed_artifact_keys.len != 0 and isSelection(record.changed_artifact_keys[0]);
     }
 
     pub fn open(record: Record) !?ReplaySelections {
         if (!present(record)) return null;
         if (record.changed_artifact_keys.len != 1 or record.changed_doc_keys.len == 0) return error.InvalidBinaryRecord;
-        var cursor = BinaryCursor{ .raw = record.changed_artifact_keys[0], .index = selection_prefix.len };
+        const key = record.changed_artifact_keys[0];
+        const direct = std.mem.startsWith(u8, key, model_prefix);
+        var cursor = BinaryCursor{ .raw = key, .index = if (direct) model_prefix.len else selection_prefix.len };
         const index = try cursor.readBytes(try cursor.readInt(u32));
+        if (direct) {
+            if (index.len != @sizeOf(ModelTarget) or record.changed_doc_keys.len != 1) return error.InvalidBinaryRecord;
+            return .{ .cursor = cursor, .index = null, .model = index[0..@sizeOf(ModelTarget)] };
+        }
         return .{ .cursor = cursor, .index = if (index.len == 0) null else index };
     }
 
     pub fn next(self: *@This(), doc: []const u8, last: bool) !Outputs {
         const bytes = try self.cursor.readBytes(try self.cursor.readInt(u32));
         if (bytes.len == 0 or last != (self.cursor.remaining() == 0)) return error.InvalidBinaryRecord;
-        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index };
+        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index, .model = self.model };
     }
 
     pub const Outputs = struct {
         cursor: BinaryCursor,
         document: []const u8,
         index: ?[]const u8,
+        model: ?*const ModelTarget = null,
 
         pub fn count(self: @This()) !u32 {
             var row = self;
@@ -325,16 +341,17 @@ pub const ReplaySelections = struct {
         /// from one allocation in the row's arena. The document stays
         /// borrowed only during iteration.
         pub fn retain(self: *@This(), a: Allocator) !void {
-            const index = self.index orelse "";
-            const raw = try std.mem.concat(a, u8, &.{ index, self.cursor.raw });
-            self.cursor.raw = raw[index.len..];
-            if (self.index != null) self.index = raw[0..index.len];
+            const header: []const u8 = self.index orelse if (self.model) |model| model else "";
+            const raw = try std.mem.concat(a, u8, &.{ header, self.cursor.raw });
+            self.cursor.raw = raw[header.len..];
+            if (self.index != null) self.index = raw[0..header.len];
+            if (self.model != null) self.model = raw[0..@sizeOf(ModelTarget)];
         }
 
         pub fn next(self: *@This()) !?ReplayProducer {
             if (self.cursor.remaining() == 0) return null;
             const name = try self.cursor.readBytes(try self.cursor.readInt(u32));
-            if (name.len == 0) return error.InvalidBinaryRecord;
+            if (name.len == 0 or (self.model != null and self.cursor.remaining() != 0)) return error.InvalidBinaryRecord;
             return .{ .document = self.document, .name = name, .index = self.index };
         }
     };
@@ -343,13 +360,19 @@ pub const ReplaySelections = struct {
 /// Refs arrive grouped by primary row. Size the two lists before taking
 /// the writer. Repeated outputs borrow the primary key, however long it is.
 /// Ordinary vector catch-up retains its historical document-only payload.
-pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8 }) ![]u8 {
+pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8, model: *const ModelTarget }) ![]u8 {
     const alloc = arena.allocator();
     var previous: ?[]const u8 = null;
-    const index = if (scope == .producers) scope.producers orelse "" else "";
+    if (scope == .model and (refs.len != 1 or refs[0].kind != .asset)) return error.InvalidBatchRequest;
+    const prefix: []const u8 = if (scope == .model) model_prefix else selection_prefix;
+    const index: []const u8 = switch (scope) {
+        .producers => |owner| owner orelse "",
+        .model => |target| target,
+        .document => "",
+    };
     if (scope == .producers and scope.producers != null and index.len == 0) return error.InvalidBatchRequest;
     var count: usize = 0;
-    var selection_size = selection_prefix.len + @sizeOf(u32) +| index.len;
+    var selection_size = prefix.len + @sizeOf(u32) +| index.len;
     var document_size: usize = binary_header_size + @sizeOf(u32);
     for (refs) |ref| {
         if (previous == null or !std.mem.eql(u8, previous.?, ref.doc_key)) {
@@ -365,7 +388,7 @@ pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @imp
         selection_size +|= @sizeOf(u32) +| name.len;
     }
     if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidBatchRequest;
-    const scoped = scope == .producers;
+    const scoped = scope != .document;
     if (scoped and selection_size > std.math.maxInt(u32)) return error.InvalidBatchRequest;
     const size = try std.math.add(usize, document_size, if (scoped) 2 * @sizeOf(u32) +| selection_size else 0);
     var payload = try std.ArrayList(u8).initCapacity(alloc, size);
@@ -377,7 +400,7 @@ pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @imp
     if (scoped) {
         try appendInt(&payload, alloc, u32, 1);
         try appendInt(&payload, alloc, u32, @intCast(selection_size));
-        try payload.appendSlice(alloc, selection_prefix);
+        try payload.appendSlice(alloc, prefix);
         try appendInt(&payload, alloc, u32, @intCast(index.len));
         try payload.appendSlice(alloc, index);
     }

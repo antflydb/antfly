@@ -59,6 +59,9 @@ const LeafRegions = struct {
         const Region = struct {
             confidence: ?CheckedConfidence = null,
             validated: bool = false,
+            warning: ?[]const u8 = null,
+            extraction_warning: ?[]const u8 = null,
+            base_reader_attribution: ?struct {} = null,
             reader_attribution: ?struct {} = null,
             reader_evidence: [0]struct {} = .{},
             children: [0]struct {} = .{},
@@ -66,12 +69,33 @@ const LeafRegions = struct {
         if (try source.next() != .array_begin) return error.UnexpectedToken;
         while (try source.peekNextTokenType() != .array_end) {
             const item = try std.json.innerParse(Region, a, source, options);
-            if (item.validated or item.reader_attribution != null) return error.UnexpectedToken;
+            if (item.validated or item.warning != null or item.extraction_warning != null or
+                item.base_reader_attribution != null or item.reader_attribution != null) return error.UnexpectedToken;
         }
         _ = try source.next();
         return .{};
     }
 };
+
+// The image adapter can return standalone regions without document_json.
+// Validate the borrowed outer values even when a second, serialized frame
+// exists. Neither representation can override a weak or composite read.
+fn credibleLeaf(value: std.json.ObjectMap) bool {
+    if (value.get("confidence")) |v| switch (v) {
+        .null => {},
+        .integer => |score| if (!credible(@floatFromInt(score))) return false,
+        .float => |score| if (!credible(score)) return false,
+        else => return false,
+    };
+    for ([_][]const u8{ "warning", "extraction_warning", "reader_attribution", "base_reader_attribution" }) |name| {
+        if (value.get(name)) |v| if (v != .null) return false;
+    }
+    for ([_][]const u8{ "reader_evidence", "children" }) |name| {
+        if (value.get(name)) |v| if (v != .array or v.array.items.len != 0) return false;
+    }
+    if (value.get("validated")) |v| if (v != .bool or v.bool) return false;
+    return true;
+}
 
 // Only a complete leaf read can corroborate the native layer. A pinned
 // invocation may have no document metadata. If present, that metadata must
@@ -80,15 +104,11 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     const completion = result.get("completion") orelse return false;
     if (completion != .string or !std.mem.eql(u8, completion.string, "complete")) return false;
     if (result.get("status")) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return false;
-    for ([_][]const u8{ "warning", "extraction_warning" }) |name| {
-        if (result.get(name)) |v| if (v != .null) return false;
+    if (!credibleLeaf(result)) return false;
+    if (result.get("regions")) |regions| {
+        if (regions != .array) return false;
+        for (regions.array.items) |region| if (region != .object or !credibleLeaf(region.object)) return false;
     }
-    if (result.get("confidence")) |v| switch (v) {
-        .null => {},
-        .integer => |score| if (!credible(@floatFromInt(score))) return false,
-        .float => |score| if (!credible(score)) return false,
-        else => return false,
-    };
     const raw = result.get("document_json") orelse return true;
     if (raw == .null) return true;
     if (raw != .string or raw.string.len > 2 * 1024 * 1024) return false;
@@ -274,6 +294,30 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         try envelope.put(a, "document_json", .{ .string = raw });
         try std.testing.expectEqual(i == 0, try completeRead(a, envelope, model, "text"));
         try std.testing.expect(!try completeRead(a, envelope, "org/reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "text"));
+    }
+}
+
+test "content aware OCR refuses weak and composite standalone regions with or without a document" {
+    const a = std.testing.allocator;
+    const model = "org/reader@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const cases = [_][]const u8{
+        "{\"confidence\":0.70,\"children\":[]}",
+        "{\"confidence\":0.699}",
+        "{\"confidence\":1.2}",
+        "{\"confidence\":\"0.98\"}",
+        "{\"reader_evidence\":[{}]}",
+        "{\"validated\":true}",
+        "{\"base_reader_attribution\":{}}",
+        "{\"warning\":\"partial\"}",
+    };
+    for (cases, 0..) |item, i| {
+        const raw = try std.mem.concat(a, u8, &.{ "{\"completion\":\"complete\",\"regions\":[{\"confidence\":1},", item, "]}" });
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(i == 0, try completeRead(a, parsed.value.object, model, "literal"));
+        try parsed.value.object.put(parsed.arena.allocator(), "document_json", .{ .string = "{\"text\":\"literal\",\"status\":\"complete\",\"confidence\":1}" });
+        try std.testing.expectEqual(i == 0, try completeRead(a, parsed.value.object, model, "literal"));
     }
 }
 

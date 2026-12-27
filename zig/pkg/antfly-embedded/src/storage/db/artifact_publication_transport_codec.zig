@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 24 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 25 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -82,6 +82,7 @@ pub fn encodedLength(command: publication.Command) !usize {
     if (command.extraction_model_binding != null) try add(&size, 66);
     if (command.extraction_guarded_all) try add(&size, 1);
     if (command.extraction_digest_only) try add(&size, 1);
+    if (command.invocation_digest != null) try add(&size, 33);
     if (command.execution_identity != null) try add(&size, 32);
     try blobSize(&size, command.producer_name);
     try blobSize(&size, command.producer_artifact_name);
@@ -166,7 +167,7 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
     const out = try alloc.alloc(u8, try encodedLength(command));
     errdefer alloc.free(out);
     var writer: Writer = .{ .bytes = out };
-    writer.write(if (command.execution_identity != null) "APB2" else magic);
+    writer.write(if (command.invocation_digest != null) "APB3" else if (command.execution_identity != null) "APB2" else magic);
     writer.byte(@backingInt(command.mode));
     writer.byte(@backingInt(command.producer_kind));
     writer.write(&command.namespace);
@@ -174,6 +175,10 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
     writer.write(&command.catalog_digest);
     writer.writeU64(command.producer_generation);
     writer.write(&command.publication_digest);
+    if (command.invocation_digest) |value| {
+        writer.write(&value);
+        writer.byte(@intFromBool(command.execution_identity != null));
+    }
     if (command.execution_identity) |value| writer.write(&value);
     writer.blob(command.producer_name);
     writer.blob(command.producer_artifact_name);
@@ -344,8 +349,9 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     if (!std.mem.eql(u8, &expected, bytes[bytes.len - 32 ..])) return error.ArtifactCatalogCorrupt;
     var cursor: Cursor = .{ .bytes = bytes[0 .. bytes.len - 32] };
     const header = try cursor.take(4);
+    const invocation = std.mem.eql(u8, header, "APB3");
     const extended = std.mem.eql(u8, header, "APB2");
-    if (!extended and !std.mem.eql(u8, header, magic)) return error.InvalidBatchRequest;
+    if (!invocation and !extended and !std.mem.eql(u8, header, magic)) return error.InvalidBatchRequest;
     const mode = std.enums.fromInt(@FieldType(publication.Command, "mode"), try cursor.byte()) orelse return error.InvalidBatchRequest;
     const kind = std.enums.fromInt(@FieldType(publication.Command, "producer_kind"), try cursor.byte()) orelse return error.InvalidBatchRequest;
     const namespace: publication.Namespace = (try cursor.take(24))[0..24].*;
@@ -353,7 +359,13 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     const catalog_digest: Digest = (try cursor.take(32))[0..32].*;
     const producer_generation = try cursor.readU64();
     const publication_digest: Digest = (try cursor.take(32))[0..32].*;
-    const execution_identity: ?Digest = if (extended) (try cursor.take(32))[0..32].* else null;
+    const invocation_digest: ?Digest = if (invocation) (try cursor.take(32))[0..32].* else null;
+    const bound = if (invocation) switch (try cursor.byte()) {
+        0 => false,
+        1 => true,
+        else => return error.InvalidBatchRequest,
+    } else extended;
+    const execution_identity: ?Digest = if (bound) (try cursor.take(32))[0..32].* else null;
     const producer_name = try cursor.blob();
     const producer_artifact_name = try cursor.blob();
     const producer_scope_key = try cursor.blob();
@@ -509,6 +521,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .producer_name = producer_name,
         .producer_generation = producer_generation,
         .execution_identity = execution_identity,
+        .invocation_digest = invocation_digest,
         .producer_artifact_name = producer_artifact_name,
         .producer_scope_key = producer_scope_key,
         .sources = sources,

@@ -1757,6 +1757,7 @@ pub const IndexManager = struct {
     /// Some enrichment maps a record field to its artifact seed.
     cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
+    cached_model_reader: std.atomic.Value(bool) = .init(false),
     // Catalog and host updates publish independently. Post-commit workers
     // must not walk either collection after dropping apply.
     cached_own_context: std.atomic.Value(ContextInputs) = .init(.none),
@@ -17164,6 +17165,12 @@ pub const IndexManager = struct {
             if (entry.group_source_json.len > 0) break true;
         } else false;
         self.cached_has_group_sources.store(grouped, .release);
+        // The effective policy can be newer than the frozen catalog. Keep
+        // this check off the readiness and per-document execution paths.
+        const rotated = for (self.enrichments.items) |entry| {
+            if (entry.kind == .asset and @import("../enrichment/execution_policy.zig").requiresModelReader(self.alloc, entry.execution_json)) break true;
+        } else false;
+        self.cached_model_reader.store(rotated, .release);
         const mapped = for (self.enrichments.items) |entry| {
             if (entry.seed_json.len > 0) break true;
         } else false;
@@ -17183,6 +17190,10 @@ pub const IndexManager = struct {
     pub fn hasSeedMappings(self: *const IndexManager) bool {
         return self.cached_has_seed_mappings.load(.acquire);
     }
+    pub fn executionProtocolFloor(self: *const IndexManager, floor: u16) u16 {
+        return if (self.cached_model_reader.load(.acquire)) @max(floor, @import("../artifact_inventory.zig").model_rotation_protocol) else floor;
+    }
+
     pub fn hasGroupSources(self: *const IndexManager) bool {
         return self.cached_has_group_sources.load(.acquire);
     }

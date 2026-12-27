@@ -621,7 +621,10 @@ pub fn protectsExtraction(a: Allocator, manifest: ?[]const u8, marker: ?[]const 
     const raw = manifest orelse return false;
     const parsed = try @import("enrichment/document_extraction_completion.zig").parseHeader(a, raw);
     defer parsed.deinit();
-    const h = parsed.value;
+    return protectsExtractionHeader(&parsed.value, marker);
+}
+
+pub fn protectsExtractionHeader(h: *const @import("enrichment/document_extraction_completion.zig").ManifestHeader, marker: ?[]const u8) bool {
     const route = h.route_type orelse return false;
     if (std.mem.eql(u8, route, "seeded") or std.mem.eql(u8, route, "text")) return true;
     const bytes = marker orelse return false;

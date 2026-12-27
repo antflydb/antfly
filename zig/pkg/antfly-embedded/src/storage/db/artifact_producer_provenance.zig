@@ -60,6 +60,7 @@ fn hashBytes(hash: *std.crypto.hash.Blake3, value: []const u8) void {
 pub const Proof = struct {
     version: u8 = 3,
     execution_identity: ?publication.Digest = null,
+    invocation_digest: ?publication.Digest = null,
     namespace: publication.Namespace,
     authority_epoch: u64,
     catalog_digest: publication.Digest,
@@ -124,7 +125,7 @@ pub const Proof = struct {
     }
 
     pub fn inputCommand(self: Proof) publication.Command {
-        return .{ .namespace = self.namespace, .authority_epoch = self.authority_epoch, .catalog_digest = self.catalog_digest, .producer_kind = self.producer_kind, .producer_name = self.producer_name, .producer_generation = self.producer_generation, .producer_artifact_name = self.producer_artifact_name, .producer_scope_key = self.producer_scope_key, .execution_identity = self.execution_identity, .sources = self.sources, .artifact_sources = self.artifact_sources, .mutation_preconditions = self.mutation_preconditions, .mutations = &.{}, .publication_digest = self.publication_digest };
+        return .{ .namespace = self.namespace, .authority_epoch = self.authority_epoch, .catalog_digest = self.catalog_digest, .producer_kind = self.producer_kind, .producer_name = self.producer_name, .producer_generation = self.producer_generation, .producer_artifact_name = self.producer_artifact_name, .producer_scope_key = self.producer_scope_key, .execution_identity = self.execution_identity, .invocation_digest = self.invocation_digest, .sources = self.sources, .artifact_sources = self.artifact_sources, .mutation_preconditions = self.mutation_preconditions, .mutations = &.{}, .publication_digest = self.publication_digest };
     }
 
     /// Proofs that may name an execution identity: index vectors (the
@@ -144,13 +145,22 @@ pub const Proof = struct {
     }
 
     pub fn validate(self: Proof) !void {
-        if ((self.version != 3 and self.version != 4) or (self.version == 4) != (self.execution_identity != null) or self.authority_epoch == 0 or (self.producer_generation == 0 and self.producer_kind != .resolver) or
+        const expected_version: u8 = if (self.invocation_digest != null) 5 else if (self.execution_identity != null) 4 else 3;
+        if (self.version != expected_version or self.authority_epoch == 0 or (self.producer_generation == 0 and self.producer_kind != .resolver) or
             self.producer_name.len == 0 or self.producer_artifact_name.len == 0 or
             self.sources.len == 0 or self.sources.len > publication.max_source_documents or
             self.artifact_sources.len > publication.max_source_documents or
             self.mutation_preconditions.len > publication.max_source_documents - self.artifact_sources.len or self.effects.len == 0 or
             self.effects.len > publication.max_mutations or !std.mem.eql(u8, &self.input_digest, &self.inputCommand().inputDigest())) return error.ArtifactCatalogCorrupt;
         if (self.execution_identity != null and !self.executionBound()) return error.ArtifactCatalogCorrupt;
+        if (self.invocation_digest != null and (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+            self.effects.len != 1 or self.effects[0].family != .document_artifact or self.effects[0].value_digest == null or
+            !internal_keys.isAssetArtifactKey(self.effects[0].key) or !internal_keys.matchesAssetArtifactName(self.effects[0].key, self.producer_artifact_name) or
+            self.origin != null or switch (self.mutation_preconditions.len) {
+            0 => self.artifact_sources.len != 0 or self.sources.len != 1 or self.execution_identity != null,
+            1 => !std.mem.eql(u8, self.effects[0].key, self.mutation_preconditions[0].key),
+            else => true,
+        })) return error.ArtifactCatalogCorrupt;
         for (self.effects) |effect| if (effect.source_index >= self.sources.len or
             (effect.value_digest == null and effect.value_bytes != 0)) return error.ArtifactCatalogCorrupt;
         if (self.origin) |origin| {
@@ -323,6 +333,7 @@ fn proofPositionSize(size: *usize, value: ?publication.Position) !void {
 
 fn proofEncodedLength(proof: Proof) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 32 + 4 * 4 + 1 + 32;
+    if (proof.invocation_digest != null) try proofAdd(&size, 33);
     if (proof.execution_identity != null) try proofAdd(&size, 32);
     try proofBlobSize(&size, proof.producer_name);
     try proofBlobSize(&size, proof.producer_artifact_name);
@@ -391,6 +402,10 @@ pub fn encodeAlloc(alloc: std.mem.Allocator, proof: Proof) ![]u8 {
     writer.writeU64(proof.producer_generation);
     writer.write(&proof.publication_digest);
     writer.write(&proof.input_digest);
+    if (proof.invocation_digest) |value| {
+        writer.write(&value);
+        writer.byte(@intFromBool(proof.execution_identity != null));
+    }
     if (proof.execution_identity) |value| writer.write(&value);
     writer.blob(proof.producer_name);
     writer.blob(proof.producer_artifact_name);
@@ -496,7 +511,7 @@ fn decode(alloc: std.mem.Allocator, raw: []const u8, copy_bytes: bool) !Owned {
     var cursor: ProofCursor = .{ .bytes = owned_raw[0 .. owned_raw.len - 32] };
     if (!std.mem.eql(u8, try cursor.take(4), proof_magic)) return error.ArtifactCatalogCorrupt;
     const version = try cursor.byte();
-    if (version != 3 and version != 4) return error.ArtifactCatalogCorrupt;
+    if (version < 3 or version > 5) return error.ArtifactCatalogCorrupt;
     const producer_kind = std.enums.fromInt(@FieldType(publication.Command, "producer_kind"), try cursor.byte()) orelse return error.ArtifactCatalogCorrupt;
     const namespace: publication.Namespace = (try cursor.take(24))[0..24].*;
     const epoch = try cursor.readU64();
@@ -504,7 +519,8 @@ fn decode(alloc: std.mem.Allocator, raw: []const u8, copy_bytes: bool) !Owned {
     const generation = try cursor.readU64();
     const publication_digest: publication.Digest = (try cursor.take(32))[0..32].*;
     const input_digest: publication.Digest = (try cursor.take(32))[0..32].*;
-    const execution_identity: ?publication.Digest = if (version == 4) (try cursor.take(32))[0..32].* else null;
+    const invocation_digest: ?publication.Digest = if (version == 5) (try cursor.take(32))[0..32].* else null;
+    const execution_identity: ?publication.Digest = if (version == 4 or (version == 5 and try cursor.flag())) (try cursor.take(32))[0..32].* else null;
     const producer_name = try cursor.blob();
     const producer_artifact_name = try cursor.blob();
     const producer_scope_key = try cursor.blob();
@@ -556,13 +572,22 @@ fn decode(alloc: std.mem.Allocator, raw: []const u8, copy_bytes: bool) !Owned {
         effect.* = .{ .family = family, .key = key_bytes, .source_index = source_index, .value_digest = value_digest, .value_bytes = try cursor.readU64() };
     }
     if (cursor.pos != cursor.bytes.len) return error.ArtifactCatalogCorrupt;
-    const proof: Proof = .{ .version = version, .execution_identity = execution_identity, .namespace = namespace, .authority_epoch = epoch, .catalog_digest = catalog_digest, .producer_kind = producer_kind, .producer_name = producer_name, .producer_generation = generation, .producer_artifact_name = producer_artifact_name, .producer_scope_key = producer_scope_key, .publication_digest = publication_digest, .input_digest = input_digest, .sources = sources, .artifact_sources = artifact_sources, .mutation_preconditions = mutation_preconditions, .effects = effects, .origin = origin };
+    const proof: Proof = .{ .version = version, .execution_identity = execution_identity, .invocation_digest = invocation_digest, .namespace = namespace, .authority_epoch = epoch, .catalog_digest = catalog_digest, .producer_kind = producer_kind, .producer_name = producer_name, .producer_generation = generation, .producer_artifact_name = producer_artifact_name, .producer_scope_key = producer_scope_key, .publication_digest = publication_digest, .input_digest = input_digest, .sources = sources, .artifact_sources = artifact_sources, .mutation_preconditions = mutation_preconditions, .effects = effects, .origin = origin };
     try proof.validate();
     return .{ .arena = arena, .proof = proof };
 }
 
 pub fn fromCommand(alloc: std.mem.Allocator, command: publication.Command) !Owned {
     try command.validate(alloc);
+    return fromValidatedCommand(alloc, command);
+}
+
+pub fn fromPreparedCommand(alloc: std.mem.Allocator, command: publication.Command) !Owned {
+    try command.validatePublication(alloc, .prepared);
+    return fromValidatedCommand(alloc, command);
+}
+
+fn fromValidatedCommand(alloc: std.mem.Allocator, command: publication.Command) !Owned {
     if (command.mode != .publish) return error.InvalidBatchRequest;
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
@@ -583,8 +608,9 @@ pub fn fromCommand(alloc: std.mem.Allocator, command: publication.Command) !Owne
         effect.* = .{ .family = mutation.family, .key = try owned.dupe(u8, mutation.key), .source_index = mutation.source_index, .value_digest = digest, .value_bytes = if (mutation.value) |value| value.len else 0 };
     }
     const proof: Proof = .{
-        .version = if (command.execution_identity != null) 4 else 3,
+        .version = if (command.invocation_digest != null) 5 else if (command.execution_identity != null) 4 else 3,
         .execution_identity = command.execution_identity,
+        .invocation_digest = command.invocation_digest,
         .namespace = command.namespace,
         .authority_epoch = command.authority_epoch,
         .catalog_digest = command.catalog_digest,
@@ -1943,6 +1969,65 @@ test "ordered artifact inventory compact proof preserves output CAS history" {
     var parsed = try std.json.parseFromSlice(publication.Command, alloc, json, .{});
     defer parsed.deinit();
     try std.testing.expectEqualDeep(command, parsed.value);
+}
+
+test "ordered artifact inventory direct invocation and context survive proof, JSON and binary replay independently" {
+    const a = std.testing.allocator;
+    const asset_key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "brief");
+    defer a.free(asset_key);
+    var cmd: publication.Command = .{
+        .namespace = @splat(1),
+        .authority_epoch = 1,
+        .catalog_digest = @splat(2),
+        .producer_kind = .enrichment,
+        .producer_name = "brief",
+        .producer_generation = 1,
+        .producer_artifact_name = "brief",
+        .sources = &.{.{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 3, .input_position = null }},
+        .mutation_preconditions = &.{.{ .key = asset_key, .content_digest = null, .input_position = null, .source_index = 0 }},
+        .mutations = &.{.{ .family = .document_artifact, .key = asset_key, .value = "answer", .source_index = 0 }},
+        .publication_digest = @splat(0),
+    };
+    const codec = @import("artifact_publication_transport_codec.zig");
+    for ([_]?publication.Digest{ null, @splat(5) }) |context| {
+        cmd.execution_identity = context;
+        cmd.invocation_digest = null;
+        const original = cmd.inputDigest();
+        cmd.publication_digest = cmd.digest();
+        const legacy = try codec.encodeAlloc(a, cmd);
+        defer a.free(legacy);
+        try std.testing.expectEqualStrings(if (context == null) "APB1" else "APB2", legacy[0..4]);
+        cmd.invocation_digest = @splat(7);
+        cmd.publication_digest = cmd.digest();
+        try cmd.validate(a);
+        try std.testing.expect(!std.mem.eql(u8, &original, &cmd.inputDigest()));
+        const wire = try codec.encodeAlloc(a, cmd);
+        defer a.free(wire);
+        try std.testing.expectEqualStrings("APB3", wire[0..4]);
+        var decoded = try codec.decodeBorrowed(a, wire);
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(cmd, decoded.command);
+        const json = try std.json.Stringify.valueAlloc(a, cmd, .{});
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(publication.Command, a, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(cmd, parsed.value);
+        var proof = try fromCommand(a, cmd);
+        defer proof.deinit();
+        const body = try encodeAlloc(a, proof.proof);
+        defer a.free(body);
+        var recovered = try decodeAlloc(a, body);
+        defer recovered.deinit();
+        try recovered.proof.validatePortableShape(a);
+        try std.testing.expectEqualDeep(cmd.execution_identity, recovered.proof.execution_identity);
+        try std.testing.expectEqualDeep(cmd.invocation_digest, recovered.proof.invocation_digest);
+        recovered.proof.invocation_digest = @splat(8);
+        try std.testing.expectError(error.ArtifactCatalogCorrupt, recovered.proof.validate());
+    }
+    cmd.execution_identity = null;
+    cmd.producer_kind = .index;
+    cmd.publication_digest = cmd.digest();
+    try std.testing.expectError(error.InvalidBatchRequest, cmd.validate(a));
 }
 
 test "ordered artifact inventory portable scoped proof requires its causal unit guard" {

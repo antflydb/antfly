@@ -281,6 +281,10 @@ pub const Prepared = struct {
                 const is_index = request.kind == .dense_embedding or request.kind == .sparse_embedding;
                 try records.append(owned, .{ .requirement = binding.requirement.id, .document_index = image.index.?, .command = .{
                     .execution_identity = revision,
+                    .invocation_digest = if (request.kind == .asset and binding.effect_protocol >= @import("artifact_inventory.zig").model_rotation_protocol)
+                        try preparedInvocation(a, &txn, &final, request.doc_key, name, mutations.items)
+                    else
+                        null,
                     .namespace = authority.namespace,
                     .authority_epoch = authority.epoch,
                     .catalog_digest = authority.catalog_digest,
@@ -361,7 +365,7 @@ pub const Prepared = struct {
                         if (actual == null or !std.mem.eql(u8, expected, actual.?)) return error.EnrichmentSourceChanged;
                     } else if (actual != null) return error.EnrichmentSourceChanged;
                 }
-                var proof = try provenance.fromCommand(a, command);
+                var proof = try provenance.fromPreparedCommand(a, command);
                 defer proof.deinit();
                 const bytes = try provenance.encodeAlloc(a, proof.proof);
                 var refs = try provenance.prepareDocumentReferences(a, command);
@@ -398,6 +402,24 @@ fn scopeIdentity(document: []const u8, stream: []const u8) [32]u8 {
     var result: [32]u8 = undefined;
     hash.final(&result);
     return result;
+}
+
+/// A dispatch carries its own receipt. A cache hit carries only the
+/// output, guarded by the packet's materialization revision. Use the same
+/// immutable preimage as acceptance, never the current execution policy.
+fn preparedInvocation(a: std.mem.Allocator, txn: anytype, writes: *const std.StringHashMapUnmanaged([]const u8), document: []const u8, name: []const u8, mutations: []const publication.Mutation) !?publication.Digest {
+    if (mutations.len != 1 or mutations[0].family != .document_artifact or !keys.isAssetArtifactKey(mutations[0].key)) return null;
+    const output = mutations[0].value orelse return null;
+    const state_key = try keys.assetStateKeyAlloc(a, document, name);
+    defer a.free(state_key);
+    if (writes.get(state_key)) |state|
+        return @import("enrichment/asset_producer.zig").ModelReceipt.invocationForOutput(state, output);
+    var prior = (provenance.readCurrentForArtifact(a, txn, mutations[0].key, output) catch |err| switch (err) {
+        error.EnrichmentSourceChanged => return null,
+        else => return err,
+    }) orelse return null;
+    defer prior.deinit();
+    return prior.proof.invocation_digest;
 }
 
 fn familyFor(key: []const u8) ?publication.Family {

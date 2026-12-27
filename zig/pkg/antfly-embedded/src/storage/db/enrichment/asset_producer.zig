@@ -258,16 +258,26 @@ pub const ModelReceipt = struct {
         return &self.buf;
     }
 
+    pub fn inputDigest(stored: []const u8) []const u8 {
+        if (stored.len == 100 and std.mem.eql(u8, stored[32..36], "AMD1")) return stored[0..32];
+        return stored;
+    }
+
     pub fn sameInput(stored: []const u8, expected: []const u8) bool {
-        if (stored.len == 100 and std.mem.eql(u8, stored[32..36], "AMD1")) return std.mem.eql(u8, stored[0..32], expected);
-        return std.mem.eql(u8, stored, expected);
+        return std.mem.eql(u8, inputDigest(stored), expected);
+    }
+
+    pub fn invocationForOutput(stored: []const u8, output: []const u8) ?[32]u8 {
+        if (stored.len != 100 or !std.mem.eql(u8, stored[32..36], "AMD1")) return null;
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(output, &hash, .{});
+        if (!std.mem.eql(u8, stored[68..], &hash)) return null;
+        return stored[36..68].*;
     }
 
     pub fn matches(stored: []const u8, outgoing: *const [32]u8, output: []const u8) bool {
-        if (stored.len != 100 or !std.mem.eql(u8, stored[32..36], "AMD1") or !std.mem.eql(u8, stored[36..68], outgoing)) return false;
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(output, &hash, .{});
-        return std.mem.eql(u8, stored[68..], &hash);
+        if (stored.len != 100 or !std.mem.eql(u8, stored[36..68], outgoing)) return false;
+        return invocationForOutput(stored, output) != null;
     }
 };
 
@@ -1714,6 +1724,8 @@ test "content aware OCR model receipts bind the invoked adapter and output" {
     var receipt = ModelReceipt{};
     const input: [32]u8 = @splat(44);
     const state = receipt.encode(&input, producer.invocation_digest, "result");
+    try std.testing.expectEqualSlices(u8, &input, ModelReceipt.inputDigest(state));
+    try std.testing.expectEqualSlices(u8, &input, ModelReceipt.inputDigest(&input));
     try std.testing.expect(ModelReceipt.sameInput(state, &input));
     try std.testing.expect(ModelReceipt.sameInput(&input, &input));
     var digest: [32]u8 = undefined;

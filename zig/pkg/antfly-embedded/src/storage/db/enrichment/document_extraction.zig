@@ -2551,6 +2551,7 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
         if (config.ocr_quality.configured_reader.len > 0) config.ocr_quality.configured_reader = next;
         if (config.ocr_quality.grounded_reader.len > 0) config.ocr_quality.grounded_reader = next;
         config.pinned_ocr_reader = config.ocr_executor == .reader and @import("asset_producer.zig").immutableAntflyModel(wire_model);
+        config.native_text.corroborate_scans = config.pinned_ocr_reader and config.ocr_quality.grounded_reader.len != 0;
     }
     alloc.free(name.*);
     name.* = next;
@@ -3622,7 +3623,6 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         config.ocr_recovery_model = try alloc.dupe(u8, model.string);
     }
     config.ocr_enabled = true;
-    if (config.ocr_mode != .visual_descriptions) config.ocr_quality.configured_reader = config.ocr_model;
     config.ocr_prompt_policy = ocrPromptPolicy(config.ocr_executor);
     if (ocr.get("render")) |render_value| {
         if (render_value != .object) return error.InvalidDocumentExtractionConfig;
@@ -3653,6 +3653,9 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
     }
+    // Visual captions have their own pinned identity and can replace the
+    // owned model string during parsing. Never borrow it for literal OCR.
+    if (config.ocr_mode != .visual_descriptions) config.ocr_quality.configured_reader = config.ocr_model;
     if (config.content_aware and reader != null and std.mem.eql(u8, config.ocr_prompt, "grounding")) config.ocr_quality.grounded_reader = config.ocr_model;
     config.native_text.corroborate_scans = config.pinned_ocr_reader and config.ocr_quality.grounded_reader.len != 0;
     if (ocr.contains("preserve_from") or ocr.contains("compare_with")) {
@@ -9011,6 +9014,10 @@ test "content aware OCR routes only eligible hidden scans through pinned groundi
         d.invisible_runs = 0;
         try std.testing.expect(!assessment.corroborate(cfg, d));
         d.invisible_runs = 1;
+        try applyExecutionPolicy(a, &config, "{\"ocr_reader_model\":\"" ++ model ++ "\"}");
+        try std.testing.expect(assessment.corroborate(config.native_text, d));
+        try std.testing.expectEqualStrings(model, config.ocr_quality.configured_reader);
+        try std.testing.expectEqualStrings(model, config.ocr_quality.grounded_reader);
     }
 }
 

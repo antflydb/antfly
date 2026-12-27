@@ -32,6 +32,8 @@ pub const Token = struct {
     inherited_sources: std.ArrayList(publication.Source) = .empty,
     producer_scope_key: []const u8 = "",
     execution_identity: ?publication.Digest = null,
+    invocation_digest: ?publication.Digest = null,
+    effect_protocol: u16 = 14,
     /// Census readers accept any execution; producers explicitly bind even a null revision.
     execution_bound: bool = false,
     reads: std.ArrayList(publication.ArtifactSource) = .empty,
@@ -137,12 +139,14 @@ pub const Token = struct {
     /// Completion censuses need the full causal scope, not only a boolean.
     /// Returning ownership avoids resolving and decoding the same proof twice.
     pub fn acceptedProof(self: *Token, alloc: std.mem.Allocator, txn: anytype) !?@import("artifact_producer_provenance.zig").Accepted {
-        const selector = try self.command(&.{});
+        const selector = self.inputCommand();
         var current = (@import("artifact_producer_provenance.zig").readCurrentForSource(alloc, txn, selector, self.source) catch |err| switch (err) {
             error.EnrichmentSourceChanged => return null,
             else => return err,
         }) orelse return null;
-        if (self.execution_bound and !std.meta.eql(self.execution_identity, current.owned.proof.execution_identity)) {
+        if ((self.execution_bound and !std.meta.eql(self.execution_identity, current.owned.proof.execution_identity)) or
+            (self.invocation_digest != null and !std.mem.eql(u8, &selector.inputDigest(), &current.owned.proof.input_digest)))
+        {
             current.deinit();
             return null;
         }
@@ -228,7 +232,14 @@ pub const Token = struct {
             if (effect.source_index != 0) return error.InvalidBatchRequest;
             effect.source_index = try self.sourceIndex(self.source.document_key);
         }
-        var result: publication.Command = .{
+        var result = self.inputCommand();
+        result.mutations = effects;
+        result.publication_digest = result.digest();
+        return result;
+    }
+
+    pub fn inputCommand(self: *const Token) publication.Command {
+        return .{
             .namespace = self.namespace,
             .authority_epoch = self.epoch,
             .catalog_digest = self.catalog_digest,
@@ -238,14 +249,13 @@ pub const Token = struct {
             .producer_artifact_name = self.artifact_name,
             .producer_scope_key = self.producer_scope_key,
             .execution_identity = self.execution_identity,
+            .invocation_digest = self.invocation_digest,
             .sources = self.sources(),
             .artifact_sources = self.reads.items,
             .mutation_preconditions = self.preconditions.items,
-            .mutations = effects,
+            .mutations = &.{},
             .publication_digest = @splat(0),
         };
-        result.publication_digest = result.digest();
-        return result;
     }
 
     pub fn validate(self: *const Token, alloc: std.mem.Allocator, txn: anytype) !void {
