@@ -11,18 +11,24 @@ On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
 and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
 enable [compiler output records](build_support/antfly/cache_records.zig).
 The first successful build establishes a baseline for each target in
-`.zig-cache/antfly-outputs-v3.json`. Older untracked files stay in place.
+`.zig-cache/antfly-outputs-v3.json`.
+A cache hit can bring an existing output under management when its manifest
+is unique. Other untracked files stay in place.
 
 Zig identifies compiler steps by their artifact, target, module sources,
-build settings, filters and linked dependencies. Changing `-j`, `--maxrss`
-or summary verbosity keeps the same identity. The graph skips ambiguous
-profiles and steps that don't emit binaries. Each tracked step records its
-output directory and compiler inputs, including on cache hits. If a library
-compiles before a later step fails, its record survives in the local cache.
+build settings, filters and linked dependencies. Generated options and inline
+Zig sources distinguish variants such as normal and profiled builds.
+Changing `-j`, `--maxrss` or summary verbosity keeps the same identity.
+The graph skips ambiguous profiles and steps that don't emit binaries.
+Each tracked step records its output directory and compiler inputs, including
+on cache hits. If a library compiles before a later step fails, its record
+survives in the local cache.
 Cleanup waits for a successful build of the same target.
 
 The wrapper holds a shared lock while Zig runs. After a successful exit it
 needs exclusive access to merge the records and retire superseded outputs.
+If another invocation publishes records during the build, the wrapper keeps
+both versions until an uncontested build establishes which one to reuse.
 It checks for other active builds with `scripts/cache_gc_activity.sh` and
 uses `zig cache-cat` to check changed manifests for additional consumers.
 It retains shared inputs until all consumers release them and invalidates

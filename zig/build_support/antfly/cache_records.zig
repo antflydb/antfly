@@ -46,8 +46,26 @@ fn identity(b: *std.Build, artifact: *Compile) [32]u8 {
     hash.addOptional(root.sanitize_thread);
     hash.addOptional(root.error_tracing);
     for (root.getGraph().modules) |module| {
-        if (module.root_source_file) |source|
-            hash.addBytes(paths.authored(b, source) orelse "<generated>");
+        const source = module.root_source_file orelse continue;
+        if (paths.authored(b, source)) |path| {
+            hash.addBytes(path);
+        } else if (paths.producer(b, source)) |producer| {
+            // Generated indices depend on graph construction order. Use the
+            // producer and configured values, never the transient file index.
+            hash.add(producer.tag);
+            hash.addBytes(producer.name);
+            hash.add(source.generated.up);
+            hash.addBytes(source.generated.sub_path);
+            if (producer.cast(std.Build.Step.Options)) |options| {
+                hash.addBytes(options.contents.items);
+            } else if (producer.cast(std.Build.Step.WriteFile)) |files| {
+                const config = &producer.owner.graph.wip_configuration;
+                for (files.embeds.items) |file| {
+                    if (std.mem.eql(u8, config.stringSlice(file.sub_path), source.generated.sub_path))
+                        hash.addBytes(config.string_bytes.items[file.contents.index..][0..file.contents.len]);
+                }
+            }
+        }
     }
     for (artifact.step.dependencies.items) |dep| {
         if (dep.cast(Compile)) |other| hash.addBytes(other.out_filename);

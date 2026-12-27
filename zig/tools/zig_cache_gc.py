@@ -167,6 +167,14 @@ def read_index(index: Path) -> tuple[dict[str, Entry], Targets, set[str]]:
     return entries, targets, pending
 
 
+def observations(cache: Path) -> set[Path]:
+    return {
+        p
+        for p in cache.glob("antfly-observed-*.json")
+        if re.fullmatch(r"antfly-observed-[0-9a-f]{32}\.json", p.name)
+    }
+
+
 def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
@@ -180,11 +188,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     ]
     # Only accept launcher-created journals. A failed or overlapping build
     # records history without advancing the last successful target.
-    backlog = [
-        p
-        for p in cache.glob("antfly-observed-*.json")
-        if re.fullmatch(r"antfly-observed-[0-9a-f]{32}\.json", p.name)
-    ]
+    backlog = observations(cache)
     observed = {digest for versions in current.values() for digest in versions}
     for journal in backlog:
         if journal.is_symlink() or not journal.is_file():
@@ -198,7 +202,14 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     entries = {k: previous[k] for k in stamps.keys() & previous.keys()}
     for key, output in discover(zig, cache, changed).items():
         inputs = [d.decode() for d in REF.findall((cache / "h" / key).read_bytes())]
-        entries[key] = Entry(stamps[key], output, inputs, output in observed)
+        entries[key] = Entry(stamps[key], output, inputs, False)
+
+    # A hit can establish ownership without changing a single manifest byte.
+    # Don't claim multiple manifests just because they share a digest.
+    owners = Counter(entry.output for entry in entries.values())
+    for key, entry in entries.items():
+        if not entry.tracked and entry.output in observed and owners[entry.output] == 1:
+            entries[key] = entry._replace(tracked=True)
 
     objects = cache / "o"
     for target, versions in current.items():
@@ -211,7 +222,6 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     # consumers, including uninstrumented steps and builds outside the wrapper.
     roots = set(entries)
     # Never invalidate unrelated or multiply-owned manifests.
-    owners = Counter(entry.output for entry in entries.values())
     for entry in entries.values():
         if not entry.tracked or owners[entry.output] > 1:
             roots.add(entry.output)
@@ -318,6 +328,9 @@ def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
+            # Only journals already published before this build can safely
+            # be treated as earlier versions, regardless of completion order.
+            expected = observations(cache)
             temporary = tempfile.TemporaryDirectory(dir=cache)
         except OSError:
             return build()
@@ -346,10 +359,16 @@ def run(zig: str, build: Callable[[], int], *, cache: Path) -> int:
                     # An overlapping builder may be the one to collect.
                     staged = Path(tmp) / "observed.json"
                     staged.write_text(json.dumps(current))
-                    staged.rename(cache / f"antfly-observed-{uuid.uuid4().hex}.json")
+                    published = cache / f"antfly-observed-{uuid.uuid4().hex}.json"
+                    staged.rename(published)
+                    expected.add(published)
                 if result == 0:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if os.path.samestat(os.fstat(fd), cache.stat()):
+                    # A peer published during the build, or collected during
+                    # flock conversion. Let the next uncontested build decide.
+                    if observations(cache) == expected and os.path.samestat(
+                        os.fstat(fd), cache.stat()
+                    ):
                         collect(zig, cache, current, preview=preview)
             except BlockingIOError:
                 pass
