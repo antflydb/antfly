@@ -1175,7 +1175,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
     "alternate_result", ["matching", "stamp", "transcript", "compare"]
 )
 def test_pdf_grounded_review_resumes_with_frozen_literal(
-    stateful_api, pdf_ocr_e2e_server, alternate_result
+    stateful_api, pdf_ocr_e2e_server, alternate_result, request
 ):
     api, server = stateful_api, pdf_ocr_e2e_server
     table = f"pdf_preserve_{time.time_ns()}"
@@ -1184,7 +1184,20 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     primary = "antflydb/Florence-2-base@" + "a" * 40
     alternate = "antflydb/Florence-2-large@" + "b" * 40
 
-    def install(name, **options):
+    ordered = api.uses_stateful_raft
+
+    def install(name, frozen=None, **options):
+        # Installing another producer can rerun the old readers in a new
+        # ordered catalog. Keep each frozen reading independent of the
+        # candidate's failure script and model responses.
+        reader = server
+        if frozen is not None:
+            if ordered:
+                from conftest import PdfOcrE2EServer
+
+                reader = PdfOcrE2EServer()
+                request.addfinalizer(reader.stop)
+            reader.whole_page_text = frozen
         artifact = _document_units_asset_enrichment()
         artifact["producer"]["config"]["ocr"] = {
             "mode": "auto",
@@ -1192,18 +1205,18 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
             "reader": {
                 "provider": "antfly",
                 "model": primary,
-                "api_url": server.reader_api_url,
+                "api_url": reader.reader_api_url,
             },
             **options,
         }
         if options:
             artifact["execution"] = {"max_ocr_recovery_regions": 2}
         api.put(f"{_table_artifact_path(table, name)}/enrichment", artifact)
+        return reader
 
     stamp = "AB12345678"
     original = "Open weekdays from nine until five\n" + stamp
-    server.whole_page_text = original
-    install(DOCUMENT_UNITS_ARTIFACT)
+    baseline = install(DOCUMENT_UNITS_ARTIFACT, frozen=original)
     data = base64.b64encode(_region_window_pdf(1, footer=stamp)).decode()
     api.batch_write(
         table,
@@ -1219,18 +1232,17 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     )
     before = wait_until(lambda: _manifest_ready(api, table, "pdf"), timeout_s=60)
     assert before
-    initial_calls = server.stats()["png_requests"]
-    assert initial_calls == 1
+    assert baseline.stats()["png_requests"] == 1
     if alternate_result == "compare":
         # A plausible but incorrect superset must never supply candidate text.
         extra = "units_unqualified"
-        server.whole_page_text = original + " SN9999"
-        install(extra)
-        result = api.post(
-            _table_artifact_path(table, extra) + "/reprocess",
-            {"selection": "incomplete", "exact_key": "pdf", "limit": 1},
-        )
-        assert result["reprocessed"] == 1
+        other = install(extra, frozen=original + " SN9999")
+        if not ordered:
+            result = api.post(
+                _table_artifact_path(table, extra) + "/reprocess",
+                {"selection": "incomplete", "exact_key": "pdf", "limit": 1},
+            )
+            assert result["reprocessed"] == 1
 
         def frozen_ready():
             try:
@@ -1242,8 +1254,8 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
             return record.get("merge_status") == "converged"
 
         assert wait_until(frozen_ready, timeout_s=60)
-        assert server.stats()["png_requests"] == 2
-        initial_calls += 1
+        assert other.stats()["png_requests"] == (1 if ordered else 2)
+    initial_calls = server.stats()["png_requests"]
     server.whole_page_text = f"![text](10,10,990,990) {stamp}"
     server.recovery_model = alternate
     # One successful primary, then two interrupted attempts at the same slot.
@@ -1288,10 +1300,27 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
                 "stamp": "Office schedule AB12345679",
                 "transcript": "Open weekends from noon until six\n" + stamp,
             }[alternate_result]
-        result = api.post(endpoint, selection)
-        assert result["reprocessed"] == 1, result
+        # The ordered baseline scan dispatches the first pass itself.
+        if attempt or not ordered:
+            result = api.post(endpoint, selection)
+            assert result["reprocessed"] == 1, result
         current = wait_until(published, timeout_s=60)
         assert current, api.debug_logs()[-2000:]
+        if not attempt and ordered:
+            # Publication needs to make progress even after the original
+            # producer was fully settled under the previous catalog.
+            original_generation = before["generation"]
+
+            def renewed():
+                record = _manifest_ready(api, table, "pdf")
+                return (
+                    record
+                    if record and record["generation"] > original_generation
+                    else None
+                )
+
+            before = wait_until(renewed, timeout_s=60)
+            assert before, api.debug_logs()[-2000:]
         previous = current["generation"]
         quality = json.loads(current["manifest_json"])["quality_counts"]
         assert quality["retryable_pages"] == int(attempt < 2)

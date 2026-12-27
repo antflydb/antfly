@@ -1182,6 +1182,19 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     effects[1].key = unit;
     command.sources = &.{.{ .document_key = "doc", .timestamp = 2, .content_digest = @splat(4), .input_position = null }};
     try std.testing.expectError(error.InvalidBatchRequest, Check.run(a, command, catalogs));
+    try txn.put(primary, "source");
+    // DDL can activate a new catalog before this producer regenerates.
+    // A stale caller still sees drift. Under the new authority, the old
+    // directory remains readable but cannot satisfy the readiness sweep.
+    const Accepted = provenance.AcceptedDirectory(@TypeOf(&txn));
+    const next_catalog = publication.Authority{ .namespace = authority.namespace, .epoch = authority.epoch + 1, .catalog_digest = @splat(7) };
+    try std.testing.expectError(error.ArtifactCatalogDrift, Accepted.open(a, &txn, next_catalog, "doc", "units"));
+    var next_activation = activation;
+    next_activation.authority_epoch = next_catalog.epoch;
+    next_activation.catalog_digest = next_catalog.catalog_digest;
+    try publication.stageAuthority(&txn, next_activation);
+    try std.testing.expectError(error.ArtifactPublicationPending, Accepted.open(a, &txn, next_catalog, "doc", "units"));
+    try std.testing.expectEqualStrings(empty_manifest, (try extraction.readUnit(a, &txn, root)).?);
 }
 
 test "ordered artifact inventory extraction replacement needs local ranges and the same child catalog" {
