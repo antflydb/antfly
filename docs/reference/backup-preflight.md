@@ -1702,6 +1702,27 @@ audit and cold recovery roster. Only stores covered by the specific
 rewrap carry its plan digest. Reconcile all scopes sharing a WAL key
 together, including retained voter disks.
 
+When a Raft or QuePaxa catalog voter also hosts accounts, include its
+separate `metadata/auth` directory. Pass `--auth-root AUTH_ROOT` to
+[`rewrap_stopped_metadata.py`](../../scripts/rewrap_stopped_metadata.py)
+for planning and every retry. Add `--auth CURRENT SUCCESSOR` for
+independent account keyrings. Otherwise the account store uses the
+`--metadata` pair. Both roots must be stopped. Keep the plan and
+keyrings outside both roots. Resume with the original `--plan` and
+`--expect-plan-sha256`, using `--advance` for one step at a time.
+The rotation checks the account directory identity and opens its users
+and policies before reporting completion.
+
+For each live or retained catalog with an account store, give
+[`collect_raft_catalog_inventory.py`](../../scripts/collect_raft_catalog_inventory.py)
+or [`collect_quepaxa_catalog_inventory.py`](../../scripts/collect_quepaxa_catalog_inventory.py)
+one `--auth-root REPLICA_ROOT AUTH_ROOT AUTH_PROFILE` tuple.
+`REPLICA_ROOT` must match a catalog root already declared to the
+collector. Include both physical roots in `directory_envelope_roots` and
+the live voter's `…/node-N/auth` reference in its `stores` map. The
+operator supplies these paths explicitly. A catalog-only inventory
+cannot establish that a separate account store is safe to retire.
+
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
 The local receipt separates the WAL's `envelope_cipher` from its frame

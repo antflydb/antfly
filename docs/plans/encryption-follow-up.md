@@ -2401,3 +2401,52 @@ digest and vector reads (120,156 local and 120,131 replicated). Both used
 a resident vector loader and warm filesystem caches. The replicated path
 planned and applied committed records in one process. These measurements
 exclude network traffic and consensus latency.
+
+## December 26 packaged migration and rotation checks
+
+Stripped Debug on macOS arm64 with the pinned v0.3.10 plaintext writer
+(SHA-256 prefix `158465942293`) exercised three-range document and
+relational restores into encrypted Raft and QuePaxa directories. In the
+document case the old release served a vector probe and had both dense
+and sparse files together on at least one replica per range. The new
+recipients had to publish both on every voter. The relational test
+updated and deleted rows with a voter offline, read its local index
+after rejoin, committed with a different majority and checked all
+three copies after a cold restart. The two document cases and QuePaxa
+relational case passed with `240a1928218c`. A Raft run received repeated
+precommit aborts during the outage. After requiring a leader and
+read-index results on both survivors, that case passed on `443c7f4d3a3c`.
+
+The latter server also passed the Raft and QuePaxa vector backfill
+cases. Each rotation included the three account stores omitted from
+the previous expected inventory. The exact set of directory envelopes
+matched, the successor keys opened the stores and the predecessor
+keys failed. The [stopped catalog procedure](../reference/backup-preflight.md)
+now covers account roots. The Python collectors and rotation tests
+exercise simulated mounts and interrupted retries. The separate
+mounted QuePaxa build passed 50 cases including fresh provisioning,
+rejoin, and retained journal enrollment.
+
+### SQL, authorization and proof policy
+
+The storage owner regression with transactional namespace cursors passed,
+as did 39 focused SQL cases covering aggregate routing, replay and spill.
+The `443c7f4d3a3c` server passed the three standalone account, service
+credential and research tests and the released auth-store upgrade.
+The protected range test compared ordered aggregates and result types
+with PostgreSQL 18 and repeated reads after failover. The earlier
+`240a1928218c` server passed all 17 checkpoint verifier archive cases
+and the four released directory upgrade cases. The 52 focused managed
+proof tests at `9fe75c19e2` include a restarted follower with the same
+leader term and nonce. Only a fresh pair of signatures can replace its
+receipt. These checks do not establish live rollout completion.
+
+### Offline provider evidence
+
+The AWS checks include CloudTrail export replay for KMS and a packaged
+Lite recovery with simulated S3. The 28 tests and 262 subtests ran
+without an AWS deployment. The native GCS inventory reconciler now
+compares ZIP size and member paths, lengths and digests across mirrors
+with identical bytes. Conflicting mirrors block the retirement manifest.
+These local checks do not establish hosted identity, retention or TLS
+behavior.
