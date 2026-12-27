@@ -66,6 +66,7 @@ pub const Workers = struct {
         cfg.prepared_transaction_leadership = self.catalog;
         cfg.restore_execution_guard = self.restore;
         cfg.restore_owner_progress_generation = self.progress;
+        cfg.sql_catalog_session_authority = attached_sessions;
         if (attached_sessions) cfg.session_cleanup_generation = self.cleanup;
     }
 };
@@ -92,9 +93,39 @@ pub fn issuerEndpoint(
     return data.nodeBaseUri(a, node);
 }
 
+const Transport = @import("../common/http/std_http_executor.zig").StdHttpExecutorConfig;
+
+/// The executor caps even requests with an explicit upper bound. Size it
+/// for the largest response this application can legitimately request.
+/// The merge driver may borrow this executor on a colocated mount.
+pub fn dataTransport(base: Transport, serves_merge: bool) Transport {
+    var result = base;
+    result.max_response_bytes = @max(result.max_response_bytes, @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes);
+    if (serves_merge) {
+        result.max_response_bytes = @max(result.max_response_bytes, local.storage_db_online_merge_io_contract.max_response_bytes);
+    }
+    return result;
+}
+
+/// These values are borrowed from the mounted host. The catalog API and
+/// its source worker must use the same replication spool. Only a dedicated
+/// spool opened by the host overrides the operator's API store selection.
+pub const Services = struct {
+    transport: ?Transport,
+    payloads: *const @import("cdc_payload_store.zig").Binding,
+
+    fn install(self: Services, cfg: *api.ApiHttpServerConfig) void {
+        if (self.payloads.files != null) cfg.pgwire_spool_store = self.payloads.store;
+        if (cfg.session_executor == null and cfg.sql_peer_transport_config == null) {
+            if (self.transport) |transport| cfg.configureDefaultSqlPeerTransport(transport);
+        }
+    }
+};
+
 pub const Bindings = struct {
     group: u64,
     workers: Workers,
+    services: Services,
     root: []const u8,
     storage: enum { colocated, routed },
     catalog: tables.CatalogSource,
@@ -182,6 +213,7 @@ pub const Application = struct {
         }
 
         var cfg = base;
+        options.services.install(&cfg);
         cfg.backend_runtime = options.runtime;
         cfg.privacy_scan_coordinator = true;
         cfg.session_maintenance_local_only = true;
@@ -195,7 +227,6 @@ pub const Application = struct {
             if (useCatalogSessions(&cfg)) {
                 self.session_store = try sessions.Owned.create(a, options.group, host);
                 self.session_store.?.attach(&cfg);
-                cfg.sql_catalog_session_authority = true;
             }
         }
         errdefer if (self.session_store) |store| store.destroy(a);
@@ -291,9 +322,14 @@ test "hosted catalog rejects scheduling hints without publication fences and bin
     incomplete.restore.capture = null;
     try std.testing.expectError(error.MissingCatalogWorkAuthority, incomplete.install(&cfg, true));
     try std.testing.expect(cfg.prepared_transaction_leadership == null and cfg.restore_execution_guard == null);
+    // A copied base configuration cannot confer ownership of a session
+    // journal that is absent from this mount.
+    cfg.sql_catalog_session_authority = true;
     try workers.install(&cfg, false);
+    try std.testing.expect(!cfg.sql_catalog_session_authority);
     try std.testing.expect(cfg.session_cleanup_generation == null);
     try workers.install(&cfg, true);
+    try std.testing.expect(cfg.sql_catalog_session_authority);
     try std.testing.expect(cfg.session_cleanup_generation.? == &cleanup);
     try std.testing.expect(cfg.restore_owner_progress_generation.? == &progress);
     const owner = cfg.prepared_transaction_leadership.?;
@@ -302,6 +338,33 @@ test "hosted catalog rejects scheduling hints without publication fences and bin
     try std.testing.expect(!try owner.bindMetadataWork(7, &context));
     try std.testing.expect(context.metadata_work == null);
     try std.testing.expectError(error.NotLeader, cfg.restore_execution_guard.?.acquire(7));
+}
+
+test "hosted catalog sizes routed and colocated data transports for actual source replies" {
+    const size = @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes;
+    const routed = dataTransport(.{ .max_response_bytes = 1024, .connect_timeout_ms = 123 }, false);
+    try std.testing.expectEqual(size, routed.max_response_bytes);
+    try std.testing.expectEqual(123, routed.connect_timeout_ms);
+    const merged = dataTransport(routed, true);
+    try std.testing.expect(merged.max_response_bytes >= local.storage_db_online_merge_io_contract.max_response_bytes);
+    try std.testing.expect(merged.max_response_bytes >= routed.max_response_bytes);
+    const configured = merged.max_response_bytes + 1;
+    try std.testing.expectEqual(configured, dataTransport(.{ .max_response_bytes = configured }, true).max_response_bytes);
+}
+
+test "hosted catalog derives SQL peer deadlines from transport and honors explicit overrides" {
+    const inputs = Services{
+        .transport = .{ .connect_timeout_ms = 3210, .cache_resolved_addresses = false },
+        .payloads = &.{},
+    };
+    var cfg: api.ApiHttpServerConfig = .{};
+    inputs.install(&cfg);
+    try std.testing.expectEqual(3210, cfg.sql_peer_transport_config.?.connect_timeout_ms);
+    try std.testing.expect(!cfg.sql_peer_transport_config.?.cache_resolved_addresses);
+    try std.testing.expect(cfg.sql_peer_transport_config.?.keep_alive);
+    cfg.sql_peer_transport_config.?.connect_timeout_ms = 670;
+    inputs.install(&cfg);
+    try std.testing.expectEqual(670, cfg.sql_peer_transport_config.?.connect_timeout_ms);
 }
 
 test "hosted catalog routes retained credentials to their data gateway without aliasing metadata issuers" {

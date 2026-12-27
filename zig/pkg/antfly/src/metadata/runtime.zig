@@ -1782,7 +1782,7 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     var cdc_payload = try @import("cdc_payload_store.zig").Binding.open(alloc, options.api, null);
     defer cdc_payload.deinit(alloc);
     const Application = @import("quepaxa_hosted_catalog.zig").Runtime(@TypeOf(host.voter.catalog));
-    const application = try Application.open(alloc, &host.voter.catalog, options.root, options.api, options.peers);
+    const application = try Application.open(alloc, &host.voter.catalog, options.root, options.api, options.peers, &cdc_payload);
     defer application.close();
     const lake_resolver = if (options.api.node_config) |node| resolver: {
         const artifacts = node.storage.artifacts;

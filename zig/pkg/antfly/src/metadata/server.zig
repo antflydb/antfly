@@ -187,10 +187,7 @@ pub const MetadataServer = struct {
         service_cfg.setting_authority_issuer = if (setting_authority) |authority| authority.issuer else null;
         service_cfg.destination_authorizer = cfg.api_server_cfg.destinationAuthorizer();
         var http_config = cfg.http;
-        http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("../api/relational_index/owner_execution.zig").SourceResponse.max_wire_bytes);
-        if (online_capabilities != null) {
-            http_config.http.executor.max_response_bytes = @max(http_config.http.executor.max_response_bytes, @import("antfly_local_sources").storage_db_online_merge_io_contract.max_response_bytes);
-        }
+        http_config.http.executor = hosted_catalog.dataTransport(http_config.http.executor, online_capabilities != null);
         var application: ?*hosted_catalog.Application = null;
         errdefer if (application) |app| app.destroy();
         svc.* = try service.MetadataHttpService.init(alloc, http_config, deps.http, service_cfg);
@@ -297,10 +294,6 @@ pub const MetadataServer = struct {
 
             const backend_runtime = try svc.ensureBackendRuntime();
             var api_server_cfg = cfg.api_server_cfg;
-            if (cdc_payload_store.files != null) api_server_cfg.pgwire_spool_store = service_cfg.cdc_payload_store;
-            if (api_server_cfg.session_executor == null) {
-                if (svc.raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
-            }
             api_server_cfg.shard_ops = if (owned_hosted_shard_ops) |ops| ops.adapter() else null;
             api_server_cfg.shard_db_adapter = owned_hosted_shard_db.?.adapter();
             api_server_cfg.raft_quarantine_admin = .{
@@ -312,6 +305,10 @@ pub const MetadataServer = struct {
                 .group = svc.metadata_group_id,
                 .root = replica_root_dir,
                 .storage = .colocated,
+                .services = .{
+                    .transport = if (svc.raft.host.http_host.executor) |executor| executor.cfg else null,
+                    .payloads = &cdc_payload_store,
+                },
                 .workers = hosted_catalog.Workers.bind(svc, .{
                     .owns = ownsCatalogWork,
                     .capture = captureCatalogWork,

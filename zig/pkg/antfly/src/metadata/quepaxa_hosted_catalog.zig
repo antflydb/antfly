@@ -49,7 +49,7 @@ pub fn Runtime(comptime Group: type) type {
         attached: bool = false,
         progress: restore_jobs.Progress = .{},
 
-        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig, peers: []const Peer) !*Self {
+        pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig, peers: []const Peer, payloads: *const @import("cdc_payload_store.zig").Binding) !*Self {
             const self = try alloc.create(Self);
             errdefer alloc.destroy(self);
             const catalog = catalog_http.catalogSource(group);
@@ -65,7 +65,7 @@ pub fn Runtime(comptime Group: type) type {
                 .app = undefined,
             };
             errdefer self.backend_runtime.deinit();
-            try self.executor.initInPlaceFallible(alloc, .{});
+            try self.executor.initInPlaceFallible(alloc, hosted_catalog.dataTransport(.{}, false));
             errdefer self.executor.deinit();
 
             const runtime = self.backend_runtime.runtime;
@@ -80,6 +80,7 @@ pub fn Runtime(comptime Group: type) type {
                 .group = group.peer.log.config.group,
                 .root = root,
                 .storage = .routed,
+                .services = .{ .transport = self.executor.cfg, .payloads = payloads },
                 .workers = hosted_catalog.Workers.bind(self, .{
                     .owns = ownsCatalogWork,
                     .capture = captureCatalogWork,
