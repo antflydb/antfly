@@ -139,6 +139,8 @@ def roster(path, state, observed, targets):
             members[0].plan["operation"],
         ):
             raise ValueError("mixed managed fleet operations")
+        if kind == "rewrap" and members and plan["scope"] != members[0].plan["scope"]:
+            raise ValueError("mixed fleet rewrap scopes")
         options, operator, inputs = managed_inputs(
             dict(
                 options=base / row["options"],
@@ -302,7 +304,9 @@ def run(argv=None):
     targets = [*operator_pins[1:], *plan_pins]
     members = roster(plan_pins[-1][0], state, observed, targets)
     kind = members[0].plan["operation"]
-    if (args.reclaim and kind != "retire") or (args.cancel and kind != "rotate"):
+    if (args.reclaim and kind != "retire") or (
+        args.cancel and not lifecycle.can_cancel(members[0].plan)
+    ):
         raise ValueError("invalid fleet action")
     if args.verify_phase:
         lifecycle._require_verifiable_phase(kind, args.verify_phase)

@@ -29,6 +29,200 @@ from recovery.evidence import canonical_json_sha256
 from recovery.lifecycle import advance
 
 
+def rewrap_plan(table, secret, scope, key):
+    active = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+    files = table.file_inventory(operator_secret=secret)["file_generations"]
+    (version,) = [row["version"] for row in files if row["role"] == "active"]
+    pair = active["key_dependencies"]
+    return dict(
+        operation="rewrap",
+        table="docs",
+        scope=scope,
+        key_id=key,
+        expected_file_id=active["file_id"],
+        version=version,
+        file_envelope_sha256=pair["file_envelope_sha256"],
+        field_envelope_sha256=pair["field_envelope_sha256"],
+    )
+
+
+@pytest.fixture
+def rewrap_table():
+    from recovery.key_dependency import MANAGED_CIPHERS, primary_identity
+
+    table = Mock()
+    active = dict(
+        file_id="ab" * 16,
+        policy_id="cd" * 16,
+        file_wrapping_key_id="old",
+        field_wrapping_key_id="old",
+        **dict.fromkeys(MANAGED_CIPHERS, "aes256-gcm"),
+    )
+    pair = active["key_dependencies"] = dict(
+        kind="document",
+        primary_binding="12" * 32,
+        file_envelope_sha256="34" * 32,
+        field_envelope_sha256="56" * 32,
+    )
+    for role in ("file", "field"):
+        domain, _, member = primary_identity(
+            dict(pair, file_id=active["file_id"]), "primary_" + role
+        )
+        pair[role] = dict(
+            version=1,
+            revision=2 if role == "file" else 1,
+            role=role,
+            scope=domain,
+            member=member,
+            key_reference="old",
+            key_version=None,
+            cipher="aes256-gcm",
+            recovery="cold_reopen_and_read",
+        )
+    table.key_dependencies.return_value = active
+    table.policy.return_value = dict(policy=dict(table_id=1))
+    table.file_inventory.return_value = dict(
+        table_id=1,
+        file_generations=[dict(role="active", presence="file", version=None)],
+    )
+    return table
+
+
+@pytest.mark.parametrize("scope", ["file", "field"])
+@pytest.mark.parametrize("change", ["file", "field", "version", "target"])
+def test_rewrap_rejects_stale_pair_before_intent(tmp_path, rewrap_table, scope, change):
+    db = Mock()
+    db.protected_table.return_value = table = rewrap_table
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    plan = rewrap_plan(table, secret, scope, "new")
+    if change == "version":
+        plan["version"] = "ff" * 16
+    elif change == "target":
+        plan["key_id"] = "old"
+    else:
+        plan[change + "_envelope_sha256"] = "ff" * 32
+    with pytest.raises(ValueError, match="rewrap"):
+        advance(db, plan, path, operator_secret=secret)
+    table.rewrap_key.assert_not_called()
+    assert not path.exists()
+
+
+def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
+    db = Mock()
+    db.protected_table.return_value = table = rewrap_table
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "state"
+    plan = rewrap_plan(table, secret, "file", "new")
+    policy = table.policy.return_value
+    files = table.file_inventory.return_value["file_generations"]
+
+    def step(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    table.rewrap_key.side_effect = OSError("interrupted")
+    with pytest.raises(OSError, match="interrupted"):
+        step()
+    assert json.loads(path.read_bytes())["phase"] == "planned"
+    # The native publisher fenced its source before the interruption.
+    files.append(dict(role="pending", version="ee" * 16, presence="file"))
+    policy["file_rewrap"] = dict(
+        source_version=None,
+        file_id=[171] * 16,
+        published=False,
+        successor=dict(version=[238] * 16, wrapping_key_id="different"),
+    )
+    with pytest.raises(ValueError, match="different file rewrap"):
+        step(cancel=True)
+    table.rewrap_key.assert_called_once()
+    policy["file_rewrap"]["successor"]["wrapping_key_id"] = "new"
+
+    def cancel(scope, key, **kwargs):
+        assert scope == "file" and key == "new" and kwargs["cancel"]
+        assert json.loads(path.read_bytes())["phase"] == "cancelling"
+        del policy["file_rewrap"]
+        files[1]["role"] = "cancelled"
+        raise OSError("lost cancellation reply")
+
+    table.rewrap_key.side_effect = cancel
+    with pytest.raises(OSError, match="lost cancellation reply"):
+        step(cancel=True)
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        step()
+    assert step(cancel=True)["phase"] == "cancelled"
+    assert step()["phase"] == "cancelled"
+    assert table.rewrap_key.call_count == 2
+    assert files[1]["presence"] == "file"
+
+
+@pytest.mark.parametrize("change", ["digest", "missing", "fence", "unchanged"])
+def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
+    tmp_path, rewrap_table, change
+):
+    db = Mock()
+    db.protected_table.return_value = table = rewrap_table
+    secret = secrets.token_bytes(32)
+    plan = rewrap_plan(table, secret, "file", "new")
+    path = tmp_path / "checkpoint"
+
+    def step(**kwargs):
+        return advance(db, plan, path, operator_secret=secret, **kwargs)
+
+    table.rewrap_key.side_effect = OSError("lost publication")
+    with pytest.raises(OSError, match="lost publication"):
+        step()
+    active = table.key_dependencies.return_value
+    active["file_wrapping_key_id"] = "new"
+    pair = active["key_dependencies"]
+    pair["file"]["key_reference"] = "new"
+    pair["file_envelope_sha256"] = "aa" * 32
+    policy = table.policy.return_value
+    policy["file_rewrap"] = dict(
+        source_version=None,
+        file_id=[171] * 16,
+        published=True,
+        source_fenced=True,
+        successor=dict(version=[238] * 16, wrapping_key_id="new"),
+    )
+    source = dict(file_id=[171] * 16, file_envelope_sha256=[52] * 32)
+    policy["retired_generations"] = dict(files=[dict(version=None, keys=source)])
+    files = table.file_inventory.return_value["file_generations"]
+    files[0]["role"] = "retired"
+    files.append(dict(role="active", version="ee" * 16, presence="file"))
+    if change == "digest":
+        source["file_envelope_sha256"] = [1] * 32
+    elif change == "missing":
+        files[0]["presence"] = "missing"
+    elif change == "fence":
+        policy["file_rewrap"]["successor"]["version"] = [1] * 16
+    if change != "unchanged":
+        with pytest.raises(ValueError, match="rewrap"):
+            step()
+        table.rewrap_key.assert_called_once()
+        assert json.loads(path.read_bytes())["phase"] == "planned"
+        return
+    with pytest.raises(ValueError, match="source changed"):
+        step(cancel=True)
+
+    def finish(scope, key, **kwargs):
+        assert scope == "file" and key == "new" and not kwargs["cancel"]
+        del policy["file_rewrap"]
+        return True
+
+    table.rewrap_key.side_effect = finish
+    assert step()["phase"] == "complete"
+    assert step()["phase"] == "complete"
+    assert table.rewrap_key.call_count == 2
+
+
+def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
+    from recovery import managed
+
+    rewrap_table.policy.return_value["file_rewrap"] = dict(published=True)
+    with pytest.raises(ValueError, match="unfinished file rewrap"):
+        managed._collect("docs", rewrap_table, secrets.token_bytes(32), {})
+
+
 def rotation():
     return dict(
         operation="rotate",
@@ -771,6 +965,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     def step():
         return advance(db, plan, cursor, operator_secret=secret)
 
+    table.policy.return_value = {}
     preflight = db.protected_table
     if boundary == "publish":
         assert step()["phase"] == "staged"
@@ -831,6 +1026,7 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     table.file_inventory.return_value = dict(
         file_generations=[dict(role="active", presence="file")]
     )
+    table.policy.return_value = {}
     verified = dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
     # A native return without a matching authenticated catalog reservation
     # must leave the durable intent retryable, never advance it to staged.
@@ -1675,6 +1871,62 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
                 str(state / "members" / f"{i}.json"),
             ]
         )
+
+    # Rewrap the two independent envelopes on the same file ID. Lose
+    # publication after the native commit and recover without replaying it.
+    from antfly_embedded._protected import ProtectedTable
+
+    for scope in ("field", "file"):
+        ring = tmp_path / scope
+        data = json.loads(ring.read_bytes())
+        data["keys"].append(dict(id="next", key=secrets.token_hex(32)))
+        ring.write_text(json.dumps(data))
+        campaign_name = f"rewrap-{scope}"
+        for i, row in enumerate(rows):
+            with af.open(
+                tmp_path / row["directory"],
+                storage=af.Storage.DIRECTORY,
+                directory_owner=row["directory_owner"],
+                directory_keyring=tmp_path / "directory",
+            ) as db:
+                token = (tmp_path / row["operator_secret"]).read_bytes()
+                db.configure_protected_tables(
+                    dict(
+                        options,
+                        file_keyring=str(tmp_path / "file"),
+                        field_keyring=str(tmp_path / "field"),
+                    ),
+                    signing_secret=token,
+                )
+                table = db.protected_table("docs")
+                plan = rewrap_plan(table, token, scope, "next")
+                private(f"{campaign_name}{i}", json.dumps(plan).encode())
+        rewrap, wrap_state = campaign(campaign_name)
+        assert rewrap("--dry-run")["kind"] == "rewrap"
+        if scope == "field":
+            with pytest.raises(ValueError, match="invalid fleet action"):
+                rewrap("--cancel")
+
+        def lost_rewrap(path, directory, progress, secret, prior, *guards):
+            if progress["operation"] == "rewrap" and progress["phase"] == "complete":
+                raise OSError("lost rewrap reply")
+            return save(path, directory, progress, secret, prior, *guards)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "_save", lost_rewrap)
+            with pytest.raises(OSError, match="lost rewrap reply"):
+                rewrap()
+        assert rewrap("--dry-run")["targets"][0]["progress"]["phase"] == "planned"
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ProtectedTable,
+                "rewrap_key",
+                Mock(side_effect=AssertionError("replayed publication")),
+            )
+            assert rewrap()["cursor"] == 1
+        assert rewrap()["phase"] == "verifying"
+        assert rewrap()["phase"] == "complete"
+        retry_receipt(rewrap, wrap_state)
 
     row = rows[1]
     secret = (tmp_path / row["operator_secret"]).read_bytes()
@@ -4388,7 +4640,8 @@ def test_native_lifecycle_resumes_after_lost_publication(
     worker = "from test_managed_lifecycle import _crash_worker; _crash_worker()"
 
     def run(plan, stop=None, **action):
-        path = tmp_path / (plan.get("operation_id", plan["operation"]) + ".checkpoint")
+        name = plan.get("operation_id", plan["operation"]) + plan.get("scope", "")
+        path = tmp_path / (name + ".checkpoint")
         result = subprocess.run(
             [sys.executable, "-c", worker],
             input=json.dumps(
@@ -4508,6 +4761,20 @@ def test_native_lifecycle_resumes_after_lost_publication(
             else:
                 expected = ({"visits": i, "notes": f"treatment-{i}"}, None)
             assert table.get(decrypt, key, decrypt=True) == expected
+
+    for scope in ("field", "file"):
+        ring = Path(options[scope + "_keyring"])
+        keys = json.loads(ring.read_bytes())
+        keys["keys"].append(dict(id="next", key=secrets.token_hex(32)))
+        ring.write_text(json.dumps(keys))
+        with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            wrap = rewrap_plan(db.protected_table("reports"), secret, scope, "next")
+            wrap["table"] = "reports"
+        assert run(wrap, "complete")["phase"] == "planned"
+        confirmed = run(wrap)
+        assert confirmed["phase"] == "complete"
+        assert run(wrap) == confirmed
 
 
 def _crash_worker():

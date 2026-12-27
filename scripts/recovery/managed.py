@@ -205,6 +205,7 @@ def _collect(name, table, secret, reclaimed):
     auth = dict(operator_secret=secret)
     active = table.key_dependencies(**auth, include_descriptors=True)
     policy = table.policy()
+    lifecycle.require_finished_rewrap(policy)
     inventory = table.file_inventory(**auth)
     if policy["policy"]["table_id"] != inventory["table_id"]:
         raise ValueError("managed table identity mismatch")
