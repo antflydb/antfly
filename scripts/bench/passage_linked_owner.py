@@ -186,6 +186,8 @@ def owner_progress(log):
 
 
 def checked_stop(docker, container, phase, *, profile=False, owner_slabs=None):
+    if owner_slabs is not None and not profile:
+        raise ValueError("owner check requires close tracing")
     # Stop is idempotent even for a process that already crashed.
     docker("stop", "--timeout", "60", container)
     state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
@@ -205,8 +207,6 @@ def checked_stop(docker, container, phase, *, profile=False, owner_slabs=None):
         attempts = close_progress(logs)
     detail = f", close phases={sorted(a[-1] for a in attempts)}" if profile else ""
     if owner_slabs is not None:
-        if not profile:
-            raise ValueError("owner check requires close tracing")
         owners = owner_progress(logs)
         detail += f", owner progress={owners}"
     if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
@@ -247,7 +247,8 @@ def run(args, dense):
     transition = dense and (args.serving_transition or args.paper_io or lifecycle)
     extra = []
     if args.paper_io:
-        extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
+        if not args.legacy_close_trace:
+            extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
         for setting in PAPER_IO:
             extra.extend(("-e", "ANTFLY_EXPERIMENT_" + setting + "=1"))
     if args.serving_transition and dense:
@@ -618,7 +619,11 @@ def run(args, dense):
             before = search(True)
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
-            check_owner = args.owner_slabs if args.paper_io else None
+            check_owner = (
+                args.owner_slabs
+                if args.paper_io and not args.legacy_close_trace
+                else None
+            )
             checked_stop(
                 docker,
                 container,
@@ -660,6 +665,11 @@ def main():
     p.add_argument("--polls", type=int, default=64)
     p.add_argument("--timeout", type=int, default=180)
     p.add_argument("--owner-slabs", action="store_true")
+    p.add_argument(
+        "--legacy-close-trace",
+        action="store_true",
+        help="for an older paper binary, require DB close traces and clean exit but report shared teardown as unverified",
+    )
     p.add_argument(
         "--paper-io",
         action="store_true",
@@ -710,6 +720,8 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.legacy_close_trace and not args.paper_io:
+        p.error("--legacy-close-trace requires --paper-io")
     if args.paper_io and (
         not args.verify_restart
         or not args.unprofiled
@@ -773,7 +785,10 @@ def main():
                     "owner_slabs": args.owner_slabs,
                     "serving_transition": args.serving_transition and dense,
                     **(
-                        {"paper_io": True, "owner_close_checked": True}
+                        {
+                            "paper_io": True,
+                            "owner_close_checked": not args.legacy_close_trace,
+                        }
                         if args.paper_io
                         else {}
                     ),
