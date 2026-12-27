@@ -4717,6 +4717,20 @@ const Binder = struct {
                     if (function == .crypt or function == .gen_salt) break :blk .{ .kind = .string, .element_type = .text, .nullable = input.nullable };
                     break :blk .{ .kind = .bytea, .nullable = input.nullable };
                 }
+                if (function == .substring) {
+                    const source = try self.infer(call.args[0], depth + 1);
+                    if (source.kind == .bytea) {
+                        var nullable = source.nullable;
+                        for (call.args[1..]) |arg| {
+                            const bound = try self.infer(arg, depth + 1);
+                            const unknown = arg.* == .literal and arg.literal == .string;
+                            if (bound.kind != null and !unknown and (bound.kind != .integer or
+                                (bound.element_type != null and bound.element_type != .int16 and bound.element_type != .int32))) return error.SqlUndefinedFunction;
+                            nullable = nullable or bound.nullable;
+                        }
+                        break :blk .{ .kind = .bytea, .nullable = nullable };
+                    }
+                }
                 const pgp = pgpSignature(function);
                 const binary_input = function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .decode or function == .convert_to or function == .dearmor) {
@@ -5610,7 +5624,8 @@ const Binder = struct {
                     .jsonb_typeof, .jsonb_array_length, .cosine_similarity => .json,
                     .term_coverage => .string,
                     .initcap, .md5, .soundex, .difference => .string,
-                    .substring, .repeat, .left, .right => if (i == 0) .string else .integer,
+                    .substring => if (i == 0) kind.kind else .integer,
+                    .repeat, .left, .right => if (i == 0) .string else .integer,
                     .split_part => if (i == 2) .integer else .string,
                     .overlay => if (i < 2) .string else .integer,
                     .chr => .integer,
@@ -5685,6 +5700,14 @@ const Binder = struct {
                         coercion.* = .{ .cast = .{ .operand = arg, .type = .array, .element_type = .text } };
                         out.* = try self.compileArrayContext(coercion, .array, .text, depth + 1);
                     } else out.* = try self.compileArrayContext(arg, .array, .text, depth + 1);
+                    continue;
+                }
+                if (function == .substring and kind.kind == .bytea and i != 0) {
+                    if (arg.* == .literal and arg.literal == .string) {
+                        const coercion = try self.alloc.create(ast.Scalar);
+                        coercion.* = .{ .cast = .{ .operand = arg, .type = .integer, .element_type = .int32 } };
+                        out.* = try self.compileArrayContext(coercion, .integer, .int32, depth + 1);
+                    } else out.* = try self.compileArrayContext(arg, .integer, .int32, depth + 1);
                     continue;
                 }
                 if (desired == .bytea and arg.* == .literal and arg.literal == .string) {
@@ -6871,6 +6894,28 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(exact.Value);
                     owned.* = value.value;
                     break :blk Datum.typedNumeric(owned);
+                }
+                if (call.function == .substring and instruction.type.kind == .bytea) {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    const origin = try self.runDatum(call.args[1], depth + 1);
+                    const width = if (call.args.len == 3) try self.runDatum(call.args[2], depth + 1) else null;
+                    if (input.sql_null or origin.sql_null or (width != null and width.?.sql_null)) break :blk .{};
+                    if (origin.value != .integer or (width != null and width.?.value != .integer)) return error.SqlTypeMismatch;
+                    const bytes = input.bytes() orelse return error.SqlTypeMismatch;
+                    // The requested end is relative to the original one-based
+                    // start. Clamp both only after adding the optional width.
+                    const start = origin.value.integer;
+                    const end = if (width) |n| limit: {
+                        if (n.value.integer < 0) return error.SqlSubstringError;
+                        break :limit start +| n.value.integer;
+                    } else std.math.maxInt(i64);
+                    const first: usize = @intCast(@min(bytes.len, @max(start, 1) - 1));
+                    const last: usize = @intCast(@min(bytes.len, @max(end, 1) - 1));
+                    // Like text slices, borrow from the input datum's lifetime.
+                    try self.charge(@sizeOf(Bytea.Value) + (last - first));
+                    const slice = try self.alloc.create(Bytea.Value);
+                    slice.* = .{ .bytes = bytes[first..last] };
+                    break :blk Datum.typedBytes(slice);
                 }
                 if ((call.function == .length or call.function == .octet_length or call.function == .bit_length) and
                     self.program.instructions[call.args[0]].type.kind == .bytea)
@@ -12376,6 +12421,51 @@ test "SQL binary comparison charges cumulative input and expression steps separa
     try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
     vm.limits.input_bytes = 128;
     try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
+}
+
+test "pgcrypto bytea substring slices raw octets and preserves strict SQL semantics" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const compiler = @import("compiler.zig");
+    for ([_]struct { sql: []const u8, expected: ?[]const u8 }{
+        .{ .sql = "substring(decode('00ff6180','hex') FROM 2 FOR 2)", .expected = "\xffa" },
+        .{ .sql = "substring('\\x00ff'::bytea FOR 1)", .expected = "\x00" },
+        .{ .sql = "substr('\\x00ff'::bytea, '2')", .expected = "\xff" },
+        .{ .sql = "substr('\\x00ff'::bytea, 0, 2)", .expected = "\x00" },
+        .{ .sql = "substr('\\x00ff'::bytea, -3, 3)", .expected = "" },
+        .{ .sql = "substr('\\x00ff'::bytea, 2, 2147483647)", .expected = "\xff" },
+        .{ .sql = "substr('\\x00ff'::bytea, 2147483647)", .expected = "" },
+        .{ .sql = "substr(NULL::bytea, 2, -1)", .expected = null },
+        .{ .sql = "substr('\\x00ff'::bytea, NULL, 1)", .expected = null },
+        .{ .sql = "substr('\\x00ff'::bytea, 1, NULL)", .expected = null },
+    }) |case| {
+        var parsed = try compiler.compileScalar(a, case.sql, .{});
+        defer parsed.deinit();
+        var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect(bound.output_type.kind == .bytea);
+        const value = try bound.evaluate(arena.allocator(), &.{}, &.{}, .{});
+        if (case.expected) |expected|
+            try std.testing.expectEqualSlices(u8, expected, value.bytes().?)
+        else
+            try std.testing.expect(value.sql_null);
+    }
+    var parsed = try compiler.compileScalar(a, "encode(substr($1::bytea, $2, $3), 'hex')", .{});
+    defer parsed.deinit();
+    var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+    defer bound.deinit();
+    try std.testing.expect(bound.parameter_descriptors[0].kind == .bytea);
+    for (bound.parameter_descriptors[1..]) |descriptor| try std.testing.expect(descriptor.element_type == .int32);
+    var frame = try @import("parameter_frame.zig").Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x00ff80" }, .{ .text = "2" }, .{ .text = "2" } }, .{});
+    defer frame.deinit();
+    const ready = try bound.bindParameters(&frame);
+    try std.testing.expectEqualStrings("ff80", (try ready.evaluate(arena.allocator(), &.{}, .{})).value.string);
+    var negative = try compiler.compileScalar(a, "substr('\\x00ff'::bytea, 1, -1)", .{});
+    defer negative.deinit();
+    var invalid = try bindTyped(a, negative.expression, &.{}, &.{}, .{});
+    defer invalid.deinit();
+    try std.testing.expectError(error.SqlSubstringError, invalid.evaluate(arena.allocator(), &.{}, &.{}, .{}));
 }
 
 test "pgcrypto binary codecs compose and obey output limits" {

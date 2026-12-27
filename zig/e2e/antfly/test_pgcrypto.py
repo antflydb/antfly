@@ -43,6 +43,28 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
                 decode, (expected, fmt), prepare=True, binary=True
             ).fetchone() == (payload,)
 
+    # Binary substring must preserve arbitrary octets, not the bytea display
+    # encoding. Start and length are int4 even for a bound NULL.
+    statement = "SELECT substring(%s::bytea FROM %s::int FOR %s::int)"
+    raw = b"\x00\xff\xc3\xa9\x80"
+    for args in (
+        (raw, 2, 2),
+        (raw, 0, 2),
+        (raw, -3, 3),
+        (raw, 3, 0),
+        (raw, 2, 2147483647),
+        (raw, 2147483647, 1),
+        (raw, 1, None),
+        (raw, None, 1),
+        (None, 1, -1),
+    ):
+        expected = reference.execute(statement, args).fetchone()
+        for binary in (True, False):
+            assert (
+                antfly.execute(statement, args, prepare=True, binary=binary).fetchone()
+                == expected
+            )
+
     for value, fmt in (
         (" 0F\t12\r\nab ", "hex"),
         ("Y Q\t=\r=\n", "base64"),
@@ -62,6 +84,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
 
     for query in (
         "SELECT encode(digest(decode('00ff', 'hex'), 'sha256'), 'hex')",
+        "SELECT encode(substr(decode('00ff80', 'hex'), 2), 'hex')",
+        "SELECT substring(convert_to('é', 'UTF8') FOR 1), substring('é' FOR 1)",
         (
             "SELECT encode(NULL::bytea, 'bad'), decode(NULL::text, 'bad'), "
             "encode('x'::bytea, NULL::text), decode('x', NULL::text)"
@@ -70,6 +94,7 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         assert antfly.execute(query).fetchone() == reference.execute(query).fetchone()
 
     for query, args, state in (
+        (statement, (raw, 1, -1), "22011"),
         (encode, (b"x", " hex"), "22023"),
         (decode, ("0 F", "hex"), "22023"),
         (decode, ("abc", "hex"), "22023"),
