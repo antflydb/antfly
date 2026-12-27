@@ -101,6 +101,19 @@ evidence, write admission, placement validation and a matching Raft prefix.
 Finish the sweep before revisiting a contended range. A missed append
 window shortens the next idle pause without involving a query coordinator.
 
+A local append can disappear on leader transfer. Keep the highest reachable
+logical instant per scheduling slot separate from the pending maximum.
+For example, at a stationary physical tick P a future decision at P+1
+must leave a decision at (P, 1) runnable. The sweep freezes its target
+before the first range, retains the future hint, and rechecks existing
+progress on each visit. A sampled pass also honors each owner's later
+assignment. A follower waits for ordinary maintenance instead of polling
+the same leader. A cold worker can recover a scheduling bound from an
+installed participant's last assignment during a sweep. Previously visited
+siblings see it on the next pass. These fixed-size hints grant no read or
+write authority. Each owner must still prove its current route, mount,
+admission and completed prefix. Unresolved votes still cap visibility.
+
 Keep the exact reader after retrying a displaced owner or aligning windows.
 The planner may fall back to scanning that reader when a projection is
 pending. Discarding the whole cut to seek acceleration can starve reads.

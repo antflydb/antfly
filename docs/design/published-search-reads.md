@@ -60,10 +60,17 @@ workloads and report outliers separately from correctness failures.
 ## Current evidence
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
-  `a0e910f105`. Eight Raft checks passed at `9ee49b07c1`.
-- [x] Run 2113py7 passed 137 offline checks. Six were skipped and
+  `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
+- [x] Run 2114py1 passed 137 offline checks including equal scan
+  fallback rules for the three comparison arms. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
+- [ ] Verify that the final ranked pin rejects a disconnected or
+  expired request and releases both the capture and rejected reader.
+  A watch crossing retirement must wake at an unchanged applied index.
+- [ ] At a fixed clock, recover a lost close after leader handoff or
+  a cold start. A future hint must leave a reachable decision runnable.
+  Require idle followers to avoid active retries.
 - [ ] Verify decision receipts with handoff disabled, normal handoff,
   remote forwarding and all four restart cases. Both completed and
   pending decisions need a usable revision. Check empty, mismatched

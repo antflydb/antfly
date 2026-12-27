@@ -9,6 +9,24 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2114py1 on `7d1c91c950` passed 137 offline tests, with six skipped
+  and 36 cluster cases excluded. The new negative control failed first
+  on `38e28e1eff`. A control arm accepted a generic scan as an ordinary
+  accelerated request. All three arms now reject unplanned fallbacks,
+  including missing materializations and scan budget exhaustion.
+- Run 2113 stopped at duplicate suite ownership in the data-runtime
+  inventory after the Raft checks. At `38e28e1eff` run 2114 repeated
+  the eight Raft checks successfully. Require each of the repair, graph
+  routing and successor preflight checks to execute once.
+- Pre-merge controls on `6385a2a964` used the stripped debug server and
+  isolated temporary Raft clusters. Run 2110singleA passed single-shard
+  backfill of 8,192 documents. Run 2110boundedA passed the 120,000-row
+  bounded scan across 16 shards with two out-of-range documents and all
+  25 decisions retired. Run 2110coverageA passed four 8,192-row cases on
+  four shards. Backfill, indexed, bounded and plain paths retired 2, 42,
+  43 and 42 decisions respectively with no pending decisions. These runs
+  establish correctness controls only. Repeat on the merged candidate.
+
 - Run 2113 on `9ee49b07c1` includes upstream `2070d57fa3` and
   passed all eight filtered Raft tests. The later inline receipt,
   remount, scan and scheduling changes through `9bfd1e8866` require a
