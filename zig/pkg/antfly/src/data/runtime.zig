@@ -362,7 +362,10 @@ fn indexRepairScanDue(immediate_wake: bool, dirty: bool, last_run_at_ms: u64, fi
     return now_ms -| last_run_at_ms >= interval_ms;
 }
 
-const metrics_lsm_maintenance_snapshot_ttl_ns: u64 = 60 * std.time.ns_per_s;
+// Linked storage already maintains a status summary. Read it once per
+// metrics publication, just like the write counters. Only the direct
+// backend walks open databases and needs a separate scrape budget.
+const metrics_lsm_maintenance_snapshot_ttl_ns: u64 = if (linked_storage) 0 else 60 * std.time.ns_per_s;
 const data_raft_batch_leader_wait_ns: u64 = @as(u64, antfly.public_api.internal_batch_forwarding.max_remaining_ms) * std.time.ns_per_ms;
 const data_raft_batch_leader_retry_sleep_ns: u64 = 50 * std.time.ns_per_ms;
 const data_raft_metadata_resync_interval_ns: u64 = 500 * std.time.ns_per_ms;

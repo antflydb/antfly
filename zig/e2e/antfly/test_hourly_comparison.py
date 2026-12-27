@@ -825,7 +825,8 @@ antfly_lsm_backend_lock_wait_ns_total antfly_lsm_wal_sync_records_total
 antfly_lsm_wal_sync_ns_total antfly_lsm_wal_append_ns_total
 antfly_lsm_manifest_ns_total antfly_lsm_compaction_ns_total
 antfly_lsm_write_pressure_ns_total antfly_lsm_wal_pressure_ns_total
-antfly_lsm_immutable_flush_ns_total
+antfly_lsm_immutable_flush_ns_total antfly_lsm_immutable_flushes_total
+antfly_metrics_lsm_snapshot_refreshes_total antfly_metrics_lsm_snapshot_age_seconds
 antfly_lsm_write_stall_l0_run_debt antfly_lsm_write_stall_l0_byte_debt
 antfly_lsm_flushes_total antfly_lsm_wal_pressure_flushes_total
 antfly_lsm_immutable_rotations_total antfly_data_replay_debt_sequences
@@ -895,37 +896,77 @@ DRAIN_GAUGES = (
 )
 
 
-def observe_drain(server, baseline, stopped_ns, timeout=30):
+def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0):
     """Require two consecutive fresh publications after ingestion stops."""
     previous = baseline.get("metrics_generation")
     if previous is None:
         return dict(state="missing_generation")
+    lsm_key = "antfly_metrics_lsm_snapshot_refreshes_total"
+    last_lsm = baseline.get(lsm_key)
+    if last_lsm is None:
+        return dict(state="missing_lsm_generation")
     clean = 0
     observations = []
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    # Follow a missed deadline to distinguish delayed flush from persistent
+    # debt. Later observations never turn a timeout into a passing result.
+    deadline = stopped_ns + int(timeout * 1e9)
+    until = deadline + int(followup * 1e9)
+    while timeout > 0 and time.monotonic_ns() < until:
         sample = debt_sample(server)
         generation = sample.get("metrics_generation")
         if generation is None or generation < previous:
             return dict(state="discontinuity", observations=observations)
         if generation > previous and sample["published_earliest_ns"] >= stopped_ns:
+            lsm = sample.get(lsm_key)
+            if lsm is None or lsm < last_lsm:
+                return dict(state="lsm_discontinuity", observations=observations)
             gauges = {key: sample.get(key) for key in DRAIN_GAUGES}
             observations.append(
                 dict(
                     generation=generation,
                     gauges=gauges,
+                    lsm_generation=lsm,
+                    lsm_age_seconds=sample.get(
+                        "antfly_metrics_lsm_snapshot_age_seconds"
+                    ),
+                    immutable_flushes=sample.get("antfly_lsm_immutable_flushes_total"),
+                    flushes=sample.get("antfly_lsm_flushes_total"),
+                    rotations=sample.get("antfly_lsm_immutable_rotations_total"),
                     observed_after_ns=time.monotonic_ns() - stopped_ns,
                 )
             )
             if None in gauges.values():
                 return dict(state="missing_gauge", observations=observations)
-            if generation != previous + 1 or any(gauges.values()):
+            # A new HTTP generation can repeat a stale LSM snapshot.
+            # A duplicate cannot count as another clean observation.
+            if (
+                generation != previous + 1
+                or lsm != last_lsm + 1
+                or any(gauges.values())
+            ):
                 clean = 0
             previous = generation
+            if lsm == last_lsm:
+                continue
+            last_lsm = lsm
             if not any(gauges.values()):
                 clean += 1
                 if clean == 2:
-                    return dict(state="drained", observations=observations)
+                    observed = observations[-1]["observed_after_ns"]
+                    first = observations[-2]["observed_after_ns"]
+                    late = stopped_ns + observed > deadline
+                    result = dict(
+                        state="timeout" if late else "drained",
+                        first_clean_ns=first,
+                        confirmed_ns=observed,
+                        observations=observations,
+                    )
+                    if late:
+                        result["late_drain_ns"] = observed
+                        result["timeout_phase"] = (
+                            "confirmation" if stopped_ns + first <= deadline else "debt"
+                        )
+                    return result
         time.sleep(0.5)
     return dict(state="timeout", observations=observations)
 
@@ -935,6 +976,7 @@ def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
         return dict(
             dict.fromkeys(DRAIN_GAUGES, 0),
             metrics_generation=generation,
+            antfly_metrics_lsm_snapshot_refreshes_total=generation,
             published_earliest_ns=100,
             antfly_lsm_immutable_bytes=debt,
         )
@@ -954,6 +996,7 @@ def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
     )
     monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
     monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 100)
     result = observe_drain(None, sample(1), 100)
     assert result["state"] == "drained"
     assert [row["generation"] for row in result["observations"]] == [2, 4, 5, 6, 7]
@@ -961,6 +1004,25 @@ def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
     assert observe_drain(None, sample(1), 100)["state"] == "discontinuity"
     assert observe_drain(None, {}, 100)["state"] == "missing_generation"
     assert observe_drain(None, sample(1), 100, 0)["state"] == "timeout"
+    key = "antfly_metrics_lsm_snapshot_refreshes_total"
+    queue = iter([sample(2), {**sample(3), key: 2}, sample(4), sample(5)])
+    result = observe_drain(None, sample(1), 100)
+    assert [row["lsm_generation"] for row in result["observations"]] == [2, 2, 4, 5]
+    queue = iter([{**sample(3), key: 1}])
+    assert observe_drain(None, sample(2), 100)["state"] == "lsm_discontinuity"
+    queue = iter([sample(2, 1), sample(3), sample(4)])
+    clock = iter([100, 101, 201, 202, 301, 302])
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(clock))
+    late = observe_drain(None, sample(1), 100, 1e-7, followup=1)
+    assert late["state"] == "timeout" and late["late_drain_ns"] == 202
+    assert late["timeout_phase"] == "debt"
+    queue = iter([sample(2), sample(3)])
+    clock = iter([100, 199, 201, 202])
+    confirmation = observe_drain(None, sample(1), 100, 1e-7, followup=1)
+    assert confirmation["state"] == "timeout"
+    assert confirmation["timeout_phase"] == "confirmation"
+    assert confirmation["first_clean_ns"] == 99
+    assert confirmation["confirmed_ns"] == 102
 
 
 def publication_interval(left, right, origin, slow):
@@ -2300,7 +2362,7 @@ def test_hourly_comparison(stateful_api):
     report["control_delivery"] = delivery_breakdown(controls)
     report["p99_observations"] = p99_observations(report)
     if check_drain and not stopped:
-        report["drain"] = observe_drain(api._server, snapshots[-1], end)
+        report["drain"] = observe_drain(api._server, snapshots[-1], end, followup=60)
     Path(os.environ["ANTFLY_COMPARISON_REPORT"]).write_text(
         json.dumps(report, indent=2)
     )
