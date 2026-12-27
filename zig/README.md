@@ -11,7 +11,7 @@ On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
 and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
 enable [compiler output records](build_support/antfly/cache_records.zig).
 The first successful build establishes a baseline for each target in
-`.zig-cache/antfly-outputs-v6.json`. Older indexes and journals are ignored.
+`.zig-cache/antfly-outputs-v7.json`. Older indexes and journals are ignored.
 A cache hit can bring an existing output under management when its manifest
 is unique. Other untracked files stay in place.
 
@@ -25,6 +25,9 @@ Changing a filter on an unrelated test leaves the executable's profile
 unchanged.
 
 Generated options and inline module sources distinguish build variants.
+When `addCopyFile` copies different sources to the same destination, the
+recorder keeps a binary for each source path. Editing a file in place
+replaces the previous binary for that path.
 The recorder treats top-level `[32]u8` options ending in `_digest` as source
 fingerprints. Their values still trigger Zig rebuilds, and the new output
 replaces the previous revision within that profile. Job counts, memory

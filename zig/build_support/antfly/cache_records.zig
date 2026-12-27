@@ -95,13 +95,29 @@ fn compilerProfile(hash: *Hash, artifact: *Compile) void {
 // Generated paths only resolve at execution time. Identify their producer
 // and relative path without including the output digest of a source revision.
 fn addPath(b: *std.Build, hash: *Hash, source: std.Build.LazyPath) error{UnknownPath}!void {
-    hash.add(std.meta.activeTag(source));
-    if (paths.authored(b, source)) |path| return hash.addBytes(path);
-    const producer = paths.producer(b, source) orelse return error.UnknownPath;
-    hash.add(producer.tag);
-    hash.addBytes(producer.name);
-    hash.add(source.generated.up);
-    hash.addBytes(source.generated.sub_path);
+    var path = source;
+    // Bound the walk by the graph size so a copy cycle is left to Zig to diagnose.
+    next_path: for (0..b.graph.generated_files.items.len + 1) |_| {
+        hash.add(std.meta.activeTag(path));
+        if (paths.authored(b, path)) |authored| return hash.addBytes(authored);
+        const producer = paths.producer(b, path) orelse return error.UnknownPath;
+        hash.add(producer.tag);
+        hash.addBytes(producer.name);
+        hash.add(path.generated.up);
+        hash.addBytes(path.generated.sub_path);
+        // Different inputs can be copied to the same destination. Follow only
+        // the selected file, keeping edits at one source path in one profile.
+        const files = producer.cast(std.Build.Step.WriteFile) orelse return;
+        const config = &producer.owner.graph.wip_configuration;
+        for (files.copies.items) |copy| {
+            if (!std.mem.eql(u8, config.stringSlice(copy.sub_path), path.generated.sub_path)) continue;
+            hash.addBytes("copy");
+            path = copy.src_file;
+            continue :next_path;
+        }
+        return;
+    }
+    return error.UnknownPath;
 }
 
 fn nativeInputs(b: *std.Build, hash: *Hash, module: *std.Build.Module) error{UnknownPath}!void {

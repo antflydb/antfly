@@ -76,8 +76,8 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
 
     def test_previous_profiles_do_not_pin_new_outputs(self):
-        old_index = self.cache / "antfly-outputs-v5.json"
-        old_journal = self.cache / f"antfly-observed-v5-{OTHER}.json"
+        old_index = self.cache / "antfly-outputs-v6.json"
+        old_journal = self.cache / f"antfly-observed-v6-{OTHER}.json"
         old_index.write_text("legacy index")
         old_journal.write_text("legacy journal")
         with mock.patch.object(gc, "idle", return_value=True):
@@ -545,6 +545,68 @@ pub fn main() u8 { return @intCast(a() + b()); }
                     self.assertEqual(len(outputs), count)
                     self.assertLessEqual(cached.items(), outputs.items())
                     cached = outputs
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
+    def test_copied_module_tracks_source_path_and_retires_edits(self):
+        zig = os.environ.get("ZIG", "zig")
+        if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
+            self.skipTest("requires Zig 0.17.0")
+        parent = ROOT / ".zig-cache"
+        parent.mkdir(exist_ok=True)
+        with (
+            tempfile.TemporaryDirectory(dir=parent) as tmp,
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {"ANTFLY_ZIG_CACHE_GC": "1"}),
+        ):
+            root = Path(tmp)
+            self.install_recorder(root)
+            cache = root / ".zig-cache"
+            os.environ["ZIG_LOCAL_CACHE_DIR"] = str(cache)
+            (root / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    defer @import("build_support/antfly/cache_records.zig").add(b);
+    const alternate = b.option(bool, "alternate", "alternate config") orelse false;
+    const files = b.addWriteFiles();
+    const config = files.addCopyFile(b.path(if (alternate) "second.zig" else "first.zig"), "config.zig");
+    const exe = b.addExecutable(.{ .name = "probe", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+    }) });
+    exe.root_module.addImport("config", b.createModule(.{ .root_source_file = config }));
+    b.installArtifact(exe);
+}
+""")
+            (root / "main.zig").write_text(
+                'pub fn main() u8 { return @import("config").value; }'
+            )
+            first = root / "first.zig"
+            first.write_text("pub const value = 1;")
+            (root / "second.zig").write_text("pub const value = 2;")
+
+            def run(expected, *flags):
+                def build():
+                    return subprocess.call(
+                        [zig, "build", "-Drecord-compiler-outputs", *flags], cwd=root
+                    )
+
+                self.assertEqual(gc.run(zig, build, cache=cache), 0)
+                self.assertEqual(
+                    subprocess.call([root / "zig-out/bin/probe"]), expected
+                )
+                return {p: p.stat().st_mtime_ns for p in cache.glob("o/*/probe")}
+
+            original = run(1)
+            self.assertEqual(len(original), 1)
+            both = run(2, "-Dalternate")
+            self.assertEqual(len(both), 2)
+            self.assertLessEqual(original.items(), both.items())
+            self.assertEqual(run(1), both)
+
+            first.write_text("pub const value = 33;")
+            edited = run(33)
+            self.assertEqual(len(edited), 2)
+            self.assertTrue(original.keys().isdisjoint(edited))
+            self.assertLessEqual(both.items() - original.items(), edited.items())
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_generated_option_variants_survive_switching(self):
