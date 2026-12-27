@@ -3220,6 +3220,65 @@ def test_fleet_stop_before_first_migration_intent(tmp_path, monkeypatch):
     step.assert_called_once()
 
 
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("fault", ["missing", "changed", "replaced_during_reopen"])
+def test_fleet_migration_rechecks_source_before_next_intent(
+    tmp_path, monkeypatch, guarded, fault
+):
+    import managed_fleet
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    first = state / "members/0.json"
+    second = state / "members/1.json"
+    control = state / "fleet.json"
+    reopened = []
+
+    def step(member, *, checkpoint_pin=None, verify_phase=None, **kwargs):
+        assert member.checkpoint == first, "opened next store with an invalid source"
+        if verify_phase is not None:
+            if fault == "replaced_during_reopen" and not reopened:
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(source.read_bytes())
+                replacement.replace(source)
+            reopened.append(verify_phase)
+            return member.progress()
+        stage = dict(rows=2, file_id="ab" * 16, staged_file_sha256="cd" * 32)
+        if first.exists():
+            return publish_member_receipt(
+                member,
+                checkpoint_pin,
+                **stage,
+                phase="complete",
+                active_dependencies_sha256="ef" * 32,
+            )
+        return publish_member_receipt(member, checkpoint_pin, **stage, phase="staged")
+
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    assert call()["pending"]
+    assert call()["cursor"] == 1
+    before = control.read_bytes(), first.read_bytes()
+    approval = tmp_path / "approved"
+    approval.write_text(json.dumps(call("--dry-run")))
+    flags = ["--expect-progress", str(approval)] if guarded else []
+    if fault == "missing":
+        source.unlink()
+        failure = pytest.raises(FileNotFoundError)
+    elif fault == "changed":
+        source.write_bytes(b"changed export")
+        failure = pytest.raises(ValueError, match="fleet migration source changed")
+    else:
+        failure = pytest.raises(ValueError, match="fleet authority changed")
+    with failure:
+        call(*flags)
+    assert reopened == (["complete"] if fault == "replaced_during_reopen" else [])
+    assert (control.read_bytes(), first.read_bytes()) == before
+    assert not second.exists()
+    # Without a native reservation we must still be able to stop between members.
+    assert call("--dry-run", "--cancel")["targets"][1]["progress"] is None
+    assert call("--cancel")["cancelled_member"] is False
+    assert not second.exists()
+
+
 @pytest.mark.parametrize("race", ["lost_reply", "member_started"])
 def test_fleet_stop_between_migrations(tmp_path, monkeypatch, race):
     import managed_fleet

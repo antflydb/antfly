@@ -577,19 +577,18 @@ def run(argv=None):
             and not args.cancel
             and (current is None or current["phase"] not in ("cancelling", "cancelled"))
         ):
-            # A preview must still validate the unprocessed suffix. Execution
-            # checks each source natively as it stages, avoiding a quadratic
-            # scan of large exports over the course of the rollout. Cancellation
-            # and its lost replies never consume any remaining plaintext.
+            # A preview validates the unprocessed suffix. Once running, pin
+            # just the export needed for this step before reopening the prefix.
+            # Writing a planned receipt for an unavailable export would block
+            # cancellation between members without a native copy to discard.
+            # Staged copies and cancellation never need the plaintext again.
             staged = current is not None and current["phase"] in {"staged", "complete"}
             retry = current is not None and current["phase"] == "planned"
-            if phase == "planned" or args.dry_run:
-                check_sources(
-                    members[cursor + int(staged) :],
-                    retry=members[cursor] if retry else None,
-                )
-            elif retry:
-                check_sources([members[cursor]], retry=members[cursor])
+            stop = None if phase == "planned" or args.dry_run else cursor + 1
+            check_sources(
+                members[cursor + int(staged) : stop],
+                retry=members[cursor] if retry else None,
+            )
         # Only a successful locked publication may advance the active pin.
         active = peers[cursor] if cursor < len(members) else None
 
