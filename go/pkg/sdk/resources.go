@@ -36,7 +36,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 
@@ -380,26 +379,16 @@ func (c *AntflyClient) ReplaceArtifactModel(ctx context.Context, tableName, arti
 	if err != nil {
 		return nil, fmt.Errorf("replacing artifact model: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusOK {
-		// The no-job response is an empty JSON object. Read through EOF
-		// to allow connection reuse, with a cap for unexpected responses.
-		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
-			return nil, fmt.Errorf("reading artifact replacement response: %w", err)
-		}
-		return nil, nil
-	}
-	if resp.StatusCode != http.StatusAccepted {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		defer func() { _ = resp.Body.Close() }()
 		return nil, fmt.Errorf("replacing artifact model: %w", readErrorResponse(resp))
 	}
-	var job DocumentArtifactReprocessJob
-	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
-		return nil, fmt.Errorf("parsing artifact reprocess job: %w", err)
+	// The shared parser consumes and closes the body, including on error.
+	reply, err := oapi.ParseReplaceArtifactModelResponse(resp)
+	if err != nil {
+		return nil, fmt.Errorf("parsing artifact replacement response: %w", err)
 	}
-	if job.JobId == 0 {
-		return nil, fmt.Errorf("artifact reprocess job is missing a valid ID")
-	}
-	return &job, nil
+	return reply.JSON202, nil
 }
 
 // StartDocumentArtifactReprocessJob starts a durable table-wide artifact reprocess job.

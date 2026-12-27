@@ -546,6 +546,9 @@ pub const AntflyClient = struct {
         errdefer response.deinit();
         if (response.data) |data| {
             if (data.value == .status_202 and data.value.status_202.job_id == 0) return error.InvalidApiResponse;
+        } else if (response.status_code >= 200 and response.status_code < 300) {
+            // Neither documented success may omit the decision payload.
+            return error.InvalidApiResponse;
         }
         return response;
     }

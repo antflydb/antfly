@@ -4,6 +4,8 @@ from urllib.parse import quote
 
 import httpx
 
+from ...._artifact_model import ARTIFACT_MODEL_MAX_RESPONSE_BYTES, artifact_model_reply
+from ...._bounded_transport import bounded_request, bounded_request_async
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.artifact_model_replacement import ArtifactModelReplacement
@@ -40,12 +42,16 @@ def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
 ) -> Any | DocumentArtifactReprocessJob | ReplaceArtifactModelResponse200 | None:
     if response.status_code == 200:
-        response_200 = ReplaceArtifactModelResponse200.from_dict(response.json())
+        response_200 = ReplaceArtifactModelResponse200.from_dict(
+            artifact_model_reply(response.status_code, response.json())
+        )
 
         return response_200
 
     if response.status_code == 202:
-        response_202 = DocumentArtifactReprocessJob.from_dict(response.json())
+        response_202 = DocumentArtifactReprocessJob.from_dict(
+            artifact_model_reply(response.status_code, response.json())
+        )
 
         return response_202
 
@@ -69,7 +75,7 @@ def _parse_response(
         response_503 = cast(Any, None)
         return response_503
 
-    if client.raise_on_unexpected_status:
+    if response.is_success or client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)
     else:
         return None
@@ -121,7 +127,10 @@ def sync_detailed(
         body=body,
     )
 
-    response = client.get_httpx_client().request(
+    response = bounded_request(
+        client.get_httpx_client(),
+        "Artifact replacement",
+        ARTIFACT_MODEL_MAX_RESPONSE_BYTES,
         **kwargs,
     )
 
@@ -200,7 +209,9 @@ async def asyncio_detailed(
         body=body,
     )
 
-    response = await client.get_async_httpx_client().request(**kwargs)
+    response = await bounded_request_async(
+        client.get_async_httpx_client(), "Artifact replacement", ARTIFACT_MODEL_MAX_RESPONSE_BYTES, **kwargs
+    )
 
     return _build_response(client=client, response=response)
 

@@ -19333,7 +19333,10 @@ paths:
       tags:
         - index_management
       operationId: replaceArtifactModel
-      x-antfly-client-request-policy: {max_retries: 0}
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        max_response_size: 1048576
       requestBody:
         required: true
         content:

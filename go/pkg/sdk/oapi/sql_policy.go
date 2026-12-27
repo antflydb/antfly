@@ -127,6 +127,10 @@ func executeBoundedNoReplayRequest(doer HttpRequestDoer, request *http.Request, 
 	if err != nil {
 		return nil, err
 	}
+	return boundNoReplayResponse(response, maximumResponse, protocol)
+}
+
+func boundNoReplayResponse(response *http.Response, maximumResponse int64, protocol string) (*http.Response, error) {
 	if response == nil || response.Body == nil {
 		return nil, fmt.Errorf("%s transport returned no response body", protocol)
 	}

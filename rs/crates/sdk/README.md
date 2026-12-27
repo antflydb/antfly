@@ -117,6 +117,14 @@ SDK future in the caller's original timeout/cancellation scope when it must
 cover both. This is a request/body concurrency bound, not a complete bound on
 caller payloads, decoded result memory or post-body CPU. Bounded admission uses the native reqwest response body. WebAssembly clients use the browser fetch transport.
 
+## Replacing an artifact model
+
+Use `replace_artifact_model` with the final server URL. HTTP 200 acknowledges
+the binding change. HTTP 202 returns the queued reprocess job. Reconcile an
+interrupted change against the artifact and job state before resubmitting.
+When supplying a custom HTTP client, disable automatic redirects and
+retries. Browser builds use the browser's redirect behavior.
+
 ## Used by
 
 [`antfly-postgres`](../postgres) depends on `antfly-sdk` for its generated types
