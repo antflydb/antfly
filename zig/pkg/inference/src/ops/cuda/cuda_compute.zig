@@ -34564,6 +34564,17 @@ fn gqaPagedAttentionInto(
     const bias_buffer = if (bias_tensor) |bt| bt.buffer else buffer_mod.DeviceBuffer{};
     const mask_device = if (attention.attn_or_mask) |mask| try uploadTempU8(self, mask) else buffer_mod.DeviceBuffer{};
     const mask_len = if (attention.attn_or_mask) |mask| mask.len else 0;
+    // The call's visible spans (an image's soft tokens on a sliding layer's
+    // prefill), laid out as `KernelModule.setPrefillVisibleSpans` keeps them.
+    const spans_device: buffer_mod.DeviceBuffer = if (attention.visible_spans) |spans| spans: {
+        if (spans.len == 0 or attention.query_sequence_len <= 1 or attention.sliding_window == 0) break :spans .{};
+        if (!kernels_mod.visibleSpansOrdered(spans)) return error.UnsupportedVisibleSpans;
+        const words = try self.allocator.alloc(u32, 1 + 2 * spans.len);
+        defer self.allocator.free(words);
+        words[0] = @intCast(spans.len);
+        for (spans, 0..) |span, i| words[1 + 2 * i ..][0..2].* = span;
+        break :spans try uploadTempU8(self, std.mem.sliceAsBytes(words));
+    } else .{};
     const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
     const query_end = try checkedAdd(query_position_offset, attention.query_sequence_len);
     const kv_end = try checkedAdd(attention.kv_position_offset, attention.kv_sequence_len);
@@ -34842,6 +34853,7 @@ fn gqaPagedAttentionInto(
         .value_format = layer.value_format,
         .physical_token_capacity = layer.capacity_tokens,
         .decode_scalars = decode_scalars,
+        .visible_spans = spans_device,
     };
     if (step_scalars) |bank| {
         prefill_or_decode.kv_seq_len = 1;

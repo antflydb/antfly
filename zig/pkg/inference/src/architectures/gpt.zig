@@ -1120,6 +1120,8 @@ pub const DecodeContext = struct {
     sliding_window: usize = 0,
     attn_or_mask: ?[]const u8 = null,
     frame_visibility_on_sliding_layers: bool = false,
+    /// Visible spans of a prompt's sliding-window prefill (`AttentionContext.visible_spans`).
+    visible_spans: ?[]const [2]u32 = null,
     kv_cache: ?KvCacheView = null,
     kv_manager: ?*runtime.kv.manager.KvManager = null,
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
@@ -13112,9 +13114,12 @@ fn setLayerAttentionWindow(attention: *ops.AttentionContext, config: Config, lay
     attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
     // Gemma 4 applies frame visibility on sliding layers. Global layers
     // retain the causal mask for every modality.
-    if (attention.sliding_window == 0) if (decode_context) |context| {
-        if (context.frame_visibility_on_sliding_layers) attention.attn_or_mask = null;
-    };
+    if (attention.sliding_window == 0) {
+        attention.visible_spans = null;
+        if (decode_context) |context| {
+            if (context.frame_visibility_on_sliding_layers) attention.attn_or_mask = null;
+        }
+    }
 }
 
 test "Gemma 4 frame visibility is omitted only on global layers" {
@@ -13132,6 +13137,20 @@ test "Gemma 4 frame visibility is omitted only on global layers" {
     setLayerAttentionWindow(&sliding, cfg, 0, &decode);
     try std.testing.expectEqual(@as(usize, 1024), sliding.sliding_window);
     try std.testing.expectEqualSlices(u8, &mask, sliding.attn_or_mask.?);
+}
+
+test "Gemma 4 visible spans travel to sliding layers' attention calls only" {
+    const cfg = Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024, .sliding_window_pattern = 2 };
+    const spans = [_][2]u32{ .{ 3, 9 }, .{ 12, 20 } };
+    const decode = DecodeContext{ .total_sequence_len = 24, .query_sequence_len = 24, .kv_sequence_len = 24, .visible_spans = &spans };
+    var sliding = attentionContext(24, &decode);
+    setLayerAttentionWindow(&sliding, cfg, 0, &decode);
+    try std.testing.expectEqual(@as(usize, 1024), sliding.sliding_window);
+    try std.testing.expectEqualSlices([2]u32, &spans, sliding.visible_spans.?);
+    var global = attentionContext(24, &decode);
+    setLayerAttentionWindow(&global, cfg, 1, &decode);
+    try std.testing.expectEqual(@as(usize, 0), global.sliding_window);
+    try std.testing.expect(global.visible_spans == null);
 }
 
 fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.AttentionContext {
@@ -13158,6 +13177,7 @@ fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.A
         .decoder_runtime_resident_kv_position_offset = dc.decoder_runtime_resident_kv_position_offset,
         .sliding_window = dc.sliding_window,
         .attn_or_mask = dc.attn_or_mask,
+        .visible_spans = dc.visible_spans,
         .kv_manager = dc.kv_manager,
         .kv_storage = dc.kv_storage,
         .kv_batch = dc.kv_batch,

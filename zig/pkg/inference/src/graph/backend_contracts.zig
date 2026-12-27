@@ -1377,6 +1377,11 @@ pub const AttentionContext = struct {
     /// Used by Gemma 3 multimodal prefill to give image soft tokens
     /// bidirectional attention within the same image block.
     attn_or_mask: ?[]const u8 = null,
+    /// Ordered, disjoint `[first, end)` prompt positions whose rows see each
+    /// other on a sliding-window layer's prefill (an image's soft tokens):
+    /// a causal row inside a span also sees the span's later keys. Carried
+    /// with the attention call, so a plan holds it; null on global layers.
+    visible_spans: ?[]const [2]u32 = null,
     kv_cache: ?KvCacheView = null,
     kv_manager: ?*runtime.kv.manager.KvManager = null,
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,

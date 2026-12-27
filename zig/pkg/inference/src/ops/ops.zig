@@ -161,6 +161,9 @@ pub const BackendTraits = struct {
     frames_are_recordings: bool = false,
     /// One sequence decodes faster as planned steps over its paged KV than
     /// through the backend's own decode loop.
+    /// Paged attention takes visible spans with each call
+    /// (`AttentionContext.visible_spans`).
+    attention_visible_spans: bool = false,
     planned_decode: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
@@ -179,7 +182,7 @@ pub const BackendTraits = struct {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
             .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true },
-            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
+            .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
             else => .{},

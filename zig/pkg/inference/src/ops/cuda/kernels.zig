@@ -1239,6 +1239,9 @@ pub const GqaAttentionRequest = struct {
     /// Chunk partials of the shared decode attention (`sharedDecodeScratchBytes`);
     /// empty keeps the wide kernel.
     shared_scratch: buffer_mod.DeviceBuffer = .{},
+    /// This call's visible spans (a count, then `[first, end)` pairs), as
+    /// `setPrefillVisibleSpans` lays them out; empty takes the module's.
+    visible_spans: buffer_mod.DeviceBuffer = .{},
 
     inline fn wire(self: *const @This(), comptime omit_mask: bool) driver_mod.Error!Wire {
         const Args = Wire;
@@ -11702,7 +11705,7 @@ pub const KernelModule = struct {
             .causal = true,
             .query_offset = r.query_position_offset,
             .window = r.sliding_window,
-            .spans = if (self.prefill_visible_spans.ptr != 0 and r.sliding_window != 0) self.prefill_visible_spans else null,
+            .spans = if (r.sliding_window == 0) null else if (r.visible_spans.ptr != 0) r.visible_spans else if (self.prefill_visible_spans.ptr != 0) self.prefill_visible_spans else null,
         });
     }
 
@@ -11736,7 +11739,7 @@ pub const KernelModule = struct {
         // Visible spans change which keys a sliding-window prefill row sees;
         // only the grouped flash kernels read them, so such a chunk takes
         // them at any length or fails, never a kernel that would ignore them.
-        const spans_apply = self.prefill_visible_spans.ptr != 0 and r.q_seq_len > 1 and r.sliding_window != 0;
+        const spans_apply = (self.prefill_visible_spans.ptr != 0 or r.visible_spans.ptr != 0) and r.q_seq_len > 1 and r.sliding_window != 0;
         if (spans_apply) {
             if (!groupedFlashPrefillLayout(r) or !try self.launchGroupedFlashPrefill(ctx, r)) return error.UnsupportedVisibleSpans;
             self.prefill_visible_span_launches += 1;

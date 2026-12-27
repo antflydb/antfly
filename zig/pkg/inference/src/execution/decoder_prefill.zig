@@ -1662,6 +1662,9 @@ pub const Runtime = struct {
             } else if (self.usesCompiledEmbeddings(request.route)) {
                 // The whole-model runtime takes the spans with each chunk.
                 debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
+            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.traits().attention_visible_spans) {
+                // Each chunk's attention calls carry them (`DecodeContext.visible_spans`).
+                debugGenerationStage("prefill visible spans with each attention call count={d}", .{spans.len});
             } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
                 spans_on_backend = true;
                 debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
@@ -1705,6 +1708,7 @@ pub const Runtime = struct {
         try self.forward.context.bindDecoderCleanup(&decode);
         decode.attn_or_mask = request.attention_mask;
         decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
+        if (!spans_on_backend and cb.traits().attention_visible_spans) decode.visible_spans = request.visible_spans;
         decode.mrope_positions = request.positions;
         decode.qwen3vl_visual_mask = request.visual_mask;
         decode.qwen3vl_deepstack_embeddings = request.deepstack_embeddings;
@@ -1776,6 +1780,7 @@ pub const Runtime = struct {
                 }
             }
             decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
+            if (cb.traits().attention_visible_spans) decode.visible_spans = request.visible_spans;
 
             try self.forward.context.bindDecoderCleanup(&decode);
             if (chunk.final) {
