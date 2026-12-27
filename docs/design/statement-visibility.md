@@ -874,6 +874,14 @@ visit charges its last stage. A mounted owner may combine admission
 and validation with its append. Compare deltas across distinct metric
 generations and report attempts per committed replacement.
 
+The maintenance dispatch has its own trace span. Compare the
+`statement_close_queue` histogram with `statement_close` execution.
+Worker CPU starts at dispatch entry and the slow-operation threshold
+includes queue time. Keep consensus apply and projection queues separate.
+Count visits that raise their target with
+`antfly_statement_close_raised_targets_total`. A raised target can still
+be rejected or already covered. Only accepted proposals count as writes.
+
 The progress barrier borrows the registration of each dirty worker
 until its callback returns. Concurrent waiters share the publication
 and retain independent deadlines. Recheck the roster after releasing

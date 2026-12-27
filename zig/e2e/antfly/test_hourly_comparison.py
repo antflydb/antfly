@@ -1364,7 +1364,7 @@ antfly_statement_close_deferred_timeout_total
 antfly_statement_close_ns_total antfly_statement_close_admission_ns_total
 antfly_statement_close_capture_ns_total antfly_statement_close_catalog_ns_total
 antfly_statement_close_projection_loads_total antfly_statement_close_projection_ns_total
-antfly_statement_close_slice_reuses_total
+antfly_statement_close_slice_reuses_total antfly_statement_close_raised_targets_total
 antfly_statement_close_observe_ns_total antfly_statement_close_validate_ns_total
 antfly_statement_close_append_ns_total antfly_statement_close_release_ns_total
 antfly_statement_peer_barriers_total antfly_statement_peer_barrier_ns_total
@@ -1380,6 +1380,29 @@ CAPTURE_CONFLICT = re.compile(
     r"owner_(?:registry|transition|cold_slot|unavailable)|pin_(?:native|prefix)"
     r')"\} (\d+)'
 )
+
+
+def test_native_close_queue_is_separate_from_consensus(monkeypatch):
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(
+        raise_for_status=lambda: None,
+        headers={},
+        text=(
+            'antfly_operation_duration_seconds_sum{operation="statement_close_queue"} 0.031\n'
+            'antfly_operation_duration_seconds_sum{operation="statement_close"} 0.005\n'
+            'antfly_operation_duration_seconds_sum{operation="consensus_queue"} 0.007\n'
+            'antfly_operation_duration_seconds_sum{operation="unknown"} 1.0\n'
+            "antfly_statement_close_raised_targets_total 7\n"
+        ),
+    )
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    assert debt_sample(SimpleNamespace(health_url="http://localhost")) == {
+        "statement_close_queue_sum": 0.031,
+        "statement_close_sum": 0.005,
+        "consensus_queue_sum": 0.007,
+        "antfly_statement_close_raised_targets_total": 7,
+    }
 
 
 def test_native_capture_conflicts_keep_only_bounded_states(monkeypatch):
@@ -1437,7 +1460,7 @@ def debt_sample(server):
             values["capture_" + match[1] + "_total"] = int(match[2])
             continue
         match = re.fullmatch(
-            r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|flush|compaction|recovery|replay)"\} ([0-9]+(?:\.[0-9]+)?)',
+            r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|statement_close|statement_close_queue|flush|compaction|recovery|replay)"\} ([0-9]+(?:\.[0-9]+)?)',
             line,
         )
         if match:

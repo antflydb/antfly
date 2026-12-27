@@ -494,7 +494,11 @@ pub const Span = struct {
         if (execution) |stats| {
             if (stats.aggregation_route) |route| metrics.recordRoute(route);
         }
-        if (self.queued_ns) |queued| metrics.record(.consensus_queue, queued, false);
+        if (self.queued_ns) |queued| metrics.record(switch (self.op) {
+            .consensus_apply, .consensus_projection => .consensus_queue,
+            .statement_close => .statement_close_queue,
+            else => .scheduler_wait,
+        }, queued, false);
         const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed +| (self.queued_ns orelse 0);
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
 
@@ -506,7 +510,8 @@ pub const Span = struct {
                 .scheduler_wait => .scheduler_wait,
                 .consensus_apply => .consensus_apply,
                 .consensus_projection => .consensus_projection,
-                .consensus_queue => .scheduler_wait,
+                .consensus_queue, .statement_close_queue => .scheduler_wait,
+                .statement_close => .statement_close,
                 .retained_rpc => .retained_rpc,
                 .retained_rpc_client => .retained_rpc_client,
                 .shard_execution => .shard_execution,

@@ -4133,7 +4133,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_inference_cache_budget_rejected_reservations_total", "counter", "Shared inference cache reservations rejected by the hard limit", api_request_stats.inference_cache_budget.rejected_reservations);
         try self.data_server.statement_stats.write(writer);
         try health_metrics.appendPromMetric(writer, "antfly_statement_close_pending_slots", "gauge", "Coalesced dirty hash slots pending the next statement frontier sweep", self.data_server.statement_closes.pendingSlots());
-        try health_metrics.appendPromMetric(writer, "antfly_statement_close_active", "gauge", "Whether a statement frontier sweep worker is active", if (self.data_server.statement_sweeping.load(.acquire)) 1 else 0);
+        try health_metrics.appendPromMetric(writer, "antfly_statement_close_active", "gauge", "Whether a statement frontier sweep worker is active", if (self.data_server.statement_close_submitted_ns.load(.acquire) != 0) 1 else 0);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_tables", "gauge", "Tables currently represented in the cached local runtime-status snapshot", runtime_summary.table_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_groups", "gauge", "Local provisioned groups represented in the cached local runtime-status snapshot", runtime_summary.group_count);
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_indexes", "gauge", "Indexes represented in the cached local runtime-status snapshot", runtime_summary.index_count);
@@ -10476,6 +10476,7 @@ const StatementStats = struct {
         close_projection_loads,
         close_projection_ns,
         close_slice_reuses,
+        close_raised_targets,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -10598,7 +10599,9 @@ pub const DataServer = struct {
     statement_activation_after: antfly.metadata_service.MetadataHttpService.ActivationCursor = .{},
     statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
-    statement_sweeping: std.atomic.Value(bool) = .init(false),
+    // Nonzero from a successful claim through terminal cleanup. A competing
+    // scheduler must never overwrite the active job's enqueue timestamp.
+    statement_close_submitted_ns: std.atomic.Value(u64) = .init(0),
     timeline_recovery_slots: @import("statement_recovery.zig").HintAdmission = .{},
     // Owned by the sole sweep worker across bounded dispatches.
     statement_stats: StatementStats = .{},
@@ -12203,14 +12206,16 @@ pub const DataServer = struct {
         if (!statementProtocolReady()) return;
         const runtime = self.backend_runtime orelse return;
         if ((self.data_raft == null and self.quepaxa_shards == null) or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
-        if (!self.statement_closes.due(self.dataRaftMonotonicNs()) or self.statement_sweeping.swap(true, .acq_rel)) return;
-        errdefer self.statement_sweeping.store(false, .release);
+        if (!self.statement_closes.due(self.dataRaftMonotonicNs())) return;
+        const submitted = @max(1, platform_time.monotonicNs());
+        if (self.statement_close_submitted_ns.cmpxchgStrong(0, submitted, .acq_rel, .acquire) != null) return;
+        errdefer self.statement_close_submitted_ns.store(0, .release);
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = self, .operation = "runStatementClose", .run = runStatementClose, .deinit = finishStatementClose });
     }
 
     fn finishStatementClose(ptr: *anyopaque) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        self.statement_sweeping.store(false, .release);
+        self.statement_close_submitted_ns.store(0, .release);
         // A commit can arrive while the sole worker is claimed. Recheck
         // after releasing it, including when yielding a bounded slice.
         if (self.statement_closes.control) |control| {
@@ -12221,6 +12226,19 @@ pub const DataServer = struct {
     fn runStatementClose(ptr: *anyopaque) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return;
+        // One span per dispatch, outside the shard admission and consensus
+        // locks. Worker CPU and service time exclude time awaiting a lane.
+        var span = @import("antfly_local_sources").api_query_contract.operation_trace.Span.begin(.statement_close);
+        const submitted = self.statement_close_submitted_ns.load(.acquire);
+        if (submitted != 0) span.queued_ns = span.start_ns -| submitted;
+        defer span.finish(null);
+        self.advanceStatementCloses() catch |failure| {
+            span.failure = failure;
+            return failure;
+        };
+    }
+
+    fn advanceStatementCloses(self: *DataServer) !void {
         const catalog = self.write_source.catalog;
         const budget = catalog.budget(null);
         // Dispatch cadence limits how many ranges we start. An admitted
@@ -12292,6 +12310,7 @@ pub const DataServer = struct {
             // Retry accounting stays on the detached goal so it cannot
             // suppress the following pass for already visited ranges.
             const pending_visit = self.statement_closes.pendingVisit(table.name, self.dataRaftRealtimeNs());
+            if (pending_visit != null) self.statement_stats.add(.close_raised_targets, 1);
             for (0..Schedule.visit_attempts) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 const route = self.statementCloseRoute(visit.range.group_id);

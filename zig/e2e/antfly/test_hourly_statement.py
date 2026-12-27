@@ -1392,6 +1392,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
             "retained_rpc_client",
             "consensus_apply",
             "consensus_projection",
+            "statement_close",
             "flush",
             "compaction",
             "transaction_commit",
@@ -1566,7 +1567,12 @@ def test_queued_worker_dominates_shorter_inclusive_operation():
         json.dumps(dict(base, **delayed)),
         json.dumps(dict(base, wall_ns=80, inclusive_wall_ns=85, apply_index=9)),
     ]
-    assert slow_operation_summary(rows) == {"consensus_apply": delayed}
+    close = {"wall_ns": 3, "queued_ns": 78, "inclusive_wall_ns": 81}
+    rows.append(json.dumps(dict(base, operation="statement_close", **close)))
+    assert slow_operation_summary(rows) == {
+        "consensus_apply": delayed,
+        "statement_close": close,
+    }
 
 
 def check_operation_logs(path, table_name, shards):

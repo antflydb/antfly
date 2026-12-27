@@ -54,6 +54,7 @@ pub const Operation = enum {
     merge,
     consensus_projection,
     transaction_commit,
+    statement_close,
 };
 
 pub const Outcome = enum { ok, cancelled, timeout, unavailable, failed };
