@@ -627,17 +627,22 @@ func TestInventoryRetainedNativeLayer(t *testing.T) {
 	for _, test := range []struct {
 		method               string
 		runs, hidden, direct int
-		want                 string
+		warning, want        string
 	}{
-		{"pdf_text", 2, 1, 0, "needs_review"},
-		{"pdf_text", 363, 362, 5, "needs_review"},
-		{"pdf_text", 3, 1, 0, "accepted"},
-		{"pdf_text", 3, 2, 50, "accepted"},
-		{"ocr_text", 2, 1, 0, "accepted"},
+		{"pdf_text", 2, 1, 0, "", "needs_review"},
+		{"pdf_text", 363, 362, 5, "", "needs_review"},
+		{"pdf_text", 3, 1, 0, "", "accepted"},
+		{"pdf_text", 3, 2, 50, "", "accepted"},
+		{"ocr_text", 2, 1, 0, "", "accepted"},
+		{"ocr_text", 2, 1, 0, "ocr_selected_low_quality; ocr_numeric_table_hybrid; region_calls=1", "needs_review"},
+		{"ocr_text", 2, 1, 0, "ocr_numeric_rows_unverified", "needs_review"},
+		{"ocr_text", 2, 1, 0, "prior_ocr_numeric_table_hybrid", "accepted"},
+		{"ocr_text", 3, 1, 0, "ocr_numeric_table_hybrid", "accepted"},
 	} {
 		quality := map[string]any{"version": float64(1), "status": "accepted"}
 		prov := map[string]any{
-			"quality": quality, "method": test.method, "ocr_attempted": true, "ocr_used": test.method == "ocr_text",
+			"extraction_warning": test.warning,
+			"quality":            quality, "method": test.method, "ocr_attempted": true, "ocr_used": test.method == "ocr_text",
 			"tasks": map[string]any{"ocr": "completed"}, "extraction_status": "completed_embedded_preferred",
 			"native_text_diagnostics": map[string]any{
 				"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true,

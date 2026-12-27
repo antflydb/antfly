@@ -787,15 +787,18 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 	}
 	defer checkInventoryReading(src)
 	quality := object(prov["quality"])
-	if (native != nil || prov["ocr_trigger_reasons"] == "unverified_text_layer") && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" {
+	warning, _ := prov["extraction_warning"].(string)
+	numeric := prov["method"] == "ocr_text" && native != nil && hasNumericLayerWarning(warning)
+	embedded := prov["method"] == "pdf_text" && (native != nil || prov["ocr_trigger_reasons"] == "unverified_text_layer")
+	if (numeric || embedded) && quality["version"] == float64(1) && (quality["status"] == "accepted" || quality["status"] == "recovered") {
 		raw, err := json.Marshal(native)
 		var layer nativeLayer
 		if err != nil || json.Unmarshal(raw, &layer) != nil {
 			return errors.New("invalid native layer diagnostics")
 		}
-		if layer.unverified() || prov["ocr_trigger_reasons"] == "unverified_text_layer" {
+		if layer.unverified() || (embedded && prov["ocr_trigger_reasons"] == "unverified_text_layer") {
 			tasks := object(prov["tasks"])
-			if layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
+			if embedded && layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
 				prov["extraction_status"] == "completed_embedded_preferred" && prov["ocr_trigger_reasons"] == "unverified_text_layer" {
 				text, _ := src["text"].(string)
 				var evidence struct {

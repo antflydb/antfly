@@ -407,13 +407,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					// An attempted read can still publish the original PDF text.
 					// Recheck earlier receipts even when the OCR task completed.
-					if reason == "" && expectedPDF != "" && p.Method == "ocr_text" && p.Native.unverified() {
-						for token := range strings.SplitSeq(p.Warning, ";") {
-							switch strings.TrimSpace(token) {
-							case "ocr_numeric_table_hybrid", "ocr_numeric_rows_unverified":
-								reason = "unverified_text_layer"
-							}
-						}
+					if reason == "" && expectedPDF != "" && p.Method == "ocr_text" && p.Native.unverified() && hasNumericLayerWarning(p.Warning) {
+						reason = "unverified_text_layer"
 					}
 					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && (p.Native.unverified() || p.Trigger == "unverified_text_layer") &&
 						!(p.Native.unverified() && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
@@ -593,6 +588,18 @@ type nativeLayer struct {
 func (l *nativeLayer) unverified() bool {
 	return l != nil && l.Policy == "page" && l.HasVisual && l.Coverage == "partial" &&
 		l.Invisible != 0 && l.Invisible >= l.Runs/2+l.Runs%2 && l.Glyphs.Fallback > l.Glyphs.Direct
+}
+
+// Both a legacy numeric merge and an explicitly suppressed merge leave
+// the scan's native rows unverified. Discovery and qualification must agree.
+func hasNumericLayerWarning(warning string) bool {
+	for token := range strings.SplitSeq(warning, ";") {
+		switch strings.TrimSpace(token) {
+		case "ocr_numeric_table_hybrid", "ocr_numeric_rows_unverified":
+			return true
+		}
+	}
+	return false
 }
 
 func needsScanProof(method, quality, trigger string) bool {
