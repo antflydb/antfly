@@ -258,13 +258,22 @@ def _recover_mixed_indexes(cluster, session, provider):
     check((1, 2))
     assert provider.stats() == cut
 
-    def audit():
+    def scan():
         for member in cluster.data_node_ids:
             assert_voter_no_cleartext(cluster.root, member, markers)
         for name, receipt in receipts.items():
             assert (
                 file_sha256(replica / name / "directory.key").hex() == receipt["sha256"]
             )
+        identity = (replica / "root_identity.checkpoint").read_bytes()
+        _, owner = backups._table_directory_stores(
+            replica, group, identity, cluster.backend
+        )[0]
+        return backups.verify_dense_postings(
+            cluster.cli_binary, primary, owner, successor, "generated"
+        )
+
+    def audit():
         copies = json.loads(inspect("--inventory-profile", "rotated"))["copies"]
         assert any(
             row["format"] == "directory_index_control"
@@ -292,8 +301,74 @@ def _recover_mixed_indexes(cluster, session, provider):
             copies, {row["ref"]: row for row in report["copies"]}
         )
 
-    cluster.restart_cold_majority(
-        metadata=False, voters=(0, 1, 2), inspect_stopped=audit
-    )
-    check((0, 1, 2))
+    def check_reopened(voters):
+        check(voters)
+        assert provider.stats() == cut
+
+    _recover_and_audit(cluster, scan, audit, check_reopened)
     return cut
+
+
+def _recover_and_audit(cluster, scan, audit, check_reopened):
+    # Catch-up can append coverage after writer replay publishes CURRENT.
+    # Only a successful physical scan may request another writer recovery.
+    # A frame scan alone can never approve the stopped inventory.
+    voters = (0, 1, 2)
+    verified = False
+
+    def stopped():
+        nonlocal verified
+        pending = scan()
+        if pending:
+            assert remaining, f"vector WAL still needs writer recovery: {pending}"
+            return
+        assert pending == set()
+        audit()
+        verified = True
+
+    for remaining in range(3, -1, -1):
+        cluster.restart_cold_majority(
+            metadata=False, voters=voters, inspect_stopped=stopped
+        )
+        check_reopened(voters)
+        if verified:
+            return
+    raise AssertionError("stopped inventory was never verified")
+
+
+@pytest.mark.parametrize("case", ["settled", "replay", "persistent", "scan", "audit"])
+def test_mixed_rejoin_writer_recovery_gate(case):
+    from unittest.mock import Mock
+
+    cluster = Mock()
+    cluster.restart_cold_majority.side_effect = (
+        lambda *, metadata, voters, inspect_stopped: inspect_stopped()
+    )
+    pending = {Path("wal-1.afps")}
+    scan = Mock(return_value=set())
+    audit = Mock()
+    check = Mock()
+    if case == "replay":
+        scan.side_effect = [pending, pending, set()]
+    elif case == "persistent":
+        scan.return_value = pending
+    elif case == "scan":
+        scan.side_effect = ValueError("invalid frame")
+    elif case == "audit":
+        audit.side_effect = ValueError("invalid inventory")
+
+    if case == "persistent":
+        with pytest.raises(AssertionError, match="still needs writer recovery"):
+            _recover_and_audit(cluster, scan, audit, check)
+        assert scan.call_count == 4 and check.call_count == 3
+        audit.assert_not_called()
+    elif case in ("scan", "audit"):
+        with pytest.raises(ValueError, match="invalid"):
+            _recover_and_audit(cluster, scan, audit, check)
+        scan.assert_called_once()
+        assert audit.call_count == int(case == "audit")
+        check.assert_not_called()
+    else:
+        _recover_and_audit(cluster, scan, audit, check)
+        assert scan.call_count == check.call_count == (3 if case == "replay" else 1)
+        audit.assert_called_once()
