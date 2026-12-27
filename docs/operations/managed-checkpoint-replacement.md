@@ -133,8 +133,12 @@ request = {"step": {"ref": binding["ref"], "action": {"status": {}}}}
 3. Wait for `status.replicated_phase` to report `joint` and later `exit`
    on the current leader. A missing phase grants no permission to propose.
    At each phase, call `advance` once per successor acknowledgment, then
-   once to propose the configuration change. Wait
-   for the committed position after each proposal. Confirm `exited` and
+   once to propose the configuration change. If replication falls behind
+   before proposal admission, the owner can return `advance.waiting`.
+   This confirms that the call submitted no proposal. Recheck the phase,
+   leader, term and applied position against that reply before repeating
+   the proposal step. A missing reply provides no such confirmation.
+   Wait for the committed position after each proposal. Confirm `exited` and
    agreement among the new voters before converting files.
 4. Use `convert` on the donor. Relay the resulting `sealed` pair to the
    other successors. Give every successor's `install` the same converted

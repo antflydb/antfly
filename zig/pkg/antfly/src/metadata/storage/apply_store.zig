@@ -5850,6 +5850,7 @@ test "store root PQ migration pins authority across released FK archive repair a
                 const observed = try std.json.parseFromSliceLeaky(Response, a, status, .{});
                 try observed.validate(released);
                 try std.testing.expectEqual(.already_acked, observed.disposition);
+                try std.testing.expectError(error.InvalidInitialFkRetirementSignature, target.storeRootControlJson(a, group, .{ .preflight_ack = released }));
             } else {
                 try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, target.storeRootControlJson(a, group, .{ .preflight_ack = released }));
             }
@@ -5885,6 +5886,7 @@ test "store root PQ migration pins authority across released FK archive repair a
         var cold = try ApplyStore.init(alloc, .{ .root_dir = destination });
         defer cold.deinit();
         try upgrade.identity.requireEnrolled(a, try cold.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity }));
+        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, cold.storeRootControlJson(a, group, .{ .preflight_ack = released }));
         for ([_]Ack{ released, hybrid }) |request| {
             const bytes = try cold.storeRootControlJson(a, group, .{ .ack_status = request });
             const status = try std.json.parseFromSliceLeaky(Response, a, bytes, .{});
@@ -10232,7 +10234,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 103, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 103, .entries_bytes = entries });
-            try clone.validateRelationalIndexSourceCompletion(group, bytes);
+            try std.testing.expect(!(try clone.validateRelationalIndexSourceCompletion(group, bytes)).submit);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(reply);
             var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
@@ -11473,7 +11475,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 101, .entry_type = .normal, .data = encoded }});
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 101, .entries_bytes = entries });
-            try clone.validateRelationalIndexSourceAcceptance(group, bytes);
+            try std.testing.expect(!(try clone.validateRelationalIndexSourceAcceptance(group, bytes)).submit);
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, query);
             defer alloc.free(reply);
             var status = try std.json.parseFromSlice(index_delivery.Status, alloc, reply, .{});
@@ -15743,7 +15745,9 @@ test "relational index publication native reporter retirement bounds every commi
         const record = read_record: {
             var read = try store.store.beginReadTxn();
             defer read.abort();
-            break :read_record try ApplyStore.decodeNativeRestart(scratch, try read.get(try standalone_native_owner.restartKey(&key_buf, group, 3)));
+            const raw = try read.get(try standalone_native_owner.restartKey(&key_buf, group, 3));
+            try std.testing.expectEqualDeep(ApplyStore.nativeRestartDigest(raw), progress.digest);
+            break :read_record try ApplyStore.decodeNativeRestart(scratch, raw);
         };
         if (!snapshotted and record.phase == .active and record.page == 1) {
             const bytes = snapshot: {
@@ -21617,6 +21621,7 @@ pub const DirectoryKeyringOptions = struct {
 pub const ApplyStoreConfig = struct {
     /// Borrowed durable system keyspace; must outlive this authority.
     borrowed_store: ?*@import("antfly_local_sources").storage_backend_erased.Store = null,
+    require_protected_borrowed_store: bool = false,
     directory_keyring: ?DirectoryKeyringOptions = null,
     root_dir: []const u8,
     map_size: usize = 16 * 1024 * 1024,
@@ -22040,6 +22045,209 @@ test "standalone metadata migration and listeners are failure atomic" {
     try store.migrateStandaloneRestoreJobs(&.{.{ .key = @constCast(other), .value = @constCast("new") }});
     try std.testing.expectEqual(@as(usize, 2), observer.calls);
     try std.testing.expect(!observer.saw_uncommitted);
+}
+
+test "metadata HA proof policy keeps protected checkpoints on protected projections" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    const key = "\x00\x00__metadata__:private_fixture";
+    const value = "retained authority";
+    const checkpoint = try std.fs.path.join(scratch, &.{ root, "legacy.bin" });
+    const artifact = legacy: {
+        var original = try ApplyStore.init(a, .{ .root_dir = try std.fs.path.join(scratch, &.{ root, "legacy" }) });
+        defer original.deinit();
+        try original.store.put(key, value);
+        break :legacy try original.exportHotStandbyCheckpoint(io, checkpoint);
+    };
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "receiver.json", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var source = try ApplyStore.init(a, .{
+        .root_dir = try std.fs.path.join(scratch, &.{ root, "source" }),
+        .directory_keyring = .{
+            .owner = "test/source",
+            .keyring_path = try tmp.dir.realPathFileAlloc(io, "source.json", scratch),
+            .create_if_missing = true,
+        },
+    });
+    defer source.deinit();
+    try source.importHotStandbyCheckpoint(io, checkpoint, artifact.size_bytes);
+
+    const raw = try std.fs.path.join(scratch, &.{ root, "export.bin" });
+    try t.expectError(error.ManagedApplySnapshotProtectionRequired, source.exportHotStandbyCheckpoint(io, raw));
+    try t.expectError(error.ManagedApplySnapshotProtectionRequired, source.captureHotStandbyCatalogCheckpoint(scratch, io, group_ids.main_metadata_group_id, raw));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "export.bin", .{}));
+    {
+        var unprotected = try ApplyStore.init(a, .{ .root_dir = try std.fs.path.join(scratch, &.{ root, "unprotected" }) });
+        defer unprotected.deinit();
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, unprotected.copyHotStandbyCheckpoint(io, &source));
+        // A borrowed catalog has no ApplyStore keyring of its own.
+        var runtime = try source.backend.?.backend.runtimeStore(a, .{ .name = "metadata-apply" });
+        defer runtime.deinit();
+        var borrowed = try ApplyStore.init(a, .{ .root_dir = source.root_dir, .borrowed_store = &runtime });
+        defer borrowed.deinit();
+        try t.expect(borrowed.keyring_mount == null);
+        try t.expectEqual(.protected, borrowed.store.runtime_store.artifact_protection);
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, borrowed.exportHotStandbyCheckpoint(io, raw));
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, unprotected.copyHotStandbyCheckpoint(io, &borrowed));
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, "export.bin", .{}));
+        try t.expectError(error.NotFound, unprotected.store.get(scratch, key));
+    }
+
+    var cfg: ApplyStoreConfig = .{
+        .root_dir = try std.fs.path.join(scratch, &.{ root, "receiver" }),
+        .directory_keyring = .{
+            .owner = "test/receiver",
+            .keyring_path = try tmp.dir.realPathFileAlloc(io, "receiver.json", scratch),
+            .create_if_missing = true,
+        },
+    };
+    {
+        var receiver = try ApplyStore.init(a, cfg);
+        defer receiver.deinit();
+        try receiver.copyHotStandbyCheckpoint(io, &source);
+    }
+    cfg.directory_keyring.?.create_if_missing = false;
+    var reopened = try ApplyStore.init(a, cfg);
+    defer reopened.deinit();
+    try t.expectEqualStrings(value, try reopened.store.get(scratch, key));
+}
+
+test "metadata HA proof policy keeps protected checkpoints private across directory and borrowed Lite seeds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const local = @import("antfly_local_sources");
+    const codec = @import("../../storage/hot_standby/metadata_checkpoint.zig");
+    const generation = "seed-42";
+    const marker = "authority retained across a standby seed";
+    const key = "\x00\x00__metadata__:private_fixture";
+    const large_key = "\x00\x00__metadata__:private_large";
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mount.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "seed.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const mount_path = try tmp.dir.realPathFileAlloc(io, "mount.json", scratch);
+    const seed_path = try tmp.dir.realPathFileAlloc(io, "seed.json", scratch);
+    const seed = try std.fs.path.join(scratch, &.{ root, "standalone-metadata.afe" });
+    const large = try scratch.alloc(u8, 320 * 1024 + 11);
+    @memset(large, 'S');
+    const artifact = capture: {
+        var source = try ApplyStore.init(a, .{
+            .root_dir = try std.fs.path.join(scratch, &.{ root, "source" }),
+            .directory_keyring = .{ .owner = "test/source", .keyring_path = mount_path, .create_if_missing = true },
+        });
+        defer source.deinit();
+        try t.expectError(error.InvalidSeedGeneration, source.exportProtectedHotStandbyCheckpoint(io, seed, "../seed", seed_path));
+        try t.expectError(error.InvalidConfiguration, source.exportProtectedHotStandbyCheckpoint(io, seed, generation, ""));
+        try t.expectError(error.FileNotFound, tmp.dir.access(io, "standalone-metadata.afe", .{}));
+        const empty = try std.fs.path.join(scratch, &.{ root, "empty.afe" });
+        const first = try source.exportProtectedHotStandbyCheckpoint(io, empty, generation, seed_path);
+        const evidence = try codec.verify(scratch, io, empty, generation, seed_path, first.size_bytes);
+        const empty_report = try std.json.parseFromSliceLeaky(std.json.Value, scratch, evidence, .{});
+        try t.expectEqual(@as(i64, 0), empty_report.object.get("payload_bytes").?.integer);
+        try source.replaceStandaloneCatalog(group_ids.main_metadata_group_id, 0, &.{}, &.{}, "{}");
+        try source.store.put(key, marker);
+        try source.store.put(large_key, large);
+        const captured = try source.captureProtectedHotStandbyCatalogCheckpoint(a, io, group_ids.main_metadata_group_id, seed, generation, seed_path);
+        defer captured.deinit(a);
+        const catalog = try std.json.parseFromSliceLeaky(std.json.Value, scratch, captured.catalog_json, .{});
+        const reference = catalog.object.get("native_checkpoint").?.object;
+        try t.expectEqual(@as(i64, @intCast(captured.checkpoint.size_bytes)), reference.get("size_bytes").?.integer);
+        break :capture captured.checkpoint;
+    };
+    const encoded = try tmp.dir.readFileAlloc(io, "standalone-metadata.afe", scratch, .limited(2 * 1024 * 1024));
+    try t.expect(std.mem.startsWith(u8, encoded, local.storage_encrypted_backup.magic));
+    try t.expect(std.mem.indexOf(u8, encoded, marker) == null);
+    try t.expect(std.mem.indexOf(u8, encoded, key) == null);
+    try t.expectEqual(@as(u64, encoded.len), artifact.size_bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+    try t.expectEqualSlices(u8, &digest, &artifact.sha256);
+    const report = try codec.verify(scratch, io, seed, generation, seed_path, artifact.size_bytes);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, report, .{});
+    try t.expectEqualStrings("metadata_seed", parsed.object.get("format").?.string);
+    try t.expect(parsed.object.get("metadata_validated").?.bool);
+    try t.expectEqual(@as(i64, 8), parsed.object.get("manifest_bytes").?.integer);
+    try t.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.object.get("sha256").?.string);
+    const dependency = parsed.object.get("key_dependency").?.object;
+    try t.expectEqualStrings(codec.scope, dependency.get("scope").?.string);
+    try t.expectEqualStrings(&local.common_backup_files.authSeedMember(generation), dependency.get("member").?.string);
+    try t.expectError(error.BackupExpansionLimitExceeded, codec.verify(a, io, seed, generation, seed_path, artifact.size_bytes - 1));
+    try t.expectError(error.CorruptInput, codec.verify(a, io, seed, "seed-43", seed_path, artifact.size_bytes));
+    try t.expectError(error.CorruptInput, codec.verify(a, io, seed, generation, mount_path, artifact.size_bytes));
+    encoded[encoded.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tampered.afe", .data = encoded });
+    const damaged = try std.fs.path.join(scratch, &.{ root, "tampered.afe" });
+    try t.expectError(error.InvalidEncryptedBackup, codec.verify(a, io, damaged, generation, seed_path, artifact.size_bytes));
+
+    {
+        const path = try std.fs.path.join(scratch, &.{ root, "plain" });
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, ApplyStore.init(a, .{ .root_dir = path, .require_protected_borrowed_store = true }));
+        var plain = try ApplyStore.init(a, .{ .root_dir = path });
+        defer plain.deinit();
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, plain.importProtectedHotStandbyCheckpoint(io, seed, generation, seed_path, artifact));
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, plain.exportProtectedHotStandbyCheckpoint(io, seed, generation, seed_path));
+        var runtime = try plain.backend.?.backend.runtimeStore(a, .{ .name = "metadata-apply" });
+        defer runtime.deinit();
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, ApplyStore.init(a, .{ .root_dir = path, .borrowed_store = &runtime, .require_protected_borrowed_store = true }));
+    }
+
+    const lite_path = try std.fs.path.join(scratch, &.{ root, "catalog.aflite" });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = mount_path };
+    const Lite = local.storage_lite_backend.Handle;
+    {
+        var lite = try Lite.createWithOptions(a, lite_path, .{ .io = io, .file_key_provider = ring.provider(), .reclamation = .{ .enabled = false } });
+        defer lite.deinit();
+        var target = try ApplyStore.init(a, .{ .root_dir = "", .borrowed_store = try lite.runtimeStoreForNamespace("system/metadata"), .require_protected_borrowed_store = true });
+        defer target.deinit();
+        var wrong = artifact;
+        wrong.size_bytes -= 1;
+        try t.expectError(error.InvalidMetadataHACheckpoint, target.importProtectedHotStandbyCheckpoint(io, seed, generation, seed_path, wrong));
+        wrong = artifact;
+        wrong.sha256[0] ^= 1;
+        try t.expectError(error.InvalidMetadataHACheckpoint, target.importProtectedHotStandbyCheckpoint(io, seed, generation, seed_path, wrong));
+        try t.expectError(error.NotFound, target.store.get(scratch, key));
+        try target.importProtectedHotStandbyCheckpoint(io, seed, generation, seed_path, artifact);
+    }
+    const second = try std.fs.path.join(scratch, &.{ root, "second.afe" });
+    const next = export_again: {
+        var lite = try Lite.open(a, lite_path, .{ .io = io, .file_key_provider = ring.provider() });
+        defer lite.deinit();
+        var target = try ApplyStore.init(a, .{ .root_dir = "", .borrowed_store = try lite.runtimeStoreForNamespace("system/metadata"), .require_protected_borrowed_store = true });
+        defer target.deinit();
+        try t.expectEqualStrings(marker, try target.store.get(scratch, key));
+        try t.expectEqualSlices(u8, large, try target.store.get(scratch, large_key));
+        try t.expectError(error.ManagedApplySnapshotProtectionRequired, target.exportHotStandbyCheckpoint(io, second));
+        break :export_again try target.exportProtectedHotStandbyCheckpoint(io, second, "seed-43", seed_path);
+    };
+    var receiver = try ApplyStore.init(a, .{
+        .root_dir = try std.fs.path.join(scratch, &.{ root, "receiver" }),
+        .directory_keyring = .{ .owner = "test/receiver", .keyring_path = mount_path, .create_if_missing = true },
+    });
+    defer receiver.deinit();
+    try receiver.importProtectedHotStandbyCheckpoint(io, second, "seed-43", seed_path, next);
+    try t.expectEqualStrings(marker, try receiver.store.get(scratch, key));
+    try t.expectEqualSlices(u8, large, try receiver.store.get(scratch, large_key));
 }
 
 test "metadata HA proof policy verifies complete replacement chains and forbids rollback" {
@@ -22737,6 +22945,8 @@ pub const ApplyStore = struct {
     };
 
     pub fn init(alloc: std.mem.Allocator, cfg: ApplyStoreConfig) !ApplyStore {
+        if (cfg.require_protected_borrowed_store and (cfg.borrowed_store == null or cfg.borrowed_store.?.artifact_protection != .protected))
+            return error.ManagedApplySnapshotProtectionRequired;
         const keyring_mount = if (cfg.directory_keyring) |keys| mount: {
             if (cfg.borrowed_store != null or cfg.no_sync) return error.InvalidArgument;
             break :mount try DirectoryKeyMount.init(alloc, .{ .owner = keys.owner, .keyring_path = keys.keyring_path });
@@ -22842,6 +23052,7 @@ pub const ApplyStore = struct {
     const standalone_revision_key = "\x00\x00__metadata__:standalone_revision";
     const standalone_projection_revision_key = "\x00\x00__metadata__:standalone_projection_revision";
     const metadata_hot_standby = @import("../../storage/hot_standby/metadata_effects.zig");
+    const metadata_seed = @import("../../storage/hot_standby/metadata_checkpoint.zig");
     const metadata_chunks = @import("../../storage/hot_standby/metadata_effect_chunks.zig");
     const StandbyRelationProbe = @import("../../storage/hot_standby/metadata_effect_probe.zig").PointProbe(2, 160, 2048);
     const StandbyRelationPublication = struct {
@@ -23759,6 +23970,28 @@ pub const ApplyStore = struct {
         return .{ .checkpoint = checkpoint, .catalog_json = try self.exportSystemCatalogTxn(alloc, &txn, group_id, checkpoint) };
     }
 
+    pub fn exportProtectedHotStandbyCheckpoint(self: *ApplyStore, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8) !metadata_hot_standby.CheckpointArtifact {
+        try metadata_seed.requireProtected(self.store.runtime_store.artifact_protection, generation, keyring_path);
+        var txn = try self.pinHotStandbyCheckpoint(io);
+        defer txn.abort();
+        try verifyRelationCheckpointTxn(self.alloc, &txn);
+        return metadata_seed.seal(self.alloc, io, path, generation, keyring_path, try self.hotStandbyProofPolicies(&txn), &txn);
+    }
+
+    pub fn captureProtectedHotStandbyCatalogCheckpoint(self: *ApplyStore, alloc: std.mem.Allocator, io: std.Io, group_id: u64, path: []const u8, generation: []const u8, keyring_path: []const u8) !@import("../../system_catalog/projection.zig").CatalogCheckpoint {
+        try metadata_seed.requireProtected(self.store.runtime_store.artifact_protection, generation, keyring_path);
+        var txn = try self.pinHotStandbyCheckpoint(io);
+        defer txn.abort();
+        try verifyRelationCheckpointTxn(self.alloc, &txn);
+        const checkpoint = try metadata_seed.seal(self.alloc, io, path, generation, keyring_path, try self.hotStandbyProofPolicies(&txn), &txn);
+        return .{ .checkpoint = checkpoint, .catalog_json = try self.exportSystemCatalogTxn(alloc, &txn, group_id, checkpoint) };
+    }
+
+    pub fn importProtectedHotStandbyCheckpoint(self: *ApplyStore, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, expected: metadata_hot_standby.CheckpointArtifact) !void {
+        try metadata_seed.requireProtected(self.store.runtime_store.artifact_protection, generation, keyring_path);
+        try metadata_seed.read(self.alloc, io, path, generation, keyring_path, expected, self, importCheckpointRows);
+    }
+
     fn pinHotStandbyCheckpoint(self: *ApplyStore, io: std.Io) !docstore.DocStore.Txn {
         self.apply_mutex.lockUncancelable(io);
         defer self.apply_mutex.unlock(io);
@@ -23905,20 +24138,17 @@ pub const ApplyStore = struct {
     }
 
     fn writeHotStandbyCheckpointTxn(self: *ApplyStore, io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
+        // The file checkpoint contains raw logical rows. Protected replicas
+        // use the pinned cursor copy below with an independently keyed target.
+        if (!self.store.runtime_store.artifact_protection.canCopyTo(.plaintext))
+            return error.ManagedApplySnapshotProtectionRequired;
         const policies = try self.hotStandbyProofPolicies(txn);
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
         var writer: metadata_hot_standby.CheckpointWriter = .{ .file = file, .io = io };
         defer std.crypto.secureZero(u8, &writer.buffer);
         try writer.write(policies.checkpointMagic());
-        var cursor = try txn.openCursor();
-        defer cursor.close();
-        var entry = try cursor.first();
-        while (entry) |row| : (entry = try cursor.next()) {
-            try writer.write(&try metadata_hot_standby.checkpointHeader(row.key.len, row.value.len));
-            try writer.write(row.key);
-            try writer.write(row.value);
-        }
+        try metadata_seed.writeRows(txn, &writer);
         const result = try writer.finish();
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
         return result;
@@ -23938,7 +24168,7 @@ pub const ApplyStore = struct {
         try self.importCheckpointRows(io, policies, &source);
     }
 
-    const CheckpointRow = struct { key: []const u8, value: []const u8, owned: ?[]u8 = null };
+    const CheckpointRow = metadata_seed.Row;
 
     const CheckpointFileRows = struct {
         io: std.Io,
@@ -23971,6 +24201,8 @@ pub const ApplyStore = struct {
     /// Borrow each row until the next cursor advance, with no plaintext spool.
     pub fn copyHotStandbyCheckpoint(self: *ApplyStore, io: std.Io, donor: *ApplyStore) !void {
         if (self == donor) return error.MetadataHACheckpointTargetNotEmpty;
+        if (!donor.store.runtime_store.artifact_protection.canCopyTo(self.store.runtime_store.artifact_protection))
+            return error.ManagedApplySnapshotProtectionRequired;
         var txn = try donor.pinHotStandbyCheckpoint(donor.io_impl.io());
         defer txn.abort();
         try verifyRelationCheckpointTxn(donor.alloc, &txn);
@@ -24005,11 +24237,12 @@ pub const ApplyStore = struct {
         }
         var seen_floors: metadata_hot_standby.ProofPolicies = .{};
         var current = try source.next(self.alloc);
-        defer if (current) |row| {
-            if (row.owned) |buf| self.alloc.free(buf);
-        };
+        defer if (current) |row| row.release(self.alloc);
         var previous: ?[]u8 = null;
-        defer if (previous) |key| self.alloc.free(key);
+        defer if (previous) |key| {
+            std.crypto.secureZero(u8, key);
+            self.alloc.free(key);
+        };
         while (current != null) {
             var txn = try self.store.beginWriteTxn();
             var committed = false;
@@ -24019,26 +24252,16 @@ pub const ApplyStore = struct {
             while (rows < 128 and batch_bytes < 1024 * 1024 and current != null) : (rows += 1) {
                 const row = current.?;
                 const key = row.key;
-                if (!policies.native_restore and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
-                    return error.InvalidMetadataHACheckpoint;
-                if (!policies.managed_checkpoint and checkpoint_rollout.isRecordKey(key)) return error.InvalidMetadataHACheckpoint;
-                if (checkpoint_change.recordGroup(key) catch return error.InvalidMetadataHACheckpoint) |group| {
-                    if (!policies.managed_checkpoint or group != group_ids.main_metadata_group_id)
-                        return error.InvalidMetadataHACheckpoint;
-                }
-                if (successor_archive.recordGroup(key) catch return error.InvalidMetadataHACheckpoint) |group| {
-                    if (!policies.managed_checkpoint or group != group_ids.main_metadata_group_id)
-                        return error.InvalidMetadataHACheckpoint;
-                }
-                try policies.observeFloor(&seen_floors, group_ids.main_metadata_group_id, .{ .key = key, .value = row.value }, error.InvalidMetadataHACheckpoint);
-                if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
-                if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
+                try metadata_seed.observeRow(policies, &seen_floors, row, previous);
                 const next_key = try self.alloc.dupe(u8, key);
-                if (previous) |before| self.alloc.free(before);
+                if (previous) |before| {
+                    std.crypto.secureZero(u8, before);
+                    self.alloc.free(before);
+                }
                 previous = next_key;
                 try txn.put(key, row.value);
                 batch_bytes += key.len + row.value.len;
-                if (row.owned) |buf| self.alloc.free(buf);
+                row.release(self.alloc);
                 current = null;
                 current = try source.next(self.alloc);
             }
@@ -24536,8 +24759,11 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         const bytes = (try stagingGet(&txn, try standalone_native_owner.restartKey(&buf, group_id, store_id))) orelse return null;
         const record = try decodeNativeRestart(self.alloc, bytes);
+        // Subsequent header and enrollment reads can reuse the transaction's
+        // borrowed value buffer. Bind the exact serialized cursor first.
+        const digest = nativeRestartDigest(bytes);
         try self.requireNativeRestartHeader(self.alloc, &txn, group_id, record);
-        return .{ .request = record.request, .digest = nativeRestartDigest(bytes) };
+        return .{ .request = record.request, .digest = digest };
     }
 
     fn notifyNativeRestart(self: *ApplyStore, group_id: u64, request: standalone_native_owner.Registration) !void {
@@ -24588,9 +24814,10 @@ pub const ApplyStore = struct {
         }
         var record = try decodeNativeRestart(a, previous.?);
         if (!std.meta.eql(record.request, command.request)) return error.GenerationPublicationChanged;
+        const progress = nativeRestartDigest(previous.?);
         try self.requireNativeRestartHeader(a, txn, group_id, record);
         if (command.expected != null) return; // Repeated BEGIN cannot rewind work.
-        if (!std.mem.eql(u8, &command.progress.?, &nativeRestartDigest(previous.?))) return error.GenerationPublicationChanged;
+        if (!std.mem.eql(u8, &command.progress.?, &progress)) return error.GenerationPublicationChanged;
         const store_id = command.request.identity.store_id;
         const generation: ?store_report_baseline.Generation = switch (record.phase) {
             .retired => record.baseline.garbage,
@@ -28151,6 +28378,9 @@ pub const ApplyStore = struct {
                 var txn = try self.store.beginWriteTxn();
                 defer txn.abort();
                 const disposition = try self.ackInitialFkRetirementTxn(&txn, group_id, request.signed);
+                // The historical verifier can confirm an existing outcome,
+                // but it must never approve even a no-op proposal.
+                if (control == .preflight_ack and request.signed.mldsa87 == null) return error.InvalidInitialFkRetirementSignature;
                 if (control == .ack_status and disposition != .already_acked) return error.MetadataMutationOutcomeUnknown;
                 return std.json.Stringify.valueAlloc(alloc, fk_initial_retirement_wire.AckResponse{
                     .ticket_digest = try request.signed.receipt.ticket.digest(),
@@ -37957,24 +38187,24 @@ pub const ApplyStore = struct {
         return @import("../relational_index/delivery_journal.zig").prepare(self.alloc, txn, group, request, SourceDeliveryAuthority{ .store = self });
     }
 
-    pub fn validateRelationalIndexSourceAcceptance(self: *ApplyStore, group: u64, bytes: []const u8) !void {
+    pub fn validateRelationalIndexSourceAcceptance(self: *ApplyStore, group: u64, bytes: []const u8) !index_delivery.Preflight {
         if (bytes.len == 0 or bytes.len > index_delivery.max_command_bytes) return error.InvalidGenerationPublication;
         var txn = try self.beginIndexedReportRead(group);
         defer txn.abort();
         var prepared = try self.parseRelationalIndexSourceAcceptanceTxn(&txn, group, bytes);
         defer prepared.deinit();
-        // A retry with no journal change adds no evidence. Only ordered
-        // replay may introduce historical evidence under an older cut.
-        if (prepared.changed) _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
+        if (!prepared.changed) return .{ .submit = false };
+        _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
+        return .{ .submit = true };
     }
-    pub fn validateRelationalIndexSourceCompletion(self: *ApplyStore, group: u64, bytes: []const u8) !void {
+    pub fn validateRelationalIndexSourceCompletion(self: *ApplyStore, group: u64, bytes: []const u8) !index_delivery.Preflight {
         var txn = try self.beginIndexedReportRead(group);
         defer txn.abort();
         var prepared = try self.parseRelationalIndexSourceCompletionTxn(&txn, group, bytes);
         defer prepared.deinit();
-        // Exact retries have no new evidence. Only ordered replay may
-        // introduce historical evidence under an older protocol cut.
-        if (prepared.source_bytes != null) _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
+        if (prepared.source_bytes == null) return .{ .submit = false };
+        _ = try self.requireTopologyActivationTxn(&txn, group, ProofPolicy.index_publication.version());
+        return .{ .submit = true };
     }
     fn parseRelationalIndexSourceCompletionTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !index_delivery.PreparedCompletion {
         if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication;

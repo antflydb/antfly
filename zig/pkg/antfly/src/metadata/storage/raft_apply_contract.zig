@@ -446,6 +446,23 @@ const feed = @import("../changefeed_control.zig");
 /// independently compiled owner boundary without transporting Zig errors.
 pub const TableIndexMutationValidation = @import("index_mutation_validation.zig").Result;
 
+/// Process-local request only. Never place the keyring locator in the seed
+/// topology, the exported logical catalog or any replication message.
+pub const ProtectedCheckpointTarget = struct {
+    path: []const u8,
+    generation: []const u8,
+    keyring_path: []const u8,
+
+    pub fn valid(self: @This()) bool {
+        return validPath(self.path) and validPath(self.keyring_path) and
+            @import("../../storage/hot_standby/validation.zig").isIdentifier(self.generation);
+    }
+
+    fn validPath(path: []const u8) bool {
+        return path.len > 0 and path.len <= 4096 and std.mem.indexOfScalar(u8, path, 0) == null;
+    }
+};
+
 pub const CatalogProjectionRequest = union(enum) {
     // Closed extension-family projections use the existing owned JSON CABI.
     // Preflight is read-only; the accepted mutation retains its decoder floor.
@@ -466,6 +483,8 @@ pub const CatalogProjectionRequest = union(enum) {
     catalog_policy_definition: system_catalog.PolicyRead,
     catalog_export: void,
     catalog_checkpoint: []const u8,
+    protected_catalog_checkpoint: ProtectedCheckpointTarget,
+    export_protected_ha_checkpoint: ProtectedCheckpointTarget,
     catalog_checkpoint_projection: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint,
     catalog_export_standalone_portable: void,
     sql_population_lineage: @import("../../system_catalog/server_call.zig").SqlPopulationLineageRequest,

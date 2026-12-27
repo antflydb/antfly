@@ -1172,9 +1172,16 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     try context.ensureActive();
     const replacement = enroll and input.store_root_enroll.replaces_root != null;
     if (enroll and input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
-    const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
+    if (!enroll and input.fk_initial_retirement_ack.signed.mldsa87 == null) {
+        // A released worker can observe an exact terminal outcome. Never
+        // append its classical receipt to a new Raft or QuePaxa proposal.
+        try input.fk_initial_retirement_ack.validate(svc.metadata_group_id);
+        try svc.ensureLinearizableReadWithContext(context);
+        const observer = svc.projectedStore() orelse return error.MissingMetadataStore;
+        return observer.storeRootControlJson(alloc, svc.metadata_group_id, .{ .ack_status = input.fk_initial_retirement_ack });
+    }
     if (enroll) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (enroll) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    const required = if (enroll) protocol.pq_store_root_version else ProofPolicy.initial_fk_retirement.version();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(required, if (replacement) protocol.store_root_replacement_version else protocol.store_root_enrollment_version));
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2621,12 +2628,12 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(bytes);
     if (bytes.len > journal.max_command_bytes) return error.CatalogCommandTooLarge;
-    try store.validateRelationalIndexSourceAcceptance(svc.metadata_group_id, bytes);
+    const preflight = try store.validateRelationalIndexSourceAcceptance(svc.metadata_group_id, bytes);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .accept_relational_index_delivery = bytes });
+    const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .accept_relational_index_delivery = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    if (receipt) |pending| svc.waitForTransitionAppliedWithContext(pending, context) catch return error.MetadataMutationOutcomeUnknown;
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, journal.Query.from(request)) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;
@@ -2650,12 +2657,12 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(bytes);
     if (bytes.len > journal.max_completion_bytes) return error.CatalogCommandTooLarge;
-    try store.validateRelationalIndexSourceCompletion(svc.metadata_group_id, bytes);
+    const preflight = try store.validateRelationalIndexSourceCompletion(svc.metadata_group_id, bytes);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .complete_relational_index_source = bytes });
+    const receipt = if (preflight.submit) try svc.proposeTransitionCommandWithReceipt(.{ .complete_relational_index_source = bytes }) else null;
     svc.unlockCatalogMutation();
     gate_held = false;
-    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    if (receipt) |pending| svc.waitForTransitionAppliedWithContext(pending, context) catch return error.MetadataMutationOutcomeUnknown;
     const observed = store.relationalIndexSourceAcceptanceStatusJson(alloc, svc.metadata_group_id, request.query) catch return error.MetadataMutationOutcomeUnknown;
     errdefer alloc.free(observed);
     var parsed = std.json.parseFromSlice(journal.Status, alloc, observed, .{}) catch return error.MetadataMutationOutcomeUnknown;

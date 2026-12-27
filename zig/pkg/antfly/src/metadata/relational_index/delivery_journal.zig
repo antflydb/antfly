@@ -448,6 +448,11 @@ pub const Status = struct {
             equal(head.batch_digest, request.signed.data.header.digest()) and equal(head.logical_digest, try request.signed.data.logicalDigest());
     }
 };
+/// Only the storage owner can distinguish a validated historical retry
+/// from new evidence at its current catalog cut. Carry that decision
+/// through the private owner projection so retries never enter a new log.
+pub const Preflight = struct { submit: bool };
+
 pub const Request = struct {
     signed: delivery.Signed,
     consumed: ?Consumed = null,

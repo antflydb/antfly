@@ -1283,7 +1283,8 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn submitStoreRootEnrollment(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            try session.ensureSubmissionDecoder(request, if (input.store_root_enroll.mldsa87 != null) ProofPolicy.sql_binding.version() else if (input.store_root_enroll.replaces_root != null) topology_protocol.store_root_replacement_version else topology_protocol.store_root_enrollment_version);
+            if (input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
+            try session.ensureSubmissionDecoder(request, ProofPolicy.sql_binding.version());
             return @import("../system_catalog/operations.zig").storeRootMutation(session, a, request, input);
         }
 

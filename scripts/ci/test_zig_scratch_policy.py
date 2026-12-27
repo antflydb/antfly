@@ -2366,18 +2366,18 @@ class HybridProofPolicy(unittest.TestCase):
         owner = function_flow(
             (root / "capi/server_owner.zig").read_text(), "metadataApplyStoreProjection"
         )
-        for action, suffix, command, changed in (
+        for action, suffix, command, duplicate in (
             (
                 "accept",
                 "Acceptance",
                 "accept_relational_index_delivery",
-                "prepared.changed",
+                "!prepared.changed",
             ),
             (
                 "complete",
                 "Completion",
                 "complete_relational_index_source",
-                "prepared.source_bytes!=null",
+                "prepared.source_bytes==null",
             ),
         ):
             with self.subTest(action=action):
@@ -2387,24 +2387,28 @@ class HybridProofPolicy(unittest.TestCase):
                     "varprepared=tryself.parseRelationalIndexSource"
                     + suffix
                     + "Txn(&txn,group,bytes);deferprepared.deinit();"
-                    + f"if({changed})_=tryself.requireTopologyActivationTxn("
-                    + "&txn,group,ProofPolicy.index_publication.version());",
+                    + f"if({duplicate})return.{{.submit=false}};"
+                    + "_=tryself.requireTopologyActivationTxn("
+                    + "&txn,group,ProofPolicy.index_publication.version());"
+                    + "return.{.submit=true};",
                     validate,
                 )
                 submit = function_flow(catalog, action + "RelationalIndexSource")
                 self.assertIn(
-                    f"trystore.{method}(svc.metadata_group_id,bytes);"
+                    f"constpreflight=trystore.{method}(svc.metadata_group_id,bytes);"
                     "trycontext.ensureActive();"
-                    "constreceipt=trysvc.proposeTransitionCommandWithReceipt(.{."
+                    "constreceipt=if(preflight.submit)"
+                    "trysvc.proposeTransitionCommandWithReceipt(.{."
                     + command
-                    + "=bytes});",
+                    + "=bytes})elsenull;",
                     submit,
                 )
                 arm = ".relational_index_source_" + action
                 local = standalone.split(arm + "=>|request|{", 1)[1]
                 self.assertIn(
-                    f"trystore.{method}(group_ids.main_metadata_group_id,bytes);"
-                    "trycontext.ensureActive();constprior_revision=self.durable_revision;"
+                    f"constpreflight=trystore.{method}(group_ids.main_metadata_group_id,bytes);"
+                    "trycontext.ensureActive();if(preflight.submit){"
+                    "constprior_revision=self.durable_revision;"
                     "store.applyStandaloneCommand(group_ids.main_metadata_group_id,.{."
                     + command
                     + "=bytes})",
@@ -2412,17 +2416,17 @@ class HybridProofPolicy(unittest.TestCase):
                 )
                 route = arm + "_preflight"
                 self.assertIn(
-                    "if(!tryself.catalogProjection(bool,self.alloc,group_id,.{"
+                    "returnself.catalogProjection(index_delivery.Preflight,self.alloc,group_id,.{"
                     + route
-                    + "=bytes}))returnerror.InvalidPrivateIndexClaimReceipt;",
+                    + "=bytes});",
                     function_flow(client, method),
                 )
                 self.assertIn(
                     route
-                    + "=>|input|{handle.store."
+                    + "=>|input|{constpreflight=handle.store."
                     + method
                     + "(group_id,input)catch|err|break:blkstorageOwnerStatusFromError(err);"
-                    + "break:blkmetadataProjectionJson(alloc,out_json,true);",
+                    + "break:blkmetadataProjectionJson(alloc,out_json,preflight);",
                     owner,
                 )
 
@@ -2855,6 +2859,15 @@ class HybridProofPolicy(unittest.TestCase):
             mutation.index("input.store_root_enroll.mldsa87==null"),
             mutation.index("activateStoreRootProofDecoders("),
         )
+        quepaxa = function_flow(
+            (root / "metadata/quepaxa_catalog_http.zig").read_text(),
+            "submitStoreRootEnrollment",
+        )
+        self.assertIn(
+            "if(input.store_root_enroll.mldsa87==null)returnerror.InvalidStoreRootEnrollment;"
+            "trysession.ensureSubmissionDecoder(request,ProofPolicy.sql_binding.version());",
+            quepaxa,
+        )
 
     def test_native_restore_requires_enrollment_before_opening_owner(self):
         root = ROOT / "antfly/src"
@@ -3116,6 +3129,44 @@ class HybridProofPolicy(unittest.TestCase):
             current.endswith(
                 "return(tryenrolledKeyRowTxn(txn,group,enrolled))orelsereturnerror.StoreRootEnrollmentChanged;}"
             )
+        )
+
+    def test_released_fk_ack_retry_never_enters_consensus(self):
+        root = ROOT / "antfly/src"
+        submit = function_flow(
+            (root / "system_catalog/operations.zig").read_text(), "storeRootMutation"
+        )
+        # Historical completion is an authenticated status read. Preflight
+        # must also reject it if a future caller omits this early return.
+        observation = (
+            "if(!enrollandinput.fk_initial_retirement_ack.signed.mldsa87==null){"
+            "tryinput.fk_initial_retirement_ack.validate(svc.metadata_group_id);"
+            "trysvc.ensureLinearizableReadWithContext(context);"
+            "constobserver=svc.projectedStore()orelsereturnerror.MissingMetadataStore;"
+            "returnobserver.storeRootControlJson(alloc,svc.metadata_group_id,"
+            ".{.ack_status=input.fk_initial_retirement_ack});}"
+        )
+        for effect in (
+            "activateStoreRootProofDecoders(",
+            "ensureTableTopologyProtocolReadyWithContext(",
+            "proposeCatalogWithContext(",
+        ):
+            self.assertLess(submit.index(observation), submit.index(effect))
+        self.assertIn(
+            "constrequired=if(enroll)protocol.pq_store_root_version"
+            "elseProofPolicy.initial_fk_retirement.version();",
+            submit,
+        )
+        control = function_flow(
+            (root / "metadata/storage/apply_store.zig").read_text(),
+            "storeRootControlJson",
+        )
+        self.assertIn(
+            "if(control==.preflight_ackandrequest.signed.mldsa87==null)"
+            "returnerror.InvalidInitialFkRetirementSignature;"
+            "if(control==.ack_statusanddisposition!=.already_acked)"
+            "returnerror.MetadataMutationOutcomeUnknown;",
+            control,
         )
 
     def test_retained_proofs_authenticate_the_original_enrollment(self):
@@ -3415,25 +3466,20 @@ class HybridProofPolicy(unittest.TestCase):
         for method in ("peek", "completed"):
             self.assertIn("tryrequireCompletionPolicy(", function_flow(stored, method))
 
-    def test_index_delivery_requires_activation_for_new_evidence(self):
+    def test_standby_only_accepts_exact_replay_of_historical_index_proofs(self):
         source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
-        for operation, changed in (
-            ("Acceptance", "prepared.changed"),
-            ("Completion", "prepared.source_bytes!=null"),
-        ):
-            flow = function_flow(source, "validateRelationalIndexSource" + operation)
-            self.assertIn(
-                "if("
-                + changed
-                + ")_=tryself.requireTopologyActivationTxn(&txn,group,ProofPolicy.index_publication.version());",
-                flow,
-            )
         standby = function_flow(source, "verifyStandbyIndexProofTxn")
-        retry = standby.index("if(std.mem.eql(u8,prior,raw))return;")
+        retry = standby.index(
+            "if(trystagingGet(txn,key))|prior|{if(std.mem.eql(u8,prior,raw))return;}"
+        )
         required = standby.index(
             "if(!hybrid)returnerror.InvalidMetadataHAEffect;", retry
         )
-        self.assertIn("requiredOwnerVerifierTxn(", standby[required:])
+        self.assertIn("tryindex_publication.proofKey(", standby[required:])
+        self.assertIn(
+            "requiredOwnerVerifierTxn(txn,group,retained.signed.proof.identity,.index_publication)",
+            standby[required:],
+        )
         self.assertIn("requireVerifier(public)", standby[required:])
 
     def test_initial_fk_journal_pins_the_submitted_hybrid_binding(self):
@@ -4650,7 +4696,14 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertLess(
             verify.index("tryself.nextFrame()"),
-            verify.index("Verification.fromVerified("),
+            verify.index("returnself.completedVerification(key_id);"),
+        )
+        finish = function_flow(codec, "completedVerification")
+        self.assertLess(
+            finish.index(
+                "if(!self.frame.endedorself.failure!=null)returnerror.InvalidEncryptedBackup;"
+            ),
+            finish.index("Verification.fromVerified("),
         )
 
     def test_auth_directory_validates_credentials_before_publish_and_receipt(self):
@@ -9115,6 +9168,44 @@ class DatabaseFilePolicy(unittest.TestCase):
             flush.index("tryprotected_wal.append("),
         )
         self.assertIn("}elsetryself.store.storage.appendFileAbsolute(", flush)
+
+    def test_borrowed_metadata_checkpoints_follow_the_physical_mount(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        erased = (storage / "backend_erased.zig").read_text()
+        self.assertIn(
+            ".artifact_protection=if(Handle==Store)handle.artifact_protectionelse.unclassified,",
+            function_flow(erased, "storeFrom"),
+        )
+        self.assertIn(
+            "returnself==.plaintextordestination==.protected;",
+            function_flow(erased, "canCopyTo"),
+        )
+
+        # The C owner passes its mounted store through. A borrowed catalog has
+        # no ApplyStore keyring, even when the underlying Lite file is keyed.
+        owner = (ROOT / "antfly/src/capi/server_owner.zig").read_text()
+        self.assertIn(
+            ".borrowed_store=if(system_store)|system|system.storeelsenull,",
+            function_flow(owner, "openMetadataApplyStore"),
+        )
+        metadata = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        raw = function_flow(metadata, "writeHotStandbyCheckpointTxn")
+        copy = function_flow(metadata, "copyHotStandbyCheckpoint")
+        denial = "returnerror.ManagedApplySnapshotProtectionRequired;"
+        self.assertLess(
+            raw.index(
+                "if(!self.store.runtime_store.artifact_protection.canCopyTo(.plaintext))"
+                + denial
+            ),
+            raw.index(".createFile("),
+        )
+        self.assertLess(
+            copy.index(
+                "if(!donor.store.runtime_store.artifact_protection.canCopyTo("
+                "self.store.runtime_store.artifact_protection))" + denial
+            ),
+            copy.index("tryself.importCheckpointRows("),
+        )
 
     def test_checkpoint_staging_binds_source_destination_and_scratch(self):
         storage = ROOT / "antfly/src/data/storage"

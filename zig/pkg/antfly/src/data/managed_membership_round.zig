@@ -68,8 +68,13 @@ pub const Request = struct {
     }
 };
 
+/// Only emitted before proposal admission. An uncertain submission can
+/// never turn into a permission to try the same step again.
+const Waiting = struct { phase: Phase, leader: u64, term: u64, applied: u64 };
+
 pub const Action = union(enum) {
     request: Request,
+    waiting: Waiting,
     proposed: Host.MembershipProposal,
     exited,
 };
@@ -165,6 +170,15 @@ pub const Round = struct {
             if (try self.next(prepared, phase, barrier)) |request| return .{ .request = request };
         }
         try mount.requireCurrent();
+        // A heartbeat interval can clear recent_active after the operator's
+        // status read. Inspect it under the same lock as the proposal.
+        const group = host.runtime_host.group(owner.group_id) orelse return error.UnknownGroup;
+        if (prepared.waitingForPeers(&group.raw_node.raft, phase)) return .{ .waiting = .{
+            .phase = phase,
+            .leader = owner.node,
+            .term = status.hard.current_term,
+            .applied = status.applied_index,
+        } };
         const proposed = try host.proposeManagedMembership(replica, prepared, self.verified()) orelse
             return error.CheckpointActivationChanged;
         self.reset();
@@ -221,6 +235,7 @@ pub const Observer = struct {
 
 pub const Progress = union(enum) {
     acknowledged: struct { node: u64, phase: Phase },
+    waiting: Waiting,
     proposed: Host.MembershipProposal,
     exited,
 };
@@ -386,6 +401,7 @@ pub const Driver = struct {
         };
         const request = switch (action) {
             .exited => return .exited,
+            .waiting => |waiting| return .{ .waiting = waiting },
             .proposed => |position| return .{ .proposed = position },
             .request => |needed| needed,
         };

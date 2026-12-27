@@ -9111,8 +9111,8 @@ test "managed replacement control incoming and successor work excludes serving a
     var mount: IncomingLearnerMount = undefined;
     try t.expectError(error.ReadUnavailable, server.openManagedReplacementIncoming(undefined, &incoming, &.{}));
     try t.expectError(error.ReadUnavailable, server.activateManagedSuccessor(&publication));
-    try t.expectError(error.ReadUnavailable, server.installManagedSuccessor(&mount, &install, null));
-    try t.expectError(error.ReadUnavailable, server.approveManagedSuccessor(&mount, &install, undefined, &.{}));
+    try t.expectError(error.ReadUnavailable, server.installManagedSuccessor(&mount, &install, null, .{ .setting_admin = true }));
+    try t.expectError(error.ReadUnavailable, server.approveManagedSuccessor(&mount, &install, undefined, &.{}, .{ .setting_admin = true }));
     try t.expect(server.managed_file_running.load(.acquire));
 
     const prior: raft_engine.core.Status = .{
@@ -16363,7 +16363,7 @@ pub const DataServer = struct {
             else => {},
         }
         const state = try self.checkpointOwnerFor(a, ref, context);
-        const live = try observeManagedReplacement(self, a, ref);
+        const live = try self.readManagedReplacement(a, ref, context);
         if (live.catalog_revision < state.revision) return error.CheckpointActivationChanged;
         const replacement = try live.refresh(a, state.assignment.value.replacement());
         try state.floor().require(replacement);
@@ -16424,7 +16424,7 @@ pub const DataServer = struct {
                 version.target = try ReplacementProof.Target.init(decision.target.converted, version.voters, receipts.recipients);
                 try decision.validate(a, version);
                 const install = try state.installRequest(a, version, decision.target.converted);
-                return .{ .progress = try self.approveManagedSuccessor(try state.mounted(), &install, decision, receipts.recipients) };
+                return .{ .progress = try self.approveManagedSuccessor(try state.mounted(), &install, decision, receipts.recipients, context) };
             },
             .close, .finish => unreachable,
             else => {},
@@ -16446,7 +16446,7 @@ pub const DataServer = struct {
                 const version = try state.current(a, replacement);
                 const install = try state.installRequest(a, version, seal);
                 const converted = try state.convertedFiles(a, authority, seal, context);
-                const result = try self.installManagedSuccessor(try state.mounted(), &install, if (converted) |*data| data else null);
+                const result = try self.installManagedSuccessor(try state.mounted(), &install, if (converted) |*data| data else null, context);
                 return switch (result) {
                     .progress => |progress| .{ .progress = progress },
                     .staged => |recipient| .{ .staged = recipient },
@@ -16461,10 +16461,10 @@ pub const DataServer = struct {
         }
     }
 
-    fn callManagedCheckpointOwner(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, context: CheckpointContext) anyerror![]u8 {
-        if (!context.setting_admin) return error.Forbidden;
-        try context.ensureActive();
+    fn callManagedCheckpointOwner(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, request: CheckpointContext) anyerror![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const budget = try CheckpointOwner.CallBudget.init(request, &self.background_jobs_shutdown);
+        const context = budget.context();
         const io = self.dataRaftIo() orelse return error.ReadUnavailable;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -16600,12 +16600,12 @@ pub const DataServer = struct {
         progress: ReplacementControl.Progress,
     };
 
-    pub fn installManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, converted: ?*const ConvertedCheckpoint) !SuccessorOutcome {
-        return self.recordManagedSuccessor(mount, request, .{ .install = converted });
+    pub fn installManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, converted: ?*const ConvertedCheckpoint, context: CheckpointContext) !SuccessorOutcome {
+        return self.recordManagedSuccessor(mount, request, .{ .install = converted }, context);
     }
 
-    pub fn approveManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, decision: ReplacementProof.Decision, recipients: []const ReplacementProof.Recipient) !ReplacementControl.Progress {
-        const result = try self.recordManagedSuccessor(mount, request, .{ .approve = .{ .decision = decision, .recipients = recipients } });
+    pub fn approveManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, decision: ReplacementProof.Decision, recipients: []const ReplacementProof.Recipient, context: CheckpointContext) !ReplacementControl.Progress {
+        const result = try self.recordManagedSuccessor(mount, request, .{ .approve = .{ .decision = decision, .recipients = recipients } }, context);
         return result.progress;
     }
 
@@ -16626,7 +16626,9 @@ pub const DataServer = struct {
     /// Caller owns the lifetime of the private mount. Serialize local WAL
     /// access with progress and barrier signing. Catalog I/O stays outside
     /// that lock. Never expose a signature independent of a committed ballot.
-    fn recordManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, action: SuccessorAction) !SuccessorOutcome {
+    fn recordManagedSuccessor(self: *DataServer, mount: *IncomingLearnerMount, request: *const ReplacementReplica.SuccessorInstall, action: SuccessorAction, context: CheckpointContext) !SuccessorOutcome {
+        if (!context.setting_admin) return error.Forbidden;
+        try context.ensureActive();
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         if (mount.replacement_ranges != ranges or mount.router != &ranges.router) return error.PlacementIdentityMismatch;
         const keys = self.managed_range_keys orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -16640,7 +16642,7 @@ pub const DataServer = struct {
         const a = self.alloc;
         const replacement = request.current.replacement();
         try mount.floor.require(replacement);
-        const live = try observeManagedReplacement(self, a, ref);
+        const live = try self.readManagedReplacement(a, ref, context);
         const refreshed = try live.refresh(a, replacement);
         defer a.free(refreshed.voters);
         const prepared = try refreshed.prepare(a);
@@ -16677,7 +16679,7 @@ pub const DataServer = struct {
                 } },
             };
         };
-        const latest = try observeManagedReplacement(self, a, ref);
+        const latest = try self.readManagedReplacement(a, ref, context);
         if (!std.meta.eql(live, latest) or try self.reporterIncarnation() != reporter) return error.CheckpointActivationChanged;
         {
             try mount.driver.lock.lock(ranges.io);
@@ -16702,7 +16704,7 @@ pub const DataServer = struct {
                 return .{ .staged = candidate.recipient() };
             }
         }
-        const progress = try self.status_source.changeManagedCheckpoint(a, ManagedCohortMount.checkpointContext(self), &command);
+        const progress = try self.status_source.changeManagedCheckpoint(a, context, &command);
         if (action == .approve) try action.approve.decision.requireRetry(progress.decision orelse return error.InvalidResponse);
         return .{ .progress = progress };
     }
@@ -16884,9 +16886,13 @@ pub const DataServer = struct {
 
     fn observeManagedReplacement(ptr: *anyopaque, a: std.mem.Allocator, ref: ReplacementControl.Reference) !ReplacementControl.Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.readManagedReplacement(a, ref, ManagedCohortMount.checkpointContext(self));
+    }
+
+    fn readManagedReplacement(self: *DataServer, a: std.mem.Allocator, ref: ReplacementControl.Reference, context: CheckpointContext) !ReplacementControl.Observation {
         if (!self.store_registration_confirmed or self.background_jobs_shutdown.load(.acquire))
             return error.ReadUnavailable;
-        const current = try self.status_source.changeManagedCheckpoint(a, ManagedCohortMount.checkpointContext(self), &.{
+        const current = try self.status_source.changeManagedCheckpoint(a, context, &.{
             .inspect = .{ .ref = ref },
         });
         return current.live orelse error.CheckpointActivationChanged;
@@ -20361,17 +20367,28 @@ pub const DataServer = struct {
         // export and private-owner projection with the metadata head instead
         // of comparing these two different revision domains.
         const export_head = if (self.remote_metadata) |remote| try remote.fetchHead() else null;
-        const captured_catalog = if (self.status_source.standalone_hot_standby) |metadata_port| blk: {
-            const path = try std.fs.path.join(alloc, &.{ building_root, antfly.hot_standby.seed_materialization.standalone_metadata_name });
-            defer alloc.free(path);
-            break :blk try metadata_port.captureCatalogCheckpoint(alloc, io, path);
-        } else null;
+        const metadata_port = self.status_source.standalone_hot_standby;
+        const metadata_ring = if (metadata_port != null or self.api_server_cfg.deployment_mode.isStandalone())
+            try antfly.hot_standby.seed_topology.metadataKeyring()
+        else
+            null;
+        if (metadata_ring != null and metadata_port == null) return error.MissingStandaloneMetadataStore;
+        const metadata_name = antfly.hot_standby.seed_topology.metadataPath(metadata_ring);
+        const metadata_path = try std.fs.path.join(alloc, &.{ building_root, metadata_name });
+        defer alloc.free(metadata_path);
+        const metadata_target = try @import("../api/standalone_hot_standby.zig").CaptureTarget.init(metadata_path, request.generation, metadata_ring);
+        const captured_catalog = if (metadata_port) |port| try port.captureCatalogCheckpoint(alloc, io, metadata_target) else null;
         defer if (captured_catalog) |value| value.deinit(alloc);
         const exported = if (captured_catalog) |value| value.catalog_json else try self.write_source.catalog.exportCatalog(alloc);
         defer if (captured_catalog == null) alloc.free(exported);
         var parsed_export = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").Export, alloc, exported, .{ .allocate = .alloc_always });
         defer parsed_export.deinit();
         const metadata_snapshot = parsed_export.value;
+        if (metadata_ring != null) {
+            const pinned = metadata_snapshot.native_checkpoint orelse return error.InvalidStandaloneMetadataCheckpoint;
+            const captured = captured_catalog orelse return error.InvalidStandaloneMetadataCheckpoint;
+            if (!std.meta.eql(pinned, captured.checkpoint)) return error.InvalidStandaloneMetadataCheckpoint;
+        }
         try @import("../system_catalog/projection.zig").validatePolicyPrograms(alloc, metadata_snapshot.system_catalog.policy_publications, metadata_snapshot.policy_install_snapshots);
         var private = if (export_head) |head|
             try self.captureHotStandbyPrivateProvisioning(alloc, &.{ .status = .{ .metadata_epoch = head.metadata_epoch }, .tables = metadata_snapshot.tables, .ranges = metadata_snapshot.ranges })
@@ -20551,11 +20568,13 @@ pub const DataServer = struct {
         }
 
         const compact_native = try @import("../storage/hot_standby/restore_owner_registry.zig").compact(projection_alloc, native_projection.owners);
-        const metadata_artifact: ?HotStandbySeedSnapshotAuthArtifact = if (self.status_source.standalone_hot_standby) |metadata_hot_standby| blk: {
-            const path = try std.fs.path.join(projection_alloc, &.{ building_root, antfly.hot_standby.seed_materialization.standalone_metadata_name });
-            const checkpoint: @import("../api/standalone_hot_standby.zig").Checkpoint = if (captured_catalog) |value| .{ .size_bytes = value.checkpoint.size_bytes, .sha256 = value.checkpoint.sha256 } else try metadata_hot_standby.captureCheckpoint(io, path);
+        const metadata_artifact: ?HotStandbySeedSnapshotAuthArtifact = if (metadata_port) |port| blk: {
+            const checkpoint: @import("../api/standalone_hot_standby.zig").Checkpoint = if (captured_catalog) |value|
+                .{ .size_bytes = value.checkpoint.size_bytes, .sha256 = value.checkpoint.sha256 }
+            else
+                try port.captureCheckpoint(io, metadata_target);
             break :blk .{
-                .path = antfly.hot_standby.seed_materialization.standalone_metadata_name,
+                .path = metadata_name,
                 .size_bytes = checkpoint.size_bytes,
                 .sha256 = try projection_alloc.dupe(u8, &std.fmt.bytesToHex(checkpoint.sha256, .lower)),
             };
@@ -75549,7 +75568,7 @@ fn consumerTests() type {
                 fn apply(_: *anyopaque, _: antfly.hot_standby.replication_record.RecordView) !void {
                     return error.TestUnexpectedResult;
                 }
-                fn capture(_: *anyopaque, _: std.Io, _: []const u8) !@import("../api/standalone_hot_standby.zig").Checkpoint {
+                fn capture(_: *anyopaque, _: std.Io, _: @import("../api/standalone_hot_standby.zig").CaptureTarget) !@import("../api/standalone_hot_standby.zig").Checkpoint {
                     return error.TestUnexpectedResult;
                 }
                 fn private(_: *anyopaque, _: std.mem.Allocator, _: u64) !?std.json.Parsed(@import("../metadata/restore_provisioning_contract.zig").ProvisioningProjection) {
@@ -80849,8 +80868,11 @@ fn implementationTests() type {
                     fn apply(ptr: *anyopaque, record: antfly.hot_standby.replication_record.RecordView) !void {
                         try store(ptr).applyHotStandbyRecord(record);
                     }
-                    fn capture(ptr: *anyopaque, io: std.Io, path: []const u8) !port_mod.Checkpoint {
-                        const result = try store(ptr).exportHotStandbyCheckpoint(io, path);
+                    fn capture(ptr: *anyopaque, io: std.Io, destination: port_mod.CaptureTarget) !port_mod.Checkpoint {
+                        const result = switch (destination) {
+                            .plaintext => |path| try store(ptr).exportHotStandbyCheckpoint(io, path),
+                            .protected => |out| try store(ptr).exportProtectedHotStandbyCheckpoint(io, out.path, out.generation, out.keyring_path),
+                        };
                         return .{ .size_bytes = result.size_bytes, .sha256 = result.sha256 };
                     }
                     fn private(ptr: *anyopaque, allocator: std.mem.Allocator, epoch: u64) !?std.json.Parsed(staging.ProvisioningProjection) {
@@ -81813,7 +81835,7 @@ fn implementationTests() type {
                     try std.testing.expectEqualStrings("metadata-effects", record.payload);
                     self.applied += 1;
                 }
-                fn capture(_: *anyopaque, _: std.Io, _: []const u8) !metadata_port.Checkpoint {
+                fn capture(_: *anyopaque, _: std.Io, _: metadata_port.CaptureTarget) !metadata_port.Checkpoint {
                     return error.TestUnexpectedResult;
                 }
                 fn prepare(ptr: *anyopaque) !void {
@@ -81827,6 +81849,9 @@ fn implementationTests() type {
             };
             var probe: Probe = .{};
             const port: metadata_port.Port = .{ .ptr = &probe, .vtable = &.{ .bind_mirror = Probe.bind, .prepare_checkpoint = Probe.prepare, .apply_record = Probe.apply, .capture_checkpoint = Probe.capture, .capture_private = Probe.private } };
+            try std.testing.expect(try port.captureCatalogCheckpoint(std.testing.allocator, std.testing.io, .{ .plaintext = "unused.bin" }) == null);
+            const protected = try metadata_port.CaptureTarget.init("unused.afe", "generation-8", "ring");
+            try std.testing.expectError(error.InvalidStandaloneMetadataCheckpoint, port.captureCatalogCheckpoint(std.testing.allocator, std.testing.io, protected));
             var server = DataServer.initFromLocalMetadataSources(std.testing.allocator, .{ .replica_root_dir = "unused-metadata-port", .replica_catalog_path = "unused-metadata-port-catalog" }, .{ .ptr = &probe, .vtable = &.{ .admin_snapshot = Probe.admin, .free_admin_snapshot = Probe.freeAdmin } }, .{ .ptr = &probe, .vtable = &.{ .status = Probe.status }, .standalone_hot_standby = port });
             defer server.deinit();
             const record: antfly.hot_standby.replication_record.RecordView = .{ .kind = .metadata_mutation, .payload_codec = .json, .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = "metadata-effects" };

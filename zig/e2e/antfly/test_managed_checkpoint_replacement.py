@@ -907,6 +907,30 @@ class _Change:
                 return
         pytest.fail("managed checkpoint relay exceeded 64 frames")
 
+    def propose(self, phase, leader, term, applied):
+        """Repeat only an explicitly unsubmitted turn on the same cut."""
+        for _ in range(4):
+            reply = self.step(leader, "advance")["advance"]
+            if "proposed" in reply:
+                assert reply.keys() == {"proposed"}
+                position = reply["proposed"]
+                assert position["term"] == term and position["index"] > applied
+                return position
+            assert reply == {
+                "waiting": {
+                    "phase": phase,
+                    "leader": leader,
+                    "term": term,
+                    "applied": applied,
+                }
+            }
+            assert self.converge((leader,), applied, phase=phase) == (
+                leader,
+                term,
+                applied,
+            )
+        pytest.fail(f"replication did not hold for {phase} admission")
+
     def join(self):
         case = self.case
         self.operator.run(
@@ -923,8 +947,7 @@ class _Change:
         self.converge(self.survivors, floor + 1)
         assert self.status(case.outgoing, "open")["mounted"]
         leader, term, applied = self.converge(case.voters, floor + 1, phase="learner")
-        learner = self.step(leader, "advance")["advance"]["proposed"]
-        assert learner["term"] == term and learner["index"] > applied
+        learner = self.propose("learner", leader, term, applied)
         self.converge(case.voters, learner["index"])
         initial_recipient = self.status(case.incoming)["recipient"]
         self.copy(case.incoming)
@@ -959,8 +982,7 @@ class _Change:
             # leader-side replication without replaying an advance request.
             ready = self.converge((leader,), applied, phase=phase)
             assert ready == (leader, term, applied)
-            position = self.step(leader, "advance")["advance"]["proposed"]
-            assert position["term"] == term and position["index"] > applied
+            position = self.propose(phase, leader, term, applied)
             positions[phase] = position
             applied = position["index"]
         leader, _, _ = self.converge(self.successors, applied)
@@ -1079,6 +1101,38 @@ class _Change:
             # A lost final reply can be recovered after private owner close.
             _require_archive(self.step(node, "finish", finish)["progress"], archive)
         return floor
+
+
+def test_proposal_only_repeats_an_explicit_wait_on_the_same_raft_cut():
+    class Driver:
+        def __init__(self, first):
+            self.first = first
+            self.calls = 0
+            self.checks = 0
+
+        def step(self, node, action):
+            assert (node, action) == (6, "advance")
+            self.calls += 1
+            if self.calls == 1:
+                if self.first is None:
+                    raise TimeoutError
+                return {"advance": self.first}
+            return {"advance": {"proposed": {"term": 7, "index": 43}}}
+
+        def converge(self, nodes, applied, *, phase):
+            assert (nodes, applied, phase) == ((6,), 42, "joint")
+            self.checks += 1
+            return 6, 7, 42
+
+    cut = {"phase": "joint", "leader": 6, "term": 7, "applied": 42}
+    fresh = Driver({"waiting": cut})
+    assert _Change.propose(fresh, "joint", 6, 7, 42) == {"term": 7, "index": 43}
+    assert (fresh.calls, fresh.checks) == (2, 1)
+    for first in (None, {"waiting": dict(cut, term=8)}, {"acknowledged": {}}):
+        driver = Driver(first)
+        with pytest.raises(TimeoutError if first is None else AssertionError):
+            _Change.propose(driver, "joint", 6, 7, 42)
+        assert (driver.calls, driver.checks) == (1, 0)
 
 
 def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replacement):

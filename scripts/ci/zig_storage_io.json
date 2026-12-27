@@ -582,6 +582,10 @@
     ["writeImmutableFile", "createFileAtomic", "writeStreamingAll"],
     ["writeTestFile", "createFile", "writeStreamingAll"]
   ],
+  "antfly/src/storage/hot_standby/metadata_checkpoint.zig": [
+    ["seal", "writer"],
+    ["scan", "openFile"]
+  ],
   "antfly/src/storage/hot_standby/metadata_effects.zig": [
     ["write", "writeStreamingAll"],
     ["finish", "writeStreamingAll"]

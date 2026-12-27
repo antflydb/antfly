@@ -476,6 +476,13 @@ pub const Prepared = struct {
         return true;
     }
 
+    /// A false result does not grant permission to propose. nextChange still
+    /// verifies the cut, replication and every required acknowledgment.
+    pub fn waitingForPeers(self: *const Prepared, engine: *const Core.raft.Raft, phase: Phase) bool {
+        const status = engine.status();
+        return self.canLead(engine, status) and !self.replicated(engine, status, phase);
+    }
+
     /// A leader's local apply can precede the last required append reply.
     /// Sample under the owner lock without flushing a watermark, pinning the
     /// joint witness or signing a barrier. nextChange rechecks at proposal.
@@ -990,12 +997,15 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
         // Querying replication progress never advances a joint witness.
         const pinned = wal.managed_joint != null;
         try t.expectEqual(@as(?membership_intent.Phase, phase), try prepared.replicatedPhase(a, &wal, &engine, leader));
+        try t.expect(!prepared.waitingForPeers(&engine, phase));
         try t.expectEqual(pinned, wal.managed_joint != null);
         engine.soft_state.role = .follower;
+        try t.expect(!prepared.waitingForPeers(&engine, phase));
         try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
         engine.soft_state.role = .leader;
         if (phase == .learner) {
             for (engine.progress) |*peer| peer.recent_active = false;
+            try t.expect(prepared.waitingForPeers(&engine, phase));
             try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
             for (engine.progress) |*peer| peer.recent_active = true;
         }
@@ -1040,14 +1050,17 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
             const incoming = std.mem.indexOfScalar(u64, engine.peers, 4).?;
             const saved = engine.progress[incoming];
             engine.progress[incoming].recent_active = false;
+            try t.expect(prepared.waitingForPeers(&engine, phase));
             try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
             engine.progress[incoming] = saved;
             engine.progress[incoming].match_index -= 1;
+            try t.expect(prepared.waitingForPeers(&engine, phase));
             try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
             try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
             engine.progress[incoming] = saved;
         }
         engine.pending_conf_index = wal.completedAppliedIndex() + 1;
+        try t.expect(!prepared.waitingForPeers(&engine, phase));
         try t.expect(try prepared.replicatedPhase(a, &wal, &engine, leader) == null);
         try t.expectError(error.PlacementNotReady, prepared.nextChange(a, &wal, &engine, leader, required));
         engine.pending_conf_index = 0;

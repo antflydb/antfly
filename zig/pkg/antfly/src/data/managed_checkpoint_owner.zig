@@ -163,6 +163,69 @@ pub const Response = union(enum) {
     }
 };
 
+/// One synchronous owner call shares the operator deadline and both sources
+/// of cancellation. The one-second cohort heartbeat budget does not apply to
+/// durable installation or approval, which also wait for Raft application.
+pub const CallBudget = struct {
+    request: Context,
+    shutdown: *const std.atomic.Value(bool),
+
+    pub fn init(request: Context, shutdown: *const std.atomic.Value(bool)) !CallBudget {
+        if (!request.setting_admin) return error.Forbidden;
+        if (shutdown.load(.acquire)) return error.ReadUnavailable;
+        var bounded = try request.platformDeadline();
+        const limit = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s;
+        bounded.deadline_io = null;
+        bounded.deadline_ns = @min(bounded.deadline_ns orelse limit, limit);
+        return .{ .request = bounded, .shutdown = shutdown };
+    }
+
+    fn canceled(raw: *const anyopaque) bool {
+        const self: *const CallBudget = @ptrCast(@alignCast(raw));
+        return self.shutdown.load(.acquire) or self.request.cancellation.isCancelled();
+    }
+
+    fn check(raw: *const anyopaque) anyerror!void {
+        const self: *const CallBudget = @ptrCast(@alignCast(raw));
+        if (self.shutdown.load(.acquire)) return error.Canceled;
+        try self.request.cancellation.check();
+    }
+
+    pub fn context(self: *const CallBudget) Context {
+        var result = self.request;
+        result.cancellation = .{ .ptr = self, .is_cancelled_fn = canceled, .check_fn = check };
+        return result;
+    }
+};
+
+test "managed checkpoint activation owner preserves one request budget through approval" {
+    const t = std.testing;
+    var shutdown = std.atomic.Value(bool).init(false);
+    var disconnect = std.atomic.Value(bool).init(false);
+    try t.expectError(error.Forbidden, CallBudget.init(.{}, &shutdown));
+    try t.expectError(error.DeadlineExceeded, CallBudget.init(.{ .setting_admin = true, .deadline_ns = 0 }, &shutdown));
+    const end = @import("antfly_platform").time.monotonicNs() +| 12 * std.time.ns_per_s;
+    const budget = try CallBudget.init(.{
+        .setting_admin = true,
+        .deadline_ns = end,
+        .cancellation = .fromAtomic(&disconnect),
+    }, &shutdown);
+    const call = budget.context();
+    try t.expectEqual(end, call.deadline_ns.?);
+    try t.expectEqual(end, budget.context().deadline_ns.?);
+    try call.ensureActive();
+    disconnect.store(true, .release);
+    try t.expect(call.isCancellationRequested());
+    try t.expectError(error.Canceled, call.ensureActive());
+    disconnect.store(false, .release);
+    const bounded = try CallBudget.init(.{ .setting_admin = true }, &shutdown);
+    try t.expect(bounded.context().deadline_ns.? > end);
+    shutdown.store(true, .release);
+    try t.expect(bounded.context().isCancellationRequested());
+    try t.expectError(error.Canceled, call.ensureActive());
+    try t.expectError(error.ReadUnavailable, CallBudget.init(.{ .setting_admin = true }, &shutdown));
+}
+
 /// The allocator belongs to the server. Never retain an HTTP request,
 /// its deadline, a borrowed peer endpoint or a caller's secret.
 pub const State = struct {
