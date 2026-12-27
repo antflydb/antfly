@@ -240,6 +240,9 @@ def test_cli_fingerprints_and_duplicate_fields(inputs, tmp_path, monkeypatch, ca
         "host:443/path",
         "ho st:123",
         "host:70000",
+        "*.example.org:443",
+        "host1,host2:443",
+        "%2A.example.org:443",
     ],
 )
 def test_invalid_pinned_authority(inputs, bad):
@@ -247,6 +250,17 @@ def test_invalid_pinned_authority(inputs, bad):
     plan["hops"][0]["endpoint"] = data["hops"][0]["endpoint"] = bad
     with pytest.raises(ValueError):
         verify(plan, data, NOW)
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "[::1]", "[fdac::7]", "edge-1.example.org."]
+)
+def test_concrete_pinned_authorities(inputs, host):
+    plan, data = inputs
+    endpoint = host + ":443"
+    for doc in inputs:
+        doc["hops"][0]["endpoint"] = endpoint
+    assert verify(plan, data, NOW)["verified_hops"][0]["endpoint"] == endpoint
 
 
 def test_closed_proxy_cycle_cannot_replace_a_terminal_server(inputs):
@@ -1040,6 +1054,9 @@ def test_archive_route_receipt_keeps_both_tls_legs_and_the_service_observation(
         ("independent_deployment", False),
         ("later_build", False),
         ("later_signature", True),
+        ("same_session", True),
+        ("later_session", False),
+        ("other_deployment_session", False),
     ],
 )
 def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
@@ -1089,7 +1106,7 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
     )
     interval = dict(started_at=when, completed_at=when)
     first = dict(scope, run_id="earlier") if claim.startswith("later") else scope
-    if claim == "independent_deployment":
+    if claim in ("independent_deployment", "other_deployment_session"):
         first = dict(scope, deployment="other")
     gcs = dict(
         environment="gcs",
@@ -1116,6 +1133,7 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
         "ML-DSA-87" if claim == "compatible" else "ML-DSA-65"
     )
     check(fleet.GCS, gcs_transport.verify, gcs, plan, events)
+    connection = events["hops"][0]["connection_id"]
 
     s3 = dict(
         audit="s3-restore",
@@ -1139,6 +1157,9 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
         hop = doc["hops"][0]
         if claim in ("instance", "later_build", "independent_deployment"):
             hop.update(client_instance_id="restore", client_build_sha256="6" * 64)
+        elif claim.endswith("_session"):
+            if index:
+                hop["connection_id"] = connection
         elif claim == "mutual_tls":
             hop["mutual_tls"] = mutual_tls[index]["hops"][1]["mutual_tls"]
         elif claim in ("issuer_rotation", "no_chain_claim"):

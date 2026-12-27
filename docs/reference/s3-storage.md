@@ -431,6 +431,13 @@ satisfy the selected upload's part count. Repeat `--cloudtrail-log` for
 each JSON or gzip file. The verifier accepts identical duplicate events
 and rejects conflicting records that share a transfer event ID across
 files, regardless of input order.
+
+When you pin a recovery transport, include the bucket owner, caller role
+session ID and TLS host header in all recovery GET and HEAD events. Each
+attempt must use the approved endpoint, meet its minimum key exchange
+policy and match its pinned record cipher when specified. The completed
+GET must also match the exact request ID and negotiated group recorded by
+the collectors.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 The offline verifier streams the `Records` array and checks the end of

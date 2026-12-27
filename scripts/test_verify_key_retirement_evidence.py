@@ -8566,6 +8566,9 @@ def test_gcs_fleet_matches_actual_download_to_deployed_route(
         "changed_run",
         "changed_route",
         "changed_report",
+        "changed_session_group",
+        "changed_session_client",
+        "changed_session_alpn",
     ],
 )
 def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, case):
@@ -8580,7 +8583,10 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     other.update(id="other", report="other.json", inventory="other.inventory")
     plan.update(scopes=[entry, other], fleet_retiring_keys=entry["retiring_keys"])
     duplicate = reports["other"] = deepcopy(audit)
-    same_object = case not in ("distinct", "changed_generation")
+    # Independent GETs on a shared TLS session have different request IDs,
+    # generations and reports. Only the connection observations overlap.
+    distinct = case == "distinct" or case.startswith("changed_session_")
+    same_object = not distinct and case != "changed_generation"
     other["scope"]["prefix"] = duplicate["prefix"] = "" if same_object else "warm/"
     if not same_object:
         duplicate["copies"][0].update(name="warm/one", generation="13")
@@ -8600,7 +8606,7 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
     ).hexdigest()
     for scope, report, copy, request in (
         (entry, audit, source, "media-42"),
-        (other, duplicate, item, "media-43" if case == "distinct" else "media-42"),
+        (other, duplicate, item, "media-43" if distinct else "media-42"),
     ):
         folder = tmp_path / scope["id"]
         folder.mkdir()
@@ -8639,8 +8645,16 @@ def test_gcs_fleet_binds_download_across_transport_plans(inventories, tmp_path, 
             for document in (route, events):
                 for side in ("client_request", "server_request"):
                     document["hops"][0][side]["principal_sha256"] = "aa" * 32
-        elif scope is other and case == "changed_route":
+        elif scope is other and case in ("changed_route", "changed_session_group"):
             events["hops"][0]["key_exchange"] = "SecP384r1MLKEM1024"
+        elif scope is other and case == "changed_session_client":
+            for document in (route, events):
+                document["hops"][0]["client"] = "another-reader"
+        elif case == "changed_session_alpn":
+            for document in (route, events):
+                document["hops"][0]["alpn_protocol"] = (
+                    "http/1.1" if scope is other else "h2"
+                )
         pin_gcs_transport(folder, pins, route, events)
         for field in ("plan", "evidence"):
             pins[field] = str((folder / pins[field]).relative_to(tmp_path))
@@ -11561,6 +11575,9 @@ def pinned_s3_versions(inventories, tmp_path):
         "different_group",
         "bad_retry",
         "unpinned_retry",
+        "retry_host",
+        "head_host",
+        "retry_cipher",
         "different_version",
         "conflicting_export",
         "late",
@@ -11643,6 +11660,17 @@ def test_s3_fleet_requires_exact_tls_receipts_for_identical_versions(
         retry["tlsDetails"]["keyExchange"] = "x25519"
     elif fault == "unpinned_retry":
         del retry["requestParameters"]["versionId"]
+    elif fault in ("retry_host", "head_host"):
+        retry["tlsDetails"]["clientProvidedHostHeader"] = "other-host"
+        if fault == "head_host":
+            retry["eventName"] = "HeadObject"
+            del retry["errorCode"]
+    elif fault == "retry_cipher":
+        for doc in (routes, events):
+            doc["hops"][0]["cipher_suite"] = "TLS_AES_256_GCM_SHA384"
+        for row in (a, records[1][-1]):
+            row["tlsDetails"]["cipherSuite"] = "TLS_AES_256_GCM_SHA384"
+        retry["tlsDetails"]["cipherSuite"] = "TLS_AES_128_GCM_SHA256"
     elif fault == "different_version":
         b["requestParameters"]["versionId"] = a["requestParameters"]["versionId"]
     elif fault == "conflicting_export":

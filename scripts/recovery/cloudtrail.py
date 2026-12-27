@@ -302,6 +302,10 @@ def verify_s3_tls(
         "GetObject": (recovery[1],),
         "HeadObject": (writer[1], recovery[1]),
     }
+
+    def recovery_read(operation, principal):
+        return operation in ("GetObject", "HeadObject") and principal == recovery[1]
+
     for event in records:
         event_id = event.get("eventID")
         parameters = event.get("requestParameters") or {}
@@ -351,7 +355,9 @@ def verify_s3_tls(
             or event_id in selected
         ):
             evidence = _transfer_evidence(
-                event, scoped=recovery_transport is not None and event_id in event_ids
+                event,
+                scoped=recovery_transport is not None
+                and (event_id in event_ids or recovery_read(operation, principal)),
             )
             if event_id in unscoped_ids or (
                 event_id in selected and selected[event_id] != evidence
@@ -404,11 +410,7 @@ def verify_s3_tls(
             if event["version_id"] != recovery_version:
                 raise VerificationError("S3 response differs from the expected version")
             result["version"] = recovery_version
-        if (
-            operation in ("GetObject", "HeadObject")
-            and principal == recovery[1]
-            and recovery_version is not None
-        ):
+        if recovery_read(operation, principal) and recovery_version is not None:
             if parameters.get("versionId") != recovery_version:
                 raise VerificationError(
                     "S3 recovery read did not request the expected version"
@@ -458,6 +460,11 @@ def verify_s3_tls(
             selected[writer[0]],
             selected[recovery[0]],
             tls_policy,
+            (
+                selected[event_id]
+                for event_id, (operation, principal) in additional_attempts.items()
+                if recovery_read(operation, principal)
+            ),
         )
     if multipart is None:
         return report
@@ -560,10 +567,6 @@ def _verify_s3_recovery_reads(records, downloads):
             raise VerificationError("S3 request differs from the recovery inventory")
         # Keep retries and metadata probes in scope, but never credit them
         # as the independently observed full-object transfer.
-        policy = download.terminal["policy"]
-        if policy == "require_mlkem1024_mldsa87":
-            policy = "require_mlkem1024"
-        verify_cloudtrail_tls(row, "S3 recovery", policy)
         if operation != "GetObject" or "errorCode" in row or "errorMessage" in row:
             download.confirm_session(row)
             if is_expected:

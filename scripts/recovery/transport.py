@@ -18,9 +18,12 @@
 Run python3 -m scripts.recovery.transport PLAN.json EVIDENCE.json from the
 repository root. The operator authenticates collector provenance and supplies
 a unique run_id and the complete list of links, including both sides of each
-terminating proxy. Each connection_id identifies a distinct observed session.
+terminating proxy. Each connection_id identifies a distinct observed session
+within a deployment and run, even across independent recovery plans.
 A hop's observed_at is the oldest observation in its handshake and negative
-controls. An endpoint is the expected TLS authority including its port.
+controls. An endpoint is one concrete TLS hostname or IP address with its
+port. Use the DNS wire spelling (A-labels for internationalized names)
+and brackets for IPv6 addresses.
 For virtual hosts, pin server_spki_sha256 (lowercase SHA-256 of the leaf's
 DER SubjectPublicKeyInfo) and alpn_protocol (the selected protocol, such as
 postgresql or h2). Supply independent observations on each applicable hop.
@@ -110,12 +113,28 @@ _OBSERVATION = (
 _SCOPE = {"version", "deployment", "run_id", "hops"}
 
 
+def accepts_group(policy, group):
+    return isinstance(group, str) and group in _GROUPS[policy]
+
+
 def _text(value):
     return (
         isinstance(value, str)
         and value
         and value.isprintable()
         and value.strip() == value
+    )
+
+
+def _concrete_host(host):
+    # urlsplit validates bracketed addresses and the port but also accepts
+    # URI reg-names such as wildcards, host lists and percent escapes.
+    if host.startswith("["):
+        return re.fullmatch(r"\[[a-fA-F0-9:.]+(?:%[A-Za-z0-9_.-]+)?\]", host)
+    name = host.removesuffix(".")
+    return len(name) <= 253 and all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in name.split(".")
     )
 
 
@@ -144,8 +163,7 @@ def _hops(data, plan=False):
             or not address.port
             or address.username is not None
             or address.netloc != endpoint
-            or "\\" in endpoint
-            or any(c.isspace() for c in endpoint)
+            or not _concrete_host(endpoint.rpartition(":")[0])
         ):
             raise ValueError("expected TLS authority with an explicit port")
         if hop["id"] in result or hop["client"] == hop["server"]:
@@ -175,6 +193,36 @@ def identity_bindings(verified):
             raise ValueError(f"conflicting ML-DSA signatures for pinned SPKI on {name}")
 
     for row in verified["verified_hops"]:
+        # Overlapping inventories can describe one TLS session under
+        # different hop IDs. Its endpoints and negotiated parameters are
+        # immutable even if one plan requires fewer optional observations.
+        session = (
+            "recovery_tls_session",
+            verified["deployment"],
+            verified["run_id"],
+            row["connection_id"],
+        )
+        bindings[session] = tuple(
+            row[k] for k in ("channel", "client", "server", "endpoint", "key_exchange")
+        )
+        for field in (
+            *_DIGESTS,
+            *_INSTANCES,
+            "alpn_protocol",
+            "cipher_suite",
+            "server_signature",
+            "chain_mldsa87",
+        ):
+            if field in row:
+                bindings[(*session, field)] = row[field]
+        if "mutual_tls" in row:
+            bindings[(*session, "client_spki")] = row["mutual_tls"][
+                "client_spki_sha256"
+            ]
+        if "issuer_rotation" in row:
+            bindings[(*session, "issuer")] = row["issuer_rotation"][
+                "active_spki_sha256"
+            ]
         # A process can be both client and server. Its build may change
         # between drills, whereas the key's parameter set never changes.
         for side in ("client", "server"):
@@ -507,8 +555,7 @@ def verify(plan, evidence, now=None):
             raise ValueError(f"negotiated and rejected ML-KEM-768 for {name}")
         if (
             row.get("tls_version") != "TLSv1.3"
-            or not isinstance(group, str)
-            or group not in _GROUPS[policy]
+            or not accepts_group(policy, group)
             or row.get("peer_verified") is not True
             or row.get("classical_kex_rejected") is not True
             or (policy != "require_hybrid" and row.get("mlkem768_rejected") is not True)

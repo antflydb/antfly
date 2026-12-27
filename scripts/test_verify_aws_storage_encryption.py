@@ -343,6 +343,32 @@ class AwsEncryptionTest(unittest.TestCase):
             tls["cipherSuite"] = "TLS_AES_256_GCM_SHA384"
             self.assertEqual(replay_s3_transport(root, pinned)[0], 0)
 
+            # A matching GET cannot qualify a different session's retry
+            # or a metadata request that took an unapproved route.
+            pinned["plan"]["hops"][0]["policy"] = "require_mlkem1024"
+            pinned["evidence"]["hops"][0]["mlkem768_rejected"] = True
+            for action in ("GetObject", "HeadObject"):
+                retry = deepcopy(pinned["records"][1])
+                retry.update(eventName=action, eventID="retry", requestID="attempt")
+                if action == "GetObject":
+                    retry["errorCode"] = "SlowDown"
+                pinned["records"].append(retry)
+                self.assertEqual(replay_s3_transport(root, pinned)[0], 0)
+                for section, key, value in (
+                    (None, "recipientAccountId", "222222222222"),
+                    (None, "requestID", "s3-request"),
+                    ("userIdentity", "principalId", "OTHER:restore-job"),
+                    ("tlsDetails", "clientProvidedHostHeader", "other-host"),
+                    ("tlsDetails", "keyExchange", "X25519MLKEM768"),
+                    ("tlsDetails", "cipherSuite", "TLS_AES_128_GCM_SHA256"),
+                ):
+                    with self.subTest(action=action, key=key):
+                        changed = deepcopy(pinned)
+                        row = changed["records"][-1]
+                        (row if section is None else row[section])[key] = value
+                        self.assertEqual(replay_s3_transport(root, changed)[0], 1)
+                pinned["records"].pop()
+
             # Both endpoints and the plan can agree about a different principal or version.
             for field in ("principal_sha256", "resource_sha256"):
                 other = deepcopy(fixture)
@@ -360,6 +386,11 @@ class AwsEncryptionTest(unittest.TestCase):
             fixture["records"].append(retry)
             self.assertEqual(replay_s3_transport(root, fixture)[0], 1)
             retry["errorCode"] = "SlowDown"
+            self.assertEqual(replay_s3_transport(root, fixture)[0], 0)
+            # A different connection may negotiate either approved hybrid group.
+            retry["tlsDetails"] = dict(
+                retry["tlsDetails"], keyExchange="X25519MLKEM768"
+            )
             self.assertEqual(replay_s3_transport(root, fixture)[0], 0)
 
     def test_historical_s3_versions_are_validated_even_below_delete_markers(self):

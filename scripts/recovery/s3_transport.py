@@ -135,30 +135,34 @@ class Download:
     last: datetime
 
     def confirm_session(self, event):
+        authority = self.request["authority"]
+        tls = event["tlsDetails"]
         if (
             event["awsRegion"] != self.region
             or event["recipientAccountId"] != self.owner
             or event["userIdentity"].get("principalId") != self.principal_id
             or "invokedBy" in event["userIdentity"]
+            or event["host"] not in (authority, authority.removesuffix(":443"))
+            or tls.get("tlsVersion") != "TLSv1.3"
+            or not transport.accepts_group(
+                self.terminal["policy"], tls.get("keyExchange")
+            )
+            or (
+                "cipher_suite" in self.terminal
+                and self.terminal["cipher_suite"] != tls.get("cipherSuite")
+            )
         ):
             raise VerificationError(
-                "S3 event differs from the recovery role, session or owner"
+                "S3 event differs from the recovery session or TLS endpoint"
             )
 
     def confirm_get(self, event):
-        # Callers have checked the direct GetObject operation, success, TLS
-        # policy, key, version and full principal ARN before this join.
+        # Only the complete GET must match the specific handshake observed
+        # by both collectors. Other attempts must still meet its policy.
         self.confirm_session(event)
-        authority = self.request["authority"]
         if (
             self.request["request_id"] != event["requestID"]
-            or event["host"] not in (authority, authority.removesuffix(":443"))
             or self.terminal["key_exchange"] != event["tlsDetails"]["keyExchange"]
-            or (
-                "cipher_suite" in self.terminal
-                and self.terminal["cipher_suite"]
-                != event["tlsDetails"].get("cipherSuite")
-            )
             or type(event.get("bytes")) is not int
             or event["bytes"] != self.size
             or not self.first <= timestamp(event["eventTime"]) <= self.last
@@ -251,7 +255,7 @@ def _check_restore(report):
         raise VerificationError("missing S3 restore key dependency")
 
 
-def verify(inputs, region, bucket, key, version, write, read, tls_policy):
+def verify(inputs, region, bucket, key, version, write, read, tls_policy, other_reads):
     """A fresh-key drill must also prove which version its writer produced."""
     digest, report_sha256, docs = inputs
     report, plan = docs["report"], docs["plan"]
@@ -283,6 +287,10 @@ def verify(inputs, region, bucket, key, version, write, read, tls_policy):
     ):
         raise VerificationError("S3 transfer differs from writer or recovery scope")
     download.confirm_get(read)
+    for attempt in other_reads:
+        download.confirm_session(attempt)
+        if attempt["requestID"] == read["requestID"]:
+            raise VerificationError("ambiguous S3 recovery request ID")
     probe = download.request["probe_id"]
     if tls_policy == "require_mlkem1024" and any(
         hop.get("probe_id") == probe and hop["policy"] == "require_hybrid"
