@@ -32,6 +32,7 @@ import requests
 from conftest import data_control_tick_ms, finish_create_table
 from test_hourly_statement import (
     recovery_evidence,
+    ADMISSION_MISS_FIELDS,
     COMMIT_FIELDS,
     ROUTE_FIELDS,
     acquisition_profile,
@@ -56,6 +57,7 @@ from test_hourly_statement import (
     hourly_fields,
     hourly_query,
     hourly_resources,
+    nearest_rank,
     percentile_99_ms,
     require_retirement,
     slow_operation_summary,
@@ -122,7 +124,7 @@ def test_worker_io_coverage_is_numeric_and_bounded():
 
 _RETIREMENT = re.compile(
     r"statement_retirement statement_id=([0-9]{39}) "
-    r"outcome=(background|inline_capacity|inline_duplicate|inline_submission_failed|inline_unsupported) "
+    r"outcome=(background|deferred_duplicate|inline_capacity|inline_duplicate|inline_submission_failed|inline_unsupported) "
     r"occupied=([0-9]{1,2}) capacity=([0-9]{1,2})"
 )
 
@@ -169,7 +171,7 @@ def paired_write_summary(lines):
         return result
     if outcome == "inline_capacity" and (not capacity or occupied != capacity):
         return result
-    if outcome == "inline_duplicate" and not capacity:
+    if outcome in ("inline_duplicate", "deferred_duplicate") and not capacity:
         return result
     if (
         outcome in ("background", "inline_submission_failed")
@@ -290,6 +292,8 @@ def test_retirement_requires_an_unambiguous_paired_commit(tmp_path):
     for outcome, used in (
         ("inline_capacity", 2),
         ("inline_duplicate", 0),
+        ("deferred_duplicate", 0),
+        ("deferred_duplicate", 2),
         ("inline_submission_failed", 1),
     ):
         assert run(f"{prefix}{outcome} occupied={used} capacity=2") == dict(
@@ -307,6 +311,7 @@ def test_retirement_requires_an_unambiguous_paired_commit(tmp_path):
         accepted.replace("occupied=1", "occupied=2"),
         accepted.replace("occupied=1", "occupied=3"),
         accepted.replace("background", "inline_capacity"),
+        prefix + "deferred_duplicate occupied=0 capacity=0",
     ):
         assert run(bad) is None
 
@@ -1192,6 +1197,37 @@ antfly_statement_visibility_waits_total antfly_statement_visibility_wait_ns_tota
 )
 
 
+CAPTURE_CONFLICT = re.compile(
+    r'antfly_statement_capture_conflicts_total\{observed="((?:primary|replay)_(?:mutation|capture|other)|transaction)"\} (\d+)'
+)
+
+
+def test_native_capture_conflicts_keep_only_bounded_states(monkeypatch):
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(
+        headers={},
+        raise_for_status=lambda: None,
+        text="\n".join(
+            f'antfly_statement_capture_conflicts_total{{observed="{reason}"}} {count}'
+            for reason, count in [
+                ("primary_mutation", 6),
+                ("primary_other", 2),
+                ("replay_capture", 4),
+                ("transaction", 0),
+                ("unknown", 1),
+            ]
+        ),
+    )
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    assert debt_sample(SimpleNamespace(health_url="http://localhost")) == {
+        "capture_primary_mutation_total": 6,
+        "capture_primary_other_total": 2,
+        "capture_replay_capture_total": 4,
+        "capture_transaction_total": 0,
+    }
+
+
 def debt_sample(server):
     sent = time.monotonic_ns()
     response = requests.get(
@@ -1204,6 +1240,9 @@ def debt_sample(server):
         name, _, value = line.partition(" ")
         if name in DEBT_GAUGES and value.isdecimal():
             values[name] = int(value)
+        if match := CAPTURE_CONFLICT.fullmatch(line):
+            values["capture_" + match[1] + "_total"] = int(match[2])
+            continue
         match = re.fullmatch(
             r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|flush|compaction|recovery|replay)"\} ([0-9]+(?:\.[0-9]+)?)',
             line,
@@ -1885,6 +1924,19 @@ class ReaderWindow:
         self.stop = Event()
         self.lock = Lock()
         self.end = None
+        self.last_response_ns = 0
+
+    def record_reader(self, completions):
+        # Each reader issues sequentially. Publish just its last response,
+        # including errors, after the timed loop and before the reader joins.
+        if completions:
+            with self.lock:
+                self.last_response_ns = max(self.last_response_ns, completions[-1][1])
+
+    def workload_end_ns(self):
+        # Read after joining all readers. Isolated reads finish before the
+        # writer starts. A write-only run ends at its last receipt.
+        return max(self.end or 0, self.last_response_ns)
 
     def start(self, origin, period):
         # Take the timestamp after log inspection, which can cross a slot.
@@ -1922,6 +1974,21 @@ def test_reader_window_uses_dispatch_slot_and_closes_at_final_confirmation(monke
     assert window.start(1000, 0) is None
     stream = reader_stream([(1301, 1410, 4, "scan")], 1000, window.end, 100)
     assert (stream["missed"], stream["issued"], stream["drained"]) == (3, 1, 1)
+
+
+def test_reader_end_uses_last_response_including_drained_errors(monkeypatch):
+    window = ReaderWindow()
+    window.record_reader([])
+    window.record_reader([(1, 4, 0, "scan")])
+    assert window.workload_end_ns() == 4  # isolated reads
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 10)
+    assert window.close() == window.workload_end_ns() == 10
+    window.record_reader([(2, 6, 0, "scan"), (7, 17, 0, None)])
+    window.record_reader([(5, 12, 0, "materialized_temporal")])
+    assert window.close() == 10
+    assert window.workload_end_ns() == 17
+    empty = ReaderWindow()
+    assert empty.close() == empty.workload_end_ns() == 10
 
 
 def reader_stream(events, origin, end, period):
@@ -1983,6 +2050,14 @@ def test_reader_stream_unpaced_has_no_imputed_schedule():
         assert data[field] is None
 
 
+def latency_quantiles(bins):
+    """Convert the merged microsecond histogram only after measurement."""
+    return {
+        f"p{p}_ms": nearest_rank(bins, p) / 1_000 if bins else None
+        for p in (50, 95, 99)
+    }
+
+
 def client_latencies(latency):
     """Keep route evidence separate from the latency of all client attempts."""
     normal, forced = Counter(), Counter()
@@ -2003,10 +2078,7 @@ def client_latencies(latency):
                 other += bins.total()
 
     def summary(bins):
-        return dict(
-            count=bins.total(),
-            p99_ms=percentile_99_ms(bins) / 1_000 if bins else None,
-        )
+        return dict(count=bins.total(), **latency_quantiles(bins))
 
     def attempts(successes, failures):
         return dict(**summary(successes + failures), failures=failures.total())
@@ -2075,18 +2147,24 @@ def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
         }
     )
     assert counts["normal"] == dict(
-        count=100, p99_ms=260, fallback_count=2, other_count=0, fallback_fraction=0.02
+        count=100,
+        p50_ms=10,
+        p95_ms=10,
+        p99_ms=260,
+        fallback_count=2,
+        other_count=0,
+        fallback_fraction=0.02,
     )
-    assert counts["forced"] == dict(count=100, p99_ms=220)
+    assert counts["forced"] == dict(count=100, p50_ms=120, p95_ms=120, p99_ms=220)
     assert counts["attempts"] == {
-        "normal": dict(count=103, p99_ms=900, failures=3),
-        "forced": dict(count=104, p99_ms=800, failures=4),
-        "all": dict(count=207, p99_ms=900, failures=7),
+        "normal": dict(count=103, p50_ms=10, p95_ms=10, p99_ms=900, failures=3),
+        "forced": dict(count=104, p50_ms=120, p95_ms=220, p99_ms=800, failures=4),
+        "all": dict(count=207, p50_ms=120, p95_ms=220, p99_ms=900, failures=7),
     }
     unknown = client_latencies({"normal/unreported": Counter({20_000: 1})})
     assert unknown["normal"]["other_count"] == 1
     assert unknown["normal"]["fallback_fraction"] is None
-    assert unknown["forced"] == dict(count=0, p99_ms=None)
+    assert unknown["forced"] == dict(count=0, p50_ms=None, p95_ms=None, p99_ms=None)
 
 
 def duration_bin_us(ns):
@@ -2110,6 +2188,7 @@ class NativePhases:
         self.admission_counts = Counter()
         self.slowest_admission = None
         self.admission_paths = defaultdict(Counter)
+        self.admission_miss_paths = defaultdict(Counter)
         self.slow_admission = Counter()
 
     def observe(self, result, elapsed_ns, shards):
@@ -2126,15 +2205,27 @@ class NativePhases:
         # separate the joint population before comparing tail latencies.
         attempts = row.get("admission_attempts")
         repins = row.get("admission_alignment_repins")
+        outer = "unknown_attempts"
+        if attempts:
+            outer = "retried" if attempts > 1 else "first"
         if not attempts or repins is None:
             path = "unknown"
         else:
-            path = "retried" if attempts > 1 else "first"
-            path += "_repinned" if repins else "_no_repins"
-        self.admission_paths[path][duration_bin_us(row["admission_elapsed_ns"])] += 1
+            path = outer + ("_repinned" if repins else "_no_repins")
+        elapsed = row["admission_elapsed_ns"]
+        duration = duration_bin_us(elapsed)
+        self.admission_paths[path][duration] += 1
+        # The legacy paths partition by outer attempts and alignment.
+        # Independently partition the same requests by outer attempts
+        # and misses. A miss can happen inside a successful first attempt.
+        # A partial profile can prove a miss but cannot prove its absence.
+        misses = [row.get("admission_" + key) for key in ADMISSION_MISS_FIELDS]
+        evidence = "unknown_misses" if None in misses else "without_misses"
+        if any(misses):
+            evidence = "with_misses"
+        self.admission_miss_paths[outer + "_" + evidence][duration] += 1
         # Compare each clock with that same request's wall time. Worker
         # clocks may overlap, so never subtract their sum from elapsed.
-        elapsed = row["admission_elapsed_ns"]
         if elapsed >= 20_000_000:
             self.slow_admission["requests"] += 1
             for phase in (
@@ -2158,19 +2249,13 @@ class NativePhases:
             "interval_repins",
             "alignment_rounds",
             "alignment_unchanged",
+            "alignment_parks",
+            "alignment_wakes",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",
             "alignment_disjoint",
-            "capture_admit_failures",
-            "capture_fence_failures",
-            "capture_pin_failures",
-            "capture_validate_failures",
-            "capture_replay_failures",
-            "capture_visibility_failures",
-            "capture_route_failures",
-            "fence_misses",
-            "prefix_misses",
+            *ADMISSION_MISS_FIELDS,
         ):
             value = row.get("admission_" + field)
             if value is not None:
@@ -2230,6 +2315,8 @@ class NativePhases:
         self.slow_admission.update(other.slow_admission)
         for path, bins in other.admission_paths.items():
             self.admission_paths[path].update(bins)
+        for path, bins in other.admission_miss_paths.items():
+            self.admission_miss_paths[path].update(bins)
         self.samples += other.samples
         self.complete += other.complete
         for key, bins in other.bins.items():
@@ -2240,6 +2327,16 @@ class NativePhases:
             self.slowest = other.slowest
 
     def report(self):
+        def paths(groups):
+            return {
+                path: {
+                    "samples": bins.total(),
+                    "p99_ms": percentile_99_ms(bins) / 1_000,
+                    "at_least_20ms": sum(n for us, n in bins.items() if us >= 20_000),
+                }
+                for path, bins in groups.items()
+            }
+
         return {
             "samples": self.samples,
             "complete": self.complete,
@@ -2247,18 +2344,12 @@ class NativePhases:
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
             "slow_admission": dict(self.slow_admission),
-            "admission_paths": {
-                path: {
-                    "samples": bins.total(),
-                    "p99_ms": percentile_99_ms(bins) / 1_000,
-                    "at_least_20ms": sum(n for us, n in bins.items() if us >= 20_000),
-                }
-                for path, bins in self.admission_paths.items()
-            },
+            "admission_paths": paths(self.admission_paths),
+            "admission_miss_paths": paths(self.admission_miss_paths),
             "milliseconds": {
                 key.removesuffix("_ns"): {
                     "samples": bins.total(),
-                    "p99_ms": percentile_99_ms(bins) / 1_000,
+                    **latency_quantiles(bins),
                 }
                 for key, bins in self.bins.items()
             },
@@ -2280,6 +2371,8 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
             "alignment_repins": 3,
             "alignment_floor": 3,
             "alignment_unchanged": 7,
+            "alignment_parks": 3,
+            "alignment_wakes": 2,
         },
         "execution_ns": 60_000_000,
         "slowest_shard": 7,
@@ -2301,9 +2394,16 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
         "reads_with_alignment": 1,
         "alignment_floor": 3,
         "alignment_unchanged": 7,
+        "alignment_parks": 3,
+        "alignment_wakes": 2,
     }
     assert "secret" not in json.dumps(report)
-    assert report["milliseconds"]["worker_cpu"] == {"samples": 1, "p99_ms": 50}
+    assert report["milliseconds"]["worker_cpu"] == {
+        "samples": 1,
+        "p50_ms": 50,
+        "p95_ms": 50,
+        "p99_ms": 50,
+    }
     for key in ("worker_cpu", "inline_cpu", "wave_tail_cpu"):
         assert key + "_ns" not in report["slowest"]
         assert report["milliseconds"][key]["samples"] == 1
@@ -2558,28 +2658,50 @@ def cpu_seconds(value):
 
 def fixture_cpu(server):
     roles = {server.data_proc.pid: "data", server.metadata_proc.pid: "metadata"}
+    started = time.monotonic_ns()
     rows = subprocess.check_output(
         ["ps", "-o", "pid=,time=", "-p", ",".join(map(str, roles))],
         text=True,
         timeout=10,
     )
+    # ps samples inside the call. Approximate that instant by the midpoint.
+    sampled = (started + time.monotonic_ns()) // 2
     sample = {}
     for row in rows.splitlines():
         pid, clock = row.split()
         sample[roles[int(pid)]] = cpu_seconds(clock)
     assert len(sample) == 2, rows
-    return time.monotonic_ns(), sample
+    return sampled, sample
 
 
-def cpu_interval(before, after):
+def cpu_interval(before, after, *, workload=None):
+    """Process CPU per second between probes, including server maintenance."""
     elapsed = (after[0] - before[0]) / 1e9
     seconds = {role: after[1][role] - start for role, start in before[1].items()}
     assert elapsed > 0 and min(seconds.values()) >= 0
-    return {
+    result = {
         "wall_seconds": elapsed,
         "cpu_seconds": seconds,
         "mean_busy_cores": sum(seconds.values()) / elapsed,
     }
+    if workload is not None:
+        start, end = workload
+        assert before[0] <= start <= end <= after[0]
+        result.update(
+            workload_seconds=(end - start) / 1e9,
+            sample_lead_seconds=(start - before[0]) / 1e9,
+            sample_lag_seconds=(after[0] - end) / 1e9,
+        )
+    return result
+
+
+def finish_fixture_cpu(server, readers, sampler):
+    # Keep the CPU endpoint independent of a late filesystem walk. Propagate
+    # sampler failures here before touching any of its sample collections.
+    wait(readers)
+    endpoint = fixture_cpu(server)
+    sampler.join()
+    return endpoint
 
 
 def test_fixture_cpu_intervals():
@@ -2592,6 +2714,38 @@ def test_fixture_cpu_intervals():
     )
     assert summary["mean_busy_cores"] == 3
     assert summary["cpu_seconds"] == {"data": 5, "metadata": 1}
+
+
+def test_fixture_cpu_brackets_workload_before_sampler_join(monkeypatch):
+    from types import SimpleNamespace
+
+    server = SimpleNamespace(
+        data_proc=SimpleNamespace(pid=1), metadata_proc=SimpleNamespace(pid=2)
+    )
+    now = 0
+    probes = iter(("1 0:01\n2 0:02", "1 0:04\n2 0:03"))
+
+    def sample(*args, **kwargs):
+        nonlocal now
+        now += 2
+        return next(probes)
+
+    def join():
+        nonlocal now
+        now += 40
+
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now * 1_000_000_000)
+    monkeypatch.setattr(subprocess, "check_output", sample)
+    start = fixture_cpu(server)
+    now = 6
+    end = finish_fixture_cpu(server, [], SimpleNamespace(join=join))
+    assert now == 48
+    measured = cpu_interval(start, end, workload=(2_000_000_000, 5_000_000_000))
+    assert measured["wall_seconds"] == 6
+    assert measured["workload_seconds"] == 3
+    assert measured["sample_lead_seconds"] == 1
+    assert measured["sample_lag_seconds"] == 2
+    assert measured["mean_busy_cores"] == 4 / 6
 
 
 def test_comparison_route_rates_share_wall_time():
@@ -2810,6 +2964,23 @@ class ResourceSampler:
             self.pending.result()
             self.pending = None
 
+    def start_drain(self, server, snapshots, stopped_ns, shards):
+        # Preserve the order of the two metrics probes without making
+        # the CPU sample wait for either. The main thread still joins.
+        pending = self.pending
+
+        def monitor():
+            if pending is not None:
+                pending.result()
+            baseline = next(
+                s for s in reversed(snapshots) if s["finished_ns"] <= stopped_ns
+            )
+            return observe_drain(
+                server, baseline, stopped_ns, followup=60, shards=shards
+            )
+
+        return self.pool.submit(monitor)
+
     def pause_boundary(self, batch, after_pause=False):
         # Intentional pauses need an ordered before/after pair. Their
         # sampling overhead stays separate from the configured sleep.
@@ -2836,6 +3007,25 @@ def test_drain_and_debt_reserve_health_without_operation_tracing(monkeypatch):
         assert _stateful_health_enabled()
         monkeypatch.setenv(key, "0")
         assert not _stateful_health_enabled()
+
+
+def test_drain_waits_for_sampler_without_moving_stop_time(monkeypatch):
+    from types import SimpleNamespace
+
+    snapshots = [{"finished_ns": 1}]
+    sampler = ResourceSampler(SimpleNamespace(submit=lambda fn: fn), None)
+
+    def finish():
+        snapshots.extend([{"finished_ns": 10}, {"finished_ns": 11}])
+
+    def observe(server, baseline, stopped_ns, *, followup, shards):
+        return baseline["finished_ns"], stopped_ns, followup, shards
+
+    monkeypatch.setitem(globals(), "observe_drain", observe)
+    sampler.pending = SimpleNamespace(result=finish)
+    monitor = sampler.start_drain(None, snapshots, 10, 16)
+    assert len(snapshots) == 1
+    assert monitor() == (10, 10, 60, 16)
 
 
 def test_control_interval_does_not_change_raft_tick(monkeypatch, tmp_path):
@@ -3038,9 +3228,15 @@ def test_hourly_comparison(stateful_api):
     assert not isolated or (reader_mode == "mixed" and not pause_ms and not period)
     reader_count = 0 if reader_mode == "none" else 4
     workers = 1 if serial else reader_count
-    ready = Barrier(
-        workers + 1, timeout=60, action=lambda: clock.append(time.monotonic_ns())
-    )
+    cpu_start = None
+
+    def start_workload():
+        nonlocal cpu_start
+        # All clients are ready. Take the baseline before releasing them.
+        cpu_start = fixture_cpu(api._server)
+        clock.append(time.monotonic_ns())
+
+    ready = Barrier(workers + 1, timeout=60, action=start_workload)
     reader_window = ReaderWindow()
     stop = reader_window.stop
     queries = [hourly_query(hours, "h", 0, True, exact) for exact in (False, True)]
@@ -3125,6 +3321,7 @@ def test_hourly_comparison(stateful_api):
                         admissions.append(admission_ns)
                 times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
+        reader_window.record_reader(completions)
         return times, outcomes, routes, completions, phases, admissions
 
     compiler_overlap = {}
@@ -3171,9 +3368,6 @@ def test_hourly_comparison(stateful_api):
     stopped = None
     if trace:
         read_start = data_path.stat().st_size
-    # Sample outside the measured loops. Process totals include maintenance
-    # and all server threads, never attribute them to an individual request.
-    cpu_start = fixture_cpu(api._server)
     # The drain clock starts with the last write. Reserve a sampler
     # alongside the readers so their shutdown cannot extend the deadline.
     drain = None
@@ -3189,7 +3383,7 @@ def test_hourly_comparison(stateful_api):
             if isolated:
                 for future in futures:
                     future.result()
-                read_end_ns = time.monotonic_ns()
+                read_end_ns = reader_window.workload_end_ns()
                 cpu_split = fixture_cpu(api._server)
             phase_start = data_path.stat().st_size
             writer_start = time.monotonic_ns()
@@ -3229,24 +3423,10 @@ def test_hourly_comparison(stateful_api):
         finally:
             # Reuse the final confirmation time. Close here on early failure.
             clock.append(reader_window.close())
-        # Do not extend the reader or drain clocks to include the final
-        # sample. A late sample cannot act as a pre-stop baseline.
-        sampler.join()
         if check_drain and not stopped:
-            baseline = next(
-                s for s in reversed(snapshots) if s["finished_ns"] <= clock[1]
-            )
-            drain = pool.submit(
-                observe_drain,
-                api._server,
-                baseline,
-                clock[1],
-                followup=60,
-                shards=shards,
-            )
-        wait(futures)
-        end = time.monotonic_ns()
-        cpu_end = fixture_cpu(api._server)
+            drain = sampler.start_drain(api._server, snapshots, clock[1], shards)
+        cpu_end = finish_fixture_cpu(api._server, futures, sampler)
+        end = reader_window.workload_end_ns()
         read_end = data_path.stat().st_size
         if retirement and not stopped:
             require_retirement(api, len(seed_receipts) + rounds)
@@ -3261,11 +3441,15 @@ def test_hourly_comparison(stateful_api):
             drain = drain.result()
     cpu = (
         {
-            "reads": cpu_interval(cpu_start, cpu_split),
-            "writes": cpu_interval(cpu_split, cpu_end),
+            "reads": cpu_interval(
+                cpu_start, cpu_split, workload=(clock[0], read_end_ns)
+            ),
+            "writes": cpu_interval(
+                cpu_split, cpu_end, workload=(writer_start, clock[1])
+            ),
         }
         if isolated
-        else {"concurrent": cpu_interval(cpu_start, cpu_end)}
+        else {"concurrent": cpu_interval(cpu_start, cpu_end, workload=(clock[0], end))}
     )
     seconds = ((read_end_ns if isolated else end) - clock[0]) / 1e9
     latency = defaultdict(Counter)
@@ -3404,7 +3588,7 @@ def test_hourly_comparison(stateful_api):
                 mean_ms=sum(us * count for us, count in bins.items())
                 / bins.total()
                 / 1_000,
-                p99_ms=percentile_99_ms(bins) / 1_000,
+                **latency_quantiles(bins),
                 max_ms=max(bins) / 1_000,
             )
             for key, bins in latency.items()
@@ -3760,6 +3944,44 @@ def test_admission_paths_partition_retries_and_alignment_without_double_counting
     assert paths["retried_no_repins"]["samples"] == 1
     assert paths["retried_repinned"] == dict(samples=2, p99_ms=31, at_least_20ms=2)
     assert paths["unknown"]["samples"] == 1
+
+
+def test_admission_misses_are_independent_of_attempts_and_repins():
+    total = NativePhases()
+    clear = dict.fromkeys(ADMISSION_MISS_FIELDS, 0)
+    for attempts, repins, counters, ms in [
+        (1, 0, dict(clear, capture_fence_failures=14, fence_misses=14), 30),
+        (1, 1, dict(capture_pin_failures=2), 20),
+        (1, 1, clear, 10),
+        (2, 0, clear, 11),
+        (3, 0, dict(clear, prefix_misses=1), 21),
+        (1, 0, dict(fence_misses=0), 19),
+        (0, 0, dict(capture_route_failures=1), 40),
+    ]:
+        elapsed = ms * 1_000_000
+        row = dict(
+            shards=1,
+            worker_calls=1,
+            execution_ns=1,
+            admission=dict(
+                counters, elapsed_ns=elapsed, attempts=attempts, alignment_repins=repins
+            ),
+        )
+        part = NativePhases()
+        part.observe({"profile": {"execution_stats": row}}, elapsed + 1, 1)
+        total.merge(part)
+    report = total.report()
+    groups = report["admission_miss_paths"]
+    assert sum(group["samples"] for group in groups.values()) == 7
+    assert groups["first_with_misses"] == dict(samples=2, p99_ms=30, at_least_20ms=2)
+    assert groups["first_without_misses"]["p99_ms"] == 10
+    assert groups["retried_without_misses"]["p99_ms"] == 11
+    assert groups["retried_with_misses"]["p99_ms"] == 21
+    assert groups["first_unknown_misses"]["p99_ms"] == 19
+    assert groups["unknown_attempts_with_misses"]["p99_ms"] == 40
+    assert report["admission_paths"]["first_no_repins"]["samples"] == 2
+    assert report["admission_counts"]["attempts"] == 9
+    assert report["admission_counts"]["capture_fence_failures"] == 14
 
 
 def test_slow_admission_uses_matching_elapsed_and_excludes_missing_clocks():

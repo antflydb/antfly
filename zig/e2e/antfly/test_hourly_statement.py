@@ -812,15 +812,19 @@ def histogram_errors(key, buckets, expected):
         yield f"{key}_mixed_bins"
 
 
-def percentile_99_ms(samples):
-    # Nearest rank, rounded up to the next millisecond. Store counts per
-    # latency bin so sustained runs need no list of individual requests.
-    remaining = (sum(samples.values()) * 99 + 99) // 100
-    for ms, count in sorted(samples.items()):
+def nearest_rank(samples, percentile):
+    """Return the requested rank in the units of the original histogram."""
+    assert 1 <= percentile <= 100
+    remaining = (sum(samples.values()) * percentile + 99) // 100
+    for value, count in sorted(samples.items()):
         remaining -= count
         if remaining <= 0:
-            return ms
+            return value
     raise AssertionError("no completed requests")
+
+
+def percentile_99_ms(samples):
+    return nearest_rank(samples, 99)
 
 
 def slow_storage_turns(lines):
@@ -1409,6 +1413,7 @@ def slow_operation_summary(stream, *, pair_commit=False):
                     for name in (
                         "pages",
                         "directory_opens",
+                        "directory_seeks",
                         "directory_ns",
                         "visibility_and_load_ns",
                         "filter_and_fold_ns",
@@ -1510,6 +1515,7 @@ def test_scan_diagnostics_keep_one_complete_operation():
     scan = dict(
         pages=8,
         directory_opens=1,
+        directory_seeks=3,
         directory_ns=200,
         visibility_and_load_ns=300,
         filter_and_fold_ns=400,
@@ -1614,10 +1620,20 @@ def check_operation_logs(path, table_name, shards):
                     )
                     == admission["alignment_repins"]
                 )
+                if "alignment_parks" in admission:
+                    assert (
+                        0
+                        <= admission["alignment_wakes"]
+                        <= admission["alignment_parks"]
+                        <= admission["alignment_rounds"]
+                    )
                 assert record["statement_id"] in admitted
                 assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
                 phases = record["scan"]
+                # Older comparison binaries only reported page and scope counts.
+                if "directory_seeks" in phases:
+                    assert 0 <= phases["directory_seeks"] <= record["rows_scanned"]
                 assert (
                     0
                     <= phases["directory_opens"]
@@ -1646,6 +1662,21 @@ def check_operation_logs(path, table_name, shards):
     assert {"query", "statement_admission", "ranked_execution", "temporal_scan"} <= set(
         seen
     )
+
+
+# These are observations within an admission attempt. Some counters can
+# describe the same event (e.g. a fence miss and a failed fence capture).
+ADMISSION_MISS_FIELDS = (
+    "fence_misses",
+    "prefix_misses",
+    "capture_admit_failures",
+    "capture_fence_failures",
+    "capture_pin_failures",
+    "capture_validate_failures",
+    "capture_replay_failures",
+    "capture_visibility_failures",
+    "capture_route_failures",
+)
 
 
 def execution_timings(result):
@@ -1699,13 +1730,13 @@ def execution_timings(result):
             "alignment_repins",
             "alignment_rounds",
             "alignment_unchanged",
+            "alignment_parks",
+            "alignment_wakes",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",
             "alignment_disjoint",
             "interval_repins",
-            "fence_misses",
-            "prefix_misses",
             "last_alignment_shard",
             "last_alignment_lag",
             "retry_sleep_ns",
@@ -1715,13 +1746,7 @@ def execution_timings(result):
             "slowest_wave_cpu_ns",
             "slowest_wave_lock_ns",
             "slowest_wave_backoff_ns",
-            "capture_admit_failures",
-            "capture_fence_failures",
-            "capture_pin_failures",
-            "capture_validate_failures",
-            "capture_replay_failures",
-            "capture_visibility_failures",
-            "capture_route_failures",
+            *ADMISSION_MISS_FIELDS,
         ):
             if type(admission.get(key)) is int and 0 <= admission[key] <= 2**64 - 1:
                 fields["admission_" + key] = admission[key]
