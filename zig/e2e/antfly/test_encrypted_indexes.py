@@ -236,12 +236,16 @@ def _inventory_keys(rows):
                 sha256=encrypted_indexes.file_sha256(key).hex(),
             )
         parent = parents[key]
-        row.update(owner=parent["owner"], envelope_sha256=parent["sha256"])
+        row.update(
+            owner=parent["owner"],
+            envelope_sha256=parent["sha256"],
+            sha256=encrypted_indexes.file_sha256(Path(row["path"])).hex(),
+        )
     return list(parents.values())
 
 
 @pytest.mark.parametrize(
-    "fault", ["missing", "duplicate", "owner", "index", "identity", "format"]
+    "fault", ["missing", "duplicate", "owner", "index", "identity", "format", "payload"]
 )
 def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
     primaries = [tmp_path / node / "table-db" for node in ("a", "b")]
@@ -273,6 +277,8 @@ def test_text_inventory_requires_exact_replica_and_generation(tmp_path, fault):
         copies[-1]["index_name"] = "other"
     elif fault == "identity":
         copies[-1]["artifact_id"] = True
+    elif fault == "payload":
+        Path(copies[-1]["path"]).write_bytes(b"new segment")
     else:
         copies[-1]["format"] = "directory_index_control"
     with pytest.raises(ValueError):
@@ -540,6 +546,20 @@ def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_p
         encrypted_indexes.verify_vector_inventory([table], items + parents)
 
     check(rows)
+    control = next(row for row in rows if Path(row["path"]).name == "CURRENT")
+    authority = Path(control["path"]).with_name("AUTHORITY")
+    authority.write_bytes(bytes(32))
+    with pytest.raises(ValueError, match="digest"):
+        check(rows)
+    control["authority_sha256"] = encrypted_indexes.file_sha256(authority).hex()
+    check(rows)
+    authority.write_bytes(b"x" * 32)
+    with pytest.raises(ValueError, match="digest"):
+        check(rows)
+    authority.unlink()
+    with pytest.raises(ValueError, match="missing posting authority"):
+        check(rows)
+    del control["authority_sha256"]
     for index, row in enumerate(rows):
         with pytest.raises(ValueError, match="missing vector member"):
             check(rows[:index] + rows[index + 1 :])
@@ -551,6 +571,9 @@ def test_stopped_vector_inventory_keeps_retired_segments_and_nonempty_wals(tmp_p
             check(changed)
         changed[index] = dict(row, index_name="other")
         with pytest.raises(ValueError, match="index_name"):
+            check(changed)
+        changed[index] = dict(row, sha256="00" * 32)
+        with pytest.raises(ValueError, match="digest"):
             check(changed)
 
 

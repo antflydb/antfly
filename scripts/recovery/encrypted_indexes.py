@@ -24,7 +24,12 @@ from pathlib import Path
 
 from .authority import digest_pinned, pin_file
 from .evidence import frozen_checkpoint
-from .generations import current_generations, recovery_generation, root_generation
+from .generations import (
+    current_generations,
+    path_absent,
+    recovery_generation,
+    root_generation,
+)
 from .index_controls import (
     CONTROL_SEGMENT_KINDS,
     LEANN_FILES,
@@ -35,6 +40,7 @@ from .index_controls import (
     posting_authority,
     posting_index_name,
     secondary_members,
+    validate_authority_pin,
     verify_index_parent,
 )
 from .key_dependency import EnvelopeDependency, valid_cipher_count
@@ -295,7 +301,7 @@ def _require_fields(report, path, **expected):
 
 
 def _index_inventory(owners, copies, family):
-    """Bind each stopped generation to its own current key, even when explicitly supplied."""
+    """Bind selected stopped members and their envelopes to the same scan."""
     required = {owner / "directory.key" for owner in owners}
     if not required:
         raise ValueError(f"missing {family} primary")
@@ -334,10 +340,42 @@ def _index_inventory(owners, copies, family):
         parents[key] = row
     if required - parents.keys():
         raise ValueError(f"missing retained {family} envelope")
+
+    def require_digest(path, digest):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"unexpected {family} member type: {path}")
+        pins = pin_file(path)
+        if digest != digest_pinned(pins):
+            raise ValueError(f"stale {family} member digest: {path}")
+        observed.extend(pins)
+
+    def verify(envelope, row, **identity):
+        verify_index_parent(Path(), parents[envelope], row)
+        path = Path(row["path"])
+        _require_fields(row, path, **identity)
+        if row["format"] == "directory_index_checkpoint":
+            # The native verifier authenticates the entire sealed tree. Its
+            # outer digest is not a file hash, so pin the manifest here.
+            require_digest(path / "manifest.bin", row.get("manifest_sha256"))
+        else:
+            require_digest(path, row.get("sha256"))
+        validate_authority_pin(row)
+        if (
+            row["format"] == "directory_index_control"
+            and row.get("kind") == "hbc_posting"
+        ):
+            authority = path.with_name("AUTHORITY")
+            if path_absent(authority):
+                if "authority_sha256" in row:
+                    raise ValueError(f"missing posting authority: {path}")
+                observed.append((authority, None))
+            else:
+                require_digest(authority, row.get("authority_sha256"))
+
     for member in members:
-        yield parents, member
+        yield verify, member
     if not current_generations(observed):
-        raise ValueError(f"{family} envelope changed during verification")
+        raise ValueError(f"{family} envelope or member changed during verification")
 
 
 def partition_vector_files(paths, primaries):
@@ -393,7 +431,7 @@ def verify_vector_inventory(primaries, copies):
                 continue
             expected[path] = (primary / "directory.key", identity)
 
-    for parents, row in _index_inventory(primaries, copies, "vector"):
+    for verify, row in _index_inventory(primaries, copies, "vector"):
         if (
             row.get("format")
             not in (
@@ -408,8 +446,7 @@ def verify_vector_inventory(primaries, copies):
         entry = expected.pop(path, None)
         if entry is None or Path(row["envelope"]) != entry[0]:
             raise ValueError(f"unexpected vector member or envelope: {path}")
-        verify_index_parent(Path(), parents[entry[0]], row)
-        _require_fields(row, path, **entry[1])
+        verify(entry[0], row, **entry[1])
     if expected:
         raise ValueError(f"missing vector member: {next(iter(expected))}")
 
@@ -596,15 +633,14 @@ def _verify_lsm_inventory(primaries, copies, name, family):
         if family == "sparse":
             raise ValueError("missing sparse index on a primary")
         raise ValueError("missing paired graph directions on a primary")
-    for parents, row in _index_inventory(owners, copies, family):
+    for verify, row in _index_inventory(owners, copies, family):
         if row.get("index_name") != name:
             continue
         path = Path(row["path"])
         entry = expected.pop(path, None)
         if entry is None or Path(row["envelope"]) != entry[0] / "directory.key":
             raise ValueError(f"unexpected {family} member or envelope: {path}")
-        verify_index_parent(Path(), parents[entry[0] / "directory.key"], row)
-        _require_fields(row, path, **entry[1])
+        verify(entry[0] / "directory.key", row, **entry[1])
     if expected:
         raise ValueError(f"missing retained {family} envelope or member")
 
@@ -636,17 +672,16 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
         expected[path] = owner / "directory.key"
     if missing := primaries - found:
         raise ValueError(f"missing text segments: {next(iter(missing))}")
-    for parents, row in _index_inventory(found, copies, "text"):
+    for verify, row in _index_inventory(found, copies, "text"):
         if row.get("kind") != "text_segment" or row.get("index_name") != name:
             continue
         path = Path(row["path"])
         envelope = expected.pop(path, None)
         if envelope is None or Path(row["envelope"]) != envelope:
             raise ValueError(f"unexpected text segment or envelope: {path}")
-        verify_index_parent(Path(), parents[envelope], row)
-        _require_fields(
+        verify(
+            envelope,
             row,
-            path,
             format="directory_index_artifact",
             artifact_id=int(path.stem),
         )
@@ -694,7 +729,7 @@ def verify_leann_inventory(primaries, copies, name, *, replicated):
     for primary in primaries:
         if primary / "indexes" / name / filename not in expected:
             raise ValueError(f"missing live LEANN graph: {primary}")
-    for parents, row in _index_inventory(owners, copies, "LEANN"):
+    for verify, row in _index_inventory(owners, copies, "LEANN"):
         if row.get("index_name") != name:
             continue
         if row.get("kind") != "leann_graph":
@@ -703,10 +738,9 @@ def verify_leann_inventory(primaries, copies, name, *, replicated):
         envelope = expected.pop(path, None)
         if envelope != Path(row["envelope"]):
             raise ValueError(f"unexpected LEANN graph or envelope: {path}")
-        verify_index_parent(Path(), parents[envelope], row)
-        _require_fields(
+        verify(
+            envelope,
             row,
-            path,
             format="directory_index_artifact",
             artifact_id=LEANN_FILES[filename],
         )

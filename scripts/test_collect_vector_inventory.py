@@ -917,6 +917,13 @@ def _bind_index_owners(rows):
                 recovery_profile=key.parent.name,
             )
         parent = parents[key]
+        payload = Path(row["path"])
+        if row["format"] == "directory_index_checkpoint":
+            row["manifest_sha256"] = collector.file_sha256(
+                payload / "manifest.bin"
+            ).hex()
+        else:
+            row["sha256"] = collector.file_sha256(payload).hex()
         row.update(
             owner=parent["owner"],
             envelope_sha256=parent["sha256"],
@@ -953,6 +960,13 @@ def test_leann_inventory_requires_each_repair_graph(tmp_path, replicated):
     with pytest.raises(ValueError, match="missing LEANN graph in inventory"):
         verify_leann_inventory(
             [primary], copies[:1] + parents, "profiles", replicated=replicated
+        )
+    # Reusing a retained path with the same envelope must not reuse the
+    # previous generation's inventory receipt.
+    graph.write_bytes(b"later graph")
+    with pytest.raises(ValueError, match="digest"):
+        verify_leann_inventory(
+            [primary], copies + parents, "profiles", replicated=replicated
         )
 
 
@@ -2659,6 +2673,10 @@ def test_graph_inventory_reconciles_each_primary_and_retained_generation(
             verify_graph_inventory([a, b], changed)
     rows[-1]["envelope"] = str(b / "directory.key")
     with pytest.raises(ValueError, match="unexpected graph"):
+        verify_graph_inventory([a, b], rows + parents)
+    rows[-1]["envelope"] = str(frozen / "directory.key")
+    rows[-1]["manifest_sha256" if sealed else "sha256"] = "01" * 32
+    with pytest.raises(ValueError, match="digest"):
         verify_graph_inventory([a, b], rows + parents)
 
 
