@@ -477,7 +477,12 @@ fn containsTable(source: *const local.sql_ast.Relation, target: domain.Target, q
             if (!std.mem.eql(u8, t.name.table, target.table)) return false;
             if (t.name.namespace) |ns| if (!std.mem.eql(u8, ns, target.namespace)) return false;
             if (t.name.database) |db| if (!std.mem.eql(u8, db, target.database)) return false;
-            return qualifier == null or std.mem.eql(u8, qualifier.?, t.alias orelse t.name.table);
+            const requested = qualifier orelse return true;
+            if (t.alias) |alias| return std.mem.eql(u8, requested, alias);
+            // Match the binder's physical scope, including a schema resolved
+            // through the search path. An alias hides that scope entirely.
+            const scope: catalog.Table.Scope = .{ .database = target.database, .namespace = target.namespace, .name = target.table, .revision = 0 };
+            return scope.matchesQualifier(requested);
         },
         .join => |join| return containsTable(join.left, target, qualifier) or containsTable(join.right, target, qualifier),
         else => return false,
@@ -1555,6 +1560,7 @@ fn confirmRange(range: *Range) !void {
 
 const RangeSet = struct {
     alloc: A,
+    projections: std.heap.ArenaAllocator,
     cursors: []catalog.Cursor,
     managed: [64]*Range = undefined,
     initialized: usize = 0,
@@ -1565,6 +1571,7 @@ const RangeSet = struct {
         if (self.native) |native| native.close(native.ptr);
         const cleanup = Range.cleanupContext();
         for (self.managed[0..self.initialized]) |range| range.release(cleanup);
+        self.projections.deinit();
         self.alloc.free(self.cursors);
         self.alloc.destroy(self);
     }
@@ -1579,6 +1586,44 @@ fn asRange(entry: catalog.StatementScan) !catalog.StatementScan {
     var scan = entry;
     scan.request.managed_primary_bounds = .{ .lower = bound, .upper = bound };
     scan.request.primary_key = null;
+    return scan;
+}
+
+// Binding authorizes every use of this table, including other aliases.
+// The relation planner then resolves hidden keys, filters and projections
+// to individual scans. Narrow only the range's copy so portal rechecks,
+// spill protection and dynamic filter restrictions retain the full grant.
+fn joinedRange(a: A, entry: catalog.StatementScan) !catalog.StatementScan {
+    var scan = try asRange(entry);
+    const granted = entry.table.managed_private_projections;
+    if (granted.len == 0) return scan;
+    var needed: PrivateColumns = .empty;
+    if (granted.len > needed.capacity() or granted.len > entry.table.columns.len) return error.InvalidSqlBackendResponse;
+    for (entry.request.fields) |field| {
+        if (columnOrdinal(granted, field)) |i| needed.set(i);
+    }
+    if (needed.count() == granted.len) return scan;
+
+    // Preserve policy order on the wire and schema order in the page.
+    // Public rows always carry all public fields, even for an ID-only scan.
+    const names = try a.alloc([]const u8, needed.count());
+    var selected = needed.iterator(.{});
+    for (names) |*name| name.* = granted[selected.next().?];
+    const columns = try a.alloc(catalog.Column, entry.table.columns.len - granted.len + names.len);
+    var count: usize = 0;
+    for (entry.table.columns) |column| {
+        if (column.type == .bytea) {
+            const ordinal = columnOrdinal(granted, column.path) orelse return error.InvalidSqlBackendResponse;
+            if (!needed.isSet(ordinal)) continue;
+        }
+        if (count == columns.len) return error.InvalidSqlBackendResponse;
+        columns[count] = column;
+        count += 1;
+    }
+    if (count != columns.len) return error.InvalidSqlBackendResponse;
+    scan.table.columns = columns;
+    scan.table.column_index = null;
+    scan.table.managed_private_projections = names;
     return scan;
 }
 
@@ -1633,7 +1678,7 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
     }
     const alloc = local.sql_memory_budget.reclaimingAllocator(a);
     const set = try alloc.create(RangeSet);
-    set.* = .{ .alloc = alloc, .cursors = &.{} };
+    set.* = .{ .alloc = alloc, .projections = .init(alloc), .cursors = &.{} };
     errdefer RangeSet.close(set);
     set.cursors = try alloc.alloc(catalog.Cursor, entries.len);
     const natives = try alloc.alloc(catalog.StatementScan, native_count);
@@ -1645,7 +1690,7 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             n += 1;
             continue;
         }
-        const scan = try asRange(entry);
+        const scan = try joinedRange(set.projections.allocator(), entry);
         const range = captureRange(root, a, identity, scan, revision) catch |err| {
             traceManagedReadFailure("capture", err);
             return err;
@@ -2257,6 +2302,44 @@ test "managed pgcrypto AES binds data key IV and mode before opening scans" {
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
 }
 
+test "managed page projection narrows each joined range without changing retained permissions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scan: catalog.StatementScan = .{
+        .table = .{
+            .id = 7,
+            .physical_name = "table:7",
+            .schema_version = 1,
+            .managed_private_columns = &.{ "notes", "other", "tags" },
+            .managed_private_projections = &.{ "notes", "tags" },
+            .columns = &.{
+                .{ .name = "tags", .path = "tags", .type = .bytea },
+                .{ .name = "visits", .path = "visits", .type = .integer },
+                .{ .name = "notes", .path = "notes", .type = .bytea },
+            },
+        },
+        .request = .{ .fields = &.{ "tags", "visits" }, .limit = 4 },
+    };
+    const left = try joinedRange(a, scan);
+    const grant = try projectionAuthority(left.table);
+    try t.expect(grant == .selected and grant.selected.count() == 1 and grant.selected.isSet(2));
+    try t.expectEqual(1, left.table.managed_private_projections.len);
+    try t.expectEqualStrings("tags", left.table.managed_private_projections[0]);
+    try t.expectEqual(2, left.table.columns.len);
+    try t.expectEqualStrings("tags", left.table.columns[0].name);
+    try t.expectEqualStrings("visits", left.table.columns[1].name);
+    scan.request.fields = &.{};
+    const right = try joinedRange(a, scan);
+    try t.expect(try projectionAuthority(right.table) == .none);
+    try t.expectEqual(1, right.table.columns.len);
+    try t.expectEqualStrings("visits", right.table.columns[0].name);
+    try t.expectEqual(2, scan.table.managed_private_projections.len);
+    try t.expectEqual(3, scan.table.columns.len);
+    try t.expectEqual(2, (try projectionAuthority(scan.table)).selected.count());
+}
+
 test "managed page projection shares the owned layout and enforces exact private cells" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2310,6 +2393,30 @@ test "managed row functions exclude volatile calls and recognize SQL aliases" {
         try std.testing.expect(function.volatility() != .@"volatile");
     try std.testing.expectEqual(local.sql_scalar.Function.ceil, ScalarInputs.rowFunction("ceiling").?);
     try std.testing.expectEqual(local.sql_scalar.Function.strpos, ScalarInputs.rowFunction("position").?);
+}
+
+test "managed row functions and join keys share the binder's qualified table scope" {
+    const t = std.testing;
+    var compiled = try local.sql_compiler.compile(t.allocator, "SELECT octet_length(medical.research.records.notes) " ++
+        "FROM research.records JOIN archive.records r ON research.records.match_bytes = r.peer_bytes", .{});
+    defer compiled.deinit();
+    var adapter: Adapter = undefined;
+    try t.expect(configureJoinedRead(&adapter, compiled.statement));
+    const source = adapter.managed_join.?;
+    const names = [_][]const u8{ "match_bytes", "peer_bytes", "notes", "unused" };
+    const left: domain.Target = .{ .database = "medical", .namespace = "research", .table = "records" };
+    const right: domain.Target = .{ .database = "medical", .namespace = "archive", .table = "records" };
+    for ([_]domain.Target{ left, right }, 0..) |target, i| {
+        var selected: PrivateColumns = .empty;
+        try selectJoinKeys(source, target, &names, &selected);
+        try t.expect(selected.count() == 1 and selected.isSet(i));
+        try ScalarInputs.visitOutput(.{ .source = source, .target = target, .names = &names, .selected = &selected }, adapter.managed_plaintext_projections[0].expression.?);
+        try t.expectEqual(i == 0, selected.isSet(2));
+        try t.expect(!selected.isSet(3));
+    }
+    try t.expect(!containsTable(source, left, "other\x00research\x00records"));
+    try t.expect(!containsTable(source, right, "archive\x00records"));
+    try t.expect(!containsTable(source, right, "medical\x00archive\x00records"));
 }
 
 test "managed pgcrypto compiled recipient expressions bind only their table inputs" {

@@ -45239,7 +45239,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         tracked_writes: usize = 0,
         write_result: enum { applied, version_conflict, lost_reply, lost_commit, revoked_commit } = .applied,
 
-        const RangeStatement = enum { public, protected, joined, protected_join };
+        const RangeStatement = enum { public, protected, joined, protected_join, protected_left, protected_right };
 
         fn beginRangeStatement(self: *@This(), statement: RangeStatement, advance_second_range: bool) void {
             self.range_statement = statement;
@@ -45252,7 +45252,10 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         }
 
         fn expectedMask(self: *const @This()) u4 {
-            return if (self.range_statement == .joined or self.range_statement == .protected_join) 15 else 3;
+            return switch (self.range_statement orelse .public) {
+                .joined, .protected_join, .protected_left, .protected_right => 15,
+                .public, .protected => 3,
+            };
         }
 
         fn requireConfirmed(self: *const @This()) !void {
@@ -45303,37 +45306,38 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
             try std.testing.expectEqual(self.capture_mask, self.closed_mask);
 
-            for ([_][]const u8{
-                "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes",
-                "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)",
-                "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC",
-                "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC",
-                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes",
-                "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id",
-                "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits = 5 OR NOT (r.notes IS NULL OR l.notes <> r.notes)",
-                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY l.notes = r.notes, l._id",
-                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes = r.notes AND r.visits = 5",
-                "SELECT DISTINCT ON (l.notes = r.notes AND r.visits = 5) l._id FROM research.records l JOIN research.records r ON l._id = r._id",
-                "SELECT CASE WHEN l.visits > 0 THEN l.notes ELSE r.notes END FROM research.records l JOIN research.records r ON l._id = r._id",
-                "SELECT l.visits + CASE WHEN l.notes = r.notes THEN r.visits * 2 ELSE 0 END FROM research.records l JOIN research.records r ON l._id = r._id",
-                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR -(CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END) < 0",
-                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY (CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END + 6) % 3",
-                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id AND l.notes IN (l.notes, r.notes)",
-                "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY CASE WHEN l.notes = r.notes THEN l.visits ELSE 0 END",
-                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR octet_length(r.notes) = 0",
-            }, 0..) |statement, index| {
-                request.statement = statement;
+            for ([_]struct { sql: []const u8, inputs: RangeStatement = .protected_join, returns_notes: bool = false }{
+                .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l.visits = r.visits AND r.notes = l.notes" },
+                .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r USING (visits, notes)" },
+                .{ .sql = "SELECT notes, r.visits FROM research.records l JOIN research.records r USING (notes) ORDER BY r.visits DESC", .returns_notes = true },
+                .{ .sql = "SELECT DISTINCT l.notes, r.visits FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY r.visits DESC", .inputs = .protected_left, .returns_notes = true },
+                .{ .sql = "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes", .inputs = .protected_left },
+                .{ .sql = "SELECT DISTINCT ON (l.notes) l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id", .inputs = .protected_left },
+                .{ .sql = "SELECT l._id, r.visits FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits = 5 OR NOT (r.notes IS NULL OR l.notes <> r.notes)" },
+                .{ .sql = "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY l.notes = r.notes, l._id" },
+                .{ .sql = "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes = r.notes AND r.visits = 5" },
+                .{ .sql = "SELECT DISTINCT ON (l.notes = r.notes AND r.visits = 5) l._id FROM research.records l JOIN research.records r ON l._id = r._id" },
+                .{ .sql = "SELECT CASE WHEN l.visits > 0 THEN l.notes ELSE r.notes END FROM research.records l JOIN research.records r ON l._id = r._id" },
+                .{ .sql = "SELECT l.visits + CASE WHEN l.notes = r.notes THEN r.visits * 2 ELSE 0 END FROM research.records l JOIN research.records r ON l._id = r._id" },
+                .{ .sql = "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR -(CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END) < 0" },
+                .{ .sql = "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY (CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END + 6) % 3" },
+                .{ .sql = "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id AND l.notes IN (l.notes, r.notes)" },
+                .{ .sql = "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY CASE WHEN l.notes = r.notes THEN l.visits ELSE 0 END" },
+                .{ .sql = "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR octet_length(r.notes) = 0", .inputs = .protected_right },
+                .{ .sql = "SELECT r._id FROM research.records JOIN research.records r ON research.records._id = r._id AND octet_length(medical.research.records.notes) > 0", .inputs = .protected_left },
+            }) |example| {
+                request.statement = example.sql;
                 self.route.sql_authority.?.roles = initial_roles;
-                self.beginRangeStatement(.protected_join, false);
+                self.beginRangeStatement(example.inputs, false);
                 try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
                 try std.testing.expectEqual(@as(u4, 0), self.capture_mask);
                 self.route.sql_authority.?.roles = &authorizing_roles;
-                self.beginRangeStatement(.protected_join, false);
+                self.beginRangeStatement(example.inputs, false);
                 var result = try backend.vtable.execute(backend.context, alloc, login, request);
                 defer result.deinit();
                 try self.requireConfirmed();
                 try std.testing.expectEqual(@as(usize, 2), result.rowCount());
-                if (index == 2 or index == 3)
+                if (example.returns_notes)
                     try std.testing.expectEqualStrings("trip\x00\xff", (try result.cell(alloc, 0, 0)).bytea.?);
             }
 
@@ -45600,7 +45604,20 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             const second = read.expected.group_id != self.route.range.group_id;
             try std.testing.expectEqualStrings(if (second) "73" else "01", read.lookup.key_hex);
             if (read.snapshot_only) try std.testing.expectEqual(@as(?usize, range.Prefix.complete_wire_len), request.max_response_bytes);
-            const decrypt = self.range_statement == null or self.range_statement == .protected or self.range_statement == .protected_join;
+            const shard_bit: u4 = if (second) 2 else 1;
+            const bit: u4 = if (read.retained) |operation| switch (operation) {
+                .open => if (self.capture_mask & shard_bit != 0) shard_bit << 2 else shard_bit,
+                .page => |page| @intCast(page.token.slot),
+                .close => |token| @intCast(token.slot),
+            } else if (self.confirmation_mask & shard_bit != 0) shard_bit << 2 else shard_bit;
+            // The first two tokens belong to the left scan. Check each
+            // operation, including confirmation and release, on both sides.
+            const decrypt = switch (self.range_statement orelse .protected) {
+                .protected, .protected_join => true,
+                .protected_left => bit <= 2,
+                .protected_right => bit > 2,
+                .public, .joined => false,
+            };
             if (self.range_statement != null) {
                 try std.testing.expect(read.lower == null and read.upper == null);
             } else {
@@ -45629,12 +45646,6 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 .applied_index = if (read.snapshot_only) 9 else 8,
                 .primary_position = .{ .term = 3, .index = if (second and read.snapshot_only and self.advance_second_range and (self.range_statement != .joined or self.confirmation_mask == 7)) 9 else 7 },
             };
-            const shard_bit: u4 = if (second) 2 else 1;
-            const bit: u4 = if (read.retained) |operation| switch (operation) {
-                .open => if (self.capture_mask & shard_bit != 0) shard_bit << 2 else shard_bit,
-                .page => |page| @intCast(page.token.slot),
-                .close => |token| @intCast(token.slot),
-            } else if (self.confirmation_mask & shard_bit != 0) shard_bit << 2 else shard_bit;
             if (read.snapshot_only and self.range_statement != null) {
                 try std.testing.expectEqual(self.expectedMask(), self.capture_mask);
                 try std.testing.expect(self.confirmation_mask & bit == 0);
