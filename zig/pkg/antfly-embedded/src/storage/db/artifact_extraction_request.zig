@@ -62,9 +62,8 @@ pub fn request(token: *Token) !publication.Command {
     return command;
 }
 
-// Keep both publication guards during full model replacement. A guarded
-// request normally means incomplete-only, so encode the full-pass intent
-// explicitly and retain it through ordered admission.
+// Legacy full-pass requests carried publication guards but no policy.
+// New rotations of every scope use modelRequest so retries stay bound.
 pub fn guardedAllRequest(token: *Token) !publication.Command {
     var command = try request(token);
     command.extraction_guarded_all = true;
@@ -171,10 +170,14 @@ pub const Prepared = struct {
             if (try @import("artifact_seed_chunks.zig").protectsExtraction(a, try optional(txn, self.root_guard.key), try optional(txn, marker))) return error.EnrichmentSourceChanged;
         }
         const receipt_key = c.artifact_sources[0].key;
-        var receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0 and !c.extraction_guarded_all, c.extraction_review_mask);
-        if (c.extraction_model_binding) |binding| intent.bindModel(&receipt, binding);
         if (!try @import("artifact_producer_obligations.zig").mark(a, txn, authority, source.document_key, source.input_position)) return error.ArtifactCatalogDrift;
         try txn.put(self.target_key, &self.target);
-        try txn.put(receipt_key, &receipt);
+        if (c.extraction_model_binding) |binding| {
+            const receipt = try intent.newOrderedModelReceipt(&self.target, index, c.publication_digest, authority.epoch, binding);
+            try txn.put(receipt_key, &receipt);
+        } else {
+            const receipt = try intent.newOrderedReceipt(&self.target, index, c.publication_digest, c.mutation_preconditions.len != 0 and !c.extraction_guarded_all, c.extraction_review_mask);
+            try txn.put(receipt_key, &receipt);
+        }
     }
 };

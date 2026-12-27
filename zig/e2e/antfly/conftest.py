@@ -1947,6 +1947,8 @@ class PdfOcrE2EServer:
         ).read_bytes()
         self.truncate_reads = False
         self.read_failures: list[tuple[int, dict] | None] = []
+        self.reader_release = threading.Event()
+        self.reader_release.set()
         self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
@@ -2228,6 +2230,9 @@ class PdfOcrE2EServer:
                     failure = (
                         outer.read_failures.pop(0) if outer.read_failures else None
                     )
+                if not outer.reader_release.wait(60):
+                    self.send_error(504)
+                    return
                 if failure is not None:
                     code, envelope = failure
                     raw = json.dumps(envelope).encode()
@@ -2296,6 +2301,7 @@ class PdfOcrE2EServer:
             }
 
     def stop(self) -> None:
+        self.reader_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)

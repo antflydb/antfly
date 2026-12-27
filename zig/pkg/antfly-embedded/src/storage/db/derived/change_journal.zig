@@ -250,7 +250,7 @@ const selection_prefix = "\x00\x00__producer_replay_v2__:";
 // Only explicit direct replay may replace a current provider result.
 // Index/graph backfill shares the queue but never carries such authority.
 const model_prefix = "\x00\x00__model_replay_v1__:";
-pub const ModelTarget = [32]u8;
+pub const ModelTarget = @import("../types.zig").ModelRotation.InvocationTarget;
 
 fn isSelection(key: []const u8) bool {
     return std.mem.startsWith(u8, key, selection_prefix) or std.mem.startsWith(u8, key, model_prefix);
@@ -298,7 +298,10 @@ pub const ReplayProducer = struct {
 pub const ReplaySelections = struct {
     cursor: BinaryCursor,
     index: ?[]const u8,
-    model: ?*const ModelTarget = null,
+    // A page stores the producer, deployment and authority once. Only
+    // the digest changes per document. Outputs borrow this scratch until
+    // the next row, then retain a copy in their document group's arena.
+    model: ?struct { name: []const u8, target: ModelTarget } = null,
 
     fn present(record: Record) bool {
         return record.changed_artifact_keys.len != 0 and isSelection(record.changed_artifact_keys[0]);
@@ -310,18 +313,30 @@ pub const ReplaySelections = struct {
         const key = record.changed_artifact_keys[0];
         const direct = std.mem.startsWith(u8, key, model_prefix);
         var cursor = BinaryCursor{ .raw = key, .index = if (direct) model_prefix.len else selection_prefix.len };
-        const index = try cursor.readBytes(try cursor.readInt(u32));
         if (direct) {
-            if (index.len != @sizeOf(ModelTarget) or record.changed_doc_keys.len != 1) return error.InvalidBinaryRecord;
-            return .{ .cursor = cursor, .index = null, .model = index[0..@sizeOf(ModelTarget)] };
+            const generation = try cursor.readInt(u64);
+            const epoch = try cursor.readInt(u64);
+            const start = cursor.index;
+            const name = try cursor.readBytes(try cursor.readInt(u32));
+            if (epoch == 0 or generation > std.math.maxInt(i64) or name.len == 0 or cursor.remaining() != record.changed_doc_keys.len *| 32) return error.InvalidBinaryRecord;
+            return .{ .cursor = cursor, .index = null, .model = .{
+                .name = key[start..cursor.index],
+                .target = .{ .generation = generation, .epoch = epoch, .digest = undefined },
+            } };
         }
+        const index = try cursor.readBytes(try cursor.readInt(u32));
         return .{ .cursor = cursor, .index = if (index.len == 0) null else index };
     }
 
     pub fn next(self: *@This(), doc: []const u8, last: bool) !Outputs {
+        if (self.model) |*model| {
+            model.target.digest = (try self.cursor.readBytes(32))[0..32].*;
+            if (last != (self.cursor.remaining() == 0)) return error.InvalidBinaryRecord;
+            return .{ .cursor = .{ .raw = model.name }, .document = doc, .index = null, .model = &model.target };
+        }
         const bytes = try self.cursor.readBytes(try self.cursor.readInt(u32));
         if (bytes.len == 0 or last != (self.cursor.remaining() == 0)) return error.InvalidBinaryRecord;
-        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index, .model = self.model };
+        return .{ .cursor = .{ .raw = bytes }, .document = doc, .index = self.index };
     }
 
     pub const Outputs = struct {
@@ -341,11 +356,20 @@ pub const ReplaySelections = struct {
         /// from one allocation in the row's arena. The document stays
         /// borrowed only during iteration.
         pub fn retain(self: *@This(), a: Allocator) !void {
-            const header: []const u8 = self.index orelse if (self.model) |model| model else "";
+            if (self.model) |target| {
+                const buf = try a.alignedAlloc(u8, .of(ModelTarget), @sizeOf(ModelTarget) + self.cursor.raw.len);
+                const owned: *ModelTarget = @ptrCast(buf.ptr);
+                owned.* = target.*;
+                self.model = owned;
+                const name = buf[@sizeOf(ModelTarget)..];
+                @memcpy(name, self.cursor.raw);
+                self.cursor.raw = name;
+                return;
+            }
+            const header = self.index orelse "";
             const raw = try std.mem.concat(a, u8, &.{ header, self.cursor.raw });
             self.cursor.raw = raw[header.len..];
             if (self.index != null) self.index = raw[0..header.len];
-            if (self.model != null) self.model = raw[0..@sizeOf(ModelTarget)];
         }
 
         pub fn next(self: *@This()) !?ReplayProducer {
@@ -357,17 +381,52 @@ pub const ReplaySelections = struct {
     };
 };
 
+/// Encode the selected keys before taking the writer. The replicated
+/// request already validated uniqueness, key lengths and the page budget.
+/// Only the local replay sequence is assigned under the apply lock.
+pub fn prepareModelReplay(alloc: Allocator, name: []const u8, epoch: u64, page: @import("../artifact_publication.zig").InvocationPage) ![]u8 {
+    const rows = page.rows;
+    const selection_size = model_prefix.len + 16 + 4 + name.len + rows.len * 32;
+    var size = binary_header_size + 4 + 8 + selection_size;
+    for (rows) |row| size += 4 + row.document.len;
+    var payload = try std.ArrayList(u8).initCapacity(alloc, size);
+    errdefer payload.deinit(alloc);
+    try encodeHeader(&payload, alloc, .{ .target_hints = &.{.enrichment} }, .{ .changed_doc_keys = true, .changed_artifact_keys = true });
+    try appendInt(&payload, alloc, u32, @intCast(rows.len));
+    for (rows) |row| {
+        try appendInt(&payload, alloc, u32, @intCast(row.document.len));
+        try payload.appendSlice(alloc, row.document);
+    }
+    try appendInt(&payload, alloc, u32, 1);
+    try appendInt(&payload, alloc, u32, @intCast(selection_size));
+    try payload.appendSlice(alloc, model_prefix);
+    try appendInt(&payload, alloc, u64, page.generation);
+    try appendInt(&payload, alloc, u64, epoch);
+    try appendInt(&payload, alloc, u32, @intCast(name.len));
+    try payload.appendSlice(alloc, name);
+    for (rows) |*row| try payload.appendSlice(alloc, &row.target);
+    std.debug.assert(payload.items.len == size);
+    return payload.toOwnedSlice(alloc);
+}
+
 /// Refs arrive grouped by primary row. Size the two lists before taking
 /// the writer. Repeated outputs borrow the primary key, however long it is.
 /// Ordinary vector catch-up retains its historical document-only payload.
 pub fn prepareProducerReplay(arena: *std.heap.ArenaAllocator, refs: []const @import("../enrichment/enrichment_types.zig").GeneratedEnrichmentRef, scope: union(enum) { document, producers: ?[]const u8, model: *const ModelTarget }) ![]u8 {
     const alloc = arena.allocator();
     var previous: ?[]const u8 = null;
-    if (scope == .model and (refs.len != 1 or refs[0].kind != .asset)) return error.InvalidBatchRequest;
-    const prefix: []const u8 = if (scope == .model) model_prefix else selection_prefix;
+    const prefix = selection_prefix;
     const index: []const u8 = switch (scope) {
         .producers => |owner| owner orelse "",
-        .model => |target| target,
+        .model => |target| {
+            if (refs.len != 1 or refs[0].kind != .asset or refs[0].doc_key.len > std.math.maxInt(u32)) return error.InvalidBatchRequest;
+            const name = @import("../enrichment/enrichment_types.zig").generatedOutputName(refs[0]);
+            if (name.len == 0 or name.len > 1024 * 1024) return error.InvalidBatchRequest;
+            return prepareModelReplay(alloc, name, target.epoch, .{
+                .generation = target.generation,
+                .rows = &.{.{ .document = refs[0].doc_key, .target = target.digest }},
+            });
+        },
         .document => "",
     };
     if (scope == .producers and scope.producers != null and index.len == 0) return error.InvalidBatchRequest;

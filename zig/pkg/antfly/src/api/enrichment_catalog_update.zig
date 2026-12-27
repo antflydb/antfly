@@ -15,11 +15,22 @@
 
 const std = @import("std");
 
+// Only a model replacement may install an override. Public descriptors
+// contain budgets only. The counter survives a PUT that resets the model,
+// so existing work can still distinguish reset from projection lag.
+pub fn modelGeneration(policy: std.json.Value) !?i64 {
+    if (policy == .null) return null;
+    if (policy != .object) return error.InvalidExtensionEnrichment;
+    const number = policy.object.get("model_generation") orelse return null;
+    if (number != .integer or number.integer <= 0) return error.InvalidExtensionEnrichment;
+    return number.integer;
+}
+
 /// Read-modify-write of public descriptors cannot round-trip write-only
 /// producer JSON. Omission retains the admitted producer of the same kind;
 /// explicit producer configuration still replaces it.
 pub fn inheritProducer(alloc: std.mem.Allocator, root: std.json.ObjectMap, name: []const u8, replacement: *std.json.Value) !void {
-    if (replacement.* != .object or replacement.object.contains("producer_json") or replacement.object.contains("producer") or replacement.object.contains("transcriber")) return;
+    if (replacement.* != .object) return;
     const kind = replacement.object.get("kind") orelse return;
     if (kind != .string) return;
     if (root.get("enrichments")) |items| if (try inheritFrom(alloc, items, name, kind.string, replacement)) return;
@@ -38,16 +49,27 @@ fn inheritFrom(alloc: std.mem.Allocator, items: std.json.Value, name: []const u8
         const candidate = entry.object.get("name") orelse continue;
         const old_kind = entry.object.get("kind") orelse continue;
         if (candidate != .string or old_kind != .string or !std.mem.eql(u8, candidate.string, name) or !std.mem.eql(u8, old_kind.string, kind)) continue;
-        // Updating a budget must not silently undo an installed rotation.
+        const explicit = replacement.object.contains("producer_json") or replacement.object.contains("producer") or replacement.object.contains("transcriber");
+        // A PATCH already contains the new model and generation. A regular
+        // PUT either keeps the private binding or explicitly resets it.
         if (entry.object.get("execution")) |old| if (old == .object) {
             var policy = replacement.object.get("execution") orelse .null;
             if (policy == .null) policy = .{ .object = .empty };
             if (policy != .object) return error.InvalidExtensionEnrichment;
-            for ([_][]const u8{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" }) |key| {
-                if (old.object.get(key)) |v| try policy.object.put(alloc, key, v);
+            if (!policy.object.contains("model_generation")) {
+                var reset = false;
+                for ([_][]const u8{ "ocr_reader_model", "ocr_recovery_model", "ocr_detector_model", "invocation_model" }) |key| {
+                    const model = old.object.get(key) orelse continue;
+                    if (explicit) reset = true else try policy.object.put(alloc, key, model);
+                }
+                if (try modelGeneration(old)) |generation| {
+                    const next = std.math.add(i64, generation, @intFromBool(reset)) catch return error.InvalidExtensionEnrichment;
+                    try policy.object.put(alloc, "model_generation", .{ .integer = next });
+                }
+                if (policy.object.count() != 0) try replacement.object.put(alloc, "execution", policy);
             }
-            if (policy.object.count() != 0) try replacement.object.put(alloc, "execution", policy);
         };
+        if (explicit) return true;
         for ([_][]const u8{ "producer_json", "producer", "transcriber" }) |field| if (entry.object.get(field)) |value| {
             try replacement.object.put(alloc, field, value);
             return true;
@@ -187,4 +209,32 @@ test "transcription shorthand replaces explicit producers and survives execution
     defer update.deinit();
     try inheritProducer(update.arena.allocator(), catalog.value.object, "units", &update.value);
     try std.testing.expect(update.value.object.contains("transcriber"));
+}
+
+test "model rotation keeps the deployment for budgets and supersedes it on producer reset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"enrichments":[{"name":"item","kind":"asset","producer_json":"old","execution":{"invocation_model":"B","model_generation":3}}]}
+    , .{});
+    var budget = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"kind":"asset","execution":{"batch_items":4}}
+    , .{});
+    try inheritProducer(a, catalog.object, "item", &budget);
+    const kept = budget.object.get("execution").?;
+    try std.testing.expectEqual(@as(?i64, 3), try modelGeneration(kept));
+    try std.testing.expectEqualStrings("B", kept.object.get("invocation_model").?.string);
+    var reset = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"kind":"asset","producer_json":"old"}
+    , .{});
+    try inheritProducer(a, catalog.object, "item", &reset);
+    const cleared = reset.object.get("execution").?;
+    try std.testing.expectEqual(@as(?i64, 4), try modelGeneration(cleared));
+    try std.testing.expect(!cleared.object.contains("invocation_model"));
+    var patched = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"kind":"asset","producer_json":"old","execution":{"invocation_model":"C","model_generation":4}}
+    , .{});
+    try inheritProducer(a, catalog.object, "item", &patched);
+    try std.testing.expectEqualStrings("C", patched.object.get("execution").?.object.get("invocation_model").?.string);
 }

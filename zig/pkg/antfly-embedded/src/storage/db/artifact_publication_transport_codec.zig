@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 25 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 26 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -79,10 +79,17 @@ fn positionSize(size: *usize, value: ?Position) !void {
 pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
     if (command.extraction_review_mask != null) try add(&size, 2);
-    if (command.extraction_model_binding != null) try add(&size, 66);
+    if (command.extraction_model_binding) |binding| try add(&size, 1 + binding.len);
     if (command.extraction_guarded_all) try add(&size, 1);
     if (command.extraction_digest_only) try add(&size, 1);
     if (command.invocation_digest != null) try add(&size, 33);
+    if (command.invocation_replay) |page| {
+        try add(&size, 8 + 4);
+        for (page.rows) |row| {
+            try blobSize(&size, row.document);
+            try add(&size, row.target.len);
+        }
+    }
     if (command.execution_identity != null) try add(&size, 32);
     try blobSize(&size, command.producer_name);
     try blobSize(&size, command.producer_artifact_name);
@@ -270,6 +277,14 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
         writer.byte(3);
         writer.byte(mask);
     }
+    if (command.invocation_replay) |page| {
+        writer.writeU64(page.generation);
+        writer.writeU32(@intCast(page.rows.len));
+        for (page.rows) |row| {
+            writer.blob(row.document);
+            writer.write(&row.target);
+        }
+    }
     const checksum = digest(out[0..writer.pos]);
     writer.write(&checksum);
     if (writer.pos != out.len) return error.ArtifactCatalogCorrupt;
@@ -319,6 +334,7 @@ pub const Decoded = struct {
     command: publication.Command,
 
     pub fn deinit(self: *Decoded) void {
+        if (self.command.invocation_replay) |page| self.alloc.free(page.rows);
         self.alloc.free(self.sources);
         self.alloc.free(self.artifact_sources);
         self.alloc.free(self.mutation_preconditions);
@@ -480,7 +496,8 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         else => return error.InvalidBatchRequest,
     };
     var review_mask: ?u8 = null;
-    var model_binding: ?@import("types.zig").ModelRotation.Binding = null;
+    const Binding = @import("types.zig").ModelRotation.Binding;
+    var model_binding: ?Binding = null;
     var digest_only = false;
     var guarded_all = false;
     if (mode == .request_extraction and cursor.pos != cursor.bytes.len) {
@@ -488,10 +505,20 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
             3 => review_mask = try cursor.byte(),
             4 => digest_only = true,
             6 => guarded_all = true,
-            5 => model_binding = (try cursor.take(65))[0..65].*,
+            5 => model_binding = (try cursor.take(@sizeOf(Binding)))[0..@sizeOf(Binding)].*,
             else => return error.InvalidBatchRequest,
         }
     }
+    const replay: ?publication.InvocationPage = if (mode == .request_invocation) blk: {
+        const generation = try cursor.readU64();
+        const count = try cursor.readU32();
+        if (count == 0 or count > publication.InvocationPage.max_rows) return error.InvalidBatchRequest;
+        const rows = try alloc.alloc(publication.InvocationPage.Row, count);
+        errdefer alloc.free(rows);
+        for (rows) |*row| row.* = .{ .document = try cursor.blob(), .target = (try cursor.take(32))[0..32].* };
+        break :blk .{ .generation = generation, .rows = rows };
+    } else null;
+    errdefer if (replay) |page| alloc.free(page.rows);
     const chunk_generation: ?publication.ChunkGeneration = if (cursor.pos != cursor.bytes.len) blk: {
         if (try cursor.byte() != 2) return error.InvalidBatchRequest;
         const spec = (try cursor.take(252))[0..252].*;
@@ -522,6 +549,7 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         .producer_generation = producer_generation,
         .execution_identity = execution_identity,
         .invocation_digest = invocation_digest,
+        .invocation_replay = replay,
         .producer_artifact_name = producer_artifact_name,
         .producer_scope_key = producer_scope_key,
         .sources = sources,

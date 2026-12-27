@@ -23,6 +23,7 @@ pub const ExecutionPolicy = struct {
     ocr_recovery_model: ?ExecutionModelName = null,
     ocr_detector_model: ?ExecutionModelName = null,
     invocation_model: ?ExecutionModelName = null,
+    model_generation: ?u64 = null,
     max_encoded_bytes_per_attachment: ?usize = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?usize = null,
@@ -41,9 +42,9 @@ pub fn requiresModelReader(a: Allocator, raw: []const u8) bool {
     if (std.mem.indexOfScalar(u8, raw, '\\') != null) {
         const policy = parseExecutionPolicyJson(a, raw) catch return true;
         inline for (model_fields) |field| if (@field(policy, field) != null) return true;
-        return false;
+        return policy.model_generation != null;
     }
-    return std.mem.indexOf(u8, raw, "_model\"") != null;
+    return std.mem.indexOf(u8, raw, "_model\"") != null or std.mem.indexOf(u8, raw, "\"model_generation\"") != null;
 }
 
 fn modelField(policy: *ExecutionPolicy, key: []const u8) ?*?ExecutionModelName {
@@ -69,6 +70,10 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
             const raw = entry.value_ptr.*;
             if (raw != .string or !@import("../../../common/model_replacement.zig").validName(raw.string)) return error.InvalidEnrichmentExecutionConfig;
             dest.* = ExecutionModelName.init(raw.string);
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "model_generation")) {
+            const number = entry.value_ptr.*;
+            if (number != .integer or number.integer <= 0) return error.InvalidEnrichmentExecutionConfig;
+            out.model_generation = @intCast(number.integer);
         } else if (std.mem.eql(u8, entry.key_ptr.*, "max_output_tokens_per_item")) {
             if (entry.value_ptr.* == .null) continue;
             out.max_output_tokens_per_item = std.math.cast(u32, try parsePositiveExecutionInteger(entry.value_ptr.*)) orelse return error.InvalidEnrichmentExecutionConfig;
@@ -171,6 +176,9 @@ test "region recovery execution policy is opt-in and bounded" {
 test "content aware OCR reader floor recognizes encoded model keys but ignores ordinary budgets" {
     try std.testing.expect(!requiresModelReader(std.testing.allocator, "{\"batch_i\\u0074ems\":3}"));
     try std.testing.expect(!requiresModelReader(std.testing.allocator, "{\"max_output_tokens_per_item\":42}"));
+    try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"model_generation\":2}"));
+    try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"model_gener\\u0061tion\":2}"));
+    try std.testing.expectError(error.InvalidEnrichmentExecutionConfig, parseExecutionPolicyJson(std.testing.allocator, "{\"model_generation\":0}"));
     try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"invocation_m\\u006fdel\":\"new\"}"));
     try std.testing.expect(requiresModelReader(std.testing.allocator, "{\"ocr_reader_model\":\"new\"}"));
 }

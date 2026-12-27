@@ -109,6 +109,7 @@ pub const ManifestHeader = struct {
     _artifact_name: []const u8 = "",
     source_url: []const u8 = "",
     reprocess_sequence: u64 = 0,
+    reprocess_superseded: bool = false,
     generation: u64 = 0,
     route_type: ?[]const u8 = null,
     merge_plan: ?Merge = null,

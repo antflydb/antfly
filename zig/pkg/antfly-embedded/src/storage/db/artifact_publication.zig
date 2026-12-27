@@ -226,13 +226,122 @@ pub const ChunkGeneration = struct {
     /// Each retirement page has its own immutable transport identity.
     retired_through: ?u32 = null,
 };
+/// The scan selects one revision per document. No source or provider bytes
+/// enter the control command. The worker matches the target again immediately
+/// before dispatch, even after leadership changes.
+pub const InvocationPage = struct {
+    generation: u64,
+    rows: []const Row,
+
+    pub const Row = struct { document: []const u8, target: Digest };
+
+    pub const max_rows = 1000;
+    pub const page_bytes = 512 * 1024;
+
+    // Each retained worker group owns a copy of the producer name even
+    // when a journal page stores it only once.
+    pub fn retainedBytes(name: []const u8, document: []const u8) usize {
+        return (4 + @sizeOf(@import("types.zig").ModelRotation.InvocationTarget)) +| name.len +| document.len;
+    }
+};
+
+/// Short-lived admission observations are independent of output proofs.
+/// Keep 16 recent requests in each of 4096 buckets, including under key
+/// churn or concurrent advances starting at the same document. Eviction
+/// can make a response ambiguous but must never acknowledge different work.
+pub const ReplayProbe = struct {
+    digest: Digest,
+    after: u64 = 0,
+
+    const prefix = "\x00\x00__artifact_publication__:invocation-request:";
+    const record_len = @sizeOf(Digest) + @sizeOf(u64);
+    const capacity = 16 * record_len;
+
+    pub fn init(command: *const Command) ReplayProbe {
+        std.debug.assert(command.mode == .request_invocation);
+        return .{ .digest = command.publication_digest };
+    }
+
+    fn key(self: ReplayProbe) [prefix.len + 2]u8 {
+        return prefix.* ++ [2]u8{ self.digest[0], self.digest[1] & 0x0f };
+    }
+
+    fn bucket(self: ReplayProbe, txn: anytype) ![]const u8 {
+        const raw = txn.get(&self.key()) catch |err| if (err == error.NotFound) return "" else return err;
+        if (raw.len == 0 or raw.len > capacity or raw.len % record_len != 0) return error.ArtifactCatalogCorrupt;
+        return raw;
+    }
+
+    // Repeating an identical selection after a failed provider must
+    // observe a new journal entry, even if the target is unchanged.
+    pub fn acceptedIndex(self: ReplayProbe, txn: anytype) !u64 {
+        var records = try self.bucket(txn);
+        while (records.len != 0) : (records = records[record_len..]) {
+            if (std.mem.eql(u8, records[0..32], &self.digest))
+                return std.mem.readInt(u64, records[32..record_len], .little);
+        }
+        return 0;
+    }
+
+    pub fn stage(self: ReplayProbe, txn: anytype, index: u64) !void {
+        var raw: [capacity]u8 = undefined;
+        raw[0..32].* = self.digest;
+        std.mem.writeInt(u64, raw[32..record_len], index, .little);
+        var used: usize = record_len;
+        var prior = try self.bucket(txn);
+        while (prior.len != 0 and used < capacity) : (prior = prior[record_len..]) {
+            if (std.mem.eql(u8, prior[0..32], &self.digest)) continue;
+            @memcpy(raw[used..][0..record_len], prior[0..record_len]);
+            used += record_len;
+        }
+        try txn.put(&self.key(), raw[0..used]);
+    }
+};
+
+test "ordered artifact inventory model replay observes overlapping advances with bounded history" {
+    const Bucket = struct {
+        data: [ReplayProbe.capacity]u8 = undefined,
+        len: usize = 0,
+
+        pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            if (self.len == 0) return error.NotFound;
+            return self.data[0..self.len];
+        }
+
+        pub fn put(self: *@This(), _: []const u8, value: []const u8) !void {
+            @memcpy(self.data[0..value.len], value);
+            self.len = value.len;
+        }
+    };
+    var bucket: Bucket = .{};
+    const original = ReplayProbe{ .digest = @splat(0) };
+    var other = original;
+    try original.stage(&bucket, 1);
+    for (2..17) |i| {
+        other.digest[31] = @intCast(i);
+        try std.testing.expectEqual(@as(u64, 0), try other.acceptedIndex(&bucket));
+        try other.stage(&bucket, i);
+    }
+    try std.testing.expectEqual(ReplayProbe.capacity, bucket.len);
+    try std.testing.expectEqual(@as(u64, 1), try original.acceptedIndex(&bucket));
+    try other.stage(&bucket, 17);
+    try std.testing.expectEqual(@as(u64, 17), try other.acceptedIndex(&bucket));
+    try std.testing.expectEqual(@as(u64, 1), try original.acceptedIndex(&bucket));
+    other.digest[31] = 18;
+    try other.stage(&bucket, 18);
+    try std.testing.expectEqual(@as(u64, 0), try original.acceptedIndex(&bucket));
+    try std.testing.expectEqual(ReplayProbe.capacity, bucket.len);
+    bucket.len -= 1;
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, other.acceptedIndex(&bucket));
+}
+
 pub const Command = struct {
     /// Null for ordinary work. Zero selects all review reasons.
     extraction_review_mask: ?u8 = null,
     extraction_model_binding: ?@import("types.zig").ModelRotation.Binding = null,
     extraction_digest_only: bool = false,
     extraction_guarded_all: bool = false,
-    mode: enum { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction } = .publish,
+    mode: enum(u8) { activate, publish, baseline, validate_inputs, census, complete_streams, reconcile_units, append_chunks, prune_chunks, request_extraction, request_invocation = 10 } = .publish,
     producer_kind: enum { index, enrichment, resolver, graph, promotion } = .index,
     namespace: Namespace,
     authority_epoch: u64,
@@ -243,6 +352,7 @@ pub const Command = struct {
     /// Identity of an actual direct provider invocation. Independent of
     /// vector revisions and rendered context, which can change separately.
     invocation_digest: ?Digest = null,
+    invocation_replay: ?InvocationPage = null,
     producer_artifact_name: []const u8 = "",
     /// Empty for document-wide work; otherwise the exact logical chunk/unit
     /// input guard. Distinct units never replace each other's receipts.
@@ -264,8 +374,27 @@ pub const Command = struct {
         return .{ .namespace = self.namespace, .epoch = self.authority_epoch, .catalog_digest = self.catalog_digest };
     }
 
+    pub fn requestInvocation(owner: Authority, name: []const u8, page: InvocationPage) Command {
+        var command: Command = .{
+            .mode = .request_invocation,
+            .producer_kind = .enrichment,
+            .namespace = owner.namespace,
+            .authority_epoch = owner.epoch,
+            .catalog_digest = owner.catalog_digest,
+            .producer_name = name,
+            .producer_artifact_name = name,
+            .producer_generation = owner.epoch,
+            .invocation_replay = page,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = undefined,
+        };
+        command.publication_digest = command.digest();
+        return command;
+    }
+
     pub fn requiresModelReader(self: Command) bool {
-        return self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
+        return self.mode == .request_invocation or self.invocation_digest != null or self.extraction_model_binding != null or self.extraction_guarded_all;
     }
 
     pub fn requiresLocalPlan(self: Command) bool {
@@ -302,6 +431,14 @@ pub const Command = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-artifact-publication-v1\x00");
         bytes(&hash, @tagName(self.mode));
+        if (self.invocation_replay) |page| {
+            number(&hash, page.generation);
+            number(&hash, page.rows.len);
+            for (page.rows) |row| {
+                bytes(&hash, row.document);
+                hash.update(&row.target);
+            }
+        }
         if (self.extraction_model_binding) |binding| {
             hash.update("extraction-model-binding-v1\x00");
             hash.update(&binding);
@@ -449,8 +586,9 @@ pub const Command = struct {
     /// A prepared direct write commits source and output in one transaction.
     /// Only its local proof builder may omit the asynchronous output guard.
     pub fn validatePublication(self: Command, alloc: std.mem.Allocator, mode: enum { proposal, prepared }) !void {
+        if ((self.mode == .request_invocation) != (self.invocation_replay != null)) return error.InvalidBatchRequest;
         if (self.extraction_model_binding) |binding| {
-            if (binding[0] > @import("types.zig").ModelRotation.detector or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
+            if (@import("artifact_reprocess_intent.zig").ModelSelection.decode(&binding) == null or self.extraction_digest_only or self.extraction_review_mask != null or self.mode != .request_extraction or self.mutation_preconditions.len != 2) return error.InvalidBatchRequest;
         }
         if (self.extraction_guarded_all and (self.extraction_model_binding != null or self.extraction_review_mask != null or
             self.extraction_digest_only or self.mode != .request_extraction or self.mutation_preconditions.len != 2)) return error.InvalidBatchRequest;
@@ -520,6 +658,26 @@ pub const Command = struct {
             if ((self.mode == .prune_chunks) != (self.chunk_generation.?.retired_through != null)) return error.InvalidBatchRequest;
             if (self.mode == .append_chunks and self.mutations.len > 128) return error.InvalidBatchRequest;
             if (self.mode == .prune_chunks and self.mutations.len != 0) return error.InvalidBatchRequest;
+        }
+        if (self.invocation_replay) |page| {
+            if (mode != .proposal or self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or
+                self.producer_generation == 0 or self.producer_generation != self.authority_epoch or
+                self.producer_name.len == 0 or self.producer_name.len > 1024 * 1024 or
+                !std.mem.eql(u8, self.producer_name, self.producer_artifact_name) or
+                std.mem.allEqual(u8, &self.namespace, 0) or std.mem.allEqual(u8, &self.catalog_digest, 0) or
+                self.sources.len != 0 or self.artifact_sources.len != 0 or self.mutation_preconditions.len != 0 or self.mutations.len != 0 or
+                page.generation > std.math.maxInt(i64) or page.rows.len == 0 or page.rows.len > InvocationPage.max_rows) return error.InvalidBatchRequest;
+            // A single long key may fill a page. Bound the aggregate of
+            // normal keys and reject duplicate or out-of-order witnesses.
+            var remaining: usize = if (page.rows.len == 1) max_cursor_bytes + InvocationPage.retainedBytes(self.producer_name, "") else InvocationPage.page_bytes;
+            var previous: ?[]const u8 = null;
+            for (page.rows) |row| {
+                if (previous) |key| if (std.mem.order(u8, key, row.document) != .lt) return error.InvalidBatchRequest;
+                try consume(&remaining, InvocationPage.retainedBytes(self.producer_name, row.document));
+                previous = row.document;
+            }
+            if (!std.mem.eql(u8, &self.publication_digest, &self.digest())) return error.InvalidBatchRequest;
+            return;
         }
         if (self.mode == .request_extraction) {
             if (self.producer_kind != .enrichment or self.producer_scope_key.len != 0 or

@@ -1322,13 +1322,17 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     var parsed = try std.json.parseFromSlice(RemoteResult, alloc, body, .{});
     defer parsed.deinit();
 
-    var failures = try alloc.alloc(db_mod.types.DocumentArtifactReprocessFailure, parsed.value.failures.len);
+    return cloneArtifactReprocessPage(alloc, parsed.value);
+}
+
+pub fn cloneArtifactReprocessPage(alloc: std.mem.Allocator, page: anytype) !db_mod.types.DocumentArtifactTableReprocessResult {
+    var failures = try alloc.alloc(db_mod.types.DocumentArtifactReprocessFailure, page.failures.len);
     var initialized: usize = 0;
     errdefer {
         for (failures[0..initialized]) |*failure| failure.deinit(alloc);
         if (failures.len > 0) alloc.free(failures);
     }
-    for (parsed.value.failures, failures) |remote, *out| {
+    for (page.failures, failures) |remote, *out| {
         const key = try alloc.dupe(u8, remote.key);
         errdefer alloc.free(key);
         out.* = .{
@@ -1337,13 +1341,13 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
         };
         initialized += 1;
     }
-    var shard_cursors = try alloc.alloc(db_mod.types.DocumentArtifactReprocessShardCursor, parsed.value.shard_cursors.len);
+    var shard_cursors = try alloc.alloc(db_mod.types.DocumentArtifactReprocessShardCursor, page.shard_cursors.len);
     var initialized_cursors: usize = 0;
     errdefer {
         for (shard_cursors[0..initialized_cursors]) |*cursor| cursor.deinit(alloc);
         if (shard_cursors.len > 0) alloc.free(shard_cursors);
     }
-    for (parsed.value.shard_cursors, shard_cursors) |remote, *out| {
+    for (page.shard_cursors, shard_cursors) |remote, *out| {
         out.* = .{
             .group_id = remote.group_id,
             .next_key = try alloc.dupe(u8, remote.next_key),
@@ -1357,13 +1361,13 @@ pub fn parseStorageKernelDocumentArtifactTableReprocessResult(alloc: std.mem.All
     }
 
     return .{
-        .review_preview = parsed.value.review_preview,
-        .scanned = parsed.value.scanned,
-        .reprocessed = parsed.value.reprocessed,
-        .skipped = parsed.value.skipped,
-        .failed = parsed.value.failed,
-        .limit = parsed.value.limit,
-        .next_key = if (parsed.value.next_key) |value| try alloc.dupe(u8, value) else null,
+        .review_preview = page.review_preview,
+        .scanned = page.scanned,
+        .reprocessed = page.reprocessed,
+        .skipped = page.skipped,
+        .failed = page.failed,
+        .limit = page.limit,
+        .next_key = if (page.next_key) |value| try alloc.dupe(u8, value) else null,
         .failures = failures,
         .shard_cursors = shard_cursors,
     };

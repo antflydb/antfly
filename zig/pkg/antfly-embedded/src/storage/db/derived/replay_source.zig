@@ -997,6 +997,7 @@ fn primaryStoreCollectEnrichmentDocumentGroups(ptr: *anyopaque, alloc: Allocator
 
 const EnrichmentGroupContext = struct {
     resumable: bool = false,
+    models_pending: bool = false,
     alloc: Allocator,
     pending: *std.StringHashMapUnmanaged(PendingDocumentGroup),
     scratch: *change_journal_mod.BorrowedBinaryRecordScratch,
@@ -1011,18 +1012,11 @@ const EnrichmentGroupContext = struct {
             });
             defer ctx.scratch.trimRetainedCapacity(ctx.alloc, 64 * 1024);
             if (!recordHasEnrichmentHint(record)) return;
-            // An ordinary write subsumes every previous wake. A narrower
-            // record cannot do that. Stop before mutating any row in such
-            // a record so a retry or partial cursor cannot lose earlier
-            // producers, consumer guards, or a full source mutation.
-            if (ctx.resumable and record.changed_artifact_keys.len != 0 and ctx.pending.count() != 0) {
-                for (record.changed_doc_keys) |key| {
-                    if (ctx.pending.contains(key)) return error.StopReplayChunk;
-                }
-            }
+            try ctx.checkOverlap(record.changed_doc_keys, record.changed_artifact_keys.len != 0);
             // Retain only the returned group's unique keys; input payloads
             // and scratch descriptors are borrowed through this callback.
             if (try change_journal_mod.ReplaySelections.open(record)) |selections| {
+                if (selections.model != null) ctx.models_pending = true;
                 var rows = selections;
                 for (record.changed_doc_keys, 0..) |doc, i| {
                     var outputs = try rows.next(doc, i + 1 == record.changed_doc_keys.len);
@@ -1069,7 +1063,25 @@ const EnrichmentGroupContext = struct {
             var record = try change_journal_mod.decodeRecord(ctx.alloc, payload);
             defer record.deinit();
             if (!recordHasEnrichmentHint(record.record)) return;
+            try ctx.checkOverlap(record.record.changed_doc_keys, false);
             for (record.record.changed_doc_keys) |key| try appendPendingDocumentGroup(ctx.alloc, ctx.pending, sequence, key);
+        }
+    }
+
+    // A retry must be reconstructible from its single journal record.
+    // A narrower wake cannot replace an earlier one. Conversely, an
+    // ordinary backfill covers all producers but cannot authorize replacing
+    // an already accepted model output. Stop before changing the first
+    // group in either overlapping record. Keep ordinary-only scans cheap.
+    fn checkOverlap(ctx: *const @This(), documents: []const []const u8, scoped: bool) !void {
+        if (!ctx.resumable or (!scoped and !ctx.models_pending) or ctx.pending.count() == 0) return;
+        for (documents) |key| {
+            const prior = ctx.pending.getPtr(key) orelse continue;
+            if (scoped) return error.StopReplayChunk;
+            const producers = prior.producers orelse continue;
+            // Resumable groups never combine two scoped records.
+            var values = producers.valueIterator();
+            while (values.next()) |selection| if (selection.* == .model) return error.StopReplayChunk;
         }
     }
 };
@@ -2429,6 +2441,92 @@ test "replay source enrichment bounds producer selections by unique document byt
     }
 }
 
+test "content aware OCR model replay survives a later document backfill without a source change" {
+    const a = std.testing.allocator;
+    var journal = try change_journal_mod.Journal.open("model-before-backfill", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 2, .digest = @splat(3) };
+    const selected = try change_journal_mod.prepareModelReplay(a, "brief", target.epoch, .{ .generation = target.generation, .rows = &.{.{ .document = "one", .target = target.digest }} });
+    defer a.free(selected);
+    try change_journal_mod.finalizePreparedRecordSequence(selected, 1);
+    _ = try journal.appendOpaque(selected);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{ "other", "one" }, 2..) |doc, sequence| {
+        const raw = try change_journal_mod.prepareProducerReplay(&arena, &.{.{ .kind = .asset, .index_name = "brief", .doc_key = doc }}, .document);
+        try change_journal_mod.finalizePreparedRecordSequence(raw, sequence);
+        _ = try journal.appendOpaque(raw);
+    }
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(@as(u64, 2), wave.last_sequence);
+    try std.testing.expectEqual(@as(usize, 2), wave.groups.len);
+    try std.testing.expectEqual(target, wave.groups[0].modelTarget("brief").?.*);
+    const tail = try source.collectEnrichmentDocumentGroupsWindow(a, wave.last_sequence, .{ .resumable = true });
+    defer freePendingDocumentGroups(a, tail.groups);
+    try std.testing.expectEqual(@as(u64, 3), tail.last_sequence);
+    try std.testing.expectEqual(@as(usize, 1), tail.groups.len);
+    try std.testing.expect(tail.groups[0].producers == null);
+}
+
+test "content aware OCR model replay page keeps per-row targets through a partial retry" {
+    const a = std.testing.allocator;
+    var journal = try change_journal_mod.Journal.open("model-page", .{ .backend = .lsm_memory });
+    defer journal.close();
+    const source = Source.fromJournal(&journal);
+    const rows = [_]@import("../artifact_publication.zig").InvocationPage.Row{
+        .{ .document = "", .target = @splat(1) },
+        .{ .document = "doc\x00", .target = @splat(2) },
+        .{ .document = "doc\xff", .target = @splat(3) },
+    };
+    {
+        const payload = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .rows = &rows });
+        defer a.free(payload);
+        const single = try change_journal_mod.prepareModelReplay(a, "brief", 7, .{ .generation = 19, .rows = rows[0..1] });
+        defer a.free(single);
+        // The per-row growth is exactly a length-prefixed ID and a digest.
+        try std.testing.expectEqual(single.len + 2 * (4 + 4 + 32), payload.len);
+        var decoded = try change_journal_mod.decodeBinaryRecordBorrowed(a, payload);
+        defer decoded.deinit();
+        var truncated = decoded.record;
+        const header = truncated.changed_artifact_keys[0];
+        truncated.changed_artifact_keys = &.{header[0 .. header.len - 1]};
+        try std.testing.expectError(error.InvalidBinaryRecord, change_journal_mod.ReplaySelections.open(truncated));
+        const Check = struct {
+            fn run(alloc: Allocator, raw: []const u8) !void {
+                var scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{};
+                defer scratch.deinit(alloc);
+                var pending = std.StringHashMapUnmanaged(PendingDocumentGroup).empty;
+                defer cleanupPendingDocumentGroupMap(alloc, &pending);
+                var ctx = EnrichmentGroupContext{ .alloc = alloc, .pending = &pending, .scratch = &scratch };
+                try EnrichmentGroupContext.consume(&ctx, 1, raw);
+                try std.testing.expectEqual(@as(u32, 3), pending.count());
+                try std.testing.expectEqual(@as(u8, 1), pending.get("").?.modelTarget("brief").?.digest[0]);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Check.run, .{payload});
+        try change_journal_mod.finalizePreparedRecordSequence(payload, 1);
+        _ = try journal.appendOpaque(payload);
+    }
+    const wave = try source.collectEnrichmentDocumentGroupsWindow(a, 0, .{ .resumable = true, .max_document_groups = 1 });
+    defer freePendingDocumentGroups(a, wave.groups);
+    try std.testing.expectEqual(rows.len, wave.groups.len);
+    for (rows, wave.groups) |row, group| {
+        try std.testing.expectEqualStrings(row.document, group.doc_key);
+        const selected = group.modelTarget("brief").?;
+        try std.testing.expectEqual(row.target, selected.digest);
+        try std.testing.expectEqual(@as(u64, 7), selected.epoch);
+        try std.testing.expectEqual(@as(u64, 19), selected.generation);
+        try std.testing.expect(group.modelTarget("other") == null);
+    }
+    const retry = try a.alloc(PendingDocumentGroup, 1);
+    retry[0] = .{ .doc_key = try a.dupe(u8, rows[1].document), .sequence = 1 };
+    defer freePendingDocumentGroups(a, retry);
+    try source.restoreRetrySelections(a, retry);
+    try std.testing.expectEqual(wave.groups[1].modelTarget("brief").?.*, retry[0].modelTarget("brief").?.*);
+}
+
 test "content aware OCR replay source enrichment keeps model targets isolated across retries and merged index owners" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -2440,7 +2538,7 @@ test "content aware OCR replay source enrichment keeps model targets isolated ac
         .{ .kind = .asset, .index_name = "brief", .doc_key = "doc" },
         .{ .kind = .asset, .index_name = "other", .doc_key = "doc" },
     };
-    const target: change_journal_mod.ModelTarget = @splat(3);
+    const target: change_journal_mod.ModelTarget = .{ .generation = 5, .epoch = 2, .digest = @splat(3) };
     try std.testing.expectError(error.InvalidBatchRequest, change_journal_mod.prepareProducerReplay(&arena, &refs, .{ .model = &target }));
     for (1..4) |sequence| {
         const payload = if (sequence == 2)

@@ -902,6 +902,37 @@ test "ordered artifact inventory staged extraction binds page order, producer an
     const review = try requests.reviewRequest(&token, 0x81);
     const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
     const rotate = try requests.modelRequest(&token, binding);
+    for ([_]@import("types.zig").ArtifactReprocessSelection{ .all, .incomplete, .needs_review }) |model_selection| {
+        const model_expected = try intent.ModelSelection.init(binding, model_selection, 0x81);
+        const model_selected = try requests.modelRequest(&token, model_expected.encode());
+        const model_binary = try codec.encodeAlloc(a, model_selected);
+        defer a.free(model_binary);
+        var decoded_selection = try codec.decodeBorrowed(a, model_binary);
+        defer decoded_selection.deinit();
+        const model_restored = decoded_selection.command;
+        try std.testing.expectEqual(model_expected.encode(), model_restored.extraction_model_binding.?);
+        try std.testing.expectEqual(2, model_restored.mutation_preconditions.len);
+        try std.testing.expect(!std.meta.eql(guarded.publication_digest, model_restored.publication_digest));
+        var model_accepted = try requests.Prepared.init(a, &txn, model_restored, catalogs);
+        defer model_accepted.deinit();
+        const model_ordered = try intent.newOrderedModelReceipt(&model_accepted.target, 42, model_restored.publication_digest, authority.epoch, model_restored.extraction_model_binding.?);
+        var model_buffer: intent.RetryBuffer = undefined;
+        const retried_selection = intent.retryInto(&model_buffer, &model_ordered, 42, .{ .retry_at_ms = 99, .reason = .transient }).?;
+        try std.testing.expectEqual(model_expected.encode(), intent.modelSelection(retried_selection).?.encode());
+        try std.testing.expectEqual(model_restored.publication_digest, intent.orderedDigest(retried_selection).?);
+        // The ordered ticket and the primary must share a Raft clock.
+        // A local journal sequence cannot supersede this acceptance.
+        const source_key = publication.inputRevisionKey(authority.namespace, "model-pub");
+        const local = try (publication.Position{ .native = .{ .namespace = publication.namespaceFromBytes(authority.namespace), .sequence = 100 } }).encode();
+        try txn.put(&source_key, &local);
+        try std.testing.expect(!try intent.sourceSuperseded(a, &txn, "model-pub", retried_selection, 42));
+        const retired = try intent.newOrderedModelReceipt(&model_accepted.target, 42, model_restored.publication_digest, authority.epoch + 1, model_restored.extraction_model_binding.?);
+        try std.testing.expect(try intent.sourceSuperseded(a, &txn, "model-pub", &retired, 42));
+        const advanced = try (publication.Position{ .raft = .{ .term = 1, .index = 43 } }).encode();
+        try txn.put(&source_key, &advanced);
+        try std.testing.expect(try intent.sourceSuperseded(a, &txn, "model-pub", retried_selection, 42));
+        try txn.delete(&source_key);
+    }
     const full = try requests.guardedAllRequest(&token);
     const full_wire = try codec.encodeAlloc(a, full);
     defer a.free(full_wire);
@@ -1180,4 +1211,45 @@ test "ordered artifact inventory extraction replacement needs local ranges and t
     ranges[1].owner_group_id = 0;
     ranges[1].child_count = 1;
     try std.testing.expectError(error.ArtifactCoverageBaselinePending, prior.requireLocalChildren(a, "units", catalogs, authority, authority));
+}
+
+test "ordered artifact inventory replay owner preserves legacy requests and requires a complete model witness" {
+    const a = std.testing.allocator;
+    const Replay = @import("types.zig").DocumentArtifactReplayRequest;
+    var request = Replay{ .doc_key = "doc", .artifact_name = "pages" };
+    const legacy = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings(
+        \\{"observe_extraction":null,"only_incomplete":false,"review_mask":null,"digest_only":false,"doc_key":"doc","artifact_name":"pages"}
+    , legacy);
+    try std.testing.expect(!request.selective());
+    try std.testing.expect(try request.selection() == .all);
+    request.model = .{ .binding = @splat(1), .target = @splat(2), .previous_model = true };
+    const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(Replay, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(request, parsed.value);
+    try std.testing.expect(parsed.value.selective());
+    // A request stripped of its scan witness cannot be admitted.
+    const incomplete = try std.json.Stringify.valueAlloc(a, .{
+        .doc_key = "doc",
+        .artifact_name = "pages",
+        .model = .{ .binding = request.model.?.binding, .previous_model = true },
+    }, .{});
+    defer a.free(incomplete);
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Replay, a, incomplete, .{}));
+    try std.testing.expect(try parsed.value.selection() == .previous_model);
+    request.review_mask = 4;
+    try std.testing.expectError(error.InvalidArgument, request.selection());
+    request.model.?.previous_model = false;
+    try std.testing.expect(try request.selection() == .needs_review);
+    request.only_incomplete = true;
+    try std.testing.expectError(error.InvalidArgument, request.selection());
+    request.review_mask = null;
+    try std.testing.expect(try request.selection() == .incomplete);
+    request.only_incomplete = false;
+    try std.testing.expect(try request.selection() == .all);
+    request.digest_only = true;
+    try std.testing.expectError(error.InvalidArgument, request.selection());
 }

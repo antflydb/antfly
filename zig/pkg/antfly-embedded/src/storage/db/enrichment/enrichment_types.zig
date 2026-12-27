@@ -194,6 +194,9 @@ pub const GeneratedEnrichmentRequest = struct {
     /// Monotonic across model configuration changes, including rollbacks.
     /// Zero preserves legacy source-hash identities.
     reprocess_generation: u64 = 0,
+    /// Only explicit direct replay has a target. A planned request borrows
+    /// it from the journal group. The provider lane owns its cloned copy.
+    model_replay_target: ?*const @import("../types.zig").ModelRotation.InvocationTarget = null,
 };
 
 pub const PreparedProducer = struct {
@@ -244,6 +247,7 @@ pub const LeaseRecord = struct {
 };
 
 pub fn freeGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentRequest) void {
+    if (request.model_replay_target) |target| alloc.destroy(target);
     alloc.free(request.index_name);
     if (request.artifact_name.len > 0) alloc.free(request.artifact_name);
     if (request.embedding_name.len > 0) alloc.free(request.embedding_name);
@@ -343,6 +347,11 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
         .consumer_indexes = consumer_indexes,
         .sequence = request.sequence,
         .reprocess_generation = request.reprocess_generation,
+        .model_replay_target = if (request.model_replay_target) |target| blk: {
+            const owned = try alloc.create(@TypeOf(target.*));
+            owned.* = target.*;
+            break :blk owned;
+        } else null,
     };
 }
 
@@ -548,6 +557,7 @@ test "generated enrichment request clone releases every partial allocation" {
         .{
             .kind = .asset,
             .index_name = "assets_v1",
+            .model_replay_target = &@as(@import("../types.zig").ModelRotation.InvocationTarget, .{ .digest = @splat(7), .generation = 6, .epoch = 5 }),
             .doc_key = "doc:b",
             .source_field = "url",
         },
@@ -560,6 +570,8 @@ test "generated enrichment request clone releases every partial allocation" {
                 const cloned = try cloneGeneratedRequests(alloc, requests);
                 defer deinitGeneratedRequests(alloc, cloned);
                 try std.testing.expectEqual(requests.len, cloned.len);
+                try std.testing.expect(cloned[1].model_replay_target != requests[1].model_replay_target);
+                try std.testing.expectEqual(requests[1].model_replay_target.?.*, cloned[1].model_replay_target.?.*);
             }
         }.run,
         .{source[0..]},

@@ -2470,7 +2470,34 @@ pub const GeneratedEmbeddingMemo = struct {
 
 /// Range retries skip complete manifests. Index repair must republish even a
 /// complete manifest to establish a new consumer completion fence.
-pub const ExtractionSelection = union(enum) { all, incomplete, repair, needs_review: u8, page_digests, previous_model: types.ModelRotation.Binding };
+pub const ExtractionSelection = union(enum) {
+    all,
+    incomplete,
+    repair,
+    needs_review: u8,
+    page_digests,
+    model: @import("artifact_reprocess_intent.zig").ModelSelection,
+
+    pub const Coverage = union(enum) { all, incomplete, repair, needs_review: u8, page_digests, previous_model };
+
+    /// Coverage determines the page reuse rules. Preserve the original
+    /// selection separately when writing the deferred receipt.
+    pub fn coverage(self: *const @This()) Coverage {
+        return switch (self.*) {
+            .all => .all,
+            .incomplete => .incomplete,
+            .repair => .repair,
+            .needs_review => |mask| .{ .needs_review = mask },
+            .page_digests => .page_digests,
+            .model => |*target| switch (target.kind) {
+                .all => .all,
+                .incomplete => .incomplete,
+                .needs_review => .{ .needs_review = target.review_mask },
+                .previous_model => .previous_model,
+            },
+        };
+    }
+};
 
 pub const GeneratedPrecomputeMode = enum {
     none,

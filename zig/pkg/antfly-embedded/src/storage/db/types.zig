@@ -1033,6 +1033,7 @@ pub const EnrichmentExecutionConfig = struct {
     ocr_recovery_model: ?ExecutionModelName = null,
     ocr_detector_model: ?ExecutionModelName = null,
     invocation_model: ?ExecutionModelName = null,
+    model_generation: ?u64 = null,
     max_encoded_bytes_per_attachment: ?u64 = null,
     max_ocr_recovery_regions: ?u8 = null,
     max_output_tokens_per_item: ?u32 = null,
@@ -1044,7 +1045,8 @@ pub const EnrichmentExecutionConfig = struct {
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |field| {
             const value = @field(self, field);
-            if (value != null or !(comptime std.mem.endsWith(u8, field, "_model"))) {
+            const binding = comptime std.mem.endsWith(u8, field, "_model") or std.mem.eql(u8, field, "model_generation");
+            if (value != null or !binding) {
                 try jw.objectField(field);
                 try jw.write(value);
             }
@@ -2206,9 +2208,35 @@ pub const QualitySummary = struct {
 };
 /// Immutable selection for a single replacement. Bytes 1..33 identify
 /// outgoing evidence. The rest bind the job to the admitted recipe and
-/// both active overrides so a later change cannot silently retarget it.
+/// all active overrides, including the deployment that selected them.
+/// A rollback can restore the same model names but never an older job.
 pub const ModelRotation = struct {
-    pub const Binding = [65]u8;
+    pub const Binding = [73]u8;
+    pub const InvocationTarget = struct {
+        digest: [32]u8,
+        generation: u64,
+        epoch: u64,
+
+        // A replica may apply a replay before its execution policy arrives.
+        // Only the matching deployment can run. An older policy must not
+        // consume a replay this replica may need on becoming the leader.
+        pub fn current(self: *const InvocationTarget, installed: u64, authority: u64) !bool {
+            if (self.epoch != authority) return false;
+            if (installed < self.generation) return error.ArtifactPublicationPending;
+            return installed == self.generation;
+        }
+    };
+
+    pub fn withGeneration(binding: Binding, number: u64) Binding {
+        var updated = binding;
+        std.mem.writeInt(u64, updated[65..], number, .little);
+        return updated;
+    }
+
+    pub fn generation(binding: *const Binding) u64 {
+        return std.mem.readInt(u64, binding[65..], .little);
+    }
+
     pub fn bind(recovery: bool, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8) Binding {
         return bindRole(@intFromBool(recovery), previous, producer, reader, fallback, "", "");
     }
@@ -2217,7 +2245,7 @@ pub const ModelRotation = struct {
     pub const invocation: u8 = 3;
 
     pub fn bindRole(role: u8, previous: []const u8, producer: []const u8, reader: []const u8, fallback: []const u8, detection: []const u8, direct: []const u8) Binding {
-        var result: Binding = undefined;
+        var result: Binding = @splat(0);
         result[0] = role;
         std.crypto.hash.sha2.Sha256.hash(previous, result[1..33], .{});
         var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2237,17 +2265,72 @@ pub const ModelRotation = struct {
     }
 
     pub fn activeBinding(role: u8, producer: []const u8, policy: anytype) Binding {
-        return bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        const binding = bindRole(role, "", producer, if (policy.ocr_reader_model) |*v| v.slice() else "", if (policy.ocr_recovery_model) |*v| v.slice() else "", if (policy.ocr_detector_model) |*v| v.slice() else "", if (policy.invocation_model) |*v| v.slice() else "");
+        return withGeneration(binding, policy.model_generation orelse 0);
     }
 
-    pub fn verify(binding: Binding, producer: []const u8, policy: anytype) bool {
-        if (binding[0] > invocation) return false;
+    pub const Deployment = enum { pending, current, superseded };
+
+    pub fn deployment(binding: *const Binding, producer: []const u8, policy: anytype) Deployment {
+        if (binding[0] > invocation) return .superseded;
+        const installed = policy.model_generation orelse 0;
+        const required = generation(binding);
+        if (installed < required) return .pending;
+        if (installed > required) return .superseded;
         const active = activeBinding(binding[0], producer, policy);
-        return std.mem.eql(u8, binding[33..], active[33..]);
+        return if (std.mem.eql(u8, binding[33..65], active[33..65])) .current else .superseded;
     }
 };
 
 pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests, previous_model };
+
+/// Owner request for one selected document. Model replay crosses a
+/// lease boundary, so its binding and scan witness travel together.
+pub const DocumentArtifactReplayRequest = struct {
+    observe_extraction: ?[32]u8 = null,
+    only_incomplete: bool = false,
+    review_mask: ?u8 = null,
+    digest_only: bool = false,
+    doc_key: []const u8,
+    artifact_name: []const u8,
+    model: ?struct {
+        binding: ModelRotation.Binding,
+        target: [32]u8,
+        previous_model: bool,
+    } = null,
+
+    pub fn selective(self: *const @This()) bool {
+        return self.only_incomplete or self.review_mask != null or self.digest_only or self.model != null;
+    }
+
+    pub fn selection(self: *const @This()) !ArtifactReprocessSelection {
+        if (self.observe_extraction != null) return error.InvalidArgument;
+        if (self.only_incomplete and self.review_mask != null) return error.InvalidArgument;
+        if (self.digest_only) {
+            if (self.only_incomplete or self.review_mask != null or self.model != null) return error.InvalidArgument;
+            return .page_digests;
+        }
+        if (self.model) |*model| if (model.previous_model) {
+            if (self.only_incomplete or self.review_mask != null) return error.InvalidArgument;
+            return .previous_model;
+        };
+        if (self.review_mask != null) return .needs_review;
+        return if (self.only_incomplete) .incomplete else .all;
+    }
+
+    // Older owners parse strictly. Leave ordinary requests and observations
+    // byte-compatible and require an upgraded owner only for model replay.
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(@This())) |name| {
+            if (self.model != null or !std.mem.eql(u8, name, "model")) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+};
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     model_binding: ?ModelRotation.Binding = null,

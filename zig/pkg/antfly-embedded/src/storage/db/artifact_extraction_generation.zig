@@ -86,6 +86,72 @@ pub fn readUnit(alloc: std.mem.Allocator, txn: anytype, key: []const u8) !?[]con
     return input.value;
 }
 
+/// Resolve the selected directory once per document. The root and directory
+/// belong to the snapshot, while page bytes, keys and decoded data live only
+/// until the next call to nextPage. The caller retains the transaction.
+pub const UnitReader = struct {
+    const Txn = @import("../docstore.zig").DocStore.Txn;
+    const Scope = @import("../backend_erased.zig").ReadScope;
+
+    txn: *Txn,
+    selected: ?View(Txn),
+    scope: ?Scope = null,
+    scratch: std.heap.ArenaAllocator,
+
+    pub fn open(alloc: std.mem.Allocator, txn: *Txn, doc: []const u8, producer: []const u8) !UnitReader {
+        const a = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        const directory = try scopes.extractionKeyAlloc(a, doc, producer);
+        defer a.free(directory);
+        return .{
+            .txn = txn,
+            .selected = try View(Txn).open(a, txn, directory),
+            .scratch = std.heap.ArenaAllocator.init(a),
+        };
+    }
+
+    pub fn deinit(self: *UnitReader) void {
+        if (self.scope) |*scope| scope.close();
+        self.scratch.deinit();
+        if (self.selected) |*view| view.deinit();
+    }
+
+    pub fn root(self: *const UnitReader, physical: []const u8) !?[]const u8 {
+        if (self.selected) |*view| return view.get(self.scratch.child_allocator, "root");
+        return self.txn.get(physical) catch |err| if (err == error.NotFound) return null else return err;
+    }
+
+    pub const Page = struct {
+        alloc: std.mem.Allocator,
+        scope: *Scope,
+        plan: ?*const Plan,
+
+        pub fn get(self: Page, physical: []const u8, id: []const u8) !?[]const u8 {
+            if (self.plan) |plan| {
+                const view: View(Scope) = .{ .txn = self.scope, .plan = plan.* };
+                return view.get(self.alloc, try unitNameAlloc(self.alloc, id));
+            }
+            return self.scope.get(physical) catch |err| if (err == error.NotFound) return null else return err;
+        }
+    };
+
+    pub fn nextPage(self: *UnitReader) !Page {
+        if (self.scope) |*scope| {
+            scope.reset() catch |err| {
+                if (err != error.ReadScopeResetUnsupported) return err;
+                const next = try self.txn.openReadScope(self.scratch.child_allocator);
+                scope.close();
+                scope.* = next;
+            };
+            if (!self.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = self.scratch.reset(.free_all);
+        } else self.scope = try self.txn.openReadScope(self.scratch.child_allocator);
+        return .{
+            .alloc = self.scratch.allocator(),
+            .scope = &self.scope.?,
+            .plan = if (self.selected) |*view| &view.plan else null,
+        };
+    }
+};
+
 /// A resumable position, not proof that a producer or consumer completed.
 pub const Position = struct {
     generation: Digest,
@@ -635,6 +701,18 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
     }
     try std.testing.expectEqualStrings("first payload", (try readUnit(alloc, &pinned, unit_key)).?);
     try std.testing.expect(try readUnit(alloc, &pinned, stale_key) == null);
+    const PageCheck = struct {
+        fn run(a: std.mem.Allocator, txn: *UnitReader.Txn, root_key_: []const u8, unit: []const u8, stale: []const u8) !void {
+            var pages = try UnitReader.open(a, txn, "doc", "extract");
+            defer pages.deinit();
+            const root = (try pages.root(root_key_)).?;
+            try std.testing.expectEqualStrings("first payload", (try (try pages.nextPage()).get(unit, "unit\x00\xff")).?);
+            try std.testing.expect(try (try pages.nextPage()).get(stale, "stale") == null);
+            // Advancing the page never releases the borrowed root.
+            try std.testing.expectEqualStrings("manifest", root);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, PageCheck.run, .{ &pinned, root_key, unit_key, stale_key });
     var members = generations.MemberReader.init(alloc);
     defer members.deinit();
     try std.testing.expectEqualStrings("first payload", (try members.override(&pinned, unit_key, "obsolete physical row")).?);

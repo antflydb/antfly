@@ -14732,7 +14732,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         artifact_name: []const u8,
     ) !?db_types.DocumentArtifactReprocessAcceptance {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
-        return try self.replayArtifactDocument(alloc, group_id, table_name, doc_key, artifact_name, false, null, false, null, null);
+        return try self.replayArtifactDocument(alloc, group_id, table_name, &.{
+            .doc_key = doc_key,
+            .artifact_name = artifact_name,
+        });
     }
 
     fn replayArtifactDocument(
@@ -14740,28 +14743,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
-        doc_key: []const u8,
-        artifact_name: []const u8,
-        only_incomplete: bool,
-        review_mask: ?u8,
-        digest_only: bool,
-        previous_binding: ?db_types.ModelRotation.Binding,
-        rotation_binding: ?db_types.ModelRotation.Binding,
+        replay: *const table_writes.StorageKernelArtifactDocumentRequest,
     ) !db_types.DocumentArtifactReprocessAcceptance {
-        const request_json = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
-            .doc_key = doc_key,
-            .artifact_name = artifact_name,
-            .only_incomplete = only_incomplete,
-            .review_mask = review_mask,
-            .previous_binding = previous_binding,
-            .rotation_binding = rotation_binding,
-            .digest_only = digest_only,
-        }, .{});
+        const request_json = try std.json.Stringify.valueAlloc(alloc, replay.*, .{});
         defer alloc.free(request_json);
         const Result = struct {
             handled: bool,
             accepted_sequence: ?u64 = null,
             observe_extraction: ?[32]u8 = null,
+            observe_invocation: ?table_writes.StorageKernelArtifactRangeRequest.ReplayProbe = null,
             retry_admission: bool = false,
         };
         // Each probe releases its lease before waiting. Only a definite
@@ -14775,10 +14765,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer response.deinit();
             const result = try std.json.parseFromSlice(Result, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
             defer result.deinit();
+            if (result.value.observe_invocation) |pending| {
+                if (probe != null or replay.selective()) return error.InvalidBatchRequest;
+                return .{ .handled = true, .accepted_sequence = try self.awaitInvocationReplay(alloc, group_id, table_name, replay.artifact_name, pending) };
+            }
             if (probe == null and result.value.observe_extraction != null) {
                 probe = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactDocumentRequest{
-                    .doc_key = doc_key,
-                    .artifact_name = artifact_name,
+                    .doc_key = replay.doc_key,
+                    .artifact_name = replay.artifact_name,
                     .observe_extraction = result.value.observe_extraction,
                 }, .{});
             } else if (result.value.handled or (probe == null and !result.value.retry_admission)) {
@@ -14789,6 +14783,41 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         if (probe == null) return error.ArtifactReplayNotSubmitted;
         return error.ArtifactPublicationPending;
+    }
+
+    // Each observation takes a fresh owner lease. Holding the scan
+    // lease while sleeping can prevent the queued request from applying.
+    fn awaitInvocationReplay(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        artifact_name: []const u8,
+        probe: table_writes.StorageKernelArtifactRangeRequest.ReplayProbe,
+    ) !u64 {
+        const body = try std.json.Stringify.valueAlloc(alloc, table_writes.StorageKernelArtifactRangeRequest{
+            .artifact_name = artifact_name,
+            .request = .{},
+            .observe_invocation = probe,
+        }, .{});
+        defer alloc.free(body);
+        const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var delay: u64 = std.time.ns_per_ms;
+        while (platform_time.monotonicNs() < deadline) {
+            {
+                var response = self.executeArtifactOperation(group_id, table_name, .reprocess_document_range, body, null, null, false) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.RaftBatchWriteOutcomeUnknown,
+                };
+                defer response.deinit();
+                const index = try table_writes.parseStorageKernelSequenceResponse(alloc, response.bytes());
+                if (index > probe.after) return index;
+            }
+            platform_time.sleepNs(delay);
+            delay = @min(delay * 2, 50 * std.time.ns_per_ms);
+        }
+        // An ambiguous submission cannot authorize a new page attempt.
+        return error.RaftBatchWriteOutcomeUnknown;
     }
 
     fn reprocessDocumentArtifactRangeGroupLocal(
@@ -14817,12 +14846,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         );
         defer response.deinit();
         const Envelope = struct {
+            retry_admission: bool = false,
+            observe_invocation: ?table_writes.StorageKernelArtifactRangeRequest.ReplayProbe = null,
             extraction_keys: []const []const u8 = &.{},
+            model_targets: []const [32]u8 = &.{},
             page: ?db_types.DocumentArtifactTableReprocessResult = null,
         };
         const envelope = try std.json.parseFromSlice(Envelope, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
         defer envelope.deinit();
+        if (envelope.value.retry_admission) return error.ArtifactPublicationPending;
         const page = envelope.value.page orelse return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.bytes());
+        if (envelope.value.observe_invocation) |probe| {
+            if ((request.model_binding == null and request.selection != .all) or page.reprocessed == 0 or page.failed != page.failures.len or
+                page.scanned != page.skipped + page.failed + page.reprocessed) return error.InvalidBatchRequest;
+            _ = try self.awaitInvocationReplay(alloc, group_id, table_name, artifact_name, probe);
+            return try table_writes.cloneArtifactReprocessPage(alloc, page);
+        }
+        const targets = envelope.value.model_targets;
+        if (targets.len != (if (request.model_binding != null) envelope.value.extraction_keys.len else 0)) return error.InvalidBatchRequest;
         if (page.scanned != page.skipped + page.failed + envelope.value.extraction_keys.len or page.failed != page.failures.len)
             return error.InvalidBatchRequest;
         var result: db_types.DocumentArtifactTableReprocessResult = .{
@@ -14839,8 +14880,21 @@ pub const ProvisionedKernelOwnerSource = struct {
             failures.deinit(alloc);
         }
         for (page.failures) |failure| try appendReplayFailure(alloc, &failures, failure.key, failure.error_code);
-        for (envelope.value.extraction_keys) |key| {
-            const accepted = self.replayArtifactDocument(alloc, group_id, table_name, key, artifact_name, request.selection == .incomplete, if (request.selection == .needs_review) db_types.ReviewReason.mask(request.reasons) else null, request.selection == .page_digests, if (request.selection == .previous_model) request.model_binding orelse return error.InvalidArgument else null, if (request.selection != .previous_model) request.model_binding else null) catch |err| {
+        if (request.selection == .previous_model and request.model_binding == null) return error.InvalidArgument;
+        const review_mask = if (request.selection == .needs_review) db_types.ReviewReason.mask(request.reasons) else null;
+        for (envelope.value.extraction_keys, 0..) |key, index| {
+            const accepted = self.replayArtifactDocument(alloc, group_id, table_name, &.{
+                .doc_key = key,
+                .artifact_name = artifact_name,
+                .only_incomplete = request.selection == .incomplete,
+                .review_mask = review_mask,
+                .digest_only = request.selection == .page_digests,
+                .model = if (request.model_binding) |binding| .{
+                    .binding = binding,
+                    .target = targets[index],
+                    .previous_model = request.selection == .previous_model,
+                } else null,
+            }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 try appendReplayFailure(alloc, &failures, key, if (err == error.ArtifactReplayNotSubmitted) "ArtifactPublicationPending" else @errorName(err));
                 continue;

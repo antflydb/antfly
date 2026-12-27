@@ -200,9 +200,20 @@ test "db artifact seed comparison borrows unaligned vectors and propagates read 
     try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace).outcome);
 }
 
-/// Preparation can race a delete before the document revision is checked.
-/// Copy the output we compared directly into the packet while its probe
-/// lease is valid. A second lookup could return a different value or none.
+/// The caller owns one atomic batch reader. Reject misses using only
+/// the small receipt, then borrow the output and its exact receipt from
+/// the same commit. A probe can advance between these two reads.
+fn matchingAsset(read: anytype, key: []const u8, state: docstore_mod.KVPair) !?struct { output: []const u8, receipt: []const u8 } {
+    const prior = read.get(state.key) catch |err| if (err == error.NotFound) return null else return err;
+    if (!asset_producer_mod.ModelReceipt.sameInput(prior, state.value)) return null;
+    comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
+    var values: [2]?[]const u8 = undefined;
+    try read.getManySorted(&.{ key, state.key }, &values);
+    const receipt = values[1] orelse return null;
+    if (!asset_producer_mod.ModelReceipt.sameInput(receipt, state.value)) return null;
+    return .{ .output = values[0] orelse return null, .receipt = receipt };
+}
+
 fn stageAssetSeed(
     alloc: std.mem.Allocator,
     read: anytype,
@@ -211,15 +222,8 @@ fn stageAssetSeed(
     seed: docstore_mod.KVPair,
     policy: artifact_seeds.ConflictPolicy,
 ) !struct { decision: artifact_seeds.Result, value: []const u8 } {
-    // Both slices are borrowed from the same probe. Preserve the complete
-    // invocation receipt on a no-op, including a conflicting keep.
-    var retained_state = state.value;
-    const stored: ?[]const u8 = existing: {
-        const current = read.get(state.key) catch |err| if (err == error.NotFound) break :existing null else return err;
-        if (!asset_producer_mod.ModelReceipt.sameInput(current, state.value)) break :existing null;
-        retained_state = current;
-        break :existing read.get(seed.key) catch |err| if (err == error.NotFound) null else return err;
-    };
+    const current = try matchingAsset(read, seed.key, state);
+    const stored = if (current) |*pair| pair.output else null;
     // Asset rows have no origin. A matching state means the producer
     // or an earlier seed accepted this output for the same input.
     const decision = seedDecision(if (stored) |value| .{
@@ -230,7 +234,7 @@ fn stageAssetSeed(
     try result_collectors.appendArtifact(alloc, writes, seed.key, selected);
     const value = writes.list.getLast().value;
     const keep = decision.outcome == .unchanged or decision.outcome == .conflict;
-    try result_collectors.appendArtifact(alloc, writes, state.key, if (keep) retained_state else state.value);
+    try result_collectors.appendArtifact(alloc, writes, state.key, if (keep) current.?.receipt else state.value);
     return .{ .decision = decision, .value = value };
 }
 
@@ -239,12 +243,21 @@ test "db artifact seed preparation keeps the compared output when the next probe
         value: [3]u8 = "old".*,
         reads: usize = 0,
 
+        prior: []const u8 = "current",
+        paired: []const u8 = "current",
+
         fn get(self: *@This(), key: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, key, "state")) return "current";
-            try std.testing.expectEqualStrings("asset", key);
+            try std.testing.expectEqualStrings("state", key);
+            return self.prior;
+        }
+
+        fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+            try std.testing.expectEqualStrings("asset", keys[0]);
+            try std.testing.expectEqualStrings("state", keys[1]);
             self.reads += 1;
             if (self.reads > 1) return error.NotFound;
-            return &self.value;
+            values[0] = &self.value;
+            values[1] = self.paired;
         }
     };
     const a = std.testing.allocator;
@@ -269,6 +282,16 @@ test "db artifact seed preparation keeps the compared output when the next probe
         try std.testing.expectEqualStrings(if (case.outcome == .replaced) "new" else "old", result.value);
         try std.testing.expectEqualStrings(result.value, writes.items[0].value);
     }
+
+    // A concurrent commit replaced the state between the cheap probe
+    // and the atomic read. Its output must not be reused for the old input.
+    var racing = Probe{ .paired = "other" };
+    const state = docstore_mod.KVPair{ .key = "state", .value = "current" };
+    try std.testing.expect(try matchingAsset(&racing, "asset", state) == null);
+    try std.testing.expectEqual(1, racing.reads);
+    var miss = Probe{ .prior = "other" };
+    try std.testing.expect(try matchingAsset(&miss, "asset", state) == null);
+    try std.testing.expectEqual(0, miss.reads);
 }
 
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
@@ -7160,18 +7183,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (state_value) |value| alloc.free(value);
             if (!force_reprocess and state_key != null and state_value != null) cached: {
-                // Probe the small state first so a miss never loads a large
-                // old output. A live probe alone cannot pair the two values.
-                const store = S.ownerField(db, "core").*.store;
-                const prior = store.get(alloc, state_key.?) catch |err| if (err == error.NotFound) break :cached else return err;
-                defer alloc.free(prior);
-                if (!asset_producer_mod.ModelReceipt.sameInput(prior, state_value.?)) break :cached;
-                comptime std.debug.assert(internal_keys.artifact_kind < internal_keys.asset_state_kind);
-                var values: [2]?[]const u8 = undefined;
-                var pair = try store.readManyConsistent(&.{ key, state_key.? }, &values);
-                defer pair.abort();
-                const value = values[0] orelse break :cached;
-                if (!asset_producer_mod.ModelReceipt.sameInput(values[1] orelse break :cached, state_value.?)) break :cached;
+                var read = try S.ownerField(db, "core").*.store.beginAtomicBatchRead();
+                defer read.abort();
+                const pair = try matchingAsset(&read, key, .{ .key = state_key.?, .value = state_value.? }) orelse break :cached;
+                const value = pair.output;
                 try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
                 try appendInlineFullTextDocument(alloc, documents, key, value, text_indexes);
                 try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
@@ -8224,7 +8239,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
             const decision, const value, const is_local = blk: {
-                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                var read = try S.ownerField(db, "core").*.store.beginAtomicBatchRead();
                 defer read.abort();
                 const staged = try stageAssetSeed(
                     alloc,
@@ -8291,6 +8306,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             /// own (`deferred` is set so the caller plans that replay).
             partial: bool = false,
             repair: ?artifact_seeds.ExtractionRepair = null,
+            // Derived from the pinned producer during replay admission.
+            retained_replay: bool = false,
             deferred: ?*bool = null,
         };
 
@@ -8587,7 +8604,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const generation = @import("artifact_extraction_generation.zig");
                 var read = try S.ownerField(db, "core").*.store.beginReadTxnWithBlockCacheAdmission(.transient);
                 defer read.abort();
-                const manifest = try generation.readUnit(alloc, &read, manifest_key) orelse return error.VersionConflict;
+                var pages = try generation.UnitReader.open(alloc, &read, request.doc_key, artifact_name);
+                defer pages.deinit();
+                const manifest = try pages.root(manifest_key) orelse return error.VersionConflict;
                 const parsed = try completion.parseHeader(alloc, manifest);
                 defer parsed.deinit();
                 const header = &parsed.value;
@@ -8595,29 +8614,28 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const page_count = completion.repairPageCountFromHeader(header, source_url, repair.source_fingerprint) orelse return error.ArtifactSeedNotAccepted;
                 const state = read.get(state_key) catch |err| if (err == error.NotFound) return error.VersionConflict else return err;
                 if (!try completion.repairStateMatches(alloc, state, repair.source_fingerprint, page_count)) return error.ArtifactSeedNotAccepted;
+                // All transcript edits in this seed claim the same generation.
+                for (seed.units) |page| if (page.transcript != null) {
+                    if (!seed.retained_replay or !config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto) return error.ArtifactSeedNotAccepted;
+                    try artifact_seed_chunks.checkPublicationSlot(alloc, &read, request.doc_key, artifact_name, request.producer_json, header.generation, request.execution_json);
+                    break;
+                };
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
                     if (page.page_bbox != null or page.review != null or page.transcript != null) {
-                        const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
-                        defer alloc.free(id);
-                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
-                        defer alloc.free(unit_key);
-                        // The physical row can outlive the selected extraction generation.
-                        // Pin the resolved page for validation, including reviews of legacy units.
-                        var unit_read = try read.openReadScope(alloc);
-                        defer unit_read.close();
-                        const bytes = try generation.readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
+                        const unit_read = try pages.nextPage();
+                        const a = unit_read.alloc;
+                        const id = try std.fmt.allocPrint(a, "page:{d:0>6}", .{number});
+                        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(a, request.doc_key, artifact_name, id);
+                        const bytes = try unit_read.get(unit_key, id) orelse return error.ArtifactSeedNotAccepted;
                         if (page.transcript) |edit| {
-                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
-                            try artifact_seed_chunks.checkPublicationSlot(alloc, &read, request.doc_key, artifact_name, request.producer_json, header.generation, true);
-                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
-                                !try edit.acceptsManifest(header) or
+                            if (!try edit.acceptsManifest(header) or
                                 !std.mem.eql(u8, header.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
-                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
+                            try edit.validatePage(a, bytes, request.doc_key, artifact_name, id, source_url);
                             continue;
                         }
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, a, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const provenance = page_header.value.provenance;
                         const bounds = provenance.page_bbox orelse return error.ArtifactSeedNotAccepted;

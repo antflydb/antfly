@@ -16,6 +16,7 @@
 """Artifact replay through distributed metadata and data servers."""
 
 import base64
+import hashlib
 import json
 import time
 
@@ -35,11 +36,16 @@ from test_artifacts import (
     _document_artifact_path,
     _document_units_index_config,
     _manifest_ready,
+    _region_window_pdf,
     _request_artifact_replay,
+    _rotation_generator,
+    _rotation_reader,
+    _table_artifact_path,
     _settled_pdf_manifest,
     _write_region_pdf,
 )
 from test_backup_restore import _quepaxa_backend, both_replication_backends
+from test_backup_restore import _seed_cluster_docs_when_writable
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault
 
@@ -235,6 +241,171 @@ def test_distributed_chunk_vector_replacement(
         progressive_openai_embedder.url,
         provider=progressive_openai_embedder,
     )
+
+
+def _advance_rotation(api, path, response, cluster, count=1):
+    assert response.status_code == 202, response.text
+    job = response.json()
+    endpoint = path + f"/reprocess-jobs/{job['job_id']}/advance"
+
+    scanned = 0
+
+    def advance():
+        nonlocal scanned
+        result = api.post(endpoint, {})
+        assert 0 <= result["scanned"] - scanned <= job["limit"], result
+        scanned = result["scanned"]
+        assert result["reprocessed"] == scanned and result["failed"] == 0, result
+        if result["phase"] == "queued":
+            # Installing the binding can defer the shard before admission.
+            # A larger shard can also make partial progress on each advance.
+            assert result["pending_shards"] == 1 and scanned <= count, result
+            return None
+        assert result["phase"] == "succeeded" and scanned == count, result
+        return result
+
+    assert wait_until(advance, timeout_s=30, interval_s=0.25), cluster.debug_logs()
+
+
+@both_replication_backends
+@pytest.mark.parametrize("mirror", [False, True], ids=["leaf", "downstream"])
+def test_distributed_generator_rotation(
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server, mirror
+):
+    cluster = three_by_three_backup_cluster
+    api, server, table, path, model, calls, rotate, _, _ = _rotation_generator(
+        replicated_api, pdf_ocr_e2e_server
+    )
+    outputs = ["advice"]
+    if mirror:
+        api.put(
+            _table_artifact_path(table, "mirror") + "/enrichment",
+            {
+                "kind": "asset",
+                "source_artifact_name": "advice",
+                "content_type": "text/plain",
+                "producer": {"type": "copy"},
+            },
+        )
+        outputs.append("mirror")
+
+    docs = {key: {"body": "example " + key} for key in ("one", "two", "three")}
+
+    def published(revision, *, replay=None):
+        observed = {}
+
+        def ready():
+            for key in docs:
+                expected = replay if replay and key == "one" else revision
+                for name in outputs:
+                    path = _document_artifact_path(table, key, name) + "?detail=raw"
+                    response = api._request("GET", path)
+                    if response.status_code in (404, 503, 504):
+                        return False
+                    response.raise_for_status()
+                    observed[key, name] = response.json().get("manifest_json")
+                    if observed[key, name] != f"suggestion {expected}":
+                        return False
+            return model(revision) in calls()
+
+        assert wait_until(ready, timeout_s=60), (
+            observed,
+            calls(),
+            cluster.debug_logs(),
+        )
+
+    server.generator_text = "suggestion a"
+    _seed_cluster_docs_when_writable(cluster, api.s, table, docs)
+    published("a")
+    # The original catalog can predate invocation receipts. Establish the
+    # first attributed result, then select it by its recorded model.
+    for revision, selection in (("b", "all"), ("c", "previous_model")):
+        server.generator_model = model(revision)
+        server.generator_text = f"suggestion {revision}"
+        response = rotate(revision, reprocess={"selection": selection, "limit": 2})
+        _advance_rotation(api, path, response, cluster, count=len(docs))
+        published(revision)
+
+    # A manual request for a single key must run the current model again
+    # and update its dependents without replaying the rest of the shard.
+    server.generator_text = "suggestion d"
+    endpoint = _document_artifact_path(table, "one", "advice") + "/reprocess"
+    replay = api._request("POST", endpoint, {})
+    assert replay.status_code == 202, (replay.text, cluster.debug_logs())
+    assert replay.json()["accepted_sequence"] > 0, replay.text
+    published("c", replay="d")
+
+
+@both_replication_backends
+def test_distributed_pdf_reader_rotation(
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    cluster = three_by_three_backup_cluster
+    api, server, table, path, model, insert, change = _rotation_reader(
+        replicated_api, pdf_ocr_e2e_server, cluster=cluster
+    )
+    assert insert("pdf"), cluster.debug_logs()
+    first = _settled_pdf_manifest(api, table, server, cluster)
+    calls = server.stats()["requests"]
+    assert calls and all(r["model"] == model + "@" + "a" * 40 for r in calls)
+    before = len(calls)
+
+    def replay(revision):
+        response = change(revision, reprocess={"selection": "previous_model"})
+        _advance_rotation(api, path, response, cluster)
+
+    def replayed():
+        current = _manifest_ready(api, table, "pdf")
+        if current and current.get("reprocess", {}).get("status") == "published":
+            return current
+
+    replay("b")
+    after = wait_until(replayed, timeout_s=60)
+    assert after, (_manifest_ready(api, table, "pdf"), cluster.debug_logs())
+    assert after["generation"] > first["generation"]
+    receipt = json.loads(after["manifest_json"])["reprocess_sequence"]
+    assert receipt == after["reprocess"]["accepted_sequence"] > 0
+    replacements = server.stats()["requests"][before:]
+    assert replacements and all(
+        r["model"] == model + "@" + "b" * 40 for r in replacements
+    )
+
+    # The next accepted Raft position is overtaken while its reader is
+    # blocked. The new PDF must publish without fulfilling that ticket.
+    pdf = _region_window_pdf(1, footer="AB87654321")
+    digest = hashlib.sha256(pdf).hexdigest()
+    server.reader_release.clear()
+    try:
+        replay("c")
+
+        def pending():
+            current = _manifest_ready(api, table, "pdf") or {}
+            observed = current.get("reprocess", {})
+            if observed.get("status") == "pending" and any(
+                r["model"] == model + "@" + "c" * 40 for r in server.stats()["requests"]
+            ):
+                return observed["accepted_sequence"]
+
+        accepted = wait_until(pending, timeout_s=60)
+        assert accepted and accepted > receipt, cluster.debug_logs()
+        insert(
+            "pdf",
+            version="2",
+            url="data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+        )
+    finally:
+        server.reader_release.set()
+
+    def replaced():
+        current = _manifest_ready(api, table, "pdf")
+        if current and json.loads(current["manifest_json"]).get("pdf_sha256") == digest:
+            return current.get("reprocess")
+
+    status = wait_until(replaced, timeout_s=60)
+    assert status, (_manifest_ready(api, table, "pdf"), cluster.debug_logs())
+    assert (
+        status["accepted_sequence"] == accepted and status["status"] == "superseded"
+    ), status
 
 
 @both_replication_backends

@@ -22,16 +22,7 @@ const document_extraction_mod = @import("../storage/db/enrichment/document_extra
 const db_mod = @import("../storage/db/control_root.zig");
 const doc_identity = @import("../storage/db/doc_identity_namespace.zig");
 
-pub const StorageKernelArtifactDocumentRequest = struct {
-    observe_extraction: ?[32]u8 = null,
-    only_incomplete: bool = false,
-    review_mask: ?u8 = null,
-    previous_binding: ?@import("../storage/db/types.zig").ModelRotation.Binding = null,
-    rotation_binding: ?@import("../storage/db/types.zig").ModelRotation.Binding = null,
-    digest_only: bool = false,
-    doc_key: []const u8,
-    artifact_name: []const u8,
-};
+pub const StorageKernelArtifactDocumentRequest = db_mod.types.DocumentArtifactReplayRequest;
 
 pub const StorageKernelEmbeddingCorruptionRequest = struct {
     doc_key: []const u8,
@@ -39,6 +30,8 @@ pub const StorageKernelEmbeddingCorruptionRequest = struct {
 };
 
 pub const StorageKernelArtifactRangeRequest = struct {
+    pub const ReplayProbe = @import("../storage/db/artifact_publication.zig").ReplayProbe;
+    observe_invocation: ?ReplayProbe = null,
     artifact_name: []const u8,
     request: db_mod.types.DocumentArtifactTableReprocessRequest,
 };

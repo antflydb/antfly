@@ -52,11 +52,20 @@ const CheckedConfidence = struct {
     }
 };
 
+const Complete = struct {
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        if (!std.mem.eql(u8, try std.json.innerParse([]const u8, a, source, options), "complete")) return error.UnexpectedToken;
+        return .{};
+    }
+};
+
 // The frame can contain many regions. Validate each as it arrives and
 // reject any evidence of substitution without materializing a second tree.
 const LeafRegions = struct {
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const Region = struct {
+            status: Complete = .{},
+            completion: Complete = .{},
             confidence: ?CheckedConfidence = null,
             validated: bool = false,
             warning: ?[]const u8 = null,
@@ -81,6 +90,9 @@ const LeafRegions = struct {
 // Validate the borrowed outer values even when a second, serialized frame
 // exists. Neither representation can override a weak or composite read.
 fn credibleLeaf(value: std.json.ObjectMap) bool {
+    for ([_][]const u8{ "completion", "status" }) |name| {
+        if (value.get(name)) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return false;
+    }
     if (value.get("confidence")) |v| switch (v) {
         .null => {},
         .integer => |score| if (!credible(@floatFromInt(score))) return false,
@@ -101,10 +113,7 @@ fn credibleLeaf(value: std.json.ObjectMap) bool {
 // invocation may have no document metadata. If present, that metadata must
 // agree and must not attribute any range to a different or unknown reader.
 pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference: []const u8, text: []const u8) !bool {
-    const completion = result.get("completion") orelse return false;
-    if (completion != .string or !std.mem.eql(u8, completion.string, "complete")) return false;
-    if (result.get("status")) |v| if (v != .string or !std.mem.eql(u8, v.string, "complete")) return false;
-    if (!credibleLeaf(result)) return false;
+    if (!result.contains("completion") or !credibleLeaf(result)) return false;
     if (result.get("regions")) |regions| {
         if (regions != .array) return false;
         for (regions.array.items) |region| if (region != .object or !credibleLeaf(region.object)) return false;
@@ -115,7 +124,10 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     const Reader = struct { model: []const u8, revision: []const u8, revision_source: []const u8 };
     const Frame = struct {
         text: []const u8,
-        status: []const u8,
+        status: Complete,
+        completion: Complete = .{},
+        validated: bool = false,
+        children: [0]struct {} = .{},
         confidence: ?CheckedConfidence = null,
         warning: ?[]const u8 = null,
         extraction_warning: ?[]const u8 = null,
@@ -130,7 +142,7 @@ pub fn completeRead(a: std.mem.Allocator, result: std.json.ObjectMap, reference:
     };
     defer parsed.deinit();
     const frame = parsed.value;
-    if (frame.warning != null or frame.extraction_warning != null or !std.mem.eql(u8, frame.status, "complete") or !std.mem.eql(u8, frame.text, text) or frame.base_reader_attribution != null) return false;
+    if (frame.warning != null or frame.extraction_warning != null or frame.validated or !std.mem.eql(u8, frame.text, text) or frame.base_reader_attribution != null) return false;
     const reader = frame.reader_attribution orelse return true;
     const name = if (std.mem.startsWith(u8, reference, "hf:")) reference[3..] else reference;
     const split = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
@@ -284,6 +296,10 @@ test "content aware OCR rejects ambiguous and conflicting reader identity" {
         prefix ++ "\"regions\":[{\"reader_attribution\":" ++ proof ++ "}]}",
         prefix ++ "\"reader_evidence\":[{}]}",
         prefix ++ "\"warning\":\"partial\"}",
+        prefix ++ "\"validated\":true}",
+        prefix ++ "\"children\":[{}]}",
+        prefix ++ "\"completion\":\"length\"}",
+        prefix ++ "\"regions\":[{\"status\":\"truncated\"}]}",
         "{}",
         "invalid",
     };
@@ -308,6 +324,8 @@ test "content aware OCR refuses weak and composite standalone regions with or wi
         "{\"reader_evidence\":[{}]}",
         "{\"validated\":true}",
         "{\"base_reader_attribution\":{}}",
+        "{\"status\":\"truncated\"}",
+        "{\"completion\":\"unresolved\"}",
         "{\"warning\":\"partial\"}",
     };
     for (cases, 0..) |item, i| {
