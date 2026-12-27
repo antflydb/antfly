@@ -128,9 +128,12 @@ next physical sample. This handles a voter that reports a high tick only
 when the local clock is low, even after a much higher local reservation.
 An observation ahead of local time cannot trigger a proposal by itself.
 
-A local sample borrows a resident owner and checks the mount under the
-apply fence. An authenticated peer request carries the same table,
-timeline, route and deadline checks. Its receiver reads only its own
+A local sample tries the resident owner registry once and checks the
+mount under the apply fence. A busy registry defers the sample. Hosted
+workers return the pin through the apply control lane to avoid closing
+a retired database in the sampling callback. An authenticated peer
+request carries the same table, timeline, route and deadline checks.
+Cancellation is checked before borrowing and after the sampled read. Its receiver reads only its own
 owner. It cannot forward, submit a close or acknowledge a write. The
 native probe checks the applied receipt and returns the row lower bound
 (`row_since`). A later prepare and abort can advance `last`, while a

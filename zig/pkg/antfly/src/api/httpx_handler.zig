@@ -7379,7 +7379,8 @@ pub const AntflyApiHandler = struct {
             const reader = self.api_server.cfg.statement_participant orelse
                 return textResponse(ctx, 503, "statement participant unavailable");
             if (clock_sample) {
-                const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
+                const cancellation = requestCancellation(ctx);
+                const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns, cancellation.token()) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid assignment request"),
                     else => return textResponse(ctx, 503, "assignment unavailable"),
                 };

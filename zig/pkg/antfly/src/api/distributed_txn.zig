@@ -382,7 +382,7 @@ const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
 pub const StatementParticipantReader = struct {
     handoff: ?DecisionHandoff = null,
     // Advisory clock sample only. Never authorizes a participant decision.
-    assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64) anyerror!u128 = null,
+    assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64, db_mod.types.CancellationToken) anyerror!u128 = null,
     ptr: *anyopaque,
     read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
 };
@@ -419,14 +419,17 @@ pub const StatementClockResponse = struct {
     }
 };
 
-pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !StatementClockResponse {
+pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64, cancellation: db_mod.types.CancellationToken) !StatementClockResponse {
+    try cancellation.check();
     if (body.len > 16384) return error.InvalidParticipantRequest;
     const parsed = std.json.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     try parsed.value.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
     const sample = reader.assignment orelse return error.ReadUnavailable;
-    const at = try sample(reader.ptr, alloc, table, parsed.value.fence, deadline);
+    try cancellation.check();
+    const at = try sample(reader.ptr, alloc, table, parsed.value.fence, deadline, cancellation);
+    try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline);
     var result = StatementClockResponse{ .request_digest = participantRequestDigest(body), .row_since = undefined };
     std.mem.writeInt(u128, &result.row_since, at, .big);
@@ -436,6 +439,7 @@ pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.All
 
 pub fn fetchStatementClock(client: *http_client_mod.ApiHttpClient, uri: []const u8, table: []const u8, fence: StatementFence, deadline: u64, cancellation: db_mod.types.CancellationToken) !u128 {
     const group = fence.route.group_id;
+    try cancellation.check();
     const request = StatementClockRequest{ .table = table, .fence = fence };
     try request.validate(group, table);
     const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
@@ -632,17 +636,23 @@ test "retained read client search cohort samples committed row clocks only on th
         mismatched: bool = false,
         cancel: std.atomic.Value(bool) = .init(false),
         cancel_during: bool = false,
+        cancel_inside: bool = false,
 
         fn read(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
             return error.UnexpectedParticipantRead;
         }
 
-        fn sample(ptr: *anyopaque, _: std.mem.Allocator, name: []const u8, fence: StatementFence, until: u64) anyerror!u128 {
+        fn sample(ptr: *anyopaque, _: std.mem.Allocator, name: []const u8, fence: StatementFence, until: u64, cancellation: db_mod.types.CancellationToken) anyerror!u128 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", name);
             try std.testing.expectEqual(6, fence.route.group_id);
             try std.testing.expect(until > platform_time.monotonicNs());
             self.calls += 1;
+            try cancellation.check();
+            if (self.cancel_inside) {
+                self.cancel.store(true, .release);
+                try std.testing.expectError(error.Canceled, cancellation.check());
+            }
             return (@as(u128, 123) << 64) + 7;
         }
 
@@ -659,7 +669,7 @@ test "retained read client search cohort samples committed row clocks only on th
             try std.testing.expect(budget > 0 and budget < request.timeout_ms.?);
             try std.testing.expectEqual(@as(usize, 1024), request.max_response_bytes.?);
             const until = platform_time.monotonicNs() +| @as(u64, budget) * std.time.ns_per_ms;
-            var response = try readStatementClock(self.reader(), alloc, 6, "docs", request.body, until);
+            var response = try readStatementClock(self.reader(), alloc, 6, "docs", request.body, until, .none);
             if (self.mismatched) response.request_digest[0] ^= 1;
             if (self.cancel_during) self.cancel.store(true, .release);
             return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, response, .{}) };
@@ -670,10 +680,10 @@ test "retained read client search cohort samples committed row clocks only on th
     const uri = "http://127.0.0.1:7777";
     const until = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
     try std.testing.expectError(error.Unauthorized, fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 6, "wrong", body, until));
-    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 5, "docs", body, until));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 6, "wrong", body, until, .none));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementClock(clock.reader(), a, 5, "docs", body, until, .none));
     try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(clock.reader(), a, 6, "docs", body, until));
-    try std.testing.expectError(error.Timeout, readStatementClock(clock.reader(), a, 6, "docs", body, 0));
+    try std.testing.expectError(error.Timeout, readStatementClock(clock.reader(), a, 6, "docs", body, 0, .none));
     try std.testing.expectEqual(0, clock.calls);
     _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
     try std.testing.expectEqual((@as(u128, 123) << 64) + 7, try fetchStatementClock(&client, uri, "docs", req.fence, until, .none));
@@ -683,6 +693,15 @@ test "retained read client search cohort samples committed row clocks only on th
     clock.cancel_during = true;
     try std.testing.expectError(error.Canceled, fetchStatementClock(&client, uri, "docs", req.fence, until, .fromAtomic(&clock.cancel)));
     try std.testing.expectEqual(3, clock.calls);
+
+    // Ingress can disconnect either side of a successful owner probe.
+    const token = db_mod.types.CancellationToken.fromAtomic(&clock.cancel);
+    try std.testing.expectError(error.Canceled, readStatementClock(clock.reader(), a, 6, "docs", body, until, token));
+    try std.testing.expectEqual(3, clock.calls);
+    clock.cancel.store(false, .release);
+    clock.cancel_inside = true;
+    try std.testing.expectError(error.Canceled, readStatementClock(clock.reader(), a, 6, "docs", body, until, token));
+    try std.testing.expectEqual(4, clock.calls);
 }
 
 test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {

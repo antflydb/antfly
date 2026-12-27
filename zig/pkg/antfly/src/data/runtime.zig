@@ -12701,7 +12701,9 @@ pub const DataServer = struct {
 
     // Only a scheduling hint. Never forward a received request, join a
     // cold owner open, publish a close, or ask consensus for ReadIndex here.
-    fn readStatementClock(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, deadline: u64) anyerror!u128 {
+    fn readStatementClock(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, deadline: u64, cancellation: antfly.db.types.CancellationToken) anyerror!u128 {
+        const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = deadline, .cancellation = cancellation };
+        try context.ensureActive();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -12710,31 +12712,33 @@ pub const DataServer = struct {
         const until = catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         const routes = antfly.public_api.table_catalog;
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
-        const expires = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
-        var desc = try owner.loadDescriptorWithDeadline(alloc, group, table, expires);
+        var desc = try owner.loadDescriptorWithContext(alloc, group, table, context);
         defer desc.deinit(alloc);
         const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
         try target.validate();
-        const at = try owner.residentRowTime(group, table, desc, timeline.lineage, deadline);
+        const at = try owner.residentRowTime(group, table, desc, timeline.lineage, context);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
-        if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        try context.ensureActive();
         return at;
     }
 
     fn sampleStatementClock(self: *DataServer, batch: ?*const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, table_id: u64, lineage: [16]u8, group: u64, deadline: u64) !u128 {
+        const cancellation = antfly.db.types.CancellationToken.fromAtomic(&self.background_jobs_shutdown);
+        try cancellation.check();
         const fence = if (batch != null and batch.?.table_id == table_id)
             try statementGroupFenceFromSnapshot(batch.?, table, group, deadline, null)
         else
             try self.statementGroupFence(self.alloc, table, group, deadline);
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (table_id != fence.table_id or !std.meta.eql(lineage, timeline.lineage)) return error.TopologyChanged;
-        const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline });
+        try cancellation.check();
+        const observed = try self.observeControlRouteOwner(group, .{ .deadline_ns = deadline, .cancellation = cancellation });
         if (observed.local or self.remote_metadata == null)
-            return readStatementClock(self, self.alloc, table, fence, deadline);
+            return readStatementClock(self, self.alloc, table, fence, deadline, cancellation);
         const uri = try self.statementPeerUri(self.alloc, group, observed, deadline, self.statement_closes.clock_round);
         defer self.alloc.free(uri);
         var client = try self.statementPeerClient(self.alloc);
-        return antfly.public_api.distributed_txn.fetchStatementClock(&client, uri, table, fence, deadline, .fromAtomic(&self.background_jobs_shutdown));
+        return antfly.public_api.distributed_txn.fetchStatementClock(&client, uri, table, fence, deadline, cancellation);
     }
 
     // The submitting process may host neither participant. Dispatch once

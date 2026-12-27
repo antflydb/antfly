@@ -9,6 +9,20 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2114 on `38e28e1eff` passed both Raft suites. Case 20 of 39 in
+  data-runtime aborted in the ordered history fixture. Matching the
+  stripped crash offsets to the original object identified the routed
+  feed proposal and its caller. The fixture left the HTTP server
+  uninitialized before checking `raft_directory_transfer`. The fault
+  address matched that field's offset. The earlier `StorageBusy` on
+  the direct write took a different path. Commit `5890979a0b` uses
+  the HTTP host constructor with the network listener disabled.
+- Run 2114py5 at `3585b2300b` passed 141 offline comparisons, with
+  six skips and 36 cluster cases excluded. The negative controls
+  cover seed-only timed reads bracketed by advancing quiet probes and
+  198 calls in 200 slots with only 197 on time. A late validation
+  cannot turn an earlier delivery into concurrent progress.
+
 - At `f6c9afa76d` run 2114py3 passed 138 offline checks, with six
   skipped and 36 cluster cases excluded. The red control previously
   lost the projection when it completed before the timeout. The report

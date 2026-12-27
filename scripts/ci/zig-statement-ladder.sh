@@ -113,6 +113,7 @@ if [[ "$stage" == release ]]; then
         "opaque read session relational snapshot pages retain exact values after close"
         "compiled timeline owner metadata adapter distinguishes absent decisions from stale deliveries"
         "compiled timeline owner survives remount and rejects obsolete apply"
+        "owner descriptor admission skips busy clock samples and defers retirement on control"
         "owner descriptor admission absorbs a short registry collision but yields prolonged contention"
         "owner descriptor admission budgets scheduled repairs after the last catalog read"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"

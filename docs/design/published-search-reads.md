@@ -65,6 +65,10 @@ workloads and report outliers separately from correctness failures.
   progress, offered deadlines and maintenance cadence. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
+- [ ] Repeat all 39 data-runtime cases after the history fixture repair.
+  Require the real routed write to pass directory transfer preflight.
+  Verify a held owner registry defers a clock sample, pending owner
+  retirement completes on control and disconnected samples are discarded.
 - [ ] Verify that the final ranked pin rejects a disconnected or
   expired request and releases both the capture and rejected reader.
   A watch crossing retirement must wake at an unchanged applied index.

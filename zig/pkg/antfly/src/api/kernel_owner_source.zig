@@ -11945,15 +11945,28 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     /// Idle maintenance may sample a local replica. Never open one here
     /// or treat an assignment as a read barrier or placement proof.
-    pub fn residentRowTime(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, deadline: u64) !u128 {
-        const controls = ReadControls{ .execution_deadline_ns = deadline };
-        try controls.check();
-        var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StatementOwnerNotResident;
+    pub fn residentRowTime(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, context: request_operation.RequestContext) !u128 {
+        try context.ensureActive();
+        var lease = try self.tryBorrowClock(group, table, descriptor) orelse return error.StatementOwnerNotResident;
         defer lease.deinit();
+        try context.ensureActive();
         const timeline = try lease.owner().timelineOwner(table, group);
         const instant = try timeline.committedRowTime(lineage);
-        try controls.check();
+        try context.ensureActive();
         return instant;
+    }
+
+    fn tryBorrowClock(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor) !?Lease {
+        // A missed scheduling hint can wait for another maintenance pass.
+        // Never queue behind a foreground open or join a retiring owner.
+        if (!self.mutex.state.tryLock()) return error.StorageBusy;
+        defer self.mutex.unlock();
+        if (self.apply_control_stopping) return null;
+        var lease = try self.borrowObservationLocked(group, table, descriptor) orelse return null;
+        // Hosted owners account the release on the existing control lane.
+        // Standalone owners without that lane release their borrow directly.
+        lease.apply_only = self.apply_control_started.load(.acquire);
+        return lease;
     }
 
     /// A quorum snapshot callback holds the peer mutex. It must never
@@ -11980,6 +11993,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // lock is needed to borrow a validated, already resident sibling.
         lock(&self.mutex.state);
         defer self.mutex.unlock();
+        return self.borrowObservationLocked(group_id, table_name, descriptor);
+    }
+
+    fn borrowObservationLocked(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: LoadedDescriptor) !?Lease {
         if (self.quiescing or self.mutex.reservations.forGroup(group_id) != null) return null;
         for (self.entries.items) |entry| {
             if (entry.frozen_population_scope != null or entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
@@ -19226,6 +19243,58 @@ test "owner descriptor alias swaps retain a warm leased physical owner across ca
     defer apply.deinit();
     try std.testing.expect(apply.entry == &entry);
     try std.testing.expectEqual(@as(u64, 0), source.owner_cache_misses.load(.monotonic));
+}
+
+test "owner descriptor admission skips busy clock samples and defers retirement on control" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    var source = Source.init(a, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.entries.deinit(a);
+    var entry: Source.Entry = .{
+        .group_id = 1,
+        .table_name = @constCast("docs"),
+        .generation = 7,
+        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .schema_json = @constCast("{}"),
+        .indexes_json = @constCast("{}"),
+        .restore_bootstrap_json = @constCast(""),
+        .initial_child_bootstrap_json = @constCast(""),
+        .owner = undefined,
+        .resident = true,
+    };
+    try source.entries.append(a, &entry);
+    var descriptor = Source.LoadedDescriptor{
+        .path = @constCast("/unused"),
+        .generation = entry.generation,
+        .identity = entry.identity,
+        .schema_json = entry.schema_json,
+        .indexes_json = entry.indexes_json,
+    };
+    {
+        try std.testing.expect(source.mutex.state.tryLock());
+        defer source.mutex.unlock();
+        try std.testing.expectError(error.StorageBusy, source.tryBorrowClock(1, "docs", descriptor));
+        var canceled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, source.residentRowTime(1, "docs", descriptor, @splat(1), .{ .cancellation = .fromAtomic(&canceled) }));
+        try std.testing.expectEqual(0, entry.active_users);
+    }
+    descriptor.generation += 1;
+    try std.testing.expect(try source.tryBorrowClock(1, "docs", descriptor) == null);
+    descriptor.generation -= 1;
+    source.apply_control_started.store(true, .release);
+    var lease = try source.tryBorrowClock(1, "docs", descriptor) orelse return error.MissingClockPin;
+    try std.testing.expect(lease.apply_only);
+    // Shutdown and a pending catalog replacement race the final release.
+    source.apply_control_started.store(false, .release);
+    entry.catalog_drain_pending = true;
+    try std.testing.expect(source.mutex.state.tryLock());
+    defer source.mutex.unlock();
+    lease.deinit();
+    try std.testing.expectEqual(1, entry.active_users);
+    try std.testing.expect(!entry.retired);
+    source.reconcileApplyReleasesLocked();
+    try std.testing.expectEqual(0, entry.active_users);
+    try std.testing.expect(entry.retired);
 }
 
 test "owner descriptor admission absorbs a short registry collision but yields prolonged contention" {
