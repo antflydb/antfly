@@ -9,6 +9,35 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2104quiet used Debug server 2103. Setting only the drain option
+  must reserve the health endpoint even with operation tracing disabled.
+  Four isolated streams completed 80 correct reads. All 20 replacements
+  were confirmed. The second distinct clean maintenance sample arrived
+  9.19 seconds after ingestion stopped. This checks the measurement
+  path under host load. It cannot establish release latency.
+- For 53 historical reports with all three quiet reads, the final
+  materialized and exact revisions agreed on every shard. Every range
+  with a positive initial row revision advanced. This retrospective
+  check supplements the per-request batch and histogram assertions.
+  The representative 16-range seed writes 30k, 10k, 20k and 60k rows
+  to four ranges. The balanced control seeds all sixteen.
+
+- Before testing the admission change, diagnostic 1920 reported 4,521
+  accelerated queries. Of those, 2,651 revisited shards. All 115,453
+  reacquisitions came from disjoint logical intervals. The p99 for
+  admission was 117.7 ms and for time in alignment backoff it was
+  88.09 ms. These are separate distributions. Compare the number of
+  skipped captures with actual replacements, end-to-end latency and
+  any missed slots. A shorter wait alone does not establish a speedup.
+- A 120,000-row exact scan previously forked a pinned read for each
+  page of at most 64 document IDs. That is at least 1,875 forks. The
+  candidate uses a resettable block scope of the same primary transaction.
+  Inspect one slow shard's directory, visibility and loading, filtering
+  and folding, and remaining cursor time together. Only completed pages
+  contribute to the first three intervals. A failed page stays in the
+  remainder. Measure actual scope opens and verify the held values are
+  released on success, cancellation and error.
+
 - Baseline code checkpoint `6a2410988a`. Run 2104pacing used the revised
   measurement client on Debug server 2103. Across 20 indexed writes,
   435 reads were correct and replay drained. The exact stream issued

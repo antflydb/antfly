@@ -1389,6 +1389,20 @@ def slow_operation_summary(stream, *, pair_commit=False):
         if sample.get("inclusive_wall_ns", sample["wall_ns"]) > prior.get(
             "inclusive_wall_ns", prior.get("wall_ns", -1)
         ):
+            scan = event.get("scan")
+            if op == "temporal_scan" and isinstance(scan, dict):
+                sample["scan"] = {
+                    name: scan[name]
+                    for name in (
+                        "pages",
+                        "directory_opens",
+                        "directory_ns",
+                        "visibility_and_load_ns",
+                        "filter_and_fold_ns",
+                        "cursor_and_other_ns",
+                    )
+                    if type(scan.get(name)) is int and 0 <= scan[name] < 2**64
+                }
             sample.update(
                 execution_timings(
                     {
@@ -1443,6 +1457,9 @@ def slow_operation_summary(stream, *, pair_commit=False):
                             "decision_route_ns",
                             "decision_validate_ns",
                             "index_wait_ns",
+                            "index_owner_ns",
+                            "index_status_ns",
+                            "index_report_ns",
                             "sync_ns",
                             "backend_ns",
                         )
@@ -1471,6 +1488,26 @@ def test_slow_operation_summary_keeps_measurements_together():
         json.dumps(dict(base, wall_ns=25, thread_cpu_ns=24)),
     ]
     assert slow_operation_summary(rows) == {"write": {"wall_ns": 50}}
+
+
+def test_scan_diagnostics_keep_one_complete_operation():
+    base = dict(event="slow_operation", operation="temporal_scan")
+    scan = dict(
+        pages=8,
+        directory_opens=1,
+        directory_ns=200,
+        visibility_and_load_ns=300,
+        filter_and_fold_ns=400,
+        cursor_and_other_ns=100,
+    )
+    rows = [
+        json.dumps(dict(base, wall_ns=900, scan={"directory_ns": 700})),
+        json.dumps(dict(base, wall_ns=1000, scan=dict(**scan, extra="ignored"))),
+    ]
+    assert slow_operation_summary(rows)["temporal_scan"] == {
+        "wall_ns": 1000,
+        "scan": scan,
+    }
 
 
 def test_queued_worker_dominates_shorter_inclusive_operation():
@@ -1556,7 +1593,23 @@ def check_operation_logs(path, table_name, shards):
                 assert record["statement_id"] in admitted
                 assert 2**127 <= record["statement_id"] < 2**128
             if kind == "temporal_scan":
-                assert record["rows_scanned"] >= 0
+                phases = record["scan"]
+                assert (
+                    0
+                    <= phases["directory_opens"]
+                    <= phases["pages"]
+                    <= record["rows_scanned"]
+                )
+                measured = sum(
+                    phases[key]
+                    for key in (
+                        "directory_ns",
+                        "visibility_and_load_ns",
+                        "filter_and_fold_ns",
+                        "cursor_and_other_ns",
+                    )
+                )
+                assert 0 <= measured <= record["wall_ns"]
                 assert record["statement_id"] in admitted
                 assert record["shard"] > 0
                 scans[record["statement_id"]].add(record["shard"])
@@ -1621,6 +1674,7 @@ def execution_timings(result):
             "alignment_backoff_ns",
             "alignment_repins",
             "alignment_rounds",
+            "alignment_unchanged",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",

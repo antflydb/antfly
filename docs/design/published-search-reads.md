@@ -61,11 +61,26 @@ workloads and report outliers separately from correctness failures.
 - [ ] Requalify statement admission, grouped counts, profiled hybrid reads
   and LSM retirement after the Run 2103 failures. Confirm materialization
   in the execution profile and compare the result with the exact scan.
-- [x] Run 2104 passed 98 offline checks. Debug smoke runs cover the
+- [ ] Recheck the optimized control and candidate at the same cadence.
+  Report close attempts and acceptances per replacement, descriptor
+  reuse, time aligning readers, critical shard CPU and queue delay.
+  Keep the original layout and the balanced control separate. Include
+  normal requests that fell back to a scan in the end-to-end p99.
+- [ ] Verify a stationary local prefix defers only redundant captures.
+  Expiration, replay and minimum reads must still get a full probe.
+  Check the same pinned identity directory over 32 pages with a concurrent
+  replacement. Require bounded block ownership and exact row counts.
+- [ ] Verify a transient owner miss on the final visit retains the
+  original decision. Park a projection and require later owners to make
+  progress while the full-index acknowledgement waits.
+- [ ] Park follower acknowledgements after a coordinator seal. Require
+  a control probe and transaction resolution to progress under pressure.
+  Join all children, including failed sends, and release their capacity
+  before rediscovery or final coordinator retirement.
+- [x] Run 2104py11 passed 102 offline checks. Debug smoke runs cover the
   original and balanced layouts, async resource sampling, paced readers
   and the isolated serial control. Repeat the timings in ReleaseFast on
   a quiet host before attributing a performance change.
-
 - [x] Run 2101 verified that an indexed wait drains only through its
   confirmed transaction. The Lake reopen case failed and is recorded in
   the [experiment archive](published-search-reads-evidence.md). All 95
@@ -184,6 +199,11 @@ Use `--size release --reader-period-ms 100` for the historical paced
 diagnostic. Omit the period for the fixed-concurrency release comparison.
 The paced reader drops overdue slots. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
+The primary percentiles include connection setup. Use `latency_by_start`
+to inspect first requests separately from later requests. A slow request
+that finishes during drain still counts if it started during the run.
+Require both quiet routes to agree on the ending revision of every shard.
+Every seeded shard must advance. Empty shards can remain at zero.
 Compare ordinary requests including scan fallback with the accelerated
 subset and the forced-scan stream. A slow fallback cannot be hidden by
 a fast accelerated p99. Keep `--layout balanced` as a separate control.

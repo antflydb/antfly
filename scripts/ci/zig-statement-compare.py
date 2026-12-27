@@ -109,6 +109,12 @@ def main():
         "--reuse", type=Path, help="reuse verified binaries for a diagnostic rerun"
     )
     parser.add_argument(
+        "--data-control-tick-ms",
+        type=int,
+        default=5,
+        help="data maintenance interval in ms, use 100 to test the serving default",
+    )
+    parser.add_argument(
         "--reader-period-ms",
         type=int,
         default=0,
@@ -129,6 +135,8 @@ def main():
         parser.error("--serial requires --isolated")
     if args.isolated and (args.size == "release" or args.reader_period_ms):
         parser.error("Isolated controls are unpaced diagnostics only")
+    if not 1 <= args.data_control_tick_ms <= 60_000:
+        parser.error("Data control interval must be 1..60000 ms")
     if args.reader_period_ms < 0:
         parser.error("Reader cadence cannot be negative")
     # Size controls row and batch counts. A paced run at release size
@@ -181,6 +189,7 @@ def main():
         binaries={},
         runs=[],
         reader_period_ms=args.reader_period_ms,
+        data_control_tick_ms=args.data_control_tick_ms,
         qualification=qualification,
         performance_review="pending",
     )
@@ -319,6 +328,7 @@ def main():
                     env,
                     ANTFLY_BIN=str(dest / "antfly"),
                     ANTFLY_E2E_STATEFUL_RAFT="1",
+                    ANTFLY_E2E_DATA_CONTROL_TICK_MS=str(args.data_control_tick_ms),
                     ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
                     ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
                     ANTFLY_COMPARISON_ARM=arm,

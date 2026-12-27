@@ -29,7 +29,7 @@ from threading import Barrier, Event
 
 import pytest
 import requests
-from conftest import finish_create_table
+from conftest import data_control_tick_ms, finish_create_table
 from test_hourly_statement import (
     recovery_evidence,
     COMMIT_FIELDS,
@@ -386,6 +386,7 @@ def delivery_breakdown(windows):
     totals = Counter()
     boundaries = Counter()
     admission_detail = Counter()
+    index_detail = Counter()
     samples = 0
     worst = None
     incomplete = 0
@@ -456,6 +457,18 @@ def delivery_breakdown(windows):
         discovery = tail["decision_route_ns"]
         validation = tail["decision_validate_ns"]
         visibility = tail["index_wait_ns"]
+        # Index reporting is part of the visibility cost on a single worker.
+        # Old builds have no breakdown. Preserve that distinction from zero.
+        index_parts = None
+        names = ("index_owner_ns", "index_status_ns", "index_report_ns")
+        if all(k in tail for k in names):
+            index_parts = {k: tail[k] for k in names}
+            assert all(v >= 0 for v in index_parts.values())
+            unclassified = visibility - sum(index_parts.values())
+            assert unclassified >= 0
+            index_parts["other_index_ns"] = unclassified
+            index_detail.update(index_parts)
+            index_detail["samples"] += 1
         assert (
             admission
             + wait
@@ -501,6 +514,7 @@ def delivery_breakdown(windows):
                 delivery_ns=elapsed,
                 phases=phases,
                 boundaries=stages,
+                index_detail=index_parts,
                 terminal_confirmation_ns=confirmation,
                 projection_critical=event.get("commit_delivery_tail_is_projection")
                 if stages
@@ -513,6 +527,7 @@ def delivery_breakdown(windows):
         phases=dict(totals),
         boundaries=dict(boundaries),
         admission_detail=dict(admission_detail),
+        index_detail=dict(index_detail),
         worst=worst,
     )
 
@@ -556,6 +571,10 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     assert result["phases"]["statement_admission_ns"] == 1
     assert result["phases"]["other_worker_ns"] == 1
     assert not result["boundaries"] and not result["admission_detail"]
+    assert not result["index_detail"] and result["worst"]["index_detail"] is None
+    commit["delivery_tail"].update(
+        index_owner_ns=1, index_status_ns=0, index_report_ns=1
+    )
     commit["delivery_tail"]["terminal_confirmation_ns"] = 1
     commit.update(delivery_projection_ns=81, delivery_tail_is_projection=True)
     traced = slow_operation_summary([json.dumps(base)])
@@ -566,6 +585,19 @@ def test_delivery_breakdown_keeps_nested_cpu_and_sync_out_of_phase_totals():
     )
     assert measured["worst"]["projection_critical"] is True
     assert measured["worst"]["terminal_confirmation_ns"] == 1
+    assert measured["index_detail"] == dict(
+        samples=1,
+        index_owner_ns=1,
+        index_status_ns=0,
+        index_report_ns=1,
+        other_index_ns=1,
+    )
+    assert sum(measured["worst"]["index_detail"].values()) == 3
+    critical = traced["transaction_commit"]["delivery_tail"]
+    critical["index_report_ns"] = 3
+    with pytest.raises(AssertionError):
+        delivery_breakdown([{"overlap": traced}])
+    critical["index_report_ns"] = 1
     assert measured["admission_detail"] == dict(
         samples=1, terminal_confirmation_ns=1, remaining_admission_ns=0
     )
@@ -1100,7 +1132,15 @@ antfly_raft_pending_apply_entries antfly_lsm_write_stalls_total
 antfly_statement_close_pending_slots
 antfly_statement_close_active
 antfly_statement_close_attempts_total antfly_statement_close_accepted_total
+antfly_statement_close_hint_attempts_total antfly_statement_close_hint_accepted_total
+antfly_statement_close_suppressed_total antfly_statement_close_descriptor_reuses_total
+antfly_statement_close_deferred_busy_total
+antfly_statement_close_deferred_clock_total antfly_statement_close_deferred_prefix_total
+antfly_statement_close_deferred_timeout_total
 antfly_statement_close_ns_total antfly_statement_close_admission_ns_total
+antfly_statement_close_capture_ns_total antfly_statement_close_catalog_ns_total
+antfly_statement_close_observe_ns_total antfly_statement_close_validate_ns_total
+antfly_statement_close_append_ns_total antfly_statement_close_release_ns_total
 antfly_statement_peer_barriers_total antfly_statement_peer_barrier_ns_total
 antfly_statement_local_apply_waits_total antfly_statement_local_apply_wait_ns_total
 antfly_statement_visibility_waits_total antfly_statement_visibility_wait_ns_total
@@ -1891,6 +1931,36 @@ def client_latencies(latency):
     )
 
 
+def started_latencies(streams, origin, end):
+    """Keep in-window starts, including slow requests that finish in drain."""
+    initial, steady = defaultdict(Counter), defaultdict(Counter)
+    for kind, events in streams:
+        for i, (started, finished, _, route) in enumerate(events):
+            if not (origin <= started < end) or route is None:
+                continue
+            # The first POST on this reader includes connection setup.
+            # Never remove it from pooled target observations.
+            target = initial if i == 0 else steady
+            target[kind + "/" + route][duration_bin_us(finished - started)] += 1
+    return dict(first=client_latencies(initial), steady=client_latencies(steady))
+
+
+def test_started_latencies_separate_connection_setup_and_keep_tail_drain():
+    ms = 1_000_000
+    fast = "materialized_temporal"
+    streams = [
+        ("normal", [(0, ms, 1, fast), (2 * ms, 9 * ms, 2, "scan")]),
+        ("normal", [(0, 3 * ms, 1, None), (4 * ms, 5 * ms, 2, fast)]),
+        ("forced", [(0, 2 * ms, 1, "scan"), (5 * ms, 50 * ms, 2, "scan")]),
+    ]
+    observed = started_latencies(streams, 0, 5 * ms)
+    assert observed["first"]["normal"]["count"] == 1
+    assert observed["first"]["forced"]["p99_ms"] == 2
+    assert observed["steady"]["normal"]["p99_ms"] == 7
+    assert observed["steady"]["normal"]["fallback_fraction"] == 0.5
+    assert observed["steady"]["forced"]["count"] == 0
+
+
 def test_client_latencies_include_all_scan_labels_and_keep_failures_separate():
     counts = client_latencies(
         {
@@ -1980,6 +2050,7 @@ class NativePhases:
             "alignment_repins",
             "interval_repins",
             "alignment_rounds",
+            "alignment_unchanged",
             "alignment_empty",
             "alignment_replay_lag",
             "alignment_floor",
@@ -2100,6 +2171,7 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
             "elapsed_ns": 19_999_999,
             "alignment_repins": 3,
             "alignment_floor": 3,
+            "alignment_unchanged": 7,
         },
         "execution_ns": 60_000_000,
         "slowest_shard": 7,
@@ -2120,6 +2192,7 @@ def test_native_phases_merge_partial_cpu_and_slowest_sample():
         "alignment_repins": 3,
         "reads_with_alignment": 1,
         "alignment_floor": 3,
+        "alignment_unchanged": 7,
     }
     assert "secret" not in json.dumps(report)
     assert report["milliseconds"]["worker_cpu"] == {"samples": 1, "p99_ms": 50}
@@ -2359,26 +2432,33 @@ def test_comparison_sentinel_changes_final_histogram(rounds, layout):
     assert before != after == sentinel_counts(before, hours, rounds)
 
 
-def advanced(initial, final, exact):
+def advanced(initial, final, exact, populated):
     before, after = initial["revisions"], final["revisions"]
+    # Fresh fixture without splits. Only seeded ranges have a positive
+    # row revision initially. Both write sizes replace every prefix.
+    seeded = [g for g, revision in before.items() if revision > 0]
     return (
         before.keys() == after.keys()
         and after == exact["revisions"]
         and initial["instant"] < final["instant"]
-        and all(before[g] <= after[g] for g in before)
-        and any(before[g] < after[g] for g in before)
+        and len(seeded) == populated > 0
+        and all(before[g] < after[g] for g in seeded)
     )
 
 
 def test_balanced_histogram_requires_progress_and_same_final_versions():
     first = dict(revisions={1: 2, 2: 7}, instant=3)
-    last = dict(revisions={1: 3, 2: 7}, instant=4)
-    assert advanced(first, last, last)
-    assert not advanced(first, dict(first, instant=4), first)
-    assert not advanced(first, last, first)
-    for revisions in ({1: 3}, {1: 3, 2: 6}, {1: 3, 3: 7}):
+    last = dict(revisions={1: 3, 2: 8}, instant=4)
+    assert advanced(first, last, last, 2)
+    assert not advanced(first, last, last, 1)
+    assert not advanced(first, dict(first, instant=4), first, 2)
+    assert not advanced(first, last, first, 2)
+    for revisions in ({1: 3}, {1: 3, 2: 7}, {1: 3, 2: 6}, {1: 3, 3: 8}):
         bad = dict(last, revisions=revisions)
-        assert not advanced(first, bad, bad)
+        assert not advanced(first, bad, bad, 2)
+    first["revisions"][3] = last["revisions"][3] = 0
+    assert advanced(first, last, last, 2)
+    assert not advanced(first, last, last, 3)
 
 
 def test_control_rejects_torn_bins_and_wrong_mode():
@@ -2476,6 +2556,53 @@ class ResourceSampler:
         self.join()
         self.collect(batch, after_pause=after_pause)
         self.synchronous_ns += time.monotonic_ns() - start
+
+
+def test_drain_and_debt_reserve_health_without_operation_tracing(monkeypatch):
+    from conftest import _stateful_health_enabled
+
+    for key in (
+        "ANTFLY_HOURLY_MEMORY_TRACE",
+        "ANTFLY_HOURLY_DIAGNOSTICS",
+        "ANTFLY_LOG_FLIGHT_RECORDER",
+        "ANTFLY_COMPARISON_DEBT",
+        "ANTFLY_COMPARISON_DRAIN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    assert not _stateful_health_enabled()
+    for key in ("ANTFLY_COMPARISON_DEBT", "ANTFLY_COMPARISON_DRAIN"):
+        monkeypatch.setenv(key, "1")
+        assert _stateful_health_enabled()
+        monkeypatch.setenv(key, "0")
+        assert not _stateful_health_enabled()
+
+
+def test_control_interval_does_not_change_raft_tick(monkeypatch, tmp_path):
+    from conftest import _data_command
+
+    def launch_args():
+        return _data_command(
+            "antfly",
+            host="127.0.0.1",
+            port=1,
+            raft_port=2,
+            metadata_admin_base_uri="http://127.0.0.1:3",
+            root=tmp_path,
+        )
+
+    key = "ANTFLY_E2E_DATA_CONTROL_TICK_MS"
+    monkeypatch.delenv(key, raising=False)
+    default = launch_args()
+    assert default[default.index("--control-tick-ms") + 1] == "5"
+    monkeypatch.setenv(key, "100")
+    changed = launch_args()
+    assert changed[changed.index("--raft-tick-ms") + 1] == "5"
+    default[default.index("--control-tick-ms") + 1] = "100"
+    assert default == changed
+    for bad in ("0", "-1", "60001", "oops"):
+        monkeypatch.setenv(key, bad)
+        with pytest.raises(ValueError):
+            launch_args()
 
 
 def test_resource_sampler_does_not_gate_writer_or_build_a_queue():
@@ -2880,6 +3007,7 @@ def test_hourly_comparison(stateful_api):
     latency = defaultdict(Counter)
     outcomes = Counter()
     streams = []
+    reader_events = []
     route_counts = []
     window = Counter()
     verified = Counter()
@@ -2892,6 +3020,7 @@ def test_hourly_comparison(stateful_api):
             completions, clock[0], read_end_ns if isolated else clock[1], period
         )
         streams.append(dict(reader=i, kind=kind, **stream))
+        reader_events.append((kind, completions))
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
@@ -2963,6 +3092,7 @@ def test_hourly_comparison(stateful_api):
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
         reader_period_ns=period,
+        data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
         scheduled=sum(s["scheduled"] for s in streams) if period else None,
         # Preserve the historical total, which includes shutdown completions.
@@ -2997,6 +3127,9 @@ def test_hourly_comparison(stateful_api):
             verified, read_end_ns - clock[0] if isolated else clock[1] - writer_start
         ),
         latency_by_client=clients,
+        latency_by_start=started_latencies(
+            reader_events, clock[0], read_end_ns if isolated else clock[1]
+        ),
         latency_by_route={
             key: dict(
                 count=bins.total(),
@@ -3133,7 +3266,8 @@ def test_hourly_comparison(stateful_api):
         required = {"normal", "forced"} if reader_mode == "mixed" else {"normal"}
         assert required <= {key.split("/")[0] for key in verified}, report
     assert not isolated or outcomes.total() == 4 * rounds, report
-    assert not active or advanced(*cuts), report
+    populated = sum(n > 0 for n in seed_rows_by_range)
+    assert not active or advanced(*cuts, populated), report
     if arm == "fresh":
         assert native.complete == native.samples == outcomes["ok"], report[
             "native_phases"

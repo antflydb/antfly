@@ -1284,6 +1284,14 @@ def _metadata_command(
     ]
 
 
+def data_control_tick_ms():
+    # Vary data maintenance independently of Raft and metadata clocks.
+    value = int(os.getenv("ANTFLY_E2E_DATA_CONTROL_TICK_MS", "5"))
+    if not 1 <= value <= 60_000:
+        raise ValueError("data control interval must be 1..60000 ms")
+    return value
+
+
 def _data_command(
     binary: str,
     *,
@@ -1320,7 +1328,7 @@ def _data_command(
         "--raft-tick-ms",
         "5",
         "--control-tick-ms",
-        "5",
+        str(data_control_tick_ms()),
         "--replica-root-dir",
         str(root / "data-replicas"),
         "--replica-catalog-path",
@@ -1329,6 +1337,21 @@ def _data_command(
     if auth_enabled:
         command.extend(["--auth", "true"])
     return command
+
+
+def _stateful_health_enabled() -> bool:
+    # The comparison probes maintenance debt even when per-operation
+    # tracing is off. Allocate the endpoint before launching either role.
+    return any(
+        os.getenv(key) == "1"
+        for key in (
+            "ANTFLY_HOURLY_MEMORY_TRACE",
+            "ANTFLY_HOURLY_DIAGNOSTICS",
+            "ANTFLY_LOG_FLIGHT_RECORDER",
+            "ANTFLY_COMPARISON_DEBT",
+            "ANTFLY_COMPARISON_DRAIN",
+        )
+    )
 
 
 class StatefulAntflyServer:
@@ -1402,11 +1425,7 @@ class StatefulAntflyServer:
             ) = self.port_reservations.reserve_many(3)
             self.data_ports = (self.port, self.data_raft_port)
             self.health_port = None
-            if (
-                os.getenv("ANTFLY_HOURLY_MEMORY_TRACE") == "1"
-                or os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1"
-                or os.getenv("ANTFLY_LOG_FLIGHT_RECORDER") == "1"
-            ):
+            if _stateful_health_enabled():
                 self.health_port = self.port_reservations.reserve()
                 self.data_ports += (self.health_port,)
                 self.health_url = f"http://{host}:{self.health_port}"
