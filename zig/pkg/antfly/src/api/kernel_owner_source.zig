@@ -1963,6 +1963,8 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
     const Fixture = struct {
         waits: usize = 0,
         captures: usize = 0,
+        validations: usize = 0,
+        frozen: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
         fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
             const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
             groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
@@ -1975,15 +1977,20 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
         fn wait(ptr: *anyopaque, _: u64, _: []const u8) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.waits += 1;
+            if (self.frozen != null) return;
             return error.NotLeader;
         }
         fn capture(ptr: *anyopaque, _: u64) !read_gate.ReadSafetyBarrier.FrozenProof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.captures += 1;
-            return error.UnexpectedCapture;
+            return self.frozen orelse error.UnexpectedCapture;
         }
-        fn validate(_: *anyopaque, _: u64, _: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
-            return error.UnexpectedValidation;
+        fn validate(ptr: *anyopaque, group: u64, proof: read_gate.ReadSafetyBarrier.FrozenProof, _: ?u64, _: @import("antfly_cancellation").CancellationToken) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, group);
+            try std.testing.expectEqualDeep(self.frozen.?, proof);
+            self.validations += 1;
+            return error.ReadUnavailable;
         }
     };
     const a = std.testing.allocator;
@@ -2005,6 +2012,17 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
     try std.testing.expectError(error.NotLeader, source.orderedHistoryPageRouted(a, fence, "docs", request));
     try std.testing.expectEqual(@as(usize, 1), fixture.waits);
     try std.testing.expectEqual(@as(usize, 0), fixture.captures);
+    // A history kind cannot skip the shared barrier or use a local owner
+    // after either consensus proof has gone stale.
+    for ([_]read_gate.ReadSafetyBarrier.FrozenProof{
+        .{ .incarnation = 8, .term = 2, .applied_index = 9 },
+        .{ .applied_index = 9, .quepaxa = .{ .incarnation = @splat(8), .configuration = 2, .prefix = @splat(7) } },
+    }) |proof| {
+        fixture.frozen = proof;
+        try std.testing.expectError(error.ReadUnavailable, source.artifactPublicationHistoryRouted(a, fence, "docs", .{ .namespace = namespace, .root_generation = 1 }));
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.captures);
+    try std.testing.expectEqual(@as(usize, 2), fixture.validations);
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
 }
 
@@ -5092,12 +5110,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             try self.validateRoutedRead(alloc, fence, group, table_name);
             return error.ChangefeedCapabilityUnsupported;
         }
-        if (proof.quepaxa != null) {
-            switch (kind) {
-                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication, .split_cut, .merge_cut => {},
-                else => return error.ChangefeedCapabilityUnsupported,
-            }
-        } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
+        // All routed history kinds use the same frozen read. The barrier
+        // validates the engine-specific proof before and after the storage
+        // read. Only a Raft proof carries its term and incarnation here.
+        if (proof.quepaxa == null and (proof.incarnation == 0 or proof.term == 0)) return error.ReadUnavailable;
         // The persisted topology cut carries the ordered entry's term.
         // QuePaxa stores the configuration epoch there and keeps the Raft
         // fields of its independently validated prefix proof at zero.
@@ -5136,7 +5152,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             },
             .artifact_history => blk: {
                 if (request.root_generation != lease.entry.generation) return error.HistoryResynchronizationRequired;
-                break :blk try lease.owner().artifactPublicationHistory(alloc, table_name, request, 1);
+                const observation = try lease.owner().artifactPublicationHistory(alloc, table_name, request, 1);
+                if ((observation.applied_index orelse return error.HistoryCorrupt) > proof.applied_index) return error.StorageReadTemporarilyUnavailable;
+                break :blk observation;
             },
             .bootstrap => try lease.owner().orderedHistoryBootstrapPage(alloc, table_name, request, 1),
             .outcome => try lease.owner().orderedHistoryOutcome(alloc, table_name, request),
