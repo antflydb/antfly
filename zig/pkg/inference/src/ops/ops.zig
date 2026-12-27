@@ -92,6 +92,42 @@ pub const DepthwiseGatedDeltaRequest = struct {
     }
 };
 
+/// Per-head RMS norm (`(weight + offset)` scale over `head_dim`) and
+/// partial M-RoPE (`sections`, axis-major `positions` `[3, rows]`) of the
+/// first `head_dim` values of every `stride`-wide head of `input`
+/// (`[rows, heads * stride]`): `stride == 2 * head_dim` reads the query half
+/// of a projection that interleaves query and gate per head. Returns
+/// `[rows, heads * head_dim]`.
+pub const HeadNormMropeRequest = struct {
+    input: CT,
+    norm_weight: CT,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    stride: usize,
+    positions: []const u32,
+    sections: [3]u32,
+    theta: f32,
+    eps: f32,
+    offset: f32,
+};
+
+/// `residual + (input * sigmoid(gate)) * weight^T` for gated attention:
+/// `gate` is the second `head_dim` half of each head of `gates`
+/// (`[rows, heads * 2 * head_dim]`, the query projection that interleaves
+/// query and gate per head), `input` is `[rows, heads * head_dim]` and
+/// `weight` `[hidden, heads * head_dim]`.
+pub const InterleavedGateProjectionRequest = struct {
+    input: CT,
+    gates: CT,
+    weight: CT,
+    residual: CT,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    hidden: usize,
+};
+
 /// Results of `linearNoBiasQuad`, in weight order.
 pub const LinearNoBiasQuadResult = struct {
     first: CT,
@@ -4191,6 +4227,12 @@ pub const ComputeBackend = struct {
         linearNoBiasQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
         /// See `ComputeBackend.linearNoBiasQuad`.
         linearNoBiasQuad: ?*const fn (ctx: *anyopaque, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) anyerror!?LinearNoBiasQuadResult = null,
+        /// `HeadNormMropeRequest`. Null when the backend has no fused kernel
+        /// for the geometry; the caller splits, normalizes and rotates.
+        headNormMrope: ?*const fn (ctx: *anyopaque, request: *const HeadNormMropeRequest) anyerror!?CT = null,
+        /// `InterleavedGateProjectionRequest`. Null when the backend has no
+        /// fused staging for the geometry.
+        interleavedGateProjection: ?*const fn (ctx: *anyopaque, request: *const InterleavedGateProjectionRequest) anyerror!?CT = null,
 
         /// Compute two biased linears that share the same input shape.
         /// Backends can apply bias inside their native quantized path;
@@ -7150,6 +7192,18 @@ pub const ComputeBackend = struct {
         try request.validate();
         try self.checkExecutionControl();
         return try op(self.ptr, request);
+    }
+
+    pub fn headNormMrope(self: *const ComputeBackend, request: *const HeadNormMropeRequest) !?CT {
+        const op = self.vtable.headNormMrope orelse return null;
+        if (request.stride != request.head_dim and request.stride != 2 * request.head_dim) return error.InvalidTensorShape;
+        if (request.positions.len != 3 * request.rows) return error.InvalidRoPEInput;
+        return op(self.ptr, request);
+    }
+
+    pub fn interleavedGateProjection(self: *const ComputeBackend, request: *const InterleavedGateProjectionRequest) !?CT {
+        const op = self.vtable.interleavedGateProjection orelse return null;
+        return op(self.ptr, request);
     }
 
     /// Four bias-free projections of one input `[rows, in_dim]`

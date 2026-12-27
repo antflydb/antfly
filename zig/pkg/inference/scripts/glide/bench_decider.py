@@ -13,7 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark the publisher's BF16 Decider API on the same cases as test-decider-cuda."""
+"""Benchmark the publisher's BF16 Decider API on the same cases as test-decider-cuda.
+
+On a Mac, ``--device mps`` runs the publisher's reference path (transformers'
+eager Qwen3.5, whose linear attention falls back to its torch chunked
+recurrence without flash-linear-attention); ``--dtype bfloat16`` loads the
+backbone in BF16, which the package otherwise keeps for CUDA only.
+"""
 
 import argparse
 import json
@@ -24,7 +30,14 @@ import torch
 from pplx_decider.model import Decider, FastOptions
 
 
-def benchmark(model, cases, engine, runs):
+def synchronize(device):
+    if device == "cuda":
+        torch.cuda.synchronize()
+    elif device == "mps":
+        torch.mps.synchronize()
+
+
+def benchmark(model, cases, engine, runs, device="cuda"):
     if engine != "reference":
         from pplx_decider.fast import FastPath
 
@@ -49,10 +62,10 @@ def benchmark(model, cases, engine, runs):
         tokens = sum(len(item["ids"]) for item in batch)
         samples = []
         for i in range(3 + runs):
-            torch.cuda.synchronize()
+            synchronize(device)
             start = time.perf_counter_ns()
             results = model.decide(requests)
-            torch.cuda.synchronize()
+            synchronize(device)
             elapsed = time.perf_counter_ns() - start
             if i >= 3:
                 samples.append(elapsed)
@@ -93,6 +106,12 @@ def main():
     p.add_argument("checkpoint", type=Path)
     p.add_argument("fixture", type=Path)
     p.add_argument("--runs", type=int, default=9)
+    p.add_argument("--device", default="cuda", choices=("cuda", "mps", "cpu"))
+    p.add_argument(
+        "--dtype",
+        choices=("bfloat16", "float16", "float32"),
+        help="Backbone dtype (default: the package's, BF16 on CUDA, F32 elsewhere)",
+    )
     p.add_argument(
         "--engine",
         nargs="+",
@@ -127,7 +146,18 @@ def main():
     ):
         p.error("padded batch exceeds the 16384-token benchmark budget")
     cases = json.loads(args.fixture.read_text())
-    model = Decider(args.checkpoint, fast=False)
+    if args.dtype:
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+
+        load = modeling_qwen3_5.Qwen3_5Model.from_pretrained.__func__
+        dtype = getattr(torch, args.dtype)
+
+        def from_pretrained(cls, *a, **kw):
+            kw["dtype"] = dtype
+            return load(cls, *a, **kw)
+
+        modeling_qwen3_5.Qwen3_5Model.from_pretrained = classmethod(from_pretrained)
+    model = Decider(args.checkpoint, device=args.device, fast=False)
     if args.extend or args.long:
         template = cases[-1]["request"]
         if args.long:
@@ -161,7 +191,7 @@ def main():
             and chunk.markers.tolist() == case["markers"]
         )
     for engine in args.engine:
-        benchmark(model, cases, engine, args.runs)
+        benchmark(model, cases, engine, args.runs, args.device)
 
 
 if __name__ == "__main__":

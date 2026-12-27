@@ -781,13 +781,15 @@ const Forward = struct {
         defer if (k_raw) |t| cb.free(t);
         var v_shared: ?CT = if (shared) |r| r.third else null;
         defer if (v_shared) |t| cb.free(t);
-        const split = blk: {
-            const projected = if (shared) |r| r.first else try self.linear(query_input, m, layer, "self_attn.q_proj.weight", hidden_size, q_dim * 2);
-            defer cb.free(projected);
-            break :blk try cb.splitPerHeadGate(projected, m, heads, head_dim);
-        };
-        defer cb.free(split.gate);
+        // Query and gate interleave per head: [q_h | g_h] for every head.
+        const projected = if (shared) |r| r.first else try self.linear(query_input, m, layer, "self_attn.q_proj.weight", hidden_size, q_dim * 2);
+        defer cb.free(projected);
+        var gate: ?CT = null;
+        defer if (gate) |g| cb.free(g);
         const q = blk: {
+            if (!self.hand_built) if (try self.headNormMrope(projected, layer, "self_attn.q_norm.weight", m, heads, head_dim, 2 * head_dim, queries.mrope_positions)) |fused_q| break :blk fused_q;
+            const split = try cb.splitPerHeadGate(projected, m, heads, head_dim);
+            gate = split.gate;
             defer cb.free(split.query);
             break :blk try self.headNormRope(split.query, layer, "self_attn.q_norm.weight", heads, head_dim, m, queries.mrope_positions);
         };
@@ -796,6 +798,7 @@ const Forward = struct {
             const raw = k_raw orelse try self.linear(normed, n, layer, "self_attn.k_proj.weight", hidden_size, kv_dim);
             k_raw = null;
             defer cb.free(raw);
+            if (!self.hand_built) if (try self.headNormMrope(raw, layer, "self_attn.k_norm.weight", n, kv_heads, head_dim, head_dim, self.plan.mrope_positions)) |fused_k| break :blk fused_k;
             break :blk try self.headNormRope(raw, layer, "self_attn.k_norm.weight", kv_heads, head_dim, n, self.plan.mrope_positions);
         };
         defer cb.free(k);
@@ -804,9 +807,26 @@ const Forward = struct {
         defer cb.free(v);
 
         const attended = try self.segmentAttention(q, k, v, heads, kv_heads, head_dim, queries);
+        // Every query row with its residual: the gate, the output
+        // projection and the residual in one backend call where it has one.
+        if (!self.hand_built and fused != null and m == n) {
+            const ow = try self.weight(layer, "self_attn.o_proj.weight");
+            defer cb.free(ow);
+            if (try cb.interleavedGateProjection(&.{ .input = attended, .gates = projected, .weight = ow, .residual = hidden, .rows = m, .heads = heads, .head_dim = head_dim, .hidden = hidden_size })) |out| {
+                cb.free(attended);
+                fused.?.* = true;
+                return out;
+            }
+        }
         const gated = blk: {
             defer cb.free(attended);
-            const sig = try cb.sigmoid(split.gate);
+            const g = gate orelse split: {
+                const split = try cb.splitPerHeadGate(projected, m, heads, head_dim);
+                cb.free(split.query);
+                gate = split.gate;
+                break :split split.gate;
+            };
+            const sig = try cb.sigmoid(g);
             defer cb.free(sig);
             break :blk try cb.multiply(attended, sig);
         };
@@ -849,6 +869,27 @@ const Forward = struct {
         const attended = try self.segmentAttention(q, k, qkv[2], heads, kv_heads, 256, queries);
         defer cb.free(attended);
         return try plan.run(attended, .{ .interleaved_sigmoid = qkv[0] });
+    }
+
+    /// `headNormRope` as one backend call over the first `head_dim` values
+    /// of every `stride`-wide head, or null where the backend has none.
+    fn headNormMrope(self: *Forward, input: CT, layer: usize, comptime norm_suffix: []const u8, rows: usize, heads: usize, head_dim: usize, stride: usize, mrope_positions: []const u32) !?CT {
+        const cfg = self.config;
+        const w = try self.weight(layer, norm_suffix);
+        defer self.cb.free(w);
+        return self.cb.headNormMrope(&.{
+            .input = input,
+            .norm_weight = w,
+            .rows = rows,
+            .heads = heads,
+            .head_dim = head_dim,
+            .stride = stride,
+            .positions = mrope_positions,
+            .sections = cfg.mrope_section,
+            .theta = cfg.rope_theta,
+            .eps = cfg.norm_eps,
+            .offset = cfg.norm_weight_offset,
+        });
     }
 
     /// Per-head (1 + w) RMSNorm, then partial M-RoPE over the rotary prefix
