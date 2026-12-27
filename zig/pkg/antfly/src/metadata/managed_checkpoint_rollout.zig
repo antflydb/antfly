@@ -120,10 +120,36 @@ pub fn readIntent(a: A, txn: anytype, metadata_group: u64, data_group: u64) !?ac
     return cut;
 }
 
-fn approvalKey(buf: []u8, metadata_group: u64, group: u64, node: u64) ![]const u8 {
+fn approvalPrefix(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
     const base = try prefix(buf, metadata_group);
-    const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}:approval:{x:0>16}", .{ group, node });
+    const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}:approval:", .{group});
     return buf[0 .. base.len + ending.len];
+}
+
+fn approvalKey(buf: []u8, metadata_group: u64, group: u64, node: u64) ![]const u8 {
+    const base = try approvalPrefix(buf, metadata_group, group);
+    const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}", .{node});
+    return buf[0 .. base.len + ending.len];
+}
+
+/// The roster may have changed since the intent was written. Collect
+/// compact node IDs before mutating the transaction or closing its cursor.
+fn clearApprovals(a: A, txn: anytype, metadata_group: u64, group: u64) !void {
+    var buf: [144]u8 = undefined;
+    var nodes: std.ArrayList(u64) = .empty;
+    defer nodes.deinit(a);
+    {
+        const scope = try approvalPrefix(&buf, metadata_group, group);
+        var cursor = try txn.openForwardPrefixCursor(scope);
+        defer cursor.close();
+        var entry = try cursor.seekAtOrAfter(scope);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, scope)) break;
+            if (!isRecordKey(row.key)) return error.InvalidCheckpointActivation;
+            try nodes.append(a, try std.fmt.parseInt(u64, row.key[scope.len..], 16));
+        }
+    }
+    for (nodes.items) |node| try txn.delete(try approvalKey(&buf, metadata_group, group, node));
 }
 
 /// Only canonical addresses may enter the command journal, including
@@ -281,8 +307,7 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
             const encoded = try std.json.Stringify.valueAlloc(a, cut, .{});
             defer a.free(encoded);
             // A replacement nonce must acquire every approval anew.
-            for (current.voters) |voter|
-                try deleteIfPresent(txn, try approvalKey(&approval_buf, metadata_group, current.group, voter.node));
+            try clearApprovals(a, txn, metadata_group, current.group);
             try txn.put(intent, encoded);
         },
         .approve => |vote| {
@@ -311,9 +336,8 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
             try activation.requireAll(cut, current.voters, verified);
             const record: policy.Activation = .{ .scope = scope, .revision = current.commit_index, .cohort = current.cohort };
             const encoded = try record.encode();
+            try clearApprovals(a, txn, metadata_group, current.group);
             try txn.put(floor_key, &encoded);
-            for (current.voters) |voter|
-                try deleteIfPresent(txn, try approvalKey(&approval_buf, metadata_group, current.group, voter.node));
             try deleteIfPresent(txn, intent);
         },
     }
@@ -331,6 +355,26 @@ test "checkpoint policy activation persists each verified vote until every curre
                 t.allocator.free(row.value_ptr.*);
             }
             self.rows.deinit(t.allocator);
+        }
+        const Cursor = struct {
+            it: std.StringHashMapUnmanaged([]const u8).Iterator,
+            scope: []const u8,
+            const Row = struct { key: []const u8, value: []const u8 };
+            pub fn close(_: *Cursor) void {}
+            pub fn seekAtOrAfter(self: *Cursor, start: []const u8) !?Row {
+                try t.expectEqualStrings(self.scope, start);
+                return self.next();
+            }
+            pub fn next(self: *Cursor) !?Row {
+                while (self.it.next()) |entry| {
+                    if (std.mem.startsWith(u8, entry.key_ptr.*, self.scope))
+                        return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
+                }
+                return null;
+            }
+        };
+        pub fn openForwardPrefixCursor(self: *@This(), scope: []const u8) !Cursor {
+            return .{ .it = self.rows.iterator(), .scope = scope };
         }
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
             return self.rows.get(key) orelse error.NotFound;
@@ -384,6 +428,24 @@ test "checkpoint policy activation persists each verified vote until every curre
     try t.expectEqual(@as(?u64, voters[0].node), try nextVoter(&memory, 1, cut.data_group, &replicas));
     try apply(a, &memory, 1, current, .{ .begin = cut }, true);
     try t.expectError(error.IncompleteCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
+    // Voter three approves and then leaves. Replacing the cut must remove
+    // that approval even though the new roster cannot enumerate its key.
+    current.approving_key = &public[2];
+    try apply(a, &memory, 1, current, .{ .approve = .{ .cut = cut, .node = voters[2].node, .proof = approvals[2] } }, false);
+    var other_buf: [144]u8 = undefined;
+    const other = try approvalKey(&other_buf, 1, cut.data_group + 1, voters[2].node);
+    try memory.put(other, "unrelated");
+    var replacement = cut;
+    replacement.nonce = @splat(8);
+    replacement.cohort = @splat(9);
+    var reduced = current;
+    reduced.voters = voters[0..2];
+    reduced.cohort = replacement.cohort;
+    try apply(a, &memory, 1, reduced, .{ .begin = replacement }, false);
+    try t.expectEqualStrings("unrelated", try memory.get(other));
+    try memory.delete(other);
+    try t.expectEqual(@as(usize, 1), memory.rows.count());
+    try apply(a, &memory, 1, current, .{ .begin = cut }, false);
     for (voters, &public, approvals) |voter, *key, signed| {
         current.approving_key = key;
         const command: Command = .{ .approve = .{ .cut = cut, .node = voter.node, .proof = signed } };
@@ -407,6 +469,10 @@ test "checkpoint policy activation persists each verified vote until every curre
     voters[1].reporter += 1;
     try t.expectError(error.InvalidCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
     voters[1].reporter -= 1;
+    // A restored pending rollout can also contain a stale receipt.
+    const removed_key = try approvalKey(&snapshot_key_buf, 1, cut.data_group, 99);
+    const removed = encodeReceipt(.{ .node = 99, .message = @splat(3) });
+    try memory.put(removed_key, &removed);
     try apply(a, &memory, 1, current, .{ .publish = cut }, false);
     try apply(a, &memory, 1, current, .{ .publish = cut }, true);
     try t.expectError(error.CheckpointPolicyAlreadyActivated, apply(a, &memory, 1, current, .{ .begin = cut }, false));
@@ -436,4 +502,45 @@ test "managed checkpoint rollout requires one leader at the greatest reported te
     try t.expectError(error.CheckpointActivationChanged, observed.requireLeader());
     observed.observe(9, 13);
     try t.expectEqual(@as(u64, 13), try observed.requireLeader());
+}
+
+test "managed checkpoint activation clears departed voter receipts across cold reopen" {
+    const DocStore = @import("antfly_local_sources").storage_docstore.DocStore;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/approval-replacement", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var buf: [144]u8 = undefined;
+    {
+        var store = try DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        for ([_]u64{ 1, 4, 57 }) |node| {
+            const receipt = encodeReceipt(.{ .node = node, .message = @splat(5) });
+            try txn.put(try approvalKey(&buf, 1, 37, node), &receipt);
+            try txn.put(try approvalKey(&buf, 1, 38, node), &receipt);
+            try txn.put(try approvalKey(&buf, 2, 37, node), &receipt);
+        }
+        try txn.commit();
+        try store.sync(true);
+    }
+    {
+        var store = try DocStore.open(a, path.ptr, .{});
+        defer store.close();
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try clearApprovals(a, &txn, 1, 37);
+        try txn.commit();
+        try store.sync(true);
+    }
+    var store = try DocStore.open(a, path.ptr, .{});
+    defer store.close();
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try t.expectEqual(@as(u64, 0), try read.countPrefix(try approvalPrefix(&buf, 1, 37)));
+    try t.expectEqual(@as(u64, 3), try read.countPrefix(try approvalPrefix(&buf, 1, 38)));
+    try t.expectEqual(@as(u64, 3), try read.countPrefix(try approvalPrefix(&buf, 2, 37)));
 }
