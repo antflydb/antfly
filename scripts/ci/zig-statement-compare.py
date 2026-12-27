@@ -110,6 +110,22 @@ def workload_checks(metrics):
     }
 
 
+def offered_p99_observable(metrics):
+    """Can every stream supply the nearest-rank p99 of its offered slots?
+
+    This checks demand coverage independently of the actual latency of
+    completed calls. Missing offers have no measured response time.
+    """
+    if not metrics.get("reader_period_ns"):
+        return None
+    streams = metrics.get("reader_streams", ())
+    return bool(streams) and all(
+        bool(s.get("scheduled"))
+        and (99 * s["scheduled"] + 99) // 100 <= s["issued"] <= s["scheduled"]
+        for s in streams
+    )
+
+
 def covered_metrics(run):
     """Check the sample populations independently of the latency limits."""
     metrics = run.get("metrics", {})
@@ -136,6 +152,10 @@ def covered_metrics(run):
         "exact": sum(s["issued"] for s in streams if s["kind"] == "forced"),
         "materialized": materialized.get("count"),
     }
+    if metrics.get("workload") == "concurrent" and not (
+        metrics.get("writer_window") or {}
+    ).get("materialized"):
+        del expected["materialized"]
     native = metrics.get("native_phases", {})
     admission = native.get("milliseconds", {}).get("admission_elapsed", {})
     if (
@@ -187,6 +207,21 @@ def comparison_coverage(runs, order):
                 fresh.intersection(summary["covered"])
             )
     return coverage
+
+
+def missing_comparisons(coverage):
+    """Legacy servers need the client populations, not internal admission traces."""
+    missing = {}
+    for arm, summary in coverage.items():
+        required = {"normal", "materialized", "exact", "confirmed_commit"}
+        if arm == "fresh":
+            required.add("acquisition")
+        absent = required.difference(
+            summary.get("comparable_to_fresh", summary["covered"])
+        )
+        if absent:
+            missing[arm] = sorted(absent)
+    return missing
 
 
 def main():
@@ -484,6 +519,12 @@ def main():
             ):
                 print("Competing Zig or Antfly workload during", arm, flush=True)
                 failed = True
+            run["offered_p99_observable"] = offered_p99_observable(metrics)
+            if check_targets and run["offered_p99_observable"] is False:
+                print(
+                    "Too many missed reader slots to compare paced p99", arm, flush=True
+                )
+                failed = True
             if arm == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
                 run["workload_checks"] = workload_checks(metrics)
@@ -503,7 +544,22 @@ def main():
                         )
                         failed = True
             print(
-                {k: v for k, v in metrics.items() if k not in ("load1", "receipts")},
+                # Keep raw phases, per-batch samples and all client clocks in
+                # the manifest. Print the issued and offered populations with
+                # the comparable round trips, before local result validation.
+                {
+                    "arm": arm,
+                    "outcomes": metrics.get("outcomes"),
+                    "p99_observations": metrics.get("p99_observations"),
+                    "pacing_by_intent": metrics.get("pacing_by_intent"),
+                    "delivery": {
+                        kind: clocks["delivery"]
+                        for kind, clocks in metrics.get("reader_clocks", {}).items()
+                        if kind in ("normal", "forced", "normal/materialized_temporal")
+                    },
+                    "writer_window": metrics.get("writer_window"),
+                    "confirmed_batches_s": metrics.get("confirmed_batches_s"),
+                },
                 flush=True,
             )
         if proc.returncode or not report.exists():
@@ -529,6 +585,12 @@ def main():
         and r["metrics"]["batches"] == r["metrics"]["requested"]
         for r in manifest["runs"]
     )
+    manifest["missing_comparisons"] = missing_comparisons(
+        comparison_coverage(manifest["runs"], order)
+    )
+    if check_targets and manifest["missing_comparisons"]:
+        print("Incomplete comparison populations", manifest["missing_comparisons"])
+        failed = True
     manifest["complete"] = not failed and len(manifest["runs"]) == len(order)
     save()
     return int(not manifest["complete"])

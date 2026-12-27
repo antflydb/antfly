@@ -61,7 +61,7 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed at `9ee49b07c1`.
-- [x] Run 2113py6 passed 134 offline checks. Six were skipped and
+- [x] Run 2113py7 passed 137 offline checks. Six were skipped and
   36 cluster cases excluded. The joined OpenAPI and Rust mirror
   matched. Fourteen schema tests and 16 Go package suites passed.
 - [ ] Verify decision receipts with handoff disabled, normal handoff,
@@ -222,6 +222,13 @@ targets. Each balanced run is a control and cannot qualify the original
 skewed workload. Other cadences are diagnostic.
 The paced reader drops overdue slots. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
+Require each stream to issue at least the nearest rank of the offered
+p99. For 100 slots that is 99 requests. A reader issuing only four of
+six slots can report its own response times but cannot qualify that
+cadence. The harness never assigns latencies to missing requests.
+Compare dispatch delay and scheduled-to-finish times for issued slots
+in `reader_clocks`. Compare delivery times across arms separately
+from client validation because the fresh arm checks additional proofs.
 The primary percentiles include connection setup. Use `latency_by_start`
 to inspect first requests separately from later requests. For successful
 requests over budget, inspect `native_phases_by_route` and its
@@ -235,7 +242,11 @@ Every seeded shard must advance. Empty shards can remain at zero.
 Record four p99 targets for acquisition, materialized requests, forced
 scans and confirmed full-index writes. Report ordinary requests including
 scan fallback separately. Require a verified accelerated response before
-the last write completes. A normal request may fall back during replay
+the last write completes on every arm. A release comparison requires
+both repeats of each control to cover ordinary, accelerated and forced
+reads and every confirmed write. Legacy servers may lack the internal
+admission timer. The manifest lists missing comparisons separately
+from target misses. A normal request may fall back during replay
 only for stale coverage or a temporarily unavailable materialization.
 For paced runs also reconstruct admission at the intended three-to-one
 mix from the raw latencies. This checks whether missed slots masked a

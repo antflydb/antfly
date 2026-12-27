@@ -2403,7 +2403,7 @@ def client_latencies(latency):
     )
 
 
-def reader_clocks(streams, deliveries):
+def reader_clocks(streams, deliveries, *, origin=0, period=0):
     """Reduce paired response and validation times after all readers stop.
 
     Include drained requests and failed checks. A POST that raised has only
@@ -2413,11 +2413,23 @@ def reader_clocks(streams, deliveries):
         lambda: dict(delivery=Counter(), validation=Counter(), post_failure=Counter())
     )
     for (kind, events), stamps in zip(streams, deliveries, strict=True):
-        for (started, finished, _, route), delivered in zip(
+        for (started, finished, slot, route), delivered in zip(
             events, stamps, strict=True
         ):
             for key in (kind, kind + "/" + (route or "failed")):
                 bins = groups[key]
+                if period:
+                    # Use the slot selected at actual dispatch. Never synthesize
+                    # samples for skipped slots or drop a late response at drain.
+                    due = origin + (slot - 1) * period
+                    assert slot > 0 and due <= started < due + period
+                    for name, stamp in (
+                        ("dispatch_delay", started),
+                        ("scheduled_to_finish", finished),
+                    ):
+                        bins.setdefault(name, Counter())[
+                            duration_bin_us(stamp - due)
+                        ] += 1
                 if delivered is None:
                     bins["post_failure"][duration_bin_us(finished - started)] += 1
                 else:
@@ -2430,6 +2442,27 @@ def reader_clocks(streams, deliveries):
         }
         for key, bins in groups.items()
     }
+
+
+def test_paced_latency_keeps_dispatch_delay_and_distinguishes_missed_offers():
+    ms = 1_000_000
+    events = [
+        (s * ms, (s + 150) * ms, slot, "scan")
+        for s, slot in ((10, 1), (160, 2), (310, 4), (460, 5))
+    ]
+    origin, period = 10 * ms, 100 * ms
+    stream = reader_stream(events, origin, 610 * ms, period)
+    assert (stream["scheduled"], stream["issued"], stream["drained"]) == (6, 4, 1)
+    stamps = [[finished for _, finished, _, _ in events]]
+    clocks = reader_clocks([("forced", events)], stamps, origin=origin, period=period)[
+        "forced"
+    ]
+    assert clocks["dispatch_delay"]["p99_ms"] == 50
+    assert clocks["delivery"]["p99_ms"] == 150
+    assert clocks["scheduled_to_finish"]["p99_ms"] == 200
+    assert clocks["scheduled_to_finish"]["samples"] == 4
+    unpaced = reader_clocks([("forced", events)], stamps)["forced"]
+    assert "dispatch_delay" not in unpaced and "scheduled_to_finish" not in unpaced
 
 
 def test_reader_clocks_keep_delayed_validation_in_target_and_drain(monkeypatch):
@@ -3169,6 +3202,8 @@ def comparison_coverage_fixture():
         }
         metrics = dict(
             completed=4,
+            workload="concurrent",
+            writer_window=dict(materialized=2),
             outcomes={"ok": 4},
             reader_streams=[
                 dict(kind="normal", issued=3),
@@ -3243,6 +3278,42 @@ def test_operation_targets_do_not_conflate_pooled_latency_with_client_workload()
     assert workload(metrics)["paced_mix_acquisition"] is False
     metrics["reader_period_ns"] = 0
     assert workload(metrics)["paced_mix_acquisition"] is None
+
+
+def test_comparison_requires_concurrent_materialization_and_complete_controls():
+    runner, runs, order = comparison_coverage_fixture()
+    coverage = runner["comparison_coverage"]
+    missing = runner["missing_comparisons"]
+    del runs[0]["metrics"]["native_phases"]
+    assert missing(coverage(runs, order)) == {}
+    # A materialized response observed only after the writer stops is
+    # useful timing data but cannot qualify the concurrent comparison.
+    candidate = runs[0]["metrics"]
+    candidate["writer_window"]["materialized"] = 0
+    assert missing(coverage(runs, order)) == {"upstream": ["materialized"]}
+    candidate["receipts"][0]["status"] = "committed_pending"
+    assert missing(coverage(runs, order)) == {
+        "upstream": ["confirmed_commit", "materialized"]
+    }
+    candidate["workload"] = "isolated"
+    assert missing(coverage(runs, order)) == {"upstream": ["confirmed_commit"]}
+
+
+def test_comparison_keeps_paced_demand_separate_from_issued_samples():
+    runner, runs, order = comparison_coverage_fixture()
+    cadence = runner["offered_p99_observable"]
+    metrics = runs[0]["metrics"]
+    assert cadence(metrics) is None
+    metrics["reader_period_ns"] = 100_000_000
+    streams = metrics["reader_streams"]
+    streams[0].update(issued=300, scheduled=300)
+    streams[1].update(issued=99, scheduled=100)
+    assert cadence(metrics) is True
+    # Pooling hides an overloaded exact reader behind the three normal ones.
+    streams[1]["issued"] = 98
+    assert cadence(metrics) is False
+    streams[1].update(issued=4, scheduled=6)
+    assert cadence(metrics) is False
 
 
 def test_control_coverage_rejects_missing_failed_and_overlapped_repeats():
@@ -4176,7 +4247,9 @@ def test_hourly_comparison(stateful_api):
         native_phases=native.report(),
         native_phases_by_route={k: v.report() for k, v in by_route.items()},
         admission_by_intent=admission_by_intent(admission_samples, streams),
-        reader_clocks=reader_clocks(reader_events, deliveries),
+        reader_clocks=reader_clocks(
+            reader_events, deliveries, origin=clock[0], period=period
+        ),
         pacing_by_intent=pacing_by_intent(streams),
         reader_period_ns=period,
         data_control_tick_ms=data_control_tick_ms(),
