@@ -913,6 +913,29 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_publication_step.dependOn(&proof_policy_run.step);
     b.step("antfly-metadata-proof-policy-test", "Verify hybrid enrollment, historical proof admission and decoder requirements")
         .dependOn(&proof_policy_run.step);
+    // Exercise the durable receipt and recovery fixtures without linking
+    // production inference and storage owners from the broad metadata suite.
+    const index_proof_mod = b.createModule(.{
+        .root_source_file = metadata_unit_baseline_mods[8].root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, index_proof_mod, true);
+    index_proof_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const index_proof_tests = b.addTest(.{
+        .root_module = index_proof_mod,
+        .filters = &.{
+            "relational index publication authenticated owner ACKs",
+            "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
+            "relational index publication snapshot decoder checks",
+            "relational index publication hybrid proof policy follows",
+        },
+        .test_runner = index_publication_tests.test_runner,
+    });
+    const index_proof_run = b.addRunArtifact(index_proof_tests);
+    index_proof_run.addArg("--require-no-skips");
+    b.step("antfly-index-proof-recovery-test", "Verify index owner, delivery and consumption policy across decoder activation")
+        .dependOn(&index_proof_run.step);
     const index_owner_ack_http_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
         .filters = &.{ "relational index publication ACK", "system catalog read identity" },

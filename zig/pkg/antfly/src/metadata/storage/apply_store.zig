@@ -7171,7 +7171,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             quepaxa.rooted.observation.applied = position.raft;
             quepaxa.rooted.observation.header.?.admitted = position;
             quepaxa.rooted.observation.header.?.updated = position;
-            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            try resignSchemaReceipt(&quepaxa, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null));
 
             var key: [256]u8 = undefined;
@@ -7208,9 +7208,16 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             reporter.group_statuses = &statuses;
             _ = try store.updateListingStoreTxn(&txn, group, current.store_id, reporter);
             quepaxa.proof.authority = .{ .raft = 1 };
-            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            try resignSchemaReceipt(&quepaxa, root, &pq);
+            var missing_counter = quepaxa;
+            missing_counter.schema_validation_mldsa87 = null;
+            try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = missing_counter }, null));
+            missing_counter.proof = try missing_counter.proof.sign(root, try missing_counter.evidenceDigest());
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = missing_counter }, null));
             _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null);
-            const bootstrap = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = position }, proof.identity, proof.reporter_incarnation, quepaxa.proof.authority, proof.root_generation, quepaxa.rooted.completed, root);
+            var bootstrap = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = position }, proof.identity, proof.reporter_incarnation, quepaxa.proof.authority, proof.root_generation, quepaxa.rooted.completed, root);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, bootstrap, null));
+            try bootstrap.countersign(root, &pq);
             try store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, bootstrap, null);
 
             var invalid = quepaxa;
@@ -7218,11 +7225,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
             invalid = quepaxa;
             invalid.rooted.completed.?.quepaxa.?.configuration += 1;
-            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try resignSchemaReceipt(&invalid, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
             invalid = quepaxa;
             invalid.rooted.completed = null;
-            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try resignSchemaReceipt(&invalid, root, &pq);
             try std.testing.expectError(error.InvalidControlReceiptPosition, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
         }
         {
@@ -7875,6 +7882,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var source_only = classical;
         const historical_digest = try source_only.data.digest();
         source_only.closure_mldsa87 = try hybrid_proof.signAlloc(.index_source_closure, a, &pq, source_only.proof, historical_digest, historical_digest);
+        // Both halves can carry valid signatures independently. An accepted
+        // record must nevertheless use one activation policy for all claims.
+        try classical.data.requireTargetPolicy(false);
+        try hybrid.data.requireTargetPolicy(true);
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, target_only.data.requireTargetPolicy(false));
+        try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, source_only.data.requireTargetPolicy(true));
         const wire = try std.json.Stringify.valueAlloc(a, index_delivery.Request{ .signed = hybrid }, .{});
         try std.testing.expectEqual(topology_protocol.index_ack_pq_version, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(wire));
         for ([_]bool{ false, true }) |historical| {
@@ -75413,8 +75426,6 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, proof_prefix) and index_publication.StoredProof.hasQuePaxaPrefix(row.value))
             required_version = @max(required_version, topology_protocol.quepaxa_index_receipt_version);
-        if (std.mem.startsWith(u8, row.key, index_sources) and index_delivery.SourceRecord.hasQuePaxaPrefix(row.value))
-            required_version = @max(required_version, topology_protocol.quepaxa_index_delivery_version);
         if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (isRestoreJobHeader(restore_jobs_prefix, row.key)) {
             const floor = historicalNativeJobVersion(alloc, row.value) catch |err|
@@ -75575,13 +75586,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             _ = try standalone_native_owner.decode(row.value);
             required_version = @max(required_version, topology_protocol.native_owner_binding_version);
         } else if (std.mem.startsWith(u8, row.key, index_sources)) {
-            const retained = try index_delivery.SourceRecord.peek(alloc, row.value);
-            // Legacy retained sources predate the delivery command decoder.
-            // Only a hybrid extension raises their historical proof floor.
-            const delivery_version = @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(retained.signed_bytes);
-            if (ProofPolicy.index_publication.active(delivery_version) or
-                (retained.completion != null and retained.completion.?.consumption_mldsa87 != null))
-                required_version = @max(required_version, ProofPolicy.index_publication.version());
+            const delivery_version = index_delivery.SourceRecord.snapshotDecoderVersion(row.value) catch return error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, delivery_version);
         } else if (std.mem.startsWith(u8, row.key, proof_prefix)) {
             if (std.mem.startsWith(u8, row.value, index_publication.StoredProof.hybrid_magic))
                 required_version = @max(required_version, ProofPolicy.index_publication.version());
