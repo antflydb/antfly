@@ -13448,6 +13448,165 @@ tile codegen twice, `zig build check` with `-Dcuda=true`, and
   family.
 - Unpulled model directories re-read their manifest on every request.
 
+## Whisper on Metal: the planned decoder is the only decoder of F32 checkpoints, 2026-12-26
+
+Same host (wolfspider) and clips; ReleaseFast with `-Dstrip=true`. `w3` is
+the reverted non-plan decoder (the target); `r1` is this section's tree
+with exact-F16 cross K/V slots, which were then put back to F32 (memory,
+below; the step is unchanged). Every transcript below has the same hash in
+every configuration. A session of the final tree against `w3` and PyTorch
+MPS float16 was queued but did not get the host (gates); not measured.
+
+### What changed
+
+- **Half cross cache in the plan.** A planned Metal request declares its
+  cross slabs `.f16` (`PreparedSingleToken.SpecSource.resolve`) and
+  allocates them as one half K/V bank (`CachePair.allocateHalf`). Pieces:
+  `DenseAttentionPrefix.validWithKvDType`; Metal reports a half plane as
+  `.f16` (`Buf.half_storage`; MetalTensor storage stays `.i16`); the
+  physical view accepts a half plane at an offset (the bank's second
+  plane); device-owned coverage and `ownedPayloadInput` size half planes at
+  2 bytes; the encoder rows are projected into an F32 temporary and cast to
+  half in the cross plane (`denseDecoderProjectionInto`); the planned
+  attention route dispatches the half split stage with the plan's partials
+  (`antfly_metal_cross_attention_planned_f16kv`, workspace from
+  `antfly_metal_cross_attention_f16kv_workspace`). The prefix check in
+  `stepPrefix` counted F32 bytes for every plane; it now uses the plane's
+  dtype (a half plane failed it with `PreparedDensePrefixBindingChanged`).
+- **Cross K/V slots stay F32.** Publishing them in the exact-F16 scope (so
+  the plan's projection takes an F16 slot, which it now accepts) raised
+  medium's peak by about 100 MB: an F32 slot reads the checkpoint's mapping,
+  an exact F16 slot is a resident copy. Measured, one run each, medium 5 s /
+  30 s: half cross K/V slots 2,027 / 2,031 MB peak, F32 slots 1,928 / 1,933,
+  `w3` 2,009 / 2,013. They stay F32; the F16 path serves float16
+  checkpoints.
+- **Packed Q/K/V.** The Metal projection region accepts float16 slots for a
+  one-row Q/K/V group (`slotsSupported`), so a planned step writes Q and the
+  K/V cache rows in one dispatch (`executeQkvCacheRow`).
+- **The planned prompt.** With half Q/K/V slots the initial (prompt) phase
+  had no route (`fused_linear ... missing route`: F16 slots report the vendor
+  product, an opaque workspace) and every prompt ran outside the plan.
+  `antfly_metal_dense_linear_direct_rows_ready` now accepts a float16 slot's
+  rows that the native kernels take in a decoder frame (the row GEMV up to
+  16 rows, the half tile from 17). Measured with
+  `ANTFLY_DENSE_SCHEDULE_TRACE=1` / `ANTFLY_GRAPH_PARTITION_REPORT=1`: before,
+  28 initial phases declined in a 4-clip run; after, none.
+- **Planned only.** On Metal a declined planned decoder is the request's
+  error (`optionalColdNativeWhisper`), a request with a program runs every
+  step on it (`decodeBlockCached` refuses otherwise), and a prompt the
+  initial schedule was not prepared for runs one token at a time through the
+  decode schedule. Removed: `ANTFLY_WHISPER_METAL_DISABLE_PIPELINED_PLANNED_STEPS`,
+  Metal's non-plan half cross path (`prepareCrossKvOp`,
+  `tryCrossAttentionF16Kv`, `decoderRuntimeCrossAttentionRowsF16Kv`,
+  `antfly_metal_cross_attention_rows_f16kv`), the Metal-only
+  `projectionQkvCacheRow` service and its non-plan caller. The half-cache
+  tests now run the planned route.
+
+### The step, by kernel
+
+Small, a 30 s request, per-kernel GPU time a decode step (each kernel its
+own encoder, as in the section before; 174 steps), measured:
+
+| Kernel | planned step, `w4` (before) | planned step, `r1` | non-plan step, `w3` |
+|--------|------|------|------|
+| float16 one-row GEMV | 1,034 µs (94.8: Q, K and V separate) | 852 µs (61.0: packed Q/K/V) | 853 µs (61.0) |
+| fc1 with the GELU in its store | (GELU separate, 45 µs) | 207 µs (12.0) | 208 µs (12.0) |
+| cross attention, stage and reduce | 428 µs, F32 slab | 278 µs, half planes | 278 µs, half planes |
+| self-attention, wide stage | 93 µs | 99 µs | 98 µs |
+| add and layer norm | 210 µs | 205 µs | 211 µs |
+| step total (GPU) | 2,690 µs (205.7 encoders) | 2,094 µs (172.0) | 2,123 µs (172.0) |
+
+The planned step now dispatches the same kernels, the same number of
+times, as the non-plan step.
+
+### Plan against non-plan
+
+One session, two rounds, three timed requests after two warm-ups each, ms
+(`r1` here has the F32-equivalent setup except exact-F16 cross K/V slots;
+see above for their memory):
+
+| Size | Clip | Plan, `r1` | Non-plan, `w3` | Plan against non-plan |
+|------|------|------------|----------------|-----------------------|
+| tiny | 5 s | 20.8, 21.2 | 21.8, 22.2 | 4% ahead |
+| | 30 s | 28.4, 29.5 | 30.1, 30.0 | 2 to 6% ahead |
+| | 180 s | 350.8, 352.5 | 366.6, 378.4 | 4 to 7% ahead |
+| | dense | 329.7, 341.5 | 342.4, 355.9 | 4% ahead |
+| base | 5 s | 33.5, 31.8 | 33.7, 34.5 | 1 to 8% ahead |
+| | 30 s | 44.4, 42.3 | 46.6, 46.7 | 5 to 9% ahead |
+| | 180 s | 545.0, 542.4 | 603.7, 564.2 | 4 to 10% ahead |
+| | dense | 557.3, 533.8 | 569.1, 550.1 | 2 to 3% ahead |
+| small | 5 s | 86.1, 86.5 | 88.2, 88.1 | 2% ahead |
+| | 30 s | 212.7, 212.6 | 216.6, 219.6 | 2 to 3% ahead |
+| | 180 s | 1,343.5, 1,349.5 | 1,350.3, 1,377.3 | level to 2% ahead |
+| | dense | 1,148.7, 1,168.5 | 1,169.6, 1,201.5 | 2 to 3% ahead |
+| medium | 5 s | 223.4, 221.5 | 226.4, 226.1 | 1 to 2% ahead |
+| | 30 s | 501.7, 493.2 | 509.8, 511.1 | 2 to 4% ahead |
+| | 180 s | 3,420.7, 3,417.4 | 3,476.4, 3,486.6 | 2% ahead |
+| | dense | 2,697.5, 2,699.6 | 2,682.4, 2,742.7 | 1% behind to 2% ahead |
+
+Before this section (`w6` against `w3`) small was 2 to 14% and medium 4 to
+13% behind. Peaks (MB, `r1` / `w3`): tiny 392 to 413 / 393 to 416, base
+487 to 509 / 487 to 513, small 888 to 922 / 883 to 917, medium 2,027 to
+2,080 / 2,008 to 2,054; small's and medium's excess is the exact-F16 cross
+K/V slots, removed (medium with F32 cross K/V slots: 1,928 to 1,933 against
+2,009 to 2,013).
+
+### float16 checkpoints: large-v3 and large-v3-turbo
+
+Their projections and token table are float16 native dense matrices; the
+held-source witness accepted only F32 host planes and the assigned linear
+key refused native dense weights. With an F32-logical witness for float16
+matrices (`heldHostF16ProjectionPlane`: no backing, consumed only through
+what was prepared from it), F32 copies of their vectors from the dense
+weight cache, a float16 slot as an assigned linear's key, and the F32 token
+table widened once per runtime, turbo's planned decoder prepares and gives
+the non-plan transcripts (5 s `59e3d794`, 30 s `45df3ec9`; Debug, stinkbug).
+It is opt-in (`ANTFLY_METAL_PLANNED_F16_SOURCES=1`): the plan's prompt and
+gathers read an F32 token table (turbo: 265 MB on the device, made from a
+transient host widening), and a Debug run peaked at 3,031 MB against
+`w3`'s 2,077 to 2,084 (release, wolfspider). Making it the default needs a
+planned gather over the half token table the non-plan pipelined step
+already uses (`deviceTokenTable16`).
+
+Quantized checkpoints (Whisper GGUF exports) have no planned decoder: the
+held-source witness refuses quantized storage (`UnsupportedQuantization`),
+and they keep the non-plan decoder.
+
+### Tests
+
+Debug, `-Dstrip=true`, stinkbug (wolfspider was held by gates), on this
+section's tree: `zig build test -Dstrip=true -- --test-filter Whisper
+--test-filter whisper --test-filter transcription --test-filter "planned
+cross attention" --test-filter "wide split attention" --test-filter "half
+key and value" --test-filter "GELU in its store" --test-filter "one-row
+attention splits" --test-filter "preserves source lease" --test-filter
+"native incremental" --test-filter "dense services" --test-filter
+"prepared prefix" --test-filter "planned live prefix" --test-filter
+"assigned packed prefill" --test-filter "projection head" --test-filter
+"dense decoder" --test-filter "split-K workspace"`: the inference binary
+198 selected, 191 passed, 7 skipped; every other binary's selected tests
+passed; the failed step is `finetune-tests` with no matching test. A first
+run failed four tests: three fixtures (an independent or foreign encoder
+session) that prepare no program at all now keep the non-plan decoder
+(only a program that was attempted and declined is an error), and "Whisper
+Small Metal checkpoint runs assigned packed prefill" asserted that float16
+slots leave the prompt unplanned (it now asserts the planned prompt without
+packed regions). Separately, `--test-filter "Metal packed assigned pair and
+QKV" --test-filter "Metal planned" --test-filter "metal one-row attention"
+--test-filter projection`: 297 selected, 240 passed, 57 skipped. `zig build
+check` (Metal and `-Dcuda=true`) passed on the laptop.
+
+### Not done
+
+- float16 checkpoints (large-v3, large-v3-turbo) plan only with
+  `ANTFLY_METAL_PLANNED_F16_SOURCES=1`: a planned gather over the half
+  token table is missing (above).
+- Quantized checkpoints have no planned decoder.
+- The non-plan Whisper decoder code in `whisper.zig` stays: CUDA and Native
+  share it, and the two cases above use it on Metal.
+- The cross projection goes through an F32 temporary a layer (4.6 MB small,
+  6.3 MB medium); a projection that stores half would remove it.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
