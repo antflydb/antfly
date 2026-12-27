@@ -4433,7 +4433,7 @@ pub const CudaCompute = struct {
         fn eligible(p: VisionOutputResidual, self: *CudaCompute, rows: usize, hidden: usize) !bool {
             if (self.capability_profile != .lightonocr3 or !self.lighton.fused_vision_qkv_enabled or
                 self.resident_training_cache or self.lazy_host_store != null or self.lighton.precision != .f32 or
-                self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+                !self.capturesPlannedVision() or
                 !lightOnDevice(self).portableKernels() or
                 !cudaCublasLtEnabled() or self.cublaslt == null or self.cublaslt_bf16_tuning_profile != .off or
                 rows < 256 or rows > 65536 or (hidden != 768 and hidden != 1024)) return false;
@@ -4872,6 +4872,15 @@ pub const CudaCompute = struct {
         errdefer cb.free(output);
         try self.lighton.vision_fused.learnedPositions(&self.ctx, .{ tensorFromCt(output).buffer.ptr, input.buffer.ptr, table.buffer.ptr }, @intCast(grid_x), @intCast(grid_y), @intCast(merge), @intCast(side), @intCast(dim), table.dtype == .bf16);
         return output;
+    }
+
+    /// Whether the fused vision-tower entries may launch now: outside any
+    /// stream capture, or inside a plan segment's capture, which records
+    /// their kernels and library calls like any other entry's (a scratch
+    /// miss there fails the frame, and the plan reruns the segment unframed).
+    pub fn capturesPlannedVision(self: *const CudaCompute) bool {
+        if (self.ctx.debug_graph_capture_active) return false;
+        return !self.debug_cuda_graph_capture_active or self.plan_frame.active;
     }
 
     /// Projectors consume this resolved policy instead of rereading opt-in flags.

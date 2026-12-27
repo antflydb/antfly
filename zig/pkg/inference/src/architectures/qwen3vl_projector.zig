@@ -2932,6 +2932,10 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     options.regions = .hidden;
+    // CUDA's fused encoder-block entries, as the block loop calls them.
+    if (comptime build_options.enable_cuda) {
+        if (cb.kind() == .cuda) options.rewrites = &@import("../ops/cuda/families/qwen35/lightonocr/plan_rewrites.zig").rules;
+    }
     var hasher = std.hash.Wyhash.init(0x71776e76);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows }));
     const Forward = struct {
