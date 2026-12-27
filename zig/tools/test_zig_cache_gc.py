@@ -203,6 +203,67 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.old.exists())
         return consumer, link
 
+    def test_pending_consumer_keeps_graph_inputs_until_parent_releases_it(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, link = self.register_consumer()
+            parent = "2" * 32
+            gc.collect("zig", self.cache, {parent: {NEW: [consumer.name]}})
+            gc.collect("zig", self.cache, {OTHER: {NEW: []}})
+            self.assertTrue(consumer.exists())
+            self.assertTrue(self.old.exists())
+            # An unrelated collection must recover the graph edge from disk.
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            gc.collect("zig", self.cache, {parent: {NEW: []}})
+            self.assertFalse(consumer.exists())
+            self.assertFalse(link.exists())
+            self.assertFalse(self.old.exists())
+            self.assertTrue(self.new.exists())
+            self.assertFalse(gc.read_index(self.cache / gc.INDEX)[2])
+
+    def test_retirement_orders_mixed_dependencies_and_keeps_cycles(self):
+        # A graph edge followed by a manifest edge, in reverse digest order.
+        pending = {NEW: [OLD], OLD: [], "1" * 32: []}
+        entries = {KEY: gc.Entry([], OLD, ["1" * 32], True)}
+        self.assertEqual(
+            gc.retirement_order(set(pending), pending, entries), [NEW, OLD, "1" * 32]
+        )
+        self.assertEqual(gc.retirement_order({OLD, "1" * 32}, pending, entries), [])
+        pending[OLD] = [NEW]
+        self.assertEqual(gc.retirement_order(set(pending), pending, entries), [])
+
+    def test_legacy_pending_list_is_readable(self):
+        import json
+
+        index = self.cache / gc.INDEX
+        data = json.loads(index.read_text())
+        data["pending"] = [OLD]
+        index.write_text(json.dumps(data))
+        self.assertEqual(gc.read_index(index)[2], {OLD: []})
+
+    def test_failed_journals_merge_inputs_until_successful_rebuild(self):
+        with mock.patch.object(gc, "idle", return_value=True):
+            consumer, _ = self.register_consumer()
+
+            def failed():
+                record = Path(os.environ[gc.JOURNAL]) / "0"
+                record.write_bytes(
+                    b"\0".join(
+                        [OTHER.encode(), os.fsencode(consumer), os.fsencode(dep), b""]
+                    )
+                )
+                return 1
+
+            for dep in (self.new, self.cache / "o" / ("3" * 32)):
+                self.assertEqual(gc.run("zig", failed, cache=self.cache), 1)
+            gc.collect("zig", self.cache, self.current)
+            self.assertTrue(self.old.exists())
+            _, targets, _ = gc.read_index(self.cache / gc.INDEX)
+            self.assertEqual(set(targets[OTHER][consumer.name]), {OLD, NEW, dep.name})
+            gc.collect("zig", self.cache, {OTHER: {consumer.name: [NEW]}})
+            self.assertFalse(self.old.exists())
+            self.assertTrue(consumer.exists())
+
     def test_missing_consumer_releases_library_after_manifest_disappears(self):
         with mock.patch.object(gc, "idle", return_value=True):
             consumer, link = self.register_consumer()

@@ -42,7 +42,12 @@ OBSERVED = f"antfly-observed-{PROFILE_VERSION}-"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
 JOURNAL = "ANTFLY_ZIG_BUILD_JOURNAL"
 # Target -> output directory digest -> direct compiler input digests.
-Targets = dict[str, dict[str, list[str]]]
+Outputs = dict[str, list[str]]
+Targets = dict[str, Outputs]
+
+
+def merge_inputs(outputs: Outputs, digest: str, inputs: list[str]) -> None:
+    outputs[digest] = sorted(set(outputs.get(digest, [])) | set(inputs))
 
 
 class Entry(NamedTuple):
@@ -142,8 +147,7 @@ def read_records(cache: Path, journal: Path) -> Targets:
             raise ValueError("compiler output outside local object cache")
         digest, *deps = [path.name for path in paths]
         validate(key, digest, *deps)
-        versions = targets.setdefault(key, {})
-        versions[digest] = sorted(set(versions.get(digest, [])) | set(deps))
+        merge_inputs(targets.setdefault(key, {}), digest, deps)
     return targets
 
 
@@ -155,14 +159,19 @@ def validated_targets(targets: Targets) -> Targets:
     return targets
 
 
-def read_index(index: Path) -> tuple[dict[str, Entry], Targets, set[str]]:
+def read_index(index: Path) -> tuple[dict[str, Entry], Targets, Outputs]:
     if not index.exists():
-        return {}, {}, set()
+        return {}, {}, {}
     data = json.loads(index.read_text())
     entries = {key: Entry(*value) for key, value in data["entries"].items()}
     targets = validated_targets(data["targets"])
-    pending = set(data["pending"])
-    validate(*pending)
+    pending = data["pending"]
+    # Earlier v9 indexes stored only digests. Preserve those nominations and
+    # continue checking manifests for any dependencies the graph didn't save.
+    if isinstance(pending, list):
+        pending = {digest: [] for digest in pending}
+    for output, inputs in pending.items():
+        validate(output, *inputs)
     for key, entry in entries.items():
         validate(key, entry.output, *entry.inputs)
         if not isinstance(entry.tracked, bool):
@@ -189,6 +198,32 @@ def confirmed_missing(path: Path) -> bool:
     return False
 
 
+def retirement_order(
+    candidates: set[str], pending: Outputs, entries: dict[str, Entry]
+) -> list[str]:
+    """Retire consumers before their inputs, leaving shared inputs and cycles alone."""
+    if not candidates:
+        return []
+    dependencies = {output: set(inputs) for output, inputs in pending.items()}
+    for entry in entries.values():
+        if entry.inputs:
+            dependencies.setdefault(entry.output, set()).update(entry.inputs)
+
+    # Count retained consumers too. A candidate releases its
+    # inputs only after it has a place ahead of them in the removal order.
+    consumers = Counter(d for deps in dependencies.values() for d in deps)
+    ready = sorted(candidates - consumers.keys(), reverse=True)
+    order = []
+    while ready:
+        output = ready.pop()
+        order.append(output)
+        for dep in dependencies[output]:
+            consumers[dep] -= 1
+            if dep in candidates and not consumers[dep]:
+                ready.append(dep)
+    return order
+
+
 def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
@@ -211,7 +246,11 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             json.loads(journal.read_text())
         ).items():
             observed.update(versions)
-            targets.setdefault(target, {}).update(versions)
+            # Journals have no ordering. Only a successful build of this
+            # target below can authoritatively replace its input list.
+            history = targets.setdefault(target, {})
+            for digest, inputs in versions.items():
+                merge_inputs(history, digest, inputs)
 
     entries = {k: previous[k] for k in stamps.keys() & previous.keys()}
     for key, output in discover(zig, cache, changed).items():
@@ -229,7 +268,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     for target, versions in current.items():
         if not versions or not all(compiler_files(objects / d) for d in versions):
             continue
-        pending.update(targets.get(target, {}).keys() - versions.keys())
+        for digest, inputs in targets.get(target, {}).items():
+            if digest not in versions:
+                merge_inputs(pending, digest, inputs)
         targets[target] = versions
 
     # Partial cache cleanup can remove a consumer without rebuilding it.
@@ -238,7 +279,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     protected.update(d for versions in current.values() for d in versions)
     for entry in entries.values():
         protected.update(entry.inputs)
-    known = pending.copy()
+    known = set(pending)
+    for inputs in pending.values():
+        protected.update(inputs)
     for versions in targets.values():
         known.update(versions)
         for inputs in versions.values():
@@ -250,7 +293,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
                 del versions[digest]
             if not versions:
                 del targets[target]
-        pending.difference_update(missing)
+        for digest in missing:
+            pending.pop(digest, None)
 
     # Only the graph may nominate an output. Manifests are a veto for other
     # consumers, including uninstrumented steps and builds outside the wrapper.
@@ -263,16 +307,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         for output, inputs in versions.items():
             roots.add(output)
             roots.update(inputs)
-    candidates = {d for d in pending - roots if compiler_files(objects / d)}
-    # A retained consumer keeps its entire input chain. Iterate until stable
-    # so an executable and its obsolete libraries can retire in one sweep.
-    while candidates:
-        before = len(candidates)
-        for entry in entries.values():
-            if entry.output not in candidates:
-                candidates.difference_update(entry.inputs)
-        if len(candidates) == before:
-            break
+    candidates = {d for d in pending.keys() - roots if compiler_files(objects / d)}
+    order = retirement_order(candidates, pending, entries)
+    candidates = set(order)
     if candidates:
         if not idle(cache.parent) or (
             cache.parent != Path.cwd() and not idle(Path.cwd())
@@ -283,8 +320,11 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     # Recheck after the activity probe in case a consumer was restored.
     if any(not confirmed_missing(objects / d) for d in missing):
         return
+    # If a pending consumer is no longer removable, its inputs must stay too.
+    if any(not compiler_files(objects / d) for d in candidates):
+        return
     if preview:
-        for digest in sorted(candidates):
+        for digest in order:
             print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
         return
     # Invalidate stale link manifests before removing binaries, including
@@ -292,13 +332,14 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     for key in [k for k, entry in entries.items() if entry.output in candidates]:
         (cache / "h" / key).unlink()
         del entries[key]
-    for digest in sorted(candidates):
+    for digest in order:
         path = objects / digest
-        if compiler_files(path):
-            shutil.rmtree(path)
-            print(f"Zig cache: retired {path}", file=sys.stderr)
-    pending.difference_update(candidates)
-    data = {"entries": entries, "targets": targets, "pending": sorted(pending)}
+        if not compiler_files(path):
+            return
+        shutil.rmtree(path)
+        print(f"Zig cache: retired {path}", file=sys.stderr)
+        del pending[digest]
+    data = {"entries": entries, "targets": targets, "pending": pending}
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         staged = Path(tmp) / INDEX
         staged.write_text(json.dumps(data))

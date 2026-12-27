@@ -41,7 +41,14 @@ The graph skips ambiguous profiles and steps that don't emit binaries.
 Each tracked step records its output directory and compiler inputs, including
 on cache hits. If a library compiles before a later step fails, its record
 survives in the local cache.
-Cleanup waits for a successful build of the same target.
+Failed and overlapping builds contribute their observed inputs. Only a
+successful build of the same target can replace that input list. A
+superseded output keeps its dependencies while another consumer still
+needs it, even when the dependencies appear only in the build graph.
+Cleanup removes consumers before their inputs and skips dependency cycles.
+Existing v9 indexes remain readable. For outputs already pending in an
+older index, only dependencies still recorded in manifests or rediscovered
+by later builds are available.
 
 The wrapper holds a shared lock while Zig runs. After a successful exit it
 needs exclusive access to merge the records and retire superseded outputs.
