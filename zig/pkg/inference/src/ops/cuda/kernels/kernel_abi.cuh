@@ -581,18 +581,6 @@ unsigned int log_softmax
     unsigned int concat_order, \
     unsigned int weight_dtype
 
-#define ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS \
-    unsigned int* dst, \
-    const float* assistant_hidden, \
-    const float* logits, \
-    const void* centroid_weight, \
-    const float* token_ordering, \
-    unsigned int hidden_size, \
-    unsigned int vocab_size, \
-    unsigned int num_centroids, \
-    unsigned int top_k, \
-    unsigned int use_inverse_ordering, \
-    unsigned int centroid_weight_dtype
 
 #define ANTFLY_CUDA_LINEAR_PAIR_BIAS_F32_TILE4_R2_PARAMS \
     float* dst_a, \

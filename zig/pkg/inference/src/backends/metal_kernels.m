@@ -1335,8 +1335,6 @@ typedef struct antfly_metal_planned_encoder_range {
     antfly_metal_planned_range_type type;
 } antfly_metal_planned_encoder_range;
 
-#include "metal_mtp_head.h"
-
 typedef enum antfly_metal_frame_env_key {
     ANTFLY_METAL_FRAME_DISABLE_F16_ENCODER_MPP,
     ANTFLY_METAL_FRAME_DISABLE_F32_ENCODER_MPP,
@@ -1945,7 +1943,11 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> indexed_row_rms_bf16_pipelines[2];
     id<MTLComputePipelineState> block_decoder_bf16_pipelines[8];
     id<MTLComputePipelineState> gated_residual_bf16_pipelines[4];
-    AntflyMetalMtpHeadWorkspace *mtp_head_workspace;
+    // Cluster-screened argmax (`lib/tile` `cluster_screened_argmax`): its
+    // pipelines, made on first use, and its stage buffers, grown on demand.
+    id<MTLComputePipelineState> cluster_screen_pipelines[4];
+    id<MTLBuffer> cluster_screen_buffers[5];
+    size_t cluster_screen_capacity[5];
     id<MTLDevice> device;
     // Opt-in dense embedding workspace guard. Counts fresh allocations until
     // the request drains; reused buffers are already covered by retained leases.
@@ -20711,6 +20713,97 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_route_reduce_value(route_output, weights, ids, p.has_scale != 0u ? expert_scale : nullptr, output, p.rows, p.top_k, p.dim, index);\n"
            "}\n"
            // tile-codegen:end routing.route_select family
+           // tile-codegen:begin selection.cluster_screened_argmax family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct antfly_cluster_screen_params { uint hidden, vocab, clusters, top_k, weight_type, centroid_type, partials; };\n"
+           "inline float antfly_cluster_screen_weight(device const unsigned char *w, uint row, uint col, uint hidden, uint type) {\n"
+           "    if (type == 4u) {\n"
+           "        device const unsigned char *b = w + (ulong)row * (hidden / 32u) * 34u + (ulong)(col / 32u) * 34u;\n"
+           "        return float(as_type<half>(*(device const ushort *)b)) * float(((device const signed char *)(b + 2))[col % 32u]);\n"
+           "    }\n"
+           "    const ulong i = (ulong)row * hidden + col;\n"
+           "    if (type == 1u) return as_type<float>(uint(((device const ushort *)w)[i]) << 16);\n"
+           "    if (type == 3u) return float(((device const half *)w)[i]);\n"
+           "    return ((device const float *)w)[i];\n"
+           "}\n"
+           "// Lane-strided FMA dot of `x` with row `row`, summed by an xor butterfly.\n"
+           "inline float antfly_cluster_screen_dot(device const float *x, device const unsigned char *w, uint row, uint hidden, uint type, uint lane) {\n"
+           "    float sum = 0.0f;\n"
+           "    for (uint c = lane; c < hidden; c += 32u) sum = fma(x[c], antfly_cluster_screen_weight(w, row, c, hidden, type), sum);\n"
+           "    for (uint off = 16u; off > 0u; off >>= 1u) sum += simd_shuffle_xor(sum, off);\n"
+           "    return sum;\n"
+           "}\n"
+           "inline bool antfly_cluster_screen_better(float score, uint index, float best, uint best_index) {\n"
+           "    return score > best || (score == best && index < best_index);\n"
+           "}\n"
+           "inline void antfly_cluster_screen_scores_row(device const float *x, device const unsigned char *w, device float *scores, uint hidden, uint rows, uint type, uint row, uint lane) {\n"
+           "    if (row >= rows) return;\n"
+           "    const float sum = antfly_cluster_screen_dot(x, w, row, hidden, type, lane);\n"
+           "    if (lane == 0u) scores[row] = sum;\n"
+           "}\n"
+           "inline void antfly_cluster_screen_select_row(device const float *scores, device uint *ids, uint clusters, uint top_k, uint row, uint lane) {\n"
+           "    if (row >= clusters) return;\n"
+           "    float own = scores[row]; if (isnan(own)) own = (-INFINITY);\n"
+           "    uint rank = 0u;\n"
+           "    for (uint c = lane; c < clusters; c += 32u) {\n"
+           "        float other = scores[c]; if (isnan(other)) other = (-INFINITY);\n"
+           "        rank += (other > own || (other == own && c < row)) ? 1u : 0u;\n"
+           "    }\n"
+           "    for (uint off = 16u; off > 0u; off >>= 1u) rank += simd_shuffle_xor(rank, off);\n"
+           "    if (lane == 0u && rank < top_k) ids[rank] = row;\n"
+           "}\n"
+           "inline void antfly_cluster_screen_candidates_group(device const float *x, device const unsigned char *w, device const float *ordering, device const uint *ids,\n"
+           "        device float *partial_scores, device uint *partial_tokens, device uint *partial_candidates,\n"
+           "        threadgroup float *group_score, threadgroup uint *group_token, threadgroup uint *group_candidate,\n"
+           "        uint hidden, uint vocab, uint clusters, uint top_k, uint type, uint group, uint sg, uint lane) {\n"
+           "    const uint size = vocab / clusters;\n"
+           "    const uint candidate = group * 8u + sg;\n"
+           "    float score = (-INFINITY); uint token = 0u;\n"
+           "    if (candidate < top_k * size) {\n"
+           "        const float mapped = ordering[ids[candidate / size] * size + candidate % size];\n"
+           "        const bool valid = isfinite(mapped) && mapped >= 0.0f && mapped < float(vocab) && floor(mapped) == mapped;\n"
+           "        if (valid) { token = (uint)mapped; score = antfly_cluster_screen_dot(x, w, token, hidden, type, lane); }\n"
+           "    }\n"
+           "    if (lane == 0u) { group_score[sg] = score; group_token[sg] = token; group_candidate[sg] = candidate; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (sg == 0u && lane == 0u) {\n"
+           "        float best = group_score[0]; uint best_token = group_token[0], best_candidate = group_candidate[0];\n"
+           "        for (uint i = 1u; i < 8u; ++i) {\n"
+           "            if (antfly_cluster_screen_better(group_score[i], group_candidate[i], best, best_candidate)) { best = group_score[i]; best_token = group_token[i]; best_candidate = group_candidate[i]; }\n"
+           "        }\n"
+           "        partial_scores[group] = best; partial_tokens[group] = best_token; partial_candidates[group] = best_candidate;\n"
+           "    }\n"
+           "}\n"
+           "inline void antfly_cluster_screen_final_group(device const float *partial_scores, device const uint *partial_tokens, device const uint *partial_candidates, device uint *token_out,\n"
+           "        threadgroup float *best_score, threadgroup uint *best_token, threadgroup uint *best_candidate, uint partials, uint tid) {\n"
+           "    float best = (-INFINITY); uint token = 0u, candidate = 0xffffffffu;\n"
+           "    for (uint i = tid; i < partials; i += 256u) {\n"
+           "        if (antfly_cluster_screen_better(partial_scores[i], partial_candidates[i], best, candidate)) { best = partial_scores[i]; token = partial_tokens[i]; candidate = partial_candidates[i]; }\n"
+           "    }\n"
+           "    best_score[tid] = best; best_token[tid] = token; best_candidate[tid] = candidate;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint stride = 128u; stride > 0u; stride >>= 1u) {\n"
+           "        if (tid < stride && antfly_cluster_screen_better(best_score[tid + stride], best_candidate[tid + stride], best_score[tid], best_candidate[tid])) {\n"
+           "            best_score[tid] = best_score[tid + stride]; best_token[tid] = best_token[tid + stride]; best_candidate[tid] = best_candidate[tid + stride];\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    if (tid == 0u) token_out[0] = best_score[0] > (-INFINITY) ? best_token[0] : 0u;\n"
+           "}\n"
+           "kernel void antfly_cluster_screen_scores(device const float *x [[buffer(0)]], device const unsigned char *w [[buffer(1)]], device float *scores [[buffer(2)]], constant antfly_cluster_screen_params &p [[buffer(3)]], uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    antfly_cluster_screen_scores_row(x, w, scores, p.hidden, p.clusters, p.centroid_type, group * 8u + uint(sg), uint(lane));\n"
+           "}\n"
+           "kernel void antfly_cluster_screen_select(device const float *scores [[buffer(0)]], device uint *ids [[buffer(1)]], constant antfly_cluster_screen_params &p [[buffer(2)]], uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    antfly_cluster_screen_select_row(scores, ids, p.clusters, p.top_k, group * 8u + uint(sg), uint(lane));\n"
+           "}\n"
+           "kernel void antfly_cluster_screen_candidates(device const float *x [[buffer(0)]], device const unsigned char *w [[buffer(1)]], device const float *ordering [[buffer(2)]], device const uint *ids [[buffer(3)]], device float *partial_scores [[buffer(4)]], device uint *partial_tokens [[buffer(5)]], device uint *partial_candidates [[buffer(6)]], constant antfly_cluster_screen_params &p [[buffer(7)]], uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    threadgroup float group_score[8]; threadgroup uint group_token[8]; threadgroup uint group_candidate[8];\n"
+           "    antfly_cluster_screen_candidates_group(x, w, ordering, ids, partial_scores, partial_tokens, partial_candidates, group_score, group_token, group_candidate, p.hidden, p.vocab, p.clusters, p.top_k, p.weight_type, group, uint(sg), uint(lane));\n"
+           "}\n"
+           "kernel void antfly_cluster_screen_final(device const float *partial_scores [[buffer(0)]], device const uint *partial_tokens [[buffer(1)]], device const uint *partial_candidates [[buffer(2)]], device uint *token_out [[buffer(3)]], constant antfly_cluster_screen_params &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    threadgroup float best_score[256]; threadgroup uint best_token[256]; threadgroup uint best_candidate[256];\n"
+           "    antfly_cluster_screen_final_group(partial_scores, partial_tokens, partial_candidates, token_out, best_score, best_token, best_candidate, p.partials, tid);\n"
+           "}\n"
+           // tile-codegen:end selection.cluster_screened_argmax family
            "// q6_k mmv with TWO input rows sharing one weight stream (the MTP verify\n"
            "// lm_head tail: rows=2-3 x vocab-sized out_dim, where per-row mmv re-reads\n"
            "// the ~550MB head once per row and the generic small-batch kernel collapses).\n"
@@ -31774,7 +31867,6 @@ typedef enum {
     antfly_metal_fixed_library_mpp_bf16_gate,
     antfly_metal_fixed_library_glide_row_flash,
     antfly_metal_fixed_library_relative_attention_training,
-    antfly_metal_fixed_library_mtp_head,
     antfly_metal_fixed_library_count,
 } antfly_metal_fixed_library;
 
@@ -31786,7 +31878,6 @@ static const char *const antfly_metal_fixed_library_names[antfly_metal_fixed_lib
     "mpp_bf16_gate",
     "glide_row_flash",
     "relative_attention_training",
-    "mtp_head",
 };
 
 // Defined after every source owner, at the end of this file.
@@ -31799,8 +31890,7 @@ static NSUInteger antfly_metal_fixed_language(antfly_metal_fixed_library library
     switch (library) {
     case antfly_metal_fixed_library_gated_delta: return MTLLanguageVersion3_1;
     case antfly_metal_fixed_library_glide_row_flash:
-    case antfly_metal_fixed_library_relative_attention_training:
-    case antfly_metal_fixed_library_mtp_head: return MTLLanguageVersion3_2;
+    case antfly_metal_fixed_library_relative_attention_training: return MTLLanguageVersion3_2;
     default: return antfly_metal_language_4_0;
     }
 }
@@ -32129,15 +32219,6 @@ static void antfly_metal_decode_runtime_clear_quant_linear_descriptor(antfly_met
 int antfly_metal_decode_runtime_clear_linear_slot(antfly_metal_decode_runtime *runtime, size_t slot) {
     if (runtime == NULL) return -1;
     if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -2;
-    // A cached ICB must not retain evicted/released prepared weights after
-    // their slot is cleared. Mapped aliases may share the same Metal buffer.
-    AntflyMetalMtpHeadWorkspace *mtp_head = runtime->mtp_head_workspace;
-    if (mtp_head != nil && (
-        runtime->linear_weight_buffers[slot] == mtp_head->lm_weight ||
-        runtime->linear_weight_buffers[slot] == mtp_head->centroid_weight ||
-        runtime->quant_linear_weight_buffers[slot] == mtp_head->lm_weight ||
-        runtime->quant_linear_weight_buffers[slot] == mtp_head->centroid_weight))
-        runtime->mtp_head_workspace = nil;
 
 
     antfly_metal_ocr_residency_track(runtime,slot,nil);
@@ -44902,7 +44983,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->active_frame_host_staging_offset = 0;
     runtime->token_capacity = 0;
     runtime->whisper_stats_partials_capacity = 0;
-    runtime->mtp_head_workspace = nil;
+    for (size_t index = 0; index < 5; ++index) { runtime->cluster_screen_buffers[index] = nil; runtime->cluster_screen_capacity[index] = 0; }
     for (size_t index = 0; index < 5; ++index) runtime->routed_epilogue_pipelines[index] = nil;
     runtime->routed_group_build_pipeline = nil;
     for (size_t layout = 0; layout < 4; ++layout)
@@ -89962,8 +90043,205 @@ int antfly_metal_decode_runtime_seed_paged_suffix_on_frame(
     return rc != 0 ? rc : end_rc;
 }
 
-// Packed SIMD cluster ranking; empty borrowed frames are preserved.
-#include "metal_mtp_head_impl.h"
+// Cluster-screened vocabulary argmax (`lib/tile` `cluster_screened_argmax`):
+// the token of the best row of `vocab_slot` over the `top_k` clusters whose
+// `centroid_slot` rows score highest against `input`, written to `out` as
+// one u32 without a host wait. Joins the open planned encoder when there is
+// one; otherwise it encodes into the runtime's frame or its own command.
+static int antfly_metal_cluster_screen_weight(antfly_metal_decode_runtime *runtime, size_t slot, size_t hidden, size_t rows, id<MTLBuffer> *buffer, NSUInteger *offset, uint32_t *type, size_t *bytes) {
+    if (slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -2;
+    *offset = 0;
+    if (runtime->quant_linear_slot_prepared[slot]) {
+        if (runtime->quant_linear_formats[slot] != ANTFLY_METAL_QUANT_FORMAT_Q8_0 || hidden % 32 ||
+            runtime->quant_linear_in_dims[slot] != hidden || runtime->quant_linear_out_dims[slot] != rows ||
+            runtime->quant_linear_row_stride_bytes[slot] != (hidden / 32) * 34) return -4;
+        *buffer = runtime->quant_linear_weight_buffers[slot]; *offset = runtime->quant_linear_weight_offsets[slot]; *type = 4;
+        *bytes = rows * (hidden / 32) * 34;
+    } else {
+        if (!runtime->linear_slot_prepared[slot] || runtime->linear_in_dims[slot] != hidden || runtime->linear_out_dims[slot] != rows) return -4;
+        *buffer = runtime->linear_weight_buffers[slot]; *type = runtime->linear_weight_dtypes[slot];
+        if (*type == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32_MPS) *type = 0;
+        if (*type != 0 && *type != 1 && *type != 3) return -4;
+        *bytes = rows * hidden * (*type == 0 ? 4 : 2);
+    }
+    if (*buffer == nil || *offset > (*buffer).length || *bytes > (*buffer).length - *offset) return -5;
+    return 0;
+}
+
+static id<MTLBuffer> antfly_metal_cluster_screen_buffer(antfly_metal_decode_runtime *runtime, unsigned index, size_t bytes) {
+    if (runtime->cluster_screen_buffers[index] == nil || runtime->cluster_screen_capacity[index] < bytes) {
+        runtime->cluster_screen_buffers[index] = [runtime->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        runtime->cluster_screen_capacity[index] = runtime->cluster_screen_buffers[index] != nil ? bytes : 0;
+    }
+    return runtime->cluster_screen_buffers[index];
+}
+
+typedef struct { uint32_t hidden, vocab, clusters, top_k, weight_type, centroid_type, partials; } antfly_metal_cluster_screen_params;
+
+int antfly_metal_decode_runtime_cluster_screen_argmax_into(
+    antfly_metal_decode_runtime *runtime, size_t vocab_slot, size_t centroid_slot,
+    void *input_handle, size_t input_offset, void *ordering_handle, size_t ordering_offset,
+    size_t hidden, size_t vocab, size_t clusters, size_t top_k, void *out_handle, size_t out_offset
+) {
+    if (runtime == NULL || input_handle == NULL || ordering_handle == NULL || out_handle == NULL) return -1;
+    if (!hidden || hidden > 16384 || !vocab || vocab > UINT32_MAX / 2 || !clusters || clusters > 65536 || hidden > UINT32_MAX / vocab ||
+        !top_k || top_k > clusters || vocab % clusters || top_k * (vocab / clusters) > (1u << 24)) return -2;
+    NSString *names[4] = {@"antfly_cluster_screen_scores", @"antfly_cluster_screen_select", @"antfly_cluster_screen_candidates", @"antfly_cluster_screen_final"};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (antfly_metal_routing_pipeline(runtime, &runtime->cluster_screen_pipelines[i], names[i]) == nil ||
+            runtime->cluster_screen_pipelines[i].threadExecutionWidth != 32u || runtime->cluster_screen_pipelines[i].maxTotalThreadsPerThreadgroup < 256u) return -3;
+    }
+    id<MTLBuffer> vocab_weight = nil, centroid_weight = nil;
+    NSUInteger vocab_weight_offset = 0, centroid_weight_offset = 0;
+    uint32_t vocab_type = 0, centroid_type = 0;
+    size_t vocab_bytes = 0, centroid_bytes = 0;
+    int rc = antfly_metal_cluster_screen_weight(runtime, vocab_slot, hidden, vocab, &vocab_weight, &vocab_weight_offset, &vocab_type, &vocab_bytes);
+    if (rc != 0) return rc;
+    rc = antfly_metal_cluster_screen_weight(runtime, centroid_slot, hidden, clusters, &centroid_weight, &centroid_weight_offset, &centroid_type, &centroid_bytes);
+    if (rc != 0) return rc;
+    @autoreleasepool {
+        id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle, ordering = (__bridge id<MTLBuffer>)ordering_handle, out = (__bridge id<MTLBuffer>)out_handle;
+        if (input_offset > input.length || hidden * 4 > input.length - input_offset ||
+            ordering_offset > ordering.length || vocab * 4 > ordering.length - ordering_offset ||
+            out_offset > out.length || 4 > out.length - out_offset) return -5;
+        const size_t size = vocab / clusters, candidates = top_k * size, partials = (candidates + 7) / 8;
+        id<MTLBuffer> scores = antfly_metal_cluster_screen_buffer(runtime, 0, clusters * 4);
+        id<MTLBuffer> ids = antfly_metal_cluster_screen_buffer(runtime, 1, top_k * 4);
+        id<MTLBuffer> partial_scores = antfly_metal_cluster_screen_buffer(runtime, 2, partials * 4);
+        id<MTLBuffer> partial_tokens = antfly_metal_cluster_screen_buffer(runtime, 3, partials * 4);
+        id<MTLBuffer> partial_candidates = antfly_metal_cluster_screen_buffer(runtime, 4, partials * 4);
+        if (scores == nil || ids == nil || partial_scores == nil || partial_tokens == nil || partial_candidates == nil) return -7;
+        bool frame_owned = true;
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        const BOOL planned = encoder != nil;
+        id<MTLCommandBuffer> command = nil;
+        if (!planned) {
+            command = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+            if (command == nil) return -8;
+            encoder = antfly_metal_tracked_compute_command_encoder(command);
+            if (encoder == nil) return -8;
+        }
+        const antfly_metal_cluster_screen_params params = {
+            (uint32_t)hidden, (uint32_t)vocab, (uint32_t)clusters, (uint32_t)top_k, vocab_type, centroid_type, (uint32_t)partials,
+        };
+        // One stage at a time: its reads and writes, then its dispatch.
+        struct { id<MTLBuffer> buffer; NSUInteger offset; size_t bytes; antfly_metal_planned_range_type type; } stages[4][8] = {
+            {{input, input_offset, hidden * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {centroid_weight, centroid_weight_offset, centroid_bytes, ANTFLY_METAL_PLANNED_RANGE_READ}, {scores, 0, clusters * 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}},
+            {{scores, 0, clusters * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {ids, 0, top_k * 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}},
+            {{input, input_offset, hidden * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {vocab_weight, vocab_weight_offset, vocab_bytes, ANTFLY_METAL_PLANNED_RANGE_READ}, {ordering, ordering_offset, vocab * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {ids, 0, top_k * 4, ANTFLY_METAL_PLANNED_RANGE_READ},
+             {partial_scores, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}, {partial_tokens, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}, {partial_candidates, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}},
+            {{partial_scores, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {partial_tokens, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {partial_candidates, 0, partials * 4, ANTFLY_METAL_PLANNED_RANGE_READ}, {out, out_offset, 4, ANTFLY_METAL_PLANNED_RANGE_WRITE}},
+        };
+        const unsigned counts[4] = {3, 2, 7, 4};
+        const NSUInteger grids[4] = {(clusters + 7) / 8, (clusters + 7) / 8, partials, 1};
+        for (unsigned stage = 0; stage < 4; ++stage) {
+            if (planned) {
+                antfly_metal_planned_encoder_range accesses[8];
+                for (unsigned i = 0; i < counts[stage]; ++i)
+                    if (antfly_metal_planned_range_make(stages[stage][i].buffer, stages[stage][i].offset, stages[stage][i].bytes, stages[stage][i].type, &accesses[i], -9) != 0) return -9;
+                if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, counts[stage], -9) != 0) return -9;
+            } else if (stage != 0) {
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            antfly_metal_set_compute_pipeline(encoder, runtime->cluster_screen_pipelines[stage]);
+            for (unsigned i = 0; i < counts[stage]; ++i) [encoder setBuffer:stages[stage][i].buffer offset:stages[stage][i].offset atIndex:i];
+            [encoder setBytes:&params length:sizeof(params) atIndex:counts[stage]];
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(grids[stage], 1, 1), MTLSizeMake(256, 1, 1));
+        }
+        if (planned) return 0;
+        [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(command, frame_owned, -10);
+    }
+}
+
+// Exact integer scores isolate clustering, order and bindings from rounding.
+// Fresh runtime only; never called on a serving runtime.
+int antfly_metal_decode_runtime_cluster_screen_test(antfly_metal_decode_runtime *r) {
+    if (!r) return -1;
+    @autoreleasepool {
+        float x[68] = {0}, lm[32 * 64] = {0}, cent[4 * 64] = {0}, ordering[36] = {0};
+        for (unsigned i = 0; i < 32; ++i) { ordering[i + 4] = 31 - i; lm[i * 64] = i + 1; }
+        for (unsigned i = 0; i < 4; ++i) cent[i * 64] = i + 1;
+        x[4] = 1;
+        id<MTLBuffer> input = [r->device newBufferWithBytes:x length:sizeof(x) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> order = [r->device newBufferWithBytes:ordering length:sizeof(ordering) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [r->device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        if (!input || !order || !out) return -2;
+        for (unsigned type = 0; type < 4; ++type) {
+            uint16_t packed[32 * 64] = {0}; unsigned char quant[32 * 2 * 34] = {0};
+            for (unsigned i = 0; i < 32; ++i) {
+                float value = i + 1; uint32_t bits; memcpy(&bits, &value, sizeof(bits));
+                packed[i * 64] = type == 1 ? (uint16_t)(bits >> 16) : 0;
+                if (type == 2) { __fp16 half = value; memcpy(&packed[i * 64], &half, 2); }
+                for (unsigned b = 0; b < 2; ++b) { uint16_t scale = 0x3c00; memcpy(quant + i * 68 + b * 34, &scale, 2); }
+                quant[i * 68 + 2] = (unsigned char)(i + 1);
+            }
+            r->quant_linear_slot_prepared[0] = type == 3;
+            r->linear_slot_prepared[0] = type != 3; r->linear_in_dims[0] = 64; r->linear_out_dims[0] = 32;
+            r->linear_weight_dtypes[0] = type == 2 ? 3 : type;
+            r->linear_weight_buffers[0] = [r->device newBufferWithBytes:type == 0 ? (void *)lm : (void *)packed length:type == 0 ? sizeof(lm) : sizeof(packed) options:MTLResourceStorageModeShared];
+            r->quant_linear_formats[0] = ANTFLY_METAL_QUANT_FORMAT_Q8_0;
+            r->quant_linear_in_dims[0] = 64; r->quant_linear_out_dims[0] = 32; r->quant_linear_row_stride_bytes[0] = 68;
+            r->quant_linear_weight_buffers[0] = [r->device newBufferWithBytes:quant length:sizeof(quant) options:MTLResourceStorageModeShared];
+            r->linear_slot_prepared[1] = 1; r->linear_in_dims[1] = 64; r->linear_out_dims[1] = 4; r->linear_weight_dtypes[1] = 0;
+            r->linear_weight_buffers[1] = [r->device newBufferWithBytes:cent length:sizeof(cent) options:MTLResourceStorageModeShared];
+            if (!r->linear_weight_buffers[0] || !r->linear_weight_buffers[1] || !r->quant_linear_weight_buffers[0]) return -2;
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                // x[4] scales every score: positive picks the largest token of
+                // the best clusters (3, then 2): token 15; negative inverts both.
+                ((float *)input.contents)[4] = pass == 1 ? -1 : 1;
+                ((uint32_t *)out.contents)[1] = UINT32_MAX;
+                const int rc = antfly_metal_decode_runtime_cluster_screen_argmax_into(r, 0, 1, (__bridge void *)input, 16, (__bridge void *)order, 16, 64, 32, 4, 2, (__bridge void *)out, 4);
+                const uint32_t token = ((uint32_t *)out.contents)[1];
+                if (rc || token != (pass == 1 ? 16 : 15)) { fprintf(stderr, "cluster_screen_test type=%u pass=%u rc=%d token=%u\n", type, pass, rc, token); return -3; }
+            }
+        }
+        if (antfly_metal_decode_runtime_cluster_screen_argmax_into(r, 0, 1, (__bridge void *)input, 16, (__bridge void *)order, 16, 64, 32, 3, 2, (__bridge void *)out, 4) != -2) return -4;
+        if (antfly_metal_decode_runtime_cluster_screen_argmax_into(r, 0, 1, (__bridge void *)input, 16, (__bridge void *)order, 16, 64, 32, 4, 5, (__bridge void *)out, 4) != -2) return -4;
+        // A serving frame may outlive its ambient thread-local association.
+        // Copies must use the explicit runtime's frame (its open compute
+        // encoder, or a blit after closing it), and Shared GPU producers must
+        // not be read by an immediate CPU memcpy. The producer is the screen's
+        // score stage: centroid i scores i + 1.
+        float guards[8] = {-77,-77,-77,-77,-77,-77,-77,-77};
+        id<MTLBuffer> produced = [r->device newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> copied = [r->device newBufferWithBytes:guards length:sizeof(guards) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> copied_private = [r->device newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModePrivate];
+        if (!produced || !copied || !copied_private) return -7;
+        const antfly_metal_cluster_screen_params params = {64, 32, 4, 2, 0, 0, 1};
+        for (unsigned pair = 0; pair < 2; ++pair) {
+            if (antfly_metal_decode_runtime_begin_frame(r) != 0) return -7;
+            id<MTLComputeCommandEncoder> producer_encoder = [r->active_frame_cb computeCommandEncoder];
+            if (!producer_encoder) return -7;
+            r->active_planned_compute_encoder = producer_encoder;
+            r->active_frame_compute_encoder_count += 1;
+            [producer_encoder setComputePipelineState:r->cluster_screen_pipelines[0]];
+            [producer_encoder setBuffer:input offset:16 atIndex:0];
+            [producer_encoder setBuffer:r->linear_weight_buffers[1] offset:0 atIndex:1];
+            [producer_encoder setBuffer:produced offset:0 atIndex:2];
+            [producer_encoder setBytes:&params length:sizeof(params) atIndex:3];
+            [producer_encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            antfly_metal_active_encoder_runtime = NULL;
+            const int copy_rc = pair
+                ? antfly_metal_buffer_copy_pair(r, (__bridge void *)produced, 0, (__bridge void *)copied, 0, 16, (__bridge void *)produced, 0, (__bridge void *)copied_private, 0, 16)
+                : antfly_metal_buffer_copy(r, (__bridge void *)produced, 0, (__bridge void *)copied, 16, 16);
+            // A single small copy joins the open compute encoder as a later
+            // dispatch; the pair closes the encoder and blits.
+            if (copy_rc || (pair ? r->active_planned_compute_encoder != nil || r->active_frame_blit_encoder_count != 1
+                                 : r->active_planned_compute_encoder != producer_encoder || r->active_frame_blit_encoder_count != 0)) return -7;
+            if (antfly_metal_decode_runtime_submit_frame(r) || antfly_metal_decode_runtime_wait_frame(r)) return -7;
+            const float *values = copied.contents;
+            for (unsigned i = 0; i < 4; ++i) if (values[(pair ? 0 : 4) + i] != (float)(i + 1)) return -7;
+            if (!pair) for (unsigned i = 0; i < 4; ++i) if (values[i] != -77.0f) return -7;
+            if (pair) {
+                float downloaded[4] = {0};
+                if (antfly_metal_buffer_download(r, (__bridge void *)copied_private, 0, downloaded, sizeof(downloaded))) return -7;
+                for (unsigned i = 0; i < 4; ++i) if (downloaded[i] != (float)(i + 1)) return -7;
+            }
+        }
+        return 0;
+    }
+}
 
 typedef struct { uint32_t mode, rows, width, hop; float floor; uint32_t batch; } antfly_audio_frontend_params;
 int antfly_metal_audio_frontend(antfly_metal_decode_runtime *runtime, void *input, size_t input_offset, void *aux, size_t aux_offset, const antfly_audio_frontend_params *p, void *output, size_t output_offset) {
@@ -91662,7 +91940,6 @@ static NSString *antfly_metal_fixed_library_source(antfly_metal_fixed_library li
     case antfly_metal_fixed_library_mpp_bf16_gate: return antfly_metal_mpp_bf16_gate_source();
     case antfly_metal_fixed_library_glide_row_flash: return antfly_metal_glide_row_flash_source();
     case antfly_metal_fixed_library_relative_attention_training: return antfly_metal_relative_attention_training_source();
-    case antfly_metal_fixed_library_mtp_head: return [NSString stringWithUTF8String:antfly_mtp_head_source];
     case antfly_metal_fixed_library_count: break;
     }
     return nil;

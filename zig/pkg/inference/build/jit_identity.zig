@@ -134,8 +134,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/backends/metal_param_abi.h",
         "src/backends/metal_gdn_source.h",
         "src/backends/metal_buffer_observation.h",
-        "src/backends/metal_mtp_head.h",
-        "src/backends/metal_mtp_head_impl.h",
         "src/ops/metal/generated/tile_whisper_logits_partials.msl.h",
     };
     const cuda_dependencies = [_][]const u8{

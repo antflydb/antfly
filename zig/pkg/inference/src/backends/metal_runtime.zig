@@ -54611,9 +54611,11 @@ test "metal native Q4 short rows match F64 with offset inputs and output tails" 
     }
 }
 
-pub extern fn antfly_metal_decode_runtime_mtp_cluster_head(
+/// Cluster-screened vocabulary argmax (`lib/tile` `cluster_screened_argmax`)
+/// into one u32 at `out`; joins the open planned encoder when there is one.
+pub extern fn antfly_metal_decode_runtime_cluster_screen_argmax_into(
     runtime: ?*anyopaque,
-    lm_slot: usize,
+    vocab_slot: usize,
     centroid_slot: usize,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -54622,17 +54624,18 @@ pub extern fn antfly_metal_decode_runtime_mtp_cluster_head(
     hidden: usize,
     vocab: usize,
     clusters: usize,
-    topk: usize,
-    token: *u32,
+    top_k: usize,
+    out_handle: ?*anyopaque,
+    out_offset: usize,
 ) c_int;
 
-extern fn antfly_metal_decode_runtime_mtp_cluster_head_test(runtime: ?*RawMetalDecodeRuntime) c_int;
+extern fn antfly_metal_decode_runtime_cluster_screen_test(runtime: ?*RawMetalDecodeRuntime) c_int;
 
-test "Metal Gemma4 clustered head selects F32 BF16 F16 Q8 candidates with offsets and changing inputs" {
+test "Metal cluster-screened argmax selects F32 BF16 F16 Q8 candidates with offsets and changing inputs" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
     defer antfly_metal_decode_runtime_destroy(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_mtp_cluster_head_test(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_cluster_screen_test(runtime));
 }
 
 test "embeddinggemma2 Metal fused residual and clamp SiLU match independent F64 in frames" {

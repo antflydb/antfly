@@ -2814,12 +2814,11 @@ pub const KernelModule = struct {
     argmax_reduce_rows_pairs_f32: driver_mod.CUfunction = null,
     argmax_reduce_rows_pairs_f32_w16: driver_mod.CUfunction = null,
     gemma4_mtp_preproject_f32: driver_mod.CUfunction = null,
-    gemma4_mtp_masked_select_f32: driver_mod.CUfunction = null,
-    gemma4_mtp_centroid_scores_hidden_f32: driver_mod.CUfunction = null,
-    gemma4_mtp_centroid_topk_u32: driver_mod.CUfunction = null,
-    gemma4_mtp_restricted_lm_head_scores_f32: driver_mod.CUfunction = null,
-    gemma4_mtp_reduce_token_scores_f32: driver_mod.CUfunction = null,
-    gemma4_mtp_masked_argmax_f32: driver_mod.CUfunction = null,
+    // `lib/tile` `cluster_screened_argmax`.
+    cluster_screen_scores: driver_mod.CUfunction = null,
+    cluster_screen_select: driver_mod.CUfunction = null,
+    cluster_screen_candidates: driver_mod.CUfunction = null,
+    cluster_screen_final: driver_mod.CUfunction = null,
     gemma4_mtp_verify_commit_u32: driver_mod.CUfunction = null,
     linear_bias_f32: driver_mod.CUfunction = null,
     add_bias_rows_f32: driver_mod.CUfunction = null,
@@ -4611,8 +4610,7 @@ pub const KernelModule = struct {
             self.add_mul_scalar_f32 != null and
             self.add_weighted_scalars_f32 != null and
             self.rms_norm_add_mul_scalar_f32 != null and
-            self.rms_norm_heads_rope_f32 != null and
-            self.gemma4_mtp_masked_argmax_f32 != null;
+            self.rms_norm_heads_rope_f32 != null;
     }
 
     /// Shared dense causal-transformer numerical primitives. Output selection,
@@ -6710,167 +6708,72 @@ pub const KernelModule = struct {
         return true;
     }
 
-    pub fn launchGemma4MtpMaskedSelectF32(
+    /// Cluster-screened vocabulary argmax (`lib/tile`
+    /// `cluster_screened_argmax`) into one u32 at `token`. Weight types:
+    /// 0 F32, 1 BF16, 3 F16, 4 Q8_0. The four scratch planes hold
+    /// `clusters` centroid scores, `top_k` cluster ids and three
+    /// `candidateGroups` partial planes.
+    pub fn launchClusterScreenedArgmax(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        assistant_hidden: buffer_mod.DeviceBuffer,
-        logits: buffer_mod.DeviceBuffer,
-        centroid_weight: buffer_mod.DeviceBuffer,
-        token_ordering: buffer_mod.DeviceBuffer,
-        hidden_size: usize,
-        vocab_size: usize,
-        num_centroids: usize,
-        top_k: usize,
-        use_inverse_ordering: bool,
-        centroid_weight_dtype: u32,
-    ) driver_mod.Error!bool {
-        if (self.gemma4_mtp_masked_select_f32 == null) return false;
-        if (hidden_size == 0 or vocab_size == 0 or num_centroids == 0 or top_k == 0) return error.InvalidCudaState;
-        if (num_centroids > 4096) return error.InvalidCudaState;
-        try checkRawBytes(dst, @sizeOf(u32));
-        try checkBytes(assistant_hidden, hidden_size);
-        try checkBytes(logits, vocab_size);
-        try checkBytes(token_ordering, vocab_size);
-        const centroid_weight_elems = try checkedTensorElements(num_centroids, hidden_size);
-        try checkTypedTailWeightBytes(centroid_weight, centroid_weight_elems, centroid_weight_dtype);
-
-        var arguments: launch_abi.ArgumentsFor("GEMMA4_MTP_MASKED_SELECT_F32") = .{ .dst = dst.ptr, .assistant_hidden = assistant_hidden.ptr, .logits = logits.ptr, .centroid_weight = centroid_weight.ptr, .token_ordering = token_ordering.ptr, .hidden_size = try toU32(hidden_size), .vocab_size = try toU32(vocab_size), .num_centroids = try toU32(num_centroids), .top_k = try toU32(top_k), .use_inverse_ordering = if (use_inverse_ordering) 1 else 0, .centroid_weight_dtype = centroid_weight_dtype };
-        var params = launch_abi.fieldsFor("GEMMA4_MTP_MASKED_SELECT_F32", &arguments);
-        try launchBlocks(self.gemma4_mtp_masked_select_f32, ctx, 1, f32_tiled_threads, &params);
-        return true;
-    }
-    pub fn launchGemma4MtpMaskedSelectHiddenMultiF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        centroid_scores: buffer_mod.DeviceBuffer,
-        top_centroids: buffer_mod.DeviceBuffer,
-        partial_values: buffer_mod.DeviceBuffer,
+        token: buffer_mod.DeviceBuffer,
+        scores: buffer_mod.DeviceBuffer,
+        ids: buffer_mod.DeviceBuffer,
+        partial_scores: buffer_mod.DeviceBuffer,
         partial_tokens: buffer_mod.DeviceBuffer,
-        assistant_hidden: buffer_mod.DeviceBuffer,
-        lm_head_weight: buffer_mod.DeviceBuffer,
+        partial_candidates: buffer_mod.DeviceBuffer,
+        hidden: buffer_mod.DeviceBuffer,
+        vocab_weight: buffer_mod.DeviceBuffer,
         centroid_weight: buffer_mod.DeviceBuffer,
-        token_ordering: buffer_mod.DeviceBuffer,
+        ordering: buffer_mod.DeviceBuffer,
         hidden_size: usize,
         vocab_size: usize,
-        num_centroids: usize,
+        clusters: usize,
         top_k: usize,
-        lm_head_dtype: u32,
-        centroid_weight_dtype: u32,
+        weight_type: u32,
+        centroid_type: u32,
     ) driver_mod.Error!bool {
-        if (self.gemma4_mtp_centroid_scores_hidden_f32 == null or
-            self.gemma4_mtp_centroid_topk_u32 == null or
-            self.gemma4_mtp_restricted_lm_head_scores_f32 == null or
-            self.gemma4_mtp_reduce_token_scores_f32 == null)
-        {
-            return false;
-        }
-        if (hidden_size == 0 or vocab_size == 0 or num_centroids == 0 or top_k == 0) return error.InvalidCudaState;
-        if (num_centroids > 4096) return error.InvalidCudaState;
-        if (top_k > 128) return error.InvalidCudaState;
-        if (vocab_size % num_centroids != 0) return error.InvalidCudaState;
-        const cluster_size = vocab_size / num_centroids;
-        const candidate_count = try checkedTensorElements(top_k, cluster_size);
-        if (candidate_count == 0) return error.InvalidCudaState;
-        try checkRawBytes(dst, @sizeOf(u32));
-        try checkBytes(centroid_scores, num_centroids);
-        try checkRawBytes(top_centroids, try checkedTensorElements(top_k, @sizeOf(u32)));
-        try checkBytes(partial_values, candidate_count);
-        try checkRawBytes(partial_tokens, try checkedTensorElements(candidate_count, @sizeOf(u32)));
-        try checkBytes(assistant_hidden, hidden_size);
-        try checkBytes(token_ordering, vocab_size);
-        try checkTypedTailWeightBytes(lm_head_weight, try checkedTensorElements(vocab_size, hidden_size), lm_head_dtype);
-        try checkTypedTailWeightBytes(centroid_weight, try checkedTensorElements(num_centroids, hidden_size), centroid_weight_dtype);
+        const scores_fn = self.cluster_screen_scores orelse return false;
+        const select_fn = self.cluster_screen_select orelse return false;
+        const candidates_fn = self.cluster_screen_candidates orelse return false;
+        const final_fn = self.cluster_screen_final orelse return false;
+        if (hidden_size == 0 or vocab_size == 0 or clusters == 0 or top_k == 0 or top_k > clusters or vocab_size % clusters != 0) return error.InvalidCudaState;
+        const size = vocab_size / clusters;
+        const groups = @import("antfly_tile").cluster_screened_argmax.candidateGroups(top_k, size);
+        try checkRawBytes(token, @sizeOf(u32));
+        try checkBytes(scores, clusters);
+        try checkRawBytes(ids, try checkedTensorElements(top_k, @sizeOf(u32)));
+        try checkBytes(partial_scores, groups);
+        try checkRawBytes(partial_tokens, try checkedTensorElements(groups, @sizeOf(u32)));
+        try checkRawBytes(partial_candidates, try checkedTensorElements(groups, @sizeOf(u32)));
+        try checkBytes(hidden, hidden_size);
+        try checkBytes(ordering, vocab_size);
 
-        var centroid_scores_ptr = centroid_scores.ptr;
-        var assistant_hidden_ptr = assistant_hidden.ptr;
+        var hidden_ptr = hidden.ptr;
+        var vocab_weight_ptr = vocab_weight.ptr;
         var centroid_weight_ptr = centroid_weight.ptr;
-        var hidden_size_u32 = try toU32(hidden_size);
-        var num_centroids_u32 = try toU32(num_centroids);
-        var centroid_weight_dtype_u32 = centroid_weight_dtype;
-        var centroid_params = [_]?*anyopaque{
-            @ptrCast(&centroid_scores_ptr),
-            @ptrCast(&assistant_hidden_ptr),
-            @ptrCast(&centroid_weight_ptr),
-            @ptrCast(&hidden_size_u32),
-            @ptrCast(&num_centroids_u32),
-            @ptrCast(&centroid_weight_dtype_u32),
-        };
-        try launchBlocks(self.gemma4_mtp_centroid_scores_hidden_f32, ctx, num_centroids, f32_tiled_threads, &centroid_params);
-
-        var top_centroids_ptr = top_centroids.ptr;
-        var top_k_u32 = try toU32(top_k);
-        var topk_params = [_]?*anyopaque{
-            @ptrCast(&top_centroids_ptr),
-            @ptrCast(&centroid_scores_ptr),
-            @ptrCast(&num_centroids_u32),
-            @ptrCast(&top_k_u32),
-        };
-        try launchBlocks(self.gemma4_mtp_centroid_topk_u32, ctx, 1, f32_tiled_threads, &topk_params);
-
-        var partial_values_ptr = partial_values.ptr;
+        var ordering_ptr = ordering.ptr;
+        var scores_ptr = scores.ptr;
+        var ids_ptr = ids.ptr;
+        var partial_scores_ptr = partial_scores.ptr;
         var partial_tokens_ptr = partial_tokens.ptr;
-        var lm_head_weight_ptr = lm_head_weight.ptr;
-        var token_ordering_ptr = token_ordering.ptr;
-        var vocab_size_u32 = try toU32(vocab_size);
-        var lm_head_dtype_u32 = lm_head_dtype;
-        var score_params = [_]?*anyopaque{
-            @ptrCast(&partial_values_ptr),
-            @ptrCast(&partial_tokens_ptr),
-            @ptrCast(&assistant_hidden_ptr),
-            @ptrCast(&lm_head_weight_ptr),
-            @ptrCast(&token_ordering_ptr),
-            @ptrCast(&top_centroids_ptr),
-            @ptrCast(&hidden_size_u32),
-            @ptrCast(&vocab_size_u32),
-            @ptrCast(&num_centroids_u32),
-            @ptrCast(&top_k_u32),
-            @ptrCast(&lm_head_dtype_u32),
-        };
-        try launchBlocks(self.gemma4_mtp_restricted_lm_head_scores_f32, ctx, candidate_count, f32_tiled_threads, &score_params);
-
-        var dst_ptr = dst.ptr;
-        var candidate_count_u32 = try toU32(candidate_count);
-        var reduce_params = [_]?*anyopaque{
-            @ptrCast(&dst_ptr),
-            @ptrCast(&partial_values_ptr),
-            @ptrCast(&partial_tokens_ptr),
-            @ptrCast(&candidate_count_u32),
-        };
-        try launchBlocks(self.gemma4_mtp_reduce_token_scores_f32, ctx, 1, f32_tiled_threads, &reduce_params);
-        return true;
-    }
-
-    pub fn launchGemma4MtpMaskedArgmaxF32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        logits: buffer_mod.DeviceBuffer,
-        centroid_logits: buffer_mod.DeviceBuffer,
-        token_ordering: buffer_mod.DeviceBuffer,
-        vocab_size: usize,
-        num_centroids: usize,
-        top_k: usize,
-        use_inverse_ordering: bool,
-    ) driver_mod.Error!bool {
-        if (self.gemma4_mtp_masked_argmax_f32 == null) return false;
-        if (vocab_size == 0 or num_centroids == 0 or top_k == 0) return error.InvalidCudaState;
-        try checkRawBytes(dst, @sizeOf(u32));
-        try checkBytes(logits, vocab_size);
-        try checkBytes(centroid_logits, num_centroids);
-        try checkBytes(token_ordering, vocab_size);
-
-        var dst_ptr = dst.ptr;
-        var logits_ptr = logits.ptr;
-        var centroid_logits_ptr = centroid_logits.ptr;
-        var token_ordering_ptr = token_ordering.ptr;
-        var vocab_size_u32 = try toU32(vocab_size);
-        var num_centroids_u32 = try toU32(num_centroids);
+        var partial_candidates_ptr = partial_candidates.ptr;
+        var token_ptr = token.ptr;
+        var hidden_u32 = try toU32(hidden_size);
+        var vocab_u32 = try toU32(vocab_size);
+        var clusters_u32 = try toU32(clusters);
         var top_k_u32 = try toU32(top_k);
-        var inverse_u32: u32 = if (use_inverse_ordering) 1 else 0;
-        var params = launch_abi.addresses(.{ &dst_ptr, &logits_ptr, &centroid_logits_ptr, &token_ordering_ptr, &vocab_size_u32, &num_centroids_u32, &top_k_u32, &inverse_u32 });
-        try launchBlocks(self.gemma4_mtp_masked_argmax_f32, ctx, 1, f32_tiled_threads, &params);
+        var groups_u32 = try toU32(groups);
+        var weight_type_u32 = weight_type;
+        var centroid_type_u32 = centroid_type;
+        var score_params = launch_abi.addresses(.{ &hidden_ptr, &centroid_weight_ptr, &scores_ptr, &hidden_u32, &clusters_u32, &centroid_type_u32 });
+        try launchBlocks(scores_fn, ctx, (clusters + 7) / 8, 256, &score_params);
+        var select_params = launch_abi.addresses(.{ &scores_ptr, &ids_ptr, &clusters_u32, &top_k_u32 });
+        try launchBlocks(select_fn, ctx, (clusters + 7) / 8, 256, &select_params);
+        var candidate_params = launch_abi.addresses(.{ &hidden_ptr, &vocab_weight_ptr, &ordering_ptr, &ids_ptr, &partial_scores_ptr, &partial_tokens_ptr, &partial_candidates_ptr, &hidden_u32, &vocab_u32, &clusters_u32, &top_k_u32, &weight_type_u32 });
+        try launchBlocks(candidates_fn, ctx, groups, 256, &candidate_params);
+        var final_params = launch_abi.addresses(.{ &partial_scores_ptr, &partial_tokens_ptr, &partial_candidates_ptr, &token_ptr, &groups_u32 });
+        try launchBlocks(final_fn, ctx, 1, 256, &final_params);
         return true;
     }
 
@@ -20076,7 +19979,7 @@ pub fn smokeGemma4Primitives(allocator: std.mem.Allocator) !void {
     try smokeRopePerItemF32(allocator, &ctx, &module);
     try smokeGqaAttentionF32(allocator, &ctx, &module);
     try smokeArgmaxLastRowSuppressF32(&ctx, &module);
-    try smokeGemma4MtpMaskedArgmaxF32(&ctx, &module);
+    try smokeClusterScreenedArgmax(&ctx, &module);
     try smokeGemma4MtpVerifyCommitU32(&ctx, &module);
     try smokeGemma4A4BResidentQ4_0(allocator, &ctx, &module);
     try smokeGemma4A4BExactDown(allocator, &ctx, &module);
@@ -21329,29 +21232,26 @@ fn smokeRmsNormHeadsRopeF32(allocator: std.mem.Allocator, ctx: *context_mod.Cuda
     }
 }
 
-fn smokeGemma4MtpMaskedArgmaxF32(ctx: *context_mod.CudaContext, module: *KernelModule) !void {
-    const logits = [_]f32{ 0.1, 0.2, 9.0, 0.4, 0.5, 0.6, 8.0, 0.7 };
-    const centroid_logits = [_]f32{ 0.25, 1.0 };
-    const token_ordering = [_]f32{ 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0 };
-
-    var logits_device = try buffer_mod.DeviceBuffer.alloc(ctx, logits.len * @sizeOf(f32));
-    defer logits_device.free(ctx);
-    var centroid_device = try buffer_mod.DeviceBuffer.alloc(ctx, centroid_logits.len * @sizeOf(f32));
-    defer centroid_device.free(ctx);
-    var ordering_device = try buffer_mod.DeviceBuffer.alloc(ctx, token_ordering.len * @sizeOf(f32));
-    defer ordering_device.free(ctx);
-    var output = try buffer_mod.DeviceBuffer.alloc(ctx, @sizeOf(u32));
-    defer output.free(ctx);
-
-    try logits_device.copyFromHost(ctx, std.mem.sliceAsBytes(&logits));
-    try centroid_device.copyFromHost(ctx, std.mem.sliceAsBytes(&centroid_logits));
-    try ordering_device.copyFromHost(ctx, std.mem.sliceAsBytes(&token_ordering));
-    const launched = try module.launchGemma4MtpMaskedArgmaxF32(ctx, output, logits_device, centroid_device, ordering_device, logits.len, centroid_logits.len, 1, false);
+fn smokeClusterScreenedArgmax(ctx: *context_mod.CudaContext, module: *KernelModule) !void {
+    // Two clusters of four tokens over hidden 2; x = (1, 0) scores centroid 1
+    // highest, whose tokens are 4..7, of which token 6 scores highest.
+    const hidden = [_]f32{ 1.0, 0.0 };
+    const centroids = [_]f32{ 0.25, 0.0, 1.0, 0.0 };
+    const weights = [_]f32{ 0.1, 0, 0.2, 0, 9.0, 0, 0.4, 0, 0.5, 0, 0.6, 0, 8.0, 0, 0.7, 0 };
+    const ordering = [_]f32{ 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0 };
+    var buffers: [10]buffer_mod.DeviceBuffer = undefined;
+    const sizes = [_]usize{ 8, 16, 64, 32, 4, 8, 4, 4, 4, 4 };
+    for (&buffers, sizes) |*b, bytes| b.* = try buffer_mod.DeviceBuffer.alloc(ctx, bytes);
+    defer for (&buffers) |*b| b.free(ctx);
+    try buffers[0].copyFromHost(ctx, std.mem.sliceAsBytes(&hidden));
+    try buffers[1].copyFromHost(ctx, std.mem.sliceAsBytes(&centroids));
+    try buffers[2].copyFromHost(ctx, std.mem.sliceAsBytes(&weights));
+    try buffers[3].copyFromHost(ctx, std.mem.sliceAsBytes(&ordering));
+    const launched = try module.launchClusterScreenedArgmax(ctx, buffers[4], buffers[5], buffers[6], buffers[7], buffers[8], buffers[9], buffers[0], buffers[2], buffers[1], buffers[3], 2, 8, 2, 1, 0, 0);
     if (!launched) return error.CudaKernelUnavailable;
     try ctx.synchronize();
-
     var actual: u32 = 0;
-    try output.copyToHost(ctx, std.mem.asBytes(&actual));
+    try buffers[4].copyToHost(ctx, std.mem.asBytes(&actual));
     try ctx.synchronize();
     if (actual != 6) return error.CudaSmokeMismatch;
 }

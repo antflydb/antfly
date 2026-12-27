@@ -75,3 +75,4 @@ pub const stream_hyperconn = @import("stream_hyperconn.zig");
 pub const q4_q8_projection = @import("q4_q8_projection.zig");
 pub const q6_q8_head = @import("q6_q8_head.zig");
 pub const native_sampling = @import("native_sampling.zig");
+pub const cluster_screened_argmax = @import("cluster_screened_argmax.zig");

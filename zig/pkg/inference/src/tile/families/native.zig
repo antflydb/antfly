@@ -138,6 +138,7 @@ pub const regions = r.regions(&.{
     r.metalFamily("quant_metal.dense_gemv", @import("native/metal_quant_metal_dense_gemv.zig")),
     r.metalFamily("quant_metal.row_gemv", @import("native/metal_quant_metal_row_gemv.zig")),
     r.metalFamily("routing.route_select", @import("native/metal_routing_route_select.zig")),
+    r.metalFamily("selection.cluster_screened_argmax", @import("native/metal_selection_cluster_screened_argmax.zig")),
     r.metalFamily("quant_metal.dense_f32_multi_row", @import("native/metal_quant_metal_dense_f32_multi_row.zig")),
     r.metalFamily("quant_metal.dense_f16_multi_row", @import("native/metal_quant_metal_dense_f16_multi_row.zig")),
     r.metalFamily("quant_metal.dense_bf16_multi_row", @import("native/metal_quant_metal_dense_bf16_multi_row.zig")),
@@ -158,6 +159,7 @@ pub const regions = r.regions(&.{
     r.cudaFamily("quant_cuda.row_gemv", @import("native/cuda_quant_cuda_row_gemv.zig")),
     r.cudaFamily("quant_cuda.kquant_q8_1", @import("native/cuda_quant_cuda_kquant_q8_1.zig")),
     r.cudaFamily("routing.route_select", @import("native/cuda_routing_route_select.zig")),
+    r.cudaFamily("selection.cluster_screened_argmax", @import("native/cuda_selection_cluster_screened_argmax.zig")),
     r.cudaFamily("projection.quant_matmul", @import("native/cuda_projection_quant_matmul.zig")),
     r.shared(r.cudaFamily("quant_cuda.pair_activation_q8_1", @import("native/cuda_quant_cuda_pair_activation_q8_1.zig")), &.{pairedProjectionUse(0, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4")}),
     r.cudaFamily("quant_cuda.cols4_tree", @import("native/cuda_quant_cuda_cols4_tree.zig")),
@@ -213,36 +215,19 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("projection.q4q8.rows", program.render(@import("antfly_tile").q4_q8_projection.rows_impl_source, cuda_phases.projection)),
     r.cudaSourceFamily("residual.stream_hyperconn", @import("antfly_tile").stream_hyperconn.cuda_source),
     r.shared(r.shared(r.cudaSourceFamily("projection.direct", program.render(@embedFile("native/cuda/projection_direct.cu"), cuda_phases.projection)), &.{ .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 21, .export_name = "antfly_linear_q4_k_qkv_nobias_f32_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 22, .export_name = "antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" } }), &.{ pairedProjectionUse(11, "antfly_linear_q4_0_pair_activation_f32_tile4_w4"), pairedProjectionUse(12, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile8") }),
-    // Preserve existing source keys after retiring the unused single-block selector.
+    // Preserve existing source keys after retiring the unused single-block
+    // selector and the restricted-head selectors (now `cluster_screened_argmax`).
     r.cudaFamily("selection.direct.0", struct {
         pub const source_0 = cuda_selection_sources[0];
     }),
-    r.cudaFamily("selection.direct.1", struct {
+    r.cudaFamily("selection.direct.8", struct {
         pub const source_0 = cuda_selection_sources[1];
     }),
-    r.cudaFamily("selection.direct.2", struct {
+    r.cudaFamily("selection.direct.9", struct {
         pub const source_0 = cuda_selection_sources[2];
     }),
-    r.cudaFamily("selection.direct.3", struct {
-        pub const source_0 = cuda_selection_sources[3];
-    }),
-    r.cudaFamily("selection.direct.4", struct {
-        pub const source_0 = cuda_selection_sources[4];
-    }),
-    r.shared(r.cudaFamily("selection.direct.5", struct {
-        pub const source_0 = cuda_selection_sources[5];
-    }), &.{.{ .operation = "selection.indexed_maximum", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .precision = "F32 unordered comparison; exact ties choose lower U32 index; caller-owned seeds and suppression", .schedule = "halving shared tree; original rhs/lhs loads and stage barriers" }}),
-    r.cudaFamily("selection.direct.7", struct {
-        pub const source_0 = cuda_selection_sources[6];
-    }),
-    r.cudaFamily("selection.direct.8", struct {
-        pub const source_0 = cuda_selection_sources[7];
-    }),
-    r.cudaFamily("selection.direct.9", struct {
-        pub const source_0 = cuda_selection_sources[8];
-    }),
     r.cudaFamily("selection.direct.10", struct {
-        pub const source_0 = cuda_selection_sources[9];
+        pub const source_0 = cuda_selection_sources[3];
     }),
     r.shared(r.cudaSourceFamily("sequence.transforms.direct", program.render(@embedFile("native/cuda/sequence_transforms.cu"), layout_bindings.cuda_sequence)), &.{ .{ .operation = "layout.first_match", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 rows; I64 or F32 word ids", .schedule = "coordinate scan; CPU token-major counterpart", .source_index = 1, .export_name = "antfly_gliner_word_embeddings_f32" }, .{ .operation = "recurrence.gru", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32; native exp/tanh; optional residual", .schedule = "packed reset/update/candidate planes", .source_index = 2, .export_name = "antfly_gliner_gru_combine_f32" } }),
     r.shared(r.cudaSourceFamily("tensor.layout.direct", program.render(@embedFile("native/cuda/tensor_layout.cu"), .{ .window_pack = layout_bindings.cuda.window_pack, .window_unpack = layout_bindings.cuda.window_unpack, .transpose = layout_bindings.cuda.transpose, .take_rows = layout_bindings.cuda.take_rows, .slice_rows = layout_bindings.cuda.slice_rows, .repeat_rows = layout_bindings.cuda.repeat_rows, .concat_rows = layout_bindings.cuda.concat_rows, .sum_weighted_rank_pairs8 = @import("antfly_tile").native_projection.cuda_sum_weighted_rank_pairs8, .channel_coordinates = (@import("antfly_tile").layout.DenseIndex4{ .axes = .{ "c", "x", "y", "b" }, .extents = .{ "channels", "width", "height" } }).native("unsigned int"), .interleaved_three_stores = (@import("antfly_tile").layout.InterleavedRows{ .parts = 3 }).nativeStores(&.{ "first", "second", "third" }, "input", "idx", "src", "dim") })), &.{ .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 8, .export_name = "antfly_take_rows_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 9, .export_name = "antfly_slice_last_dim_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 10, .export_name = "antfly_repeat_first_row_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 11, .export_name = "antfly_concat_lastdim_f32" }, .{ .operation = "layout.transpose", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 29, .export_name = "antfly_primitive_transpose_2d_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 14, .export_name = "antfly_pack_windows_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 15, .export_name = "antfly_unpad_windows_f32" } }),

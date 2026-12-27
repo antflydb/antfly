@@ -249,171 +249,40 @@ fn prepareDraftConfigForMtp(
     }
 }
 
-fn maskedEmbeddingArgmaxForBackend(
+/// The assistant's ordered-embedding draft token (`masked_embedding`): the
+/// vocabulary head scored only over the best centroid clusters, through the
+/// backend's cluster-screened argmax. Null when the assistant has no ordered
+/// embeddings or the backend has no screen; callers then take the full head.
+fn clusterScreenedToken(
     allocator: std.mem.Allocator,
-    draft_cb: *const ops.ComputeBackend,
-    draft_cfg: gpt_mod.Config,
-    assistant_hidden: ops.CT,
-    logits_ct: ops.CT,
-) !?usize {
-    if (!draft_cfg.mtp_use_ordered_embeddings or draft_cfg.mtp_num_centroids == 0 or draft_cfg.mtp_centroid_intermediate_top_k == 0) return null;
-    const vocab_size: usize = @intCast(draft_cfg.vocab_size);
-    const num_centroids: usize = @intCast(draft_cfg.mtp_num_centroids);
-    if (vocab_size == 0 or num_centroids == 0 or vocab_size % num_centroids != 0) return null;
-
-    const centroid_w = draft_cb.getWeight("masked_embedding.centroids.weight") catch return null;
-    defer draft_cb.free(centroid_w);
-    const ordering_w = draft_cb.getWeight("masked_embedding.token_ordering") catch return null;
-    defer draft_cb.free(ordering_w);
-    const top_k = @min(@as(usize, @intCast(draft_cfg.mtp_centroid_intermediate_top_k)), num_centroids);
-    const use_inverse_ordering = getenvBool("ANTFLY_INFERENCE_GEMMA4_MTP_INVERSE_TOKEN_ORDERING");
-    if (!getenvBool("ANTFLY_CUDA_DISABLE_GEMMA4_MTP_DEVICE")) {
-        if (try draft_cb.gemma4MtpMaskedSelect(&.{
-            .assistant_hidden = assistant_hidden,
-            .logits = logits_ct,
-            .centroid_weight = centroid_w,
-            .token_ordering = ordering_w,
-            .hidden_size = @intCast(draft_cfg.hidden_size),
-            .vocab_size = vocab_size,
-            .num_centroids = num_centroids,
-            .top_k = top_k,
-            .use_inverse_ordering = use_inverse_ordering,
-        })) |token| {
-            return @intCast(token);
-        }
-    }
-
-    const centroid_logits_ct = try draft_cb.linearNoBias(
-        assistant_hidden,
-        centroid_w,
-        1,
-        @intCast(draft_cfg.hidden_size),
-        @intCast(num_centroids),
-    );
-    defer draft_cb.free(centroid_logits_ct);
-    if (!getenvBool("ANTFLY_CUDA_DISABLE_GEMMA4_MTP_DEVICE")) {
-        if (try draft_cb.gemma4MtpMaskedArgmax(&.{
-            .logits = logits_ct,
-            .centroid_logits = centroid_logits_ct,
-            .token_ordering = ordering_w,
-            .vocab_size = vocab_size,
-            .num_centroids = num_centroids,
-            .top_k = top_k,
-            .use_inverse_ordering = use_inverse_ordering,
-        })) |token| {
-            return @intCast(token);
-        }
-    }
-
-    const logits = try draft_cb.toFloat32(logits_ct, allocator);
-    defer allocator.free(logits);
-    if (logits.len < vocab_size) return error.InvalidTensorShape;
-    const centroid_logits = try draft_cb.toFloat32(centroid_logits_ct, allocator);
-    defer allocator.free(centroid_logits);
-    if (centroid_logits.len != num_centroids) return error.InvalidTensorShape;
-
-    var top_centroids = try allocator.alloc(usize, top_k);
-    defer allocator.free(top_centroids);
-    var top_scores = try allocator.alloc(f32, top_k);
-    defer allocator.free(top_scores);
-    @memset(top_centroids, 0);
-    @memset(top_scores, -std.math.inf(f32));
-    for (centroid_logits, 0..) |score, centroid| {
-        var insert_at: usize = top_k;
-        for (top_scores, 0..) |existing, idx| {
-            if (score > existing) {
-                insert_at = idx;
-                break;
-            }
-        }
-        if (insert_at == top_k) continue;
-        var move_idx = top_k - 1;
-        while (move_idx > insert_at) : (move_idx -= 1) {
-            top_scores[move_idx] = top_scores[move_idx - 1];
-            top_centroids[move_idx] = top_centroids[move_idx - 1];
-        }
-        top_scores[insert_at] = score;
-        top_centroids[insert_at] = centroid;
-    }
-
-    const ordering_host = try draft_cb.toFloat32(ordering_w, allocator);
-    defer allocator.free(ordering_host);
-    if (ordering_host.len != vocab_size) return error.InvalidTensorShape;
-
-    const cluster_size = vocab_size / num_centroids;
-    var best_token: usize = 0;
-    var best_score = -std.math.inf(f32);
-    for (top_centroids) |centroid| {
-        const start = centroid * cluster_size;
-        const end = start + cluster_size;
-        if (use_inverse_ordering) {
-            for (ordering_host, 0..) |ordered_pos_float, token| {
-                if (ordered_pos_float < 0) continue;
-                const ordered_pos: usize = @intFromFloat(ordered_pos_float);
-                if (ordered_pos < start or ordered_pos >= end) continue;
-                const score = logits[token];
-                if (score > best_score) {
-                    best_score = score;
-                    best_token = token;
-                }
-            }
-        } else {
-            for (ordering_host[start..end]) |token_float| {
-                if (token_float < 0) continue;
-                const token: usize = @intFromFloat(token_float);
-                if (token >= vocab_size) continue;
-                const score = logits[token];
-                if (score > best_score) {
-                    best_score = score;
-                    best_token = token;
-                }
-            }
-        }
-    }
-    return best_token;
-}
-
-fn maskedEmbeddingSelectFromHiddenForBackend(
     draft_cb: *const ops.ComputeBackend,
     draft_cfg: gpt_mod.Config,
     assistant_hidden: ops.CT,
     lm_head_w: ops.CT,
 ) !?usize {
     if (!draft_cfg.mtp_use_ordered_embeddings or draft_cfg.mtp_num_centroids == 0 or draft_cfg.mtp_centroid_intermediate_top_k == 0) return null;
-    if (getenvBool("ANTFLY_CUDA_DISABLE_GEMMA4_MTP_DEVICE")) return null;
     const vocab_size: usize = @intCast(draft_cfg.vocab_size);
-    const num_centroids: usize = @intCast(draft_cfg.mtp_num_centroids);
-    if (vocab_size == 0 or num_centroids == 0 or vocab_size % num_centroids != 0) return null;
-
+    const clusters: usize = @intCast(draft_cfg.mtp_num_centroids);
+    if (vocab_size % clusters != 0) return null;
     const centroid_w = draft_cb.getWeight("masked_embedding.centroids.weight") catch return null;
     defer draft_cb.free(centroid_w);
     const ordering_w = draft_cb.getWeight("masked_embedding.token_ordering") catch return null;
     defer draft_cb.free(ordering_w);
-    const top_k = @min(@as(usize, @intCast(draft_cfg.mtp_centroid_intermediate_top_k)), num_centroids);
-    const use_inverse_ordering = getenvBool("ANTFLY_INFERENCE_GEMMA4_MTP_INVERSE_TOKEN_ORDERING");
-    if (try draft_cb.gemma4MtpMaskedSelectFromHidden(&.{
-        .assistant_hidden = assistant_hidden,
-        .lm_head_weight = lm_head_w,
+    const token = (try draft_cb.clusterScreenedArgmaxTensor(&.{
+        .hidden = assistant_hidden,
+        .vocab_weight = lm_head_w,
         .centroid_weight = centroid_w,
-        .token_ordering = ordering_w,
+        .ordering = ordering_w,
         .hidden_size = @intCast(draft_cfg.hidden_size),
         .vocab_size = vocab_size,
-        .num_centroids = num_centroids,
-        .top_k = top_k,
-        .use_inverse_ordering = use_inverse_ordering,
-    })) |token| {
-        return @intCast(token);
-    }
-    return null;
-}
-
-fn maskedEmbeddingArgmax(
-    request: DraftRequest,
-    draft_cfg: gpt_mod.Config,
-    assistant_hidden: ops.CT,
-    logits_ct: ops.CT,
-) !?usize {
-    return maskedEmbeddingArgmaxForBackend(request.allocator, request.draft_cb, draft_cfg, assistant_hidden, logits_ct);
+        .clusters = clusters,
+        .top_k = @min(@as(usize, @intCast(draft_cfg.mtp_centroid_intermediate_top_k)), clusters),
+    })) orelse return null;
+    defer draft_cb.free(token);
+    const value = try draft_cb.toFloat32(token, allocator);
+    defer allocator.free(value);
+    if (value.len != 1 or !(value[0] >= 0) or value[0] >= @as(f32, @floatFromInt(vocab_size))) return error.InvalidModelOutput;
+    return @intFromFloat(value[0]);
 }
 
 fn wantsMaskedEmbeddingArgmax(draft_cfg: gpt_mod.Config) bool {
@@ -697,7 +566,7 @@ pub fn draftToken(request: DraftRequest) !DraftResult {
     const token = blk: {
         if (wants_masked_embedding and !needs_debug_logits) {
             const selection_started_at = profileNow(request.profile_enabled);
-            if (try maskedEmbeddingSelectFromHiddenForBackend(request.draft_cb, draft_cfg, assistant_hidden, draft_lm_w)) |token_id| {
+            if (try clusterScreenedToken(allocator, request.draft_cb, draft_cfg, assistant_hidden, draft_lm_w)) |token_id| {
                 profile.selection_ns +|= profileElapsedNs(selection_started_at);
                 logit_source = .masked_embedding;
                 break :blk token_id;
@@ -737,11 +606,6 @@ pub fn draftToken(request: DraftRequest) !DraftResult {
             traceHostStage("draft_logits", logits_host.?[0..draft_cfg.vocab_size]);
         }
         const selection_started_at = profileNow(request.profile_enabled);
-        if (try maskedEmbeddingArgmax(request, draft_cfg, assistant_hidden, logits_ct)) |token_id| {
-            profile.selection_ns +|= profileElapsedNs(selection_started_at);
-            logit_source = .masked_embedding;
-            break :blk token_id;
-        }
         if (logits_host) |logits| {
             profile.selection_ns +|= profileElapsedNs(selection_started_at);
             logit_source = .host_argmax;
@@ -903,7 +767,7 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
     const token = blk: {
         if (wants_masked_embedding) {
             const selection_started_at = profileNow(request.profile_enabled);
-            if (try maskedEmbeddingSelectFromHiddenForBackend(request.draft_cb, draft_cfg, assistant_hidden, draft_lm_w)) |token_id| {
+            if (try clusterScreenedToken(allocator, request.draft_cb, draft_cfg, assistant_hidden, draft_lm_w)) |token_id| {
                 profile.selection_ns +|= profileElapsedNs(selection_started_at);
                 logit_source = .masked_embedding;
                 break :blk token_id;
@@ -939,13 +803,6 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
         profile.lm_head_ns +|= profileElapsedNs(lm_head_started_at);
 
         const selection_started_at = profileNow(request.profile_enabled);
-        if (wants_masked_embedding) {
-            if (try maskedEmbeddingArgmaxForBackend(allocator, request.draft_cb, draft_cfg, assistant_hidden, logits_ct)) |token_id| {
-                profile.selection_ns +|= profileElapsedNs(selection_started_at);
-                logit_source = .masked_embedding;
-                break :blk token_id;
-            }
-        }
         if (try request.draft_cb.argmaxLastRow(logits_ct, 1, @intCast(draft_cfg.vocab_size))) |token_id| {
             profile.selection_ns +|= profileElapsedNs(selection_started_at);
             logit_source = .backend_argmax;

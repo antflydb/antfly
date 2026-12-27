@@ -877,338 +877,6 @@ extern "C" __global__ void antfly_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_M
 }
 // tile-codegen:end selection.direct.0 family
 
-struct antfly_mtp_logits_score {
-    const float* logits;
-    __device__ __forceinline__ float operator()(unsigned int token) const { return logits[token]; }
-};
-template<typename ScoreAt>
-__device__ __forceinline__ void antfly_mtp_rank_and_select(unsigned int* dst,
-    ScoreAt score_at, const float* centroid_scores, const float* token_ordering,
-    unsigned int vocab_size, unsigned int num_centroids, unsigned int top_k,
-    unsigned int use_inverse_ordering, unsigned int cluster_size) {
-    __shared__ float top_scores[128];
-    __shared__ unsigned int top_centroids[128];
-    __shared__ float block_values[256];
-    __shared__ unsigned int block_indices[256];
-    if (threadIdx.x == 0u) {
-        for (unsigned int i = 0u; i < top_k; ++i) {
-            top_scores[i] = -3.402823466e+38f;
-            top_centroids[i] = 0u;
-        }
-        for (unsigned int centroid = 0u; centroid < num_centroids; ++centroid) {
-            float score = centroid_scores[centroid];
-            unsigned int insert_at = top_k;
-            for (unsigned int i = 0u; i < top_k; ++i) {
-                if (score > top_scores[i]) {
-                    insert_at = i;
-                    break;
-                }
-            }
-            if (insert_at == top_k) continue;
-            for (unsigned int i = top_k - 1u; i > insert_at; --i) {
-                top_scores[i] = top_scores[i - 1u];
-                top_centroids[i] = top_centroids[i - 1u];
-            }
-            top_scores[insert_at] = score;
-            top_centroids[insert_at] = centroid;
-        }
-    }
-    __syncthreads();
-
-    float best_score = -3.402823466e+38f;
-    unsigned int best_token = 0u;
-    if (use_inverse_ordering != 0u) {
-        for (unsigned int token = threadIdx.x; token < vocab_size; token += blockDim.x) {
-            float ordered_pos_f = token_ordering[token];
-            if (ordered_pos_f < 0.0f) continue;
-            unsigned int ordered_pos = (unsigned int)ordered_pos_f;
-            unsigned int centroid = ordered_pos / cluster_size;
-            bool selected = false;
-            for (unsigned int i = 0u; i < top_k; ++i) {
-                if (top_centroids[i] == centroid) {
-                    selected = true;
-                    break;
-                }
-            }
-            if (!selected) continue;
-            float score = score_at(token);
-            if (score > best_score || (score == best_score && token < best_token)) {
-                best_score = score;
-                best_token = token;
-            }
-        }
-    } else {
-        unsigned int candidate_count = top_k * cluster_size;
-        for (unsigned int candidate = threadIdx.x; candidate < candidate_count; candidate += blockDim.x) {
-            unsigned int top_slot = candidate / cluster_size;
-            unsigned int offset = candidate - top_slot * cluster_size;
-            unsigned int ordered_pos = top_centroids[top_slot] * cluster_size + offset;
-            if (ordered_pos >= vocab_size) continue;
-            float token_f = token_ordering[ordered_pos];
-            if (token_f < 0.0f) continue;
-            unsigned int token = (unsigned int)token_f;
-            if (token >= vocab_size) continue;
-            float score = score_at(token);
-            if (score > best_score || (score == best_score && token < best_token)) {
-                best_score = score;
-                best_token = token;
-            }
-        }
-    }
-
-    block_values[threadIdx.x] = best_score;
-    block_indices[threadIdx.x] = best_token;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x >> 1; stride > 0u; stride >>= 1u) {
-        if (threadIdx.x < stride) {
-            float rhs_score = block_values[threadIdx.x + stride];
-            unsigned int rhs_token = block_indices[threadIdx.x + stride];
-            float lhs_score = block_values[threadIdx.x];
-            unsigned int lhs_token = block_indices[threadIdx.x];
-            if (rhs_score > lhs_score || (rhs_score == lhs_score && rhs_token < lhs_token)) {
-                block_values[threadIdx.x] = rhs_score;
-                block_indices[threadIdx.x] = rhs_token;
-            }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0u) dst[0] = block_indices[0];
-}
-
-template<typename ScoreAt>
-__device__ __forceinline__ void antfly_mtp_masked_select_impl(
-    unsigned int* dst,
-    const float* assistant_hidden,
-    ScoreAt score_at,
-    const void* centroid_weight,
-    const float* token_ordering,
-    unsigned int hidden_size,
-    unsigned int vocab_size,
-    unsigned int num_centroids,
-    unsigned int top_k,
-    unsigned int use_inverse_ordering,
-    unsigned int centroid_weight_dtype
-) {
-    __shared__ float centroid_scores[4096];
-
-    if (vocab_size == 0u || hidden_size == 0u || num_centroids == 0u || num_centroids > 4096u || top_k == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-    if (top_k > 128u) top_k = 128u;
-    unsigned int cluster_size = vocab_size / num_centroids;
-    if (cluster_size == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-
-    for (unsigned int centroid = threadIdx.x; centroid < num_centroids; centroid += blockDim.x) {
-        unsigned int row_base = centroid * hidden_size;
-        float sum = 0.0f;
-        for (unsigned int i = 0u; i < hidden_size; ++i) {
-            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
-        }
-        centroid_scores[centroid] = sum;
-    }
-    __syncthreads();
-
-    antfly_mtp_rank_and_select(dst, score_at, centroid_scores, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
-}
-
-// tile-codegen:begin selection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
-    antfly_mtp_masked_select_impl(dst, assistant_hidden, antfly_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
-}
-// tile-codegen:end selection.direct.1 family
-
-// tile-codegen:begin selection.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_centroid_scores_hidden_f32(
-    float* centroid_scores,
-    const float* assistant_hidden,
-    const void* centroid_weight,
-    unsigned int hidden_size,
-    unsigned int num_centroids,
-    unsigned int centroid_weight_dtype
-) {
-    __shared__ float partial[256];
-    unsigned int centroid = blockIdx.x;
-    unsigned int tid = threadIdx.x;
-    if (centroid >= num_centroids || hidden_size == 0u) return;
-
-    unsigned int row_base = centroid * hidden_size;
-    float sum = 0.0f;
-    for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-        sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
-    }
-    partial[tid] = sum;
-    __syncthreads();
-        for (unsigned int stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0u) centroid_scores[centroid] = partial[0];
-}
-// tile-codegen:end selection.direct.2 family
-
-// tile-codegen:begin selection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_centroid_topk_u32(
-    unsigned int* top_centroids,
-    const float* centroid_scores,
-    unsigned int num_centroids,
-    unsigned int top_k
-) {
-    __shared__ float top_scores[128];
-    __shared__ unsigned int top_ids[128];
-    if (threadIdx.x != 0u) return;
-    if (top_k > 128u) top_k = 128u;
-    if (top_k == 0u) return;
-    for (unsigned int i = 0u; i < top_k; ++i) {
-        top_scores[i] = -3.402823466e+38f;
-        top_ids[i] = 0u;
-    }
-    for (unsigned int centroid = 0u; centroid < num_centroids; ++centroid) {
-        float score = centroid_scores[centroid];
-        unsigned int insert_at = top_k;
-        for (unsigned int i = 0u; i < top_k; ++i) {
-            if (score > top_scores[i]) {
-                insert_at = i;
-                break;
-            }
-        }
-        if (insert_at == top_k) continue;
-        for (unsigned int i = top_k - 1u; i > insert_at; --i) {
-            top_scores[i] = top_scores[i - 1u];
-            top_ids[i] = top_ids[i - 1u];
-        }
-        top_scores[insert_at] = score;
-        top_ids[insert_at] = centroid;
-    }
-    for (unsigned int i = 0u; i < top_k; ++i) top_centroids[i] = top_ids[i];
-}
-// tile-codegen:end selection.direct.3 family
-
-// tile-codegen:begin selection.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_restricted_lm_head_scores_f32(
-    float* partial_values,
-    unsigned int* partial_tokens,
-    const float* assistant_hidden,
-    const void* lm_head_weight,
-    const float* token_ordering,
-    const unsigned int* top_centroids,
-    unsigned int hidden_size,
-    unsigned int vocab_size,
-    unsigned int num_centroids,
-    unsigned int top_k,
-    unsigned int lm_head_dtype
-) {
-    __shared__ float partial[256];
-    unsigned int candidate = blockIdx.x;
-    unsigned int tid = threadIdx.x;
-    unsigned int cluster_size = num_centroids == 0u ? 0u : vocab_size / num_centroids;
-    unsigned int candidate_count = top_k * cluster_size;
-    if (candidate >= candidate_count || cluster_size == 0u || hidden_size == 0u) return;
-
-    unsigned int top_slot = candidate / cluster_size;
-    unsigned int offset = candidate - top_slot * cluster_size;
-    unsigned int ordered_pos = top_centroids[top_slot] * cluster_size + offset;
-    float token_f = ordered_pos < vocab_size ? token_ordering[ordered_pos] : -1.0f;
-    unsigned int token = token_f >= 0.0f ? (unsigned int)token_f : 0u;
-    bool valid = token_f >= 0.0f && token < vocab_size;
-
-    float sum = valid ? 0.0f : -3.402823466e+38f;
-    if (valid) {
-        unsigned int row_base = token * hidden_size;
-        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
-        }
-    }
-    partial[tid] = sum;
-    __syncthreads();
-        for (unsigned int stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            partial[tid] += partial[tid + stride];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0u) {
-        partial_values[candidate] = partial[0];
-        partial_tokens[candidate] = token;
-    }
-}
-// tile-codegen:end selection.direct.4 family
-
-// tile-codegen:begin selection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_reduce_token_scores_f32(
-    unsigned int* dst,
-    const float* partial_values,
-    const unsigned int* partial_tokens,
-    unsigned int candidate_count
-) {
-    __shared__ float block_values[256];
-    __shared__ unsigned int block_indices[256];
-    unsigned int tid = threadIdx.x;
-    float best_score = -3.402823466e+38f;
-    unsigned int best_token = 0u;
-    for (unsigned int i = tid; i < candidate_count; i += blockDim.x) {
-        float score = partial_values[i];
-        unsigned int token = partial_tokens[i];
-        if (score > best_score || (score == best_score && token < best_token)) {
-            best_score = score;
-            best_token = token;
-        }
-    }
-    block_values[tid] = best_score;
-    block_indices[tid] = best_token;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x >> 1; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            float rhs_score = block_values[tid + stride];
-            unsigned int rhs_token = block_indices[tid + stride];
-            float lhs_score = block_values[tid];
-            unsigned int lhs_token = block_indices[tid];
-            if (rhs_score > lhs_score || (rhs_score == lhs_score && rhs_token < lhs_token)) {
-                block_values[tid] = rhs_score;
-                block_indices[tid] = rhs_token;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0u) dst[0] = block_indices[0];
-}
-// tile-codegen:end selection.direct.5 family
-
-// tile-codegen:begin selection.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_gemma4_mtp_masked_argmax_f32(
-    unsigned int* dst,
-    const float* logits,
-    const float* centroid_logits,
-    const float* token_ordering,
-    unsigned int vocab_size,
-    unsigned int num_centroids,
-    unsigned int top_k,
-    unsigned int use_inverse_ordering
-) {
-
-    if (vocab_size == 0u || num_centroids == 0u || top_k == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-    if (top_k > 128u) top_k = 128u;
-    unsigned int cluster_size = vocab_size / num_centroids;
-    if (cluster_size == 0u) {
-        if (threadIdx.x == 0u) dst[0] = 0u;
-        return;
-    }
-
-    antfly_mtp_rank_and_select(dst, antfly_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
-}
-// tile-codegen:end selection.direct.7 family
-
 __device__ bool antfly_gemma4_mtp_token_is_eos_u32(unsigned int token, const int* eos_token_ids, unsigned int eos_count) {
     for (unsigned int i = 0u; i < eos_count; ++i) {
         int eos = eos_token_ids[i];
@@ -12689,6 +12357,96 @@ extern "C" __global__ void antfly_route_reduce(const float *route_output, const 
     antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
 }
 // tile-codegen:end routing.route_select family
+// tile-codegen:begin selection.cluster_screened_argmax family (do not edit; run: zig build tile-kernel-codegen -- --write)
+static __device__ __forceinline__ float antfly_cluster_screen_weight(const unsigned char *w, unsigned int row, unsigned int col, unsigned int hidden, unsigned int type) {
+    if (type == 4u) {
+        const unsigned char *b = w + (unsigned long long)row * (hidden / 32u) * 34u + (unsigned long long)(col / 32u) * 34u;
+        return __half2float(__ushort_as_half(*(const unsigned short *)b)) * float(((const signed char *)(b + 2))[col % 32u]);
+    }
+    const unsigned long long i = (unsigned long long)row * hidden + col;
+    if (type == 1u) return __uint_as_float(((unsigned int)((const unsigned short *)w)[i]) << 16);
+    if (type == 3u) return __half2float(((const __half *)w)[i]);
+    return ((const float *)w)[i];
+}
+// Lane-strided FMA dot of `x` with row `row`, summed by an xor butterfly.
+static __device__ __forceinline__ float antfly_cluster_screen_dot(const float *x, const unsigned char *w, unsigned int row, unsigned int hidden, unsigned int type, unsigned int lane) {
+    float sum = 0.0f;
+    for (unsigned int c = lane; c < hidden; c += 32u) sum = fmaf(x[c], antfly_cluster_screen_weight(w, row, c, hidden, type), sum);
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    return sum;
+}
+static __device__ __forceinline__ bool antfly_cluster_screen_better(float score, unsigned int index, float best, unsigned int best_index) {
+    return score > best || (score == best && index < best_index);
+}
+static __device__ __forceinline__ void antfly_cluster_screen_scores_row(const float *x, const unsigned char *w, float *scores, unsigned int hidden, unsigned int rows, unsigned int type, unsigned int row, unsigned int lane) {
+    if (row >= rows) return;
+    const float sum = antfly_cluster_screen_dot(x, w, row, hidden, type, lane);
+    if (lane == 0u) scores[row] = sum;
+}
+static __device__ __forceinline__ void antfly_cluster_screen_select_row(const float *scores, unsigned int *ids, unsigned int clusters, unsigned int top_k, unsigned int row, unsigned int lane) {
+    if (row >= clusters) return;
+    float own = scores[row]; if (isnan(own)) own = (-__int_as_float(0x7f800000));
+    unsigned int rank = 0u;
+    for (unsigned int c = lane; c < clusters; c += 32u) {
+        float other = scores[c]; if (isnan(other)) other = (-__int_as_float(0x7f800000));
+        rank += (other > own || (other == own && c < row)) ? 1u : 0u;
+    }
+    for (unsigned int off = 16u; off > 0u; off >>= 1u) rank += __shfl_xor_sync(0xffffffffu, rank, off);
+    if (lane == 0u && rank < top_k) ids[rank] = row;
+}
+static __device__ __forceinline__ void antfly_cluster_screen_candidates_group(const float *x, const unsigned char *w, const float *ordering, const unsigned int *ids,
+        float *partial_scores, unsigned int *partial_tokens, unsigned int *partial_candidates,
+        float *group_score, unsigned int *group_token, unsigned int *group_candidate,
+        unsigned int hidden, unsigned int vocab, unsigned int clusters, unsigned int top_k, unsigned int type, unsigned int group, unsigned int sg, unsigned int lane) {
+    const unsigned int size = vocab / clusters;
+    const unsigned int candidate = group * 8u + sg;
+    float score = (-__int_as_float(0x7f800000)); unsigned int token = 0u;
+    if (candidate < top_k * size) {
+        const float mapped = ordering[ids[candidate / size] * size + candidate % size];
+        const bool valid = isfinite(mapped) && mapped >= 0.0f && mapped < float(vocab) && floor(mapped) == mapped;
+        if (valid) { token = (unsigned int)mapped; score = antfly_cluster_screen_dot(x, w, token, hidden, type, lane); }
+    }
+    if (lane == 0u) { group_score[sg] = score; group_token[sg] = token; group_candidate[sg] = candidate; }
+    __syncthreads();
+    if (sg == 0u && lane == 0u) {
+        float best = group_score[0]; unsigned int best_token = group_token[0], best_candidate = group_candidate[0];
+        for (unsigned int i = 1u; i < 8u; ++i) {
+            if (antfly_cluster_screen_better(group_score[i], group_candidate[i], best, best_candidate)) { best = group_score[i]; best_token = group_token[i]; best_candidate = group_candidate[i]; }
+        }
+        partial_scores[group] = best; partial_tokens[group] = best_token; partial_candidates[group] = best_candidate;
+    }
+}
+static __device__ __forceinline__ void antfly_cluster_screen_final_group(const float *partial_scores, const unsigned int *partial_tokens, const unsigned int *partial_candidates, unsigned int *token_out,
+        float *best_score, unsigned int *best_token, unsigned int *best_candidate, unsigned int partials, unsigned int tid) {
+    float best = (-__int_as_float(0x7f800000)); unsigned int token = 0u, candidate = 0xffffffffu;
+    for (unsigned int i = tid; i < partials; i += 256u) {
+        if (antfly_cluster_screen_better(partial_scores[i], partial_candidates[i], best, candidate)) { best = partial_scores[i]; token = partial_tokens[i]; candidate = partial_candidates[i]; }
+    }
+    best_score[tid] = best; best_token[tid] = token; best_candidate[tid] = candidate;
+    __syncthreads();
+    for (unsigned int stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && antfly_cluster_screen_better(best_score[tid + stride], best_candidate[tid + stride], best_score[tid], best_candidate[tid])) {
+            best_score[tid] = best_score[tid + stride]; best_token[tid] = best_token[tid + stride]; best_candidate[tid] = best_candidate[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) token_out[0] = best_score[0] > (-__int_as_float(0x7f800000)) ? best_token[0] : 0u;
+}
+extern "C" __global__ void antfly_cluster_screen_scores(const float *x, const unsigned char *w, float *scores, unsigned int hidden, unsigned int clusters, unsigned int centroid_type) {
+    antfly_cluster_screen_scores_row(x, w, scores, hidden, clusters, centroid_type, blockIdx.x * 8u + (threadIdx.x >> 5), threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_cluster_screen_select(const float *scores, unsigned int *ids, unsigned int clusters, unsigned int top_k) {
+    antfly_cluster_screen_select_row(scores, ids, clusters, top_k, blockIdx.x * 8u + (threadIdx.x >> 5), threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_cluster_screen_candidates(const float *x, const unsigned char *w, const float *ordering, const unsigned int *ids, float *partial_scores, unsigned int *partial_tokens, unsigned int *partial_candidates, unsigned int hidden, unsigned int vocab, unsigned int clusters, unsigned int top_k, unsigned int weight_type) {
+    __shared__ float group_score[8]; __shared__ unsigned int group_token[8]; __shared__ unsigned int group_candidate[8];
+    antfly_cluster_screen_candidates_group(x, w, ordering, ids, partial_scores, partial_tokens, partial_candidates, group_score, group_token, group_candidate, hidden, vocab, clusters, top_k, weight_type, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_cluster_screen_final(const float *partial_scores, const unsigned int *partial_tokens, const unsigned int *partial_candidates, unsigned int *token_out, unsigned int partials) {
+    __shared__ float best_score[256]; __shared__ unsigned int best_token[256]; __shared__ unsigned int best_candidate[256];
+    antfly_cluster_screen_final_group(partial_scores, partial_tokens, partial_candidates, token_out, best_score, best_token, best_candidate, partials, threadIdx.x);
+}
+// tile-codegen:end selection.cluster_screened_argmax family
 // tile-codegen:begin projection.quant_matmul family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include <mma.h>
 __device__ __forceinline__ float antfly_qmm_half(const unsigned char *p) { return __half2float(__ushort_as_half((unsigned short)(p[0] | (p[1] << 8)))); }

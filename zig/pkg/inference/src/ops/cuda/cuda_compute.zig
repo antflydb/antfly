@@ -69,9 +69,6 @@ const tryFlorenceCudnnConv = florence_family.tryFlorenceCudnnConv;
 const CudaA4bRuntime = gemma4_family.CudaA4bRuntime;
 const PleGatePrefillProfile = gemma4_family.PleGatePrefillProfile;
 const gemma4MtpPreproject = gemma4_family.gemma4MtpPreproject;
-const gemma4MtpMaskedSelect = gemma4_family.gemma4MtpMaskedSelect;
-const gemma4MtpMaskedSelectFromHidden = gemma4_family.gemma4MtpMaskedSelectFromHidden;
-const gemma4MtpMaskedArgmax = gemma4_family.gemma4MtpMaskedArgmax;
 const gemma4MtpVerifyCommitDeviceResult = gemma4_family.gemma4MtpVerifyCommitDeviceResult;
 const gemma4VisionNormRope = gemma4_family.gemma4VisionNormRope;
 const glideGatedFfnNoBias = glide_family.glideGatedFfnNoBias;
@@ -28817,54 +28814,107 @@ fn linearNoBiasArgmaxLastRowTensor(ctx: *anyopaque, input: CT, weight: CT, rows:
     return createI32ScalarTensorFromLease(self, &token_device);
 }
 
-test "CUDA restricted projection selects independent tokens from one scratch bank" {
+/// Cluster-screened vocabulary argmax (`lib/tile` `cluster_screened_argmax`)
+/// as a device token, without a host read.
+fn clusterScreenedArgmaxTensor(ctx: *anyopaque, request: *const ops.ClusterScreenedArgmaxRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.hidden_size == 0 or request.vocab_size == 0 or request.clusters == 0 or request.top_k == 0 or
+        request.top_k > request.clusters or request.vocab_size % request.clusters != 0) return null;
+    const hidden = tensorFromCt(request.hidden);
+    const ordering = tensorFromCt(request.ordering);
+    const vocab_weight = tensorFromCt(request.vocab_weight);
+    const centroid_weight = tensorFromCt(request.centroid_weight);
+    try ensureF32(hidden);
+    try ensureF32(ordering);
+    try ensureCount(hidden, request.hidden_size);
+    try ensureCount(ordering, request.vocab_size);
+    const weight_type = clusterScreenWeightType(vocab_weight, request.vocab_size, request.hidden_size) orelse return null;
+    const centroid_type = clusterScreenWeightType(centroid_weight, request.clusters, request.hidden_size) orelse return null;
+    const groups = @import("antfly_tile").cluster_screened_argmax.candidateGroups(request.top_k, request.vocab_size / request.clusters);
+    const word = @sizeOf(u32);
+    const ids_at = request.clusters;
+    const partials_at = ids_at + request.top_k;
+    const words = partials_at + 3 * groups;
+    var bank = try allocTokenTransferScratch(self, words * word);
+    defer releaseDeviceBuffer(self, &bank);
+    var token_device = try allocGreedyTokenDeviceBuffer(self, @sizeOf(i32));
+    errdefer releaseDeviceBufferLease(self, &token_device);
+    const launched = try self.kernels.launchClusterScreenedArgmax(
+        &self.ctx,
+        token_device.buffer,
+        try bank.borrowRange(0, request.clusters * word),
+        try bank.borrowRange(ids_at * word, request.top_k * word),
+        try bank.borrowRange(partials_at * word, groups * word),
+        try bank.borrowRange((partials_at + groups) * word, groups * word),
+        try bank.borrowRange((partials_at + 2 * groups) * word, groups * word),
+        hidden.buffer,
+        vocab_weight.buffer,
+        centroid_weight.buffer,
+        ordering.buffer,
+        request.hidden_size,
+        request.vocab_size,
+        request.clusters,
+        request.top_k,
+        weight_type,
+        centroid_type,
+    );
+    if (!launched) {
+        releaseDeviceBufferLease(self, &token_device);
+        return null;
+    }
+    self.stats.launch_linear += 2;
+    self.stats.launch_argmax += 1;
+    return createI32ScalarTensorFromLease(self, &token_device);
+}
+
+/// The screen's weight code for a `rows` x `hidden` matrix: 0 F32, 1 BF16,
+/// 3 F16, 4 Q8_0; null for any other storage.
+fn clusterScreenWeightType(tensor: anytype, rows: usize, hidden: usize) ?u32 {
+    if (tensor.quant_type) |quant| {
+        if (quant != .known or quant.known != .Q8_0 or hidden % 32 != 0) return null;
+        if (tensor.buffer.len < rows * (hidden / 32) * 34) return null;
+        return 4;
+    }
+    const code: u32, const width: usize = switch (tensor.dtype) {
+        .f32 => .{ 0, 4 },
+        .bf16 => .{ 1, 2 },
+        .f16 => .{ 3, 2 },
+        else => return null,
+    };
+    if (tensor.buffer.len < rows * hidden * width) return null;
+    return code;
+}
+
+test "CUDA cluster-screened argmax picks the best token of the best clusters" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const key = "ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION";
-    var setting = try TestEnvGuard.captureAndClear(a, key);
-    defer setting.restore(a);
-    if (setenv(key, "1", 1) != 0) return error.TestEnvironmentUnavailable;
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     const cb = compute.computeBackend();
+    // Three clusters of two tokens; ordering lists tokens {1,5}, {2,3}, {4,0}.
     const centroids = try cb.fromFloat32Shape(&.{ 4, 0, 1, 1, 0, 4 }, &.{ 3, 2 });
     defer cb.free(centroids);
     const weights = try cb.fromFloat32Shape(&.{ 0, 1, 1, 0, 3, 3, 3, 3, 0, 4, 5, 0 }, &.{ 6, 2 });
     defer cb.free(weights);
     const order = try cb.fromFloat32Shape(&.{ 1, 5, 2, 3, 4, 0 }, &.{6});
     defer cb.free(order);
-    const workspace = @import("../../execution/stream_workspace.zig");
-    for ([_][2]f32{ .{ 1, 0 }, .{ 0, 1 } }, [_]u32{ 5, 4 }) |row, expected| {
+    for ([_][2]f32{ .{ 1, 0 }, .{ 0, 1 } }, [_]i32{ 5, 4 }) |row, expected| {
         const hidden = try cb.fromFloat32Shape(&row, &.{ 1, 2 });
         defer cb.free(hidden);
-        const request = ops.Gemma4MtpMaskedSelectFromHiddenRequest{
-            .assistant_hidden = hidden,
-            .lm_head_weight = weights,
+        const token = (try cb.clusterScreenedArgmaxTensor(&.{
+            .hidden = hidden,
+            .vocab_weight = weights,
             .centroid_weight = centroids,
-            .token_ordering = order,
+            .ordering = order,
             .hidden_size = 2,
             .vocab_size = 6,
-            .num_centroids = 3,
+            .clusters = 3,
             .top_k = 1,
-        };
-        var plan: workspace.Plan = .{};
-        var scope = workspace.Scope.observe(&plan);
-        compute.execution_scope = &scope;
-        defer compute.execution_scope = null;
-        const actual = try cb.gemma4MtpMaskedSelectFromHidden(&request);
-        try std.testing.expectEqual(expected, actual orelse return error.ExpectedRestrictedProjection);
-        try std.testing.expect(plan.finishNoOutput());
-        try std.testing.expectEqual(@as(usize, 1), plan.count);
-        try std.testing.expect(plan.events[0].operation_scratch);
-        try std.testing.expectEqual(@as(u32, 9 * @sizeOf(u32)), plan.allocations[0].bytes);
-        const layout = try plan.layout(0);
-        var arena = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, layout.bytes);
-        defer arena.free(&compute.ctx);
-        var bound = try workspace.Scope.bind(&plan, layout, arena.ptr, arena.len);
-        compute.execution_scope = &bound;
-        const hits = compute.stats.mtp_masked_select_hidden_fused_hits;
-        try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, cb.gemma4MtpMaskedSelectFromHidden(&request));
-        try std.testing.expectEqual(hits, compute.stats.mtp_masked_select_hidden_fused_hits);
+        })) orelse return error.ExpectedClusterScreen;
+        defer cb.free(token);
+        const values = try cb.toFloat32(token, a);
+        defer a.free(values);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(expected)), values[0]);
     }
 }
 
@@ -39530,9 +39580,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .projectImageFeatures = &florenceProjectImageFeaturesOp,
         },
         .speculative = .{
-            .maskedArgmax = &gemma4MtpMaskedArgmax,
-            .maskedSelect = &gemma4MtpMaskedSelect,
-            .maskedSelectFromHidden = &gemma4MtpMaskedSelectFromHidden,
             .preproject = &gemma4MtpPreproject,
             .verifyCommit = &gemma4MtpVerifyCommit,
         },
@@ -39646,6 +39693,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .argmaxLastRowSuppressTensor = &argmaxLastRowSuppressTensor,
     .linearNoBiasArgmaxLastRow = &linearNoBiasArgmaxLastRow,
     .linearNoBiasArgmaxLastRowTensor = &linearNoBiasArgmaxLastRowTensor,
+    .clusterScreenedArgmaxTensor = &clusterScreenedArgmaxTensor,
     .linearNoBiasArgmaxLastRowSuppressTensor = &linearNoBiasArgmaxLastRowSuppressTensor,
     .linearNoBiasArgmaxRowsSuppress = &linearNoBiasArgmaxRowsSuppress,
     .linearNoBiasQkv = &linearNoBiasQkv,

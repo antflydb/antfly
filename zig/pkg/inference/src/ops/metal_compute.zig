@@ -2064,8 +2064,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ocr_carrier_allocations: usize = 0,
     ocr_carrier_reuses: usize = 0,
     ocr_last_stage_samples: u64 = 0,
-    mtp_ordering_device_cache: ?MetalTensor = null,
-    mtp_ordering_weight_name: ?[]u8 = null,
+    screen_ordering_device_cache: ?MetalTensor = null,
+    screen_ordering_weight_name: ?[]u8 = null,
     attention_mask_device_cache: ?MetalTensor = null,
     attention_mask_values_cache: []i64 = &.{},
     attention_mask_batch: usize = 0,
@@ -6980,8 +6980,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.resetBackendKvCache();
         self.cyclic_page_table_cache.deinit(self.allocator);
         for (&self.ocr_carriers) |*entry| if (entry.*) |*tensor| tensor.deinit();
-        if (self.mtp_ordering_device_cache) |*tensor| tensor.deinit();
-        if (self.mtp_ordering_weight_name) |name| self.allocator.free(name);
+        if (self.screen_ordering_device_cache) |*tensor| tensor.deinit();
+        if (self.screen_ordering_weight_name) |name| self.allocator.free(name);
         if (self.attention_mask_device_cache) |*tensor| tensor.deinit();
         if (self.attention_mask_values_cache.len != 0) self.allocator.free(self.attention_mask_values_cache);
         if (self.deberta_relative_index_device_cache) |*tensor| tensor.deinit();
@@ -41414,7 +41414,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             null;
     }
 
-    pub fn ensureMtpHeadLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
+    pub fn ensureScreenedHeadLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
         const buf = toBuf(weight);
         if (buf.quantized_storage == null and buf.runtime_quantized_storage == null)
             return self.ensureDynamicLinearSlot(weight, bias, in_dim, out_dim);
@@ -41432,13 +41432,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return slot;
     }
 
-    pub fn mtpOrderingDeviceTensor(self: *MetalCompute, ordering: CT, vocab: usize) !MetalTensor {
+    pub fn screenOrderingDeviceTensor(self: *MetalCompute, ordering: CT, vocab: usize) !MetalTensor {
         const buf = toBuf(ordering);
         if (buf.mutable_state) return error.UnsupportedTensorType;
         const name = buf.weight_handle_name orelse return self.ownedDeviceMetalTensorFromCt(ordering);
-        if (self.mtp_ordering_weight_name) |cached_name| {
+        if (self.screen_ordering_weight_name) |cached_name| {
             if (std.mem.eql(u8, cached_name, name)) {
-                if (self.mtp_ordering_device_cache) |*cached| {
+                if (self.screen_ordering_device_cache) |*cached| {
                     if (cached.elemCount() == vocab) return cached.retainedCopy();
                 }
             }
@@ -41447,11 +41447,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer self.retireTemporaryWorkspaceValue(&uploaded);
         if (uploaded.elemCount() != vocab or uploaded.dtype != .f32 or !uploaded.isDevice()) return error.InvalidTensorShape;
         const copied_name = try self.allocator.dupe(u8, name);
-        if (self.mtp_ordering_device_cache) |*cached| cached.deinit();
-        if (self.mtp_ordering_weight_name) |old| self.allocator.free(old);
-        self.mtp_ordering_device_cache = uploaded;
-        self.mtp_ordering_weight_name = copied_name;
-        return self.mtp_ordering_device_cache.?.retainedCopy();
+        if (self.screen_ordering_device_cache) |*cached| cached.deinit();
+        if (self.screen_ordering_weight_name) |old| self.allocator.free(old);
+        self.screen_ordering_device_cache = uploaded;
+        self.screen_ordering_weight_name = copied_name;
+        return self.screen_ordering_device_cache.?.retainedCopy();
     }
 
     fn linearNoBiasArgmaxLastRowOp(
@@ -41780,6 +41780,51 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         )) return tokens;
         allocator.free(tokens);
         return null;
+    }
+
+    fn clusterScreenedArgmaxTensorOp(ctx: *anyopaque, request: *const ops.ClusterScreenedArgmaxRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (request.hidden_size == 0 or request.vocab_size == 0 or request.clusters == 0 or request.top_k == 0 or
+            request.top_k > request.clusters or request.vocab_size % request.clusters != 0) return null;
+        var vocab_bias_view: Buf = undefined;
+        var vocab_bias_shape: [1]i64 = undefined;
+        const vocab_bias = try self.borrowedZeroBiasBuf(&vocab_bias_view, &vocab_bias_shape, request.vocab_size);
+        var centroid_bias_view: Buf = undefined;
+        var centroid_bias_shape: [1]i64 = undefined;
+        const centroid_bias = try self.borrowedZeroBiasBuf(&centroid_bias_view, &centroid_bias_shape, request.clusters);
+        const vocab_slot = (try self.ensureScreenedHeadLinearSlot(request.vocab_weight, vocab_bias, request.hidden_size, request.vocab_size)) orelse return null;
+        const centroid_slot = (try self.ensureScreenedHeadLinearSlot(request.centroid_weight, centroid_bias, request.hidden_size, request.clusters)) orelse return null;
+        var input = try self.ownedDeviceMetalTensorFromCt(request.hidden);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        var ordering = try self.screenOrderingDeviceTensor(request.ordering, request.vocab_size);
+        defer self.retireTemporaryWorkspaceValue(&ordering);
+        if (input.dtype != .f32 or input.elemCount() != request.hidden_size or ordering.dtype != .f32 or !input.isDevice() or !ordering.isDevice()) return null;
+        var token = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i32, .private, &.{1});
+        errdefer self.retireTemporaryWorkspaceValue(&token);
+        const rc = metal_runtime.antfly_metal_decode_runtime_cluster_screen_argmax_into(
+            runtime,
+            vocab_slot,
+            centroid_slot,
+            input.deviceHandle(),
+            input.deviceByteOffset(),
+            ordering.deviceHandle(),
+            ordering.deviceByteOffset(),
+            request.hidden_size,
+            request.vocab_size,
+            request.clusters,
+            request.top_k,
+            token.deviceHandle(),
+            token.deviceByteOffset(),
+        );
+        if (rc != 0) {
+            if (getenvBool("ANTFLY_METAL_TRACE_DEVICE_ROUTES")) std.debug.print("metal_device_routes: cluster_screen declined rc={d}\n", .{rc});
+            self.retireTemporaryWorkspaceValue(&token);
+            return null;
+        }
+        const result = try self.ctFromOwnedMetalTensor(token);
+        setIntegerBounds(toBuf(result), .{ .minimum = 0, .maximum = @as(i64, @intCast(request.vocab_size)) - 1 }, true);
+        return result;
     }
 
     fn argmaxTokenTensorOp(ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT {
@@ -43287,12 +43332,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.trainingSumSquaresManyF32 = trainingSumSquaresManyF32Op;
         vt.argmaxLastRow = argmaxLastRowOp;
         vt.argmaxLastRowFirstSeeded = argmaxLastRowFirstSeeded;
-        vt.regions.speculative.maskedSelectFromHidden = gemma4MtpMaskedSelectFromHiddenOp;
         vt.linearNoBiasArgmaxLastRow = linearNoBiasArgmaxLastRowOp;
         vt.argmaxRows = argmaxRowsOp;
         vt.argmaxRowsSuppress = argmaxRowsSuppressOp;
         vt.argmaxLastRowSuppressTensor = argmaxLastRowSuppressTensorOp;
         vt.argmaxTokenTensor = argmaxTokenTensorOp;
+        vt.clusterScreenedArgmaxTensor = clusterScreenedArgmaxTensorOp;
         vt.sampleLastRow = sampleLastRowOp;
         vt.zeroTensor = zeroTensorOp;
         vt.subtract = subtractOp;
@@ -43675,7 +43720,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const runActiveA4bMoeLayerDeviceMt = gemma4_family.runActiveA4bMoeLayerDeviceMt;
     const runGemma4MultirowDecode = gemma4_family.runGemma4MultirowDecode;
     const runCoordinatedGemma4Rows = gemma4_family.runCoordinatedGemma4Rows;
-    const gemma4MtpMaskedSelectFromHiddenOp = gemma4_family.gemma4MtpMaskedSelectFromHiddenOp;
     const glinerBoundaryPackedQkvOp = gliner_family.glinerBoundaryPackedQkvOp;
     const glinerBoundaryFusedFfnOp = gliner_family.glinerBoundaryFusedFfnOp;
     const glinerBoundaryScopeOp = gliner_family.glinerBoundaryScopeOp;

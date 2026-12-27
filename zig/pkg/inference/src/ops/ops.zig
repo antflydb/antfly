@@ -953,38 +953,20 @@ pub const SampleLastRowRequest = struct {
     token_history: []const i64 = &.{},
 };
 
-pub const Gemma4MtpMaskedArgmaxRequest = struct {
-    logits: CT,
-    centroid_logits: CT,
-    token_ordering: CT,
-    vocab_size: usize,
-    num_centroids: usize,
-    top_k: usize,
-    use_inverse_ordering: bool = false,
-};
-
-pub const Gemma4MtpMaskedSelectRequest = struct {
-    assistant_hidden: CT,
-    logits: CT,
+/// Cluster-screened vocabulary argmax (`lib/tile` `cluster_screened_argmax`):
+/// the greedy token of `vocab_weight * hidden`, scored only over the `top_k`
+/// clusters whose `centroid_weight` rows score highest. `ordering` lists the
+/// vocabulary by cluster as F32 token ids (`vocab / clusters` per cluster).
+pub const ClusterScreenedArgmaxRequest = struct {
+    /// One F32 row of `hidden_size`.
+    hidden: CT,
+    vocab_weight: CT,
     centroid_weight: CT,
-    token_ordering: CT,
+    ordering: CT,
     hidden_size: usize,
     vocab_size: usize,
-    num_centroids: usize,
+    clusters: usize,
     top_k: usize,
-    use_inverse_ordering: bool = false,
-};
-
-pub const Gemma4MtpMaskedSelectFromHiddenRequest = struct {
-    assistant_hidden: CT,
-    lm_head_weight: CT,
-    centroid_weight: CT,
-    token_ordering: CT,
-    hidden_size: usize,
-    vocab_size: usize,
-    num_centroids: usize,
-    top_k: usize,
-    use_inverse_ordering: bool = false,
 };
 
 pub const Gemma4MtpConcatOrder = enum(u32) {
@@ -3811,18 +3793,6 @@ pub const ComputeBackend = struct {
     };
 
     pub const SpeculativeRegion = struct {
-        /// Gemma4 MTP masked embedding selection. Backends may keep centroid
-        /// top-k and restricted-token argmax on device; callers fall back to
-        /// the portable host implementation when unsupported.
-        maskedArgmax: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedArgmaxRequest) anyerror!?u32 = null,
-        /// Gemma4 MTP masked embedding selection fused with the assistant
-        /// hidden-to-centroid projection. Backends return null when unsupported
-        /// so callers can use centroid linear + masked argmax.
-        maskedSelect: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedSelectRequest) anyerror!?u32 = null,
-        /// Gemma4 MTP masked embedding selection fused all the way from
-        /// assistant hidden state to the restricted LM-head argmax. Backends
-        /// return null when unsupported so callers can compute full logits.
-        maskedSelectFromHidden: ?*const fn (ctx: *anyopaque, request: *const Gemma4MtpMaskedSelectFromHiddenRequest) anyerror!?u32 = null,
         /// Gemma4 MTP preprojection helper. Backends may fuse the target
         /// embedding/activation concat with pre_projection.weight; callers
         /// fall back to concat + linear when unsupported.
@@ -5005,6 +4975,10 @@ pub const ComputeBackend = struct {
         /// tensor of one element, for `embeddingLookupTensor`, computed
         /// without a host read.
         argmaxTokenTensor: ?*const fn (ctx: *anyopaque, logits: CT, dim: usize, suppress_token_ids: []const i32) anyerror!?CT = null,
+        /// The greedy token of a cluster-screened vocabulary head as a device
+        /// integer tensor of one element (`ClusterScreenedArgmaxRequest`),
+        /// computed without a host read.
+        clusterScreenedArgmaxTensor: ?*const fn (ctx: *anyopaque, request: *const ClusterScreenedArgmaxRequest) anyerror!?CT = null,
 
         /// Sample a token id from the last row of a [rows, dim] tensor.
         /// Backends may return null to fall back to host materialization.
@@ -8053,6 +8027,11 @@ pub const ComputeBackend = struct {
         return null;
     }
 
+    pub fn clusterScreenedArgmaxTensor(self: *const ComputeBackend, request: *const ClusterScreenedArgmaxRequest) !?CT {
+        const op = self.vtable.clusterScreenedArgmaxTensor orelse return null;
+        return op(self.ptr, request);
+    }
+
     pub fn argmaxTokenTensor(self: *const ComputeBackend, logits: CT, dim: usize, suppress_token_ids: []const i32) !?CT {
         const op = self.vtable.argmaxTokenTensor orelse return null;
         return op(self.ptr, logits, dim, suppress_token_ids);
@@ -8096,27 +8075,6 @@ pub const ComputeBackend = struct {
     pub fn linearNoBiasArgmaxRowsSuppress(self: *const ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, suppress_token_ids: []const i32, allocator: std.mem.Allocator) !?[]u32 {
         if (self.vtable.linearNoBiasArgmaxRowsSuppress) |op| {
             return op(self.ptr, input, weight, rows, in_dim, out_dim, suppress_token_ids, allocator);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedArgmax(self: *const ComputeBackend, request: *const Gemma4MtpMaskedArgmaxRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedArgmax) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedSelect(self: *const ComputeBackend, request: *const Gemma4MtpMaskedSelectRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedSelect) |op| {
-            return op(self.ptr, request);
-        }
-        return null;
-    }
-
-    pub fn gemma4MtpMaskedSelectFromHidden(self: *const ComputeBackend, request: *const Gemma4MtpMaskedSelectFromHiddenRequest) !?u32 {
-        if (self.vtable.regions.speculative.maskedSelectFromHidden) |op| {
-            return op(self.ptr, request);
         }
         return null;
     }
