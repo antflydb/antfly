@@ -36,6 +36,8 @@ const projector_format = @import("projector_format.zig");
 const projector_common = @import("gemma4_projector.zig");
 const qwen2vl_types = @import("qwen2vl_types.zig");
 const qwen3vl_plan = @import("qwen3vl_plan.zig");
+const vision_ops = @import("qwen3vl_vision_ops.zig");
+const plan_mod = @import("../plan/root.zig");
 const gpt_arch = @import("gpt.zig");
 const gpt_config = @import("../models/gpt.zig");
 
@@ -1119,7 +1121,7 @@ const WeightCache = struct {
         return tensor;
     }
 
-    fn weight(self: *WeightCache, name: []const u8) !CT {
+    pub fn weight(self: *WeightCache, name: []const u8) !CT {
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "weight:{s}", .{name});
         defer self.allocator.free(key);
@@ -1137,7 +1139,7 @@ const WeightCache = struct {
         return self.insert(key, tensor);
     }
 
-    fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+    pub fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
         if (self.source == .shared_gguf) return self.weight(name);
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "linear:{d}:{d}:{s}", .{ in_dim, out_dim, name });
@@ -1760,29 +1762,36 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     for (0..2) |axis| for (0..prepared_images.len) |index| {
         @memcpy(positions[axis * rows + index * per_image ..][0..per_image], positions_one[axis * per_image ..][0..per_image]);
     };
-    const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
-    defer frame_group.deinit();
-    const tower_scopes = VisionTowerScopes.begin(cb);
-    defer tower_scopes.end();
-    for (0..cfg.block_count) |layer| {
-        try cb.checkExecutionControl();
-        try frame_group.begin(true);
-        const previous = hidden.?;
-        hidden = try encoderBlock(cb, allocator, &weights, cfg, previous, positions, rows, layer, prepared_images.len);
-        try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
-    }
-    if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images={d}\n", .{ limits.metal_frame_blocks, frame_group.submits, prepared_images.len });
-    if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
-    const normalized = try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
-    defer cb.free(normalized);
     const visual_rows = geometry.tokenCount();
+    // The planned tower merges every page's rows at once.
+    const planned_grouped: ?CT = if (plannedTowerServes(cb, cfg))
+        try plannedTower(cb, allocator, &weights, cfg, .{ .hidden = hidden.?, .positions = positions, .rows = rows, .images = prepared_images.len, .merged_rows = try admissionMul(visual_rows, prepared_images.len) })
+    else
+        null;
+    const normalized: ?CT = if (planned_grouped != null) null else eager: {
+        const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
+        var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
+        defer frame_group.deinit();
+        const tower_scopes = VisionTowerScopes.begin(cb);
+        defer tower_scopes.end();
+        for (0..cfg.block_count) |layer| {
+            try cb.checkExecutionControl();
+            try frame_group.begin(true);
+            const previous = hidden.?;
+            hidden = try encoderBlock(cb, allocator, &weights, cfg, previous, positions, rows, layer, prepared_images.len);
+            try frame_group.finishBlock(previous, layer + 1 == cfg.block_count);
+        }
+        if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images={d}\n", .{ limits.metal_frame_blocks, frame_group.submits, prepared_images.len });
+        if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
+        break :eager try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
+    };
+    defer if (normalized) |tensor| cb.free(tensor);
     // Metal's qualified merger projects one page at a time. CUDA's device
     // schedule merges the packed rows once; both can publish to mixed owners.
-    const grouped: ?CT = if (device_features and cb.kind() == .cuda)
-        try mergeProjectedRows(cb, allocator, &weights, cfg, normalized, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
+    const grouped: ?CT = if (planned_grouped) |planned| planned else if (device_features and cb.kind() == .cuda)
+        try mergeProjectedRows(cb, allocator, &weights, cfg, normalized.?, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
     else
         null;
     defer if (grouped) |tensor| cb.free(tensor);
@@ -1790,7 +1799,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     for (output, 0..) |*value, index| {
         try cb.checkExecutionControl();
         const local: ?CT = if (grouped == null) merged: {
-            const slice = try cb.sliceRows2D(allocator, normalized, index * per_image, per_image, cfg.vision_hidden);
+            const slice = try cb.sliceRows2D(allocator, normalized.?, index * per_image, per_image, cfg.vision_hidden);
             defer cb.free(slice);
             break :merged try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
         } else null;
@@ -2712,9 +2721,18 @@ fn encodePreparedSingleImage(
     var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
     var framed_tail = false;
+    const planned_projected: ?CT = if (!collect_preprocess_evidence and vision_trace_layer == null and weights.source == .resident and plannedTowerServes(cb, cfg))
+        try plannedTower(cb, allocator, weights, cfg, .{ .hidden = hidden, .positions = positions, .rows = geometry.patchCount(), .images = 1, .merged_rows = geometry.tokenCount() })
+    else
+        null;
+    if (planned_projected) |planned| {
+        cb.free(hidden);
+        hidden = planned;
+        if (timing) blocks_ns = profileLap(true, &stage_started_at);
+    }
     const tower_scopes = VisionTowerScopes.begin(cb);
     defer tower_scopes.end();
-    for (0..cfg.block_count) |layer| {
+    for (0..if (planned_projected != null) 0 else cfg.block_count) |layer| {
         // GGUF-backed projector weights bypass ComputeBackend.getWeight, so
         // retain explicit bounded checkpoints even when those weights cache.
         (cb.checkExecutionControl() catch |zig017_err| {
@@ -2784,27 +2802,30 @@ fn encodePreparedSingleImage(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images=1\n", .{ limits.metal_frame_blocks, frame_group.submits });
-    if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
-    const post_norm = (layerNormNamed(cb, allocator, weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
-    hidden = post_norm;
-    failed_stage = "final_merge";
-    const projected = (mergeProjectedNamed(cb, allocator, weights, cfg, post_norm, geometry, "mm.0", "mm.2") catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
-    hidden = projected;
-    if (framed_tail) (frame_group.finishTail() catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const projected = if (planned_projected) |planned| planned else eager: {
+        if ((limits.metal_frame_blocks > 1 or limits.metal_frame_pipeline) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 vision_frame_blocks={d} vision_frame_submits={d} vision_frame_images=1\n", .{ limits.metal_frame_blocks, frame_group.submits });
+        if (stream_frames and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 vision_pipeline_enabled=1 vision_pipeline_submits={d} vision_pipeline_waits={d} vision_pipeline_overlaps={d}\n", .{ frame_group.submits, frame_group.waits, frame_group.overlaps });
+        const post_norm = (layerNormNamed(cb, allocator, weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
+            zig017_return_error = zig017_err;
+            return zig017_err;
+        });
+        if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
+        hidden = post_norm;
+        failed_stage = "final_merge";
+        const merged_projection = (mergeProjectedNamed(cb, allocator, weights, cfg, post_norm, geometry, "mm.0", "mm.2") catch |zig017_err| {
+            zig017_return_error = zig017_err;
+            return zig017_err;
+        });
+        if (framed_tail) frame_group.hold(hidden) else cb.free(hidden);
+        hidden = merged_projection;
+        if (framed_tail) (frame_group.finishTail() catch |zig017_err| {
+            zig017_return_error = zig017_err;
+            return zig017_err;
+        });
+        break :eager merged_projection;
+    };
     failed_stage = if (publication == .device) "feature_publication" else "final_download";
     // A producer may be executing in an ordinal or borrowed arena. Publish
     // through the existing independent storage policy, never that raw view.
@@ -2879,6 +2900,62 @@ fn encodePreparedSingleImage(
         .preprocess_evidence = completed_preprocess_evidence,
         .preprocess_spatial_patches = preprocess_spatial_patches,
     };
+}
+
+/// Whether the Qwen 3.5 tower runs as the planned ops forward
+/// (`qwen3vl_vision_ops.forward`) instead of the block loop with its
+/// hand-built frames. `ANTFLY_QWEN35_VISION_PLAN=0` keeps the block loop.
+fn plannedTowerServes(cb: *const ComputeBackend, cfg: Config) bool {
+    if (!cfg.is_qwen35 or cfg.deepstack_len != 0) return false;
+    if (cb.kind() != .metal and cb.kind() != .cuda) return false;
+    if (!plan_mod.requested()) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", false);
+}
+
+/// Plans of the tower, kept between requests (one per page geometry). A
+/// plan keeps only its recorded schedules between forwards, never a
+/// request's tensors, so one cache serves every loaded checkpoint.
+var tower_plans: ?plan_mod.Cache = null;
+var tower_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn towerPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&tower_plans_lock);
+    defer tower_plans_lock.unlock();
+    if (tower_plans == null) tower_plans = .init(std.heap.page_allocator, .fromEnv());
+    return &tower_plans.?;
+}
+
+/// The tower from positioned embeddings to projected tokens through a plan
+/// over `cb`. Null when a forward needed an entry plans cannot represent.
+fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: vision_ops.Input) !?CT {
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    options.regions = .hidden;
+    var hasher = std.hash.Wyhash.init(0x71776e76);
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows }));
+    const Forward = struct {
+        weights: *WeightCache,
+        allocator: std.mem.Allocator,
+        cfg: Config,
+        input: vision_ops.Input,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
+            return vision_ops.forward(backend, f.allocator, f.weights, f.cfg, f.input);
+        }
+    };
+    // The Metal tower's resident projections refuse a host fallback, and
+    // its norms and frame scratch are backend policies of the pass.
+    const previous_resident = if (comptime build_options.enable_metal)
+        (if (cfg.require_metal_resident_vision) metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, true) else null)
+    else
+        null;
+    defer if (comptime build_options.enable_metal) if (previous_resident) |value| {
+        _ = metal_compute_mod.MetalCompute.requireQwenVisionResident(cb, value);
+    };
+    const tower_scopes = VisionTowerScopes.begin(cb);
+    defer tower_scopes.end();
+    const forward = Forward{ .weights = weights, .allocator = allocator, .cfg = cfg, .input = input };
+    return plan_mod.runDetachedWith(cb.*, towerPlans(), hasher.final(), options, Forward, forward);
 }
 
 /// Stable qualification digest over the canonical little-endian f32 payload.

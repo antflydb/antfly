@@ -260,6 +260,26 @@ pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBacke
     return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false);
 }
 
+/// `runDetached` with options the caller chose (from `optionsFor`): a
+/// forward that takes the wrapped backend's tensors as inputs
+/// (`adopt_foreign`) or brings its own rewrites.
+pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype) !?ops.CT {
+    const Finish = struct {
+        fn keep(plan: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) !ops.CT {
+            _ = ctx;
+            return plan.detach(result) catch |err| {
+                forward.free(result);
+                return err;
+            };
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) void {
+            _ = ctx;
+            forward.free(result);
+        }
+    };
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+}
+
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true);
 }
@@ -275,6 +295,10 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // eager embedding in the last bits.
     options.parallel_row_kernels = false;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+}
+
+fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     const plan = try cache.checkout(plan_key, backend, options);
     // Kept for the next request only after a forward that finished through
     // it; a failed or unsupported forward drops the plan.
