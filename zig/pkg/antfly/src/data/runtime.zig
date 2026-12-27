@@ -21487,6 +21487,7 @@ pub const DataServer = struct {
         // live WAL. Never fall back to the node transfer key on lookup errors.
         const policy_id = selected orelse {
             const directory = self.raft_directory_transfer orelse return error.InvalidPrimaryKeyPolicyBinding;
+            var replacement_owner: ?u64 = null;
             const membership = stable: {
                 if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
@@ -21496,12 +21497,15 @@ pub const DataServer = struct {
                     if (provider.hasPolicyBoundWal(transfer.group)) return error.InvalidPrimaryKeyPolicyBinding;
                 }
                 const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
-                if (replacement) |change| break :stable try change.membership(transfer, role, state, durable_version);
+                if (replacement) |change| {
+                    if (role == .source) replacement_owner = host.runtime_host.group_incarnations.get(transfer.group) orelse return error.UnknownGroup;
+                    break :stable try change.membership(transfer, role, state, durable_version);
+                }
                 break :stable try ManagedPeer.directoryMembership(transfer, role, placements, state, durable_version);
             };
             // A replacement can be the first activity after compaction.
             // Reprobe the new configuration before sending any checkpoint.
-            if (replacement != null and role == .source) {
+            if (replacement_owner) |owner| {
                 const activation = try self.dataRaftProtocolActivationEntry(transfer.group);
                 defer activation.release(self.alloc);
                 // The transfer context uses platform monotonic time. The
@@ -21510,6 +21514,18 @@ pub const DataServer = struct {
                 const remaining = context.deadline_ns.? -| platform_time.monotonicNs();
                 if (remaining == 0) return error.ReadUnavailable;
                 try self.admitDirectoryCompaction(a, activation, raft, transfer.group, self.dataRaftMonotonicNs() +| remaining, null);
+                // A retained checkpoint may still serve a recovering learner
+                // when a new compaction cannot run. Its donor, however, must
+                // still own the exact group, term and placement we selected.
+                if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+                defer self.data_raft_mutex.unlock();
+                const host = raft.host.http_host.host;
+                if (host.runtime_host.group_incarnations.get(transfer.group) != owner) return error.ManagedSnapshotPeerRejected;
+                if (raft.host.owned_wal_replica_provider) |provider| {
+                    if (provider.hasPolicyBoundWal(transfer.group)) return error.InvalidPrimaryKeyPolicyBinding;
+                }
+                const current = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
+                try replacement.?.recheckDonor(transfer, current, durable_version, membership);
             }
             const credentials = try ManagedPeer.CheckpointCredentials.fromPins(transfer, peers, 0, pins, directory.scope, self.write_source.replica_root_dir);
             return .{
@@ -29489,29 +29505,35 @@ pub const DataServer = struct {
         if (transition) |change| {
             if (!change.matches(conf.voters, conf.learners) or node == change.outgoing or node == change.incoming)
                 return error.InvalidPrimaryKeyPolicyBinding;
-            for (catalog.placement_intents) |intent| {
-                if (intent.record.group_id != group or intent.record.local_node_id != node) continue;
-                if (intent.serving_state != .serving or intent.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
-                break;
-            } else return error.InvalidPrimaryKeyPolicyBinding;
             try verifyDrainingStore(catalog.stores, change);
         } else {
             if (conf.learners.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
             const roster = try ManagedPeer.directoryRoster(catalog.placement_intents, group);
             if (!std.mem.eql(u8, &try ManagedPeer.membershipDigest(roster, 1), &try ManagedPeer.membershipDigest(conf.voters, 1))) return error.InvalidPrimaryKeyPolicyBinding;
         }
+        var donor_pinned = false;
         var incoming_pinned = false;
         var donor_key: ?[32]u8 = null;
-        for (plan.peers) |peer| {
+        // The validated placements cover exactly this Raft configuration.
+        // Check every eligible node's selected store, including survivors.
+        for (catalog.placement_intents) |intent| {
+            if (intent.record.group_id != group) continue;
             if (!self.dataRaftProtocolProbeActive(context.deadline_ns.?, cancellation)) return error.Timeout;
+            const peer = intent.record.local_node_id;
+            if (peer == node) {
+                if (intent.serving_state != .serving or intent.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
+                donor_pinned = true;
+                continue;
+            }
             // The decoder probe covers the full configuration. A draining
             // voter remains part of quorum but cannot receive a new grant.
             if (transition) |change| {
-                if (peer.node_id == change.outgoing) continue;
+                if (peer == change.outgoing) continue;
             }
-            const recipient = try snapshotVoterIdentity(catalog.stores, incarnation, peer.node_id);
+            const recipient = try snapshotVoterIdentity(catalog.stores, incarnation, peer);
+            if (recipient.store_id != intent.store_id) return error.StoreRootEnrollmentChanged;
             if (transition) |change| {
-                if (peer.node_id == change.incoming) {
+                if (peer == change.incoming) {
                     if (recipient.store_id != change.incoming_store) return error.StoreRootEnrollmentChanged;
                     incoming_pinned = true;
                 }
@@ -29519,10 +29541,11 @@ pub const DataServer = struct {
             const bytes = try self.status_source.systemCatalog(a, context, .{ .store_root_pq_pins = .{ donor, recipient } });
             defer a.free(bytes);
             const pins = try ManagedPeer.CheckpointCredentials.enrolledPins(a, bytes);
+            try ManagedPeer.CheckpointCredentials.requireDistinctSigners(.{ donor, recipient }, &pins);
             if (donor_key) |key| if (!std.mem.eql(u8, &key, &pins[0].key_id)) return error.StoreRootEnrollmentChanged;
             donor_key = pins[0].key_id;
         }
-        if (transition != null and !incoming_pinned) return error.InvalidPrimaryKeyPolicyBinding;
+        if (!donor_pinned or (transition != null and !incoming_pinned)) return error.InvalidPrimaryKeyPolicyBinding;
     }
 
     /// Probe outside the Raft lock. The usual decoder barrier survives a

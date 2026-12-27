@@ -7940,7 +7940,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var key_buf: [160]u8 = undefined;
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
         const owner = ack.signed.receipt.owner;
-        const classical = try ack.storedProof();
+        const classical = try index_publication.StoredProof.encode(ack.signed, ack.validation, ack.installation, ack.cancellation, ack.terminal);
         var buf: [160]u8 = undefined;
         const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
         // A root awaiting enrollment cannot submit fresh evidence on an
@@ -31898,13 +31898,12 @@ pub const ApplyStore = struct {
         if (!std.meta.eql(cluster, request.metadata_incarnation)) return error.CheckpointActivationChanged;
         const data_group = request.data_group;
         const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = cluster, .data_group = data_group };
-        const floor = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, data_group));
-        if (try checkpoint_policy.readActivation(scope, floor)) |active| return .{ .result = .{ .active = active } };
-
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, data_group)) orelse return error.CheckpointActivationChanged;
         const raw = (try stagingGet(&txn, try managed_cohort.key(&buf, group, data_group))) orelse return error.CheckpointActivationChanged;
         const retained = try retainedManagedCohort(a, &txn, group, authority, raw);
         const commitment = retained.digest;
+        const floor = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, data_group));
+        if (try checkpoint_policy.readCohortActivation(scope, floor, commitment)) |active| return .{ .result = .{ .active = active } };
         const nodes = try retained.members.voterIds(a);
         const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
         const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
@@ -32030,7 +32029,7 @@ pub const ApplyStore = struct {
             break :pins [2]?store_root_enrollment.PqPin{ pin, pin };
         } else try self.resolveStoreRootPqPinsTxn(&txn, group, .{ query.ticket.identity, peer });
         const raw = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, scope.data_group));
-        const activation = try checkpoint_policy.readActivation(scope, raw);
+        const activation = try checkpoint_policy.readCohortActivation(scope, raw, commitment);
         const pending = if ((include_intent or query.activation != null) and activation == null)
             try checkpoint_rollout.readIntent(a, &txn, group, scope.data_group)
         else
@@ -106213,6 +106212,39 @@ fn runManagedHiddenTableRecovery() !void {
     bad_proof_query = proof_query;
     bad_proof_query.peer = proof_query.ticket.identity.node_id;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = bad_proof_query }));
+
+    // An otherwise well-formed floor restored beside a different roster
+    // cannot authorize a grant or report successful activation for that roster.
+    {
+        const start: checkpoint_rollout.Start = .{ .metadata_incarnation = cluster, .data_group = second_group, .nonce = @splat(1) };
+        var address: [112]u8 = undefined;
+        const floor_key = try checkpoint_policy.key(&address, group, second_group);
+        const revision = try store.durableAppliedIndex(group);
+        for ([_][32]u8{ file_plan.cohort_digest.?, proof_query.cohort }) |digest| {
+            const floor: checkpoint_policy.Activation = .{ .scope = .{ .metadata_incarnation = cluster, .data_group = second_group }, .revision = revision, .cohort = digest };
+            {
+                var writer = try store.store.beginWriteTxn();
+                errdefer writer.abort();
+                try writer.put(floor_key, &try floor.encode());
+                try writer.commit();
+            }
+            if (!std.meta.eql(digest, proof_query.cohort)) {
+                try std.testing.expectError(error.CheckpointActivationChanged, store.planManagedCheckpointRollout(scratch, group, start));
+                try std.testing.expectError(error.CheckpointActivationChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query }));
+                continue;
+            }
+            const active_plan = try store.planManagedCheckpointRollout(scratch, group, start);
+            try std.testing.expect(!active_plan.needs_proposal and active_plan.result == .active);
+            try std.testing.expectEqual(floor, active_plan.result.active);
+            const active_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
+            const active = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, active_json, .{});
+            try std.testing.expectEqual(@as(?u64, revision), active.policy_revision);
+        }
+        var writer = try store.store.beginWriteTxn();
+        errdefer writer.abort();
+        try writer.delete(floor_key);
+        try writer.commit();
+    }
 
     var altered_bootstrap = tickets[0];
     altered_bootstrap.file.authority.range.start_key = "";

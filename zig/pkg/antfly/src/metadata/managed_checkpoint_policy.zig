@@ -152,6 +152,14 @@ pub fn readActivation(scope: Scope, raw: ?[]const u8) !?Activation {
     return current;
 }
 
+/// A retained floor still prohibits downgrade after a membership change,
+/// but it is not an approval of a different set of signing roots.
+pub fn readCohortActivation(scope: Scope, raw: ?[]const u8, cohort: [32]u8) !?Activation {
+    const active = (try readActivation(scope, raw)) orelse return null;
+    if (!std.mem.eql(u8, &active.cohort, &cohort)) return error.CheckpointActivationChanged;
+    return active;
+}
+
 /// Compare one live row to its authenticated replacement before installing
 /// a metadata snapshot. A later committed activation may bind a successor
 /// cohort, but the same revision cannot name a different cohort.
@@ -230,6 +238,10 @@ test "managed checkpoint activation survives cold decode and rejects policy rewi
     replacement_bytes = try replacement.encode();
     try requireRetained(scope, &encoded, &replacement_bytes, 52);
     try t.expect(try requiresMldsa87(scope, &replacement_bytes));
+    try t.expectEqual(@as(?Activation, null), try readCohortActivation(scope, null, activation.cohort));
+    try t.expectError(error.CheckpointActivationChanged, readCohortActivation(scope, &encoded, replacement.cohort));
+    try t.expectError(error.CheckpointActivationChanged, readCohortActivation(scope, &replacement_bytes, activation.cohort));
+    try t.expectEqual(@as(?Activation, replacement), try readCohortActivation(scope, &replacement_bytes, replacement.cohort));
     replacement.scope.data_group += 1;
     replacement_bytes = try replacement.encode();
     try t.expectError(error.InvalidCheckpointProofPolicy, requiresMldsa87(scope, &replacement_bytes));

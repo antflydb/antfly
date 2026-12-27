@@ -212,11 +212,25 @@ pub const CheckpointCredentials = struct {
         return result;
     }
 
+    /// Check the live signing pair both before compaction and at grant time.
+    /// A replacement must have its own physical root and both verifier keys.
+    pub fn requireDistinctSigners(peers: [2]enrollment.Identity, pins: *const [2]enrollment.PqPin) !void {
+        if (peers[0].node_id == peers[1].node_id or peers[0].store_id == peers[1].store_id or
+            peers[0].root_incarnation == peers[1].root_incarnation or
+            std.mem.eql(u8, &peers[0].public_key, &peers[1].public_key) or
+            std.mem.eql(u8, &pins[0].key_id, &pins[1].key_id))
+            return error.InvalidCheckpointVerifier;
+        for (peers, pins) |peer, *pin| {
+            if (peer.pq_key_id) |id| if (!std.crypto.timing_safe.eql([32]u8, id, pin.key_id)) return error.InvalidCheckpointVerifier;
+        }
+    }
+
     /// The peer order is always donor then recipient, on both sides.
     pub fn fromPins(transfer: Transfer, peers: [2]enrollment.Identity, revision: u64, pins: [2]enrollment.PqPin, key_scope: [16]u8, root_path: []const u8) !CheckpointCredentials {
         try transfer.validate();
         if ((transfer.cohort != null) != (revision != 0) or transfer.from != peers[0].node_id or transfer.to != peers[1].node_id or
             !std.meta.eql(peers[0].metadata_incarnation, peers[1].metadata_incarnation)) return error.InvalidCheckpointVerifier;
+        try requireDistinctSigners(peers, &pins);
         for (&pins) |*pin| {
             if (!std.crypto.timing_safe.eql([32]u8, pin.key_id, signing.pqKeyId(&pin.public_key))) return error.InvalidCheckpointVerifier;
         }
@@ -663,6 +677,7 @@ pub fn catalogVoters(intents: []const @import("../reconciler.zig").PlacementInte
 /// duplicate intent cannot stand in for a missing voter.
 pub fn directoryRoster(intents: []const @import("../reconciler.zig").PlacementIntent, group: u64) ![]const u64 {
     var nodes: [@import("../storage/snapshot_metadata.zig").max_members_per_set]u64 = undefined;
+    var stores: [nodes.len]u64 = undefined;
     var count: usize = 0;
     var voters: []const u64 = &.{};
     for (intents) |intent| {
@@ -670,7 +685,8 @@ pub fn directoryRoster(intents: []const @import("../reconciler.zig").PlacementIn
         if (rec.group_id != group) continue;
         if (count == nodes.len or intent.serving_state != .serving or intent.learner_node_ids.len != 0 or
             rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or rec.backup_restore_bootstrap != null or
-            rec.bootstrap_mode == .fetch_snapshot or rec.snapshot_bootstrap != null or intent.store_id == 0)
+            rec.bootstrap_mode == .fetch_snapshot or rec.snapshot_bootstrap != null or intent.store_id == 0 or
+            std.mem.indexOfScalar(u64, stores[0..count], intent.store_id) != null)
             return error.InvalidPrimaryKeyPolicyBinding;
         if (intent.relocation_generation != 0) {
             if (intent.relocation_source_node_id == 0 or intent.relocation_source_store_id == 0 or
@@ -680,6 +696,7 @@ pub fn directoryRoster(intents: []const @import("../reconciler.zig").PlacementIn
             return error.InvalidPrimaryKeyPolicyBinding;
         if (count == 0) voters = intent.peer_node_ids;
         nodes[count] = rec.local_node_id;
+        stores[count] = intent.store_id;
         count += 1;
     }
     // A constant term compares sets only. The actual grant binds the live term.
@@ -739,6 +756,13 @@ pub const Replacement = struct {
                 return error.SnapshotTransferProtocolUpgradeRequired;
         } else if (status.soft.role != .follower) return error.ManagedSnapshotPeerRejected;
         return self.digest(status.hard.current_term);
+    }
+
+    /// The network probes release the Raft mutex. Never sign a previously
+    /// selected transfer across an election, joint config or promotion.
+    pub fn recheckDonor(self: Replacement, t: Transfer, status: @import("raft_engine").core.Status, durable_version: u16, prior: [32]u8) !void {
+        const current = try self.membership(t, .source, status, durable_version);
+        if (!std.mem.eql(u8, &current, &prior)) return error.ManagedSnapshotPeerRejected;
     }
 };
 
@@ -869,7 +893,7 @@ fn checkedMembership(t: Transfer, role: Role, placements: [2][]const u64, status
             .directory => if (role == .source) protocol.raft_portable_native_snapshot_protocol_version else 0,
         };
         if (durable_version < required) return error.SnapshotTransferProtocolUpgradeRequired;
-        if (status.soft.leader_id != t.from or (role == .source and status.soft.role != .leader) or
+        if (status.soft.leader_id != t.from or (if (role == .source) status.soft.role != .leader else status.soft.role != .follower) or
             (t.bootstrap_read and term != t.bootstrap_term)) return error.ManagedSnapshotPeerRejected;
     }
     const desired = placements[0];
@@ -952,22 +976,10 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
             };
             const key_scope: [16]u8 = @splat(19);
             if (!fixture.strict) return error.CheckpointProofDowngrade;
-            const credentials: CheckpointCredentials = .{
-                .scope = .{
-                    .metadata_incarnation = cluster,
-                    .data_group = tx.group,
-                    .leader_term = tx.bootstrap_term,
-                    .policy_revision = if (tx.cohort != null) 73 else 0,
-                    .cohort = tx.cohort orelse @splat(0),
-                    .generation = tx.generation,
-                    .key_scope = key_scope,
-                    .donor = .{ .node = 1, .store = 11, .physical_root = owner[0].root_incarnation, .key_id = fixture.pins[0] },
-                    .recipient = .{ .node = 2, .store = 22, .physical_root = owner[1].root_incarnation, .key_id = fixture.pins[1] },
-                },
-                .donor_public = fixture.public[0],
-                .recipient_public = fixture.public[1],
-                .root_path = fixture.paths[local_index],
-            };
+            const credentials = try CheckpointCredentials.fromPins(tx, owner, if (tx.cohort != null) 73 else 0, .{
+                .{ .key_id = fixture.pins[0], .public_key = fixture.public[0] },
+                .{ .key_id = fixture.pins[1], .public_key = fixture.public[1] },
+            }, key_scope, fixture.paths[local_index]);
             return .{
                 .source = owner[0],
                 .recipient = owner[1],
@@ -1050,12 +1062,28 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     try authority.verifyGrant(a, transfer, evidence.slice(), .recipient);
     const publish_start = ReadGrant.classical_len + pq.hybrid_size;
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, transfer, evidence.slice()[0..publish_start], .recipient));
-    evidence.bytes[publish_start + 1] ^= 1;
+    // A valid donor receipt cannot authorize publication. Reusing a
+    // well-formed signature exercises transcript verification independently
+    // of how the library reports malformed encodings.
+    @memcpy(evidence.bytes[publish_start..][0..pq.hybrid_size], grant.proof()[ReadGrant.classical_len..][0..pq.hybrid_size]);
     try t.expectError(error.SignatureVerificationFailed, authority.verifyGrant(a, transfer, evidence.slice(), .recipient));
     const recipient_public = fixture.public[1];
     fixture.public[1] = fixture.public[0];
     try t.expectError(error.InvalidCheckpointVerifier, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
+    const recipient_pin = fixture.pins[1];
+    fixture.pins[1] = fixture.pins[0];
+    try t.expectError(error.InvalidCheckpointVerifier, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
+    fixture.pins[1] = recipient_pin;
     fixture.public[1] = recipient_public;
+    const recipient_incarnation = fixture.roots[1].root_incarnation;
+    fixture.roots[1].root_incarnation = fixture.roots[0].root_incarnation;
+    try t.expectError(error.InvalidCheckpointVerifier, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
+    fixture.roots[1].root_incarnation = recipient_incarnation;
+    const recipient_key = fixture.roots[1].public_key;
+    fixture.roots[1].public_key = fixture.roots[0].public_key;
+    try t.expectError(error.InvalidCheckpointVerifier, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
+    fixture.roots[1].public_key = recipient_key;
+    try authority.verifyGrant(a, transfer, grant.proof(), .recipient);
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.admit(a, transfer, grant.proof()));
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, transfer, grant.header()[offset..], .recipient));
     try t.expectError(error.CheckpointProofDowngrade, authority.admit(a, transfer, grant.proof()[0..ReadGrant.classical_len]));
@@ -1083,9 +1111,12 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     const grant_bytes = try authority.negotiate(a, executor, "https://checkpoint.invalid", upload, cut, 1000, &cancellation);
     try authority.verifyGrantAndCheckpoint(a, upload, &grant_bytes, .recipient, cut);
     try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, upload, grant_bytes[0..128], .recipient));
-    var corrupt = grant_bytes;
-    corrupt[200] = if (corrupt[200] == 'A') 'B' else 'A';
-    try t.expectError(error.SignatureVerificationFailed, authority.verifyGrant(a, upload, &corrupt, .recipient));
+    var substituted: [upload_bytes]u8 = undefined;
+    try upload_codec.Decoder.decode(&substituted, &grant_bytes);
+    @memcpy(substituted[64..], ordinary_read.proof()[ReadGrant.classical_len..][0..pq.hybrid_size]);
+    var wrong_use: UploadGrant = undefined;
+    _ = upload_codec.Encoder.encode(&wrong_use, &substituted);
+    try t.expectError(error.SignatureVerificationFailed, authority.verifyGrant(a, upload, &wrong_use, .recipient));
     fixture.directory = true;
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, upload, &grant_bytes, .recipient));
     const directory_grant = try authority.negotiate(a, executor, "https://checkpoint.invalid", upload, cut, 1000, &cancellation);
@@ -1123,6 +1154,11 @@ test "Raft directory grant admits a lagging voter only under a current donor" {
     follower.soft.leader_id = 3;
     try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
     follower.soft.leader_id = 1;
+    follower.soft.role = .pre_candidate;
+    try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
+    follower.soft.role = .candidate;
+    try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
+    follower.soft.role = .follower;
     follower.conf_state.voters = voters[0..2];
     try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .recipient, placements, follower, 0));
 }
@@ -1164,6 +1200,9 @@ test "directory transfer distinguishes serving watermarks from relocation" {
     roster[2].peer_node_ids = &.{ 4, 5, 7 };
     try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
     roster[2].peer_node_ids = &voters;
+    roster[2].store_id = roster[1].store_id;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
+    roster[2].store_id = 6;
     roster[2].learner_node_ids = &.{7};
     try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
     roster[2].learner_node_ids = &.{};
@@ -1204,6 +1243,30 @@ test "directory replacement grants bind one replaying learner to the incumbent v
     const grant = try change.membership(transfer, .source, donor, required);
     try t.expectEqual(grant, try change.membership(transfer, .recipient, receiver, 0));
     try t.expectError(error.SnapshotTransferProtocolUpgradeRequired, change.membership(transfer, .source, donor, required - 1));
+    try change.recheckDonor(transfer, donor, required, grant);
+    var rechecked = donor;
+    rechecked.hard.current_term += 1;
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.recheckDonor(transfer, rechecked, required, grant));
+    rechecked = donor;
+    rechecked.soft.role = .follower;
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.recheckDonor(transfer, rechecked, required, grant));
+
+    // A joint transition defers transfer. After contraction the successor
+    // can receive a new ordinary grant, never the old learner's grant.
+    var successor = [_]u64{ 1, 2, 4 };
+    rechecked = donor;
+    rechecked.conf_state = .{ .voters = &successor, .voters_outgoing = &voters };
+    const promoted = [2][]const u64{ &successor, &successor };
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.recheckDonor(transfer, rechecked, required, grant));
+    try t.expectError(error.ManagedSnapshotPeerRejected, directoryMembership(transfer, .source, promoted, rechecked, required));
+    rechecked.conf_state.voters_outgoing = &.{};
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.recheckDonor(transfer, rechecked, required, grant));
+    const stable = try directoryMembership(transfer, .source, promoted, rechecked, required);
+    try t.expect(!std.mem.eql(u8, &stable, &grant));
+    var promoted_receiver = receiver;
+    promoted_receiver.conf_state = rechecked.conf_state;
+    try t.expectEqual(stable, try directoryMembership(transfer, .recipient, promoted, promoted_receiver, 0));
+    try t.expectError(error.ManagedSnapshotPeerRejected, change.membership(transfer, .recipient, promoted_receiver, 0));
     donor.conf_state.learners = &.{};
     try t.expectError(error.ManagedSnapshotPeerRejected, change.membership(transfer, .source, donor, required));
     learner[0] = 5;

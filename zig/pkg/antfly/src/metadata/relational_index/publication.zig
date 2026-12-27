@@ -514,7 +514,7 @@ pub const SignedReceipt = struct {
         if (self.proof.native_pin != null or self.quepaxa != null) return error.InvalidIndexOwnerReceipt;
         return self.encodeFixed();
     }
-    pub fn encodeDurable(self: SignedReceipt) !Encoded {
+    fn encodeDurable(self: SignedReceipt) !Encoded {
         const fixed = try self.encodeFixed();
         var result: Encoded = .{ .bytes = undefined, .len = encoded_len };
         @memcpy(result.bytes[0..encoded_len], &fixed);
@@ -780,7 +780,9 @@ pub const StoredProof = struct {
     pub fn slice(self: *const @This()) []const u8 {
         return self.bytes[0..self.len];
     }
+    /// Recreate pre-activation records for historical replay tests only.
     pub fn encode(signed: SignedReceipt, validation: ?ValidationWitness, installation: ?InstallationWitness, cancellation: ?CancellationWitness, terminal: ?TerminalWitness) !@This() {
+        if (!@import("builtin").is_test) @compileError("new index proof records require Ack.storedProof and ML-DSA-87");
         try requireWitnesses(signed, validation, installation, cancellation, terminal);
         if (validation) |witness| try witness.verifyFor(signed) else if (installation) |witness| try witness.verifyFor(signed) else if (cancellation) |witness| try witness.verifyFor(signed) else try signed.verifySignature();
         if (terminal) |witness| try witness.verifyScope(signed);
@@ -904,18 +906,19 @@ pub const Ack = struct {
     }
 
     pub fn storedProof(self: *const Ack) !StoredProof {
+        // validate also accepts the in-memory input to countersign. Only a
+        // complete, verified pair may be serialized as a new durable record.
+        const encoded = self.owner_mldsa87 orelse return error.InvalidIndexOwnerReceipt;
         try self.validate();
         var classical = self.signed;
         classical.mldsa87 = null;
         var result = try StoredProof.encodeCanonical(classical, self.validation, self.installation, self.cancellation, self.terminal);
-        if (self.owner_mldsa87) |encoded| {
-            const proof_offset = StoredProof.hybrid_prefix;
-            if (result.len > max_ack_bytes - proof_offset) return error.InvalidIndexOwnerReceipt;
-            std.mem.copyBackwards(u8, result.bytes[proof_offset..][0..result.len], result.slice());
-            @memcpy(result.bytes[0..StoredProof.hybrid_magic.len], StoredProof.hybrid_magic);
-            @memcpy(result.bytes[StoredProof.hybrid_magic.len..proof_offset], encoded);
-            result.len += proof_offset;
-        }
+        const proof_offset = StoredProof.hybrid_prefix;
+        if (result.len > max_ack_bytes - proof_offset) return error.InvalidIndexOwnerReceipt;
+        std.mem.copyBackwards(u8, result.bytes[proof_offset..][0..result.len], result.slice());
+        @memcpy(result.bytes[0..StoredProof.hybrid_magic.len], StoredProof.hybrid_magic);
+        @memcpy(result.bytes[StoredProof.hybrid_magic.len..proof_offset], encoded);
+        result.len += proof_offset;
         return result;
     }
 
@@ -3524,6 +3527,9 @@ test "relational index publication signs and retains a QuePaxa prefix without ch
     try std.testing.expect(!std.meta.eql(try legacy.commitment(), try bound.commitment()));
     try std.testing.expectEqual(@as(u64, 11), bound.completedPrefix().?.applied_index);
 
+    const classical: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = 1, .signed = bound };
+    try classical.validate();
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, classical.storedProof());
     const stored = try StoredProof.encode(bound, null, null, null, null);
     try std.testing.expect(StoredProof.hasQuePaxaPrefix(stored.slice()));
     const decoded = try StoredProof.decode(std.testing.allocator, stored.slice());
@@ -3620,6 +3626,7 @@ test "relational index publication signatures bind owner authority position and 
             const historical = try StoredProof.encode(signed, null, null, null, null);
             try std.testing.expectEqualSlices(u8, &encoded, historical.slice());
             try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.verifyEnrolled(&public));
+            try std.testing.expectError(error.InvalidIndexOwnerReceipt, ack.storedProof());
             try ack.countersign(std.testing.allocator, &pq);
             defer ack.freeCountersignature(std.testing.allocator);
             var incomplete = ack;
