@@ -469,6 +469,21 @@ const Generated = struct {
     }
 };
 
+/// Each row's greedy token, chosen on the device where the backend can
+/// (one id a row read back instead of the rows' logits).
+fn bestRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT, rows: u32, vocab: usize) ![inkling2.max_step_rows]u32 {
+    var best: [inkling2.max_step_rows]u32 = undefined;
+    if (try cb.argmaxRows(logits, 0, rows, vocab, allocator)) |ids| {
+        defer allocator.free(ids);
+        @memcpy(best[0..rows], ids[0..rows]);
+        return best;
+    }
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    for (best[0..rows], 0..) |*id, r| id.* = greedyRow(values, r, vocab);
+    return best;
+}
+
 fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
     const logits = values[row * vocab ..][0..vocab];
     var best: usize = 0;
@@ -510,9 +525,8 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         if (draft) |d| try stageDraft(cb, plan, d, @intCast(position), @intCast(take));
         position += take;
         if (position == prompt.len) {
-            const values = try cb.toFloat32(step.logits.?, allocator);
-            defer allocator.free(values);
-            pending_token = greedyRow(values, take - 1, vocab);
+            const best = try bestRows(cb, allocator, step.logits.?, @intCast(take), vocab);
+            pending_token = best[take - 1];
         }
     }
     const prefilled = now();
@@ -565,31 +579,29 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             while (kept < rows) {
                 var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[kept..][0..1], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[kept..][0..1], features);
                 defer step.deinit();
-                const values = try cb.toFloat32(step.logits.?, allocator);
-                defer allocator.free(values);
+                const best = try bestRows(cb, allocator, step.logits.?, 1, vocab);
                 try step.commit(1);
                 if (draft) |d| {
                     const staged = now();
                     try stageDraft(cb, plan, d, @intCast(seq.position() - 1), 1);
                     context_ns += now() - staged;
                 }
-                pending_token = greedyRow(values, 0, vocab);
+                pending_token = best[0];
                 kept += 1;
                 if (kept == rows or pending_token != tokens[kept]) break;
             }
         } else {
             var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..rows], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
             defer step.deinit();
-            const values = try cb.toFloat32(step.logits.?, allocator);
-            defer allocator.free(values);
-            while (kept < rows and greedyRow(values, kept - 1, vocab) == tokens[kept]) kept += 1;
+            const best = try bestRows(cb, allocator, step.logits.?, @intCast(rows), vocab);
+            while (kept < rows and best[kept - 1] == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
             if (draft) |d| {
                 const staged = now();
                 try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
                 context_ns += now() - staged;
             }
-            pending_token = greedyRow(values, kept - 1, vocab);
+            pending_token = best[kept - 1];
         }
         result.passes += 1;
         result.accepted += kept - 1;
@@ -608,7 +620,14 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
 /// The drafter's context for `count` committed rows, through the plan when
 /// there is one.
 fn stageDraft(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, d: *dspark.Draft, start: u32, count: u32) !void {
-    const p = plan orelse return d.stageContext(cb, start, count);
+    const p = plan orelse {
+        // One frame for the context's projections rather than one per op.
+        const framed = try cb.decoderRuntimeBeginFrame();
+        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+        try d.stageContext(cb, start, count);
+        if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+        return;
+    };
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         // `stageContext` advances the draft's position only on success.
