@@ -7,6 +7,23 @@ item only when its evidence identifies the revision, build, environment,
 test or drill, and result. Reuse existing evidence where it covers the same
 behavior.
 
+## December 27 local qualification summary
+
+Server IDs below are SHA-256 prefixes of stripped Debug binaries tested
+on disposable macOS arm64 clusters. A pass applies to the named scenario.
+The [recovery runner](../../scripts/recovery/local_transport.py) currently
+selects 68 encrypted replica cases. This record combines focused reruns.
+
+| Scenario | Verified behavior | Evidence |
+|---|---|---|
+| Mixed LEANN replacement | Generated and external indexes retained ownership across chained voter replacement. Rotating the wrapping key kept the predecessor dependency visible. | [Replacement and buffer loss](../../zig/e2e/antfly/test_backup_restore.py) on `98a17de3b49a` |
+| Interrupted rejoin | Raft and QuePaxa served from two cold majorities with a returning voter and no further embedding calls. | [Rejoin](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) on `afa57497c2ff` |
+| QuePaxa recovery | Same-generation quorum loss, per-shard roster verification and all five voters reopening passed in 55 seconds. | [Three restore cases](../../zig/e2e/antfly/test_backup_restore.py) on `fbd96d0bebe2` |
+| Remote grants | Both backends denied withdrawn document, graph and shuffled join permissions. | [Remote reads](../../zig/e2e/antfly/test_remote_document_revocation.py) on `98a17de3b49a` and [graph and joins](../../zig/e2e/antfly/test_context_sources_auth.py) on `afa57497c2ff` |
+| Derived data | Readers lost protected vector access during summarization and retained the expected policy on standby promotion. | [Summary and promotion reruns](#december-27-vector-grants-rewrap-and-merge-checks) on `2cef84ac806a` |
+| Managed columns | Both shared-role and separate-role replacements passed on spiderbeetle in 150 seconds. Two runs under local contention hit deadlines. | [Managed enrollment](../../zig/e2e/antfly/test_managed_enrollment.py) on `fbd96d0bebe2` |
+| File lifecycle | Stopping a migration verifies the published prefix. Cancelling a verified retirement preserves the files and excludes reclaim under the cancelled receipts. | [Migration](../../scripts/managed_fleet.py) at `003695ad2a` and [retirement](../operations/managed-retirement.md) at `d889e35706` |
+
 ## Local correctness and architecture
 
 - [ ] Review the outstanding CI results for the merged head and resolve failures
@@ -2696,6 +2713,20 @@ can be absent on retry after cleanup. A verified file, published table,
 changed reservation or missing original checkpoint blocks cancellation.
 The source can stay unmounted.
 
+Between members, a resumed `managed_fleet.py` migration can stop with
+`--cancel` and no copy ID. Preview with `--dry-run`, retain the result,
+then use `--expect-progress FILE` for the stop. The coordinator cold
+verifies the published prefix and checks the receipts under the member
+directory lock before recording cancellation. The next member and all
+later members must have no receipt. Use `--verify-phase cancelled`
+to confirm that the unfinished suffix stayed untouched. A member with
+an interrupted copy still requires its exact `--copy-file-id`.
+
+For file retirement, follow the
+[stop and verification procedure](../operations/managed-retirement.md).
+The cancellation decision preserves retained dependencies and becomes
+unavailable once reclaim has begun.
+
 At `de3701c46b`, the offline provider suites passed 3,239 tests and 284
 subtests. An overlapping 714-test run restored 258 documents through the
 packaged CLI against a simulated GCS endpoint. When required, transport
@@ -2951,3 +2982,49 @@ and 79 proof cases passed, including a cold CLI preview of the journal
 after rewrap. A separate run used the smaller CI storage contract binary.
 The operator must retain an independent generation receipt and account
 for older copies before retiring the old wrapping key.
+
+### December 27 vector grants, rewrap and merge checks
+
+On macOS arm64 the stripped Debug server `2cef84ac806a` passed the
+three packaged cases at `2c95f788c3` in 736 seconds. Both Raft and
+QuePaxa withdrew a vector source grant during summarization. The
+QuePaxa case read through a second voter. The standby case verified
+protected context vectors after promotion.
+
+At `836001b4a2`, a resumed fleet rewrap must still match its reserved
+version, predecessor and recovery decision, including when the caller
+loses the cancellation reply. The local lifecycle and generation rerun
+passed 472 cases. The larger offline run passed 3,085 tests and 310
+subtests across managed generations, local lifecycle, key retirement,
+GCP disk and GCS evidence, AWS inventory, transport and kind receipts.
+Those runs use fixtures. They give no approval to retire a hosted key.
+
+The stripped Debug server `d7a6e29f9835` includes the initial split
+repair and QuePaxa proposal change from `477e812a6c`. It predates the
+additional repair wakeup at the range cut. With seed 683, split row
+grants and rejoining a stopped QuePaxa voter passed on local encrypted
+volumes. The uninterrupted split timed out querying the left parent on
+one voter on two machines. Atomic merge reached cutover once but reads
+then stalled with two generated rows against a target of one. Two
+other runs stalled before the receiver accepted all pages. These are
+open qualification failures on that binary.
+
+At `75652712a2`, 21 offline benchmark tests passed. Backup and restore
+reports separate archive throughput from raw value throughput, and
+the CLI high water mark from the sampled peak for server processes.
+Production measurements require a stripped ReleaseFast binary.
+
+### December 27 managed SQL and encrypted split reruns
+
+On spiderbeetle, stripped Debug server `d7a6e29f9835` passed the 256-row
+dense managed join in 870 seconds. The test includes a left join ordered
+by a nullable protected column omitted from the projection, failover and
+withdrawal of each decrypt grant. The result covers the local SQL plan.
+
+With seed 683, stripped Debug server `fbd96d0bebe2` passed the uninterrupted
+QuePaxa mixed split and cold restart on an encrypted volume in 81 seconds
+of test time. The two guarded merge tests still stalled on this server.
+One reached the final receiver page before a cold majority restart.
+The other repeatedly reported a busy donor while reading status. A
+separate local run of the same server passed the donor seal retry and two
+fixture checks in 51 seconds.
