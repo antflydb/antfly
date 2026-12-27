@@ -3696,6 +3696,22 @@ fn closeFd(fd: std.posix.fd_t) void {
     _ = std.posix.system.close(fd);
 }
 
+/// An immutable host generation selected under the capture fence. Backup
+/// links change ctime and the link count without changing the publication.
+pub const NativeFileGeneration = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+
+    pub fn fromStat(stat: std.Io.File.Stat) NativeFileGeneration {
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime };
+    }
+
+    pub fn matches(self: NativeFileGeneration, stat: std.Io.File.Stat) bool {
+        return stat.kind == .file and std.meta.eql(self, fromStat(stat));
+    }
+};
+
 pub const NativeFileIdentity = struct {
     device: u64,
     inode: u64,

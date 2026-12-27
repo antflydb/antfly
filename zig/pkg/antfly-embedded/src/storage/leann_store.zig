@@ -39,6 +39,7 @@ const leann = @import("antfly_vectorindex").leann;
 const search_results = @import("antfly_vectorindex").search_results;
 const search_types = @import("antfly_vectorindex").search_types;
 const lsm_backend = @import("lsm_backend/mod.zig");
+const NativeFileGeneration = lsm_backend.storage_io.NativeFileGeneration;
 const vec = @import("antfly_vector").vector;
 const replicated_mod = @import("leann_replicated.zig");
 const graph_cipher = @import("lsm_backend/run_cipher.zig");
@@ -157,7 +158,7 @@ pub const LeannStore = struct {
     durable_raft_index: u64 = 0,
     // Native capture must pin the graph we opened or published. A missing
     // file is an empty graph only before the first publication.
-    published_graph: ?std.Io.File.Stat = null,
+    published_graph: ?NativeFileGeneration = null,
 
     /// Opens the store kept in `dir_path`, loading its file when present.
     pub fn open(alloc: Allocator, io: std.Io, dir_path: []const u8, opts: Options) !*LeannStore {
@@ -1317,7 +1318,7 @@ pub const LeannStore = struct {
         var stream: graph_cipher.ReadStream = .{ .source = &reader };
         const len = std.math.cast(usize, reader.length) orelse return error.FileTooBig;
         self.readCheckedGraph(&stream.reader, len) catch |err| return stream.err orelse err;
-        self.published_graph = stat;
+        self.published_graph = NativeFileGeneration.fromStat(stat);
         return true;
     }
 
@@ -1353,7 +1354,7 @@ pub const LeannStore = struct {
         if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return;
         const stat = try std.Io.Dir.cwd().statFile(self.io, self.path, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.UnsupportedFileType;
-        self.published_graph = stat;
+        self.published_graph = NativeFileGeneration.fromStat(stat);
     }
 
     /// Atomically replaces the persisted file. Every write lands in a new
@@ -1393,10 +1394,20 @@ pub const LeannStore = struct {
         try writeFileAtomicallyDurable(self.alloc, self.io, self.path, bytes);
     }
 
+    pub const NativeBackupPin = struct {
+        path: []const u8,
+        generation: NativeFileGeneration,
+    };
+
+    pub fn nativeBackupPath(self: *LeannStore) !?[]const u8 {
+        const pin = try self.nativeBackupPin() orelse return null;
+        return pin.path;
+    }
+
     /// Native backups: the persisted file to pin, or null while the store
     /// has never been persisted (it is empty). Fails while state newer than
     /// the file exists, since the capture must match the applied sequence.
-    pub fn nativeBackupPath(self: *LeannStore) !?[]const u8 {
+    pub fn nativeBackupPin(self: *LeannStore) !?NativeBackupPin {
         self.lock.lockSharedUncancelable(self.io);
         defer self.lock.unlockShared(self.io);
         if (self.dirty) return error.NativeBackupProjectionNotQuiescent;
@@ -1408,10 +1419,8 @@ pub const LeannStore = struct {
             else => return err,
         };
         const expected = self.published_graph orelse return error.NativeBackupProjectionNotQuiescent;
-        // Creating a backup hard link changes ctime and the link count.
-        if (current.kind != .file or current.inode != expected.inode or current.size != expected.size or
-            !std.meta.eql(current.mtime, expected.mtime)) return error.NativeBackupProjectionNotQuiescent;
-        return self.path;
+        if (!expected.matches(current)) return error.NativeBackupProjectionNotQuiescent;
+        return .{ .path = self.path, .generation = expected };
     }
 
     fn encode(self: *const LeannStore) ![]u8 {
@@ -2802,12 +2811,15 @@ test "protected LEANN backup refuses missing or replaced graph publications in b
         try store.sync();
         const cold = try LeannStore.open(a, io, root, opts);
         defer cold.deinit();
+        const selected = (try cold.nativeBackupPin()).?;
         try std.Io.Dir.hardLink(tmp.dir, file, tmp.dir, "retained", io, .{});
+        try testing.expect(selected.generation.matches(try tmp.dir.statFile(io, "retained", .{})));
         for ([_]*LeannStore{ store, cold }) |reader| try testing.expect(try reader.nativeBackupPath() != null);
         try tmp.dir.deleteFile(io, file);
         for ([_]*LeannStore{ store, cold }) |reader| try testing.expectError(error.NativeBackupProjectionNotQuiescent, reader.nativeBackupPath());
         // Even a byte-for-byte copy is a new generation, outside the fence.
         try std.Io.Dir.copyFile(tmp.dir, "retained", tmp.dir, file, io, .{ .replace = false });
+        try testing.expect(!selected.generation.matches(try tmp.dir.statFile(io, file, .{})));
         for ([_]*LeannStore{ store, cold }) |reader| try testing.expectError(error.NativeBackupProjectionNotQuiescent, reader.nativeBackupPath());
     }
 }

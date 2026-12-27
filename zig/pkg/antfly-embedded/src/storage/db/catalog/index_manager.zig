@@ -10291,7 +10291,8 @@ pub const IndexManager = struct {
             // It was synced under the capture fence, and every write replaces
             // it (temp + rename), so pinning the current file is stable.
             // Restore installs it at the same path.
-            if (entry.index.leann) |leann_store| if (try leann_store.nativeBackupPath()) |host_path| {
+            if (entry.index.leann) |leann_store| if (try leann_store.nativeBackupPin()) |pin| {
+                const host_path = pin.path;
                 const relative = try self.retainNativeBackupAllocation(
                     &native_owned,
                     try std.fmt.allocPrint(self.alloc, "indexes/{s}/{s}", .{ entry.config.name, std.fs.path.basename(host_path) }),
@@ -10300,6 +10301,7 @@ pub const IndexManager = struct {
                 try native_specs.append(self.alloc, .{
                     .relative_path = relative,
                     .source = .{ .immutable_file = source },
+                    .selected_generation = pin.generation,
                 });
             };
             if (try entry.index.nativeBackupGeneration(self.alloc, capture_target_sequence)) |generation_value| {

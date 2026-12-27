@@ -26,6 +26,7 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
+const NativeFileGeneration = lsm_backend.storage_io.NativeFileGeneration;
 const wal_checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
 const directory_key = @import("../../common/directory_key.zig");
 
@@ -231,6 +232,9 @@ pub const LoadedManifest = struct {
 pub const ExplicitPinSpec = struct {
     relative_path: []const u8,
     expected_immutable_file: ?lsm_backend.storage_io.NativeFileIdentity = null,
+    /// For replaceable graph paths, verify the generation selected before
+    /// collecting the remaining index specs, even if the path still exists.
+    selected_generation: ?NativeFileGeneration = null,
     source: union(enum) {
         immutable_file: []const u8,
         committed_prefix: struct {
@@ -390,7 +394,7 @@ pub const PinnedGeneratedArtifacts = struct {
             const size = switch (file.source) {
                 .pinned_file => |source| blk: {
                     const stat = try pinArtifactFile(self.io, source.path, target);
-                    if (stat.inode != source.stat.inode or stat.size != source.stat.size or !std.meta.eql(stat.mtime, source.stat.mtime)) return error.SourceFileChanged;
+                    if (!NativeFileGeneration.fromStat(source.stat).matches(stat)) return error.SourceFileChanged;
                     break :blk stat.size;
                 },
                 .leased_prefix => |*prefix| try copyLeasedPrefixDurable(self.alloc, self.io, &prefix.reader, prefix.bytes, target, cancellation, null),
@@ -578,6 +582,7 @@ pub fn pinExplicitArtifacts(
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pin_root, relative });
                 pinned_path = path;
                 const stat = try pinArtifactFile(io, source_path, path);
+                if (spec.selected_generation) |expected| if (!expected.matches(stat)) return error.SourceFileChanged;
                 if (spec.expected_immutable_file) |expected| try expected.verifyLink(io, path);
                 break :blk .{ .pinned_file = .{ .path = path, .stat = stat } };
             },
@@ -1925,10 +1930,7 @@ fn copyPinnedFileDurable(
         .leased_prefix => unreachable,
     };
     const current = try statRegularFile(io, file.path);
-    if (current.inode != file.stat.inode or
-        current.size != file.stat.size or
-        !std.meta.eql(current.mtime, file.stat.mtime))
-    {
+    if (!NativeFileGeneration.fromStat(file.stat).matches(current)) {
         std.log.err("native backup pinned artifact changed before copy path={s}", .{pinned.relative_path});
         return error.SourceFileChanged;
     }
@@ -1986,15 +1988,11 @@ fn copyLeasedPrefixDurable(
 fn pinArtifactFile(io: Io, source_path: []const u8, pinned_path: []const u8) !std.Io.File.Stat {
     if (std.fs.path.dirname(pinned_path)) |parent|
         try fs_paths.createDirPathPortable(io, parent);
-    const initial = try statRegularFile(io, source_path);
+    const initial = try std.Io.Dir.cwd().statFile(io, source_path, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.UnsupportedFileType;
     try std.Io.Dir.hardLink(.cwd(), source_path, .cwd(), pinned_path, io, .{});
-    const pinned = try statRegularFile(io, pinned_path);
-    if (pinned.inode != initial.inode or
-        pinned.size != initial.size or
-        !std.meta.eql(pinned.mtime, initial.mtime))
-    {
-        return error.SourceFileChanged;
-    }
+    const pinned = try std.Io.Dir.cwd().statFile(io, pinned_path, .{ .follow_symlinks = false });
+    if (!NativeFileGeneration.fromStat(initial).matches(pinned)) return error.SourceFileChanged;
     return pinned;
 }
 
@@ -2095,6 +2093,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
 
     var mapping = try native_storage.storage().mapFreshImmutableArtifact(alloc, segment, .preserve_cached);
     defer mapping.deinit();
+    const generation = NativeFileGeneration.fromStat(try statRegularFile(std.testing.io, segment));
     const expected_inode = try lsm_backend.storage_io.mappedFileIdentity(mapping);
     var pinned = try pinExplicitArtifacts(alloc, std.testing.io, pin_root, &.{
         .{
@@ -2105,6 +2104,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
             .relative_path = "indexes/dense/posting-segments/segment-1.afps",
             .source = .{ .immutable_file = segment },
             .expected_immutable_file = expected_inode,
+            .selected_generation = generation,
         },
         .{
             .relative_path = "indexes/dense/posting-segments/wal-1.afpw",
@@ -2126,13 +2126,21 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     // both the hardlinked immutable pin and leased WAL descriptor must retain
     // the selected inode while corpus copying runs outside admission.
     try std.Io.Dir.cwd().deleteFile(std.testing.io, segment);
-    _ = try writeFileDurable(std.testing.io, segment, "replacement");
+    _ = try writeFileDurable(std.testing.io, segment, "alternate-generation");
     const late_pin = try std.fmt.allocPrint(alloc, "{s}/late-pin", .{root});
     defer alloc.free(late_pin);
     try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
         .relative_path = "indexes/segment",
         .source = .{ .immutable_file = segment },
         .expected_immutable_file = expected_inode,
+    }}, .none));
+    try std.testing.expect(!try pathExists(std.testing.io, late_pin));
+    // The current name can be a different, individually valid publication
+    // by the time the graph link is acquired. Never seal that later file.
+    try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
+        .relative_path = "indexes/dense/leann.store",
+        .source = .{ .immutable_file = segment },
+        .selected_generation = generation,
     }}, .none));
     try std.testing.expect(!try pathExists(std.testing.io, late_pin));
     try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
