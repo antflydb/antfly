@@ -96,7 +96,16 @@ def run(argv=None):
         help="preview the plan or authenticate its saved progress without opening the store",
     )
     action = step.add_mutually_exclusive_group()
-    action.add_argument("--cancel", action="store_true")
+    action.add_argument(
+        "--cancel",
+        action="store_true",
+        help=(
+            "cancel an unpublished copy or a verified retirement before any "
+            "reclaim intent. Review --dry-run --cancel and supply that preview "
+            "via --expect-progress. Cancelled retirements keep the retained file and "
+            "require a fresh checkpoint for future retirement"
+        ),
+    )
     action.add_argument("--reclaim", action="store_true")
     step.add_argument(
         "--copy-file-id",

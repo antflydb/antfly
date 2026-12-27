@@ -226,7 +226,11 @@ def _admit_members(members, progress, *, cancel):
     retiring = members[0].plan["operation"] == "retire"
     # Pin all receipts before reading the first one. Opening the earlier
     # stores for cold verification can take minutes.
-    pins = [lifecycle.CheckpointPin(member.checkpoint) for member in members]
+    fleet = progress["plan_sha256"] if retiring else None
+    pins = [
+        lifecycle.CheckpointPin(member.checkpoint, retirement_fleet_sha256=fleet)
+        for member in members
+    ]
     receipts = [None] * len(members)
     for index, (member, pin) in enumerate(zip(members, pins, strict=True)):
         present = pin.generation is not None
@@ -252,6 +256,8 @@ def _admit_members(members, progress, *, cancel):
             if not present and not cancel:
                 raise ValueError("missing published fleet member checkpoint")
             expected = "verified" if retiring else "complete"
+        elif retiring and phase in {"cancelling", "cancelled"}:
+            expected = "cancelled" if index < cursor else "verified"
         elif phase == "cancelled":
             if index >= cursor + int(progress["cancelled_member"]):
                 if present:
@@ -266,6 +272,9 @@ def _admit_members(members, progress, *, cancel):
             raise ValueError("unexpected fleet member checkpoint")
         receipts[index] = member.progress()
         actual = receipts[index]["phase"]
+        if phase == "cancelling" and index == cursor and actual == "cancelled":
+            # The active member may be one receipt ahead after a lost reply.
+            continue
         if (
             phase == "reclaiming"
             and index == cursor
@@ -279,6 +288,9 @@ def _admit_members(members, progress, *, cancel):
         receipts, confirmed
     ):
         raise ValueError("published fleet member receipts changed")
+    if retiring and (cancel or phase in {"cancelling", "cancelled"}):
+        if any(receipt.get("retirement_fleet_sha256") != fleet for receipt in receipts):
+            raise ValueError("retirement receipts require their original fleet")
     return pins, receipts
 
 
@@ -305,7 +317,10 @@ def run(argv=None):
         action="store_true",
         help=(
             "stop after verifying the published prefix. For a resumed migration, "
-            "omit --copy-file-id only between members when the next has no receipt"
+            "omit --copy-file-id only between members when the next has no receipt. "
+            "For verified retirement, review --dry-run --cancel, then repeat "
+            "--cancel until cancelled. Any reclaim intent blocks this action. "
+            "All retained generations stay required"
         ),
     )
     parser.add_argument(
@@ -404,6 +419,18 @@ def run(argv=None):
             fleet=(kind, len(members)),
         )
         progress = checkpoint.state
+        if (
+            kind == "retire"
+            and args.cancel
+            and progress["phase"] not in {"verified", "cancelling", "cancelled"}
+        ):
+            raise ValueError(
+                "fleet retirement cancellation requires verification before any reclaim intent"
+            )
+        if progress["phase"] == "cancelling" and not args.cancel:
+            raise ValueError("explicit fleet cancellation required to resume")
+        if args.reclaim and progress["phase"] == "cancelled":
+            raise ValueError("cannot reclaim a cancelled fleet retirement")
         resuming = checkpoint.generation is not None
         if not resuming:
             if stop_between_migrations:
@@ -573,11 +600,12 @@ def run(argv=None):
 
         if phase == "reclaiming" and not args.reclaim:
             raise ValueError("explicit fleet reclaim required to resume")
-        if args.cancel and cursor == len(members):
+        if args.cancel and cursor == len(members) and phase != "cancelled":
             raise ValueError("cannot cancel published fleet")
         if phase in {"planned", "running"} and receipts[cursor] is not None:
-            actual = receipts[cursor]["phase"]
-            lifecycle._require_resume_action(actual, args.cancel, args.reclaim)
+            lifecycle._require_resume_action(
+                receipts[cursor], args.cancel, args.reclaim, active
+            )
 
         if args.dry_run:
             return preview(receipts)
@@ -590,7 +618,7 @@ def run(argv=None):
         # reopen path. Loading the coordinator above also syncs its parent
         # in case an interrupted rename was visible but not yet durable.
         if phase in {"complete", "cancelled"} or (
-            phase == "verified" and not args.reclaim
+            phase == "verified" and not (args.reclaim or args.cancel)
         ):
             # Admission checked the member phases and pinned absent
             # receipts for any untouched suffix of a cancelled roster.
@@ -621,11 +649,15 @@ def run(argv=None):
                     raise ValueError("fleet member publication differs from receipt")
                 if progress.get("pending"):
                     _check_pending(progress, members[index], receipt)
-                if progress["phase"] in {"verified", "reclaiming"}:
-                    # Reclaim advances a previously confirmed receipt. The same
+                if progress["phase"] in {"verified", "reclaiming", "cancelling"}:
+                    # Retirement advances a previously confirmed receipt. The same
                     # prefix digest must still be usable after a lost reply.
-                    if receipt != dict(receipts[index], phase="complete"):
-                        raise ValueError("fleet reclaim changed verified dependencies")
+                    target = "cancelled" if args.cancel else "complete"
+                    if receipt != dict(receipts[index], phase=target):
+                        action = "cancellation" if args.cancel else "reclaim"
+                        raise ValueError(
+                            f"fleet {action} changed verified dependencies"
+                        )
                 receipts[index] = receipt
                 step = receipt
             pending = bool(step and step["phase"] in {"copying", "staged"})
@@ -635,7 +667,7 @@ def run(argv=None):
                 updated["pending_file_id"] = step["file_id"]
                 if kind == "migrate":
                     updated["pending_file_sha256"] = step["staged_file_sha256"]
-            if phase == "cancelled":
+            if phase == "cancelled" and kind != "retire":
                 updated["cancelled_member"] = step is not None
             confirmed = lifecycle.confirmed_members(updated, len(members))
             if confirmed > lifecycle.confirmed_members(progress, len(members)):
@@ -655,7 +687,7 @@ def run(argv=None):
                 member.verify("complete", check_roster)
             check_roster()
 
-        if args.cancel:
+        if args.cancel and kind != "retire":
             verify_published_prefix()
             target = members[cursor]
             if active.generation is None:
@@ -695,6 +727,10 @@ def run(argv=None):
         # Cold reopen every store before clearance and before each removal.
         # A lost reply can leave just the current member in reclaiming or complete.
         for index, member in enumerate(members):
+            if phase == "cancelling":
+                if index != cursor:
+                    member.verify(receipts[index]["phase"], check_roster)
+                continue
             expected = "complete"
             if kind == "retire" and (phase == "verifying" or index >= cursor):
                 expected = "verified"
@@ -707,6 +743,26 @@ def run(argv=None):
             member.verify(expected, check_roster)
         if kind != "retire" or phase == "confirming":
             return publish("complete", len(members))
+        if args.cancel:
+            # Seal the cancellation decision before touching any member.
+            # Preserve the full verified roster digest while retiring each
+            # member's approval to reclaim, one signed receipt at a time.
+            if phase == "verified":
+                with lifecycle.admit_checkpoint_set(child, info, dry_run=False):
+                    checkpoint.save(
+                        dict(progress, phase="cancelling"), before_publish=check_inputs
+                    )
+            check_roster()
+            receipt = members[cursor].step(
+                cancel=True, check_current=check_roster, checkpoint_pin=active
+            )
+            cursor += 1
+            with lifecycle.admit_checkpoint_set(child, info, dry_run=False):
+                return publish(
+                    "cancelled" if cursor == len(members) else "cancelling",
+                    cursor,
+                    receipt,
+                )
         if not args.reclaim:
             return publish("verified", 0)
         check_roster()

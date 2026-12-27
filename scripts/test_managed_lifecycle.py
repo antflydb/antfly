@@ -2172,11 +2172,12 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             )
         )
 
-    def campaign(name):
-        state = tmp_path / (name + "-state")
+    def campaign(name, *, run=None):
+        run = run or name
+        state = tmp_path / (run + "-state")
         state.mkdir(mode=0o700)
         manifest = private(
-            name + ".json",
+            run + ".json",
             json.dumps(
                 dict(
                     version=1,
@@ -2216,7 +2217,11 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             assert all(
                 target["progress"]["phase"] == phase for target in checked["targets"]
             )
-        assert receipt["phase"] == phase and receipt["step"] is None
+        assert receipt["phase"] == phase
+        if phase == "cancelled":
+            assert "step" not in receipt
+        else:
+            assert receipt["step"] is None
         for path, info in zip(paths, original, strict=True):
             assert os.path.samestat(info, path.stat())
 
@@ -2532,6 +2537,21 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert recover()["phase"] == "verifying"
     assert recover()["phase"] == "complete"
     retry_receipt(recover, recover_state)
+    # Stop after a cold check of both real retired files. A terminal
+    # cancellation keeps each file readable for a separately approved run.
+    stop, paused = campaign("retire", run="preserve")
+    assert stop()["cursor"] == 1
+    assert stop()["phase"] == "verifying"
+    assert stop()["phase"] == "verified"
+    for phase in ("cancelling", "cancelled"):
+        preview = stop("--dry-run", "--cancel")
+        approval = private(f"stop-{phase}", json.dumps(preview).encode())
+        result = stop("--cancel", "--expect-progress", str(approval))
+        assert result["phase"] == phase
+        with pytest.raises(ValueError, match="cancel"):
+            stop("--reclaim")
+    retry_receipt(stop, paused, "cancelled", "--cancel")
+    assert recover("--verify-phase", "complete")["verified_members"] == 2
     retire, state = campaign("retire")
     assert retire()["cursor"] == 1
     with pytest.raises(ValueError, match="verify all"):
@@ -4159,21 +4179,7 @@ def test_fleet_checks_recovery_and_reclaim_receipts_before_open(
     step.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "kind,version,fault",
-    [
-        ("recover", None, "replace"),
-        ("retire", "ee" * 16, "modify"),
-        ("retire", None, "reappear"),
-        ("recover", None, "replace_active"),
-        ("retire", None, "change_active"),
-    ],
-)
-def test_fleet_rechecks_physical_predecessors_across_cold_opens(
-    tmp_path, monkeypatch, kind, version, fault
-):
-    from recovery import lifecycle
-
+def mock_history_fleet(tmp_path, monkeypatch, kind="retire", version=None, fault=None):
     call, rows, state = mock_fleet(tmp_path)
     plan = dict(
         operation=kind,
@@ -4239,6 +4245,27 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
 
     left, right = (
         prepare(tmp_path / row["directory"], n) for n, row in enumerate(rows, 5)
+    )
+    return call, plan, state, files, removals, left, right
+
+
+@pytest.mark.parametrize(
+    "kind,version,fault",
+    [
+        ("recover", None, "replace"),
+        ("retire", "ee" * 16, "modify"),
+        ("retire", None, "reappear"),
+        ("recover", None, "replace_active"),
+        ("retire", None, "change_active"),
+    ],
+)
+def test_fleet_rechecks_physical_predecessors_across_cold_opens(
+    tmp_path, monkeypatch, kind, version, fault
+):
+    from recovery import lifecycle
+
+    call, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, kind, version, fault
     )
     assert call()["cursor"] == 1
     assert call()["phase"] == "verifying"
@@ -4311,6 +4338,8 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
             call("--reclaim")
         assert removals == files[:1]
     assert call("--dry-run", "--reclaim")["cursor"] == 0
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        call("--cancel")
     assert call("--reclaim")["cursor"] == 1
     if fault == "reappear":
         # The completed member's verified absence must survive the next
@@ -4326,6 +4355,208 @@ def test_fleet_rechecks_physical_predecessors_across_cold_opens(
     assert call("--reclaim")["phase"] == "confirming"
     assert call("--reclaim")["phase"] == "complete"
     assert removals == files
+
+
+def test_cancel_verified_retirement_keeps_the_predecessor(tmp_path, monkeypatch):
+    import managed_lifecycle
+    from recovery import lifecycle, managed
+
+    _, plan, state, files, removals, table, _ = mock_history_fleet(
+        tmp_path, monkeypatch
+    )
+    checkpoint = state / "retire"
+    approval = tmp_path / "approval"
+    root = tmp_path / "left"
+
+    def run(command, *flags):
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(root),
+                "--options",
+                str(tmp_path / "options"),
+                "--operator-secret-file",
+                str(tmp_path / "secret"),
+                command,
+                "--plan",
+                str(tmp_path / "rotate"),
+                "--checkpoint",
+                str(checkpoint),
+                *flags,
+            ]
+        )
+
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        run("advance", "--dry-run", "--cancel")
+    verified = run("advance")
+    preview = run("advance", "--dry-run", "--cancel")
+    assert preview == dict(verified, requested_action="cancel")
+    approval.write_text(json.dumps(preview))
+    approved = ("--expect-progress", str(approval))
+    with pytest.raises(ValueError, match="differs from approved"):
+        run("advance", "--reclaim", *approved)
+    save = lifecycle._save
+
+    def lose_reply(*args):
+        save(*args)
+        raise OSError("lost retirement reply")
+
+    with monkeypatch.context() as lost:
+        lost.setattr(lifecycle, "_save", lose_reply)
+        with pytest.raises(OSError, match="lost retirement reply"):
+            run("advance", "--cancel", *approved)
+    cancelled = dict(verified, phase="cancelled")
+    assert run("advance", "--cancel") == run("advance") == cancelled
+    assert run("verify", "--phase", "cancelled") == cancelled
+    for flags in (("--reclaim",), ("--reclaim", "--dry-run")):
+        with pytest.raises(ValueError, match="retirement was cancelled"):
+            run("advance", *flags)
+    with pytest.raises(ValueError, match="missing completed retirement"):
+        lifecycle.completed_retirement(
+            plan,
+            checkpoint,
+            operator_secret=(tmp_path / "secret").read_bytes(),
+            store=managed.store_identity(root, None),
+        )
+    assert not removals and files[0].read_bytes() == b"retained"
+    table.reclaim_retired_file.assert_not_called()
+    # A future retirement needs a fresh verification and a separate decision.
+    cancelled_path = checkpoint
+    checkpoint = state / "separate-release"
+    assert run("advance")["phase"] == "verified"
+    assert not removals
+    approval.write_text(json.dumps(run("advance", "--dry-run", "--reclaim")))
+    assert run("advance", "--reclaim", *approved)["phase"] == "complete"
+    assert removals == [files[0]]
+    checkpoint = cancelled_path
+    with pytest.raises(ValueError, match="missing predecessor"):
+        run("verify", "--phase", "cancelled")
+
+
+@pytest.mark.parametrize(
+    "boundary", ["intent", "member", "terminal", "peer_reclaim", "peer_change"]
+)
+def test_fleet_cancel_verified_retirement(tmp_path, monkeypatch, boundary):
+    from recovery import lifecycle, managed
+
+    call, plan, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, version="de" * 16
+    )
+    first, second = (state / "members" / f"{index}.json" for index in (0, 1))
+    cursor = state / "fleet.json"
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        call("--cancel")
+    assert not list(state.iterdir())
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        call("--dry-run", "--cancel")
+    verified = call()
+    assert verified["phase"] == "verified"
+    preview = call("--dry-run", "--cancel")
+    assert preview["requested_action"] == "cancel"
+    approval = tmp_path / "approval"
+    approved = ("--expect-progress", str(approval))
+    approval.write_text(json.dumps(call("--dry-run", "--reclaim")))
+    with pytest.raises(ValueError, match="differs from approved"):
+        call("--cancel", *approved)
+    approval.write_text(json.dumps(preview))
+
+    def check_retained():
+        assert not removals
+        assert [path.read_bytes() for path in files] == [b"retained"] * 2
+        for table in (left, right):
+            table.reclaim_retired_file.assert_not_called()
+
+    def replace_peer(**changes):
+        receipt = json.loads(second.read_bytes())
+        del receipt["tag"]
+        second.write_bytes(
+            lifecycle._checkpoint_bytes(
+                dict(receipt, **changes), (tmp_path / "secret").read_bytes()
+            )
+        )
+
+    if boundary == "peer_reclaim":
+        before = cursor.read_bytes()
+        replace_peer(phase="reclaiming")
+        with pytest.raises(ValueError, match="member checkpoint regressed"):
+            call("--cancel", *approved)
+        assert cursor.read_bytes() == before
+        check_retained()
+        return
+
+    save = lifecycle._save
+
+    def crash(path, directory, progress, *args):
+        result = save(path, directory, progress, *args)
+        if (
+            (boundary == "intent" and path == cursor and progress["cursor"] == 0)
+            or (boundary == "member" and path == first)
+            or (
+                boundary == "terminal"
+                and path == cursor
+                and progress["phase"] == "cancelled"
+            )
+        ):
+            raise OSError("lost cancellation reply")
+        return result
+
+    if boundary in {"intent", "member"}:
+        with monkeypatch.context() as lost:
+            lost.setattr(lifecycle, "_save", crash)
+            with pytest.raises(OSError, match="lost cancellation reply"):
+                call("--cancel", *approved)
+        preview = call("--dry-run", "--cancel")
+        assert preview["phase"] == "cancelling" and preview["cursor"] == 0
+        assert preview["targets"][0]["progress"]["phase"] == (
+            "cancelled" if boundary == "member" else "verified"
+        )
+        with pytest.raises(ValueError, match="differs from approved"):
+            call("--cancel", *approved)
+        pending = call("--cancel")
+    else:
+        pending = call("--cancel", *approved)
+    assert pending["phase"] == "cancelling" and pending["cursor"] == 1
+    assert pending["receipts_sha256"] == verified["receipts_sha256"]
+    assert json.loads(first.read_bytes())["phase"] == "cancelled"
+    # The suffix still has a verified receipt. Even with its own operator
+    # secret a single-store command cannot reclaim or cancel it in isolation.
+    store = managed.store_identity(tmp_path / "right", None)
+    authority = dict(operator_secret=(tmp_path / "secret").read_bytes(), store=store)
+    for action in (dict(cancel=True), dict(reclaim=True)):
+        with pytest.raises(ValueError, match="original fleet"):
+            lifecycle.pin_for_open(plan, second, **authority, **action)
+        with pytest.raises(ValueError, match="original fleet"):
+            advance(None, plan, second, **authority, **action)
+    for flags in ((), ("--reclaim",)):
+        with pytest.raises(ValueError, match="explicit fleet cancellation"):
+            call(*flags)
+    if boundary == "peer_change":
+        replace_peer(active_dependencies_sha256="ff" * 32)
+        with pytest.raises(ValueError, match="member receipts changed"):
+            call("--cancel")
+        check_retained()
+        return
+
+    if boundary == "terminal":
+        with monkeypatch.context() as lost:
+            lost.setattr(lifecycle, "_save", crash)
+            with pytest.raises(OSError, match="lost cancellation reply"):
+                call("--cancel")
+    result = call("--cancel")
+    assert result["phase"] == "cancelled" and result["cursor"] == 2
+    assert result["receipts_sha256"] == verified["receipts_sha256"]
+    assert call("--verify-phase", "cancelled")["verified_members"] == 2
+    assert call()["phase"] == "cancelled"
+    with pytest.raises(ValueError, match="cancelled fleet retirement"):
+        call("--reclaim")
+    for path in (first, second):
+        assert json.loads(path.read_bytes())["phase"] == "cancelled"
+    check_retained()
+    files[1].unlink()
+    with pytest.raises(ValueError, match="missing predecessor"):
+        call("--verify-phase", "cancelled")
 
 
 def test_fleet_reclaim_preserves_verified_dependencies(tmp_path, monkeypatch):
@@ -4868,6 +5099,10 @@ def test_cancel_interrupted_release_copy_without_source(tmp_path, monkeypatch, f
         ("retire", "verified", "verified"),
         ("rotate", "cancelling", "cancelling"),
         ("retire", "verified", "complete"),
+        ("retire", "planned", "cancelled"),
+        ("retire", "reclaiming", "cancelled"),
+        ("retire", "cancelled", "reclaiming"),
+        ("retire", "cancelled", "verified"),
         ("retire", "reclaiming", "verified"),
         ("recover", "complete", "planned"),
         ("migrate", "planned", "complete"),

@@ -23,9 +23,10 @@ returned by pending_plaintext_migrations. Cleanup never opens the source.
 Rotation advances one native page. Rewrap changes one wrapper under an exact pair
 of envelope digests and active inventory version from inspect. File rewrap
 leaves a retained predecessor and supports pre-publication cancellation.
-Recovery authenticates one predecessor. Retirement requires a verified
-checkpoint followed by explicit reclaim=True. Reclaim only removes that
-local file. Fleet and archive key retirement are separate.
+Recovery authenticates one predecessor. A verified retirement admits either
+explicit reclaim=True or a terminal cancel=True before any reclaim intent.
+Cancelled receipts retain and reauthenticate the predecessor. Reclaim only
+removes that local file. Fleet and archive key retirement are separate.
 """
 
 import fcntl
@@ -172,6 +173,9 @@ def _validate_member(state, initial):
     ):
         _hex(state.get("active_dependencies_sha256"), 64)
         extras.remove("active_dependencies_sha256")
+        if kind == "retire" and "retirement_fleet_sha256" in extras:
+            _hex(state["retirement_fleet_sha256"], 64)
+            extras.remove("retirement_fleet_sha256")
     valid = phase == "planned" and not extras
     if kind == "migrate" and phase in ("staged", "complete"):
         valid = extras == {"file_id", "rows", "staged_file_sha256"}
@@ -203,7 +207,12 @@ def _validate_member(state, initial):
             ] in ("file", "missing")
     elif kind == "recover" and phase == "complete":
         valid = not extras
-    elif kind == "retire" and phase in ("verified", "reclaiming", "complete"):
+    elif kind == "retire" and phase in (
+        "verified",
+        "reclaiming",
+        "complete",
+        "cancelled",
+    ):
         valid = not extras
     _require(valid and set(initial) <= set(state), "invalid lifecycle checkpoint phase")
     if "file_id" in extras:
@@ -218,10 +227,16 @@ def _validate_member(state, initial):
 
 def confirmed_members(progress, count):
     """Return the acknowledged prefix independently of the reclaim cursor."""
-    if progress["phase"] in {"verified", "reclaiming", "confirming", "complete"}:
+    if progress["phase"] in {
+        "verified",
+        "reclaiming",
+        "cancelling",
+        "confirming",
+        "complete",
+    }:
         return count
     return progress["cursor"] + int(
-        progress["phase"] == "cancelled" and progress["cancelled_member"]
+        progress["phase"] == "cancelled" and progress.get("cancelled_member", False)
     )
 
 
@@ -249,7 +264,11 @@ def _validate_fleet(progress, initial, kind, count):
         if kind == "migrate":
             fields.add("pending_file_sha256")
             _hex(progress.get("pending_file_sha256"), 64)
-    if phase == "cancelled":
+    if phase == "cancelled" and kind == "retire":
+        # Every member entered retirement with a verified predecessor.
+        # A terminal stop has no untouched suffix or partial copy.
+        valid = cursor == count
+    elif phase == "cancelled":
         fields.add("cancelled_member")
         # A stopped fleet may leave the entire suffix untouched. A pending
         # migration already has a verified copy and cannot make this transition.
@@ -264,7 +283,7 @@ def _validate_fleet(progress, initial, kind, count):
         valid = cursor == count
     elif phase == "verified":
         valid = kind == "retire" and cursor == 0
-    elif phase == "reclaiming":
+    elif phase in ("reclaiming", "cancelling"):
         valid = kind == "retire" and cursor < count
     elif phase == "confirming":
         valid = kind == "retire" and cursor == count
@@ -302,7 +321,8 @@ _TRANSITIONS = {
         "planned": {"planned", "running", "verifying", "cancelled"},
         "running": {"running", "verifying", "cancelled"},
         "verifying": {"verified", "complete"},
-        "verified": {"reclaiming"},
+        "verified": {"reclaiming", "cancelling"},
+        "cancelling": {"cancelling", "cancelled"},
         "reclaiming": {"reclaiming", "confirming"},
         "confirming": {"complete"},
     },
@@ -323,7 +343,7 @@ _TRANSITIONS = {
     "recover": {"planned": {"planned", "complete"}},
     "retire": {
         "planned": {"planned", "verified"},
-        "verified": {"reclaiming"},
+        "verified": {"reclaiming", "cancelled"},
         "reclaiming": {"complete"},
     },
 }
@@ -341,7 +361,7 @@ def _validate_transition(previous, progress):
             expected = 0
         elif (
             target in {"running", "verifying"} and not progress.get("pending")
-        ) or phase == "reclaiming":
+        ) or phase in {"reclaiming", "cancelling"}:
             expected += 1
         _require(
             type(progress.get("cursor")) is int and progress["cursor"] == expected,
@@ -366,6 +386,11 @@ def _validate_transition(previous, progress):
             progress.get("active_dependencies_sha256")
             == previous["active_dependencies_sha256"],
             "active dependencies changed during transition",
+        )
+        _require(
+            progress.get("retirement_fleet_sha256")
+            == previous.get("retirement_fleet_sha256"),
+            "retirement fleet changed during transition",
         )
     if phase == "staged":
         _require(
@@ -471,8 +496,9 @@ def _save(path, directory, state, secret, prior, before_publish=None):
 class CheckpointPin:
     """Track the cursor and its lock directory across offline store opens."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, retirement_fleet_sha256=None):
         self.path = path
+        self.retirement_fleet_sha256 = retirement_fleet_sha256
         self.directory = self._parent_identity()
         self.generation = self._observe()
         self._admission = None
@@ -1461,7 +1487,7 @@ def _require_verifiable_phase(kind, phase):
     _require(
         phase == "complete"
         or (phase == "verified" and kind == "retire")
-        or (phase == "cancelled" and kind in ("migrate", "rotate", "rewrap")),
+        or (phase == "cancelled" and kind in ("migrate", "rotate", "rewrap", "retire")),
         "invalid verification phase",
     )
 
@@ -1538,7 +1564,7 @@ def pin_for_open(
                 cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
             )
         else:
-            _require_resume_action(cursor.state["phase"], cancel, reclaim)
+            _require_resume_action(cursor.state, cancel, reclaim, pin)
         pin.check()
         pin._admission = pin._step(
             initial, operator_secret, phase, cancel, reclaim, copy_file_id
@@ -1549,7 +1575,7 @@ def pin_for_open(
 
 
 def can_cancel(plan):
-    return plan["operation"] in ("rotate", "migrate") or (
+    return plan["operation"] in ("rotate", "migrate", "retire") or (
         plan["operation"] == "rewrap" and plan["scope"] == "file"
     )
 
@@ -1586,11 +1612,31 @@ def _require_action(plan, cancel, reclaim, copy_file_id):
         "invalid cancellation",
     )
     _require(
-        type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
+        type(reclaim) is bool and (not reclaim or (kind == "retire" and not cancel)),
+        "invalid reclaim",
     )
 
 
-def _require_resume_action(phase, cancel, reclaim):
+def _require_resume_action(state, cancel, reclaim, checkpoint_pin=None):
+    phase = state["phase"]
+    if state["operation"] == "retire":
+        _require(
+            not cancel or phase in {"verified", "cancelled"},
+            "retirement cancellation requires verification before any reclaim intent",
+        )
+        _require(not (reclaim and phase == "cancelled"), "retirement was cancelled")
+        if (cancel or reclaim) and phase in {"verified", "reclaiming"}:
+            # A verified suffix can survive an interrupted fleet cancellation.
+            # A single-store invocation cannot spend one of those receipts.
+            fleet = state.get("retirement_fleet_sha256")
+            _require(
+                fleet is None
+                or (
+                    checkpoint_pin is not None
+                    and checkpoint_pin.retirement_fleet_sha256 == fleet
+                ),
+                "retirement requires its original fleet",
+            )
     _require(not (cancel and phase == "complete"), "cannot cancel published member")
     if phase in {"complete", "cancelled"}:
         return
@@ -1730,7 +1776,7 @@ def advance(
         pin = CheckpointPin(Path(checkpoint))
         _require(pin.generation is None, "operator secret required for resume preview")
         require_copy_intent(None, copy_file_id)
-        _require_resume_action(initial["phase"], cancel, reclaim)
+        _require_resume_action(initial, cancel, reclaim)
         pin.check()
         return action_preview(initial, cancel=cancel, reclaim=reclaim)
     _require(
@@ -1771,7 +1817,7 @@ def advance(
             cursor.check()
 
         require_copy_intent(state if resuming else None, copy_file_id)
-        _require_resume_action(state["phase"], cancel, reclaim)
+        _require_resume_action(state, cancel, reclaim, checkpoint_pin)
         if dry_run:
             check()
             return action_preview(
@@ -1878,6 +1924,25 @@ def advance(
                     pin_predecessor,
                 )
             )
+        if kind == "retire" and (cancel or state["phase"] == "cancelled"):
+            # Cancellation changes only the signed phase. Recheck the exact
+            # retained file and active dependencies even on a lost reply.
+            check()
+            table = db.protected_table(plan["table"])
+            _historical(
+                table,
+                plan,
+                state,
+                operator_secret,
+                False,
+                save,
+                pin_predecessor=pin_predecessor,
+                pin_active=pin_active,
+            )
+            if state["phase"] == "cancelled":
+                return confirm_terminal()
+            confirm_checkpoint(state, "retirement verification changed")
+            return save(dict(state, phase="cancelled"))
         if state["phase"] == "cancelled":
             check()
             table = db.protected_table(plan["table"])
@@ -1995,6 +2060,15 @@ def advance(
                 pin_predecessor,
                 pin_active,
             )
+            if (
+                kind == "retire"
+                and result["phase"] == "verified"
+                and checkpoint_pin is not None
+                and checkpoint_pin.retirement_fleet_sha256 is not None
+            ):
+                result["retirement_fleet_sha256"] = (
+                    checkpoint_pin.retirement_fleet_sha256
+                )
         return save(result)
     finally:
         os.close(directory)
