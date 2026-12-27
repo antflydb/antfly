@@ -115,8 +115,11 @@ def zig_version(zig: str) -> tuple[int, int, int]:
     return tuple(int(component) for component in match.groups())
 
 
-def prepare_build_runner(zig: str, destination: Path) -> Path | None:
-    if zig_version(zig) >= (0, 17, 0):
+def prepare_build_runner(
+    zig: str, destination: Path, version: tuple[int, int, int] | None = None
+) -> Path | None:
+    version = version or zig_version(zig)
+    if version >= (0, 17, 0):
         return None
     source = zig_lib_dir(zig) / "compiler" / "build_runner.zig"
     try:
@@ -126,7 +129,7 @@ def prepare_build_runner(zig: str, destination: Path) -> Path | None:
         # In that case retain --maxrss and let the toolchain use its stock
         # runner. The known affected release remains fail-closed if its exact
         # loop cannot be recognized.
-        if zig_version(zig) <= (0, 16, 0):
+        if version <= (0, 16, 0):
             raise
         return None
     return destination
@@ -241,14 +244,32 @@ def main() -> int:
         )
 
     with tempfile.TemporaryDirectory(prefix="antfly-zig-build-runner-") as temporary:
+        version = zig_version(args.zig)
         patched_runner = prepare_build_runner(
             args.zig,
             Path(temporary) / "build_runner.zig",
+            version,
         )
-        return execute_build(
-            build_command(args.zig, build_arguments, patched_runner, max_rss),
-            args.report,
-        )
+        command = build_command(args.zig, build_arguments, patched_runner, max_rss)
+        if (
+            sys.platform in ("darwin", "linux")
+            and build_arguments[0] == "build"
+            and version == (0, 17, 0)
+            and os.environ.get("ANTFLY_ZIG_CACHE_GC", "1") in ("1", "dry-run")
+            and not os.environ.get("ZIG_LOCAL_CACHE_DIR")
+            and not has_build_option(build_arguments, "--cache-dir")
+            and not has_build_option(build_arguments, "--global-cache-dir")
+            and not has_build_option(build_arguments, "--watch")
+            and not has_build_option(build_arguments, "--help")
+            and not has_build_option(build_arguments, "--build-file")
+            and not has_build_option(build_arguments, "-h")
+        ):
+            import zig_cache_gc
+
+            return zig_cache_gc.run(
+                args.zig, lambda: execute_build(command, args.report)
+            )
+        return execute_build(command, args.report)
 
 
 if __name__ == "__main__":

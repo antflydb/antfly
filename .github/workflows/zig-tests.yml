@@ -889,6 +889,7 @@ jobs:
           tools/test_benchmark_lake_archive.py
           tools/test_fixture_workspace.py
           tools/test_prune_completed_test_cache.py
+          tools/test_zig_cache_gc.py
           tools/test_test_cache_lifetime.py
           tools/test_analyze_zig_import_graph.py
           tools/test_audit_storage_test_shards.py
@@ -1500,6 +1501,7 @@ jobs:
           tools/test_benchmark_lake_archive.py
           tools/test_fixture_workspace.py
           tools/test_prune_completed_test_cache.py
+          tools/test_zig_cache_gc.py
           tools/test_test_cache_lifetime.py
           tools/test_analyze_zig_import_graph.py
           tools/test_audit_storage_test_shards.py
