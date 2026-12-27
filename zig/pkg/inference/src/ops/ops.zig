@@ -1527,7 +1527,10 @@ pub const TransducerJointHeadRequest = struct { joint: CT, weight: CT, bias: CT,
 /// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
 /// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
 /// BF16 or, with `f32_output`, F32. A positive `softcap` applies
-/// `softcap * tanh(x / softcap)` to F32 outputs.
+/// `softcap * tanh(x / softcap)` to F32 outputs. With `bias` (BF16
+/// `[out_width]`) the bias joins the F32 accumulation before the BF16
+/// rounding; `activation` then applies to the BF16 output (BF16 outputs
+/// only). A backend may decline either.
 pub const Bf16LinearRequest = struct {
     input: CT,
     weight: CT,
@@ -1539,6 +1542,9 @@ pub const Bf16LinearRequest = struct {
     /// Optional BF16 `[out_width]` bias added to each F32 dot before the
     /// store. A backend without it declines.
     bias: ?CT = null,
+    /// Applied to the BF16 output (BF16 outputs only); a backend without
+    /// it declines.
+    activation: Bf16LinearActivation = .none,
 };
 
 // BF16 block decoder ops: a small dense decoder over a block of rows (a
@@ -1625,6 +1631,64 @@ pub const SoftcappedSumArgmaxRequest = struct {
     cap: f32,
     destination: CT,
     destination_index: u32,
+};
+
+pub const Bf16LinearActivation = enum {
+    none,
+    /// The patch transformer's GELU over BF16 values
+    /// (`PatchTransformerStage.gelu`).
+    gelu,
+};
+
+/// The stages of a BF16 patch transformer over an image's patch grid (the
+/// `patch_transformer_bf16` tile family): a ViT with 20-pixel patches on a
+/// `grid_x` by `grid_y` grid, a class row before the patch rows, 2D rotary
+/// positions, bidirectional 64-wide-head attention and a 2x2 patch merge.
+/// Every stage returns a new BF16 tensor; its inputs are left unchanged.
+pub const PatchTransformerStage = enum {
+    /// `inputs[0]`: RGB bytes `[image_y, image_x, 3]` (`.u8`). Out: one
+    /// row of `20 * 20 * 3` normalized values per patch, row-major over the
+    /// grid; pixels past the image (the grid pads it to 40-pixel cells)
+    /// enter as -1.
+    patches,
+    /// `inputs`: patch rows `[rows - 1, width]`, the position table
+    /// `[32 * 32, width]` (interpolated over the grid), the class row and
+    /// its position (`[width]` each). Out: `[rows, width]`, class row first.
+    positions,
+    /// LayerNorm of `inputs[0]` (`[rows, width]`) with scale `inputs[1]`
+    /// and bias `inputs[2]` at `epsilon`.
+    norm,
+    /// Bidirectional attention over every row of the image, 64-wide heads,
+    /// scale 1/8: queries `inputs[0]`, keys `inputs[1]`, values `inputs[2]`
+    /// (`[rows, width]` each). With `grid_rotary`, queries and keys of the
+    /// patch rows first take the grid's 2D rotary positions.
+    attention,
+    /// `inputs[0] + inputs[1] * inputs[2]` (the residual, the update and a
+    /// per-column layer scale), `[rows, width]`.
+    residual,
+    /// GELU of `inputs[0]` (`rows * width` values).
+    gelu,
+    /// 2x2 merge of the patch rows of `inputs[0]` (`[rows, width]`, class
+    /// row first, dropped): out `[(rows - 1) / 4, 4 * width]`.
+    merge,
+};
+
+/// A stage's operands in the order its doc lists them (`inputs[0]` is
+/// `input`); a plan copies requests field by field, so they are named.
+pub const PatchTransformerStageRequest = struct {
+    stage: PatchTransformerStage,
+    input: CT,
+    second: ?CT = null,
+    third: ?CT = null,
+    fourth: ?CT = null,
+    rows: u32,
+    width: u32,
+    grid_x: u32 = 0,
+    grid_y: u32 = 0,
+    image_x: u32 = 0,
+    image_y: u32 = 0,
+    epsilon: f32 = 0,
+    grid_rotary: bool = false,
 };
 
 /// Pages one paged-attention step reads and writes: rows
@@ -4477,6 +4541,7 @@ pub const ComputeBackend = struct {
         transducerJointHead: ?*const fn (ctx: *anyopaque, request: *const TransducerJointHeadRequest) anyerror!?CT = null,
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
+        patchTransformerStage: ?*const fn (ctx: *anyopaque, request: *const PatchTransformerStageRequest) anyerror!?CT = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
         pagedRelativeAttention: ?*const fn (ctx: *anyopaque, request: *const PagedRelativeAttentionRequest) anyerror!?PagedRelativeAttentionResult = null,
         /// Three-way BF16 residual sum (`ResidualSum3Request`).
@@ -8956,6 +9021,11 @@ pub const ComputeBackend = struct {
 
     pub fn bf16Linear(self: *const ComputeBackend, request: *const Bf16LinearRequest) !?CT {
         const op = self.vtable.bf16Linear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn patchTransformerStage(self: *const ComputeBackend, request: *const PatchTransformerStageRequest) !?CT {
+        const op = self.vtable.patchTransformerStage orelse return null;
         return op(self.ptr, request);
     }
 

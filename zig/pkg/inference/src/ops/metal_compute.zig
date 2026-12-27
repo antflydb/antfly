@@ -9228,7 +9228,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(result);
     }
 
-    fn metalTensorOf(ct: CT) ?*MetalTensor {
+    pub fn metalTensorOf(ct: CT) ?*MetalTensor {
         return if (toBuf(ct).metal_tensor) |*t| t else null;
     }
 
@@ -9300,18 +9300,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const table = metalTensorOf(request.table) orelse return null;
         const gamma = metalTensorOf(request.gamma) orelse return null;
-        if (request.ids.len == 0 or request.ids.len > 512) return null;
-        var ids: [512]i32 = undefined;
-        for (request.ids, ids[0..request.ids.len]) |id, *slot| {
-            if (id >= request.table_rows) return error.InvalidTensorShape;
-            slot.* = @intCast(id);
-        }
+        if (request.ids.len == 0) return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(request.ids.len), @intCast(request.width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
-        try metal_runtime.indexedRowRmsBf16(runtime, ids[0..request.ids.len], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+        // The kernel takes at most 512 ids a dispatch; a longer list (the
+        // rows of a multi-row block) runs in 512-row parts of the output.
+        const part_rows = 512;
+        const row_bytes = @as(usize, request.width) * 2;
+        var first: usize = 0;
+        while (first < request.ids.len) : (first += part_rows) {
+            const count = @min(part_rows, request.ids.len - first);
+            var ids: [part_rows]i32 = undefined;
+            for (request.ids[first..][0..count], ids[0..count]) |id, *slot| {
+                if (id >= request.table_rows) return error.InvalidTensorShape;
+                slot.* = @intCast(id);
+            }
+            if (count == request.ids.len) {
+                try metal_runtime.indexedRowRmsBf16(runtime, ids[0..count], request.table_rows, request.width, request.epsilon, table, gamma, &output, false);
+            } else {
+                var part = try output.retainedView(first * row_bytes, count * row_bytes, &.{ @intCast(count), @intCast(request.width) });
+                defer self.retireTemporaryWorkspaceValue(&part);
+                try metal_runtime.indexedRowRmsBf16(runtime, ids[0..count], request.table_rows, request.width, request.epsilon, table, gamma, &part, false);
+            }
+        }
+        output.invalidateHostMirror();
         live = false;
         return self.takeTensor(output);
     }
@@ -9348,6 +9363,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (request.softcap > 0 and !request.f32_output) return null;
+        if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;
         const weight = metalTensorOf(request.weight) orelse return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
@@ -9363,6 +9379,71 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         try projection.encodeWithBias(runtime, input, weight, bias, &output);
+        switch (request.activation) {
+            .none => {},
+            // In place on the projection's own output.
+            .gelu => try metal_runtime.PatchTransformerBf16.encode(.gelu, runtime, .{ .rows = request.rows, .width = request.out_width }, .{&output}),
+        }
+        live = false;
+        return self.takeTensor(output);
+    }
+
+    /// Stages that update in place run on a copy, so every stage returns a
+    /// new tensor.
+    fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformerStageRequest) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const Program = metal_runtime.PatchTransformerBf16;
+        const input = metalTensorOf(request.input) orelse return null;
+        const operand = struct {
+            fn of(t: ?CT) !*MetalTensor {
+                return metalTensorOf(t orelse return error.InvalidTensorShape) orelse error.UnsupportedTensorType;
+            }
+        }.of;
+        const rows: usize = request.rows;
+        const out_rows: usize, const out_width: usize = switch (request.stage) {
+            .patches => .{ @as(usize, request.grid_x) * request.grid_y, 20 * 20 * 3 },
+            .merge => .{ (rows - 1) / 4, 4 * @as(usize, request.width) },
+            else => .{ rows, request.width },
+        };
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{ @intCast(out_rows), @intCast(out_width) });
+        var live = true;
+        defer if (live) self.retireTemporaryWorkspaceValue(&output);
+        const params: Program.Params = .{ .rows = request.rows, .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y, .epsilon = request.epsilon };
+        const frame_owned = try self.beginDeviceRouteFrame();
+        defer self.endDeviceRouteFrame(frame_owned) catch {};
+        const values = rows * request.width;
+        switch (request.stage) {
+            .patches => try Program.encode(.patches, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y, .image_x = request.image_x, .image_y = request.image_y }, .{ &output, input }),
+            .positions => try Program.encode(.positions, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third), try operand(request.fourth) }),
+            .norm => try Program.encode(.norm, runtime, params, .{ &output, input, try operand(request.second), try operand(request.third) }),
+            .attention => {
+                const k = try operand(request.second);
+                const v = try operand(request.third);
+                if (!request.grid_rotary) {
+                    try Program.encode(.attention, runtime, params, .{ &output, input, k, v });
+                } else {
+                    // Rotary updates queries and keys in place: rotate copies.
+                    var q_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                    defer self.retireTemporaryWorkspaceValue(&q_copy);
+                    var k_copy = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .private, &.{@intCast(values)});
+                    defer self.retireTemporaryWorkspaceValue(&k_copy);
+                    try input.copyInto(&q_copy);
+                    try k.copyInto(&k_copy);
+                    try Program.encode(.rotary, runtime, params, .{ &q_copy, &k_copy });
+                    try Program.encode(.attention, runtime, params, .{ &output, &q_copy, &k_copy, v });
+                }
+            },
+            .residual => {
+                try input.copyInto(&output);
+                try Program.encode(.residual, runtime, params, .{ &output, try operand(request.second), try operand(request.third) });
+            },
+            .gelu => {
+                try input.copyInto(&output);
+                try Program.encode(.gelu, runtime, .{ .rows = request.rows, .width = request.width }, .{&output});
+            },
+            .merge => try Program.encode(.merge, runtime, .{ .rows = @intCast(out_rows), .width = request.width, .gx = request.grid_x, .gy = request.grid_y }, .{ &output, input }),
+        }
         live = false;
         return self.takeTensor(output);
     }
@@ -43812,6 +43893,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.logScaledHeadNorm = logScaledHeadNormOp;
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.bf16Linear = bf16LinearOp;
+        vt.patchTransformerStage = patchTransformerStageOp;
         vt.elementView = elementViewOp;
         vt.indexedRowRms = indexedRowRmsOp;
         vt.copyElements = copyElementsOp;

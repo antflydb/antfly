@@ -5207,6 +5207,8 @@ pub const CudaCompute = struct {
     relative_attention: @import("paged_relative_attention.zig").Module = .{},
     /// Per-head norm behind `logScaledHeadNorm`.
     head_norm: @import("head_norm_bf16.zig").Module = .{},
+    /// Patch grid stages behind `patchTransformerStage` and `bf16Linear`'s GELU.
+    patch_transformer: @import("patch_transformer_bf16.zig").Module = .{},
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -7603,6 +7605,7 @@ pub const CudaCompute = struct {
         self.rows_projection.deinit(&self.ctx);
         self.tap_conv.deinit(&self.ctx);
         self.head_norm.deinit(&self.ctx);
+        self.patch_transformer.deinit(&self.ctx);
         self.relative_attention.deinit(&self.ctx);
         self.scalar_clamp_kernel.deinit(&self.ctx);
         self.row_selection_stats.deinit(&self.ctx);
@@ -32039,6 +32042,9 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
         .gate_cap = request.gate_cap,
         .up_cap = request.up_cap,
         .selected = .{ .ids = ids.buffer, .weights = weights.buffer },
+        // Wide appends take the pipelined grouped projection, as the
+        // resident decoder's prefill does.
+        .use_pipelined_projection = request.total >= @import("paged_relative_attention.zig").wide_query_rows,
     };
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
     var scratch = try allocDeviceBuffer(self, scratch_bytes);
@@ -32123,9 +32129,31 @@ fn indexedRowRmsOp(ctx: *anyopaque, request: *const ops.IndexedRowRmsRequest) an
     defer output.deinit();
     const table = tensorFromCt(request.table).buffer;
     const gamma = tensorFromCt(request.gamma).buffer;
-    for (request.ids, 0..) |id, index| {
-        if (id >= request.table_rows) return error.InvalidShape;
-        try self.residual_mix.norm(&self.ctx, .{ .width = request.width }, try table.borrowRange(id * row_bytes, row_bytes), .bf16, gamma, request.epsilon, try output.buffer.borrowRange(index * row_bytes, row_bytes));
+    // A long list of scattered ids (a prompt's tokens) is one gather of
+    // device ids, as the resident decoder's prefill stages them.
+    if (request.ids.len == 0) return error.InvalidShape;
+    var runs: usize = 1;
+    for (request.ids[1..], request.ids[0 .. request.ids.len - 1]) |id, previous| runs += @intFromBool(id != previous + 1);
+    if (runs >= 32) {
+        for (request.ids) |id| if (id >= request.table_rows) return error.InvalidShape;
+        var ids = try allocDeviceBuffer(self, request.ids.len * @sizeOf(u32));
+        defer releaseDeviceBuffer(self, &ids);
+        try ids.copyFromHost(&self.ctx, std.mem.sliceAsBytes(request.ids));
+        try self.residual_mix.gatherNorm(&self.ctx, .{ .rows = @intCast(request.ids.len), .width = request.width }, table, request.table_rows, ids, gamma, request.epsilon, output.buffer);
+        const gathered = output.intoTensor();
+        tensorFromCt(gathered).dtype = .bf16;
+        return gathered;
+    }
+    // Each run of consecutive ids is one multi-row norm (a block of rows
+    // of a stack is one launch, not one per row).
+    var index: usize = 0;
+    while (index < request.ids.len) {
+        const first = request.ids[index];
+        var run: usize = 1;
+        while (index + run < request.ids.len and request.ids[index + run] == first + run) run += 1;
+        if (@as(usize, first) + run > request.table_rows) return error.InvalidShape;
+        try self.residual_mix.norm(&self.ctx, .{ .rows = @intCast(run), .width = request.width }, try table.borrowRange(first * row_bytes, run * row_bytes), .bf16, gamma, request.epsilon, try output.buffer.borrowRange(index * row_bytes, run * row_bytes));
+        index += run;
     }
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
@@ -32163,7 +32191,13 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
-    if (request.bias != null) return @import("block_decoder_ops.zig").biasedBf16Linear(self, request);
+    if (request.f32_output and request.activation != .none) return null;
+    if (request.bias != null) {
+        const biased = (try @import("block_decoder_ops.zig").biasedBf16Linear(self, request)) orelse return null;
+        errdefer freeTensor(self, biased);
+        try geluInPlace(self, request, tensorFromCt(biased).buffer);
+        return biased;
+    }
     var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
@@ -32171,6 +32205,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     const weight = tensorFromCt(request.weight).buffer;
     try rowConsistentBf16Matmul(self, blas, output.buffer, input, weight, workspace, request.rows, request.in_width, request.out_width, request.f32_output);
     if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
+    try geluInPlace(self, request, output.buffer);
     const result = output.intoTensor();
     if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
     return result;
@@ -32203,6 +32238,77 @@ fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.De
             try blas.matmulBf16WeightBf16Out(&self.ctx, output_rows, input_rows, weight, workspace, count, in_width, out_width);
         }
     }
+}
+
+/// `bf16Linear`'s activation, in place on the projection's own output.
+fn geluInPlace(self: *CudaCompute, request: *const ops.Bf16LinearRequest, output: buffer_mod.DeviceBuffer) !void {
+    switch (request.activation) {
+        .none => {},
+        .gelu => try self.patch_transformer.gelu(&self.ctx, output, std.math.cast(u32, try checkedMul(request.rows, request.out_width)) orelse return error.InvalidShape),
+    }
+}
+
+/// The entries are compiled for 1,024-wide rows. Stages that update in
+/// place run on a copy, so every stage returns a new tensor.
+fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformerStageRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const stages = @import("patch_transformer_bf16.zig");
+    const module = &self.patch_transformer;
+    const c = &self.ctx;
+    const operand = struct {
+        fn of(t: ?CT) !buffer_mod.DeviceBuffer {
+            return tensorFromCt(t orelse return error.InvalidShape).buffer;
+        }
+    }.of;
+    if (request.stage != .gelu and request.width != stages.width) return null;
+    const rows: usize = request.rows;
+    const input = tensorFromCt(request.input).buffer;
+    const out_rows: usize, const out_width: usize = switch (request.stage) {
+        .patches => .{ @as(usize, request.grid_x) * request.grid_y, stages.patch_features },
+        .merge => .{ (rows - 1) / 4, 4 * @as(usize, request.width) },
+        else => .{ rows, request.width },
+    };
+    var output = try bf16Output(self, out_rows, out_width, false);
+    defer output.deinit();
+    const values = try checkedMul(rows, request.width);
+    switch (request.stage) {
+        .patches => try module.patches(c, output.buffer, input, request.image_x, request.image_y, request.grid_x, request.grid_y),
+        .positions => {
+            if (rows != @as(usize, request.grid_x) * request.grid_y + 1) return error.InvalidShape;
+            try module.positions(c, output.buffer, input, try operand(request.second), try operand(request.third), try operand(request.fourth), request.grid_x, request.grid_y);
+        },
+        .norm => try module.norm(c, output.buffer, input, try operand(request.second), try operand(request.third), request.rows, request.epsilon),
+        .attention => {
+            const k = try operand(request.second);
+            const v = try operand(request.third);
+            if (!request.grid_rotary) {
+                try module.attention(c, output.buffer, input, k, v, request.rows);
+            } else {
+                // Rotary updates queries and keys in place: rotate copies.
+                const bytes = values * 2;
+                var rotated = try allocDeviceBuffer(self, 2 * bytes);
+                defer releaseDeviceBuffer(self, &rotated);
+                const q_copy = try rotated.borrowRange(0, bytes);
+                const k_copy = try rotated.borrowRange(bytes, bytes);
+                try q_copy.copyFromDevice(c, input, bytes);
+                try k_copy.copyFromDevice(c, k, bytes);
+                try module.rotary(c, q_copy, k_copy, request.rows, request.grid_x);
+                try module.attention(c, output.buffer, q_copy, k_copy, v, request.rows);
+            }
+        },
+        .residual => {
+            try output.buffer.copyFromDevice(c, input, values * 2);
+            try module.residual(c, output.buffer, try operand(request.second), try operand(request.third), @intCast(values));
+        },
+        .gelu => {
+            try output.buffer.copyFromDevice(c, input, values * 2);
+            try module.gelu(c, output.buffer, @intCast(values));
+        },
+        .merge => try module.merge(c, output.buffer, input, request.grid_x, request.grid_y),
+    }
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
 }
 
 /// BF16 page planes only; the staged keys and values are appended to the
@@ -32258,6 +32364,9 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     var scratch = try allocDeviceBuffer(self, @max(1, try relative.scratchBytes(q, request.range.visible_start, request.range.visible_end)));
     defer releaseDeviceBuffer(self, &scratch);
     try self.relative_attention.run(&self.ctx, .{
+        // Wide appends take the tensor-core prefill tiles, as the resident
+        // decoder's prefill does; the module checks the rest of the shape.
+        .use_native_prefill = q.rows >= relative.wide_query_rows,
         .geometry = q,
         .kv = view,
         .device_page_ids = page_ids,
@@ -39788,6 +39897,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .logScaledHeadNorm = &logScaledHeadNormOp,
     .pagedRelativeAttention = &pagedRelativeAttentionOp,
     .bf16Linear = &bf16LinearOp,
+    .patchTransformerStage = &patchTransformerStageOp,
     .elementView = &elementViewOp,
     .indexedRowRms = &indexedRowRmsOp,
     .copyElements = &copyElementsOp,
