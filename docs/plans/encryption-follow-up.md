@@ -2045,3 +2045,23 @@ Python retirement verifier with distinct directory and seed providers.
 Focused tests covered rejection of changed ciphertext, missing descriptors,
 wrong generations and cross-voter dependencies. Live ranked and vector
 promotion checks with encrypted captures await a rebuilt server.
+
+### Account store retirement
+
+Both `encrypt-auth-store` and `verify-auth-store` emit a version 1
+`retention_inventory`. They share the workflow directory collector for
+the envelope, WAL protection marker, current WAL index and any checkpoint
+and replay controls. Pass the inventory to the retained-key verifier
+with `--require-key-descriptors`, `--directory-envelope-root <auth-root>`
+and `--directory-keyring <ring>`. Include the pinned inventory in the
+fleet plan. Recollect after moving the store or changing its envelope.
+
+The local verifier pins the incarnation, directory, parent and provider
+through the audit. Unfinished generation exchanges block retirement.
+Mounted snapshot verification reconstructs the expected identity checkpoint
+from the owner and checks its digest. The stopped v0.3.10 upgrade test
+verified the replacement, rejected the old key, reconciled both key targets
+locally and in a fleet plan, and rejected a modified identity, staged
+sibling and omitted current WAL control. The workflow upgrade passed the
+same checks using the shared collector. Retained standby seeds are
+separate inventory entries.

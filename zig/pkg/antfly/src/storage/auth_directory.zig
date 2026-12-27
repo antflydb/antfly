@@ -140,6 +140,8 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []con
     var protection = try Protection.open(a, io, absolute, keyring, false);
     defer protection.deinit();
     const key = protection.key().?;
+    const files = local.common_backup_files;
+    const provider = try files.keyringStat(io, keyring);
     var backend = try lsm.Backend.open(a, absolute, .{
         .backend = .{ .create_if_missing = false, .read_only = true },
         .directory_key = key,
@@ -153,7 +155,22 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []con
     defer a.free(json);
     const report = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer report.deinit();
-    return std.json.Stringify.valueAlloc(a, .{ .version = 1, .owner = key.owner, .directory = report.value, .user_records = users, .policy_records = policies }, .{});
+    const inventory = @import("directory_inventory.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var copies: std.ArrayList(inventory.RetainedCopy) = .empty;
+    try inventory.appendInventory(arena.allocator(), io, &copies, absolute, keyring, "auth", key.owner, report.value);
+    try files.verifySourcePath(io, keyring, provider);
+    const current = try identity.load(a, io, absolute);
+    if (!std.mem.eql(u8, &owner(current), key.owner)) return error.LsmDirectoryKeyChanged;
+    return std.json.Stringify.valueAlloc(a, .{
+        .version = 1,
+        .owner = key.owner,
+        .directory = report.value,
+        .user_records = users,
+        .policy_records = policies,
+        .retention_inventory = .{ .version = 1, .copies = copies.items },
+    }, .{ .emit_null_optional_fields = false });
 }
 
 fn countRecords(a: std.mem.Allocator, backend: *lsm.Backend, namespace: []const u8) !u64 {

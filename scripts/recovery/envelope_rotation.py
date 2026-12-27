@@ -487,7 +487,7 @@ def voter_control_family(base, item):
         return "metadata"
     store = Path(os.path.abspath(base / item["path"])).parent
     if (
-        owner.startswith("antfly/data-sessions/")
+        owner.startswith(("antfly/data-sessions/", "antfly/auth-store/"))
         or store.name in WORKFLOW_ROLES
         or replica_table_store(store)
     ):

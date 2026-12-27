@@ -313,12 +313,40 @@ def check_retained_root(
 
 
 def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
+    roots = [str(replica.resolve() / member) for member in roles]
+    _check_directory_retirement(
+        binary,
+        base,
+        replica,
+        roots,
+        roles.keys(),
+        replacement,
+        ring,
+        replica / "api-repair-jobs.restore-stage-a-1",
+    )
+
+
+def check_auth_retirement(binary, base, root, replacement, ring):
+    _check_directory_retirement(
+        binary,
+        base,
+        root,
+        [str(root.resolve())],
+        {"auth"},
+        replacement,
+        ring,
+        root.with_name(root.name + ".restore-stage-a-1"),
+    )
+
+
+def _check_directory_retirement(
+    binary, base, replica, roots, roles, replacement, ring, stage
+):
     """Replay the native inventory against independent physical mounts."""
     inventory = replacement["retention_inventory"]
-    manifest = base / "workflow-inventory.json"
+    manifest = base / "directory-inventory.json"
     manifest.write_text(json.dumps(inventory))
     scripts = Path(__file__).resolve().parents[3] / "scripts"
-    roots = [str(replica.resolve() / member) for member in roles]
     command = [
         sys.executable,
         scripts / "verify_retained_backup_keys.py",
@@ -331,8 +359,8 @@ def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
         ring,
         "--retiring-key",
     ]
-    report = base / "workflow-audit.json"
-    plan = base / "workflow-plan.json"
+    report = base / "directory-audit.json"
+    plan = base / "directory-plan.json"
     for target, expected in (("first", 0), ("second", 1)):
         audit = subprocess.run([*command, target], capture_output=True, timeout=60)
         assert audit.stdout, audit.stderr
@@ -344,12 +372,12 @@ def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
         ]
         rows = result["copies"]
         keys = {row["ref"] for row in rows if row["format"] == "directory_key"}
-        assert keys == roles.keys()
+        assert keys == roles
         assert len(rows) >= len(roles) * 3
         assert all(row["key_dependency"]["key_reference"] == "second" for row in rows)
         report.write_bytes(audit.stdout)
         scope = dict(
-            id="workflows",
+            id="directories",
             audit="retained-backup-keys",
             scope=dict(repository_roots=[], directory_envelope_roots=roots),
             inventory=manifest.name,
@@ -384,13 +412,10 @@ def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
                 row["ref"] for row in rows
             }
     # A full replica-root walk would include unrelated tables. A narrow
-    # workflow walk still has to discover siblings outside each live store.
-    stage = replica / "api-repair-jobs.restore-stage-a-1"
+    # directory walk still has to discover siblings outside each live store.
     stage.mkdir()
     rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
-    assert (
-        rejected.returncode == 2 and b"pending standalone workflow" in rejected.stderr
-    )
+    assert rejected.returncode == 2 and b"pending " in rejected.stderr
     stage.rmdir()
     identity = replica / "root_identity.checkpoint"
     saved = identity.read_bytes()

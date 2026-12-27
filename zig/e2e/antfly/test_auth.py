@@ -3222,6 +3222,9 @@ def test_released_auth_directory_enrollment(
         assert after["directory"]["store_id"] == before["directory"]["store_id"]
         assert after["directory"]["wrapping_key_id"] == "second"
         assert after["directory"]["sha256"] != before["directory"]["sha256"]
+        from retained_root import check_auth_retirement
+
+        check_auth_retirement(binary, tmp_path, protected, after, new)
         identity = protected / "root_identity.checkpoint"
         saved = identity.rename(tmp_path / "saved.identity")
         storage(*verify, new, reject=True)

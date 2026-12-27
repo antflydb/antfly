@@ -68,6 +68,8 @@ from recovery.retained_inventory import (
     rewrite_frame_owners,
 )
 from recovery.evidence import (
+    auth_root_id,
+    root_checkpoint_digest,
     canonical_json_sha256,
     enrollment_envelopes,
     file_generation,
@@ -707,6 +709,12 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            if root_id := auth_root_id(item.get("owner")):
+                identity = path.with_name("root_identity.checkpoint")
+                digest = root_checkpoint_digest(root_id)
+                if self.payloads.setdefault(identity, digest) != digest:
+                    raise ValueError("conflicting mounted auth identity")
+                self.paths.add(identity)
             self.register_restore_sources(path, item, audit)
             if "quepaxa_generation" in item or "quepaxa_generation" in audit:
                 self.register_generation(path, item, audit)

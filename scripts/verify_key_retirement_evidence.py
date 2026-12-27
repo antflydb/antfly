@@ -102,6 +102,7 @@ from recovery.authority import (
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
+    auth_root_id,
     RecoveryReceiptIndex,
     archive_cipher_index,
     canonical_json_sha256,
@@ -1491,6 +1492,11 @@ def match_report(entry, report, start, end, now, fleet):
         if "inventory" not in entry and any(
             copy.get("format")
             in (LAKE_CACHE_FORMAT, "directory_source_artifact", "auth_seed")
+            or (
+                copy.get("format") == "directory_key"
+                and isinstance(copy.get("key_dependency"), dict)
+                and auth_root_id(copy["key_dependency"].get("member")) is not None
+            )
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
             for copy in report["copies"]

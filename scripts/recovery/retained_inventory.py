@@ -41,6 +41,7 @@ from recovery.quepaxa import (
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
+    auth_root_id,
     validate_data_root,
     enrollment_envelopes,
     pin_inventory_file,
@@ -327,6 +328,27 @@ def valid_cache_owner(owner):
     )
 
 
+def pin_primary_root(root, pins, root_id):
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical standalone root")
+    pins[root] = file_generation(root.lstat())
+    identity = root / "root_identity.checkpoint"
+    pins[identity] = file_generation(identity.lstat())
+    validate_data_root(root, pins, {}, root_id)
+
+
+def reject_pending_publication(store, family):
+    for marker in (
+        ".antfly-generation-publication-v2",
+        ".antfly-generation-publication-v2.tmp",
+    ):
+        try:
+            (store / marker).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"pending {family} publication")
+
+
 def pin_workflow_mounts(rosters, copies):
     """Cover siblings outside the narrow per-role WAL and envelope walks."""
     declared = {
@@ -337,12 +359,7 @@ def pin_workflow_mounts(rosters, copies):
     pins = {}
     for roster in rosters:
         root = Path(roster["root"])
-        if root.resolve(strict=True) != root:
-            raise ValueError("expected a physical standalone workflow root")
-        pins[root] = file_generation(root.lstat())
-        identity = root / "root_identity.checkpoint"
-        pins[identity] = file_generation(identity.lstat())
-        validate_data_root(root, pins, {}, roster["session_owner"].rsplit("/", 1)[1])
+        pin_primary_root(root, pins, roster["session_owner"].rsplit("/", 1)[1])
         with os.scandir(root) as children:
             for item in children:
                 if any(
@@ -359,19 +376,44 @@ def pin_workflow_mounts(rosters, copies):
                 ):
                     raise ValueError("unlisted standalone workflow directory")
                 pins[store] = file_generation(store.lstat())
-                for marker in (
-                    ".antfly-generation-publication-v2",
-                    ".antfly-generation-publication-v2.tmp",
-                ):
-                    try:
-                        (store / marker).lstat()
-                    except FileNotFoundError:
-                        continue
-                    raise ValueError("pending standalone workflow publication")
+                reject_pending_publication(store, "standalone workflow")
     return pins
 
 
-def inventory(raw, *, key_descriptors=None, workflow_pins=None):
+def validate_auth_mounts(copies, key_descriptors, mount_pins):
+    auth_roots = set()
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        root_id = auth_root_id(copy.get("owner"))
+        if root_id is None:
+            continue
+        path = Path(copy["path"])
+        root = path.parent
+        if (
+            key_descriptors is False
+            or path.name != "directory.key"
+            or path.anchor != "/"
+            or ".." in path.parts
+            or str(path) != copy["path"]
+            or root in auth_roots
+        ):
+            raise ValueError(
+                "invalid auth directory inventory or missing key descriptors"
+            )
+        auth_roots.add(root)
+        if mount_pins is not None:
+            pin_primary_root(root, mount_pins, root_id)
+            mount_pins.setdefault(root.parent, file_generation(root.parent.lstat()))
+            with os.scandir(root.parent) as children:
+                if any(
+                    c.name.startswith(root.name + ".restore-stage-") for c in children
+                ):
+                    raise ValueError("pending auth directory generation")
+            reject_pending_publication(root, "auth directory")
+
+
+def inventory(raw, *, key_descriptors=None, mount_pins=None):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -729,10 +771,11 @@ def inventory(raw, *, key_descriptors=None, workflow_pins=None):
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
+    validate_auth_mounts(copies, key_descriptors, mount_pins)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)
-    if rosters and workflow_pins is not None:
-        workflow_pins.update(pin_workflow_mounts(rosters, copies))
+    if rosters and mount_pins is not None:
+        mount_pins.update(pin_workflow_mounts(rosters, copies))
     return copies
 
 
@@ -1173,6 +1216,9 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
+                    # Auth migrations can publish to an operator-selected name.
+                    # Pin WAL markers even outside canonical replica paths.
+                    or item.name == "wal.protection"
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")

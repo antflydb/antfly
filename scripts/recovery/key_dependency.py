@@ -444,7 +444,10 @@ class EnvelopeDependency:
         # for detached catalogs and agents and the native layout for mounted replicas.
         if (
             metadata_role(owner) is not None
-            or (isinstance(owner, str) and owner.startswith("antfly/metadata-raft/"))
+            or (
+                isinstance(owner, str)
+                and owner.startswith(("antfly/metadata-raft/", "antfly/auth-store/"))
+            )
             or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
             or directory == "wal"
             or replica_wal_path(directory)

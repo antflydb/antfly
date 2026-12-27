@@ -7804,3 +7804,46 @@ def test_standby_auth_seed_retirement(tmp_path, monkeypatch):
             assert retention.verify(item, args, {})["status"] == "unverified", field
     del proof["key_dependency"]
     assert retention.verify(item, args, {})["status"] == "unverified"
+
+
+def test_auth_enrollment_binds_owner_to_mounted_generation(tmp_path):
+    import zlib
+    from recovery.evidence import data_root_id
+
+    root = tmp_path.resolve() / "custom"
+    root.mkdir()
+    incarnation = bytes(range(16))
+    prefix = b"AFROOTI1" + (1).to_bytes(4, "little") + incarnation
+    encoded = prefix + zlib.crc32(prefix).to_bytes(4, "little")
+    identity = root / "root_identity.checkpoint"
+    identity.write_bytes(encoded)
+    owner = "antfly/auth-store/v1/" + data_root_id(encoded).hex()
+    item = dict(
+        format="directory_key",
+        ref="account",
+        path=str(root / "directory.key"),
+        sha256="ac" * 32,
+        owner=owner,
+    )
+    raw = json.dumps(dict(version=1, copies=[item]))
+    pins = {}
+    assert retention.inventory(raw, key_descriptors=True, mount_pins=pins) == [item]
+    assert {identity, root, root.parent} <= pins.keys()
+    snapshot = fleet.SnapshotPaths()
+    snapshot.register(tmp_path, item, {})
+    assert snapshot.payloads[identity] == hashlib.sha256(encoded).hexdigest()
+    for parse in (retention.inventory, fleet.local_inventory):
+        with pytest.raises(ValueError):
+            parse(raw, key_descriptors=False)
+        for bad in (
+            "antfly/auth-store/v1/" + "00" * 16,
+            "antfly/auth-store/v1/" + "AB" * 16,
+            owner + "0",
+        ):
+            with pytest.raises(ValueError):
+                parse(raw.replace(owner, bad), key_descriptors=True)
+    with pytest.raises(ValueError, match="data root checkpoint"):
+        retention.inventory(raw.replace(incarnation.hex(), "ab" * 16), mount_pins={})
+    (root / ".antfly-generation-publication-v2").touch()
+    with pytest.raises(ValueError, match="pending auth directory publication"):
+        retention.inventory(raw, mount_pins={})

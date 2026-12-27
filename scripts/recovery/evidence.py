@@ -155,6 +155,22 @@ def validate_data_root(root, generations, cache, root_id, *_profiles):
         raise ValueError("data root checkpoint disagrees with enrollment")
 
 
+def auth_root_id(owner):
+    if not isinstance(owner, str) or not owner.startswith("antfly/auth-store/"):
+        return None
+    if not re.fullmatch(r"antfly/auth-store/v1/[0-9a-f]{32}", owner) or owner.endswith(
+        "0" * 32
+    ):
+        raise ValueError("invalid auth directory owner")
+    return owner.rsplit("/", 1)[1]
+
+
+def root_checkpoint_digest(root_id):
+    """Match the fixed AFROOTI1 encoding used by the storage owner."""
+    prefix = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
+    return hashlib.sha256(prefix + zlib.crc32(prefix).to_bytes(4, "little")).hexdigest()
+
+
 def data_root_id(raw):
     """Decode a checked root identity in its on-disk byte order."""
     if (
