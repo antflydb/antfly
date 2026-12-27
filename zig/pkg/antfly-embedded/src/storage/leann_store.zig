@@ -167,6 +167,7 @@ pub const LeannStore = struct {
     // file is an empty graph only before the first publication.
     published_graph: ?NativeFileGeneration = null,
     test_publications: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    test_staged_publications: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
     /// Opens the store kept in `dir_path`, loading its file when present.
     pub fn open(alloc: Allocator, io: std.Io, dir_path: []const u8, opts: Options) !*LeannStore {
@@ -1437,25 +1438,35 @@ pub const LeannStore = struct {
     /// file (temp + rename), which native backups rely on to pin it.
     fn persist(self: *LeannStore) !void {
         try self.writePublication();
+        try self.recordPublication();
+    }
+
+    fn recordPublication(self: *LeannStore) !void {
         try self.observePublication();
         if (@import("builtin").is_test) self.test_publications += 1;
     }
 
+    /// Write a complete authenticated stream, leaving its atomic rename to
+    /// the caller. This sink never contains an unencrypted graph copy.
+    fn stageProtectedPublication(self: *LeannStore) !lsm_backend.storage_io.AtomicWriteSink {
+        const scope = if (self.graph_protection) |*value| value else return error.InvalidArgument;
+        const storage = self.opts.storage orelse return error.InvalidArgument;
+        if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
+        var sink = try storage.beginAtomicWrite(self.alloc, self.path);
+        errdefer sink.abort();
+        const encoder = try self.alloc.create(graph_cipher.Writer);
+        defer self.alloc.destroy(encoder);
+        try encoder.init(&sink, scope, @intFromBool(self.opts.replicated));
+        defer encoder.deinit();
+        var stream: graph_cipher.Writer.Stream = .{ .encoder = encoder };
+        self.writeEncoded(&stream.writer) catch |err| return stream.err orelse err;
+        try encoder.finish();
+        return sink;
+    }
+
     fn writePublication(self: *LeannStore) !void {
-        if (self.graph_protection) |*scope| {
-            const storage = self.opts.storage orelse return error.InvalidArgument;
-            if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
-            var sink = try storage.beginAtomicWrite(self.alloc, self.path);
-            var sink_active = true;
-            defer if (sink_active) sink.abort();
-            const encoder = try self.alloc.create(graph_cipher.Writer);
-            defer self.alloc.destroy(encoder);
-            try encoder.init(&sink, scope, @intFromBool(self.opts.replicated));
-            defer encoder.deinit();
-            var stream: graph_cipher.Writer.Stream = .{ .encoder = encoder };
-            self.writeEncoded(&stream.writer) catch |err| return stream.err orelse err;
-            try encoder.finish();
-            sink_active = false;
+        if (self.graph_protection != null) {
+            var sink = try self.stageProtectedPublication();
             return sink.finish();
         }
         const bytes = try self.encode();
@@ -1537,19 +1548,73 @@ pub const LeannStore = struct {
         try self.syncLocked();
     }
 
-    /// Only a fully built shadow under the final source fence may establish
-    /// coverage of documents that predate the replay journal.
-    pub fn publishRebuiltProjection(self: *LeannStore, seal: ReplaySeal) !void {
+    pub const StagedProjection = struct {
+        owner: *LeannStore,
+        seal: ReplaySeal,
+        previous: ?ReplaySeal,
+        generation: ?NativeFileGeneration,
+        sink: ?lsm_backend.storage_io.AtomicWriteSink,
+
+        pub fn deinit(self: *StagedProjection) void {
+            if (self.sink) |*pending| pending.abort();
+            self.sink = null;
+        }
+    };
+
+    fn requireRebuiltProjection(self: *LeannStore, seal: ReplaySeal) !void {
         const guard = seal.baseline orelse return error.InvalidProjectionSeal;
         const boundary = guard.boundary orelse return error.InvalidProjectionSeal;
         if (seal.applied_sequence < boundary.replay_sequence or !std.mem.eql(u8, &boundary.authority.namespace, &seal.namespace)) return error.InvalidProjectionSeal;
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        const slot = self.replaySeal();
-        const prior = slot.*;
-        if (prior) |old| {
+        if (self.replaySeal().*) |old| {
             if (!old.sameIdentity(seal) or old.applied_sequence > seal.applied_sequence) return error.RepairSourceChanged;
         }
+    }
+
+    /// Encode an idle protected shadow before stopping its live readers and
+    /// writers. The visible seal and the file stay unchanged until activation.
+    pub fn stageRebuiltProjection(self: *LeannStore, seal: ReplaySeal) !?StagedProjection {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (self.graph_protection == null or self.dirty) return null;
+        try self.requireRebuiltProjection(seal);
+        _ = try self.publicationPinLocked();
+        const slot = self.replaySeal();
+        const prior = slot.*;
+        slot.* = seal;
+        defer slot.* = prior;
+        return .{
+            .owner = self,
+            .seal = seal,
+            .previous = prior,
+            .generation = self.published_graph,
+            .sink = try self.stageProtectedPublication(),
+        };
+    }
+
+    /// Only a fully built shadow under the final source fence may establish
+    /// coverage of documents that predate the replay journal.
+    pub fn publishRebuiltProjection(self: *LeannStore, seal: ReplaySeal, staged: ?*StagedProjection) !void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        try self.requireRebuiltProjection(seal);
+        const slot = self.replaySeal();
+        if (staged) |pending| {
+            if (pending.owner != self or self.dirty or !std.meta.eql(seal, pending.seal) or
+                !std.meta.eql(slot.*, pending.previous) or !std.meta.eql(self.published_graph, pending.generation))
+                return error.RepairSourceChanged;
+            _ = try self.publicationPinLocked();
+            var sink = pending.sink orelse return error.RepairSourceChanged;
+            // finish consumes the sink even when the parent sync fails.
+            pending.sink = null;
+            errdefer self.dirty = true;
+            try sink.finish();
+            try self.recordPublication();
+            if (@import("builtin").is_test) self.test_staged_publications += 1;
+            slot.* = seal;
+            if (self.replicated) |state| self.durable_raft_index = state.applied_raft_index else self.elide_durable = self.elide_count;
+            return;
+        }
+        const prior = slot.*;
         slot.* = seal;
         errdefer slot.* = prior;
         self.dirty = true;
@@ -3207,6 +3272,83 @@ test "protected LEANN rejects same-count rollbacks and seals verified empty gene
         seal.applied_sequence += 1;
         try prior.publishReplaySeal(seal, 3);
         try testing.expect(!try prior.tryValidateProjection(seal, 1));
+    }
+}
+
+test "encrypted leann shadow staging binds the final source fence and remains private until commit" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const opts = Options{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 16,
+            .metric = .l2_squared,
+            .replicated = replicated,
+        };
+        const store = try LeannStore.open(a, io, root, opts);
+        defer store.deinit();
+        const items = [_]TestItem{.{ .vector_id = 1, .metadata = "private-profile", .vector = &@as([16]f32, @splat(1.0)) }};
+        const seal: ReplaySeal = .{
+            .root = 17,
+            .namespace = @splat(1),
+            .generation = 3,
+            .config_hash = 7,
+            .applied_sequence = 5,
+            .baseline = .{ .boundary = .{ .authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) }, .replay_sequence = 3 }, .gap_epoch = 1 },
+        };
+        try store.apply(&items, &.{});
+        try testing.expect(try store.stageRebuiltProjection(seal) == null);
+        try store.sync();
+        const original = (try store.nativeBackupPin()).?;
+        {
+            var staged = (try store.stageRebuiltProjection(seal)).?;
+            defer staged.deinit();
+            try testing.expectEqualDeep(original, (try store.nativeBackupPin()).?);
+            try testing.expect(store.replaySeal().* == null);
+            const reader = try LeannStore.open(a, io, root, opts);
+            defer reader.deinit();
+            try testing.expect(reader.replaySeal().* == null);
+            var moved = seal;
+            moved.baseline.?.gap_epoch += 1;
+            try testing.expectError(error.RepairSourceChanged, store.publishRebuiltProjection(moved, &staged));
+            var files = tmp.dir.iterate();
+            while (try files.next(io)) |file| {
+                const raw = try tmp.dir.readFileAlloc(io, file.name, a, .unlimited);
+                defer a.free(raw);
+                try testing.expect(std.mem.indexOf(u8, raw, "private-profile") == null);
+                try testing.expect(std.mem.indexOf(u8, raw, std.mem.sliceAsBytes(items[0].vector)) == null);
+            }
+        }
+        var after_abort = tmp.dir.iterate();
+        try testing.expectEqualStrings(std.fs.path.basename(store.path), (try after_abort.next(io)).?.name);
+        try testing.expect(try after_abort.next(io) == null);
+        {
+            var staged = (try store.stageRebuiltProjection(seal)).?;
+            defer staged.deinit();
+            const second = [_]TestItem{.{ .vector_id = 2, .metadata = "another-profile", .vector = &@as([16]f32, @splat(2.0)) }};
+            try store.apply(&second, &.{});
+            try testing.expectError(error.RepairSourceChanged, store.publishRebuiltProjection(seal, &staged));
+            try store.sync();
+            try testing.expectError(error.RepairSourceChanged, store.publishRebuiltProjection(seal, &staged));
+        }
+        const before = store.test_publications;
+        var ready = (try store.stageRebuiltProjection(seal)).?;
+        defer ready.deinit();
+        try store.publishRebuiltProjection(seal, &ready);
+        try testing.expect(ready.sink == null);
+        try testing.expectEqual(before + 1, store.test_publications);
+        try testing.expectError(error.RepairSourceChanged, store.publishRebuiltProjection(seal, &ready));
+        const reopened = try LeannStore.open(a, io, root, opts);
+        defer reopened.deinit();
+        try testing.expectEqualDeep(seal, reopened.replaySeal().*.?);
+        try testing.expectEqual(@as(u64, 2), try reopened.shadowSourceCount());
     }
 }
 

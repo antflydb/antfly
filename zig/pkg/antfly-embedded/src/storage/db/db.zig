@@ -25767,6 +25767,19 @@ pub const DB = struct {
         );
         if (ready_sequence != converged_sequence) return error.IndexGenerationManifestMismatch;
         try checkArtifactRepairActivationOwner(options);
+        // The encoder walks the entire graph. On a converged shadow do
+        // that before pausing the live index, without replacing its file
+        // or installing a seal. A failed fence discards the pending write.
+        var staged_graph: ?@import("../leann_store.zig").LeannStore.StagedProjection = null;
+        defer if (staged_graph) |*pending| pending.deinit();
+        if (converged_sequence == self.core.nextDerivedSequence()) {
+            if (try self.shadowLeannProjection(&shadow_manager, cfg, build_source_guard, converged_sequence)) |projection| {
+                try checkArtifactRepairCancelled(options);
+                staged_graph = try projection.graph.stageRebuiltProjection(projection.seal);
+                try checkArtifactRepairCancelled(options);
+                try checkArtifactRepairActivationOwner(options);
+            }
+        }
         // The ordinary derived worker owns an in-memory replay cursor and
         // applied watermark that are independent of the durable projection
         // checkpoint. Stop it before publication. Otherwise it can resume
@@ -25829,6 +25842,11 @@ pub const DB = struct {
         defer if (apply_lock_held) self.core.unlockApply();
 
         const final_target = self.core.nextDerivedSequence();
+        if (final_target != converged_sequence) {
+            // A new replay window must publish the post-replay graph.
+            if (staged_graph) |*pending| pending.deinit();
+            staged_graph = null;
+        }
         if (!repairActivationAdmissible(
             final_target -| converged_sequence,
             observed_ns_per_sequence,
@@ -25939,23 +25957,12 @@ pub const DB = struct {
             });
             try self.ensureRepairActivationDeadline(activation_deadline_ns);
         };
-        if (cfg.kind == .dense_vector) if (build_source_guard) |guard| if (guard.boundary) |boundary| {
-            const dense = shadow_manager.denseIndex(cfg.name) orelse return error.IndexNotFound;
-            if (dense.index.leann) |graph| {
-                // Source snapshot, replay and gap verification have converged
-                // under the writer fence. Publish inside the shadow before
-                // either the ready manifest or the active pointer can escape.
-                try graph.publishRebuiltProjection(.{
-                    .root = self.root_incarnation,
-                    .namespace = boundary.authority.namespace,
-                    .generation = shadow_manager.coverageGenerationForIndex(cfg.name) orelse return error.IndexNotFound,
-                    .config_hash = types.indexConfigHash(cfg),
-                    .applied_sequence = reached_target,
-                    .baseline = guard,
-                });
-                try self.ensureRepairActivationDeadline(activation_deadline_ns);
-            }
-        };
+        if (try self.shadowLeannProjection(&shadow_manager, cfg, build_source_guard, reached_target)) |projection| {
+            // Only publish once the snapshot, replay, gap and owner fences
+            // have all passed. Recompute the exact seal under those fences.
+            try projection.graph.publishRebuiltProjection(projection.seal, if (staged_graph) |*pending| pending else null);
+            try self.ensureRepairActivationDeadline(activation_deadline_ns);
+        } else if (staged_graph != null) return error.RepairSourceChanged;
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
             self.core.index_manager.generationContext(),
             alloc,
@@ -26325,6 +26332,35 @@ pub const DB = struct {
                 .flatten = flatten,
             },
         );
+    }
+
+    const ShadowLeannProjection = struct {
+        graph: *@import("../leann_store.zig").LeannStore,
+        seal: @import("../projection_seal.zig").Seal,
+    };
+
+    fn shadowLeannProjection(
+        self: *DB,
+        manager: *index_manager_mod.IndexManager,
+        cfg: types.IndexConfig,
+        source: ?@import("artifact_source_gap.zig").Guard,
+        sequence: u64,
+    ) !?ShadowLeannProjection {
+        if (cfg.kind != .dense_vector) return null;
+        const guard = source orelse return null;
+        const boundary = guard.boundary orelse return null;
+        const dense = manager.denseIndex(cfg.name) orelse return error.IndexNotFound;
+        return .{
+            .graph = dense.index.leann orelse return null,
+            .seal = .{
+                .root = self.root_incarnation,
+                .namespace = boundary.authority.namespace,
+                .generation = manager.coverageGenerationForIndex(cfg.name) orelse return error.IndexNotFound,
+                .config_hash = types.indexConfigHash(cfg),
+                .applied_sequence = sequence,
+                .baseline = guard,
+            },
+        };
     }
 
     fn shadowIndexPhysicalFormat(

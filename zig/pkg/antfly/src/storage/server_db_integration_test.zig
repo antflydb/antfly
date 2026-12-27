@@ -761,15 +761,21 @@ test "db repair activation restarts unjournaled source races without penalizing 
 }
 
 test "db repair activation automatically schedules bounded historical adoption and preserves pause across restart" {
-    try checkBoundedAdoption(.text);
+    try checkBoundedAdoption(.text, false);
 }
 
 test "db repair activation adopts a historical leann baseline through a shadow generation" {
-    try checkBoundedAdoption(.local);
+    try checkBoundedAdoption(.local, false);
 }
 
 test "db repair activation adopts a replicated leann baseline only after graph commit" {
-    try checkBoundedAdoption(.replicated);
+    try checkBoundedAdoption(.replicated, false);
+}
+
+test "db repair activation preserves encrypted text and leann baselines through replay and restart" {
+    try checkBoundedAdoption(.text, true);
+    try checkBoundedAdoption(.local, true);
+    try checkBoundedAdoption(.replicated, true);
 }
 
 fn commitAdoptedGraph(db: *DB, sequence: u64) !void {
@@ -788,13 +794,22 @@ fn commitAdoptedGraph(db: *DB, sequence: u64) !void {
     if (!graph.graphCovers(target)) return error.TestExpectedGraphCoverage;
 }
 
-fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }) !void {
+fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypted: bool) !void {
     const replicated = mode == .replicated;
     const alloc = std.testing.allocator;
     const publication = @import("antfly_local_sources").storage_db_artifact_publication;
     var directory = try TestDirectory.init("automatic-artifact-adoption");
     defer directory.cleanup();
-    const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm, .leann_replication = replicated }, .start_index_workers = false, .start_optional_runtimes = false };
+    var options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .index_backends = .{ .text_main_backend = .lsm, .leann_replication = replicated }, .start_index_workers = false, .start_optional_runtimes = false };
+    var keys = try TestDirectory.init("repair-keyring.json");
+    defer keys.cleanup();
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = std.testing.io, .path = keys.path() };
+    if (encrypted) {
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = keys.path(), .data =
+            \\{"active":"repair","keys":[{"id":"repair","key":"1122334455667788990011223344556677889900112233445566778899001122"}]}
+        });
+        options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = ring.provider(), .owner = "repair:1:2:3", .index_format = .graph };
+    }
     var db = try DB.open(alloc, std.mem.span(directory.path().ptr), options);
     defer db.close();
     try db.addIndex(.{ .name = "first", .kind = .full_text, .config_json = "{}", .coverage_generation = 7 });
@@ -881,6 +896,11 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }) !void {
         try std.testing.expectEqual(index_repair_state.Automation.paused, paused.intent.automation);
     }
     try std.testing.expect((try db.advanceIndexRepairIntent(alloc, second, .{ .max_activation_pause_ms = 5_000 })).repaired);
+    if (mode != .text) {
+        const graph = db.core.index_manager.denseIndex("second").?.index.leann.?;
+        try std.testing.expectEqual(encrypted, graph.graph_protection != null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(encrypted)), graph.test_staged_publications);
+    }
     try std.testing.expect(try db.resumeAutomaticIndexRepair(alloc, "first", first));
     try std.testing.expect((try db.advanceIndexRepairIntent(alloc, first, .{ .max_activation_pause_ms = 5_000 })).repaired);
     if (replicated) {
