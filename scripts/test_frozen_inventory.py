@@ -1455,6 +1455,7 @@ def test_primary_spool_uses_the_same_scope_across_both_renames(voter):
     assert len({pending, staged, published}) == 3
 
 
+@pytest.mark.parametrize("generation", ["import", "exchange"])
 @pytest.mark.parametrize("journal", [False, True])
 @pytest.mark.parametrize(
     "change",
@@ -1471,12 +1472,16 @@ def test_primary_spool_uses_the_same_scope_across_both_renames(voter):
     ],
 )
 def test_restart_rechecks_frozen_wal_controls(
-    voter, tmp_path, journal, change, monkeypatch
+    voter, tmp_path, journal, change, monkeypatch, generation
 ):
     from recovery.generations import current_generations
 
     _, group, collect = voter
     frozen, _, _ = history(group)
+    if generation == "exchange":
+        frozen = shutil.copytree(
+            group / "table-db", group / "table-db.restore-stage-1-a"
+        )
     store = frozen / "change_journal" if journal else frozen
     if change.startswith("unlogged"):
         import collect_vector_inventory as indexes
@@ -1594,7 +1599,8 @@ def frozen_restart_reader(tmp_path, group, document):
                 scope_id="disk",
                 ref=row["ref"],
                 envelope_sha256=row["sha256"],
-                retained="frozen" in Path(row["path"]).relative_to(group).as_posix(),
+                retained=Path(row["path"]).parent
+                not in (group / "table-db", group / "table-db/change_journal"),
             )
             for row in rows
             if row["format"] == "directory_key"
@@ -1609,7 +1615,7 @@ def frozen_restart_reader(tmp_path, group, document):
     return check
 
 
-@pytest.mark.parametrize("generation", ["import", "image", "archive"])
+@pytest.mark.parametrize("generation", ["import", "image", "archive", "exchange"])
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1635,7 +1641,12 @@ def test_restart_frozen_index_publication(voter, tmp_path, generation, fault):
 
     _, group, collect = voter
     frozen, image, archive = history(group)
-    primary = {"import": frozen, "image": image, "archive": archive}[generation]
+    if generation == "exchange":
+        primary = shutil.copytree(
+            group / "table-db", group / "table-db.restore-stage-1-a"
+        )
+    else:
+        primary = {"import": frozen, "image": image, "archive": archive}[generation]
     shadow = primary / ".repair-shadow-12-0/indexes/links"
     graph = shadow / "forward"
     sparse = primary / "indexes/terms"

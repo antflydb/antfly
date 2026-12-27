@@ -53,6 +53,7 @@ from .quepaxa_journals import (
     transfer_member,
 )
 from .replica_directories import (
+    physical_table_role,
     raft_catalog_location,
     replica_table_path,
     replica_wal_path,
@@ -567,9 +568,10 @@ class RestartFiles:
                 else:
                     _, table = replica_table_path(directory)
                     if table:
-                        table_groups.add(directory.parents[table["table"].count("/")])
+                        group, retained = physical_table_role(directory, table)
+                        table_groups.add(group)
                         primary = directory.parent if table["journal"] else directory
-                        if table["frozen"] and not table["journal"]:
+                        if retained and not table["journal"]:
                             scope = use["scope_id"]
                             if scope not in self.index_controls:
                                 self.index_controls[scope] = index_restart_controls(
@@ -580,7 +582,7 @@ class RestartFiles:
                                 base, item, controls, observed
                             ).items():
                                 expect(control, digest)
-                        if table["frozen"] and mutable_table_primary(primary):
+                        if retained and mutable_table_primary(primary):
                             self._frozen_wal(
                                 use["scope_id"], directory, item, expect, observed
                             )

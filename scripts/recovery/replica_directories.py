@@ -56,6 +56,15 @@ def replica_table_path(directory):
     return normalized, _TABLE_PATH.search(normalized)
 
 
+def physical_table_role(directory, match):
+    """Keep the physical group even when an ancestor disk is itself staged."""
+    group = directory.parents[match["table"].count("/")]
+    # The normalized role identifies a key owner. Only the current primary
+    # and journal may advance while their stopped siblings stay pinned.
+    retained = directory not in (group / "table-db", group / "table-db/change_journal")
+    return group, retained
+
+
 class Directory(NamedTuple):
     role: str
     path: str

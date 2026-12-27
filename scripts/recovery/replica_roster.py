@@ -26,6 +26,7 @@ from .evidence import canonical_json_sha256, enrollment_envelopes, string_set
 from .key_dependency import validate_wal_owner
 from .replica_directories import (
     RAFT_CATALOG_GROUP,
+    physical_table_role,
     raft_catalog_identity,
     raft_catalog_location,
     replica_table_path,
@@ -1062,9 +1063,8 @@ def _retained_table_role(directory):
     """Return the physical group, frozen flag and journal flag for a retained cut."""
     _, match = replica_table_path(directory)
     if match:
-        # Preserve the physical ancestry even if a parent disk is itself staged.
-        group = directory.parents[match["table"].count("/")]
-        if directory not in (group / "table-db", group / "table-db" / "change_journal"):
+        group, retained = physical_table_role(directory, match)
+        if retained:
             return group, bool(match["frozen"]), bool(match["journal"])
     return None
 
