@@ -699,6 +699,13 @@ An embedded reopen preserves the process allocator and the OS file cache.
 * `--allocator slabs` uses the storage-owner slab implementation for small
   requests. The `medium` and `large` controls page-back only requests above
   32 KiB through 1 MiB and above 1 MiB respectively.
+* `--allocator construction` routes allocations up to 32 KiB during
+  ingestion, replay and checkpoint work to slabs in a bounded 512 MiB
+  virtual address range per owner. Queries and overflow use the original
+  allocator. The range identifies the owner even when a different worker
+  frees the allocation. The receipt requires a nonzero slab peak and
+  records how often the pool ran out of space. Committed slab capacity
+  and physical residency are separate measurements.
 * `--grouped`, `--compact`, `--retain` and `--scratch` independently control
   grouped LSM reads, compact vector metadata reads, retention of clean
   posting and table pages, and LSM merge scratch.
@@ -1758,6 +1765,14 @@ of new table and posting pages, and deferral of optional serving rewrites.
 It checks ordered IDs and filtered projections across restarts. It uses
 generated groups without the paper's tenant policies. Use the separate
 tenant lifecycle test for policy changes and concurrent shutdown.
+
+To isolate the cost of allocating query objects from slabs, repeat the
+same sequence with `--construction-slabs` in place of `--owner-slabs`.
+This enables `ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS` on Linux with the
+built-in allocator. The two slab switches are mutually exclusive. The
+runner checks the construction pool trace for each owner, requires usage
+during ingestion and verifies that no slab remains committed on close.
+A recovery-only process may never need to allocate a construction slab.
 
 When reproducing a failure on the original executable built before shared
 owner tracing, also pass `--legacy-close-trace`. Both DB close sequences,
