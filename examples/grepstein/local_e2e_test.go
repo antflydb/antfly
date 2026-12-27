@@ -365,10 +365,23 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 		run := func(action, pipeline string, extra ...string) string {
 			var out bytes.Buffer
 			args := []string{"--action", action, "--pipeline", pipeline, "--url", endpoint, "--table", "gcs_e2e", "--state", root}
-			if err := runMigration(append(args, extra...), &out); err != nil {
-				t.Fatalf("%s: %v", action, err)
+			deadline := time.Now().Add(time.Minute)
+			for {
+				err := runMigration(append(args, extra...), &out)
+				if err == nil {
+					return out.String()
+				}
+				// Candidate qualification can finish while the source index
+				// is publishing. Only repeat its read-only preflight failure.
+				if !errors.Is(err, errMigrationSourcePending) || time.Now().After(deadline) {
+					t.Fatalf("%s: %v", action, err)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
-			return out.String()
 		}
 		run("stage", "v2", "--reader-config", readerConfig, "--recovery-model", "test/recovery@"+strings.Repeat("b", 40), "--source-connection", "gcs-e2e", "--inference-url", inferenceURL)
 		job := run("start", "v2")
@@ -507,9 +520,11 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 				err, before.Generation, settled.Generation, calls, ocrCalls.Load(), fetches, reads.Load())
 		}
 	}
+	browserRecords := 2 // evidence and appendix
 	if options.PolicyRetry {
 		// Verify partial-corpus grep before recovering only incomplete work.
 		testNativeExecutionPolicyRetry(t, ctx, client, tableURL, document, &ocrCalls)
+		browserRecords++ // the recovered retry document is searchable too
 	} else {
 		query := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": corpusUnits, "parent": map[string]any{"level": "source", "id": "evidence"}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position"}}, "limit": 2}
 		data, err := corpusRequestWithContext(ctx, client, "POST", tableURL+"/query", query)
@@ -614,7 +629,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 			t.Log("native default extraction and explicit chunk grep passed without reacquisition")
 		}
 	}
-	testNativeExplorerBrowser(t, ctx, client, tableURL, profile, provider.URL)
+	testNativeExplorerBrowser(t, ctx, client, tableURL, profile, provider.URL, browserRecords)
 	// Exercise owner-side policy failures and immutable-version rejection without
 	// contaminating the successfully qualified source inventory.
 	badURL := endpoint + "/tables/gcs_e2e_rejections"
