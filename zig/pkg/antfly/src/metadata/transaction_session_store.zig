@@ -430,7 +430,16 @@ const Write = struct {
         const self = cast(ptr);
         if (self.refs.load(.acquire) != 1) return error.TransactionCursorActive;
         const store = self.read.store;
-        if (store.host.term) |read_term| if ((try read_term(store.host.ptr, self.context)) != self.term) return error.SessionWriteNotLeaderBeforeProposal;
+        if (store.host.term) |read_term| {
+            // No session change has been submitted while validating the
+            // fence. Preserve that fact across the erased commit callback.
+            const current = read_term(store.host.ptr, self.context) catch |err| switch (err) {
+                error.NotLeader => return error.SessionWriteNotLeaderBeforeProposal,
+                error.OutOfMemory => return error.SessionWriteOutOfMemoryBeforeProposal,
+                else => return if (@import("authority.zig").isRetryableError(err)) error.SessionWriteUnavailableBeforeProposal else err,
+            };
+            if (current != self.term) return error.SessionWriteNotLeaderBeforeProposal;
+        }
         if (self.changes.items.len != 0) {
             const bytes = self.encodeChanges() catch |err| return switch (err) {
                 error.OutOfMemory => error.SessionWriteOutOfMemoryBeforeProposal,
@@ -573,6 +582,8 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
     const Fixture = struct {
         physical: *erased.Store,
         current_term: u64 = 1,
+        term_error: ?anyerror = null,
+        submissions: usize = 0,
         reject_before_proposal: ?anyerror = null,
         lose_ack: ?anyerror = null,
         last_frame: u8 = 0,
@@ -583,6 +594,7 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
             return cast(ptr).physical.beginRead();
         }
         fn term(ptr: *anyopaque, _: RoutingContext) !?u64 {
+            if (cast(ptr).term_error) |err| return err;
             return cast(ptr).current_term;
         }
         fn propose(ptr: *anyopaque, bytes: []const u8, expected: u64, submitted: *bool, _: RoutingContext) !bool {
@@ -591,6 +603,7 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
             if (self.reject_before_proposal) |err| return err;
             self.last_frame = bytes[0];
             submitted.* = true;
+            self.submissions += 1;
             var txn = try self.physical.beginWrite();
             var active = true;
             defer if (active) txn.abort();
@@ -646,6 +659,16 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
         try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
         txn.abort();
     }
+    for ([_]anyerror{ error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch, error.MetadataLinearizableReadTimeout }) |err| {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try txn.put("receipt", "must not commit");
+        fixture.term_error = err;
+        defer fixture.term_error = null;
+        const before = fixture.submissions;
+        try std.testing.expectError(error.SessionWriteUnavailableBeforeProposal, txn.commit());
+        try std.testing.expectEqual(before, fixture.submissions);
+    }
     {
         var txn = try logical.beginWrite();
         defer txn.abort();
@@ -654,11 +677,13 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
         defer fixture.reject_before_proposal = null;
         try std.testing.expectError(error.TransactionTooLarge, txn.commit());
     }
-    {
+    for ([_]anyerror{ error.DeadlineExceeded, error.ReadSlotUnavailable, error.MetadataSnapshotUnavailable }, [_][]const u8{ "deadline", "quorum repair", "acknowledgement lost" }) |err, value| {
         var txn = try logical.beginWrite();
-        try txn.put("receipt", "acknowledgement lost");
-        fixture.lose_ack = error.DeadlineExceeded;
+        try txn.put("receipt", value);
+        fixture.lose_ack = err;
+        const before = fixture.submissions;
         try std.testing.expectError(error.SessionWriteOutcomeUnknown, txn.commit());
+        try std.testing.expectEqual(before + 1, fixture.submissions);
         txn.abort();
         fixture.lose_ack = null;
     }

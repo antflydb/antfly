@@ -240,7 +240,7 @@ def _connect_after_publication(connect, *args):
             refused = '{"retryable":true}' in diagnostic and any(
                 reason in diagnostic
                 for reason in (
-                    "A consistent SQL statement read is temporarily unavailable",
+                    "A consistent SQL statement read is temporarily unavailable.",
                     "The metadata group could not admit the SQL command.",
                 )
             )
@@ -255,21 +255,66 @@ def _connect_after_publication(connect, *args):
                 raise
 
 
-def test_managed_pgwire_startup_retries_only_before_a_session_exists(monkeypatch):
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        None,
+        "A consistent SQL statement read is temporarily unavailable.",
+        "The metadata group could not admit the SQL command.",
+    ],
+)
+def test_managed_pgwire_startup_retries_only_before_a_session_exists(
+    monkeypatch, diagnostic
+):
     psycopg = pytest.importorskip("psycopg")
     connection = object()
-    connect = Mock(side_effect=[psycopg.errors.ConnectionTimeout(), connection])
-    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25, 200]))
+    refusal = (
+        psycopg.errors.ConnectionTimeout()
+        if diagnostic is None
+        else psycopg.OperationalError(
+            f'ERROR:  {diagnostic}\nDETAIL:  {{"retryable":true}}'
+        )
+    )
+    connect = Mock(side_effect=[refusal, connection])
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 135, 135.25]))
     monkeypatch.setattr(time, "sleep", Mock())
     assert _connect_after_publication(connect, 1) is connection
     assert connect.call_args_list == [
         call(1, connect_timeout=35),
         call(1, connect_timeout=9),
     ]
-    connect = Mock(side_effect=psycopg.OperationalError("authentication failed"))
-    with pytest.raises(psycopg.OperationalError, match="authentication failed"):
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "authentication failed",
+        'The metadata group could not admit the SQL command.\nDETAIL:  {"retryable":false}',
+        "A consistent SQL statement read is temporarily unavailable.",
+        'The mutation outcome is unknown; it may already have committed.\nDETAIL:  {"retryable":false}',
+        'Unexpected error\nDETAIL:  {"retryable":true}',
+    ],
+)
+def test_managed_pgwire_startup_propagates_unproven_refusals(diagnostic):
+    psycopg = pytest.importorskip("psycopg")
+    failure = psycopg.OperationalError(diagnostic)
+    connect = Mock(side_effect=failure)
+    with pytest.raises(psycopg.OperationalError) as caught:
+        _connect_after_publication(connect, 1)
+    assert caught.value is failure
+    connect.assert_called_once_with(1, connect_timeout=35)
+
+
+def test_managed_pgwire_startup_does_not_extend_connection_budget(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    connect = Mock(side_effect=psycopg.errors.ConnectionTimeout())
+    monkeypatch.setattr(time, "monotonic", Mock(side_effect=[100, 143]))
+    delay = Mock()
+    monkeypatch.setattr(time, "sleep", delay)
+    with pytest.raises(psycopg.errors.ConnectionTimeout):
         _connect_after_publication(connect, 1)
     connect.assert_called_once_with(1, connect_timeout=35)
+    delay.assert_not_called()
 
 
 def _binary_hex(value: str | list[int]) -> str:
@@ -7055,8 +7100,12 @@ def _verified_managed_write(writer, statement, params, *, tag="UPDATE 1"):
 
     def command(prefix):
         attempts[prefix.split()[0]] += 1
+        # Only PREPARE has reusable SQL text. EXECUTE and OBSERVE embed
+        # a unique ticket, so caching both as named plans exhausts the
+        # connection's 64-statement limit halfway through catch-up.
+        # The unnamed extended protocol still binds the original params.
         return writer.execute(
-            f"MANAGED WRITE {prefix} {statement}", params, prepare=True
+            f"MANAGED WRITE {prefix} {statement}", params, prepare=prefix == "PREPARE"
         )
 
     def receipt(prefix):
@@ -7162,7 +7211,11 @@ def test_managed_update_ticket_recovery(statement, params, tag):
             with pytest.raises(error):
                 _verified_managed_write(writer, statement, params, tag=tag)
         assert writer.execute.call_args_list == [
-            call(f"MANAGED WRITE {prefix} {statement}", params, prepare=True)
+            call(
+                f"MANAGED WRITE {prefix} {statement}",
+                params,
+                prepare=prefix == "PREPARE",
+            )
             for prefix, _ in steps
         ]
 
@@ -7181,6 +7234,8 @@ def test_managed_update_ticket_recovery(statement, params, tag):
         diag = Mock(message_detail='{"retryable":true}')
 
     run([prepare, ("EXECUTE 'original'", AdmissionBusy()), applied])
+    run([prepare, acknowledged, (observe, AdmissionBusy()), unknown, applied])
+    run([prepare, lost, (observe, AdmissionBusy()), unknown, acknowledged, applied])
     run(
         [prepare, lost, (observe, psycopg.errors.InternalError_())],
         psycopg.errors.InternalError_,

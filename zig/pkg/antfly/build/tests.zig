@@ -3770,6 +3770,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection directory",
         "HTTP connection recovers",
         "remote transaction sessions share commits",
+        "replicated session adapter retains cuts",
+        "QuePaxa session authority reports a transient quorum repair before submission",
         "HTTP connection keeps",
         "HTTP connection reconciles",
         "HTTP connection publishes",

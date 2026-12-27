@@ -21,9 +21,22 @@ const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
 const Read = local.storage_backend_erased.ReadTxn;
 const Host = @import("transaction_session_store.zig").Host;
-const runCatalogRequest = @import("quepaxa_catalog_http.zig").runCatalogRequest;
+const catalog_http = @import("quepaxa_catalog_http.zig");
+const runCatalogRequest = catalog_http.runCatalogRequest;
 const WorkToken = @import("job_state.zig").WorkToken;
 const records = @import("transaction_session_record.zig");
+
+/// Opening a read or checking the generation before a session CAS has not
+/// submitted the session command. Translate quorum repair failures here,
+/// before they cross the storage callback ABI. The proposal path separately
+/// records submission, including when its result cannot be read.
+fn sessionOwner(catalog: anytype, context: Context) !WorkToken {
+    const Group = @TypeOf(catalog.*);
+    const owner = runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog}) catch |err|
+        return catalog_http.readAvailabilityError(err);
+    try context.ensureActive();
+    return owner;
+}
 
 pub fn host(group: anytype) Host {
     const Group = @TypeOf(group.*);
@@ -41,8 +54,7 @@ pub fn host(group: anytype) Host {
             try context.ensureActive();
             // Only the token crosses the cancellation boundary. A read
             // transaction must always have an owner to release its snapshot.
-            const owner = try runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog});
-            try context.ensureActive();
+            const owner = try sessionOwner(catalog, context);
             var txn = try catalog.store.openSessionRead(a, owner.group);
             errdefer txn.abort();
             // A new assignment may have applied between the quorum read and
@@ -53,13 +65,10 @@ pub fn host(group: anytype) Host {
         }
 
         fn term(raw: *anyopaque, context: Context) !?u64 {
-            try context.ensureActive();
-            const catalog = cast(raw);
-            const owner = runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog}) catch |err| switch (err) {
+            const owner = sessionOwner(cast(raw), context) catch |err| switch (err) {
                 error.NotLeader => return null,
                 else => return err,
             };
-            try context.ensureActive();
             return owner.generation;
         }
 
@@ -92,4 +101,24 @@ pub fn host(group: anytype) Host {
         }
     };
     return .{ .ptr = group, .read = Adapter.read, .controlled_read = Adapter.readControlled, .term = Adapter.term, .propose = Adapter.propose };
+}
+
+test "QuePaxa session authority reports a transient quorum repair before submission" {
+    const Group = struct {
+        peer: struct { io: std.Io } = .{ .io = std.testing.io },
+        failure: anyerror,
+
+        pub fn acquireWork(self: *@This()) !WorkToken {
+            return self.failure;
+        }
+    };
+    var group: Group = .{ .failure = error.ReadSlotUnavailable };
+    for ([_]anyerror{ error.ReadSlotUnavailable, error.QuorumUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted }) |err| {
+        group.failure = err;
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, sessionOwner(&group, .{}));
+    }
+    for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.Canceled, error.MetadataMutationOutcomeUnknown, error.InvalidData }) |err| {
+        group.failure = err;
+        try std.testing.expectError(err, sessionOwner(&group, .{}));
+    }
 }
