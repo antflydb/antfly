@@ -1614,7 +1614,11 @@ pub const PlanCompute = struct {
         const may_frame = self.options.frames and self.key != null and self.frames_ready and self.options.executor.begin_segment == null and !skip and !self.frameRefused(ordinal);
         // Uploads read only host data, so they can run before the frame
         // opens: a device recording (a CUDA graph) cannot hold host copies.
-        if (may_frame) for (nodes) |node| {
+        // They run first in every run of a keyed forward, framed or not, so
+        // the forward allocates in one order: the arena layout recorded
+        // unframed is the one a framed run replays.
+        const hoist_uploads = self.options.frames and self.key != null and self.options.executor.begin_segment == null;
+        if (hoist_uploads) for (nodes) |node| {
             if (node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
             self.runNode(node) catch |err| {
                 for (nodes) |other| if (!other.done) self.discard(other);
