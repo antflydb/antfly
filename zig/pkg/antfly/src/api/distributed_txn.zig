@@ -4712,22 +4712,17 @@ fn executeMultiTableCommitOnce(
                 switch (durable_status.status) {
                     .committed => barrier: {
                         abort_on_error = false;
-                        // In the two-pass path this request only proposed
-                        // the durable decision. A current committed status
-                        // satisfies that step, even when its reply was lost.
-                        // All owners (including this one) must still pass
-                        // the original sync level in awaitStatementProjections.
-                        if (defer_visibility) break :barrier;
+                        // In these paths the coordinator only had to apply
+                        // the decision. A current committed status proves
+                        // that much. Indexed callers must still wait for all
+                        // projections. Proposal callers must independently
+                        // verify their logical receipt below.
+                        if (defer_visibility or collect_decision) break :barrier;
                         var failure = durable_status.barrier_failure orelse break :barrier;
                         // A status lookup may find the durable decision after
                         // leadership changes. Reissue only that same decision
                         // with its original epoch and sync level, once.
-                        // A committed status after a lost reply proves the
-                        // decision, but omits its logical timestamp. Recover
-                        // the receipt with the same bounded commit-only
-                        // replay. Never infer an instant from status alone.
-                        const missing_receipt = collect_decision and confirmed == null;
-                        if (missing_receipt or retryStatementDelivery(failure)) retry: {
+                        if (retryStatementDelivery(failure)) retry: {
                             allowStatementRediscovery(options) catch break :retry;
                             const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
                             const deadline = @min(limit, terminalDeadline(options) orelse limit);
@@ -4766,6 +4761,22 @@ fn executeMultiTableCommitOnce(
         // the abort cleanup path.
         abort_on_error = false;
         if (confirmed) |receipt| bindDecisionReceipt(options, participants.items, txn_id, commit_version, receipt);
+        if (collect_decision and options.completion_context.batch_decision.?.* == null) readback: {
+            // A hosted coordinator can return success without a usable
+            // receipt, including on the final retry after a lost reply.
+            // The handoff port has its own fenced observation. Without
+            // one, confirm the identical committed decision at most once,
+            // before inline delivery can retire the participant record.
+            if (options.decision_handoff) |port| if (port.observe != null) break :readback;
+            allowStatementRediscovery(options) catch break :readback;
+            const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+            const deadline = @min(limit, terminalDeadline(options) orelse limit);
+            confirmed = null;
+            worker.resolveBarrierUntil(alloc, participant.group_id, participant.table_name, decision, deadline, options.post_commit_cancellation) catch break :readback;
+            if (platform_time.monotonicNs() >= deadline) break :readback;
+            allowStatementRediscovery(options) catch break :readback;
+            if (confirmed) |receipt| bindDecisionReceipt(options, participants.items, txn_id, commit_version, receipt);
+        }
     }
 
     timing.lap("decision", participants.items.len);
@@ -8651,6 +8662,7 @@ fn implementationTests() type {
                 decision: ?TxnResolveRequest = null,
                 lose_decision_reply: bool = false,
                 hosted_proposal: bool = false,
+                receipt_fault: enum { none, empty, wrong_roster, lost_then_empty } = .none,
                 decision_fence: ?StatementFence = null,
                 status_probes: usize = 0,
                 followers: [2]?TxnResolveRequest = @splat(null),
@@ -8726,8 +8738,9 @@ fn implementationTests() type {
                         if (self.decision) |saved| {
                             // The replacement leader may only replay the
                             // original commit within the remaining budget.
-                            try std.testing.expectEqual(1, self.status_probes);
+                            try std.testing.expectEqual(@as(usize, @intFromBool(self.lose_decision_reply)), self.status_probes);
                             try std.testing.expect(req.admission_deadline_ns != null);
+                            try std.testing.expectEqual(0, self.deliveries);
                             try std.testing.expectEqualDeep(saved.txn_id, req.txn_id);
                             try std.testing.expectEqual(saved.commit_version, req.commit_version);
                             try std.testing.expectEqual(saved.topology_epoch, req.topology_epoch);
@@ -8736,9 +8749,13 @@ fn implementationTests() type {
                         self.decision = req;
                         if (self.lose_decision_reply and self.decisions == 1)
                             return error.RaftBatchWriteOutcomeUnknown;
+                        if ((self.receipt_fault == .empty and self.decisions == 1) or
+                            (self.receipt_fault == .lost_then_empty and self.decisions == 2)) return;
                         var logical: [16]u8 = undefined;
-                        std.mem.writeInt(u128, &logical, 123, .big);
-                        slot.* = DecisionReceipt.fromCommitted(self.decision_fence orelse return error.MissingTimeline, req.txn_id, req.commit_version, &.{ 7001, 7002 }, logical);
+                        const wrong = self.receipt_fault == .wrong_roster and self.decisions == 1;
+                        std.mem.writeInt(u128, &logical, if (wrong) 888 else 123, .big);
+                        const roster: []const u64 = if (wrong) &.{ 7001, 7003 } else &.{ 7001, 7002 };
+                        slot.* = DecisionReceipt.fromCommitted(self.decision_fence orelse return error.MissingTimeline, req.txn_id, req.commit_version, roster, logical);
                         return;
                     }
                     const level = self.barrier orelse return;
@@ -8802,6 +8819,7 @@ fn implementationTests() type {
                     try std.testing.expectEqualDeep(self.decision.?.txn_id, id);
                     try std.testing.expectEqual(0, self.deliveries);
                     self.status_probes += 1;
+                    if (self.receipt_fault == .lost_then_empty) return .pending;
                     return .committed;
                 }
 
@@ -8837,8 +8855,15 @@ fn implementationTests() type {
             // Hosted public proposals have a reply slot but no local
             // handoff callback. Exercise both first delivery and an
             // immediate committed status after reply loss.
-            for ([_]bool{ false, true }) |lost| {
-                fixture = .{ .tables = fixture.tables, .hosted_proposal = true, .lose_decision_reply = lost };
+            for ([_]struct { lost: bool = false, fault: @FieldType(Fixture, "receipt_fault") = .none, resolves: usize }{
+                .{ .resolves = 1 },
+                .{ .lost = true, .resolves = 2 },
+                .{ .fault = .empty, .resolves = 2 },
+                .{ .fault = .wrong_roster, .resolves = 2 },
+                .{ .lost = true, .fault = .lost_then_empty, .resolves = 3 },
+            }) |scenario| {
+                const lost = scenario.lost;
+                fixture = .{ .tables = fixture.tables, .hosted_proposal = true, .lose_decision_reply = lost, .receipt_fault = scenario.fault };
                 var receipt: ?db_mod.types.StatementMinimum = null;
                 const result = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
                     .table_name = "docs",
@@ -8846,7 +8871,7 @@ fn implementationTests() type {
                 }}, .propose, null, .{ .report_post_commit_failure = false, .completion_context = .{ .batch_decision = &receipt } });
                 try std.testing.expect(result == .committed);
                 try std.testing.expect(!result.committed.visibility_pending and !result.committed.propagation_pending);
-                try std.testing.expectEqual(@as(usize, if (lost) 2 else 1), fixture.decisions);
+                try std.testing.expectEqual(scenario.resolves, fixture.decisions);
                 try std.testing.expectEqual(@as(usize, @intFromBool(lost)), fixture.status_probes);
                 try std.testing.expectEqual(1, fixture.deliveries);
                 try std.testing.expectEqual(3, fixture.delivered);
