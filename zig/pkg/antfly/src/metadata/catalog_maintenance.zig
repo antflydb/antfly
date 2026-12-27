@@ -34,7 +34,7 @@ const Call = @import("../system_catalog/server_call.zig").Call;
 const feed = @import("changefeed_control.zig");
 const Stop = std.atomic.Value(bool);
 
-pub const Lane = enum { control, sql, provisioning };
+pub const Lane = enum { control, sql, provisioning, certification };
 pub const Workflow = enum {
     canceled_restore,
     changefeed_expiry,
@@ -42,11 +42,16 @@ pub const Workflow = enum {
     abandoned_namespace,
     scope_retirement,
     managed_enrollment,
+    prepared_source,
+    publication_decoders,
+    resolver_namespace,
+    schema_migration,
 
     const Policy = struct {
         lane: Lane,
         timeout_ms: u64,
         requires_transport: bool = false,
+        interval_ms: u64 = 0,
     };
 
     fn policy(self: Workflow) Policy {
@@ -56,6 +61,9 @@ pub const Workflow = enum {
             .sql_notifications, .abandoned_namespace => .{ .lane = .sql, .timeout_ms = 250 },
             .scope_retirement => .{ .lane = .sql, .timeout_ms = 1000 },
             .managed_enrollment => .{ .lane = .provisioning, .timeout_ms = 15000, .requires_transport = true },
+            .prepared_source => .{ .lane = .certification, .timeout_ms = 1000, .interval_ms = 2000, .requires_transport = true },
+            .publication_decoders => .{ .lane = .certification, .timeout_ms = 1000, .interval_ms = 5000 },
+            .resolver_namespace, .schema_migration => .{ .lane = .certification, .timeout_ms = 2000, .interval_ms = 1000 },
         };
     }
 
@@ -72,6 +80,9 @@ pub const Workflow = enum {
             },
             .changefeed_expiry => request.principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
             .managed_enrollment, .sql_notifications => request.setting_admin = true,
+            .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
+                request.principal = .{ .kind = .internal, .subject = "catalog-recovery" };
+            },
             .abandoned_namespace, .scope_retirement => {
                 request.setting_admin = true;
                 request.schema_validation_authority = true;
@@ -83,6 +94,10 @@ pub const Workflow = enum {
 
     fn deferred(self: Workflow, err: anyerror) bool {
         if (self == .managed_enrollment and lifecycle.enrollmentDeferred(err)) return true;
+        if (self.policy().lane == .certification) switch (err) {
+            error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return true,
+            else => {},
+        };
         if (self == .scope_retirement and @import("schema_validation/coordinator.zig").isDeferred(err)) return true;
         return switch (err) {
             error.NotLeader,
@@ -144,11 +159,24 @@ pub const SqlState = struct {
     scope_after: u64 = 0,
 };
 
+/// A prefix-conditional catalog must certify pending work after recovery.
+/// A log-based catalog advances these projections in its normal control,
+/// replication-source and reconciliation rounds. Only one driver may do so.
+pub const PrefixRecovery = struct {
+    prepare_source: *const fn (*anyopaque, Token, *u96, Context) anyerror!void,
+    activate_decoders: *const fn (*anyopaque, Token, Context) anyerror!void,
+    resolver_page: *const fn (*anyopaque, Token, Context) anyerror!bool,
+    finalize_migration: *const fn (*anyopaque, Token, Context) anyerror!void,
+};
+
+pub const CertificationState = struct { source_after: u96 = 0 };
+
 fn State(comptime lane: Lane) type {
     return switch (lane) {
         .control => ControlState,
         .sql => SqlState,
         .provisioning => Sweep,
+        .certification => CertificationState,
     };
 }
 
@@ -213,6 +241,7 @@ pub fn Host(comptime Session: type) type {
         ptr: *anyopaque,
         io: std.Io,
         transport: bool,
+        prefix: ?PrefixRecovery = null,
         stop: ?*Stop = null,
 
         fn cancellation(self: Self) api_operation.CancellationToken {
@@ -255,6 +284,22 @@ pub fn Host(comptime Session: type) type {
                     // each destination then checks its revision and owner.
                     if (@hasDecl(Session, "prepareMaintenanceScan")) try svc.prepareMaintenanceScan(request);
                     progress.expiry_after = try expireChangefeeds(svc, now, progress.expiry_after, request);
+                },
+                .prepared_source, .publication_decoders, .resolver_namespace, .schema_migration => {
+                    const prefix = self.prefix orelse return error.MissingCatalogRecovery;
+                    switch (job) {
+                        .prepared_source => try prefix.prepare_source(self.ptr, owner, &progress.source_after, request),
+                        .publication_decoders => try prefix.activate_decoders(self.ptr, owner, request),
+                        .resolver_namespace => {
+                            // Bound a long bootstrap by both page count and time.
+                            for (0..8) |_| {
+                                try request.ensureActive();
+                                if (!try prefix.resolver_page(self.ptr, owner, request)) break;
+                            }
+                        },
+                        .schema_migration => try prefix.finalize_migration(self.ptr, owner, request),
+                        else => unreachable,
+                    }
                 },
                 .managed_enrollment => {
                     progress.assign(owner);
@@ -304,6 +349,7 @@ pub fn Cycle(comptime lane: Lane) type {
         owner: ?Token = null,
         progress: State(lane) = .{},
         last_errors: [count]?anyerror = @splat(null),
+        next_ns: [count]u64 = @splat(0),
 
         pub fn run(self: *Self, host: anytype, owner: Token) void {
             if (self.owner == null or !std.meta.eql(self.owner.?, owner)) {
@@ -312,7 +358,12 @@ pub fn Cycle(comptime lane: Lane) type {
             inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
                 const job = @field(Workflow, name);
                 if (comptime job.policy().lane != lane) continue;
-                if (!job.policy().requires_transport or host.transport) {
+                if (!job.policy().requires_transport or host.transport) due: {
+                    if (comptime job.policy().interval_ms != 0) {
+                        const now = platform_time.monotonicNs();
+                        if (now < self.next_ns[i]) break :due;
+                        self.next_ns[i] = now +| job.policy().interval_ms * std.time.ns_per_ms;
+                    }
                     if (host.execute(job, &self.progress, owner)) {
                         self.last_errors[i] = null;
                     } else |err| {
@@ -389,6 +440,7 @@ pub fn Background(comptime Driver: type) type {
         next_ns: u64 = 0,
         sql: Queue(.sql) = .{},
         provisioning: Queue(.provisioning) = .{},
+        certification: Queue(.certification) = .{},
 
         fn Queue(comptime lane: Lane) type {
             return struct {
@@ -397,6 +449,7 @@ pub fn Background(comptime Driver: type) type {
 
                 fn submit(self: *@This(), driver: Driver, jobs: anytype, owner_id: u64) !void {
                     if (lane == .provisioning and !driver.transport) return;
+                    if (lane == .certification and driver.prefix == null) return;
                     if (!try self.scheduled.reserve(driver)) return;
                     errdefer self.scheduled.finish();
                     self.driver = driver;
@@ -449,6 +502,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         const count = @typeInfo(Workflow).@"enum".field_names.len;
         current: Token,
         transport: bool = true,
+        prefix: ?void = null,
         stop: Stop = .init(false),
         calls: [count]u8 = @splat(0),
         attempts: usize = 0,
@@ -484,7 +538,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
 
     const Jobs = struct {
         const Job = @import("antfly_local_sources").storage_background_runtime.Job;
-        pending: [2]?Job = .{ null, null },
+        pending: [3]?Job = @splat(null),
         submissions: usize = 0,
         refuse: bool = false,
 
@@ -500,7 +554,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
 
         fn drain(self: *@This(), run: bool) !void {
             for (&self.pending) |*entry| {
-                const job = entry.* orelse return error.TestUnexpectedResult;
+                const job = entry.* orelse continue;
                 entry.* = null;
                 defer job.deinit(job.ptr);
                 try std.testing.expectEqual(@as(u64, 9), job.owner_id);
@@ -518,21 +572,28 @@ test "catalog maintenance schedules every applicable workflow under its initial 
             .generation = 1,
             .incarnation = @splat(7),
         } };
+        const certifies = engine == .quepaxa;
+        if (certifies) fixture.prefix = {};
         // An indeterminate step cannot replay within the same tick or
         // starve independent cleanup that follows it.
         fixture.transient = true;
         try fixture.exercise(.control);
         try fixture.exercise(.sql);
         try fixture.exercise(.provisioning);
-        for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 1), n);
+        if (certifies) try fixture.exercise(.certification);
+        inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
+            const job = @field(Workflow, name);
+            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else 1), fixture.calls[i]);
+        }
         fixture.transient = false;
         fixture.transport = false;
+        if (certifies) try fixture.exercise(.certification);
         try fixture.exercise(.control);
         try fixture.exercise(.sql);
         try fixture.exercise(.provisioning);
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
-            try std.testing.expectEqual(@as(u8, if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
+            try std.testing.expectEqual(@as(u8, if (!certifies and job.policy().lane == .certification) 0 else if (job.policy().requires_transport) 1 else 2), fixture.calls[i]);
         }
         fixture.transport = true;
         fixture.calls = @splat(0);
@@ -570,7 +631,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         jobs.refuse = false;
         tasks.tick(&fixture, &jobs, 9, std.time.ns_per_s);
         tasks.tick(&fixture, &jobs, 9, 2 * std.time.ns_per_s);
-        try std.testing.expectEqual(@as(usize, 2), jobs.submissions);
+        try std.testing.expectEqual(@as(usize, if (certifies) 3 else 2), jobs.submissions);
         fixture.current.generation += 2;
         try jobs.drain(true);
         for (fixture.calls) |n| try std.testing.expectEqual(@as(u8, 0), n);
@@ -582,7 +643,7 @@ test "catalog maintenance schedules every applicable workflow under its initial 
         try jobs.drain(true);
         inline for (@typeInfo(Workflow).@"enum".field_names, 0..) |name, i| {
             const job = @field(Workflow, name);
-            try std.testing.expectEqual(@as(u8, if (job.policy().lane == .control) 0 else 1), fixture.calls[i]);
+            try std.testing.expectEqual(@as(u8, if (job.policy().lane == .control or (!certifies and job.policy().lane == .certification)) 0 else 1), fixture.calls[i]);
         }
     }
 }

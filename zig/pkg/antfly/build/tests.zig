@@ -5158,6 +5158,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog capabilities intersect",
             "catalog maintenance schedules",
             "catalog publication preserves",
+            "metadata service status reflects reconcile lease ownership",
             "catalog client binds",
             "catalog restore dispatch recovers",
             "restore job observation authorizes",

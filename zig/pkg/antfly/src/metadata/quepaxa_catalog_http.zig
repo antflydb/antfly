@@ -122,6 +122,7 @@ pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const notifications = @import("../system_catalog/sql_notifications.zig");
     pub const SqlState = maintenance.SqlState;
     pub const ControlState = maintenance.ControlState;
+    pub const CertificationState = maintenance.CertificationState;
     pub const sqlLocks = @import("../system_catalog/lock_authority.zig");
     pub const workerSource = catalogWorkerSource;
     pub const indexPublication = @import("relational_index/publication.zig");
@@ -2234,11 +2235,42 @@ pub fn adminSource(group: anytype) http.AdminSource {
 }
 
 pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenance.Host(AdapterFor(@TypeOf(group.*)).CatalogMutation) {
+    const Recovery = struct {
+        fn catalog(raw: *anyopaque) @TypeOf(group) {
+            return @ptrCast(@alignCast(raw));
+        }
+
+        fn prepareSource(raw: *anyopaque, owner: WorkToken, after: *u96, request: operation.RequestContext) !void {
+            const transport = catalog(raw).replica_transport orelse return error.MetadataSnapshotUnavailable;
+            try reconcilePreparedReplicationSource(catalog(raw), owner, .{
+                .secret = transport.secret orelse return error.MissingInternalServiceAuth,
+                .issuer = transport.issuer orelse return error.MissingInternalServiceAuth,
+            }, after, request);
+        }
+
+        fn activateDecoders(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !void {
+            try activateSchemaPublicationDecoders(catalog(raw), owner, request);
+        }
+
+        fn resolverPage(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !bool {
+            return catalog(raw).reconcileResolverNamespacesWithContext(owner, request);
+        }
+
+        fn finalizeMigration(raw: *anyopaque, owner: WorkToken, request: operation.RequestContext) !void {
+            try catalog(raw).finalizeOneSchemaMigrationWithContext(owner, request);
+        }
+    };
     return .{
         .ptr = group,
         .io = group.peer.io,
         .stop = stop,
         .transport = group.replica_transport != null,
+        .prefix = .{
+            .prepare_source = Recovery.prepareSource,
+            .activate_decoders = Recovery.activateDecoders,
+            .resolver_page = Recovery.resolverPage,
+            .finalize_migration = Recovery.finalizeMigration,
+        },
     };
 }
 

@@ -6427,24 +6427,44 @@ fn closeRelationPublicationPreparation(service: anytype) void {
 
 /// Namespace replay is metadata work, with one bounded page per lifecycle
 /// round. The catalog CAS binds the exact canonical cut and fences retries.
+const reconciliation = @import("catalog_reconciliation.zig");
+
+/// Control ticks must not wait for the same ticker to make progress. When
+/// planning depended on a work assignment, bind the admission to that exact
+/// assignment under the runtime lock that serializes term and log changes.
+fn proposeUntracked(self: anytype, command: metadata_storage.TransitionCommand, owner: ?api_operation.GroupWorkToken) !void {
+    const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
+    var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
+    defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
+    const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
+    self.lockRuntime();
+    defer self.unlockRuntime();
+    try validateCoordinatedDecoderAdmissionLocked(self, decoder);
+    try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
+    if (owner) |scheduled| {
+        const current = (try captureCatalogAssignmentLocked(self)) orelse return error.NotLeader;
+        if (!std.meta.eql(current, scheduled)) return error.NotLeader;
+    }
+    const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
+    defer self.alloc.free(encoded);
+    if (@TypeOf(self.*) == MetadataHttpService and safe_command == .apply_table_topology and
+        encoded.len > metadata_topology_protocol.max_transition_command_bytes)
+        return error.MetadataTopologyCommandTooLarge;
+    if (comptime @TypeOf(self.*) == MetadataHttpService)
+        try self.raft.host.http_host.propose(self.metadata_group_id, encoded)
+    else
+        try self.raft.host.host.propose(self.metadata_group_id, encoded);
+    self.lifecycle_signal.notify(null);
+}
+
 fn runResolverNamespaceRound(service: anytype) !void {
     const store = service.projectedStore() orelse return;
     if (!try service.ensureReconcileLease()) return;
+    const owner = (try captureCatalogAssignment(service)) orelse return;
     var arena = std.heap.ArenaAllocator.init(service.alloc);
     defer arena.deinit();
-    const command = (try resolverNamespaceCommand(store, arena.allocator(), service.metadata_group_id)) orelse return;
-    try service.proposeTransitionCommand(command);
-}
-
-/// Plan a single durable resolver page. The caller must fence the proposal
-/// against its authority and keep the arena alive through submission.
-pub fn resolverNamespaceCommand(store: anytype, a: std.mem.Allocator, group: u64) !?metadata_storage.TransitionCommand {
-    const table = (try store.pendingResolverNamespaceTable(a, group)) orelse {
-        const id = (try store.pendingResolverNamespaceDrop(a, group)) orelse return null;
-        const fence = try store.getTableTransitionFence(group, id);
-        return .{ .remove_table = .{ .table_id = id, .expected_transition_generation = fence.generation } };
-    };
-    return .{ .compare_and_replace_table = .{ .expected = table, .replacement = table } };
+    const command = (try reconciliation.resolverNamespaceCommand(store, arena.allocator(), owner.group)) orelse return;
+    try proposeUntracked(service, command, owner);
 }
 
 const catalog_maintenance = @import("catalog_maintenance.zig");
@@ -6471,33 +6491,20 @@ fn tickCatalogControl(svc: anytype) void {
 }
 
 fn finalizeOneNativeSchemaMigration(service: anytype) !void {
-    const term = service.localMetadataLeadershipTerm() orelse return;
     const store = service.projectedStore() orelse return;
-    const group = service.metadata_group_id;
-    const activation = (try store.topologyActivation(group)) orelse return;
+    const owner = (try captureCatalogAssignment(service)) orelse return;
+    const activation = (try store.topologyActivation(owner.group)) orelse return;
     if (activation.version < metadata_topology_protocol.native_schema_migration_version) return;
 
     var arena = std.heap.ArenaAllocator.init(service.alloc);
     defer arena.deinit();
-    const alloc = arena.allocator();
-    for (try store.listTables(alloc, group)) |table| {
-        if (table.sql_persistence == null or table.read_schema_json.len == 0) continue;
-        if (!try store.nativeSchemaMigrationReady(group, table.table_id)) continue;
-        if ((try store.getTableTransitionFence(group, table.table_id)).active()) continue;
-        var replacement = try metadata_table_manager.cloneTable(alloc, table);
-        try @import("schema_migration_finalization.zig").apply(alloc, &replacement);
-        const command: metadata_storage.TransitionCommand = .{ .compare_and_replace_table = .{
-            .expected = table,
-            .replacement = replacement,
-        } };
-        const request: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
-        const receipt = if (comptime @TypeOf(service.*) == MetadataHttpService)
-            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request, true, null)
-        else
-            try service.proposeTransitionCommandWithReceiptInContext(command, term, null, null, request);
-        try service.waitForTransitionAppliedWithContext(receipt, request);
-        return;
-    }
+    const command = (try reconciliation.schemaMigrationCommand(arena.allocator(), store, owner.group, .native_compare)) orelse return;
+    const request: api_operation.RequestContext = .{
+        .metadata_work = owner,
+        .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+    };
+    const receipt = try proposeCatalogWithContext(service, request, command);
+    try service.waitForTransitionAppliedWithContext(receipt, request);
 }
 
 fn runRelationReconciliationRound(service: anytype) !void {
@@ -8507,18 +8514,7 @@ pub const MetadataService = struct {
     }
 
     pub fn proposeTransitionCommand(self: *MetadataService, command: metadata_storage.TransitionCommand) !void {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
-        var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
-        defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
-        const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
-        const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
-        defer self.alloc.free(encoded);
-        try self.raft.host.host.propose(self.metadata_group_id, encoded);
-        self.lifecycle_signal.notify(null);
+        return proposeUntracked(self, command, null);
     }
 
     /// Admit one transition with an exact Raft log receipt. Catalog workflows
@@ -11363,21 +11359,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn proposeTransitionCommand(self: *MetadataHttpService, command: metadata_storage.TransitionCommand) !void {
-        const decoder = try prepareCoordinatedDecoderAdmission(self, &.{command});
-        var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
-        defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
-        const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        try validateCoordinatedDecoderAdmissionLocked(self, decoder);
-        try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
-        const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
-        defer self.alloc.free(encoded);
-        if (safe_command == .apply_table_topology and
-            encoded.len > metadata_topology_protocol.max_transition_command_bytes)
-            return error.MetadataTopologyCommandTooLarge;
-        try self.raft.host.http_host.propose(self.metadata_group_id, encoded);
-        self.lifecycle_signal.notify(null);
+        return proposeUntracked(self, command, null);
     }
 
     /// Proposes a metadata transition on the local leader and returns the
@@ -18214,7 +18196,8 @@ fn requireCatalogReadAssignment(service: anytype, request: api_operation.Request
 
 fn captureCatalogAssignmentLocked(service: anytype) !?api_operation.GroupWorkToken {
     const observed = serviceGroupRaftTopologyObservation(service, service.metadata_group_id);
-    if (!std.mem.eql(u8, observed.role, "leader")) return null;
+    if (!std.mem.eql(u8, observed.role, "leader") or
+        observed.leader_id != observed.local_node_id or observed.term == 0) return null;
     return raftCatalogTokenLocked(service, observed.local_node_id, observed.term) catch |err| switch (err) {
         error.NotLeader => null,
         else => return err,
@@ -21749,6 +21732,26 @@ test "metadata service status reflects reconcile lease ownership" {
     const projected_lease = projected_lease_opt.?;
     try std.testing.expectEqual(@as(u64, 1), projected_lease.owner_node_id);
     try std.testing.expect(projected_lease.expires_at_ms >= held_status.reconcile_lease_expires_at_ms);
+
+    // Simulate a paused control tick. Neither its old term nor a previous
+    // incarnation may append, even when the local node currently owns work.
+    const current = (try captureCatalogAssignment(&svc)).?;
+    const hint: metadata_storage.TransitionCommand = .{ .upsert_shuffle_join_lease = .{
+        .job_id = 22,
+        .owner_group_id = 7,
+        .expires_at_ms = std.math.maxInt(u64),
+    } };
+    var stale = current;
+    stale.generation +|= 1;
+    try std.testing.expectError(error.NotLeader, proposeUntracked(&svc, hint, stale));
+    stale = current;
+    stale.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, proposeUntracked(&svc, hint, stale));
+    try runServiceRounds(&svc, 2);
+    try std.testing.expectEqual(null, try svc.getProjectedShuffleJoinLease(22));
+    try proposeUntracked(&svc, hint, current);
+    try runServiceRounds(&svc, 2);
+    try std.testing.expectEqual(@as(u64, 7), (try svc.getProjectedShuffleJoinLease(22)).?.owner_group_id);
 }
 
 test "metadata snapshot status prefers cached reconcile lease accessor when available" {

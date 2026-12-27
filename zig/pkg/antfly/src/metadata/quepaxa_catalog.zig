@@ -24,6 +24,7 @@ const application = @import("../replication/application.zig");
 const adapter = @import("../quepaxa/apply.zig");
 const metadata_snapshot = @import("quepaxa_snapshot.zig");
 const jobs = @import("job_state.zig");
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const ranked = @import("quepaxa_ranked_sql.zig");
 pub const RankedGate = ranked.Gate;
 const Owner = @import("quepaxa_owner.zig").Owner;
@@ -546,7 +547,12 @@ pub fn Group(comptime Peer: type) type {
         /// the target schema. The publication is conditional on the same cut
         /// that observed placement, progress and the table transition fence.
         pub fn finalizeOneSchemaMigration(self: *Self, owner: jobs.WorkToken) !void {
-            const reconciler = @import("reconciler.zig");
+            return self.finalizeOneSchemaMigrationWithContext(owner, .{});
+        }
+
+        pub fn finalizeOneSchemaMigrationWithContext(self: *Self, owner: jobs.WorkToken, request: RequestContext) !void {
+            try request.ensureActive();
+            if (request.metadata_work) |scheduled| if (!std.meta.eql(scheduled, owner)) return error.NotLeader;
             const Capture = struct {
                 store: *storage.ApplyStore,
                 a: std.mem.Allocator,
@@ -554,40 +560,12 @@ pub fn Group(comptime Peer: type) type {
                 pending: ?storage.TransitionCommand = null,
 
                 pub fn open(capture: *@This(), _: u64) !void {
-                    capture.pending = null;
-                    const tables = try capture.store.listTables(capture.a, capture.group);
-                    const migrating = for (tables) |table| {
-                        if (table.read_schema_json.len != 0) break true;
-                    } else false;
-                    if (!migrating) return;
-                    const current: reconciler.CurrentMetadataState = .{
-                        .ranges = try capture.store.listRanges(capture.a, capture.group),
-                        .placement_intents = try capture.store.listPlacementIntents(capture.a, capture.group),
-                        .schema_progresses = try capture.store.listSchemaProgress(capture.a, capture.group),
-                    };
-                    var readiness = try reconciler.SchemaMigrationReadiness.init(capture.a, current, tables);
-                    defer readiness.deinit();
-                    for (tables) |table| {
-                        if (table.read_schema_json.len == 0) continue;
-                        const ready = if (table.sql_persistence != null)
-                            try capture.store.nativeSchemaMigrationReady(capture.group, table.table_id)
-                        else
-                            readiness.ready(table.table_id);
-                        if (!ready) continue;
-                        if ((try capture.store.getTableTransitionFence(capture.group, table.table_id)).active()) continue;
-                        var final = try @import("table_manager.zig").cloneTable(capture.a, table);
-                        try @import("schema_migration_finalization.zig").apply(capture.a, &final);
-                        // A published retirement keeps its job until the read
-                        // layout is gone. Use the same migration cleanup as
-                        // reconciliation, conditional on this exact catalog cut.
-                        capture.pending = if (table.relational_retirement_json.len == 0)
-                            .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } }
-                        else if (try @import("relational_retirement.zig").permitsMigrationCleanup(capture.a, table, final))
-                            .{ .upsert_table = final }
-                        else
-                            continue;
-                        return;
-                    }
+                    capture.pending = try @import("catalog_reconciliation.zig").schemaMigrationCommand(
+                        capture.a,
+                        capture.store,
+                        capture.group,
+                        .certified_prefix,
+                    );
                 }
             };
             var arena = std.heap.ArenaAllocator.init(self.peer.alloc);
@@ -595,8 +573,9 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .a = arena.allocator(), .store = self.store, .group = self.peer.log.config.group };
             const cut = try self.captureReadCut(&capture);
             const command = capture.pending orelse return;
+            try request.ensureActive();
             try self.requireWorkAfter(owner, cut);
-            try self.applyObservedAfter(cut, command);
+            try self.applyObservedAfterInContext(cut, command, request);
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
@@ -807,11 +786,17 @@ pub fn Group(comptime Peer: type) type {
         /// Bootstrap the consumer index and propagate namespace changes one
         /// durable page at a time. The committed cursor is the retry receipt.
         pub fn reconcileResolverNamespaces(self: *Self, owner: jobs.WorkToken) !bool {
+            return self.reconcileResolverNamespacesWithContext(owner, .{});
+        }
+
+        pub fn reconcileResolverNamespacesWithContext(self: *Self, owner: jobs.WorkToken, request: RequestContext) !bool {
+            try request.ensureActive();
+            if (request.metadata_work) |scheduled| if (!std.meta.eql(scheduled, owner)) return error.NotLeader;
             const cut = try self.readWorkCut(owner);
             var arena = std.heap.ArenaAllocator.init(self.peer.alloc);
             defer arena.deinit();
-            const command = (try @import("service.zig").resolverNamespaceCommand(self.store, arena.allocator(), cut.group)) orelse return false;
-            try self.applyObservedWork(owner, cut, command);
+            const command = (try @import("catalog_reconciliation.zig").resolverNamespaceCommand(self.store, arena.allocator(), cut.group)) orelse return false;
+            try self.applyObservedWorkInContext(owner, cut, command, request);
             return true;
         }
 
@@ -1074,10 +1059,15 @@ pub fn Group(comptime Peer: type) type {
         /// cut. A slot-bound proposal preserves that fence and requires no
         /// permanent consensus receipt for an internal attempt identifier.
         pub fn applyObservedWork(self: *Self, token: jobs.WorkToken, expected: ?ReadCut, command: storage.TransitionCommand) !void {
+            return self.applyObservedWorkInContext(token, expected, command, .{});
+        }
+
+        fn applyObservedWorkInContext(self: *Self, token: jobs.WorkToken, expected: ?ReadCut, command: storage.TransitionCommand, request: RequestContext) !void {
+            try request.ensureActive();
             const cut = try self.readWorkCut(token);
             if (expected) |observed| if (!std.meta.eql(cut, observed)) return error.PrefixChanged;
             try self.validateUserProposal(cut.index, command, true);
-            try self.applyObservedAfter(cut, command);
+            try self.applyObservedAfterInContext(cut, command, request);
         }
 
         fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
@@ -1088,7 +1078,7 @@ pub fn Group(comptime Peer: type) type {
 
         /// Sessions serialize through the work owner. Bind the proposal to
         /// the exact prefix proving that assignment, including on a retry.
-        pub fn publishSession(self: *Self, expected_generation: u64, request_id: u128, bytes: []const u8, submitted: *bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
+        pub fn publishSession(self: *Self, expected_generation: u64, request_id: u128, bytes: []const u8, submitted: *bool, context: RequestContext) !CommittedReceipt {
             try context.ensureActive();
             const observed = try self.readOwnership();
             const token = try self.requireWork(observed);
@@ -1452,22 +1442,39 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn applyObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
-            try self.applyCommitted(try self.commitObservedAfter(cut, command));
+            return self.applyObservedAfterInContext(cut, command, .{});
+        }
+
+        fn applyObservedAfterInContext(self: *Self, cut: ReadCut, command: storage.TransitionCommand, request: RequestContext) !void {
+            // After submission the local projection must catch up even if
+            // the worker is canceled. A subsequent pass reads durable state.
+            try self.applyCommitted(try self.commitObservedAfterInContext(cut, command, request));
         }
 
         /// Only for internal transitions whose caller recovers by inspecting
         /// durable catalog state and taking a fresh cut. No request receipt
         /// is issued for a slot-bound command.
         fn commitObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !u64 {
+            return self.commitObservedAfterInContext(cut, command, .{});
+        }
+
+        fn commitObservedAfterInContext(self: *Self, cut: ReadCut, command: storage.TransitionCommand, request: RequestContext) !u64 {
+            try request.ensureActive();
             try self.requireReadCut(cut, .current);
-            return self.commitObservedAt(cut.index, command);
+            return self.commitObservedAtInContext(cut.index, command, request);
         }
 
         fn commitObservedAt(self: *Self, prefix: u64, command: storage.TransitionCommand) !u64 {
+            return self.commitObservedAtInContext(prefix, command, .{});
+        }
+
+        fn commitObservedAtInContext(self: *Self, prefix: u64, command: storage.TransitionCommand, request: RequestContext) !u64 {
+            try request.ensureActive();
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
+            try request.ensureActive();
             return self.peer.submitSlotBoundAfter(prefix, random.int(u64), encoded, random, self.max_rounds);
         }
 
@@ -1513,7 +1520,7 @@ pub fn Group(comptime Peer: type) type {
             return self.proposeObserved(prefix, request_id, command, submitted, .{});
         }
 
-        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
+        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: RequestContext) !CommittedReceipt {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);

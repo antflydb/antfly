@@ -364,13 +364,6 @@ pub fn Server(comptime voters: usize) type {
             defer if (restore) |worker| worker.update(worker.ptr, null, &self.stopping);
             var assignment: ?WorkToken = null;
             var last_error: ?anyerror = null;
-            var last_schema_error: ?anyerror = null;
-            var last_resolver_error: ?anyerror = null;
-            var next_fk_activation_ns: u64 = 0;
-            var last_fk_activation_error: ?anyerror = null;
-            var last_source_error: ?anyerror = null;
-            var source_after: u96 = 0;
-            var next_source_ns: u64 = 0;
             while (!self.stopping.load(.acquire)) {
                 const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
@@ -385,73 +378,9 @@ pub fn Server(comptime voters: usize) type {
                 if (restore) |worker| worker.update(worker.ptr, owner, &self.stopping);
                 if (owner) |token| {
                     if (assignment == null or !std.meta.eql(assignment.?, token)) {
-                        next_fk_activation_ns = 0;
-                        source_after = 0;
-                        next_source_ns = 0;
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     assignment = token;
-                    const now_ns = time.monotonicNs();
-                    if (now_ns >= next_source_ns) {
-                        next_source_ns = now_ns +| 2 * std.time.ns_per_s;
-                        if (catalog_http.reconcilePreparedReplicationSource(&self.host.voter.catalog, token, self.service_auth.primary, &source_after, .{
-                            .deadline_ns = now_ns +| std.time.ns_per_s,
-                        })) {
-                            last_source_error = null;
-                        } else |err| switch (err) {
-                            error.Canceled, error.Cancelled => return,
-                            error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable => {},
-                            else => {
-                                if (last_source_error == null or last_source_error.? != err)
-                                    std.log.warn("QuePaxa replication source activation deferred err={s}", .{@errorName(err)});
-                                last_source_error = err;
-                            },
-                        }
-                    }
-                    if (now_ns >= next_fk_activation_ns) {
-                        next_fk_activation_ns = now_ns +| 5 * std.time.ns_per_s;
-                        if (catalog_http.activateSchemaPublicationDecoders(&self.host.voter.catalog, token, .{
-                            .deadline_ns = now_ns +| std.time.ns_per_s,
-                        })) {
-                            last_fk_activation_error = null;
-                        } else |err| switch (err) {
-                            error.Canceled, error.Cancelled => return,
-                            error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataSnapshotUnavailable, error.TableTopologyProtocolUpgradeRequired => {},
-                            else => {
-                                if (last_fk_activation_error == null or last_fk_activation_error.? != err)
-                                    std.log.warn("QuePaxa schema decoder activation deferred err={s}", .{@errorName(err)});
-                                last_fk_activation_error = err;
-                            },
-                        }
-                    }
-                    // Drain short bootstrap jobs promptly without starving
-                    // the other catalog workers on a large upgrade.
-                    for (0..8) |_| {
-                        if (self.stopping.load(.acquire)) return;
-                        const advanced = self.host.voter.catalog.reconcileResolverNamespaces(token) catch |err| switch (err) {
-                            error.Canceled, error.Cancelled => return,
-                            error.NotLeader, error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => break,
-                            else => {
-                                if (last_resolver_error == null or last_resolver_error.? != err)
-                                    std.log.warn("QuePaxa resolver namespace reconciliation deferred err={s}", .{@errorName(err)});
-                                last_resolver_error = err;
-                                break;
-                            },
-                        };
-                        last_resolver_error = null;
-                        if (!advanced) break;
-                    }
-                    if (self.host.voter.catalog.finalizeOneSchemaMigration(token)) {
-                        last_schema_error = null;
-                    } else |err| switch (err) {
-                        error.Canceled, error.Cancelled => return,
-                        error.NotLeader, error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {},
-                        else => {
-                            if (last_schema_error == null or last_schema_error.? != err)
-                                std.log.warn("QuePaxa schema migration finalization deferred err={s}", .{@errorName(err)});
-                            last_schema_error = err;
-                        },
-                    }
                 } else if (assignment) |previous| {
                     std.log.info("QuePaxa metadata work suspended generation={d}", .{previous.generation});
                     assignment = null;

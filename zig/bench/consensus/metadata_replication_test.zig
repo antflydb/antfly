@@ -2033,7 +2033,17 @@ test "QuePaxa HTTP retirement retry fences delayed failures and requires every d
     _ = try mounted.waitForApplied(try mounted.propose(45, .{ .upsert_schema_progress = .{ .table_id = 7, .node_id = 7, .schema_version = 2 } }));
     const successor = try mounted.claimWork(owner.generation);
     try std.testing.expectError(error.NotLeader, mounted.finalizeOneSchemaMigration(owner));
-    try mounted.finalizeOneSchemaMigration(successor);
+    const maintenance = antfly.metadata.quepaxa_catalog_http;
+    var certification: maintenance.TestDriver.CertificationState = .{};
+    var stopping = std.atomic.Value(bool).init(true);
+    const worker = maintenance.maintenanceHost(&mounted, &stopping);
+    const prepared = try mounted.readCut();
+    try std.testing.expectError(error.Canceled, worker.execute(.schema_migration, &certification, successor));
+    stopping.store(false, .release);
+    try std.testing.expectError(error.NotLeader, worker.execute(.schema_migration, &certification, owner));
+    try std.testing.expectError(error.NotLeader, mounted.finalizeOneSchemaMigrationWithContext(successor, .{ .metadata_work = owner }));
+    try std.testing.expectEqualDeep(prepared, try mounted.readCut());
+    try worker.execute(.schema_migration, &certification, successor);
     const migrated = (try store.getTable(tmp, group, table.table_id)).?;
     try std.testing.expectEqualStrings("", migrated.read_schema_json);
     try std.testing.expectEqualStrings(progressed.relational_retirement_json, migrated.relational_retirement_json);
@@ -5979,6 +5989,11 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         const correction_receipt = try std.json.parseFromSliceLeaky(struct { receipt: bool, definition_changed: bool }, tmp, corrected, resolver_parse_options);
         try std.testing.expect(correction_receipt.receipt and correction_receipt.definition_changed);
         try std.testing.expectError(error.NotLeader, survivor.reconcileResolverNamespaces(restore_owner));
+        const repair = antfly.metadata.quepaxa_catalog_http;
+        var cursor: repair.TestDriver.CertificationState = .{};
+        const namespace_worker = repair.maintenanceHost(survivor, null);
+        try std.testing.expectError(error.NotLeader, namespace_worker.execute(.resolver_namespace, &cursor, restore_owner));
+        try namespace_worker.execute(.resolver_namespace, &cursor, successor);
         for (0..64) |_| {
             if (!try survivor.reconcileResolverNamespaces(successor)) break;
         } else return error.ResolverNamespaceReconciliationStalled;
