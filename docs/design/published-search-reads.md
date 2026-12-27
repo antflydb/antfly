@@ -29,8 +29,9 @@ to look up prior results and superseded designs.
 
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
-The immediate release blockers are the intermittent failure to converge
-after voter replacement and a resolver timeout during the indexed seed.
+Before release, verify that every acknowledged distributed write carries
+its revision, including when background delivery falls back to inline
+completion. Recheck voter replacement and the indexed seed under load.
 
 ### Work in progress on main
 
@@ -58,21 +59,16 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-- [x] Run 2108 on `425ab6d9c2` executed all 123 required component
-  checks. Both cohort suites passed, including sparse refresh, tied
-  frontiers and cancellation. The QuePaxa mounted suite passed all 52
-  tests. Across all suites 488 tests passed, two failed and none leaked.
-- [x] Run 2108matrix used materializations on all 16 ranges and
-  matched exact scans at 0, 5k, 10k and 12k rows. The skewed fixture
-  leaves 12 ranges empty. All four decision-floor checks passed.
-- [x] Run 2110 at `87b1841894` passed 462 component checks and three
-  owner tests without leaks. This includes the previously failing replica
-  restart at replay 2/2. The data target compiled an earlier revision
-  and failed. This run does not qualify a single revision.
-- [x] Run 2108tenant14 passed all 13 synthetic Sources and tenant tests
-  with 16 permission domains, including private and shared restart.
-- [x] Run 2112py2 passed 130 offline checks at `148669199b`. Require
-  independent host probes and materialization during the writer window.
+- [x] Main incorporates upstream `2070d57fa3` through merge
+  `a0e910f105`. Eight Raft checks passed at `9ee49b07c1`.
+- [x] Run 2113py2 passed 132 offline checks including the two route
+  timing regressions. Six were skipped and 36 cluster tests excluded.
+- [ ] Verify decision receipts with handoff disabled, normal handoff,
+  remote forwarding and all four restart cases. Both completed and
+  pending decisions need a usable revision. An observation failure
+  cannot erase a confirmed decision or weaken an indexed write.
+- [ ] Separate routing lookup and descriptor loading within admission.
+  Report both for skewed and balanced runs using one build throughout.
 - [ ] Rerun the data-runtime suite after the typed predicate compile
   fix. Qualify single-decode histogram plans and confirm that a missed
   apply notification permits a single early retry per new position.
@@ -110,7 +106,7 @@ workloads and report outliers separately from correctness failures.
   Keep the original layout and the balanced control separate. Include
   normal requests that fell back to a scan in the end-to-end p99.
   Report missed slots by reader type alongside the four latency targets.
-  Run 2108d passed the content oracle but failed host isolation.
+  Runs 2108d and 2110d passed the content oracle but failed host isolation.
 - [ ] Verify a stationary local prefix defers only redundant captures.
   Expiration, replay and minimum reads must still get a full probe.
   Check the same pinned identity directory over 32 pages with a concurrent

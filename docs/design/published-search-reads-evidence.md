@@ -9,6 +9,38 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2110d checked 2,506 reads across 100 replacements on 12,000
+  rows and 16 shards. All 2,092 materialized and 414 forced results
+  matched. Compilation overlapped the run. Among 1,788 acquisitions
+  above 20 ms, routing took at least half the time in 1,111. This
+  observation motivated separate lookup and descriptor timers.
+- Run 2110matrix matched materialized and exact histograms with
+  0, 5,000, 10,000 and 12,000 rows. The Raft replacement and lost
+  participant cases, disjoint QuePaxa index replacement, grouped
+  aggregation and minimum revision probes passed on the debug build.
+- Run 2110floorB lost the revision on the fourteenth live replacement
+  and 2110liveE on the nineteenth. Run 2110liveD passed all twenty.
+  Run 2110floorC passed the four restart cases. Its live response
+  completed with a revision sooner than the previous assertion allowed.
+  Keep an inline completion case with handoff and observation disabled.
+- Run 2112 failed to compile the storage-free QuePaxa claim check for
+  the three and five voter configurations. The merged candidate
+  specializes the storage-only error branch at compile time.
+- [x] Run 2108 on `425ab6d9c2` executed all 123 required component
+  checks. Both cohort suites passed, including sparse refresh, tied
+  frontiers and cancellation. The QuePaxa mounted suite passed all 52
+  tests. Across all suites 488 tests passed, two failed and none leaked.
+- [x] Run 2108matrix used materializations on all 16 ranges and
+  matched exact scans at 0, 5k, 10k and 12k rows. The skewed fixture
+  leaves 12 ranges empty. All four decision-floor checks passed.
+- [x] Run 2110 at `87b1841894` passed 462 component checks and three
+  owner tests without leaks. This includes the previously failing replica
+  restart at replay 2/2. The data target compiled an earlier revision
+  and failed. This run does not qualify a single revision.
+- [x] Run 2108tenant14 passed all 13 synthetic Sources and tenant tests
+  with 16 permission domains, including private and shared restart.
+- [x] Run 2112py2 passed 130 offline checks at `148669199b`. Require
+  independent host probes and materialization during the writer window.
 - Run 2112py2 at `148669199b` passed 130 offline tests. Six were
   skipped and 35 local cluster tests were excluded. The host sampler
   observed a process that started after the baseline during a stalled
