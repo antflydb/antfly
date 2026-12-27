@@ -348,6 +348,8 @@ for required in \
     "datetime shared contract rejects malformed signed fields and normalizes UTC" \
     "time series projected scalar rows agree with stored predicates on unique payloads" \
     "time series projected scalar rows borrow strings and decline invalid documents atomically" \
+    "time series projected timestamps agree with ordinary rows on hourly filters and JSON boundaries" \
+    "time series projected timestamps bind a compound date match to its distinct column" \
     "time series projected scalar and ordinary rows agree on hourly filters and JSON boundaries" \
     "time series projected scalar numeric columns agree across a late array decline" \
     "published text query pins multiple text indexes with membership operator names as filter references" \

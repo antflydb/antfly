@@ -311,8 +311,32 @@ test "time series projected scalar rows borrow strings and decline invalid docum
 }
 
 test "time series projected scalar and ordinary rows agree on hourly filters and JSON boundaries" {
+    try checkHourlyRows(ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip));
+}
+
+test "time series projected timestamps agree with ordinary rows on hourly filters and JSON boundaries" {
+    try checkHourlyRows(TimestampBatch(@import("../../../datetime.zig").rangeNanoseconds));
+}
+
+fn compareProjectedRow(fast: anytype, ordinary: anytype, filters: anytype, scratch: *std.heap.ArenaAllocator, sample: anytype) !void {
+    const before = fast.used;
+    if (sample.matched) |expected| {
+        try std.testing.expectEqual(expected, try filters.matchesStored(scratch.allocator(), "key", sample.raw));
+        _ = scratch.reset(.free_all);
+    }
+    const want = try ordinary.project(filters, scratch.allocator(), "key", sample.raw);
+    _ = scratch.reset(.free_all);
+    const got = try fast.project(filters, scratch.allocator(), "key", sample.raw);
+    _ = scratch.reset(.free_all);
+    try std.testing.expectEqual(sample.matched, want);
+    try std.testing.expectEqual(want, got);
+    try std.testing.expectEqual(before + @as(usize, @intFromBool(got == true)), fast.used);
+    try std.testing.expectEqual(ordinary.used, fast.used);
+}
+
+fn checkHourlyRows(comptime Rows: type) !void {
     const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
-    const Rows = ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip);
+    const Ordinary = ScalarBatch(i128, @import("../../../datetime.zig").rangeNanoseconds, .skip);
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -332,7 +356,7 @@ test "time series projected scalar and ordinary rows agree on hourly filters and
     const requests = [_]struct { field: []const u8 }{ .{ .field = "at" }, .{ .field = "other" } };
     var fast = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
     defer fast.deinit();
-    var ordinary = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    var ordinary = (try Ordinary.init(a, arena.allocator(), &requests, &filters)).?;
     defer ordinary.deinit();
     try std.testing.expect(fast.scalar_object);
     ordinary.scalar_object = false;
@@ -365,17 +389,62 @@ test "time series projected scalar and ordinary rows agree on hourly filters and
     };
     for (cases) |case| {
         const before = fast.used;
-        const want = try ordinary.project(&filters, scratch.allocator(), "key", case.raw);
-        _ = scratch.reset(.free_all);
-        const got = try fast.project(&filters, scratch.allocator(), "key", case.raw);
-        _ = scratch.reset(.free_all);
-        try std.testing.expectEqual(case.matched, want);
-        try std.testing.expectEqual(want, got);
-        try std.testing.expectEqual(before + @as(usize, @intFromBool(got == true)), fast.used);
-        try std.testing.expectEqual(ordinary.used, fast.used);
-        if (got == true) try std.testing.expectEqual(case.at, fast.columns[0][before]);
+        try compareProjectedRow(&fast, &ordinary, &filters, &scratch, case);
+        if (case.matched == true) try std.testing.expectEqual(case.at, fast.columns[0][before]);
     }
     @memset(std.mem.asBytes(&padded), 0);
+    for (ordinary.columns, fast.columns) |*want, *got| {
+        try std.testing.expectEqualSlices(?i128, want[0..ordinary.used], got[0..fast.used]);
+    }
+}
+
+test "time series projected timestamps bind a compound date match to its distinct column" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const dt = @import("../../../datetime.zig");
+    const Rows = TimestampBatch(dt.rangeNanoseconds);
+    const Ordinary = ScalarBatch(i128, dt.rangeNanoseconds, .skip);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var include = try Matcher.init(a,
+        \\{"bool":{"must":[{"date_range":{"path":"/at","start_ns":10000000000,"end_ns":180000000000}},
+        \\{"term":{"path":"/other","value":"2026-12-01T00:00:00Z"}}]}}
+    );
+    defer include.deinit();
+    var exclude = try Matcher.init(a,
+        \\{"term":{"path":"/other","value":"2026-12-01T01:00:00Z"}}
+    );
+    defer exclude.deinit();
+    const filters = try Matcher.RowFilters.init(arena.allocator(), &include, &exclude);
+    // Resolve the unrelated date first. Both requests for the matched
+    // field must share one decoded column, regardless of JSON key order.
+    const requests = [_]struct { field: []const u8 }{ .{ .field = "other" }, .{ .field = "at" }, .{ .field = "at" } };
+    var fast = (try Rows.init(a, arena.allocator(), &requests, &filters)).?;
+    defer fast.deinit();
+    var ordinary = (try Ordinary.init(a, arena.allocator(), &requests, &filters)).?;
+    defer ordinary.deinit();
+    ordinary.scalar_object = false;
+    try std.testing.expect(fast.scalar_object);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1 }, fast.slots);
+    try std.testing.expectEqual(2, fast.columns.len);
+    const cases = [_]struct { raw: []const u8, matched: ?bool, at: ?i128 = null }{
+        .{ .raw = "{\"at\":\"1970-01-01T00:00:42.123456789Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .matched = true, .at = 42_123_456_789 },
+        .{ .raw = "{\"at\":\"1970-01-01T00:00:09Z\",\"other\":\"2026-12-01T00:00:00Z\"}", .matched = false },
+        .{ .raw = "{\"at\":\"1970-01-01T00:00:42Z\",\"other\":\"drop\"}", .matched = false },
+        .{ .raw = "{\"at\":\"1970-01-01T00:00:42Z\",\"other\":[\"2026-12-01T00:00:00Z\",\"2026-12-01T01:00:00Z\"]}", .matched = false },
+        .{ .raw = "{\"at\":\"1970-01-01T00:00:42Z\",\"other\":\"2026-12-01T00:00:00Z\",\"\\u0061t\":0}", .matched = null },
+        .{ .raw = "{\"other\":\"2026-12-01T00:00:00Z\",\"at\":\"1970-01-01T00:01:01Z\"}", .matched = true, .at = 61_000_000_000 },
+    };
+    for (cases) |case| {
+        const before = fast.used;
+        try compareProjectedRow(&fast, &ordinary, &filters, &scratch, case);
+        if (case.matched == true) {
+            try std.testing.expectEqual(@as(?i128, dt.parseRfc3339ToSignedNs("2026-12-01T00:00:00Z").?), fast.columns[fast.slots[0]][before]);
+            for (fast.slots[1..]) |slot| try std.testing.expectEqual(case.at, fast.columns[slot][before]);
+        }
+    }
     for (ordinary.columns, fast.columns) |*want, *got| {
         try std.testing.expectEqualSlices(?i128, want[0..ordinary.used], got[0..fast.used]);
     }
