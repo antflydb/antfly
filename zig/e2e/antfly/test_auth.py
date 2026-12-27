@@ -3226,6 +3226,8 @@ def test_released_auth_directory_enrollment(
 
         check_auth_retirement(binary, tmp_path, protected, after, new)
         identity = protected / "root_identity.checkpoint"
+        if os.name == "posix":
+            assert identity.stat().st_mode & 0o077 == 0
         saved = identity.rename(tmp_path / "saved.identity")
         storage(*verify, new, reject=True)
         assert not identity.exists()

@@ -3613,7 +3613,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("ring=topology.authKeyring()", capture)
         self.assertIn("relative=topology.authPath(ring)", capture)
         self.assertIn(
-            "topology.writeAuthArtifact(alloc,io,&writer.interface,ring,request.generation,auth_json)",
+            "topology.writeAuthFile(alloc,io,auth_path,ring,request.generation,auth_json)",
             capture,
         )
         self.assertNotIn("writeStreamingAll(io,auth_json)", capture)
@@ -6188,6 +6188,19 @@ class ScratchPolicy(unittest.TestCase):
             "writeFile",
         }
         found = []
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        capture = function_flow(runtime, "prepareDefaultHotStandbySeedSnapshot")
+        self.assertIn("seed_files.atomic(io,topology_path,.create)", capture)
+        auth = function_flow((root / "seed_topology.zig").read_text(), "writeAuthFile")
+        self.assertIn(".atomic(io,path,.create)", auth)
+        self.assertIn(
+            "writeAuthArtifact(alloc,io,&writer.interface,keyring,generation,body)",
+            auth,
+        )
+        extensions = function_flow(runtime, "captureHotStandbySeedExtensionArtifacts")
+        self.assertIn("seed_files.copy(io,source_path,destination_path)", extensions)
+        for method in creation:
+            self.assertNotIn(f".{method}(", capture + extensions)
         for path in root.glob("seed_*.zig"):
             for function, method in operations(path.read_text(), creation):
                 found.append((path.name, function, method))
@@ -7103,6 +7116,8 @@ class DatabaseFilePolicy(unittest.TestCase):
                 ("open", "openFile"): 1,
             },
             "root_identity.zig": {
+                ("installStaged", "createFile"): 1,
+                ("installStaged", "writeStreamingAll"): 1,
                 ("createLocked", "createFilePortable"): 2,
                 ("writePath", "createFilePortable"): 1,
             },
@@ -7131,6 +7146,12 @@ class DatabaseFilePolicy(unittest.TestCase):
             },
             "test_support.zig": {("corruptNonEmptyFilesUnderDir", "writeFile"): 1},
         }
+        staged = function_flow(
+            (root / "root_identity.zig").read_text(), "installStaged"
+        )
+        self.assertIn(".exclusive=true,.permissions=.fromMode(0o600)", staged)
+        self.assertIn("file.writeStreamingAll(io,&encode(state))", staged)
+        self.assertIn("file.sync(io)", staged)
         actual = {}
         for path in root.glob("*.zig"):
             calls = Counter(operations(path.read_text(), methods))

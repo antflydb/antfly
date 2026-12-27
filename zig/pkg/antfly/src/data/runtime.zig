@@ -37,6 +37,7 @@ const indexes_api = @import("../api/indexes.zig");
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
 const internal_service_auth = @import("../api/internal_service_auth.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const seed_files = @import("../storage/hot_standby/seed_files.zig");
 const process_memory_budget = @import("antfly_local_sources").common_process_memory_budget;
 const runtime_status = @import("antfly_local_sources").api_runtime_status;
 const artifact_publication_dispatch = @import("../storage/artifact_publication_dispatch.zig");
@@ -18775,15 +18776,7 @@ pub const DataServer = struct {
             defer alloc.free(auth_path);
             const auth_parent = std.fs.path.dirname(auth_path) orelse return error.InvalidHASeedSnapshotRoot;
             try fs_paths.createDirPathPortable(io, auth_parent);
-            {
-                var auth_file = try std.Io.Dir.cwd().createFile(io, auth_path, .{ .exclusive = true });
-                defer auth_file.close(io);
-                var auth_buffer: [8192]u8 = undefined;
-                var writer = auth_file.writer(io, &auth_buffer);
-                try topology.writeAuthArtifact(alloc, io, &writer.interface, ring, request.generation, auth_json);
-                try writer.end();
-                try auth_file.sync(io);
-            }
+            try topology.writeAuthFile(alloc, io, auth_path, ring, request.generation, auth_json);
             try fs_paths.syncDirPortable(io, auth_parent);
             auth_digest_owned = try hotStandbySeedSnapshotFileSha256HexAlloc(alloc, io, auth_path);
             topology_auth_artifact = .{
@@ -18822,18 +18815,13 @@ pub const DataServer = struct {
         if (topology_json.len > hot_standby_seed_snapshot_max_topology_bytes) return error.HASeedSnapshotTopologyTooLarge;
         const topology_path = try std.fs.path.join(alloc, &.{ building_root, hot_standby_seed_snapshot_topology_name });
         defer alloc.free(topology_path);
-        const topology_temp_path = try std.fmt.allocPrint(alloc, "{s}.tmp", .{topology_path});
-        defer alloc.free(topology_temp_path);
         {
-            var file = try std.Io.Dir.cwd().createFile(io, topology_temp_path, .{ .truncate = true });
-            defer file.close(io);
-            try file.writeStreamingAll(io, topology_json);
-            try file.sync(io);
+            var topology_file = try seed_files.atomic(io, topology_path, .create);
+            defer topology_file.deinit(io);
+            try topology_file.file.writeStreamingAll(io, topology_json);
+            try topology_file.file.sync(io);
+            try topology_file.link(io);
         }
-        if (std.fs.path.isAbsolute(topology_path))
-            try std.Io.Dir.renameAbsolute(topology_temp_path, topology_path, io)
-        else
-            try std.Io.Dir.rename(std.Io.Dir.cwd(), topology_temp_path, std.Io.Dir.cwd(), topology_path, io);
         try fs_paths.syncDirPortable(io, building_root);
 
         if (std.fs.path.isAbsolute(published_root))
@@ -19044,11 +19032,7 @@ pub const DataServer = struct {
             if (!antfly.hot_standby.validation.isNormalizedPath(artifact_path)) return error.HASeedExtensionUnsafeArtifact;
             const destination_path = try std.fs.path.join(alloc, &.{ building_root, artifact_path });
             defer alloc.free(destination_path);
-            try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source_path, std.Io.Dir.cwd(), destination_path, io, .{
-                .make_path = true,
-                .replace = false,
-            });
-            try fs_paths.syncFileAndParentPortable(io, destination_path);
+            try seed_files.copy(io, source_path, destination_path);
 
             const source_after = try std.Io.Dir.cwd().statFile(io, source_path, .{ .follow_symlinks = false });
             const digest_after = try hotStandbySeedSnapshotFileSha256HexAlloc(alloc, io, source_path);

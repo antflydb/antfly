@@ -112,6 +112,18 @@ pub fn authPath(keyring: ?[]const u8) []const u8 {
     return if (keyring != null) encrypted_auth_path else plain_auth_path;
 }
 
+pub fn writeAuthFile(alloc: Allocator, io: std.Io, path: []const u8, keyring: ?[]const u8, generation: []const u8, body: []const u8) !void {
+    var file = try @import("seed_files.zig").atomic(io, path, .create);
+    defer file.deinit(io);
+    var buffer: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var writer = file.file.writer(io, &buffer);
+    try writeAuthArtifact(alloc, io, &writer.interface, keyring, generation, body);
+    try writer.end();
+    try file.file.sync(io);
+    try file.link(io);
+}
+
 /// Write directly to the capture. Never stage credential JSON on disk
 /// when a wrapping provider is configured.
 pub fn writeAuthArtifact(alloc: Allocator, io: std.Io, output: *std.Io.Writer, keyring: ?[]const u8, generation: []const u8, body: []const u8) !void {

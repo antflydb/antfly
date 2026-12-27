@@ -206,19 +206,18 @@ test "auth directory protection survives seed installation and rejects unprotect
         \\{"namespace":"usermgr_users","key_base64":"dXNlcnBhc3M6dGVzdA==","value_base64":"eA=="}]}
     ;
     const topology = @import("hot_standby/seed_topology.zig");
-    var encoded = std.Io.Writer.Allocating.init(a);
-    defer encoded.deinit();
-    try topology.writeAuthArtifact(a, io, &encoded.writer, path, "seed", body);
-    const wire = encoded.written();
+    const sealed = try std.fs.path.join(a, &.{ root, "seed.afe" });
+    defer a.free(sealed);
+    try topology.writeAuthFile(a, io, sealed, path, "seed", body);
+    try std.testing.expectError(error.PathAlreadyExists, topology.writeAuthFile(a, io, sealed, null, "seed", body));
+    const wire = try tmp.dir.readFileAlloc(io, "seed.afe", a, .limited(16384));
+    defer a.free(wire);
     try std.testing.expect(std.mem.indexOf(u8, wire, "usermgr_users") == null);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     const artifact = topology.AuthArtifact{ .path = topology.authPath(path), .size_bytes = wire.len, .sha256 = &hex };
     try std.testing.expectError(error.AuthSeedArtifactMismatch, topology.parseAuthWithKeyring(a, "seed", artifact, wire, null));
-    const sealed = try std.fs.path.join(a, &.{ root, "seed.afe" });
-    defer a.free(sealed);
-    try tmp.dir.writeFile(io, .{ .sub_path = "seed.afe", .data = wire });
     const audit = try local.common_backup_files.verifyAuthSeed(a, io, sealed, "seed", path, wire.len);
     defer a.free(audit);
     const evidence = try std.json.parseFromSlice(std.json.Value, a, audit, .{});

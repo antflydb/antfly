@@ -66,7 +66,7 @@ pub fn newState(io: std.Io) !State {
 /// protect its files. Never replace an existing identity.
 pub fn installStaged(dir: std.Io.Dir, io: std.Io, state: State) !void {
     if (state.incarnation == 0) return error.InvalidRootIdentityState;
-    const file = try dir.createFile(io, file_name, .{ .exclusive = true });
+    const file = try dir.createFile(io, file_name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     try file.writeStreamingAll(io, &encode(state));
     try file.sync(io);
