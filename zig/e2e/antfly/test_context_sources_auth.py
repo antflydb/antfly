@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 from urllib.parse import quote
 
@@ -2522,7 +2523,65 @@ def _check_embedding_role_revocation(api, embedder, reranker, path, query, marke
     fresh = restored.json()["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
-    api.delete(f"{owner}/api-keys/{token['key_id']}")
+    fresh = _withdraw_embedding_key(
+        api, embedder, reranker, path, query, "vector_reader", token, markers
+    )
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+
+
+def _withdraw_embedding_key(
+    api, embedder, reranker, path, query, reader, token, markers
+):
+    # Leave both the source and output grants intact. Withdrawing just this
+    # credential during query embedding must prevent the reranker from seeing
+    # candidates. Use distinct input on retry so a cache hit cannot hide work.
+    before = reranker.requests_received
+    pending = {**query, "semantic_search": "protected vector key probe"}
+    retry = {**query, "semantic_search": "uncached vector key retry"}
+    bearer = {"Authorization": f"Bearer {token['encoded']}"}
+    changed = Future()
+    calls = []
+
+    def withdraw_key(inputs):
+        if pending["semantic_search"] in inputs:
+            calls.append("withdrawn")
+            try:
+                response = api.request_raw(
+                    "DELETE",
+                    f"/auth/v1/users/{reader}/api-keys/{token['key_id']}",
+                    timeout=60,
+                )
+                assert response.status_code == 204, response.text
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(None)
+        elif retry["semantic_search"] in inputs:
+            calls.append("unexpected retry")
+
+    embedder.before_reply = withdraw_key
+    try:
+        for payload, statuses in ((pending, (401, 403)), (retry, (401,))):
+            blocked = requests.post(
+                api.url + path, json=payload, headers=bearer, timeout=60
+            )
+            assert changed.done(), blocked.text
+            changed.result()
+            assert blocked.status_code in statuses, blocked.text
+            for marker in ('"hits"', '"_highlights"', '"highlight"', *markers):
+                assert marker not in blocked.text
+            assert reranker.requests_received == before
+        assert calls == ["withdrawn"]
+    finally:
+        embedder.before_reply = None
+    allowed = requests.post(
+        api.url + path, auth=(reader, reader), json=pending, timeout=30
+    )
+    assert allowed.status_code == 200, allowed.text
+    fresh = allowed.json()["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    assert reranker.requests_received > before
+    return fresh
 
 
 def _check_rerank_key_revocation(api, server, path, query, reader, markers):

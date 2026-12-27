@@ -73,7 +73,7 @@ from test_context_sources import (
     _statement,
     echo_generator as echo_generator_fixture,
 )
-from test_context_sources_auth import _as, _create_user
+from test_context_sources_auth import _as, _create_user, _withdraw_embedding_key
 
 echo_generator = echo_generator_fixture
 
@@ -3511,6 +3511,7 @@ def test_standby_promotion_preserves_context_vectors(
     # carries a source-row restriction in the portable auth seed.
     credentials = "/auth/v1/users/both_tables/api-keys"
     unrestricted = api.post(credentials, {"name": "vector-reader"})
+    embedding_key = api.post(credentials, {"name": "pending-embedding"})
     restricted = api.post(
         credentials,
         {
@@ -3572,6 +3573,31 @@ def test_standby_promotion_preserves_context_vectors(
             expected_ids.append(f"af1:chunk:{encoded}:{name}:{vector['chunk_id']}")
     expected_ids.sort()
     assert _wait_until(lambda: ready(api, keys, expected_ids, query=sparse))
+    # The key was active in the seed. Its withdrawal during a query embedding
+    # must reach the standby before lossless promotion. The sibling key stays
+    # valid for the same chunk index after both providers are offline.
+    before = _primary_lsn(cluster)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    _withdraw_embedding_key(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        path,
+        {**public_rank, "indexes": ["semantic"], "aggregations": facets},
+        "both_tables",
+        embedding_key,
+        (
+            "protected",
+            "seeded",
+            "streamed",
+            '"aggregations"',
+            '"profile"',
+            *expected_ids,
+        ),
+    )
+    after = _primary_lsn(cluster)
+    assert after > before
+    _wait_for_standby_applied(cluster, after)
     providers.close()
     echo_generator.stop()
     progressive_openai_embedder.stop()
@@ -3633,7 +3659,13 @@ def test_standby_promotion_preserves_context_vectors(
         # key cannot authorize derived data or calls to a model provider.
         check_key_scope(client, keys, expected_ids)
         denied(client)
+        client.s.headers["Authorization"] = f"Bearer {embedding_key['encoded']}"
+        blocked = client.request_raw("POST", path, json=alias)
+        assert blocked.status_code == 401, blocked.text
+        assert '"hits"' not in blocked.text
+        assert all(identity not in blocked.text for identity in expected_ids)
         client.s.headers["Authorization"] = f"Bearer {unrestricted['encoded']}"
+        assert ready(client, keys, expected_ids, query=alias)
         assert ready(client, keys, expected_ids, query=sparse)
         for user in ("filtered", "owner_only"):
             _as(client, user, user)
