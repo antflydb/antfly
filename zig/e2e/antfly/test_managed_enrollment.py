@@ -55,6 +55,11 @@ from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
 from helpers import wait_until
 from helpers import write_private_fixture as _write_private_json
+from managed_rotation_retention import (
+    audit_selected_generation,
+    audit_stopped_rotation,
+    pin_stopped_rotation,
+)
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
 from test_managed_raft_upgrade import record_traffic
@@ -5242,7 +5247,7 @@ _RAFT_CIPHER_FLAGS = (
 )
 
 
-def _assert_raft_cipher_retirement(observed, audit_retirement):
+def _assert_raft_cipher_retirement(observed, result):
     wal = observed["wal_ciphers"]
     manifests = observed["manifest_ciphers"]
     runs = observed["run_ciphers"]
@@ -5263,7 +5268,6 @@ def _assert_raft_cipher_retirement(observed, audit_retirement):
             assert wrapper["value_cipher"] == "aes256-gcm"
             suites.add(wrapper["value_cipher"])
     assert suites == {"aes256-gcm"}
-    result = audit_retirement("--retiring-archive-cipher", "aes256-gcm", 1)
     assert result["status"] == "uses_retiring_archive_cipher", result
     assert result["cipher_scope_complete"] is (manifests["unverified_checkpoints"] == 0)
     assert result["matched_archive_ciphers"] == ["aes256-gcm"]
@@ -5272,17 +5276,11 @@ def _assert_raft_cipher_retirement(observed, audit_retirement):
         assert result[name] == observed[name]
 
 
-def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=False):
-    replica = artifact.parent.parent
-    retained = cluster.root / "retained-ordinary-compaction"
-    trees = ("raft-log", "managed-apply", "snapshots")
-    for tree in trees:
-        shutil.copytree(replica / tree, retained / tree)
-
+def _managed_checkpoint_scope(route):
     binding = route["range"]
     namespace = binding["namespace"]
     policy = _binary_hex(route["primary_policy"])
-    scope = hashlib.sha256(
+    return hashlib.sha256(
         b"antfly/portable-raft-snapshot-key-policy/v1"
         + bytes.fromhex(_binary_hex(binding["metadata_incarnation"]))
         + bytes.fromhex(policy)
@@ -5297,6 +5295,18 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
             int(namespace["range_id"]),
         )
     ).hexdigest()[:32]
+
+
+def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=False):
+    replica = artifact.parent.parent
+    retained = cluster.root / "retained-ordinary-compaction"
+    trees = ("raft-log", "managed-apply", "snapshots")
+    for tree in trees:
+        shutil.copytree(replica / tree, retained / tree)
+
+    binding = route["range"]
+    policy = _binary_hex(route["primary_policy"])
+    scope = _managed_checkpoint_scope(route)
     _, index, term = artifact.stem.split("-")
     member = artifact.relative_to(replica).as_posix()
     cut = {"index": int(index), "term": int(term), "donor": donor}
@@ -5421,7 +5431,10 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         assert clear["status"] == "verified_other_key"
         audited = verify(descriptor, *_RAFT_CIPHER_FLAGS)
         assert audited.returncode == 0, audited.stderr.decode(errors="replace")
-        _assert_raft_cipher_retirement(json.loads(audited.stdout), audit_retirement)
+        _assert_raft_cipher_retirement(
+            json.loads(audited.stdout),
+            audit_retirement("--retiring-archive-cipher", "aes256-gcm", 1),
+        )
     omitted = descriptor["snapshots"][:-1]
     incomplete = {**descriptor, "snapshots": omitted}
     if not omitted:
@@ -5440,7 +5453,27 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         assert damaged_audit["status"] == "unverified"
 
 
-def _audit_retained_rotation(cluster, replica, group, target, policy):
+def test_selected_generation_audit_rejects_writes_and_propagates_refusal(tmp_path):
+    primary = tmp_path / "primary.aflite"
+    primary.write_bytes(b"original")
+    (tmp_path / "primary.aflite.aflite-lock").touch()
+
+    def mutate(root):
+        (root / "primary.aflite").write_bytes(b"changed")
+        return {}
+
+    with pytest.raises(AssertionError, match="primary.aflite"):
+        audit_selected_generation(tmp_path, mutate)
+
+    rejected = Mock(side_effect=subprocess.CalledProcessError(1, ["verify"]))
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        audit_selected_generation(tmp_path, rejected)
+    rejected.assert_called_once_with(tmp_path)
+    assert "primary.aflite.aflite-lock" in error.value.__notes__[-1]
+
+
+def _audit_retained_rotation(cluster, replica, group, target, policy, route):
+    replica = replica.resolve()
     record_key = _retained_record_key
 
     selection = replica / "cohort-selection.afse"
@@ -5451,6 +5484,9 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     scope, capture_group, index, term, donor = record_key(
         capture / "cohort.manifest"
     ).split("/")
+    assert scope == _managed_checkpoint_scope(route)
+    assert policy == _binary_hex(route["primary_policy"])
+    assert cohort == _binary_hex(route["cohort_digest"])
     assert (capture_group, index, term, donor, intent["sequence"]) == (
         group_label,
         f"index-{intent['cut_index']}",
@@ -5583,11 +5619,11 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "apply_group": "disk-next",
         "primary_file": "disk-next",
         "primary_field": "fields-next",
-        "cohort_manifest": "test",
+        "cohort_manifest": "transfer",
         "snapshot": "disk-next",
-        "manifest": "test",
-        "projection": "test",
-        "primary": "test",
+        "manifest": "transfer",
+        "projection": "transfer",
+        "primary": "transfer",
     }
 
     assert (physical["files"], physical["sha256"]) == _retained_tree_pin(
@@ -5595,10 +5631,13 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         generation.rglob("*"),
         b"antfly/raft/retained-physical-generation/v1",
     )
-    physical_audit = verify(
-        *command,
-        *_RAFT_CIPHER_FLAGS,
-        descriptor=descriptor,
+    # The detached control is deliberately missing locks for corruption
+    # tests. Check the same cut on the real generation before fleet replay.
+    physical_audit = audit_selected_generation(
+        primary.parent,
+        lambda root: verify(
+            command[0], root, *command[2:], *_RAFT_CIPHER_FLAGS, descriptor=descriptor
+        ),
     )
     assert_retained_wal(physical_audit, physical, generation.rglob("*.log"))
     assert_retained_manifests(physical_audit, physical, generation.rglob("manifest-*"))
@@ -5654,7 +5693,8 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     assert old_primary["sha256"] == file_sha256(original).hex()
     file = old_primary["primary_file"]
     field = old_primary["primary_field"]
-    assert file["wrapping_key_id"] == field["wrapping_key_id"] == "test"
+    assert file["wrapping_key_id"] == "disk-before"
+    assert field["wrapping_key_id"] == "fields-before"
     assert field["value_cipher"] == "aes256-gcm"
     suites = {
         file["cipher"],
@@ -5719,9 +5759,9 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     assert {
         item["role"]: item["wrapping_key_id"] for item in ordinary_state["wrappers"]
     } == {
-        "consensus_wal": "test",
-        "apply_sentinel": "test",
-        "apply_group": "test",
+        "consensus_wal": "disk-before",
+        "apply_sentinel": "disk-before",
+        "apply_group": "disk-before",
     }
     ordinary_audit = verify(
         *ordinary_command,
@@ -5753,123 +5793,61 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
     ]
     assert_retained_runs(ordinary_audit, ordinary_runs)
 
-    inventory = cluster.root / f"rotation-key-audit-{target}.json"
-    inventory.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "copies": [
-                    dict(
-                        ref="selection",
-                        format=selected["format"],
-                        path=str(selection),
-                        sha256=selected["sha256"],
-                        group=group,
-                        enrollment=enrollment,
-                        cohort=cohort,
-                        file_id=enrolled_file,
-                    ),
-                    dict(
-                        ref="capture",
-                        format=captured["format"],
-                        path=str(capture),
-                        sha256=captured["sha256"],
-                        group=group,
-                        term=intent["cut_term"],
-                        index=intent["cut_index"],
-                        donor=target,
-                        cohort=cohort,
-                        scope=scope,
-                        sequence=1,
-                    ),
-                    dict(
-                        ref="ordinary-state",
-                        format=ordinary_state["format"],
-                        path=str(replica),
-                        sha256=ordinary_state["sha256"],
-                        descriptor=ordinary_descriptor,
-                    ),
-                    primary_copy,
-                    dict(
-                        ref="physical",
-                        format=physical["format"],
-                        path=str(generation),
-                        sha256=physical["sha256"],
-                        descriptor=descriptor,
-                    ),
-                ],
-            }
-        )
-    )
-    scripts = Path(__file__).resolve().parents[3] / "scripts"
-
-    def audit_retirement(path, option, value, exit_code):
-        audit = subprocess.run(
-            [
-                sys.executable,
-                scripts / "verify_retained_backup_keys.py",
-                path,
-                "--antfly",
-                cluster.binary,
-                "--require-key-descriptors",
-                "--directory-keyring",
-                directory_keys,
-                "--snapshot-transfer-keyring",
-                transfer_keys,
-                "--field-keyring",
-                field_keys,
-                option,
-                value,
-            ],
-            capture_output=True,
-            timeout=45,
-        )
-        assert audit.returncode == exit_code, (audit.stdout, audit.stderr)
-        return json.loads(audit.stdout)["copies"]
-
-    # Isolate each directory so incomplete coverage cannot mask the other
-    # directory's exit status.
-    copies = {
-        item["ref"]: item for item in json.loads(inventory.read_bytes())["copies"]
-    }
-    for ref, observed in (
-        ("ordinary-state", ordinary_audit),
-        ("physical", physical_audit),
-    ):
-        directory = cluster.root / f"rotation-{ref}-audit-{target}.json"
-        directory.write_text(json.dumps({"version": 1, "copies": [copies[ref]]}))
-
-        def audit_directory(option, value, code, path=directory):
-            (result,) = audit_retirement(path, option, value, code)
-            return result
-
-        _assert_raft_cipher_retirement(observed, audit_directory)
-
-    standalone = cluster.root / f"rotation-primary-audit-{target}.json"
-    standalone.write_text(json.dumps({"version": 1, "copies": [primary_copy]}))
-    (result,) = audit_retirement(
-        standalone, "--retiring-archive-cipher", "aes256-gcm", 1
-    )
-    assert result["wrappers"] == primary_wrappers
-    assert result["matched_archive_ciphers"] == ["aes256-gcm"]
-    assert result["status"] == "uses_retiring_archive_cipher"
-
-    selector_result, capture_result, state_result, ordinary_result, physical_result = (
-        audit_retirement(inventory, "--retiring-key", "test", 1)
-    )
-    assert state_result["status"] == "requires_key"
-    assert state_result["wrappers"] == ordinary_state["wrappers"]
-    assert ordinary_result["status"] == "requires_key"
-    assert ordinary_result["wrappers"] == primary_wrappers
-    assert physical_result["status"] == "requires_key", physical_result
-    assert physical_result["wrappers"] == physical["wrappers"]
-    assert selector_result["status"] == "verified_other_key"
-    assert capture_result["status"] == "requires_key"
+    # Detached copies above exercise corruption. Retirement must cover the
+    # actual stopped selector, both generations and every logged directory.
+    copies = [
+        dict(
+            ref="selection",
+            format=selected["format"],
+            path=str(selection),
+            sha256=selected["sha256"],
+            group=group,
+            enrollment=enrollment,
+            cohort=cohort,
+            file_id=enrolled_file,
+        ),
+        dict(
+            ref="capture",
+            format=captured["format"],
+            path=str(capture),
+            sha256=captured["sha256"],
+            group=group,
+            term=intent["cut_term"],
+            index=intent["cut_index"],
+            donor=target,
+            cohort=cohort,
+            scope=scope,
+            sequence=1,
+        ),
+        dict(
+            ref="ordinary-state",
+            format=ordinary_state["format"],
+            path=str(replica),
+            sha256=ordinary_state["sha256"],
+            descriptor=ordinary_descriptor,
+        ),
+        primary_copy,
+        dict(
+            ref="physical",
+            format=physical["format"],
+            path=str(primary.parent),
+            sha256=physical["sha256"],
+            descriptor=descriptor,
+        ),
+    ]
+    pin_stopped_rotation(route, copies, ordinary_state, physical)
+    audit = audit_stopped_rotation(cluster, policy, {target: copies})
+    _assert_raft_cipher_retirement(ordinary_audit, audit[f"{target}/ordinary-state"])
+    _assert_raft_cipher_retirement(physical_audit, audit[f"{target}/physical"])
+    archived = audit[f"{target}/ordinary-primary"]
+    assert archived["status"] == "uses_retiring_archive_cipher"
+    assert archived["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert archived["wrappers"] == primary_wrappers
     assert [
         (wrapper["role"], wrapper["wrapping_key_id"])
-        for wrapper in capture_result["wrappers"]
-    ] == [("manifest", "test"), ("projection", "test"), ("primary", "test")]
-    return intent["cut_term"]
+        for wrapper in audit[f"{target}/capture"]["wrappers"]
+    ] == [("manifest", "transfer"), ("projection", "transfer"), ("primary", "transfer")]
+    return intent["cut_term"], copies
 
 
 def test_initial_child_pq_floor_survives_metadata_quorum_restart(
@@ -5997,16 +5975,24 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
     assert orphan.status_code == 409, orphan.text
 
 
-def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
+def test_live_replica_rotation_waits_for_quorum(
+    managed_enrollment_cluster, record_property
+):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
     policy = secrets.token_hex(16)
     enrollment = secrets.token_hex(16)
     _write_keyring(
-        cluster.primary_keyrings / f"{policy}.json", staged_ids=("disk-next",)
+        cluster.primary_keyrings / f"{policy}.json",
+        "disk-before",
+        staged_ids=("disk-next",),
     )
-    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json")
-    _write_keyring(cluster.root / "managed-fields.json", staged_ids=("fields-next",))
+    _write_keyring(cluster.snapshot_keyrings / f"{policy}.json", "transfer")
+    _write_keyring(
+        cluster.root / "managed-fields.json",
+        "fields-before",
+        staged_ids=("fields-next",),
+    )
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     name = "rotating_visits"
     roles = ("rotation_reader", "rotation_writer", "rotation_decrypt")
@@ -6231,6 +6217,7 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     assert cluster.rotation_ready_voters() == {leader, other}
 
     cut_terms = {}
+    inventories = {}
 
     def reopen_successor(voter, previous):
         replica = replica_path(voter)
@@ -6242,8 +6229,8 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
         process = cluster.data_procs[voter - 4]
         process.kill()
         process.wait(timeout=10)
-        cut_terms[voter] = _audit_retained_rotation(
-            cluster, replica, group, voter, policy
+        cut_terms[voter], inventories[voter] = _audit_retained_rotation(
+            cluster, replica, group, voter, policy, route
         )
         traffic = cluster.rotation_gate_traffic[voter]
         before_restart = len(traffic)
@@ -6412,7 +6399,22 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
             membership, auth=admin, params={"role": roles[2]}, timeout=10
         ).raise_for_status()
     check_access(False)
-    cluster.cold_restart_data_voters()
+
+    def audit_recovered_roster():
+        # Re-pin only the selected state after its committed suffix. All old
+        # roots, captures, selectors and directory envelopes must still match
+        # their original receipts. The active copies use successor-only rings.
+        for copies in inventories.values():
+            (selected,) = (item for item in copies if item["ref"] == "physical")
+            path = Path(selected["path"])
+            _, digest = _retained_tree_pin(
+                path, path.rglob("*"), b"antfly/raft/retained-physical-generation/v1"
+            )
+            assert selected["sha256"] != digest
+            selected["sha256"] = digest
+        audit_stopped_rotation(cluster, policy, inventories, recovered=True)
+
+    cluster.cold_restart_data_voters(before_start=audit_recovered_roster)
     cluster.checkpoint_data_leader(group)
     check_access(False)
     for membership in memberships:
@@ -6420,6 +6422,25 @@ def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
             membership, auth=admin, json={"role": roles[2]}, timeout=10
         ).raise_for_status()
     check_access(True)
+
+    # Report the audited cuts in rotation order only after the successor-only
+    # roster has reopened and rechecked access. Never export key IDs or paths.
+    for voter in voters:
+        (capture,) = (item for item in inventories[voter] if item["ref"] == "capture")
+        assert capture["donor"] == voter
+        record_property(
+            "local_managed_rotation",
+            json.dumps(
+                [
+                    capture["group"],
+                    voter,
+                    capture["term"],
+                    capture["index"],
+                    prefix,
+                    applied[voter],
+                ]
+            ),
+        )
 
 
 @pytest.mark.parametrize(
