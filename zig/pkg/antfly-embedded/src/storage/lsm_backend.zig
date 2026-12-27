@@ -379,6 +379,9 @@ pub const Options = struct {
     // flushing. The deadline is renewed by each mutation, so sustained write
     // throughput still uses the normal size threshold.
     mutable_idle_flush_after_ns: u64 = 0,
+    // Cap the idle interval between sealed epochs. Zero inherits the
+    // mutable interval. Both queues share the size floor and maximum age.
+    immutable_idle_flush_cap_ns: u64 = 0,
     // Avoid turning low-rate writes into one tiny L0 run per idle interval.
     // Zero makes every non-empty mutable table eligible for the idle deadline.
     mutable_idle_flush_min_bytes: u64 = 0,
@@ -2148,6 +2151,9 @@ pub const Backend = struct {
     }
 
     pub const Status = struct {
+        // Start of the owner observation. A cache refresh can reuse this
+        // status without sampling any backend again.
+        sample_started_ns: u64 = 0,
         maintenance: MaintenanceStats = .{},
         write: WriteStats = .{},
         maintenance_score: u64 = 0,
@@ -3225,30 +3231,26 @@ pub const Backend = struct {
         self.scheduleMaintenanceJobIfNeededLocked();
     }
 
+    // Only new epochs extend the idle interval of a sealed window.
+    fn nextIdleDeadline(self: *Backend, bytes: u64, interval: u64, max_deadline: *u64) u64 {
+        const now = self.nowNs();
+        const max_age = self.options.mutable_idle_flush_max_age_ns;
+        if (max_deadline.* == 0 and max_age != 0) max_deadline.* = now +| max_age;
+        if (bytes < self.options.mutable_idle_flush_min_bytes) return max_deadline.*;
+        const idle = now +| interval;
+        return if (max_deadline.* == 0) idle else @min(idle, max_deadline.*);
+    }
+
     pub fn noteWriteMutationLocked(self: *Backend) void {
         if (self.options.mutable_idle_flush_after_ns > 0 and
             self.mutable.entryCount() > 0 and
             !self.options.backend.read_only)
         {
-            const now_ns = self.nowNs();
-            if (self.mutable_idle_flush_max_deadline_ns == 0 and
-                self.options.mutable_idle_flush_max_age_ns > 0)
-            {
-                self.mutable_idle_flush_max_deadline_ns = now_ns +| self.options.mutable_idle_flush_max_age_ns;
-            }
-
-            const idle_eligible = self.options.mutable_idle_flush_min_bytes == 0 or
-                self.mutable.estimatedLogicalBytes() >= self.options.mutable_idle_flush_min_bytes;
-            const idle_deadline = if (idle_eligible)
-                now_ns +| self.options.mutable_idle_flush_after_ns
-            else
-                std.math.maxInt(u64);
-            self.mutable_idle_flush_deadline_ns = if (self.mutable_idle_flush_max_deadline_ns > 0)
-                @min(idle_deadline, self.mutable_idle_flush_max_deadline_ns)
-            else if (idle_eligible)
-                idle_deadline
-            else
-                0;
+            self.mutable_idle_flush_deadline_ns = self.nextIdleDeadline(
+                self.mutable.estimatedLogicalBytes(),
+                self.options.mutable_idle_flush_after_ns,
+                &self.mutable_idle_flush_max_deadline_ns,
+            );
         } else {
             self.mutable_idle_flush_deadline_ns = 0;
             self.mutable_idle_flush_max_deadline_ns = 0;
@@ -3256,37 +3258,30 @@ pub const Backend = struct {
         self.notePotentialMaintenanceDebtLocked();
     }
 
-    /// Apply the mutable-table idle policy to the complete, WAL-backed epochs
-    /// retained for a windowed flush. Full windows publish immediately; a
-    /// partial final window remains query-visible in memory until write
-    /// quiescence, while the maximum-age deadline prevents a quiet table from
-    /// retaining that memory and WAL indefinitely.
     fn noteImmutableWriteMutationLocked(self: *Backend) void {
-        if (self.options.mutable_idle_flush_after_ns > 0 and
-            self.activeImmutableMemtableCount() > 0 and
-            !self.options.backend.read_only)
+        const interval = self.options.mutable_idle_flush_after_ns;
+        if (interval == 0 or self.options.backend.read_only or self.activeImmutableMemtableCount() == 0) {
+            self.immutable_idle_flush_deadline_ns = 0;
+            self.immutable_idle_flush_max_deadline_ns = 0;
+            return;
+        }
+        const cap = self.options.immutable_idle_flush_cap_ns;
+        const previous = self.immutable_idle_flush_deadline_ns;
+        self.immutable_idle_flush_deadline_ns = self.nextIdleDeadline(
+            self.activeImmutableMemtableBytes(),
+            if (cap == 0) interval else @min(interval, cap),
+            &self.immutable_idle_flush_max_deadline_ns,
+        );
+        // Detached owners have no sleeping worker. Reuse the existing
+        // retry probe until the last sealed window drains. WAL replay
+        // drains its windows inline while open still owns a movable
+        // backend. No callback may retain that temporary address.
+        if (!self.recovery_replaying_wal and previous == 0 and self.immutable_idle_flush_deadline_ns != 0 and self.options.maintenance_waker == null and
+            self.background_executor.canRunDetached() and !self.closing.load(.acquire))
         {
-            const now_ns = self.nowNs();
-            if (self.immutable_idle_flush_max_deadline_ns == 0 and
-                self.options.mutable_idle_flush_max_age_ns > 0)
-            {
-                self.immutable_idle_flush_max_deadline_ns = now_ns +| self.options.mutable_idle_flush_max_age_ns;
-            }
-
-            const idle_eligible = self.options.mutable_idle_flush_min_bytes == 0 or
-                self.activeImmutableMemtableBytes() >= self.options.mutable_idle_flush_min_bytes;
-            const idle_deadline = if (idle_eligible)
-                now_ns +| self.options.mutable_idle_flush_after_ns
-            else
-                std.math.maxInt(u64);
-            self.immutable_idle_flush_deadline_ns = if (self.immutable_idle_flush_max_deadline_ns > 0)
-                @min(idle_deadline, self.immutable_idle_flush_max_deadline_ns)
-            else if (idle_eligible)
-                idle_deadline
-            else
-                0;
-        } else {
-            self.clearImmutableIdleFlushDeadlineIfEmptyLocked();
+            const executor = self.background_executor;
+            const runtime = executor.probe_runtime orelse return;
+            runtime.armOwnerMaintenanceProbe(executor.owner_id, .{ .ptr = self, .run = retryTurnSubmission }) catch return;
         }
     }
 
@@ -3453,10 +3448,15 @@ pub const Backend = struct {
             score +|= (l0_bytes - self.options.l0_soft_limit_bytes) / (16 * 1024);
         }
 
-        const immutable_memtables = self.activeImmutableMemtableCount();
-        score +|= @as(u64, @intCast(immutable_memtables)) * 5_000;
-        for (self.activeImmutableMemtables()) |state| {
-            score +|= estimateStateBytes(state) / (16 * 1024);
+        // Retained bytes still count toward resource pressure. Avoid
+        // awarding the highest score to a window that cannot publish.
+        // Independent compaction and reclamation still score.
+        if (self.immutableTurnAdmissible() and self.reliefRetryDelay() == 0 and
+            (self.immutablePressureFlushDue() or (!self.bulkIngestActive() and
+                (self.immutableWindowFull() or self.shouldFlushImmutableForIdleLocked()))))
+        {
+            score +|= @as(u64, @intCast(self.activeImmutableMemtableCount())) * 5_000;
+            score +|= self.activeImmutableMemtableBytes() / (16 * 1024);
         }
 
         score +|= level_overflow_runs * 500;
@@ -5180,21 +5180,29 @@ pub const Backend = struct {
         return try self.enforceInMemoryWriteAdmission(estimateStateBytes(incoming));
     }
 
+    fn immutableWindowFull(self: *const Backend) bool {
+        const count = self.activeImmutableMemtableCount();
+        return count != 0 and (self.root_dir == null or self.storage == null or
+            count >= self.options.immutable_flush_window_max_memtables or
+            self.active_immutable_logical_bytes >= self.options.immutable_flush_window_bytes);
+    }
+
+    fn immutableTurnAdmissible(self: *const Backend) bool {
+        if (self.options.backend.read_only or self.closing.load(.acquire) or
+            self.immutable_flush_build_in_flight or self.activeImmutableMemtableCount() == 0) return false;
+        // The first epoch must fit a fresh turn. An expired timer cannot
+        // make an undersized strict I/O budget runnable.
+        const budget = self.options.background_io_budget_bytes;
+        return budget == 0 or self.options.background_io_allow_oversized_single_job or
+            estimatedFlushIoBytes(self.activeImmutableMemtables()[0]) <= budget;
+    }
+
     // A Raft apply can hold the progress lock for unrelated groups.
     // Under soft pressure let the existing worker publish durable windows
     // instead of building an SST synchronously under that lock. A bounded
     // queue, hard admission and foreground-only stores keep their backstops.
     fn immutablePressureFlushDue(self: *const Backend) bool {
-        // A partial publication window is durable in the WAL. Its resident
-        // cost can exceed the shared budget before the logical size target
-        // is reached. Advertise exactly the work the worker can execute.
-        if (self.options.backend.read_only or self.closing.load(.acquire) or
-            self.immutable_flush_build_in_flight or self.activeImmutableMemtableCount() == 0) return false;
-        // A strict per-turn limit cannot be relieved by an immediate
-        // re-poll. Preserve the debt until capacity changes.
-        const budget = self.options.background_io_budget_bytes;
-        if (budget != 0 and !self.options.background_io_allow_oversized_single_job and
-            estimatedFlushIoBytes(self.activeImmutableMemtables()[0]) > budget) return false;
+        if (!self.immutableTurnAdmissible()) return false;
         if (self.immutable_flush_debt != 0) return true;
         if (!self.shouldDeferCommitFlush() or
             (self.options.maintenance_waker == null and !self.background_executor.canRunDetached())) return false;
@@ -5868,7 +5876,7 @@ pub const Backend = struct {
         // next append, local pressure, idle deadline, explicit finish, or close
         // will publish it. This is the batching boundary that lets adjacent
         // sorted commits share one run build and manifest generation.
-        if (self.immutableFlushWindowCount(false) == 0 and !self.immutablePressureFlushDue()) return;
+        if (!self.immutableWindowFull() and !self.immutablePressureFlushDue()) return;
         if (self.options.maintenance_waker != null) {
             self.notePotentialMaintenanceDebtLocked();
             return;
@@ -5896,8 +5904,11 @@ pub const Backend = struct {
         }
         // Backoff must not suppress an independent refused flush.
         const pending = self.relief_retry_at_ns != 0;
-        const ready = pending and self.reliefRetryDelay() == 0 and !self.maintenance_job_in_flight and !self.manifestReliefBusy();
-        if (!pending) runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
+        const timed = self.immutable_idle_flush_deadline_ns != 0 and self.options.maintenance_waker == null;
+        const ready = !self.maintenance_job_in_flight and !self.manifestReliefBusy() and
+            ((pending and self.reliefRetryDelay() == 0) or
+                (timed and !self.immutable_flush_job_in_flight and !self.retry_flush_submit and self.shouldFlushImmutableForIdleLocked()));
+        if (!pending and !timed) runtime.disarmOwnerMaintenanceProbe(executor.owner_id);
         if (self.retry_flush_submit) self.submitTurnLocked(.flush);
         if (self.retry_maintenance_submit or ready) self.submitTurnLocked(.maintenance);
     }
@@ -10267,7 +10278,9 @@ pub const Backend = struct {
     }
 
     pub fn nextMaintenanceWakeDelayNsBestEffort(self: *Backend) ?u64 {
-        if (!self.mu.tryLock()) return null;
+        // Null parks the owner indefinitely. A contended final poll cannot
+        // establish that there is no pending deadline.
+        if (!self.mu.tryLock()) return maintenance_admission_retry_ns;
         defer self.mu.unlock();
         return self.nextMaintenanceWakeDelayNsLocked();
     }
@@ -10399,7 +10412,7 @@ pub const Backend = struct {
     fn nextImmutableIdleFlushDelayNsLocked(self: *Backend) ?u64 {
         if (self.options.mutable_idle_flush_after_ns == 0 or
             self.immutable_idle_flush_deadline_ns == 0 or
-            self.activeImmutableMemtableCount() == 0 or
+            !self.immutableTurnAdmissible() or
             self.root_dir == null or
             self.storage == null or
             self.options.backend.read_only or
@@ -12945,6 +12958,110 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(u64, 0), backend.immutable_idle_flush_deadline_ns);
             try std.testing.expectEqualStrings("value", try backend.getMergedWithMutable(&backend.mutable, .{}, "key"));
+        }
+
+        test "lsm backend sealed idle window leaves new mutable and older deadline independent" {
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+            var backend = try Backend.open(std.testing.allocator, "/sealed-window", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .immutable_flush_window_bytes = std.math.maxInt(u64),
+                .immutable_flush_window_max_memtables = 8,
+                .mutable_idle_flush_after_ns = 10_000,
+                .immutable_idle_flush_cap_ns = 5_000,
+                .mutable_idle_flush_max_age_ns = 7_500,
+            });
+            defer backend.close();
+            var first = try backend.beginWrite();
+            try first.put(.{}, "sealed", "old");
+            try first.commit();
+            const deadline = backend.immutable_idle_flush_deadline_ns;
+            const max_age = backend.immutable_idle_flush_max_deadline_ns;
+            try std.testing.expectEqual(deadline + 2_500, max_age);
+            try std.testing.expect(backend.maintenanceScore() < 5_000);
+            storage.tick = deadline - 500;
+            var second = try backend.beginWrite();
+            try second.put(.{}, "sealed", "new");
+            try second.commit();
+            try std.testing.expectEqual(max_age, backend.immutable_idle_flush_deadline_ns);
+            backend.options.flush_threshold = 1024;
+            var tail = try backend.beginWrite();
+            try tail.put(.{}, "mutable", "visible");
+            try tail.commit();
+            const tail_deadline = backend.mutable_idle_flush_deadline_ns;
+            try std.testing.expect(tail_deadline > max_age);
+            try std.testing.expectEqual(max_age, backend.immutable_idle_flush_deadline_ns);
+            try std.testing.expect(backend.mu.tryLock());
+            const retry = backend.nextMaintenanceWakeDelayNsBestEffort();
+            backend.mu.unlock();
+            try std.testing.expectEqual(@as(?u64, Backend.maintenance_admission_retry_ns), retry);
+
+            storage.tick = max_age;
+            backend.options.background_io_budget_bytes = 1;
+            backend.options.background_io_allow_oversized_single_job = false;
+            try std.testing.expectEqual(@as(?u64, null), backend.nextImmutableIdleFlushDelayNsLocked());
+            try std.testing.expect(backend.maintenanceScore() < 5_000);
+            backend.options.background_io_budget_bytes = 0;
+            try std.testing.expectEqual(@as(?u64, 0), backend.nextMaintenanceWakeDelayNsBestEffort());
+            try std.testing.expect(backend.maintenanceScore() >= 10_000);
+            try std.testing.expect(try backend.runMaintenanceStep());
+            try std.testing.expectEqual(2, backend.snapshotWriteStats().immutable_flush_input_memtables);
+            try std.testing.expectEqual(0, backend.immutable_idle_flush_deadline_ns);
+            try std.testing.expectEqual(tail_deadline, backend.mutable_idle_flush_deadline_ns);
+            try std.testing.expectEqual(1, backend.mutable.entryCount());
+            try std.testing.expectEqualStrings("new", try backend.getMergedWithMutable(&backend.mutable, .{}, "sealed"));
+            try std.testing.expectEqualStrings("visible", try backend.getMergedWithMutable(&backend.mutable, .{}, "mutable"));
+        }
+
+        test "lsm backend sealed idle window drains after detached submission refusal without another write" {
+            const a = std.testing.allocator;
+            var handle = try background_runtime_mod.BackendRuntimeHandle.init(a, .{ .backend = .manual });
+            defer handle.deinit();
+            const runtime = handle.ptr();
+            const owner = try runtime.allocOwnerId();
+            defer runtime.durable_jobs.closeOwner(owner);
+            var lane = WindowFlushLane{};
+            var executor = BackgroundExecutor.initLane(lane.lane(), owner);
+            executor.probe_runtime = runtime;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/detached-window", .{
+                .storage = storage.storage(),
+                .background_executor = &executor,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .immutable_flush_window_bytes = std.math.maxInt(u64),
+                .immutable_flush_window_max_memtables = 8,
+                .mutable_idle_flush_after_ns = 10_000,
+                .immutable_idle_flush_cap_ns = 5_000,
+                .mutable_idle_flush_min_bytes = 1024 * 1024,
+                .mutable_idle_flush_max_age_ns = 100_000,
+            });
+            defer backend.close();
+            var txn = try backend.beginWrite();
+            try txn.put(.{}, "key", "value");
+            try txn.commit();
+            try std.testing.expectEqual(1, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(backend.immutable_idle_flush_max_deadline_ns, backend.immutable_idle_flush_deadline_ns);
+            storage.tick += 15_000;
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(lane.submitted_job == null);
+            storage.tick = backend.immutable_idle_flush_deadline_ns;
+            lane.refusals = 1;
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(lane.submitted_job == null);
+            try std.testing.expectEqual(1, try runtime.durable_jobs.poll(1));
+            const job = lane.submitted_job orelse return error.MissingMaintenance;
+            lane.submitted_job = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
+            try std.testing.expectEqual(0, backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(1, backend.snapshotWriteStats().immutable_flushes);
+            _ = try runtime.durable_jobs.poll(1);
+            try std.testing.expectEqual(0, try runtime.durable_jobs.poll(1));
+            try std.testing.expect(!lane.overflow);
         }
 
         test "lsm backend size maintenance preserves a partial immutable window" {
@@ -26757,14 +26874,28 @@ fn implementationTests() type {
 
             var manager = resource_manager_mod.ResourceManager.init(.{});
             {
+                var handle = try background_runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .manual });
+                defer handle.deinit();
+                const background = handle.ptr();
+                const owner = try background.allocOwnerId();
+                defer background.durable_jobs.closeOwner(owner);
+                var lane = WindowFlushLane{};
+                var executor = BackgroundExecutor.initLane(lane.lane(), owner);
+                executor.probe_runtime = background;
                 var reopened = try Backend.open(std.testing.allocator, root_dir, .{
                     .flush_threshold = 2,
                     .recovery_replay_flush_threshold = 2,
+                    .mutable_idle_flush_after_ns = 1000,
+                    .background_executor = &executor,
                     .storage = memory_storage.storage(),
                     .resource_manager = &manager,
                 });
                 defer reopened.close();
 
+                // An inline recovery flush must not enqueue a callback
+                // pointing at the backend's pre-return address.
+                try std.testing.expectEqual(0, try background.durable_jobs.poll(1));
+                try std.testing.expect(lane.submitted_job == null);
                 const recovery_stats = manager.sliceStats(.lsm_recovery_working_set);
                 try std.testing.expectEqual(@as(u64, 0), recovery_stats.used_bytes);
                 try std.testing.expect(recovery_stats.peak_bytes >= wal_mod.default_replay_scratch_retained_cap_bytes);
