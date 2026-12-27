@@ -76,8 +76,8 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(self.manifest.exists())
 
     def test_previous_profiles_do_not_pin_new_outputs(self):
-        old_index = self.cache / "antfly-outputs-v3.json"
-        old_journal = self.cache / f"antfly-observed-{OTHER}.json"
+        old_index = self.cache / "antfly-outputs-v4.json"
+        old_journal = self.cache / f"antfly-observed-v4-{OTHER}.json"
         old_index.write_text("legacy index")
         old_journal.write_text("legacy journal")
         with mock.patch.object(gc, "idle", return_value=True):
@@ -424,14 +424,18 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{.name = "probe", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"), .target = b.graph.host,
     })});
+    exe.root_module.omit_frame_pointer = b.option(bool, "omit", "omit frame pointer") orelse false;
+    exe.link_function_sections = b.option(bool, "sections", "function sections") orelse false;
     b.installArtifact(exe);
 }
 """)
             source = root / "main.zig"
 
+            flags = []
+
             def build():
                 return subprocess.call(
-                    [zig, "build", "-Drecord-compiler-outputs"], cwd=root
+                    [zig, "build", "-Drecord-compiler-outputs", *flags], cwd=root
                 )
 
             def binary():
@@ -463,6 +467,19 @@ pub fn build(b: *std.Build) void {
                     ),
                     b"ok",
                 )
+
+                # No generated module here. Both codegen and linker settings
+                # still need separate profiles, including on a switch back.
+                cached = {second: stat.st_mtime_ns}
+                for flags, count in [(["-Domit"], 2), (["-Dsections"], 3), ([], 3)]:
+                    self.assertEqual(gc.run(zig, build, cache=root / ".zig-cache"), 0)
+                    outputs = {
+                        p: p.stat().st_mtime_ns
+                        for p in (root / ".zig-cache/o").glob("*/probe")
+                    }
+                    self.assertEqual(len(outputs), count)
+                    self.assertLessEqual(cached.items(), outputs.items())
+                    cached = outputs
 
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX locking")
     def test_generated_option_variants_survive_switching(self):
@@ -562,6 +579,9 @@ pub fn build(b: *std.Build) void {
     })});
     exe.root_module.linkLibrary(lib);
     b.installArtifact(exe);
+    const filter = b.option([]const u8, "test-filter", "unrelated test only");
+    const tests = b.addTest(.{ .root_module = exe.root_module, .filters = if (filter) |f| &.{f} else &.{} });
+    b.step("unit", "unit tests").dependOn(&tests.step);
 }
 """)
             (root / "lib.zig").write_text(
@@ -589,8 +609,8 @@ pub fn build(b: *std.Build) void {
                 (1, []),
                 (1, ["-Dprofile"]),
                 (1, ["-j2"]),
-                (2, []),
-                (3, []),
+                (2, ["-Dtest-filter=beta"]),
+                (3, ["-Dtest-filter=gamma"]),
                 (3, ["-Dprofile=true"]),
             ]:
                 source = f"pub const revision = {revision};".encode()

@@ -21,46 +21,67 @@ const Compile = std.Build.Step.Compile;
 
 const Profile = [32]u8;
 const Profiles = std.AutoHashMap(*Compile, ?Profile);
+const Hash = std.Build.Cache.HashHelper;
 
-/// The root configurator receives -D flags, scalars and repeated values.
-/// Generated source can also contain revision-specific data (e.g. grepaf's
-/// parser digest). Keep that data in Zig's cache key only.
-fn configuration(b: *std.Build) ?Profile {
-    const keys = b.allocator.dupe([]const u8, b.user_input_options.keys()) catch @panic("OOM");
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn less(_: void, a: []const u8, c: []const u8) bool {
-            return std.mem.lessThan(u8, a, c);
-        }
-    }.less);
-    var hash: std.Build.Cache.HashHelper = .{};
-    for (keys) |key| {
-        if (std.mem.eql(u8, key, "record-compiler-outputs") or std.mem.eql(u8, key, "memory-overrides")) continue;
-        hash.addBytes(key);
-        switch (b.user_input_options.get(key).?) {
-            .flag => hash.addListOfBytes(&.{"true"}),
-            .scalar => |value| hash.addListOfBytes(&.{value}),
-            .list => |values| hash.addListOfBytes(values.items),
-            .map, .lazy_path, .lazy_path_list => return null,
+/// Step.Options serializes configuration and source fingerprints together.
+/// The values of top-level *_digest byte arrays vary on edits. Retain their
+/// declarations and hash the remaining options, including adjacent flags.
+/// Zig 0.17 emits each array on separate lines, ending with a bare "};".
+fn addOptions(hash: *Hash, options: *std.Build.Step.Options) bool {
+    var lines = std.mem.splitScalar(u8, options.contents.items, '\n');
+    while (lines.next()) |line| {
+        hash.addBytes(line);
+        if (std.mem.startsWith(u8, line, "pub const ") and
+            std.mem.endsWith(u8, line, "_digest: [32]u8 = [32]u8 {"))
+        {
+            while (lines.next()) |item| {
+                if (std.mem.eql(u8, item, "};")) break;
+            } else return false;
         }
     }
-    return hash.final();
+    return true;
 }
 
-fn identity(b: *std.Build, artifact: *Compile, config: Profile, memo: *Profiles) ?Profile {
-    // Shared dependencies are common. A null entry marks a cycle or an
-    // unidentifiable dependency, in which case leave the target alone.
-    const slot = memo.getOrPut(artifact) catch @panic("OOM");
-    if (slot.found_existing) return slot.value_ptr.*;
-    slot.value_ptr.* = null;
+fn settings(hash: *Hash, object: anytype, comptime fields: anytype) void {
+    inline for (fields) |field| {
+        const value = @field(object, field);
+        if (@typeInfo(@TypeOf(value)) == .optional) {
+            hash.addOptional(value);
+        } else {
+            hash.add(value);
+        }
+    }
+}
 
-    // Scheduler flags and the choice of top-level gate are not target inputs.
-    var hash: std.Build.Cache.HashHelper = .{};
+/// Only settings on this compiler and its reachable modules participate.
+/// In particular, filters belong to the test that consumes them.
+fn compilerProfile(hash: *Hash, artifact: *Compile) void {
     hash.addBytes(artifact.out_filename);
-    hash.add(artifact.kind);
-    hash.addOptional(artifact.linkage);
-    hash.addOptional(artifact.use_llvm);
-    hash.addOptional(artifact.use_lld);
     hash.addListOfBytes(artifact.filters);
+    settings(hash, artifact, .{
+        "kind",                    "linkage",                      "version",
+        "use_llvm",                "use_lld",                      "use_new_linker",
+        "formatted_panics",        "compress_debug_sections",      "bundle_compiler_rt",
+        "bundle_ubsan_rt",         "rdynamic",                     "pie",
+        "lto",                     "link_eh_frame_hdr",            "link_emit_relocs",
+        "link_function_sections",  "link_data_sections",           "link_gc_sections",
+        "linker_dynamicbase",      "linker_allow_shlib_undefined", "linker_allow_undefined_version",
+        "linker_enable_new_dtags", "link_z_notext",                "link_z_relro",
+        "link_z_lazy",             "link_z_defs",                  "link_z_common_page_size",
+        "link_z_max_page_size",    "each_lib_rpath",               "stack_size",
+        "image_base",              "build_id",                     "pagezero_size",
+        "headerpad_size",          "headerpad_max_install_names",  "dead_strip_dylibs",
+        "force_load_objc",         "discard_local_symbols",        "dll_export_fns",
+        "subsystem",               "mingw_unicode_entry_point",    "import_memory",
+        "export_memory",           "import_symbols",               "import_table",
+        "export_table",            "growable_table",               "initial_memory",
+        "max_memory",              "shared_memory",                "global_base",
+        "wasi_exec_model",         "allow_so_scripts",             "sanitize_coverage_trace_pc_guard",
+        "incremental",
+    });
+    hash.addOptionalBytes(artifact.install_name);
+    hash.add(std.meta.activeTag(artifact.entry));
+    if (artifact.entry == .symbol_name) hash.addBytes(artifact.entry.symbol_name);
     const target = artifact.rootModuleTarget();
     hash.add(target.cpu.arch);
     hash.addBytes(target.cpu.model.name);
@@ -69,32 +90,65 @@ fn identity(b: *std.Build, artifact: *Compile, config: Profile, memo: *Profiles)
     hash.add(target.os.versionRange());
     hash.add(target.abi);
     hash.add(target.ofmt);
-    const root = artifact.root_module;
-    hash.addOptional(root.optimize);
-    hash.addOptional(root.strip);
-    hash.addOptional(root.pic);
-    hash.addOptional(root.single_threaded);
-    hash.addOptional(root.link_libc);
-    hash.addOptional(root.link_libcpp);
-    hash.addOptional(root.sanitize_thread);
-    hash.addOptional(root.error_tracing);
-    var generated = false;
-    for (root.getGraph().modules) |module| {
-        const source = module.root_source_file orelse continue;
-        if (paths.authored(b, source)) |path| {
-            hash.addBytes(path);
-        } else if (paths.producer(b, source)) |producer| {
-            generated = true;
-            hash.add(producer.tag);
-            hash.addBytes(producer.name);
-            hash.add(source.generated.up);
-            hash.addBytes(source.generated.sub_path);
-        } else return null;
+}
+
+fn moduleProfile(b: *std.Build, hash: *Hash, module: *std.Build.Module) bool {
+    settings(hash, module, .{
+        "optimize",      "dwarf_format",             "strip",
+        "unwind_tables", "single_threaded",          "stack_protector",
+        "stack_check",   "sanitize_c",               "sanitize_thread",
+        "fuzz",          "code_model",               "valgrind",
+        "pic",           "red_zone",                 "omit_frame_pointer",
+        "error_tracing", "link_libc",                "link_libcpp",
+        "no_builtin",    "patchable_function_entry",
+    });
+    hash.addListOfBytes(module.c_macros.items);
+    hash.addListOfBytes(module.export_symbol_names);
+    for (module.link_objects.items) |link| {
+        if (link == .system_lib) {
+            hash.addBytes(link.system_lib.name);
+            settings(hash, link.system_lib, .{ "needed", "weak", "use_pkg_config", "preferred_link_mode", "search_strategy" });
+        }
     }
-    if (generated) hash.addBytes(&config);
+    const source = module.root_source_file orelse return true;
+    if (paths.authored(b, source)) |path| {
+        hash.addBytes(path);
+        return true;
+    }
+    const producer = paths.producer(b, source) orelse return false;
+    hash.add(producer.tag);
+    hash.addBytes(producer.name);
+    hash.add(source.generated.up);
+    hash.addBytes(source.generated.sub_path);
+    if (producer.cast(std.Build.Step.Options)) |options| return addOptions(hash, options);
+    if (producer.cast(std.Build.Step.WriteFile)) |files| {
+        // Only this module's inline file, not unrelated siblings.
+        const config = &producer.owner.graph.wip_configuration;
+        for (files.embeds.items) |file| {
+            if (std.mem.eql(u8, config.stringSlice(file.sub_path), source.generated.sub_path))
+                hash.addBytes(config.string_bytes.items[file.contents.index..][0..file.contents.len]);
+        }
+    }
+    return true;
+}
+
+fn identity(b: *std.Build, artifact: *Compile, memo: *Profiles) ?Profile {
+    // Shared dependencies are common. A null entry marks a cycle or an
+    // unidentifiable dependency, in which case leave the target alone.
+    const slot = memo.getOrPut(artifact) catch @panic("OOM");
+    if (slot.found_existing) return slot.value_ptr.*;
+    slot.value_ptr.* = null;
+
+    var hash: Hash = .{};
+    compilerProfile(&hash, artifact);
+    const graph = artifact.root_module.getGraph();
+    for (graph.names, graph.modules) |name, module| {
+        hash.addBytes(name);
+        if (!moduleProfile(b, &hash, module)) return null;
+    }
     for (artifact.step.dependencies.items) |dep| {
         const other = dep.cast(Compile) orelse continue;
-        const linked = identity(b, other, config, memo) orelse return null;
+        const linked = identity(b, other, memo) orelse return null;
         hash.addBytes(&linked);
     }
     const profile = hash.final();
@@ -105,7 +159,6 @@ fn identity(b: *std.Build, artifact: *Compile, config: Profile, memo: *Profiles)
 
 pub fn add(b: *std.Build) void {
     if (!(b.option(bool, "record-compiler-outputs", "Record completed compiler outputs for the bounded launcher") orelse false)) return;
-    const config = configuration(b) orelse return;
     var memo = Profiles.init(b.allocator);
     var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
     for (b.top_level_steps.values()) |root|
@@ -121,7 +174,7 @@ pub fn add(b: *std.Build) void {
     while (it.next()) |entry| {
         const artifact = entry.*.cast(Compile) orelse continue;
         if (artifact.generated_bin == .none) continue;
-        const profile = identity(b, artifact, config, &memo) orelse continue;
+        const profile = identity(b, artifact, &memo) orelse continue;
         const slot = unique.getOrPut(profile) catch @panic("OOM");
         slot.value_ptr.* = if (slot.found_existing) null else artifact;
     }
