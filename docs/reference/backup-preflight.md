@@ -930,6 +930,20 @@ audit. If the live ref has advanced, pass the original retained ref with
 `--reference-file`. Keep that file and the matching completion seal when
 archiving a generation. A manifest and its blobs alone cannot be restored.
 
+For a read-only estimate, add `--dry-run` to the command for a new
+destination. The `planned` report includes the ordered reference revisions
+and generation digests, the number of unique blobs and their total bytes.
+This pass reads control files and checks blob sizes. Authentication of
+the payloads and verification of both signatures run during staging.
+
+To require the approved plan, hash its exact stdout, including the trailing
+newline. Supply `--expect-plan-sha256 "$APPROVED_PLAN_SHA256"` on the
+initial copy and every resume or cancellation. Staging recomputes the plan
+before copying. Changing a ref revision, destination, archive size limit
+or expansion limit invalidates approval. The copy budget can change between
+batches. Keep the verification tools, credentials and policy pinned
+independently. A plan cannot serve as a published receipt.
+
 Keep the staging report with the audit. Each staged generation includes
 the approved `manifest_trust` after the CLI verifies both signatures.
 Its `generation_sha256` covers the relative path, byte length and SHA-256

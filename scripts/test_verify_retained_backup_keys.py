@@ -5846,6 +5846,7 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     [
         "bounded_copy",
         "cancel_pending",
+        "cancel_planned",
         "cancel_published",
         "interrupted_transfer",
         "interrupted_sync",
@@ -6062,6 +6063,14 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert staging.main([*arguments, "--verify-published"]) == 0
             assert capsys.readouterr().out == receipt
             return
+        if case == "cancel_planned":
+            assert staging.main([*arguments, "--dry-run"]) == 0
+            plan = capsys.readouterr().out
+            approved = [
+                "--expect-plan-sha256",
+                hashlib.sha256(plan.encode()).hexdigest(),
+            ]
+            arguments.extend(approved)
         assert staging.main([*arguments, "--max-copy-bytes", "4"]) == 3
         assert json.loads(capsys.readouterr().out)["status"] == "pending"
         partial = {p.name: p.read_bytes() for p in (dest / "blobs/sha256").iterdir()}
@@ -6075,6 +6084,10 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             assert not capsys.readouterr().out
         # No source reads or key material are needed to stop publication.
         root.rename(tmp_path / "offline")
+        if case == "cancel_planned":
+            assert staging.main(cancel) == 2
+            assert not capsys.readouterr().out
+            cancel.extend(approved)
         assert staging.main(cancel) == 0
         receipt = capsys.readouterr().out
         report = json.loads(receipt)
@@ -6664,6 +6677,8 @@ def test_native_generation_digest_merges_sorted_controls_and_blobs():
     "case",
     [
         "bounded_set",
+        "bounded_approved",
+        "bounded_revised",
         "bounded_changed",
         "shared",
         "separate_keys",
@@ -6832,6 +6847,40 @@ def test_stage_native_set_publishes_only_complete_selection(
         )
     if case == "ambiguous_reference":
         args.extend(["--reference-file", str(root / "refs/daily")])
+    if case in {"same_backup_id", "duplicate", "mixed_repository_ids", "unknown"}:
+        assert staging.main([*args, "--dry-run"]) == 2
+        assert not dest.exists() and not capsys.readouterr().out
+    if case in {"bounded_approved", "bounded_revised"}:
+        # Planning never creates a workspace or opens a payload. Planning
+        # and execution must deduplicate the same cross-generation blobs.
+        from recovery import staging as workspace
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                workspace, "open_pinned", lambda _: pytest.fail("payload read")
+            )
+            assert staging.main([*args, "--dry-run"]) == 0
+        proposed = capsys.readouterr().out
+        plan = json.loads(proposed)
+        assert plan["status"] == "planned"
+        assert plan["blob_count"] == len(reports) == 3
+        assert plan["blob_bytes"] == sum(path.stat().st_size for path in reports)
+        assert [g["backup_id"] for g in plan["generations"]] == ["daily", "weekly"]
+        assert not dest.exists() and not verified and not scans
+        approval = [
+            "--expect-plan-sha256",
+            hashlib.sha256(proposed.encode()).hexdigest(),
+        ]
+        for change in (
+            ["--max-expanded-bytes", "100000"],
+            ["--destination", str(tmp_path / "changed")],
+            ["--expect-plan-sha256", "a" * 64],
+        ):
+            assert staging.main([*args, *approval, *change]) == 2
+            assert not capsys.readouterr().out
+            assert not dest.exists() and not (tmp_path / "changed").exists()
+        unpinned = args.copy()
+        args.extend(approval)
     if case.startswith("bounded_"):
         budget = sum(path.stat().st_size for path in reports) - 1
         assert staging.main([*args, "--max-copy-bytes", str(budget)]) == 3
@@ -6840,6 +6889,24 @@ def test_stage_native_set_publishes_only_complete_selection(
         assert progress["copied_blob_bytes"] == budget
         assert not verified and not scans
         assert not (dest / "refs").exists()
+        if case in {"bounded_approved", "bounded_revised"}:
+            assert staging.main([*unpinned, "--resume"]) == 2
+            assert not capsys.readouterr().out
+            assert not (dest / "refs").exists()
+        if case == "bounded_revised":
+            # The second ref changes revision without changing its manifest.
+            ref = root / "refs/weekly"
+            ref.write_bytes(
+                ref.read_bytes().replace(b'"generation":1', b'"generation":2')
+            )
+            before = sum(p.stat().st_size for p in (dest / "blobs/sha256").iterdir())
+            assert staging.main([*args, "--resume"]) == 2
+            assert not capsys.readouterr().out
+            assert not verified and not scans and not (dest / "refs").exists()
+            assert before == sum(
+                p.stat().st_size for p in (dest / "blobs/sha256").iterdir()
+            )
+            return
         if case == "bounded_changed":
             (dest / "refs.pending/daily").write_bytes(b"changed")
             assert staging.main([*args, "--resume"]) == 2
@@ -6872,6 +6939,11 @@ def test_stage_native_set_publishes_only_complete_selection(
     assert status == 0, output.err
     report = json.loads(output.out)
     assert report["blob_count"] == len(reports)
+    if "--expect-plan-sha256" in args:
+        for before, after in zip(
+            plan["generations"], report["generations"], strict=True
+        ):
+            assert before.items() <= after.items()
     assert verified == ["daily", "weekly"]
     assert [row["ref"] for row in report["generations"]] == [
         first["ref"],

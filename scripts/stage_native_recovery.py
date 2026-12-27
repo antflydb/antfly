@@ -37,7 +37,7 @@ from recovery.native import (
     publication_seal,
 )
 from recovery.manifest_trust import attestation_path
-from recovery.generations import current_generations, recovery_generation
+from recovery.generations import current_generations, path_absent, recovery_generation
 from recovery.evidence import unique_fields
 from recovery.retained_inventory import (
     inventory,
@@ -70,6 +70,46 @@ def publication(digest, manifest, read_member):
     if raw != publication_reference(backup_id, digest, revision):
         raise ValueError("ref does not publish this manifest")
     return raw, seal, revision
+
+
+def preview(args, copies, observed, selection):
+    """Inventory a selection without writing or authenticating any payload."""
+    blobs = {}
+    generations = []
+    backup_ids = set()
+    for ref in args.ref:
+        row = copies[ref]
+        backup, _, commitment, revision = copy_generation(
+            args, row, None, observed, blobs
+        )
+        if backup in backup_ids:
+            raise ValueError("duplicate repository backup ID")
+        backup_ids.add(backup)
+        generations.append(
+            {
+                "ref": ref,
+                "backup_id": backup,
+                "manifest_sha256": row["sha256"],
+                "generation_sha256": commitment,
+                "reference_revision": revision,
+            }
+        )
+    if not current_generations(observed):
+        raise ValueError("recovery inputs changed during planning")
+    return {
+        "version": 1,
+        "status": "planned",
+        "selection_sha256": selection,
+        "inventory_sha256": args.inventory_sha256,
+        "destination_sha256": hashlib.sha256(
+            bytes(args.destination.absolute())
+        ).hexdigest(),
+        "max_input_bytes": args.max_input_bytes,
+        "max_expanded_bytes": args.max_expanded_bytes,
+        "blob_count": len(blobs),
+        "blob_bytes": sum(blobs.values()),
+        "generations": generations,
+    }
 
 
 def stage(args):
@@ -111,6 +151,19 @@ def stage(args):
             ]
         )
     ).hexdigest()
+    selection = plan
+    if args.expect_plan_sha256 is not None:
+        if (
+            not re.fullmatch("[0-9a-f]{64}", args.expect_plan_sha256)
+            or args.verify_published
+            or args.dry_run
+        ):
+            raise ValueError("invalid staging plan digest or mode")
+        # Bind the private marker to this approval. A later invocation cannot
+        # drop the approved plan on resume, including after refs publication.
+        plan = hashlib.sha256(
+            canonical([selection, args.expect_plan_sha256])
+        ).hexdigest()
     if args.cancel:
         if args.max_copy_bytes is not None or args.published_receipt_sha256 is not None:
             raise ValueError("cancellation cannot copy or verify a published receipt")
@@ -159,6 +212,19 @@ def stage(args):
         raise ValueError("missing native recovery configuration")
     for path in authorities:
         observed.extend(pin_file(path))
+    if args.dry_run or args.expect_plan_sha256 is not None:
+        if args.dry_run and (
+            not path_absent(destination) or args.max_copy_bytes is not None
+        ):
+            raise ValueError("plan a new, unbudgeted destination")
+        proposed = preview(args, copies, observed, selection)
+        if args.dry_run:
+            return proposed
+        if (
+            hashlib.sha256(receipt_bytes(proposed)).hexdigest()
+            != args.expect_plan_sha256
+        ):
+            raise ValueError("native recovery plan changed")
     workspace = NativeStage(
         destination,
         plan,
@@ -247,8 +313,8 @@ def copy_generation(args, copy, workspace, observed, copied):
     backup_id = manifest["backup_id"]
     manifest_size = len(encoded)
     del manifest
-    signature_path = workspace.root / signature_member
-    if not detached:
+    signature_path = args.destination.absolute() / signature_member
+    if workspace is not None and not detached:
         unpublished = workspace.metadata(workspace.refs / backup_id, ref)
         observed.append(recovery_generation(unpublished))
         workspace.metadata(manifest_member, encoded)
@@ -267,7 +333,7 @@ def copy_generation(args, copy, workspace, observed, copied):
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
         copied[relative] = size
-        if workspace.verify_published:
+        if workspace is not None and workspace.verify_published:
             # Check the exact published roster without reopening the donor
             # blobs. verify_generation authenticates the destination bytes.
             with workspace.output(relative, size):
@@ -277,14 +343,14 @@ def copy_generation(args, copy, workspace, observed, copied):
         observed.extend(pins)
         if pins[0][1][2] != size:
             raise ValueError("invalid object length")
-        if not workspace.blob(relative, pins, size):
+        if workspace is not None and not workspace.blob(relative, pins, size):
             return None
     # Keep only the commitment and identity between passes. Release the
     # decoded manifest and member map before processing another generation.
     publication_files = {
         "refs/" + backup_id: ref,
         "seals/" + digest: seal,
-        str(signature_path.relative_to(workspace.root)): signature,
+        str(signature_member): signature,
     }
     members = {
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
@@ -329,6 +395,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan unique bytes and pinned generations without writing or authenticating payloads",
+    )
+    parser.add_argument(
+        "--expect-plan-sha256",
+        help="Require the SHA-256 of the approved dry-run output for staging and every retry",
+    )
     mode.add_argument(
         "--cancel",
         action="store_true",
