@@ -338,7 +338,7 @@ pub const Host = struct {
         arena: ?std.heap.ArenaAllocator = null,
         inbound: ctx.InboundIndex = .{},
         any_context_sources: bool = false,
-        participants: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        participants: []const u64 = &.{},
         checked_at_ns: u64 = 0,
         generation: u64 = 0,
 
@@ -376,17 +376,23 @@ pub const Host = struct {
                 if (d.context_sources_json.len != 0) break true;
             } else false;
             const inbound = try ctx.InboundIndex.build(arena.allocator(), alloc, live, .copy);
+            // The refresh may visit many declarations per participant.
+            // Keep only sorted, unique scheduling IDs after releasing scratch.
             var participants: std.AutoHashMapUnmanaged(u64, void) = .empty;
             for (live) |d| {
                 if (d.context_sources_json.len == 0) continue;
-                if (parseIdentity(d.table_id)) |id| try participants.put(arena.allocator(), id, {});
+                if (parseIdentity(d.table_id)) |id| try participants.put(a, id, {});
             }
             var ids = inbound.by_table.keyIterator();
             while (ids.next()) |key| {
-                if (parseIdentity(key.*)) |id| try participants.put(arena.allocator(), id, {});
+                if (parseIdentity(key.*)) |id| try participants.put(a, id, {});
             }
+            const active = try arena.allocator().alloc(u64, participants.count());
+            var unique = participants.keyIterator();
+            for (active) |*id| id.* = unique.next().?.*;
+            std.mem.sort(u64, active, {}, std.sort.asc(u64));
             if (self.arena) |*old| old.deinit();
-            self.participants = participants;
+            self.participants = active;
             self.arena = arena;
             self.inbound = inbound;
             self.any_context_sources = any;
@@ -401,7 +407,7 @@ pub const Host = struct {
         if (self.cache.arena) |*arena| arena.deinit();
         self.cache.arena = null;
         self.cache.inbound = .{};
-        self.cache.participants = .empty;
+        self.cache.participants = &.{};
         self.cache.valid = false;
         self.cache.mutex.unlock();
     }
@@ -410,7 +416,11 @@ pub const Host = struct {
     pub fn participatesInContext(self: *Host, table_id: u64) bool {
         if (!self.cache.mutex.tryLock()) return false;
         defer self.cache.mutex.unlock();
-        return self.cache.valid and self.cache.participants.contains(table_id);
+        return self.cache.valid and std.sort.binarySearch(u64, self.cache.participants, table_id, struct {
+            fn compare(target: u64, candidate: u64) std.math.Order {
+                return std.math.order(target, candidate);
+            }
+        }.compare) != null;
     }
 
     /// Whether any table declares context sources. Successful maintenance
@@ -1109,6 +1119,16 @@ test "context host does not retain declarations without cross-table readers" {
     try cache.refreshLocked(alloc, &tables, .{ .collect_fn = testCollect });
     try std.testing.expect(cache.any_context_sources);
     try std.testing.expectEqual(@as(usize, 0), cache.inbound.by_table.count());
+    // Only the compact scheduling IDs survive the refresh. Compare with
+    // an arena holding exactly that slice, independent of chunk sizing.
+    try std.testing.expectEqual(tables.len, cache.participants.len);
+    for (cache.participants, 1..) |id, index| try std.testing.expectEqual(index, id);
+    var baseline = std.heap.ArenaAllocator.init(alloc);
+    defer baseline.deinit();
+    _ = try baseline.allocator().alloc(u64, tables.len);
+    try std.testing.expectEqual(baseline.queryCapacity(), cache.arena.?.queryCapacity());
+    try cache.refreshLocked(alloc, &.{}, .{ .collect_fn = testCollect });
+    try std.testing.expectEqual(0, cache.participants.len);
     try std.testing.expectEqual(@as(usize, 0), cache.arena.?.queryCapacity());
 }
 
