@@ -32426,6 +32426,11 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
 /// the gate and up halves of a stacked bank with `packed_gate_up`), the
 /// gated activation and the weighted route sum. No route crosses to the
 /// host, so a plan records the whole call.
+/// Average routes an expert from which the BF16 grouped projections take the
+/// staged tile (measured on the GB10: unstaged at 16 an expert, staged at
+/// 128 and 512).
+const bf16_staged_routes_per_expert: usize = 64;
+
 fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsRequest) !?CT {
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
@@ -32464,6 +32469,9 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         .out_dim = request.inter_size,
         .source_out_dim = gate_rows,
         .row_offset = 0,
+        // Full tiles (a prompt chunk) take the staged schedule; a canvas
+        // (about 16 rows an expert) the unstaged one.
+        .staged = routes >= bf16_staged_routes_per_expert * request.num_experts,
     };
     try self.grouped_bf16.run(&self.ctx, base);
     var up_request = base;
@@ -32489,6 +32497,7 @@ fn routedExpertsBf16(self: *CudaCompute, request: *const ops.MoeRoutedExpertsReq
         .out_dim = request.hidden_size,
         .source_out_dim = request.hidden_size,
         .row_offset = 0,
+        .staged = base.staged,
     });
     self.stats.launch_linear += 3;
     var output = try OwnedF32Output.alloc2(self, request.total, request.hidden_size, try checkedMul(request.total, request.hidden_size));
@@ -67412,7 +67421,8 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
     const top_k: usize = 3;
     const hidden: usize = 128;
     const inner: usize = 64;
-    for ([_]usize{ 5, 130 }) |rows| {
+    // 600 rows (225 routes an expert) take the staged tile.
+    for ([_]usize{ 5, 130, 600 }) |rows| {
         var prng = std.Random.DefaultPrng.init(rows);
         const random = prng.random();
         const x = try a.alloc(f32, rows * hidden);
@@ -67476,6 +67486,8 @@ test "CUDA routed experts over BF16 banks agree with a host reference" {
         const act = try a.alloc(f64, inner);
         defer a.free(act);
         for (0..rows) |row| {
+            // A sample of a large batch's rows keeps the host reference short.
+            if (rows > 200 and row % 37 != 0) continue;
             // The selection: the top-k logits, softmax over them, times the scale.
             var chosen: [3]usize = undefined;
             var taken: [8]bool = @splat(false);

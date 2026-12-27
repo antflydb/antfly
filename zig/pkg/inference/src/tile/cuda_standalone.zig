@@ -455,7 +455,7 @@ pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm" };
+pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged" };
 pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
 
 /// Entries of the `lib/tile` causal paged prefill (`prefill_attention.PagedCausal`).

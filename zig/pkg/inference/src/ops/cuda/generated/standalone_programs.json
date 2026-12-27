@@ -990,7 +990,8 @@
     "entry": "antfly_bf16_grouped_mm",
     "producer": "grouped_bf16_matmul.cu",
     "exports": [
-      "antfly_bf16_grouped_mm"
+      "antfly_bf16_grouped_mm",
+      "antfly_bf16_grouped_mm_staged"
     ],
     "nvcc_flags": [
       "--fmad=false",

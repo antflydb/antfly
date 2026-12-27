@@ -55,6 +55,8 @@ pub const Module = struct {
         out_dim: usize,
         source_out_dim: usize,
         row_offset: usize,
+        /// The staged schedule (`quant_matmul.GroupedBf16.staged`).
+        staged: bool = false,
     };
 
     /// Tile y of the grouping multiplies its gathered input rows (route /
@@ -77,6 +79,6 @@ pub const Module = struct {
         var offset_u32: u32 = @intCast(r.row_offset);
         var per_input_u32: u32 = @intCast(r.routes_per_input);
         var args = [_]?*anyopaque{ &input_ptr, &weight_ptr, &output_ptr, &sorted_ptr, &tiles_ptr, &count_ptr, &in_u32, &out_u32, &source_u32, &offset_u32, &per_input_u32 };
-        try self.program.launch(ctx, .bf16, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), 128, &args);
+        try self.program.launch(ctx, if (r.staged) .bf16_staged else .bf16, @intCast((r.out_dim + 127) / 128), @intCast(r.max_tiles), 128, &args);
     }
 };
