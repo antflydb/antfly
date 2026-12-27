@@ -300,3 +300,76 @@ test "matched drafts stop at the first draft the target does not choose" {
     try std.testing.expectEqual(@as(usize, 3), matchedDrafts(&.{ 5, 7, 9 }, &choices));
     try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{}, &choices));
 }
+
+/// A verify's rows (one-row steps over copies of one sequence's views, as
+/// `roundForward` runs them) give each row's logits bit for bit what
+/// sequential one-row planned steps give.
+fn checkVerifyRowsMatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const fixture = @import("testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0 };
+    const prompt = 2;
+    const rows = ids.len - prompt;
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    const vocab: usize = cfg.vocab_size;
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+
+    var stepped: [rows * 2]f32 = undefined;
+    {
+        var cache = try gpt_arch.PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        var backend = plan.backend();
+        const prefill_ctx = gpt_arch.DecodeContext{ .total_sequence_len = prompt, .query_sequence_len = prompt, .kv_sequence_len = prompt, .plain_kv = &cache };
+        a.free(try gpt_arch.forward(&cb, a, cfg, ids[0..prompt], 1, prompt, &prefill_ctx));
+        cache.positions = prompt;
+        for (0..rows) |row| {
+            const position = prompt + row;
+            const ctx = gpt_arch.DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &cache };
+            plan.beginStep(plan_mod.key("verify-test-step", &.{}), position, position + 1);
+            const logits = try gpt_arch.forward(&backend, a, cfg, ids[position..][0..1], 1, 1, &ctx);
+            defer a.free(logits);
+            try plan.end();
+            @memcpy(stepped[row * vocab ..][0..vocab], logits[0..vocab]);
+            cache.positions = position + 1;
+        }
+    }
+    {
+        var cache = try gpt_arch.PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        var backend = plan.backend();
+        const prefill_ctx = gpt_arch.DecodeContext{ .total_sequence_len = prompt, .query_sequence_len = prompt, .kv_sequence_len = prompt, .plain_kv = &cache };
+        a.free(try gpt_arch.forward(&cb, a, cfg, ids[0..prompt], 1, prompt, &prefill_ctx));
+        var copies: [rows]gpt_arch.PlainKvCache = undefined;
+        var views: [rows]*const gpt_arch.PlainKvCache = undefined;
+        var positions: [rows]u64 = undefined;
+        for (0..rows) |row| {
+            copies[row] = cache;
+            copies[row].positions = prompt + row;
+            views[row] = &copies[row];
+            positions[row] = prompt + row;
+        }
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+        plan.beginDynamic(plan_mod.key("verify-test-rows", &.{rows}), &positions);
+        const logits = try gpt_arch.forward(&backend, a, cfg, ids[prompt..], rows, 1, &ctx);
+        defer a.free(logits);
+        try plan.end();
+        for (0..rows * vocab) |i| try std.testing.expectEqual(@as(u32, @bitCast(stepped[i])), @as(u32, @bitCast(logits[i])));
+    }
+}
+
+test "speculative verify rows equal one-row planned steps" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("testing/decoder.zig").populate, checkVerifyRowsMatchSteps);
+}
+
+test "speculative verify rows equal one-row planned steps on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("testing/decoder.zig").populate, checkVerifyRowsMatchSteps);
+}
