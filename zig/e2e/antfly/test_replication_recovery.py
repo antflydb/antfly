@@ -47,11 +47,51 @@ from test_system_catalog import _committed_sql_catalog_receipt
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
+def _assert_restore_report_routes(cluster, table_id, group_id):
+    """Send a late report to an ordinary range. It cannot start a restore."""
+    identity = {
+        "table_id": int(table_id),
+        "node_id": cluster.data_node_ids[0],
+        "group_id": group_id,
+    }
+    report = {**identity, "backup_id": "prior-attempt"}
+    for path, payload, status in (
+        ("restore-progress", report, 202),
+        ("restore-progress/sync", {"upserts": [report, report]}, 400),
+        ("restore-progress/sync", {"upserts": [report]}, 202),
+        ("restore-progress/remove", identity, 202),
+        ("tables/catalog_dispatch/restore", {}, 400),
+    ):
+        owner = cluster.wait_for_metadata_work_owner()
+        response = requests.post(
+            f"{cluster.metadata_admin_urls[owner]}/internal/v1/{path}",
+            headers=backups.internal_service_headers(),
+            json=payload,
+            timeout=10,
+        )
+        assert response.status_code == status, (path, response.text)
+
+
 @backups.both_replication_backends
 def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
     """Drive DDL through metadata's public listener and read it on a data server."""
     cluster = three_by_three_backup_cluster
     cluster._enroll_store_roots()
+    # Every voter must expose the same application contract, even when
+    # only one of them currently owns background maintenance.
+    advertised = set()
+    for base in cluster.metadata_admin_urls:
+        response = requests.get(
+            base + "/metadata/v1/capabilities",
+            headers=backups.internal_service_headers(),
+            timeout=10,
+        )
+        response.raise_for_status()
+        advertised.add(response.json()["catalog_features"])
+    assert len(advertised) == 1, advertised
+    # Bits 0 through 14 are the initial hosted catalog contract. Allow
+    # additions without making the new features mandatory for older peers.
+    assert advertised.pop() & 0x7FFF == 0x7FFF
     table = "catalog_dispatch"
     path = f"/tables/{table}"
     data_url = cluster.data_api_urls[0] + path
@@ -65,10 +105,13 @@ def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
         created = session.post(catalog() + path, json={"num_shards": 1}, timeout=30)
         assert created.status_code == 200, created.text
         table_id = created.json()["table_id"]
-        assert wait_until(
+        topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
-        ), cluster.debug_logs()
+        )
+        assert topology, cluster.debug_logs()
+        _, (group,) = topology
+        _assert_restore_report_routes(cluster, table_id, group)
         updated = session.put(
             catalog() + path + "/schema", json=RECOVERY_SCHEMA, timeout=30
         )
@@ -99,6 +142,28 @@ def test_public_metadata_catalog_dispatch(three_by_three_backup_cluster):
         dropped = session.delete(catalog() + path + index_path, timeout=30)
         assert dropped.status_code == 201, dropped.text
         assert wait_until(lambda: observe(index_path, 404), timeout_s=30), (
+            cluster.debug_logs()
+        )
+
+        def enrichment_present():
+            current = session.get(data_url, timeout=10)
+            current.raise_for_status()
+            return any(
+                item.get("name") == "head" and item.get("kind") == "chunk"
+                for item in current.json().get("artifact_enrichments", [])
+            )
+
+        recipe = path + "/artifacts/head/enrichment"
+        added = session.put(
+            catalog() + recipe,
+            json={"kind": "chunk", "field": "title", "chunk_size": 64},
+            timeout=30,
+        )
+        assert added.ok, added.text
+        assert wait_until(enrichment_present, timeout_s=30), cluster.debug_logs()
+        removed = session.delete(catalog() + recipe, timeout=30)
+        assert removed.ok, removed.text
+        assert wait_until(lambda: not enrichment_present(), timeout_s=30), (
             cluster.debug_logs()
         )
         retired = session.delete(catalog() + path, timeout=30)
@@ -141,6 +206,10 @@ def test_extension_lifecycle_survives_cold_catalog_quorum(
                 json=body or {},
                 timeout=15,
             )
+            if response.status_code >= 400:
+                raise AssertionError(
+                    (action, response.status_code, response.text, cluster.debug_logs())
+                )
             return _check_response(response)
 
         config = '{"retention_days":7}'

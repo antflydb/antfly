@@ -398,7 +398,7 @@ fn commentIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     if (ddl.action != .comment or ddl.conditional or ddl.cascade or ddl.comment_column != null) return error.InvalidSqlSyntax;
     const key = ddl.comment_object orelse return error.InvalidSqlSyntax;
     if (key.kind != .index or !std.mem.eql(u8, key.name, ddl.name.table)) return error.InvalidSqlSyntax;
-    if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);
     defer arena.deinit();
     const a = arena.allocator();
@@ -475,7 +475,7 @@ fn commentResource(server: *server_mod.ApiHttpServer, identity: ?server_mod.Auth
 
 fn commentTable(server: *server_mod.ApiHttpServer, identity: ?server_mod.AuthenticatedIdentity, context: operation.RequestContext, database: []const u8, namespace: []const u8, allocators: catalog.DdlAllocators, ddl: @import("antfly_local_sources").sql_ast.CatalogDdl, path: ?*const SearchPath) !catalog.DdlOutcome {
     if (ddl.kind != .table or ddl.action != .comment or ddl.conditional or ddl.cascade) return error.InvalidSqlSyntax;
-    if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);
     defer arena.deinit();
     const a = arena.allocator();
@@ -508,7 +508,7 @@ fn alterSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
     if (ddl.schema_change) |change| if (change.generatedConstraintName() != null and
         @import("../../../metadata/topology_protocol.zig").current_version < @import("../../../metadata/topology_protocol.zig").constraint_occupancy_version)
         return error.TableTopologyProtocolUpgradeRequired;
-    if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1101,7 +1101,7 @@ fn resolveIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     // Never advertise the fenced UNIQUE protocol as CONCURRENTLY.
     if (ddl.cascade or ddl.index_targets.len > 1 or
         (ddl.concurrently and ddl.action == .create and ddl.native_index == null and ddl.schema_change.?.create_index.unique)) return error.UnsupportedSqlShape;
-    if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     const creating = ddl.action == .create;
     if (!creating and ddl.action != .drop) return error.UnsupportedSqlShape;
     const name = if (creating) ddl.index_table orelse return error.InvalidSqlSyntax else ddl.name;

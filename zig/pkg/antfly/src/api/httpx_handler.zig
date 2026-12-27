@@ -11034,7 +11034,7 @@ pub const AntflyApiHandler = struct {
             if (native_controller) |controller| controller.retire(ctx.allocator) catch {};
             _ = @import("sql/session/connections.zig").mutate(store, .{ .close = connection_id }, principal, owner_node_id, now_ms) catch {};
         }
-        if (self.api_server.source.vtable.supports_sql_command_ownership) {
+        if (self.api_server.source.supports(.sql_command_ownership)) {
             native_controller = try native.controller(connection_id, identity);
             try self.api_server.ensureSqlCommandUpkeep();
             try native.enroll(ctx.allocator, native_controller.?, parsed.value.database);
@@ -14593,7 +14593,7 @@ pub const AntflyApiHandler = struct {
             // for REST schema admission, not a potentially older projection.
             var definition_owner: ?std.json.Parsed(?system_catalog.QueryDefinition) = null;
             defer if (definition_owner) |*owner| owner.deinit();
-            if (self.api_server.source.vtable.supports_query_definitions) {
+            if (self.api_server.source.supports(.query_definitions)) {
                 const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, authenticated_identity), .{ .query_definition = decoded_table_name }) catch |err| return witnessDDLError(ctx, err);
                 defer alloc.free(bytes);
                 definition_owner = try std.json.parseFromSlice(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });

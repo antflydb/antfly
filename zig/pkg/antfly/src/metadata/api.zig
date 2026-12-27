@@ -227,9 +227,14 @@ pub const CatalogIdentity = struct {
 
 pub const catalog_routing_protocol_current: u16 = 2;
 
+pub const catalog_capabilities = @import("catalog_capabilities.zig");
+
 /// Wire capabilities are negotiated before a data node chooses its routing
 /// adapter. Absence of this document identifies the N-1 legacy protocol.
 pub const MetadataCapabilities = struct {
+    /// Null identifies a peer that only negotiates the routing version.
+    /// An explicit zero advertises no optional application features.
+    catalog_features: ?u32 = null,
     catalog_routing_protocol_min: u16 = catalog_routing_protocol_current,
     catalog_routing_protocol_max: u16 = catalog_routing_protocol_current,
 

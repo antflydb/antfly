@@ -42054,9 +42054,12 @@ pub const DataServer = struct {
                 else => return err,
             };
         }
-        self.store_report_publish_mutex.lockUncancelable(remote.io);
-        defer self.store_report_publish_mutex.unlock(remote.io);
-        try self.resumeStoreReportBaseline(remote);
+        {
+            self.store_report_publish_mutex.lockUncancelable(remote.io);
+            defer self.store_report_publish_mutex.unlock(remote.io);
+            try self.resumeStoreReportBaseline(remote);
+        }
+        remote.refreshCatalogCapabilities(&self.store_report_cancellation);
     }
 
     fn resumeStoreReportBaseline(self: *DataServer, remote: *RemoteMetadataSource) !void {
@@ -47999,7 +48002,19 @@ const RemoteMetadataSource = struct {
         incompatible,
     };
 
+    const CatalogFeatures = antfly.metadata_api.catalog_capabilities;
+
+    fn negotiatedFeatures(raw: *anyopaque) u32 {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(raw));
+        return self.catalog_features.load(.acquire);
+    }
+
+    fn publishCatalogFeaturesLocked(self: *RemoteMetadataSource) void {
+        self.catalog_features.store(CatalogFeatures.common(self.routing_protocol_states), .release);
+    }
+
     const RoutingProtocolState = struct {
+        catalog_features: ?u32 = null,
         protocol: RoutingProtocol = .unknown,
         checked_at_ns: u64 = 0,
         generation: u64 = 0,
@@ -48166,6 +48181,8 @@ const RemoteMetadataSource = struct {
     published_linearizable_snapshot_sequence: u64 = 0,
     linearizable_snapshot_unsupported_until_ns: []u64,
     routing_protocol_states: []RoutingProtocolState,
+    next_capability_peer: std.atomic.Value(usize) = .init(0),
+    catalog_features: std.atomic.Value(u32) = .init(CatalogFeatures.legacy),
     http_executors: []antfly.raft.transport.std_http_executor.StdHttpExecutor,
     request_executors: []antfly.common.http.RequestExecutor = &.{},
     next_http_executor: std.atomic.Value(usize) = .init(0),
@@ -48470,6 +48487,20 @@ const RemoteMetadataSource = struct {
         self.cache_mutex.unlock();
     }
 
+    /// The preferred read endpoint can stay unchanged for the lifetime
+    /// of a data node. Sample one other endpoint per store-report turn to
+    /// observe upgrades while reusing the ordinary routing TTL and probe.
+    fn refreshCatalogCapabilities(self: *RemoteMetadataSource, cancellation: *const antfly.common.http.RequestCancellation) void {
+        if (self.base_uris.len == 0) return;
+        const index = self.next_capability_peer.fetchAdd(1, .monotonic) % self.base_uris.len;
+        var client = self.metadataClient(self.alloc);
+        _ = self.routingProtocolForEndpoint(index, &client, .{
+            .deadline_ns = self.awakeNs() +| 150 * std.time.ns_per_ms,
+            .cancellation = cancellation,
+            .io = self.io,
+        }) catch return;
+    }
+
     fn routingProtocolForEndpoint(
         self: *RemoteMetadataSource,
         index: usize,
@@ -48527,6 +48558,8 @@ const RemoteMetadataSource = struct {
         const state = &self.routing_protocol_states[index];
         if (state.generation == probe_generation) {
             state.protocol = protocol;
+            state.catalog_features = if (protocol == .incompatible) 0 else capabilities.catalog_features orelse CatalogFeatures.legacy;
+            self.publishCatalogFeaturesLocked();
             state.checked_at_ns = self.awakeNs();
             state.probe_in_flight = false;
         }
@@ -48544,6 +48577,8 @@ const RemoteMetadataSource = struct {
         try self.lockWithBudget(&self.cache_mutex, budget);
         const state = &self.routing_protocol_states[index];
         state.protocol = .legacy_v1;
+        state.catalog_features = CatalogFeatures.legacy;
+        self.publishCatalogFeaturesLocked();
         state.checked_at_ns = self.awakeNs();
         state.generation +%= 1;
         state.probe_in_flight = false;
@@ -49243,22 +49278,10 @@ const RemoteMetadataSource = struct {
             .changefeeds = .{ .ptr = self, .read_fn = remoteChangefeedRead, .mutate_fn = remoteChangefeedMutate, .authority_fn = remoteChangefeedAuthority },
             .pg_publications = self.pgPublicationPort(),
             .ranked_sql_ready = if (self.sql_snapshot_floor != 0) rankedSqlReady else null,
-            .vtable = &.{
+            .negotiated_catalog_features = negotiatedFeatures,
+            .vtable = &comptime CatalogFeatures.bind(antfly.public_api.http_server.StatusSource.VTable, CatalogFeatures.all, .{
                 .system_catalog = remoteSystemCatalog,
-                .supports_published_native_inventory = true,
                 .table_record = remoteTableRecord,
-                .tracks_sql_submission = true,
-                .supports_query_definitions = true,
-                .supports_index_annotations = true,
-                .supports_sql_views = true,
-                .supports_sql_sequences = true,
-                .supports_sql_routines = true,
-                .supports_sql_casts = true,
-                .supports_sql_types = true,
-                .supports_sql_authorization = true,
-                .supports_sql_command_ownership = true,
-                .supports_resolver_catalog_read = true,
-                .supports_resolver_authority = true,
                 .status = remoteStatus,
                 .admin_snapshot = remoteAdminSnapshot,
                 .native_owner_data_uri = remoteNativeOwnerDataUri,
@@ -49302,7 +49325,7 @@ const RemoteMetadataSource = struct {
                 .disable_extension = remoteDisableExtension,
                 .configure_extension = remoteConfigureExtension,
                 .restore_extensions = remoteRestoreExtensions,
-            },
+            }),
         };
     }
 
@@ -77813,6 +77836,7 @@ fn consumerTests() type {
             const Executor = struct {
                 status: u16 = 404,
                 protocol: u16 = 2,
+                advertised: ?u32 = null,
                 calls: usize = 0,
 
                 fn executor(self: *@This()) antfly.raft.transport.http_common.RequestExecutor {
@@ -77827,7 +77851,11 @@ fn consumerTests() type {
                         .status = self.status,
                         .content_type = try alloc.dupe(u8, "application/json"),
                         .body = if (self.status == 200)
-                            try std.fmt.allocPrint(alloc, "{{\"catalog_routing_protocol_min\":{d},\"catalog_routing_protocol_max\":{d}}}", .{ self.protocol, self.protocol })
+                            try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{
+                                .catalog_routing_protocol_min = self.protocol,
+                                .catalog_routing_protocol_max = self.protocol,
+                                .catalog_features = self.advertised,
+                            }, .{})
                         else
                             try alloc.dupe(u8, "not found"),
                     };
@@ -77843,6 +77871,9 @@ fn consumerTests() type {
             );
             defer source.deinit();
 
+            const status = source.statusSource();
+            try std.testing.expect(!status.supports(.object_tables));
+            try std.testing.expect(status.supports(.sql_command_ownership));
             var executor = Executor{};
             var client = antfly.metadata_http_client.MetadataHttpClient.init(std.testing.allocator, executor.executor());
             try std.testing.expectEqual(
@@ -77857,11 +77888,15 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), executor.calls);
 
             source.routing_protocol_states[0].checked_at_ns = 0;
+            executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(false);
             executor.status = 200;
             try std.testing.expectEqual(
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expect(status.supports(.object_tables));
+            try std.testing.expect(!status.supports(.sql_command_ownership));
+            executor.advertised = antfly.metadata_api.catalog_capabilities.hosted(true);
             try std.testing.expectEqual(@as(usize, 2), executor.calls);
 
             try std.testing.expectEqual(
@@ -77882,6 +77917,7 @@ fn consumerTests() type {
                 RemoteMetadataSource.RoutingProtocol.compact_v2,
                 try source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expect(status.supports(.sql_command_ownership));
             try std.testing.expectEqual(@as(usize, 3), executor.calls);
 
             source.routing_protocol_states[0].protocol = .unknown;
@@ -77891,6 +77927,8 @@ fn consumerTests() type {
                 error.MetadataRoutingProtocolIncompatible,
                 source.routingProtocolForEndpoint(0, &client, null),
             );
+            try std.testing.expect(!status.supports(.sql_command_ownership));
+            try std.testing.expect(!status.supports(.object_tables));
             try std.testing.expectEqual(@as(usize, 4), executor.calls);
         }
 

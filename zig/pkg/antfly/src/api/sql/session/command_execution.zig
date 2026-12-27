@@ -497,7 +497,7 @@ pub const Request = struct {
         const store = server.txn_sessions.durable orelse return false;
         var enrolled = try source.load(store, server.alloc, lease.key.connection);
         defer if (enrolled) |*value| value.deinit();
-        if (enrolled == null and !server.source.vtable.supports_sql_command_ownership) return false;
+        if (enrolled == null and !server.source.supports(.sql_command_ownership)) return false;
         self.native = .{ .server = server, .context = context };
         const owner = try self.native.controller(lease.key.connection, identity);
         if (enrolled == null or enrolled.?.value.phase == .registering or enrolled.?.value.phase == .retired or enrolled.?.value.registration.lease.expires_at_ms <= owner.now()) {

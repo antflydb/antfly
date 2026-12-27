@@ -111,7 +111,7 @@ pub fn recoverIfType(server: *http.ApiHttpServer, identity: ?http.AuthenticatedI
     const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 4 and header.kind != .type) return null;
     if (header.version != 4 or header.kind != .type) return error.InvalidSqlRecoveryToken;
-    if (!server.source.vtable.supports_sql_types) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.sql_types)) return error.UnsupportedSqlExecution;
     const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     token.request.validate() catch return error.InvalidSqlRecoveryToken;
     const authorized = try authorizeObservation(server, identity, context, scratch, token.request);

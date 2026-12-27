@@ -1672,7 +1672,7 @@ pub const Adapter = struct {
 
     fn startConnection(raw: *anyopaque, a: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !void {
         const self: *Adapter = @ptrCast(@alignCast(raw));
-        if (!self.server.source.vtable.supports_sql_command_ownership) return;
+        if (!self.server.source.supports(.sql_command_ownership)) return;
         const credential: *Credential = @ptrCast(@alignCast(identity.context));
         if (credential.trusted_identity) |admitted| {
             // A federated principal can administer its publication without
@@ -3563,7 +3563,7 @@ const Credential = struct {
     notification_observation: @import("../notifications/hub.zig").Observation = .{},
 
     fn ensureNativeConnection(self: *Credential, server: *http.ApiHttpServer, identity_value: ?http.AuthenticatedIdentity, request: wire.Request) !?[32]u8 {
-        if (!server.source.vtable.supports_sql_command_ownership) return null;
+        if (!server.source.supports(.sql_command_ownership)) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
             try @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns);
@@ -4074,7 +4074,7 @@ const Job = struct {
 
     fn runDiscard(self: *Job) !void {
         const server = self.adapter.server;
-        if (!server.source.vtable.supports_sql_command_ownership) return;
+        if (!server.source.supports(.sql_command_ownership)) return;
         var user: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer user.?.deinit(server.alloc);
         const id = (try self.credential.ensureNativeConnection(server, user, self.request)) orelse return;
@@ -5902,7 +5902,7 @@ const GuardedCatalog = struct {
     fn catalogTypes(self: *GuardedCatalog, alloc: std.mem.Allocator, conditions: []const catalog.Condition) ![]const system.Type {
         const domain = @import("antfly_local_sources").system_catalog_domain;
         const server = self.authority.server orelse return &system.types;
-        if (!server.source.vtable.supports_sql_types) return &system.types;
+        if (!server.source.supports(.sql_types)) return &system.types;
         // Driver startup frequently probes a known builtin OID.
         for (conditions) |condition| if (condition.op == .eq and std.mem.eql(u8, condition.column, "oid") and condition.value == .integer and condition.value.integer < 16384) return &system.types;
         const context = try self.authority.context();

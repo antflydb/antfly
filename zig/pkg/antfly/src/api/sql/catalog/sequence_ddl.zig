@@ -126,7 +126,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     try context.ensureActive();
     // Only native metadata owners with portable allocator-state restoration
     // and exact public outcome recovery advertise this capability.
-    if (!server.source.vtable.supports_sql_sequences or !server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.sql_sequences) or !server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     if (ddl.kind != .sequence or (ddl.action != .create and ddl.action != .drop and ddl.action != .alter_sequence and ddl.action != .rename) or ddl.sequence_targets.len > 1) return error.UnsupportedSqlExecution;
     if (server.cfg.auth_enabled and identity == null) return error.Forbidden;
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);

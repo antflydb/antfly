@@ -2571,7 +2571,16 @@ pub const AuthenticatedIdentity = struct {
 };
 
 pub const StatusSource = struct {
+    /// Remote hosts publish a negotiated subset without mutating shared
+    /// callback tables or probing the network in the middle of admission.
+    pub inline fn supports(self: StatusSource, comptime feature: metadata_api.catalog_capabilities.Feature) bool {
+        if (!@field(self.vtable, metadata_api.catalog_capabilities.fieldName(feature))) return false;
+        const current = self.negotiated_catalog_features orelse return true;
+        return (current(self.ptr) & metadata_api.catalog_capabilities.bit(feature)) != 0;
+    }
+
     ptr: *anyopaque,
+    negotiated_catalog_features: ?*const fn (*anyopaque) u32 = null,
     /// Optional operator observation. SQL admission always takes its own cut.
     ranked_sql_ready: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!bool = null,
     vtable: *const VTable,
@@ -2751,7 +2760,7 @@ pub const StatusSource = struct {
         var observed_context = context;
         if (completion_owner != null and observed_context.sql_completion_submission == null)
             observed_context.sql_completion_submission = &submitted;
-        if (input.isMutation() and !(self.vtable.tracks_sql_submission and input.tracksSQLSubmission()))
+        if (input.isMutation() and !(self.supports(.tracks_sql_submission) and input.tracksSQLSubmission()))
             observed_context.markSQLSubmission();
         const bytes = self.rawSystemCatalog(alloc, observed_context, input) catch |err| {
             if (completion_owner) |target| {
@@ -3460,23 +3469,8 @@ pub const StatusSource = struct {
         // prove ownership and submit system-catalog commands. Every hosted
         // service installs the operations below from the same definition.
         const Projection = if (@hasDecl(T, "PublicProjection")) T.PublicProjection else Gen;
-        return .{
+        return metadata_api.catalog_capabilities.bind(VTable, metadata_api.catalog_capabilities.hosted(command_ownership), .{
             .system_catalog = Projection.systemCatalog,
-            .tracks_sql_submission = true,
-            .supports_published_native_inventory = true,
-            .supports_query_definitions = true,
-            .supports_index_annotations = true,
-            .supports_sql_views = true,
-            .supports_sql_sequences = true,
-            .supports_sql_routines = true,
-            .supports_sql_casts = true,
-            .supports_sql_types = true,
-            .supports_sql_authorization = true,
-            .supports_sql_command_ownership = command_ownership,
-            .supports_graph_authority_probe = true,
-            .supports_object_tables = true,
-            .supports_resolver_catalog_read = true,
-            .supports_resolver_authority = true,
             .status = Projection.status,
             .admin_snapshot = Projection.adminSnapshot,
             .native_owner_data_uri = Projection.nativeOwnerDataUri,
@@ -3531,7 +3525,7 @@ pub const StatusSource = struct {
             .disable_extension = Gen.disableExtension,
             .configure_extension = Gen.configureExtension,
             .restore_extensions = Gen.restoreExtensions,
-        };
+        });
     }
 
     // Routing to a leader is a transport concern. Keep the complete local
@@ -7455,7 +7449,7 @@ pub const ApiHttpServer = struct {
         }
     };
     fn scheduleSqlNotificationMaintenance(self: *ApiHttpServer) !void {
-        if (!self.source.vtable.supports_sql_command_ownership or !@import("sql/notifications/maintenance.zig").owns(self)) return;
+        if (!self.source.supports(.sql_command_ownership) or !@import("sql/notifications/maintenance.zig").owns(self)) return;
         if (platform_time.monotonicNs() < self.sql_notification_work_due_ns.load(.acquire) or self.sql_notification_work_in_flight.swap(true, .acq_rel)) return;
         var submitted = false;
         defer if (!submitted) self.sql_notification_work_in_flight.store(false, .release);
@@ -7532,7 +7526,7 @@ pub const ApiHttpServer = struct {
         // "control" is never a grant to run memory maintenance. Check the
         // catalog's native owner and incarnation before any data lookup.
         if (self.source.vtable.system_catalog != null) {
-            if (!self.source.vtable.supports_query_definitions) return;
+            if (!self.source.supports(.query_definitions)) return;
             const bytes = self.source.systemCatalog(a, work_context, .{ .query_definition = table.name }) catch |err| switch (err) {
                 // The catalog compares service ownership before returning
                 // definitions. An ordinary table is outside this worker's remit.
@@ -8984,7 +8978,7 @@ pub const ApiHttpServer = struct {
         if (!self.sessionMaintenanceCurrent(generation)) return;
         // Command issuers also recover unfinished local work. Recheck
         // ownership before every bounded task, including lease cleanup.
-        if (self.source.vtable.supports_sql_command_ownership)
+        if (self.source.supports(.sql_command_ownership))
             return self.runLocalSessionMaintenanceOnce(generation);
         // The generation suppresses stale wakeups. Each transaction still
         // proves ownership through the replicated store before publication.
@@ -13968,7 +13962,7 @@ pub const ApiHttpServer = struct {
             .indexes_json = definition.indexes_json,
             .lake_index_catalog_json = definition.lake_index_catalog_json,
         };
-        const definition: system_catalog.QueryDefinition = if (self.source.vtable.supports_query_definitions) blk: {
+        const definition: system_catalog.QueryDefinition = if (self.source.supports(.query_definitions)) blk: {
             const bytes = try self.source.systemCatalog(alloc, context, .{ .query_definition = table_name });
             const parsed = try std.json.parseFromSliceLeaky(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });
             break :blk parsed orelse return error.TableNotFound;
@@ -14222,7 +14216,7 @@ pub const ApiHttpServer = struct {
         return self.encodeTableStatusTarget(context, .{ .logical = target }, label, true, !self.cfg.auth_enabled or identity != null);
     }
     fn readPublicTableListing(self: *ApiHttpServer, a: std.mem.Allocator, context: api_operation.RequestContext, request: system_catalog.TableList, legacy: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-        if (self.source.vtable.supports_published_native_inventory and self.cfg.internal_service_secret != null and self.cfg.internal_service_issuer != null) {
+        if (self.source.supports(.published_native_inventory) and self.cfg.internal_service_secret != null and self.cfg.internal_service_issuer != null) {
             return self.source.systemCatalog(a, context, .{ .published_table_listing = request }) catch |err| switch (err) {
                 error.UnsupportedOperation => self.source.systemCatalog(a, context, legacy),
                 else => err,
@@ -22417,7 +22411,7 @@ pub const ApiHttpServer = struct {
     fn withIndexAnnotations(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, name: ?[]const u8, context: api_operation.RequestContext, body: []u8) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         // Sources advertise annotation reads independently of query support.
         // Transient and custom providers retain their configuration-only view.
-        if (!self.source.vtable.supports_index_annotations or self.source.vtable.system_catalog == null) return body;
+        if (!self.source.supports(.index_annotations) or self.source.vtable.system_catalog == null) return body;
         var private = context;
         private.setting_admin = true;
         const domain = @import("antfly_local_sources").system_catalog_domain;
@@ -30153,7 +30147,7 @@ pub const ApiHttpServer = struct {
             try keys.append(a, key);
         }
         if (missing.items.len > 0) {
-            const bytes = try self.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = missing.items, .expected_revision = resolver.revision, .include_query_definitions = include_definitions and self.source.vtable.supports_query_definitions } });
+            const bytes = try self.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = missing.items, .expected_revision = resolver.revision, .include_query_definitions = include_definitions and self.source.supports(.query_definitions) } });
             const result = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
             if (result.tables.len != missing.items.len) return error.InvalidCatalogRecord;
             if (resolver.revision) |revision| if (revision != result.revision) return error.CatalogGenerationChanged;
@@ -30274,9 +30268,9 @@ pub const ApiHttpServer = struct {
         for (result.tables) |table| if (table == null) return error.TableNotFound;
         // Validate all native participants before dispatch, including nested
         // RHS tables and empty-left joins. External lake sources remain native.
-        if (join != null and self.source.vtable.supports_object_tables) {
+        if (join != null and self.source.supports(.object_tables)) {
             for (result.tables[0..join_target_count]) |resolved| {
-                if (self.source.vtable.supports_query_definitions and resolved.?.query_definition == null) return error.InvalidCatalogRecord;
+                if (self.source.supports(.query_definitions) and resolved.?.query_definition == null) return error.InvalidCatalogRecord;
                 const resolver = shared_resolver orelse &local_resolver;
                 const definition = (try self.queryTableDefinition(resolver.arena, resolver, resolved.?.name, context)) orelse continue;
                 if (definition.storage.engine != .object) continue;
@@ -31502,7 +31496,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn tryObjectTableRequestWithOptions(self: *ApiHttpServer, table_name: []const u8, method: @import("../serverless/api/http_routes.zig").HttpMethod, suffix: []const u8, body: []const u8, identity: ?AuthenticatedIdentity, context: api_operation.RequestContext, options: ObjectTableRequestOptions) !?contextual_operations.OwnedResponse {
-        if (!self.source.vtable.supports_object_tables) return null;
+        if (!self.source.supports(.object_tables)) return null;
         try context.ensureActive();
         // Select the engine from a request-owned, targeted definition. Native
         // requests never clone the full catalog merely to choose a data path.

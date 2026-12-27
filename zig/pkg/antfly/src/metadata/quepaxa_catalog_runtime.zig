@@ -16,6 +16,7 @@
 //! Metadata process runtime for an explicitly provisioned QuePaxa catalog.
 const std = @import("std");
 const httpx = @import("httpx");
+const admission = @import("catalog_admission.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const time = @import("antfly_platform").time;
 const PeerListener = @import("../quepaxa/httpx_runtime.zig").Runtime;
@@ -62,11 +63,13 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
 }
 
 pub const RestorePort = struct {
+    catalog_features: u32 = @import("catalog_capabilities.zig").hosted(false),
     native_recovery: @import("query_population_job.zig").Port,
     ptr: *anyopaque,
     register: *const fn (*anyopaque, *httpx.Server) anyerror!void,
     update: *const fn (*anyopaque, ?@import("job_state.zig").WorkToken) anyerror!void,
     available: *const fn (*anyopaque) bool,
+    require_current: *const fn (*anyopaque) anyerror!void,
 };
 
 pub const ServiceAuth = struct {
@@ -79,39 +82,28 @@ pub const ServiceAuth = struct {
     secret_store: ?*@import("antfly_local_sources").common_secrets.FileStore = null,
 
     fn enforce(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
+        return admission.handle(self, ctx, next);
+    }
+
+    pub fn hasPublicCatalog(self: *ServiceAuth) bool {
+        return self.restore != null;
+    }
+
+    pub fn readError(_: *ServiceAuth, err: anyerror) anyerror {
+        return catalog_http.readAvailabilityError(err);
+    }
+
+    pub fn admitWorker(self: *ServiceAuth, worker: admission.Worker) !admission.Handling {
+        const mounted = self.restore orelse return .unavailable;
+        if (!mounted.available(mounted.ptr)) return .unavailable;
+        // A scheduler bit can outlive the quorum that granted it. Polling
+        // a local job or pinning its input requires a current assignment.
+        if (worker == .restore) try mounted.require_current(mounted.ptr);
+        return .local;
+    }
+
+    pub fn internalRequest(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
         const path = ctx.request.uri.path;
-        if (ctx.request.method == .GET and (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz"))) return next.call(ctx);
-        if (self.restore) |restore| {
-            const public_routes = @import("../api/http_routes.zig");
-            const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
-                public_routes.isPublicTableSchemaPath(path) and
-                std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
-            const transaction_status = ctx.request.method == .GET and public_routes.isTransactionStatusPath(path);
-            if (transaction_status or public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
-                if (!restore.available(restore.ptr)) {
-                    const common = @import("antfly_local_sources").common_http_http_common;
-                    if (public_routes.isPrivacyControlPath(path)) {
-                        // No handler ran. The gateway can safely try another
-                        // voter even for a non-idempotent scan submission.
-                        try ctx.setHeader(common.metadata_mutation_not_admitted_header, common.metadata_mutation_not_admitted_value);
-                    } else try ctx.setHeader("Retry-After", "1");
-                    try ctx.setHeader(common.metadata_not_leader_header, common.metadata_not_leader_value);
-                    return ctx.status(503).json(.{ .@"error" = "metadata worker unavailable" });
-                }
-                // The mounted handler checks service auth for privacy and user auth for public routes.
-                return next.call(ctx) catch |err| {
-                    if (!public_routes.isPublicRestorePath(path) or
-                        !@import("authority.zig").retryRestoreRead(ctx.request.method == .GET, catalog_http.readAvailabilityError(err))) return err;
-                    try ctx.setHeader("Retry-After", "1");
-                    return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
-                };
-            }
-            // The generated kernel performs user authorization, tenant
-            // admission and service checks. Only worker-bound operations
-            // above require an active assignment on this catalog voter.
-            if (@import("../api/kernel_bridge.zig").isMetadataApiPath(path))
-                return next.call(ctx);
-        }
         var token: ?[]const u8 = null;
         for (ctx.request.headers.iterator()) |header| {
             if (!std.ascii.eqlIgnoreCase(header.name, auth.header_name)) continue;
@@ -214,6 +206,7 @@ pub fn Server(comptime voters: usize) type {
             if (credentials.restore) |restore| {
                 self.admin.native_recovery = restore.native_recovery;
             }
+            self.admin.catalog_features = if (credentials.restore) |restore| restore.catalog_features else @import("catalog_capabilities.zig").hosted(false);
             self.admin.pg_publications = catalog_http.pgPublicationPort(&host.voter.catalog);
             self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
             try self.admin.registerCatalogRoutes(&self.http_server);

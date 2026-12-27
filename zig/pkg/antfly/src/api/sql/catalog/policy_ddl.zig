@@ -57,7 +57,7 @@ fn commandScope(command: @FieldType(ast.PolicyDdl, "command")) policies.CommandS
 }
 
 fn bindRoles(server: *server_mod.ApiHttpServer, context: operation.RequestContext, a: std.mem.Allocator, ddl: ast.PolicyDdl, revision: u64) ![]const []const u8 {
-    if (!server.source.vtable.supports_sql_authorization or ddl.role_targets.len == 0) return ddl.roles;
+    if (!server.source.supports(.sql_authorization) or ddl.role_targets.len == 0) return ddl.roles;
     const graph = @import("antfly_local_sources").system_catalog_privileges;
     const authorization = @import("../../../system_catalog/authorization.zig");
     var names: std.ArrayList([]const u8) = .empty;
@@ -130,7 +130,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     if (server.cfg.auth_enabled and identity == null) return error.Forbidden;
     if (ddl.tenant_key != null and (!server.cfg.auth_enabled or !server_mod.ApiHttpServer.tenantOperator(identity orelse return error.Forbidden))) return error.Forbidden;
     if (identity) |authenticated| if (!(try server_mod.tablePermissionCurrentlyAllowed(authenticated, logical, .admin))) return error.Forbidden;
-    if (!server.source.vtable.supports_query_definitions) return error.UnsupportedSqlExecution;
+    if (!server.source.supports(.query_definitions)) return error.UnsupportedSqlExecution;
     // Publication is a separate topology-fenced operation; never turn a
     // definition mutation into a serving-generation switch implicitly.
     if (ddl.action == .enable or ddl.action == .disable) {

@@ -1855,6 +1855,7 @@ pub const MetadataHttpServer = struct {
     /// timeout while still honoring any shorter ingress or forwarded budget.
     const max_routing_request_budget_ms: u64 = 5_000;
 
+    catalog_features: u32 = metadata_api.catalog_capabilities.hosted(true),
     alloc: std.mem.Allocator = std.heap.page_allocator,
     transfers: snapshot_transfer.Transfers = .{},
     native_recovery: ?@import("query_population_job.zig").Port = null,
@@ -2468,7 +2469,7 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataCapabilities(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
-        return self.trackedJson(ctx, metadata_api.MetadataCapabilities{});
+        return self.trackedJson(ctx, metadata_api.MetadataCapabilities{ .catalog_features = self.catalog_features });
     }
 
     fn metadataLinearizableHead(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3266,7 +3267,7 @@ pub const MetadataHttpServer = struct {
                 routes.Routes.raft_mutation_outcome_not_proposed,
             );
         }
-        if (err == error.MetadataMutationOutcomeUnknown) {
+        if (err == error.MetadataMutationOutcomeUnknown or err == error.MetadataProposalApplyTimeout) {
             // Authority moved after the mutation may have been admitted. Emit
             // the broad retry hint without the non-admission proof so
             // at-most-once clients converge through observation instead of a
@@ -3419,7 +3420,12 @@ pub const MetadataHttpServer = struct {
             error.InvalidIdentifier,
             error.MemberTableOutsideScope,
             => ctx.status(400).text("invalid extension lifecycle request"),
-            else => metadataReadError(ctx, err),
+            // A read error cannot carry the proof a gateway needs to
+            // distinguish an unapplied catalog command from a lost reply.
+            else => {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
+                return metadataMutationError(ctx, err);
+            },
         };
     }
 
@@ -4289,10 +4295,8 @@ pub const MetadataHttpServer = struct {
         defer ctx.allocator.free(split_request.split_key);
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         self.tableOperations().requestSplit(ctx.allocator, requestContext(ctx), table_name, split_request) catch |err| {
-            if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied)
+            if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or err == error.MetadataProposalApplyTimeout)
                 return metadataMutationError(ctx, err);
-            if (err == error.MetadataProposalApplyTimeout)
-                return metadataMutationError(ctx, error.MetadataMutationOutcomeUnknown);
             return switch (err) {
                 error.TableNotFound, error.RangeNotFound => ctx.status(404).text("not found"),
                 error.DocIdentityNamespaceMismatch => ctx.status(409).text("doc identity namespace mismatch"),
@@ -4313,10 +4317,8 @@ pub const MetadataHttpServer = struct {
             return ctx.status(400).text("invalid merge request");
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         self.tableOperations().requestMerge(ctx.allocator, requestContext(ctx), table_name, merge_request) catch |err| {
-            if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied)
+            if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or err == error.MetadataProposalApplyTimeout)
                 return metadataMutationError(ctx, err);
-            if (err == error.MetadataProposalApplyTimeout)
-                return metadataMutationError(ctx, error.MetadataMutationOutcomeUnknown);
             return switch (err) {
                 error.TableNotFound, error.RangeNotFound => ctx.status(404).text("not found"),
                 error.DocIdentityNamespaceMismatch => ctx.status(409).text("doc identity namespace mismatch"),
@@ -8867,6 +8869,7 @@ test "metadata http server maps source split merge doc identity conflicts" {
                     .free_admin_snapshot = freeAdminSnapshot,
                     .request_split = requestSplit,
                     .request_merge = requestMerge,
+                    .extension_mutation = extensionMutation,
                 },
             };
         }
@@ -8925,6 +8928,12 @@ test "metadata http server maps source split merge doc identity conflicts" {
             return self.failure;
         }
 
+        fn extensionMutation(ptr: *anyopaque, _: std.mem.Allocator, _: operation.RequestContext, mutation: extension_operations.Mutation) !?extension_domain.InstalledExtension {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("records", mutation.configure.name);
+            return self.failure;
+        }
+
         fn requestMerge(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, req: MergeRequest) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
@@ -8963,7 +8972,10 @@ test "metadata http server maps source split merge doc identity conflicts" {
         defer unavailable_split.deinit();
         var unavailable_merge = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &table_params, "{\"donor_group_id\":10,\"receiver_group_id\":9}", MetadataHttpServer.metadataRequestTableMerge);
         defer unavailable_merge.deinit();
-        for ([_]*httpx.Response{ &unavailable_split, &unavailable_merge }) |response| {
+        const params = [_]httpx.RouteParam{.{ .name = "extension_name", .value = "records" }};
+        var unavailable_config = try server.executeTypedHandlerWithBodyForTest(.PUT, "/internal/v1/extensions/records/config", &params, "{\"config_json\":\"{}\"}", MetadataHttpServer.metadataConfigureExtension);
+        defer unavailable_config.deinit();
+        for ([_]*httpx.Response{ &unavailable_split, &unavailable_merge, &unavailable_config }) |response| {
             try std.testing.expectEqual(@as(u16, 503), response.status.code);
             const outcome = response.headers.get(routes.Routes.raft_mutation_outcome_header).?;
             try std.testing.expectEqualStrings(

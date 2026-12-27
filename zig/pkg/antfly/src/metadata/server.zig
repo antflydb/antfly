@@ -21,6 +21,7 @@ const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = storage_source_options.control_only;
 const metadata_mod = @import("domain.zig");
 const metadata_authority = @import("authority.zig");
+const catalog_admission = @import("catalog_admission.zig");
 const service = @import("service.zig");
 const transition_state = @import("transition_state.zig");
 const metadata_storage = @import("storage/mod.zig");
@@ -1179,31 +1180,36 @@ const MetadataAdminHttpRuntime = struct {
         ctx: *httpx.Context,
         next: *httpx.Next,
     ) anyerror!httpx.Response {
-        if (!@import("../api/http_routes.zig").isPublicRestorePath(ctx.request.uri.path)) return next.call(ctx);
-        const local_leader = self.mux.ensureRestoreLeadershipIfLocalLeader() catch |err| {
-            if (!metadata_authority.isRetryableLeadershipPreparationError(err)) return err;
-            return self.metadataNotLeader(ctx);
-        };
-        // A present follower row can be arbitrarily stale after leadership
-        // handoff. Job detail polls need the same authority as list/mutations.
-        if (!local_leader) return self.metadataNotLeader(ctx);
-        return next.call(ctx) catch |err| {
-            if (!metadata_authority.retryRestoreRead(ctx.request.method == .GET, err)) return err;
-            try ctx.setHeader("Retry-After", "1");
-            return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
-        };
+        return catalog_admission.handle(self, ctx, next);
     }
 
-    fn metadataNotLeader(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context) !httpx.Response {
-        _ = ctx.status(503);
-        try ctx.setHeader("content-type", "application/json");
-        try ctx.setHeader("Retry-After", "1");
-        try ctx.setHeader(
-            raft_transport.http_common.metadata_not_leader_header,
-            raft_transport.http_common.metadata_not_leader_value,
-        );
-        _ = ctx.response.body("{\"error\":\"metadata leader unavailable\"}");
-        return ctx.response.build();
+    pub fn hasPublicCatalog(_: *MetadataAdminHttpRuntime) bool {
+        return true;
+    }
+
+    pub fn readError(_: *MetadataAdminHttpRuntime, err: anyerror) anyerror {
+        return err;
+    }
+
+    pub fn internalRequest(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
+        // The host installs the API kernel's service-principal middleware
+        // immediately after catalog admission for both internal route sets.
+        return next.call(ctx);
+    }
+
+    pub fn admitWorker(self: *MetadataAdminHttpRuntime, worker: catalog_admission.Worker) !catalog_admission.Handling {
+        switch (worker) {
+            .rewrite, .privacy, .transaction_status, .agent => return .routed,
+            .restore => {
+                const term = self.mux.svc.localMetadataLeadershipTerm() orelse return .unavailable;
+                if (!try self.mux.ensureRestoreLeadershipIfLocalLeader()) return .unavailable;
+                // Recheck even when the local store was loaded in this term.
+                // An isolated voter can retain the same cached term.
+                try self.mux.svc.ensureLinearizableRead();
+                if (self.mux.svc.localMetadataLeadershipTerm() != term) return .unavailable;
+                return .local;
+            },
+        }
     }
 };
 

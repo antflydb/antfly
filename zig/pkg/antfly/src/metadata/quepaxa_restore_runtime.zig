@@ -188,7 +188,7 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .register = register, .update = update, .available = available, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+            return .{ .ptr = self, .catalog_features = @import("catalog_capabilities.zig").hosted(self.sessions != null), .register = register, .update = update, .available = available, .require_current = requireCurrent, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
         }
 
         fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
@@ -263,6 +263,11 @@ pub fn Runtime(comptime Group: type) type {
             const token = try self.group.acquireWork();
             if (token.generation != generation or !isCurrent(ptr, generation)) return error.NotLeader;
             return token;
+        }
+
+        fn requireCurrent(ptr: *anyopaque) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            _ = try capture(ptr, self.dispatch.ready.load(.acquire));
         }
 
         fn available(ptr: *anyopaque) bool {
