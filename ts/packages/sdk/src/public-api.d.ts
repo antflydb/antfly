@@ -10689,7 +10689,7 @@ export interface components {
             /** @description Match any of these reasons. Valid only with needs_review. */
             reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description Maximum source records per advance.
+             * @description Maximum source records per shard per advance.
              * @default 100
              */
             limit?: number;

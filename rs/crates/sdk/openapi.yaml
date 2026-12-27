@@ -31246,7 +31246,7 @@ components:
           minimum: 1
           maximum: 1000
           default: 100
-          description: Maximum source records per advance.
+          description: Maximum source records per shard per advance.
     DocumentArtifactReprocessJobStartRequest:
       type: object
       description: Request to create a durable table artifact reprocess job.

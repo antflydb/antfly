@@ -90,8 +90,10 @@ a subset of the review queue.
 A 200 response means no job was created, including when the requested model
 is already active. A 202 response includes the queued job. Inspect its ID,
 then POST to `/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance`
-for each bounded pass. The limit counts source records per advance. A job
-can cover the whole table. Use the existing status and cancel routes.
+for each bounded pass. Each shard scans at most `limit` source records
+per advance. A job can cover the whole table. Dropping the table makes the job
+inaccessible even after recreating it under the same name.
+Use the existing status and cancel routes.
 Cancellation stops subsequent admission. It leaves the model installed.
 Check actual page results and publication receipts before promotion.
 
