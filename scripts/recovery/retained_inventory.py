@@ -70,7 +70,7 @@ from recovery.index_controls import (
     wal_store,
     CONTROL_SEGMENT_KINDS,
     INDEX_DIRECTORIES,
-    VECTOR_SUFFIXES,
+    vector_file_candidate,
     secondary_envelopes,
     validate_authority_pin,
     SOURCE_CONTROL_NAMES,
@@ -1281,7 +1281,7 @@ def directory_envelope_members(
                     or (item.name == "wal.log" and table_primary(directory))
                     or directory.name in INDEX_DIRECTORIES
                     or repair_candidate(item.name)
-                    or item.name.endswith(VECTOR_SUFFIXES)
+                    or vector_file_candidate(item.name)
                     or "indexes" in directory.parts
                     or "change_journal" in directory.parts
                 ):

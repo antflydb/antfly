@@ -848,9 +848,12 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
         frozen_index_controls(root, primaries[primary], members, set())
 
 
-def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
+@pytest.mark.parametrize(
+    "name", ["block-2-4.afvb", "wal-1.afvw.tmp-7", "metadata-1.afvmeta.tmp-2"]
+)
+def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path, name):
     root = tmp_path.resolve()
-    misplaced = root / "block-2-4.afvb"
+    misplaced = root / name
     misplaced.write_bytes(b"unexpected")
     _, _, files, _ = retention.directory_envelope_members(root)
     assert misplaced in files
@@ -858,6 +861,46 @@ def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
         retention.check_vector_coverage(root, files, [], [], root)
     with pytest.raises(ValueError, match="unknown vector file location"):
         collector.ReplicaIndexes(None, None).extend([], files, {root: {}})
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [
+        "table-db",
+        "table-db/.repair-shadow-a",
+        "table-db.restore-stage-1-a/.shadow-128",
+        "table-db/frozen-archive-" + "ac" * 32,
+    ],
+)
+@pytest.mark.parametrize(
+    "lane,member,error",
+    [
+        ("source-vectors", "metadata-3.afvmeta", "plaintext vector metadata"),
+        ("vector-blocks", "metadata-9.afvmeta.tmp-4", "plaintext vector metadata"),
+        ("source-vectors", "SOURCE_DIRECTORY.tmp-9", "unfinished vector"),
+        ("source-vectors", "GC_DEADLINE.tmp-6", "unfinished vector"),
+        ("vector-blocks", "compact-7-3.tmp.tmp-11", "unfinished vector"),
+        ("vector-blocks", "spool-" + "ab" * 16 + "-1.tmp.tmp-7", "unfinished vector"),
+        ("indexes/dense/posting-segments", "AUTHORITY.tmp-0", "unfinished vector"),
+    ],
+)
+def test_vector_caches_and_unfinished_publications_block_retirement(
+    tmp_path, generation, lane, member, error
+):
+    root = tmp_path.resolve()
+    primary = root / generation.split("/.")[0]
+    path = root / generation / lane / member
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"unpublished")
+    _, required, files, _ = retention.directory_envelope_members(root)
+    assert primary / "directory.key" in required and path in files
+    with pytest.raises(ValueError, match=error):
+        collector.ReplicaIndexes(None, None).extend([], files, {primary: {}})
+    with pytest.raises(ValueError, match=error):
+        retention.check_vector_coverage(root, files, [], [], root)
+    with pytest.raises(ValueError, match=error):
+        verify_mounted_files({root: "restored"}, {"restored"}, {})
+    assert path.read_bytes() == b"unpublished"
 
 
 @pytest.mark.parametrize(

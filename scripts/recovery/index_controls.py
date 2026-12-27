@@ -41,6 +41,8 @@ CONTROL_SEGMENT_KINDS = {
 }
 
 VECTOR_SUFFIXES = (".afvw", ".afpw", ".afvb", ".afps")
+VECTOR_METADATA = ".afvmeta"
+VECTOR_INPUT_SUFFIXES = (*VECTOR_SUFFIXES, VECTOR_METADATA)
 INDEX_DIRECTORIES = {
     "vector-blocks": "exact_vector",
     "source-vectors": "source_vector",
@@ -1725,16 +1727,27 @@ def require_posting_owner(path, item):
         raise ValueError(f"vector posting index owner differs from inventory: {path}")
 
 
+def vector_file_candidate(name):
+    """Retain unpublished siblings for inspection even outside the expected lane."""
+    return name.endswith(VECTOR_INPUT_SUFFIXES) or (
+        ".tmp-" in name and name.partition(".tmp-")[0].endswith(VECTOR_INPUT_SUFFIXES)
+    )
+
+
 def native_member(path):
     """Return the native file identity within a vector store, independent of CURRENT."""
     kind = INDEX_DIRECTORIES.get(path.parent.name)
     if kind is None:
-        if path.name.endswith(VECTOR_SUFFIXES):
+        if vector_file_candidate(path.name):
             raise ValueError(f"unknown vector file location: {path}")
         return None
     # Stopped stores cannot attest a build spool or unfinished publication.
     # Only the storage owner may clean those up before a new audit.
     base, separator, _ = path.name.partition(".tmp-")
+    # The optional mapped metadata cache has no protected encoding. Even a
+    # cache for a live generation cannot inherit a directory key receipt.
+    if base.endswith(VECTOR_METADATA):
+        raise ValueError(f"plaintext vector metadata cache: {path}")
     if (
         separator
         and (
@@ -1742,7 +1755,7 @@ def native_member(path):
             or base in SOURCE_CONTROL_NAMES
             or base.endswith(VECTOR_SUFFIXES)
         )
-    ) or (path.name.startswith(("spool-", "compact-")) and path.suffix == ".tmp"):
+    ) or (base.startswith(("spool-", "compact-")) and base.endswith(".tmp")):
         raise ValueError(f"unfinished vector publication: {path}")
     if kind == "source_vector" and path.name in SOURCE_CONTROL_NAMES:
         return dict(format="directory_source_control", control_name=path.name)
