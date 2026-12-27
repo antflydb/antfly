@@ -2232,3 +2232,23 @@ topology activation, managed rollout contents and application state.
 The seven recovery suites with the existing CLI `6d7a4a1181e9` and
 embedded library `09083e75f644` passed 3,398 cases with no skips.
 This run used local files and simulated cloud inventory.
+
+### Standby verifier consistency and managed ranking
+
+At `b131a03202` the retirement verifier requires matching archive digests,
+roles and enrollment counts across mirrors. The 81 standby and rotation
+resume cases passed with the offline fixture built from `ee14c73573`
+(SHA-256 prefix `8aa5021299b2`). That revision binds managed floors and
+pending rollout rows to the checkpoint group and cluster. On macOS arm64,
+stripped baseline Debug passed 51 focused Zig tests and 12 offline cases,
+including all nine verifier archive cases. The locked CI subset passed
+all ten cases locally. The transport report suites passed 734 tests.
+The historical server focus now requires 15 cases.
+
+At `070cbcb04b` the stripped baseline Debug managed SQL suite passed 23
+tests on macOS arm64. The compilation case checks projection and hidden
+sort dependencies independently across joined tables. All 199 architecture
+tests passed. The clustered range case now exercises score access after
+grant withdrawal. It was collected but still needs a rebuilt server, as
+do the historical server cases. Hosted CI and live quorum activation
+remain separate checks.
