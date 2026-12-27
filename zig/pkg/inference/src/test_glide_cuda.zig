@@ -202,6 +202,10 @@ test "Decider CUDA v1.2 joint token and probability parity" {
     try deciderParity(.cuda);
 }
 
+test "Decider Metal focused test closure" {
+    _ = @import("ops/metal/gated_delta_core.zig");
+}
+
 test "Decider Metal v1.2 joint token and probability parity" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     try deciderParity(.metal);

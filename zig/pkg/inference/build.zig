@@ -1817,7 +1817,12 @@ pub fn build(b: *std.Build) void {
         const cuda_tests = b.addTest(.{
             .name = suite[0] ++ "-tests",
             .max_rss = suite[2] * 1024 * 1024 * 1024,
-            .filters = if (std.mem.eql(u8, suite[0], "glide-cuda")) &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" } else &.{suite[1]},
+            .filters = if (std.mem.eql(u8, suite[0], "glide-cuda"))
+                &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" }
+            else if (std.mem.eql(u8, suite[0], "decider-metal"))
+                &.{ suite[1], "Metal packed depthwise gated delta" }
+            else
+                &.{suite[1]},
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/test_glide_cuda.zig"),
                 .target = target,
