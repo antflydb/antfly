@@ -330,6 +330,31 @@ pub const ReplicatedState = struct {
         self.* = undefined;
     }
 
+    /// Check a private rebuild before the activation fence. A binding
+    /// must resolve in both directions and either have a committed vector
+    /// or carry a request that the next leader can actually plan. Tombstones
+    /// and graph-only keys waiting for local replay are not source members.
+    pub fn requireShadowBindings(self: *const ReplicatedState) !void {
+        if (self.bindings.count() != self.key_of.count()) return error.RepairSourceCoverageIncomplete;
+        var bound = self.bindings.iterator();
+        while (bound.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const reverse = self.key_of.get(entry.value_ptr.*) orelse return error.RepairSourceCoverageIncomplete;
+            if (key.len == 0 or !std.mem.eql(u8, key, reverse)) return error.RepairSourceCoverageIncomplete;
+            if (!self.dirty.contains(key) and self.replica.liveDigest(key) == null)
+                return error.RepairSourceCoverageIncomplete;
+        }
+        var pending = self.dirty.iterator();
+        while (pending.next()) |entry| {
+            const digest = entry.value_ptr.digest;
+            const needs_binding = digest == refresh_digest or digest & 1 != 0;
+            if (!needs_binding and digest != delete_digest and digest != awaiting_binding)
+                return error.RepairSourceCoverageIncomplete;
+            if (self.bindings.contains(entry.key_ptr.*) != needs_binding)
+                return error.RepairSourceCoverageIncomplete;
+        }
+    }
+
     pub fn stats(self: *const ReplicatedState) Stats {
         const index = self.replica.index;
         return .{
@@ -432,24 +457,30 @@ pub const ReplicatedState = struct {
     }
 
     fn bind(self: *ReplicatedState, key: []const u8, vector_id: u64) !void {
-        if (self.bindings.getEntry(key)) |e| {
-            if (e.value_ptr.* == vector_id) return;
-            _ = self.key_of.remove(e.value_ptr.*);
-            e.value_ptr.* = vector_id;
-            try self.key_of.put(self.alloc, vector_id, e.key_ptr.*);
-            return;
-        }
-        const owned = try self.alloc.dupe(u8, key);
-        errdefer self.alloc.free(owned);
-        try self.bindings.ensureUnusedCapacity(self.alloc, 1);
+        const current = self.bindings.get(key);
+        if (current == vector_id) return;
+        // Reserve before detaching either side of the one-to-one mapping.
+        // A vector id can move to a new key or to another existing key.
+        // In both cases the displaced graph entry needs a committed delete,
+        // even if its value has not reached the graph yet.
+        const owned = if (current == null) try self.alloc.dupe(u8, key) else null;
+        errdefer if (owned) |bytes| self.alloc.free(bytes);
+        if (owned != null) try self.bindings.ensureUnusedCapacity(self.alloc, 1);
         try self.key_of.ensureUnusedCapacity(self.alloc, 1);
         if (self.key_of.get(vector_id)) |old_key| {
-            // A vector id rebound to a new key: drop the stale binding.
+            try self.markDirty(old_key, delete_digest);
             const kv = self.bindings.fetchRemove(old_key).?;
             self.alloc.free(kv.key);
         }
-        self.bindings.putAssumeCapacity(owned, vector_id);
-        self.key_of.putAssumeCapacity(vector_id, owned);
+        if (owned) |bytes| {
+            self.bindings.putAssumeCapacity(bytes, vector_id);
+            self.key_of.putAssumeCapacity(vector_id, bytes);
+        } else {
+            _ = self.key_of.remove(current.?);
+            const entry = self.bindings.getEntry(key).?;
+            entry.value_ptr.* = vector_id;
+            self.key_of.putAssumeCapacity(vector_id, entry.key_ptr.*);
+        }
     }
 
     fn markDirty(self: *ReplicatedState, key: []const u8, digest: u64) !void {
@@ -970,12 +1001,13 @@ pub const ReplicatedState = struct {
         if (@import("antfly_hash").Crc32.hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return error.InvalidLeannState;
         var input: std.Io.Reader = .fixed(body);
         var r = leann.Frame{ .input = &input, .remaining = body.len };
-        return readBody(alloc, opts, &r);
+        return readBody(alloc, opts, &r, .plaintext);
     }
 
-    pub fn readBody(alloc: Allocator, opts: Options, r: *leann.Frame) !ReplicatedState {
+    pub fn readBody(alloc: Allocator, opts: Options, r: *leann.Frame, comptime source: enum { plaintext, protected }) !ReplicatedState {
         r.expectMagic(magic) catch return error.InvalidLeannState;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannState;
+        if (source == .protected and version != format_version) return error.InvalidLeannState;
         if (version == 0 or version > format_version) return error.InvalidLeannState;
         const seal = if (version >= 3) try readReplaySeal(r) else null;
         const applied = r.takeInt(u64, .little) catch return error.InvalidLeannState;
@@ -1494,6 +1526,49 @@ test "leann replicated state: a recovering owner still plans tombstones range dr
     try testing.expectEqual(@as(u64, 18), receiver.stats().live);
     try testing.expectEqual(@as(u64, 17), receiver.stats().dirty);
     try testing.expect(!receiver.needsPlan());
+}
+
+test "leann replicated state: vector id reassignment fences the displaced key across restart" {
+    const alloc = testing.allocator;
+    const opts = Options{ .replica = .{ .config = .{ .dims = 4, .max_degree = 8 }, .build_threshold = 20 } };
+    for ([_]bool{ false, true }) |already_bound| {
+        var primary = TestPrimary{ .alloc = alloc };
+        defer primary.deinit();
+        var state = try ReplicatedState.init(alloc, opts);
+        defer state.deinit();
+        state.loader = primary.loader();
+        const old = [_]f32{ 1, 0, 0, 0 };
+        const next = [_]f32{ 0, 1, 0, 0 };
+        try primary.put(1, &old);
+        try state.noteWrites(&[_]TestItem{.{ .vector_id = 1, .vector = &old, .metadata = "old" }}, &.{});
+        if (already_bound) {
+            try primary.put(2, &next);
+            try state.noteWrites(&[_]TestItem{.{ .vector_id = 2, .vector = &next, .metadata = "next" }}, &.{});
+        }
+        var initial = (try state.plan(alloc)).?;
+        defer initial.deinit(alloc);
+        try testing.expectEqual(replica_mod.Outcome.applied, try state.applyRecord(initial.record, 1));
+        try primary.put(1, &next);
+        try state.noteWrites(&[_]TestItem{.{ .vector_id = 1, .vector = &next, .metadata = "next" }}, &.{});
+        try testing.expect(!state.covers(state.coverageTarget()));
+        const saved = try state.encode(alloc);
+        defer alloc.free(saved);
+        var reopened = try ReplicatedState.decode(alloc, opts, saved);
+        defer reopened.deinit();
+        reopened.loader = primary.loader();
+        try testing.expectEqualStrings("next", reopened.key_of.get(1).?);
+        try testing.expect(!reopened.key_of.contains(2));
+        try testing.expect(!reopened.bindings.contains("old"));
+        const fence = reopened.coverageTarget();
+        try testing.expect(!reopened.covers(fence));
+        var changes = (try reopened.plan(alloc)).?;
+        defer changes.deinit(alloc);
+        try testing.expectEqual(replica_mod.Outcome.applied, try reopened.applyRecord(changes.record, 2));
+        try testing.expect(reopened.covers(fence));
+        try testing.expect(!reopened.replica.contains("old"));
+        try testing.expectEqual(replica_mod.vectorDigest(&next), reopened.replica.liveDigest("next").?);
+        try testing.expectEqual(@as(u64, 1), reopened.stats().live);
+    }
 }
 
 test "leann replicated state: a late insert after forget needs independent proof of absence" {

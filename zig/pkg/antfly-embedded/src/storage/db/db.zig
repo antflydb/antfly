@@ -25400,7 +25400,7 @@ pub const DB = struct {
                                 try countDirectFieldVectorsAtCut(&shadow_ctx, completed_dense)
                             else
                                 count;
-                            if (!denseCoverageMatchesTarget(completed_dense.index.stats().active_count, expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
+                            if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(completed_dense), expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
                         } else if (cooperative_snapshot_build) {
                             // A count observed between slices is not a stable
                             // coverage assertion. Require the durable,
@@ -25519,7 +25519,7 @@ pub const DB = struct {
             }
             if (!cooperative_snapshot_build) {
                 if (expected_snapshot_coverage) |expected| {
-                    if (!denseCoverageMatchesTarget(built_entry.index.stats().active_count, expected)) {
+                    if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(built_entry), expected)) {
                         return error.RepairSourceCoverageIncomplete;
                     }
                 }
@@ -25585,6 +25585,13 @@ pub const DB = struct {
             candidate_reopenable = durable_repair_id != null;
             const advanced = yield_progress.checkpoint_advanced or initial_catch_up.merge_progress or converged_sequence > persisted_candidate_sequence;
             return .{ .checkpoint_advanced = durable_repair_id != null and advanced, .reprocessed = reprocessed_this_pass, .yielded = true };
+        }
+        // Validate the private binding maps before taking the writer
+        // fence. Fenced replay maintains the bijection and checks only the
+        // exact source count, never a corpus-sized scan under activation.
+        if (cfg.kind == .dense_vector) {
+            const entry = shadow_manager.denseIndex(cfg.name) orelse return error.IndexNotFound;
+            if (entry.index.leann) |graph| try graph.requireShadowBindings();
         }
         // A generation manifest is a promise that the candidate is
         // independently recoverable. Snapshot construction can legitimately
@@ -25877,7 +25884,7 @@ pub const DB = struct {
             if (denseIndexIsArtifactBacked(dense_entry)) {
                 const expected = (try denseTargetCountForIndexContext(self.async_context, cfg.name)) orelse
                     return error.RepairSourceCoverageIncomplete;
-                if (!denseCoverageMatchesTarget(dense_entry.index.stats().active_count, expected)) {
+                if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(dense_entry), expected)) {
                     return error.RepairSourceCoverageIncomplete;
                 }
             } else if (dense_entry.managed_direct_field) {
@@ -25885,7 +25892,7 @@ pub const DB = struct {
                 // outcome tuple. Complete snapshot + fenced journal replay is
                 // the proof in that case; a complete tuple strengthens it.
                 if (try denseTargetCountForIndexContext(self.async_context, cfg.name)) |expected| {
-                    if (!denseCoverageMatchesTarget(dense_entry.index.stats().active_count, expected)) return error.RepairSourceCoverageIncomplete;
+                    if (!denseCoverageMatchesTarget(try shadowDenseSourceCount(dense_entry), expected)) return error.RepairSourceCoverageIncomplete;
                 }
             }
         }
@@ -25931,6 +25938,23 @@ pub const DB = struct {
                 .baseline = guard,
             });
             try self.ensureRepairActivationDeadline(activation_deadline_ns);
+        };
+        if (cfg.kind == .dense_vector) if (build_source_guard) |guard| if (guard.boundary) |boundary| {
+            const dense = shadow_manager.denseIndex(cfg.name) orelse return error.IndexNotFound;
+            if (dense.index.leann) |graph| {
+                // Source snapshot, replay and gap verification have converged
+                // under the writer fence. Publish inside the shadow before
+                // either the ready manifest or the active pointer can escape.
+                try graph.publishRebuiltProjection(.{
+                    .root = self.root_incarnation,
+                    .namespace = boundary.authority.namespace,
+                    .generation = shadow_manager.coverageGenerationForIndex(cfg.name) orelse return error.IndexNotFound,
+                    .config_hash = types.indexConfigHash(cfg),
+                    .applied_sequence = reached_target,
+                    .baseline = guard,
+                });
+                try self.ensureRepairActivationDeadline(activation_deadline_ns);
+            }
         };
         try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(
             self.core.index_manager.generationContext(),
@@ -26260,6 +26284,11 @@ pub const DB = struct {
         if (gap_sequences > max_gap_sequences or observed_ns_per_sequence == 0) return false;
         const estimated_pause_ns = std.math.mul(u64, gap_sequences, observed_ns_per_sequence) catch std.math.maxInt(u64);
         return estimated_pause_ns <= max_pause_ns;
+    }
+
+    fn shadowDenseSourceCount(entry: *const index_manager_mod.IndexManager.DenseIndex) !u64 {
+        if (entry.index.leann) |graph| return graph.shadowSourceCount();
+        return entry.index.stats().active_count;
     }
 
     fn checkpointShadowReplacement(
@@ -48264,7 +48293,11 @@ pub const DB = struct {
                 if (!std.meta.eql(active, requests.authority.?) or !std.mem.eql(u8, &active.catalog_digest, &catalogs.digest())) return error.ArtifactCatalogDrift;
             }
             const cfg = self.core.index_manager.get(node.name) orelse return error.ArtifactCatalogDrift;
-            if (cfg.kind != .full_text or cfg.coverage_generation != node.generation) return error.ArtifactCatalogDrift;
+            if (cfg.kind != node.index_kind or self.core.index_manager.coverageGenerationForIndex(node.name) != node.generation) return error.ArtifactCatalogDrift;
+            if (cfg.kind == .dense_vector) {
+                const entry = self.core.index_manager.denseIndex(node.name) orelse return error.ArtifactCatalogDrift;
+                if (entry.index.leann == null) return error.ArtifactCatalogDrift;
+            } else if (cfg.kind != .full_text) return error.ArtifactCatalogDrift;
             _ = try self.createGenerationRepairIntent(scratch, cfg.*, .artifact_baseline_adoption, 0, 0, null);
             return;
         }
@@ -52453,6 +52486,7 @@ pub const DB = struct {
         const targets = try self.core.index_manager.captureLeannCoverageTargets(self.alloc);
         defer index_manager_mod.IndexManager.freeLeannCoverageTargets(self.alloc, targets);
         if (targets.len == 0) return;
+        errdefer self.core.index_manager.traceLeannCoverageLag(targets);
         const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io() orelse return error.BackendRuntimeIoUnavailable;
         while (!self.core.index_manager.leannCoverageReached(targets)) {
             try wait.check();
@@ -76756,7 +76790,7 @@ fn applyDerivedBatchToIndexReplayContext(
         const total_start_ns = monotonicTimeNs();
         try applyDerivedBatchToIndexContextProfiled(&async_ctx, batch, index_ref, &profile, true, null);
         const index_sync_start_ns = monotonicTimeNs();
-        try ctx.index_manager.syncReplayStateByName(ctx.store, index_ref.name);
+        try ctx.index_manager.syncWithinReplayWindow(ctx.store, index_ref);
         recordProfileNs(&profile, &profile.index_sync_ns, index_sync_start_ns);
         profile.total_ns += monotonicTimeNs() - total_start_ns;
         logDerivedWorkerProfile(index_ref, batch, profile);
@@ -76767,7 +76801,7 @@ fn applyDerivedBatchToIndexReplayContext(
         // it through the ordinary foreground helper would correctly reject
         // the already-active capture as unrelated ownership.
         try applyDerivedBatchToIndexContextProfiled(&async_ctx, batch, index_ref, null, true, null);
-        try ctx.index_manager.syncReplayStateByName(ctx.store, index_ref.name);
+        try ctx.index_manager.syncWithinReplayWindow(ctx.store, index_ref);
     }
     return true;
 }
@@ -78807,7 +78841,7 @@ fn finishDerivedCatchUpWindow(ctx_ptr: *anyopaque, index_ref: index_manager_mod.
     {
         var index_apply_guard = try resources.index_manager.lockManagedIndexApply(index_ref);
         defer index_apply_guard.unlock();
-        try resources.index_manager.finishDenseStreamingReplaySessionByNameWithOptions(index_ref.name, denseCatchUpFinishOptions());
+        try resources.index_manager.finishDenseReplayWindowLocked(index_ref.name, denseCatchUpFinishOptions(), replay_ctx.dense_window_sequence);
         if (replay_ctx.dense_capture_lease) |lease| {
             if (lease.ownsLifecycle()) {
                 if (replay_ctx.dense_window_sequence == 0) return error.InvalidDerivedApplyState;
@@ -78875,7 +78909,7 @@ fn finishDerivedCatchUpWindowContext(ctx_ptr: *anyopaque, index_ref: index_manag
     {
         var index_apply_guard = try replay_ctx.batch.index_manager.lockManagedIndexApply(index_ref);
         defer index_apply_guard.unlock();
-        try replay_ctx.batch.index_manager.finishDenseStreamingReplaySessionByNameWithOptions(index_ref.name, denseCatchUpFinishOptions());
+        try replay_ctx.batch.index_manager.finishDenseReplayWindowLocked(index_ref.name, denseCatchUpFinishOptions(), replay_ctx.dense_window_sequence);
         if (replay_ctx.dense_capture_lease) |lease| {
             if (lease.ownsLifecycle()) {
                 if (replay_ctx.dense_window_sequence == 0) return error.InvalidDerivedApplyState;
@@ -81569,7 +81603,7 @@ fn finishDerivedCatchUpSessionAsync(
         if (session.lease) |lease|
             try ctx.index_manager.validateDensePostingCaptureLeaseByName(index_ref.name, lease);
         const streaming_started_ns = monotonicTimeNs();
-        try ctx.index_manager.finishDenseStreamingReplaySessionByNameWithOptions(index_ref.name, finish_options);
+        try ctx.index_manager.finishDenseReplayWindowLocked(index_ref.name, finish_options, applied_sequence);
         streaming_finish_ns = elapsedSince(streaming_started_ns);
         streaming_session_finished = true;
         const capture_started_ns = monotonicTimeNs();

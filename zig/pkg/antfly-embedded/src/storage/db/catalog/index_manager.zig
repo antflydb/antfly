@@ -1523,6 +1523,7 @@ pub const IndexManager = struct {
     /// Recently re-embedded vectors of transient LEANN indexes (32 MiB).
     leann_reembed_cache: leann_store_mod.ManagedReembedCache = .{ .limit_bytes = 32 << 20 },
     leann_range_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    leann_next_lag_trace_ns: platform.atomic.Value(u64) = .init(0),
     text_main_backend: persistent_mod.MainBackend,
     text_main_native_catalog_sink: ?persistent_mod.NativeCatalogSink = null,
     text_lsm_storage: ?lsm_backend_mod.Storage,
@@ -10626,6 +10627,15 @@ pub const IndexManager = struct {
         return error.IndexNotFound;
     }
 
+    pub fn syncWithinReplayWindow(self: *IndexManager, store: *docstore_mod.DocStore, index_ref: ManagedIndexRef) !void {
+        if (index_ref.kind != .dense_vector) return self.syncReplayStateByName(store, index_ref.name);
+        var guard = try self.lockManagedIndexApply(index_ref);
+        defer guard.unlock();
+        const entry = self.denseIndex(index_ref.name) orelse return error.IndexNotFound;
+        try entry.index.syncWithinReplayWindow();
+        try entry.index.checkpointLsmWalAfterDurableBoundary();
+    }
+
     pub fn syncReplayStateByName(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8) !void {
         for (self.text_indexes.items) |*entry| {
             if (std.mem.eql(u8, entry.config.name, name)) {
@@ -11037,18 +11047,18 @@ pub const IndexManager = struct {
         root: u128,
         generation: u64,
         checkpoint: apply_state.ProjectionCheckpoint,
-        leann_records: bool,
+        leann_seal: ?leann_replicated_mod.ReplaySeal,
 
         pub fn deinit(self: *@This()) void {
             self.alloc.free(self.admission_key);
-            if (self.leann_records) self.apply_guard.manager.leann_records_mutex.unlock();
+            if (self.leann_seal != null) self.apply_guard.manager.leann_records_mutex.unlock();
             self.apply_guard.unlock();
             self.* = undefined;
         }
 
         pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
             try self.snapshot.requireCurrent(txn);
-            if (self.leann_records and self.apply_guard.manager.leann_range_pending.load(.acquire)) return error.EnrichmentSourceChanged;
+            if (self.leann_seal != null and self.apply_guard.manager.leann_range_pending.load(.acquire)) return error.EnrichmentSourceChanged;
             if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
             _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
             return error.EnrichmentSourceChanged;
@@ -11059,6 +11069,11 @@ pub const IndexManager = struct {
     /// agree. Never grant a certificate from a mutable vector count alone.
     /// Hold both leases through the evidence commit, as for full text.
     pub fn tryValidateDenseProjection(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64) !?DenseProjectionGuard {
+        return self.tryValidateDenseProjectionWithAdoptionHint(alloc, snapshot, index_name, expected_generation, null);
+    }
+
+    pub fn tryValidateDenseProjectionWithAdoptionHint(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64, needs_adoption: ?*bool) !?DenseProjectionGuard {
+        if (needs_adoption) |hint| hint.* = false;
         if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
         var catalog_owned = true;
         defer if (catalog_owned) self.catalog_mutex.unlockShared();
@@ -11093,22 +11108,31 @@ pub const IndexManager = struct {
         if (rebuilding != .absent) return null;
         var records_owned = false;
         defer if (records_owned) self.leann_records_mutex.unlock();
+        var verified_seal: ?leann_replicated_mod.ReplaySeal = null;
         if (entry.index.leann) |graph| {
             if (!self.leann_records_mutex.tryLock()) return null;
             records_owned = true;
-            if (self.leann_range_pending.load(.acquire) or !try graph.tryValidateProjection(.{
+            if (self.leann_range_pending.load(.acquire)) return null;
+            switch (try graph.projectionStatus(.{
                 .root = self.artifact_projection_root,
                 .namespace = snapshot.authority.namespace,
                 .generation = expected_generation,
                 .config_hash = checkpoint.config_hash,
                 .applied_sequence = checkpoint.applied_sequence,
-            }, checkpoint.published_count)) return null;
+            }, checkpoint.published_count)) {
+                .pending => return null,
+                .rebuild => {
+                    if (needs_adoption) |hint| hint.* = true;
+                    return null;
+                },
+                .ready => |seal| verified_seal = seal,
+            }
         }
         const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
         records_owned = false;
         catalog_owned = false;
         apply_owned = false;
-        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint, .leann_records = entry.index.leann != null };
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint, .leann_seal = verified_seal };
     }
 
     /// LEANN has no HBC posting generation. Publish its replay boundary
@@ -11120,23 +11144,28 @@ pub const IndexManager = struct {
         defer guard.unlock();
         const entry = self.denseIndex(update.index_name) orelse return error.IndexNotFound;
         const graph = entry.index.leann orelse return;
+        const cut = try self.leannReplayBoundaryLocked(store, entry, update) orelse return;
+        try graph.publishReplaySeal(cut.seal, cut.previous_sequence);
+    }
+
+    fn leannReplayBoundaryLocked(self: *IndexManager, store: *docstore_mod.DocStore, entry: *const DenseIndex, update: apply_state.AppliedSequenceUpdate) !?leann_store_mod.ReplayBoundary {
         const config_hash = types.indexConfigHash(entry.config);
         if (update.config_hash != config_hash) return error.ArtifactCatalogDrift;
-        const namespace, const previous = blk: {
-            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
-            defer read.abort();
-            const selected = (try @import("../artifact_publication.zig").authority(&read)) orelse return;
-            const progress = try apply_state.loadProjectionCheckpointTxn(&read, update.index_name);
-            if (progress.applied_sequence != 0 and progress.config_hash != config_hash) return;
-            break :blk .{ selected.namespace, progress.applied_sequence };
+        var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const selected = (try @import("../artifact_publication.zig").authority(&read)) orelse return null;
+        const progress = try apply_state.loadProjectionCheckpointTxn(&read, update.index_name);
+        if (progress.applied_sequence != 0 and progress.config_hash != config_hash) return null;
+        return .{
+            .seal = .{
+                .root = self.artifact_projection_root,
+                .namespace = selected.namespace,
+                .generation = coverageGenerationForConfig(entry.config),
+                .config_hash = config_hash,
+                .applied_sequence = update.sequence,
+            },
+            .previous_sequence = progress.applied_sequence,
         };
-        try graph.publishReplaySeal(.{
-            .root = self.artifact_projection_root,
-            .namespace = namespace,
-            .generation = coverageGenerationForConfig(entry.config),
-            .config_hash = config_hash,
-            .applied_sequence = update.sequence,
-        }, previous);
     }
 
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
@@ -19278,6 +19307,28 @@ pub const IndexManager = struct {
         return true;
     }
 
+    /// Expired owner slices can repeat every 50ms. Bound the diagnostic scan
+    /// per manager and release catalog and graph locks before writing the log.
+    pub fn traceLeannCoverageLag(self: *IndexManager, targets: []const LeannCoverageTarget) void {
+        if (!types.write_stall_trace.enabled()) return;
+        const now = platform.time.monotonicNs();
+        const next = self.leann_next_lag_trace_ns.load(.monotonic);
+        if (now < next or self.leann_next_lag_trace_ns.cmpxchgStrong(next, now +| std.time.ns_per_s, .monotonic, .monotonic) != null) return;
+        const blocked = blk: {
+            self.catalog_mutex.lockShared();
+            defer self.catalog_mutex.unlockShared();
+            for (targets, 0..) |t, i| {
+                const entry = self.denseIndex(t.name) orelse continue;
+                const store = entry.index.leann orelse continue;
+                const lag = store.coverageLag(t.seq) orelse continue;
+                break :blk .{ i, lag };
+            }
+            return;
+        };
+        const index, const lag = blocked;
+        std.log.info("antfly_stall_leann ordinal={d} target={d} oldest={d} dirty={d} awaiting={d} applied={d} at_ns={d}", .{ index, lag.target, lag.oldest, lag.dirty, lag.awaiting, lag.applied, now });
+    }
+
     pub fn needsReplicatedLeannPlan(self: *IndexManager) bool {
         if (!self.leann_replication) return false;
         self.catalog_mutex.lockShared();
@@ -21231,6 +21282,21 @@ pub const IndexManager = struct {
     ) !void {
         const entry = self.denseIndex(name) orelse return error.IndexNotFound;
         try entry.index.finishStreamingReplaySessionWithOptions(options);
+    }
+
+    /// Called under the catalog/apply guard only after accepting a complete
+    /// dense replay window. Never infer the cut from the current source tip.
+    pub fn finishDenseReplayWindowLocked(self: *IndexManager, name: []const u8, options: backend_types.BulkIngestFinishOptions, sequence: u64) !void {
+        const entry = self.denseIndex(name) orelse return error.IndexNotFound;
+        const cut = if (entry.index.leann != null and sequence != 0 and self.artifact_projection_root != 0 and self.primary_store != null)
+            try self.leannReplayBoundaryLocked(self.primary_store.?, entry, .{
+                .index_name = name,
+                .sequence = sequence,
+                .config_hash = types.indexConfigHash(entry.config),
+            })
+        else
+            null;
+        try entry.index.finishStreamingReplayAtBoundary(options, cut);
     }
 
     pub fn abortDenseStreamingReplaySessionByName(self: *IndexManager, name: []const u8) void {
@@ -64575,6 +64641,72 @@ fn checkPersistentBackfillAfterElision(hbc_json: []const u8) !void {
     defer results.deinit();
     try std.testing.expect(results.items.items.len > 0);
     try std.testing.expectEqual(after_backfill, embedder.documents);
+}
+
+test "LEANN replay publishes the accepted source seal and dirty graph once per completed window" {
+    const alloc = std.testing.allocator;
+    const config =
+        \\{"field":"embedding","dims":8,"metric":"l2_squared","algorithm":"leann","leann":{"max_degree":8}}
+    ;
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+        defer alloc.free(path);
+        var store = try docstore_mod.DocStore.open(alloc, path, .{});
+        defer store.close();
+        var manager = try IndexManager.initWithOptions(alloc, path, .{ .leann_replication = replicated });
+        defer manager.deinit();
+        manager.updateRange(.{ .start = "", .end = "" });
+        try manager.addAllNoBackfill(&store, &.{.{ .name = "profiles", .kind = .dense_vector, .config_json = config, .coverage_generation = 7 }});
+        manager.artifact_projection_root = 11;
+        manager.primary_store = &store;
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../artifact_publication.zig").stageAuthority(&txn, .{
+                .mode = .activate,
+                .namespace = @splat(1),
+                .authority_epoch = 1,
+                .catalog_digest = @splat(2),
+                .producer_name = "",
+                .producer_generation = 0,
+                .sources = &.{},
+                .mutations = &.{},
+                .publication_digest = @splat(0),
+            });
+            try txn.commit();
+        }
+        const entry = manager.denseIndex("profiles").?;
+        const graph = entry.index.leann.?;
+        const before = graph.test_publications;
+        const update = apply_state.AppliedSequenceUpdate{
+            .index_name = "profiles",
+            .sequence = 17,
+            .config_hash = types.indexConfigHash(entry.config),
+        };
+        {
+            var guard = try manager.lockManagedIndexApply(.{ .name = "profiles", .kind = .dense_vector });
+            defer guard.unlock();
+            try manager.beginDenseStreamingReplaySessionByName("profiles");
+            errdefer manager.abortDenseStreamingReplaySessionByName("profiles");
+            const Item = struct { vector_id: u64, metadata: []const u8, vector: []const f32 };
+            const vector: [8]f32 = @splat(1);
+            try graph.apply(&[_]Item{.{ .vector_id = 1, .metadata = "doc", .vector = &vector }}, &.{});
+            try entry.index.syncWithinReplayWindow();
+            try std.testing.expectEqual(before, graph.test_publications);
+            try manager.finishDenseReplayWindowLocked("profiles", .{}, update.sequence);
+        }
+        try std.testing.expect(!graph.dirty);
+        try std.testing.expectEqual(before + 1, graph.test_publications);
+        const seal = if (graph.replicated) |state| state.replay_seal.? else graph.local_replay_seal.?;
+        try std.testing.expectEqual(update.sequence, seal.applied_sequence);
+        try std.testing.expectEqual(update.config_hash, seal.config_hash);
+        try std.testing.expectEqual(manager.artifact_projection_root, seal.root);
+        try std.testing.expectEqual(@as(u64, 7), seal.generation);
+        try manager.publishLeannReplaySeal(update);
+        try std.testing.expectEqual(before + 1, graph.test_publications);
+    }
 }
 
 test "transient leann persists at replay checkpoints and keeps authored vectors" {

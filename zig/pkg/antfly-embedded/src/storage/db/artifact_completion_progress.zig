@@ -677,12 +677,19 @@ pub fn refreshProjectionsWithAdoption(alloc: std.mem.Allocator, store: anytype, 
         if (visited != 0 and @import("antfly_platform").time.monotonicNs() >= deadline) break;
         const node = &plan.nodes[ordinal];
         if (node.index_kind == .dense_vector) {
-            if (requires_baseline) continue;
-            var dense = (try manager.tryValidateDenseProjection(alloc, &projection, node.name, node.generation)) orelse continue;
+            var missing_seal = false;
+            var dense = (try manager.tryValidateDenseProjectionWithAdoptionHint(alloc, &projection, node.name, node.generation, &missing_seal)) orelse {
+                if (missing_seal) if (adoption) |requests| requests.add(ordinal);
+                continue;
+            };
             defer dense.deinit();
+            if (requires_baseline and dense.leann_seal == null) continue;
             var writer = try store.beginWriteTxn();
             errdefer writer.abort();
-            if (try certificates.stageDense(&writer, &dense, node)) try writer.commit() else writer.abort();
+            const changed = try certificates.stageDense(&writer, &dense, node);
+            const needs_adoption = requires_baseline and (try certificates.load(&writer, &certificates.key(node.name))).?.baseline == null;
+            if (changed) try writer.commit() else writer.abort();
+            if (needs_adoption) if (adoption) |requests| requests.add(ordinal);
             continue;
         }
         var missing_seal = false;

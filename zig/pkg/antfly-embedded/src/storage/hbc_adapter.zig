@@ -10750,6 +10750,14 @@ pub const HBCIndex = struct {
         self: *HBCIndex,
         options: backend_types.BulkIngestFinishOptions,
     ) !void {
+        try self.finishStreamingReplayAtBoundary(options, null);
+    }
+
+    pub fn finishStreamingReplayAtBoundary(
+        self: *HBCIndex,
+        options: backend_types.BulkIngestFinishOptions,
+        boundary: ?leann_store_mod.ReplayBoundary,
+    ) !void {
         const finishing_outermost = self.write_session_depth == 1 and self.write_session_kind == .streaming_replay;
         const needs_explicit_sync = finishing_outermost and self.writeSessionFinishNeedsExplicitDurableSync();
         try self.finishWriteSessionWithOptions(.streaming_replay, options);
@@ -10764,6 +10772,13 @@ pub const HBCIndex = struct {
         {
             self.experimental_posting_capture_owner = .source_handoff;
         }
+        if (finishing_outermost) if (boundary) |cut| {
+            // The graph must not advertise coverage until the backend
+            // session (including any explicit durability barrier) succeeds.
+            const graph = self.leann orelse return error.InvalidDerivedApplyState;
+            if (needs_explicit_sync) try self.env_owner.sync(true);
+            return graph.syncReplayBoundary(cut);
+        };
         if (needs_explicit_sync) {
             try self.sync(true);
         } else if (finishing_outermost) {
@@ -13166,6 +13181,14 @@ pub const HBCIndex = struct {
     pub fn sync(self: *HBCIndex, force: bool) !void {
         if (self.leann) |store| try store.sync();
         try self.env_owner.sync(force);
+    }
+
+    /// Only the streaming window owner may defer a graph flush. Its
+    /// successful outermost finish persists the graph before progress.
+    pub fn syncWithinReplayWindow(self: *HBCIndex) !void {
+        if (self.leann != null and self.write_session_depth == 1 and self.write_session_kind == .streaming_replay)
+            return self.env_owner.syncReplayState();
+        return self.syncReplayState();
     }
 
     pub fn syncReplayState(self: *HBCIndex) !void {

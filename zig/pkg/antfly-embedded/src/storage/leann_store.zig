@@ -51,6 +51,10 @@ const magic = "LEANNSTR";
 /// generation to its source replay boundary inside the checked graph.
 const format_version: u32 = 3;
 const ReplaySeal = replicated_mod.ReplaySeal;
+pub const ReplayBoundary = struct {
+    seal: ReplaySeal,
+    previous_sequence: u64,
+};
 
 pub const Options = struct {
     /// Derive a local graph-file key while the parent directory owner is mounted.
@@ -162,6 +166,7 @@ pub const LeannStore = struct {
     // Native capture must pin the graph we opened or published. A missing
     // file is an empty graph only before the first publication.
     published_graph: ?NativeFileGeneration = null,
+    test_publications: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
     /// Opens the store kept in `dir_path`, loading its file when present.
     pub fn open(alloc: Allocator, io: std.Io, dir_path: []const u8, opts: Options) !*LeannStore {
@@ -445,6 +450,33 @@ pub const LeannStore = struct {
         return state.covers(target);
     }
 
+    /// Diagnostics only. Do not expose vector IDs, document keys or digests.
+    pub const CoverageLag = struct {
+        target: u64,
+        oldest: u64,
+        dirty: usize,
+        awaiting: usize,
+        applied: u64,
+    };
+
+    pub fn coverageLag(self: *LeannStore, target: u64) ?CoverageLag {
+        const state = self.replicated orelse return null;
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        var oldest: ?u64 = null;
+        var it = state.dirty.valueIterator();
+        while (it.next()) |entry| {
+            if (entry.seq <= target) oldest = @min(oldest orelse entry.seq, entry.seq);
+        }
+        return .{
+            .target = target,
+            .oldest = oldest orelse return null,
+            .dirty = state.dirty.count(),
+            .awaiting = state.awaiting_bindings,
+            .applied = state.applied_raft_index,
+        };
+    }
+
     /// Replicated mode: advances past a record of another incarnation.
     pub fn skipRecord(self: *LeannStore, raft_index: u64) void {
         const state = self.replicated orelse return;
@@ -504,6 +536,24 @@ pub const LeannStore = struct {
             .deleted_nodes = deleted,
             .pending = self.pending.items.len,
         };
+    }
+
+    /// A private shadow cannot propose records until it is installed.
+    /// Measure source replay here only. Search and projection certification
+    /// still require the committed graph and fully settled replay debt.
+    pub fn shadowSourceCount(self: *LeannStore) !u64 {
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        const state = self.replicated orelse return self.statsLocked().live;
+        if (state.bindings.count() != state.key_of.count()) return error.RepairSourceCoverageIncomplete;
+        return state.bindings.count();
+    }
+
+    pub fn requireShadowBindings(self: *LeannStore) !void {
+        const state = self.replicated orelse return;
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        try state.requireShadowBindings();
     }
 
     pub fn liveCount(self: *LeannStore) u64 {
@@ -1356,7 +1406,7 @@ pub const LeannStore = struct {
         if (self.opts.replicated) {
             const state = try self.alloc.create(replicated_mod.ReplicatedState);
             errdefer self.alloc.destroy(state);
-            state.* = try replicated_mod.ReplicatedState.readBody(self.alloc, replicatedOptions(self.opts), &checked.body);
+            state.* = try replicated_mod.ReplicatedState.readBody(self.alloc, replicatedOptions(self.opts), &checked.body, .protected);
             errdefer state.deinit();
             try checked.finish();
             self.replicated = state;
@@ -1388,6 +1438,7 @@ pub const LeannStore = struct {
     fn persist(self: *LeannStore) !void {
         try self.writePublication();
         try self.observePublication();
+        if (@import("builtin").is_test) self.test_publications += 1;
     }
 
     fn writePublication(self: *LeannStore) !void {
@@ -1454,47 +1505,99 @@ pub const LeannStore = struct {
     pub fn publishReplaySeal(self: *LeannStore, seal: ReplaySeal, previous_sequence: u64) !void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
+        try self.publishReplaySealLocked(seal, previous_sequence, false);
+    }
+
+    /// A completed streaming window must flush its mutations even if no
+    /// seal can advance (older file, changed identity, or repeated cut).
+    pub fn syncReplayBoundary(self: *LeannStore, boundary: ReplayBoundary) !void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        try self.publishReplaySealLocked(boundary.seal, boundary.previous_sequence, true);
+    }
+
+    fn publishReplaySealLocked(self: *LeannStore, seal: ReplaySeal, previous_sequence: u64, flush_graph: bool) !void {
+        if (seal.baseline != null) return error.InvalidProjectionSeal;
         const slot = self.replaySeal();
-        if (slot.*) |old| {
-            if (!old.sameIdentity(seal) or old.applied_sequence < previous_sequence) return;
-            if (old.applied_sequence >= seal.applied_sequence) return;
-        } else if (previous_sequence != 0) return;
+        const advance = if (slot.*) |old|
+            old.sameIdentity(seal) and old.applied_sequence >= previous_sequence and old.applied_sequence < seal.applied_sequence
+        else
+            previous_sequence == 0;
+        if (!advance) {
+            if (flush_graph) try self.syncLocked();
+            return;
+        }
         const prior = slot.*;
+        slot.* = seal;
+        // A replay window can extend a proven snapshot but cannot create
+        // its proof. The receiver rechecks the gap epoch before using it.
+        if (prior) |previous| slot.*.?.baseline = previous.baseline;
+        errdefer slot.* = prior;
+        self.dirty = true;
+        try self.syncLocked();
+    }
+
+    /// Only a fully built shadow under the final source fence may establish
+    /// coverage of documents that predate the replay journal.
+    pub fn publishRebuiltProjection(self: *LeannStore, seal: ReplaySeal) !void {
+        const guard = seal.baseline orelse return error.InvalidProjectionSeal;
+        const boundary = guard.boundary orelse return error.InvalidProjectionSeal;
+        if (seal.applied_sequence < boundary.replay_sequence or !std.mem.eql(u8, &boundary.authority.namespace, &seal.namespace)) return error.InvalidProjectionSeal;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const slot = self.replaySeal();
+        const prior = slot.*;
+        if (prior) |old| {
+            if (!old.sameIdentity(seal) or old.applied_sequence > seal.applied_sequence) return error.RepairSourceChanged;
+        }
         slot.* = seal;
         errdefer slot.* = prior;
         self.dirty = true;
         try self.syncLocked();
     }
 
+    pub const ProjectionStatus = union(enum) {
+        pending,
+        rebuild,
+        ready: ReplaySeal,
+    };
+
+    fn tryValidateProjection(self: *LeannStore, expected: ReplaySeal, published: ?u64) !bool {
+        return (try self.projectionStatus(expected, published)) == .ready;
+    }
+
     /// Maintenance only. The caller holds both catalog/apply and LEANN
     /// record ownership through the evidence commit. Never hold this graph
     /// lock across a primary transaction or flush from a search.
-    pub fn tryValidateProjection(self: *LeannStore, expected: ReplaySeal, published: ?u64) !bool {
-        if (!self.lock.tryLock(self.io)) return false;
+    pub fn projectionStatus(self: *LeannStore, expected: ReplaySeal, published: ?u64) !ProjectionStatus {
+        if (!self.lock.tryLock(self.io)) return .pending;
         defer self.lock.unlock(self.io);
-        const seal = self.replaySeal().* orelse return false;
-        if (!seal.sameIdentity(expected) or seal.applied_sequence < expected.applied_sequence) return false;
+        const seal = self.replaySeal().* orelse return .rebuild;
+        if (!seal.sameIdentity(expected) or seal.applied_sequence < expected.applied_sequence) return .rebuild;
         if (self.replicated) |state| {
             // The sidecar counts the graph at source replay. Committed
             // records can advance that graph independently of the sidecar.
-            if (state.dirty.count() != 0 or state.replica.liveCount() != state.bindings.count()) return false;
+            if (state.dirty.count() != 0) return .pending;
+            if (state.replica.liveCount() != state.bindings.count()) return .rebuild;
         } else {
             // Local exact pending vectors are part of the searchable file.
-            if (self.dirty) return false;
-            if (published) |count| if (count != self.statsLocked().live) return false;
+            if (self.dirty) return .pending;
+            if (published) |count| if (count != self.statsLocked().live)
+                return if (seal.applied_sequence > expected.applied_sequence) .pending else .rebuild;
         }
         const pin = self.publicationPinLocked() catch |err| switch (err) {
-            error.NativeBackupProjectionNotQuiescent, error.NativeBackupProjectionBackendUnsupported => return false,
+            error.NativeBackupProjectionNotQuiescent => return .rebuild,
+            error.NativeBackupProjectionBackendUnsupported => return .pending,
             else => return err,
         };
         if (self.replicated) |state| {
             // A record can arrive after the replay sync. Publish once when
             // all outstanding keys settle, never once per pending record.
             if (self.dirty) try self.syncLocked();
-            if (self.durable_raft_index != state.applied_raft_index) return false;
-            return self.published_graph != null;
-        }
-        return pin != null;
+            if (self.durable_raft_index != state.applied_raft_index) return .pending;
+            if (self.published_graph == null) return .rebuild;
+        } else if (pin == null) return .rebuild;
+        return .{ .ready = seal };
     }
 
     fn publicationPinLocked(self: *LeannStore) !?NativeBackupPin {
@@ -1567,6 +1670,8 @@ pub const LeannStore = struct {
     fn readBody(self: *LeannStore, r: *leann.Frame) !void {
         r.expectMagic(magic) catch return error.InvalidLeannStore;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
+        // Only plaintext graphs shipped before the replay seal.
+        if (self.graph_protection != null and version != format_version) return error.InvalidLeannStore;
         if (version == 0 or version > format_version) return error.InvalidLeannStore;
         if (version >= 3) self.local_replay_seal = try replicated_mod.readReplaySeal(r);
         if ((r.takeInt(u32, .little) catch return error.InvalidLeannStore) != self.opts.dims) return error.DimensionMismatch;
@@ -2920,6 +3025,96 @@ test "protected LEANN sync and cold reopen stream both roles within a fixed allo
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = wire });
         try std.testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, root, opts));
     }
+}
+
+test "LEANN released plaintext graphs remain readable only through the plaintext decoder" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
+    defer parent.deinit();
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const file = if (replicated) replicated_mod.file_name else file_name;
+        const opts = Options{ .dims = 8, .metric = .l2_squared, .replicated = replicated };
+        const empty = try LeannStore.open(a, io, root, opts);
+        defer empty.deinit();
+        const current = try empty.encode();
+        defer a.free(current);
+        // v2 lacks the seal marker. Empty v1 lacks the final elision
+        // (local) or coverage (replicated) count as well.
+        try testing.expectEqual(@as(u8, 0), current[12]);
+        @memmove(current[1..9], current[0..8]);
+        for ([_]u32{ 2, 1 }) |version| {
+            const plain = current[1 .. current.len - @as(usize, if (version == 2) 0 else 4)];
+            std.mem.writeInt(u32, plain[8..12], version, .little);
+            std.mem.writeInt(u32, plain[plain.len - 4 ..][0..4], @import("antfly_hash").Crc32.hash(plain[0 .. plain.len - 4]), .little);
+            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = plain });
+            const reopened = try LeannStore.open(a, io, root, opts);
+            defer reopened.deinit();
+            try testing.expectEqual(@as(u64, 0), reopened.liveCount());
+            var protected: LeannStore = .{
+                .alloc = a,
+                .io = io,
+                .path = empty.path,
+                .opts = opts,
+                .graph_protection = directoryGraphProtection(&parent, io, "profiles"),
+            };
+            defer protected.releaseProtection();
+            var input: std.Io.Reader = .fixed(plain);
+            try testing.expectError(if (replicated) error.InvalidLeannState else error.InvalidLeannStore, protected.readCheckedGraph(&input, plain.len));
+        }
+    }
+}
+
+test "replicated LEANN shadow retains exact bindings across restart before graph commitment" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(23), @splat(68));
+    defer parent.deinit();
+    const opts = Options{
+        .directory_index = .{ .parent = &parent, .name = "profiles" },
+        .dims = 8,
+        .metric = .l2_squared,
+        .replicated = true,
+    };
+    var data: [8]f32 = @splat(1);
+    var loader: TestVectors = .{ .data = &data, .dims = 8 };
+    const seal = ReplaySeal{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 };
+    {
+        const candidate = try LeannStore.open(a, io, root, opts);
+        defer candidate.deinit();
+        try addAll(a, candidate, &data, 8, 0, 1);
+        try candidate.requireShadowBindings();
+        try testing.expectEqual(@as(u64, 1), try candidate.shadowSourceCount());
+        try testing.expectEqual(@as(u64, 0), candidate.liveCount());
+        const state = candidate.replicated.?;
+        const reverse = state.key_of.getPtr(0).?;
+        const saved = reverse.*;
+        reverse.* = "other";
+        try testing.expectError(error.RepairSourceCoverageIncomplete, candidate.requireShadowBindings());
+        reverse.* = saved;
+        try candidate.publishReplaySeal(seal, 0);
+    }
+    const active = try LeannStore.open(a, io, root, opts);
+    defer active.deinit();
+    active.setLoader(loader.loader());
+    try active.requireShadowBindings();
+    try testing.expectEqual(@as(u64, 1), try active.shadowSourceCount());
+    try testing.expectEqual(@as(u64, 0), active.liveCount());
+    try testing.expect(!try active.tryValidateProjection(seal, 1));
+    var record = (try active.planRecord(a)).?;
+    defer record.deinit(a);
+    try testing.expectEqual(replica_mod.Outcome.applied, try active.applyRecord(record.record, 5, null));
+    try active.requireShadowBindings();
+    try testing.expectEqual(@as(u64, 1), active.liveCount());
+    try testing.expect(try active.tryValidateProjection(seal, 1));
 }
 
 test "protected LEANN rejects same-count rollbacks and seals verified empty generations" {
