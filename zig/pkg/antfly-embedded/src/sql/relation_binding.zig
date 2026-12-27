@@ -271,11 +271,20 @@ fn textScan(node: *const Node) anyerror!?usize {
     };
 }
 
+// Route and bind the same built-ins. string_agg uses the collection
+// executor. Testing collection(call) here would also exempt user
+// aggregates with ordinary ORDER BY from catalog authorization.
+fn builtinCallName(name: []const u8) bool {
+    const aggregates = @import("aggregate_binding.zig");
+    return scalar.builtinFunction(name) or std.mem.eql(u8, aggregates.functionName(name), "string_agg") or
+        aggregates.aggregateKind(name) != null or aggregates.orderedKind(name) != null;
+}
+
 fn catalogCall(node: *const ast.Scalar) bool {
     return switch (node.*) {
         .call => |call| found: {
             if (call.aggregate != null) break :found true;
-            if (!call.operator and call.window == null and !scalar.builtinFunction(call.name) and !std.mem.eql(u8, @import("aggregate_binding.zig").functionName(call.name), "string_agg") and !std.mem.eql(u8, @import("aggregate_binding.zig").functionName(call.name), "array_agg") and @import("aggregate_binding.zig").aggregateKind(call.name) == null and @import("aggregate_binding.zig").orderedKind(call.name) == null) break :found true;
+            if (!call.operator and call.window == null and !builtinCallName(call.name)) break :found true;
             for (call.args) |argument| if (catalogCall(argument)) break :found true;
             break :found if (call.filter) |filter| catalogCall(filter) else false;
         },
@@ -1165,7 +1174,7 @@ const Builder = struct {
                 // row_number() synthesized for DISTINCT ON. A user routine
                 // with the same name without OVER still needs catalog lookup.
                 const builtin_window = part.window != null and std.meta.stringToEnum(@import("window_binding.zig").Kind, part.name) != null;
-                if (self.bind_catalog_calls and aggregate == null and !part.operator and !builtin_window and !scalar.builtinFunction(part.name) and @import("aggregate_binding.zig").aggregateKind(part.name) == null and @import("aggregate_binding.zig").orderedKind(part.name) == null) {
+                if (self.bind_catalog_calls and aggregate == null and !part.operator and !builtin_window and !builtinCallName(part.name)) {
                     const resolver = self.backend.routine_resolver orelse if (self.backend.parameter_invocation) |invocation| invocation.routine_resolver else null;
                     if (resolver) |provider| if (provider.resolve_aggregate) |lookup| {
                         const order_count = if (part.within_group) |clause| clause.orders.len else 0;
@@ -3660,6 +3669,33 @@ test "SQL user aggregate catalog routing includes ordinary ORDER BY FILTER and i
         .parameters = &.{},
     };
     _ = try builder.expression(&.{}, &.{ .call = .{ .name = "row_number", .args = &.{}, .window = .{} } }, &.{});
+    // A reader without routine privileges must still be able to bind
+    // built-in collections. The arguments include the hidden order keys.
+    for ([_][]const u8{
+        "SELECT string_agg('v', ',' ORDER BY 2, 1) FILTER (WHERE true) FROM t",
+        "SELECT pg_catalog.string_agg('v', ',' ORDER BY 1) FROM t",
+        "SELECT array_agg(2 ORDER BY 1) FROM t",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY 1) FROM t",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        const expr = compiled.statement.select.columns[0].expression.?;
+        try std.testing.expect(!catalogCall(expr));
+        _ = try builder.expression(&.{}, expr, &.{});
+    }
+    // An explicit user schema or a user call in a hidden input still
+    // goes through the resolver, even with a built-in outer aggregate.
+    for ([_][]const u8{
+        "SELECT private.string_agg('v', ',' ORDER BY 1) FROM t",
+        "SELECT string_agg('v', ',' ORDER BY private_rank()) FROM t",
+        "SELECT string_agg('v', ',' ORDER BY 1) FILTER (WHERE private_filter()) FROM t",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        const expr = compiled.statement.select.columns[0].expression.?;
+        try std.testing.expect(catalogCall(expr));
+        try std.testing.expectError(error.Forbidden, builder.expression(&.{}, expr, &.{}));
+    }
     for ([_]ast.Scalar{
         .{ .call = .{ .name = "row_number", .args = &.{} } },
         .{ .call = .{ .name = "custom_aggregate", .args = &.{}, .window = .{} } },
