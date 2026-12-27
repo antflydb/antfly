@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .authority import digest_pinned, pin_file
-from .evidence import file_generation
+from .evidence import file_generation, unique_fields
 
 ROOT = Path(__file__).resolve().parents[2]
 E2E = ROOT / "zig/e2e/antfly"
@@ -76,6 +76,12 @@ def managed_cases(*variants, columns=False):
 
 # Exercise both catalog engines with Raft data voters. Preserve the original
 # catch-up IDs for Raft. Replacement adds a fourth, independently enrolled root.
+REPLACEMENT_TEST = "test_managed_checkpoint_replacement_cold_reopen"
+REPLACEMENT_CATALOGS = ("raft", "quepaxa")
+REPLACEMENT_CASES = {
+    f"test_managed_checkpoint_replacement.py::{REPLACEMENT_TEST}[{catalog}]": catalog
+    for catalog in REPLACEMENT_CATALOGS
+}
 MANAGED_CHECKPOINTS = {
     **managed_cases(
         *(
@@ -88,8 +94,8 @@ MANAGED_CHECKPOINTS = {
         )
     ),
     "test_managed_checkpoint_replacement": {
-        "test_managed_checkpoint_owner_seals_surviving_voter": ("raft", "quepaxa"),
-        "test_managed_checkpoint_replacement_cold_reopen": ("raft", "quepaxa"),
+        "test_managed_checkpoint_owner_seals_surviving_voter": REPLACEMENT_CATALOGS,
+        REPLACEMENT_TEST: REPLACEMENT_CATALOGS,
     },
 }
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
@@ -1294,6 +1300,56 @@ def managed_sql_grants(case, unmatched):
     return {"checks": checks, "elapsed_seconds": elapsed}
 
 
+def checkpoint_replacement(case, catalog, unmatched):
+    """Reconcile the sealed prefix, the replaced slot and both cold reads."""
+    message = f"invalid managed checkpoint replacement evidence for {catalog}"
+    props = case.findall(
+        "./properties/property[@name='managed_checkpoint_replacement']"
+    )
+    if len(props) != 1:
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+    positions = ("group", "source", "alternate", "sealed", "rows")
+    rosters = ("previous", "successors", "revoked")
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"catalog", "cold_applied", *positions, *rosters}
+        or row["catalog"] != catalog
+    ):
+        raise ValueError(message)
+    for field in (*rosters, "cold_applied"):
+        values = row[field]
+        if not isinstance(values, list) or len(values) != (
+            2 if field == "cold_applied" else 3
+        ):
+            raise ValueError(message)
+        if any(type(n) is not int or not 0 < n < 2**64 for n in values):
+            raise ValueError(message)
+    if any(type(row[k]) is not int or not 0 < row[k] < 2**64 for k in positions):
+        raise ValueError(message)
+    before, after = row["previous"], row["successors"]
+    first, second = row["cold_applied"]
+    if (
+        before != sorted(set(before))
+        or after != sorted(set(after))
+        or set(before) | set(after) != {4, 5, 6, 7}
+        or sum(a != b for a, b in zip(before, after, strict=True)) != 1
+        or row["source"] not in before
+        or row["source"] not in after
+        or row["alternate"] not in before
+        or row["source"] == row["alternate"]
+        or not row["sealed"] < first < second
+        or row["revoked"] != after
+        or row["rows"] != 4
+    ):
+        raise ValueError(message)
+    unmatched.remove(props[0])
+    return row
+
+
 def managed_rotation_progress(receipts):
     """Reconcile the three local Raft captures with the cold-roster write."""
     message = "invalid local managed rotation evidence"
@@ -1369,6 +1425,11 @@ def verify_results(path, matrix, *, require_volume=False):
         for prop in report.iter("property")
         if prop.get("name", "").startswith("managed_sql_grant")
     }
+    unmatched_replacements = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("managed_checkpoint_replacement")
+    }
     for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
         if name not in expected or name in seen:
@@ -1439,6 +1500,10 @@ def verify_results(path, matrix, *, require_volume=False):
             for prop in case.findall("./properties/property")
             if prop.get("name") == "local_managed_rotation"
         ]
+        if catalog := REPLACEMENT_CASES.get(name):
+            timings.setdefault("managed_checkpoint_replacement", {})[catalog] = (
+                checkpoint_replacement(case, catalog, unmatched_replacements)
+            )
         if matrix == FOCUSED[MANAGED_SQL_FOCUS]:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, unmatched_sql
@@ -1522,6 +1587,8 @@ def verify_results(path, matrix, *, require_volume=False):
         seen.add(name)
     if unmatched_sql:
         raise ValueError("misplaced managed SQL grant evidence")
+    if unmatched_replacements:
+        raise ValueError("misplaced managed checkpoint replacement evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings

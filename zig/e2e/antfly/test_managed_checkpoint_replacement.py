@@ -1281,7 +1281,9 @@ def _reopen_successors(case, change, floor, *, after):
     return leader, applied, route["publication"]["installation"]
 
 
-def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replacement):
+def test_managed_checkpoint_replacement_cold_reopen(
+    managed_checkpoint_replacement, record_property
+):
     case = managed_checkpoint_replacement
     # The operator may have sampled both followers before choosing the
     # surviving donor. A second, unselected seal has its own local key
@@ -1327,7 +1329,28 @@ def test_managed_checkpoint_replacement_cold_reopen(managed_checkpoint_replaceme
 
     # A second cold open must retain the post-transfer write, the same
     # successor installation, and each listener's durable role revocation.
-    _, _, reopened = _reopen_successors(case, change, floor, after=applied)
+    _, confirmed, reopened = _reopen_successors(case, change, floor, after=applied)
     assert reopened == installation
+    revoked = []
     for node in change.successors:
         case.check_rows(node, revoked=True)
+        revoked.append(node)
+    # Publish only observations from completed checks. Never include owner
+    # manifests, the grant, any row value, or a credential in the report.
+    record_property(
+        "managed_checkpoint_replacement",
+        json.dumps(
+            {
+                "catalog": cluster.backend,
+                "group": case.group,
+                "previous": case.voters,
+                "successors": change.successors,
+                "source": case.donor,
+                "alternate": alternate,
+                "sealed": int(change.source["seal"]["cut"]["index"]),
+                "cold_applied": [applied, confirmed],
+                "revoked": revoked,
+                "rows": len(case.rows),
+            }
+        ),
+    )

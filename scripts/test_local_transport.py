@@ -16,6 +16,7 @@
 """Regression tests for the local packaged qualification inventory."""
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -100,11 +101,33 @@ def continuity_metrics(backend):
     return values
 
 
+def replacement_evidence(catalog):
+    return {
+        "catalog": catalog,
+        "group": 23,
+        "previous": [4, 5, 6],
+        "successors": [4, 5, 7],
+        "source": 4,
+        "alternate": 6,
+        "sealed": 33,
+        "cold_applied": [57, 60],
+        "revoked": [4, 5, 7],
+        "rows": 4,
+    }
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if catalog := local.REPLACEMENT_CASES.get(name):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="managed_checkpoint_replacement",
+                value=json.dumps(replacement_evidence(catalog)),
+            )
         for focus, backend in (
             (local.RAFT_DERIVED_FOCUS, "raft"),
             (local.QUEPAXA_DERIVED_FOCUS, "quepaxa"),
@@ -531,6 +554,10 @@ def test_exact_inventory(tmp_path):
         if matrix in (local.SERVER, local.SIGNED_SERVER):
             assert len(metrics.pop("relay_sessions")) == 15
             assert len(metrics.pop("issuer_tls")) == 18
+            assert metrics.pop("managed_checkpoint_replacement") == {
+                catalog: replacement_evidence(catalog)
+                for catalog in ("raft", "quepaxa")
+            }
         assert (cases, metrics) == (names, expected)
     assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
         local.SDK_RECOVERY
@@ -587,6 +614,9 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     _, measurements = local.verify_results(path, local.SIGNED_SERVER)
     assert len(measurements.pop("relay_sessions")) == 15
     assert len(measurements.pop("issuer_tls")) == 18
+    assert measurements.pop("managed_checkpoint_replacement") == {
+        catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
+    }
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
 
@@ -956,6 +986,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert all(row["group"] == "SecP384r1MLKEM1024" for row in rotated)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus in ("managed-checkpoints", "managed-encrypted-checkpoints"):
+        assert report["managed_checkpoint_replacement"] == {
+            catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
+        }
+    else:
+        assert "managed_checkpoint_replacement" not in report
     if focus == local.MANAGED_SQL_FOCUS:
         assert report["managed_sql_grants"] == {
             name: dict(checks=steps, elapsed_seconds=MANAGED_SQL_TIMES[name])
@@ -1320,6 +1356,52 @@ def test_checkpoint_replacement_requires_each_owner_and_volume(tmp_path, test, c
     with pytest.raises(
         ValueError, match=f"encrypted volume evidence.*{re.escape(test)}"
     ):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"group": True},
+        {"catalog": "quepaxa"},
+        {"previous": [4, 4, 6]},
+        {"successors": [4, 7, 5]},
+        {"successors": [4, 6, 7], "revoked": [4, 6, 7]},
+        {"successors": [4, 5, 8], "revoked": [4, 5, 8]},
+        {"revoked": [4, 5, 6]},
+        {"revoked": [4, 5, 7.0]},
+        {"source": 6, "alternate": 5},
+        {"alternate": 4},
+        {"alternate": 7},
+        {"sealed": 57},
+        {"cold_applied": [58, 58]},
+        {"cold_applied": [58]},
+        {"rows": 3},
+        {"extra": "unrecognized"},
+        "missing",
+        "duplicate",
+        "misplaced",
+        "duplicate-field",
+    ],
+)
+def test_replacement_requires_both_cold_reads_and_exact_successors(tmp_path, change):
+    matrix = local.MANAGED_CHECKPOINTS
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = suite.find(f"./testcase[@name='{local.REPLACEMENT_TEST}[raft]']")
+    prop = case.find("./properties/property[@name='managed_checkpoint_replacement']")
+    if change == "missing":
+        case.find("properties").remove(prop)
+    elif change == "duplicate":
+        ET.SubElement(case.find("properties"), "property", prop.attrib)
+    elif change == "misplaced":
+        ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
+    elif change == "duplicate-field":
+        prop.set("value", '{"rows": 3, ' + prop.get("value")[1:])
+    else:
+        prop.set("value", json.dumps(replacement_evidence("raft") | change))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="managed checkpoint replacement evidence"):
         local.verify_results(path, matrix, require_volume=True)
 
 
