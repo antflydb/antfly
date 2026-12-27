@@ -5643,6 +5643,23 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert (
         fleet.fleet_status({"unrelated"}, reports, results)["unverified_scopes"] == []
     )
+    # A standalone spool may advance its inventory under the same key.
+    # A workflow tree carrying a spool is still one workflow envelope.
+    # Separate pgwire and workflow envelopes cannot share a data key.
+    with monkeypatch.context() as patch:
+        patch.setitem(rewrapped, "namespace", "da" * 32)
+        if fmt != "pgwire_spool":
+            patch.setitem(rewrapped, "format", "pgwire_spool")
+            patch.delitem(rewrapped, "owner", raising=False)
+            patch.delitem(rewrapped, "key_dependency", raising=False)
+        retained_model.retained_dependencies(rewrapped, True)
+        scopes = {name: {"status": fleet.CLEAR} for name in reports}
+        verdict = fleet.fleet_status({"unrelated"}, reports, scopes)
+        if fmt == "pgwire_spool":
+            assert verdict["unverified_scopes"] == []
+        else:
+            assert set(verdict["unverified_scopes"]) == set(reports)
+            assert verdict["keys"][0]["status"] == fleet.UNVERIFIED
     rewrapped["data_key_id"] = "artifact-data:v1:" + "de" * 32
     verdict = fleet.fleet_status({"unrelated"}, reports, results)
     assert set(verdict["unverified_scopes"]) == set(reports)

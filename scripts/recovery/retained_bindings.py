@@ -384,12 +384,19 @@ def local_copy_bindings(copy):
         return
     if fmt in ARTIFACT_ROOTS:
         # Rewraps can change every envelope byte without changing the
-        # root key. A spool key can also bind different inventory IDs.
+        # root key.
         yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
         if fmt == "workflow_artifacts":
             yield ("workflow_owner", copy["namespace"]), copy["owner"]
-        if fmt != "pgwire_spool":
-            yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
+        # A spool namespace can change with the inventory incarnation.
+        # Its data key still belongs exclusively to that envelope family.
+        yield (
+            ("artifact_data", copy["data_key_id"]),
+            (
+                fmt,
+                None if fmt == "pgwire_spool" else copy["namespace"],
+            ),
+        )
         # An envelope may span many generations. Only a complete tree
         # digest pins the payload counts and observed page ciphers.
         yield (
