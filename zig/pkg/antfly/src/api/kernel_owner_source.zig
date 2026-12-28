@@ -8089,7 +8089,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     fn entitySupportsCuration(ptr: ?*anyopaque, supported: *u8) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         supported.* = @intFromBool(sink.supportsCuration() catch |err| return kernel_error_identity.statusFromError(err));
         return .ok;
@@ -8101,7 +8102,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         key: abi.BorrowedBytes,
         doc_json: abi.BorrowedBytes,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         sink.upsert(self.alloc, table.slice(), key.slice(), doc_json.slice()) catch |err|
             return kernel_error_identity.statusFromError(err);
@@ -8113,7 +8115,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         entries_ptr: ?[*]const abi.EntityUpsert,
         entry_count: u64,
     ) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -8122,7 +8125,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn entityUpsertOwnedBatch(ptr: ?*anyopaque, group: u64, table: abi.BorrowedBytes, key: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -8172,7 +8176,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn runtimeHooksConfig(self: *ProvisionedKernelOwnerSource, callback: *ContextCallback) abi.RuntimeHooksConfig {
         return .{
-            .artifact_publication_ctx = if (self.artifact_publications != null) self else null,
+            .artifact_publication_ctx = if (self.artifact_publications != null) callback else null,
             .artifact_publication_enqueue_fn = if (self.artifact_publications != null) enqueueArtifactPublication else null,
             .artifact_publication_enqueue_tracked_fn = if (self.artifact_publications) |port| if (port.enqueue_tracked_fn != null) enqueueTrackedArtifactPublication else null else null,
             .artifact_publication_applied_fn = if (self.artifact_publications) |port| if (port.applied_fn != null) artifactPublicationApplied else null else null,
@@ -8186,7 +8190,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .native_authority_fn = if (self.native_migration_policy != null) nativeAuthorityPermitted else null,
             .resolution_candidates = if (self.resolution_candidate_source != null) self.candidate_bridge.config() else .{},
             .entity_sink = if (self.entity_sink != null) .{
-                .callback_ctx = self,
+                .callback_ctx = callback,
                 .upsert_fn = entityUpsert,
                 .upsert_batch_fn = entityUpsertBatch,
                 .supports_curation_fn = entitySupportsCuration,
@@ -8232,7 +8236,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn enqueueArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const port = self.artifact_publications orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         port.enqueue(group_id, namespace.*, command.slice()) catch |err| {
@@ -8243,7 +8248,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn enqueueTrackedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const port = self.artifact_publications orelse return .invalid_argument;
         const enqueue = port.enqueue_tracked_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
@@ -8253,16 +8259,27 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireArtifactWork(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactWorkToken) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const port = self.artifact_publications orelse return .invalid_argument;
         const capture = port.acquire_work_fn orelse return .invalid_argument;
-        const token = capture(port.ptr, group_id) catch |err| return kernel_error_identity.statusFromError(err);
+        // The quorum read may have to apply an entry to this very owner.
+        // Retirement must be able to join the worker before the new owner
+        // can open. Do not issue or return a token across that transition.
+        const cancellation = db_types.CancellationToken.fromAtomic(&callback.proposals_paused);
+        if (cancellation.isCancelled()) return kernel_error_identity.statusFromError(error.NotLeader);
+        const token = capture(port.ptr, group_id, cancellation) catch |err| {
+            if (cancellation.isCancelled()) return kernel_error_identity.statusFromError(error.NotLeader);
+            return kernel_error_identity.statusFromError(err);
+        };
+        if (cancellation.isCancelled()) return kernel_error_identity.statusFromError(error.NotLeader);
         out.* = token orelse @splat(0);
         return .ok;
     }
 
     fn enqueueOwnedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const self = callback.source;
         const port = self.artifact_publications orelse return .invalid_argument;
         const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
@@ -8272,7 +8289,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn artifactPublicationApplied(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactDispatchReceipt.Applied) callconv(.c) void {
-        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return));
+        const callback: *ContextCallback = @ptrCast(@alignCast(ptr orelse return));
+        const self = callback.source;
         const port = self.artifact_publications orelse return;
         const observe = port.applied_fn orelse return;
         observe(port.ptr, group_id, out);
@@ -16854,6 +16872,73 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
         };
         return;
     }
+}
+
+test "committed owner retirement interrupts an artifact quorum wait and discards a late token" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        worker: ?std.Io.Future(abi.Status) = null,
+        result: ?abi.Status = null,
+        observed_stop: bool = false,
+        token: abi.ArtifactWorkToken = @splat(0),
+
+        fn enqueue(_: *anyopaque, _: u64, _: [24]u8, _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn enqueueOwned(_: *anyopaque, _: u64, _: [24]u8, _: []const u8, _: abi.ArtifactWorkToken, _: *abi.ArtifactDispatchReceipt) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn acquire(raw: *anyopaque, _: u64, cancellation: db_types.CancellationToken) !?abi.ArtifactWorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try cancellation.check();
+            self.entered.set(std.testing.io);
+            const end = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+            while (!cancellation.isCancelled()) {
+                if (platform_time.monotonicNs() >= end) return error.Timeout;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            self.observed_stop = true;
+            // Model a quorum response racing the retirement notification.
+            return @as(abi.ArtifactWorkToken, @splat(7));
+        }
+
+        fn run(self: *@This(), hooks: abi.RuntimeHooksConfig) abi.Status {
+            return hooks.artifact_work.acquire.?(hooks.artifact_publication_ctx, 1, &self.token);
+        }
+
+        fn join(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.worker) |*worker| self.result = worker.await(std.testing.io);
+            self.worker = null;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var probe: Probe = .{};
+    var source = Source.init(std.testing.allocator, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    _ = source.withArtifactPublications(.{ .ptr = &probe, .enqueue_fn = Probe.enqueue, .acquire_work_fn = Probe.acquire, .enqueue_owned_fn = Probe.enqueueOwned });
+    source.test_apply_control_hooks = .{ .ptr = &probe, .before_close = Probe.join };
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    const hooks = source.runtimeHooksConfig(&lease.entry.context_callback);
+    lease.deinit();
+    probe.worker = try std.testing.io.concurrent(Probe.run, .{ &probe, hooks });
+    defer Probe.join(&probe);
+    try probe.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try source.quiesce(std.testing.io);
+    try std.testing.expect(probe.observed_stop);
+    try std.testing.expectEqual(kernel_error_identity.statusFromError(error.NotLeader), probe.result.?);
+    try std.testing.expect(std.mem.allEqual(u8, &probe.token, 0));
+    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
 }
 
 test "committed owner apply gets a bounded cold turn after retirement" {

@@ -16270,12 +16270,13 @@ pub const DataServer = struct {
         return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, null);
     }
 
-    fn acquireLocalWorkToken(ptr: *anyopaque, group_id: u64) !?artifact_publication_dispatch.WorkToken {
+    fn acquireLocalWorkToken(ptr: *anyopaque, group_id: u64, cancellation: antfly.db.types.CancellationToken) !?artifact_publication_dispatch.WorkToken {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try cancellation.check();
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
-            .mounted => |mounted| return (try self.availableShardWork(mounted, group_id)).encode(),
+            .mounted => |mounted| return (try self.availableShardWorkUntil(mounted, group_id, null, cancellation)).encode(),
             .unavailable => return error.NotLeader,
             .raft => {},
         };
@@ -16476,7 +16477,14 @@ pub const DataServer = struct {
     }
 
     fn availableShardWorkAt(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64, scheduled: ?DeferredWork) !@import("quepaxa_table.zig").WorkToken {
-        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+        return self.availableShardWorkUntil(mounted, group, scheduled, .none);
+    }
+
+    fn availableShardWorkUntil(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64, scheduled: ?DeferredWork, caller: antfly.db.types.CancellationToken) !@import("quepaxa_table.zig").WorkToken {
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = caller,
+        };
         return mounted.acquireAvailableWorkAt(group, cancellation.token(), scheduled) catch |err| switch (err) {
             // A mounted voter without an applied ownership proof is
             // unavailable. Never fall back to unfenced local maintenance.
@@ -25784,7 +25792,7 @@ pub const DataServer = struct {
 
     fn captureReplicatedWork(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedWork {
         try context.ensureActive();
-        const token = acquireLocalWorkToken(ptr, group) catch |err| switch (err) {
+        const token = acquireLocalWorkToken(ptr, group, context.cancellation) catch |err| switch (err) {
             error.NotLeader => return .unavailable,
             else => return err,
         };
@@ -78885,7 +78893,7 @@ fn implementationTests() type {
                 var queued_receipt: artifact_publication_dispatch.Receipt = .{};
                 defer queued_receipt.release();
                 const port = server.artifactPublicationPort();
-                const before = (try port.acquire_work_fn.?(port.ptr, group)).?;
+                const before = (try port.acquire_work_fn.?(port.ptr, group, .none)).?;
                 const maintenance = server.relationalMaintenanceLeadershipSource().?;
                 const scheduled = try maintenance.vtable.replicated_work.?(maintenance.ptr, group, .{});
                 try std.testing.expectEqualSlices(u8, &before, &scheduled.owned);
@@ -78897,7 +78905,7 @@ fn implementationTests() type {
 
                 try std.testing.expect(host.runtime_host.removeGroup(group));
                 try replica.open(&host, &replacement_log);
-                const after = (try port.acquire_work_fn.?(port.ptr, group)).?;
+                const after = (try port.acquire_work_fn.?(port.ptr, group, .none)).?;
                 const prior = try DataServer.decodeRaftWork(group, before);
                 const current = try DataServer.decodeRaftWork(group, after);
                 try std.testing.expectEqual(prior.term, current.term);

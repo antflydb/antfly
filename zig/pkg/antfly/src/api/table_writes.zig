@@ -26041,7 +26041,7 @@ pub const ProvisionedTableWriteSource = struct {
     fn admitArtifactReplay(self: *ProvisionedTableWriteSource, group_id: u64) !void {
         const port = self.artifact_work orelse return;
         const acquire = port.acquire_work_fn orelse return error.ArtifactPublicationPending;
-        const work = acquire(port.ptr, group_id) catch |err| return artifactReplayAdmissionError(err);
+        const work = acquire(port.ptr, group_id, .none) catch |err| return artifactReplayAdmissionError(err);
         if (work == null) return error.ArtifactPublicationPending;
     }
 

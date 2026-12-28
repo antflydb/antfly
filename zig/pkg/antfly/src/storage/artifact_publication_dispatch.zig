@@ -26,7 +26,9 @@ pub const Port = struct {
     ptr: *anyopaque,
     enqueue_fn: *const fn (*anyopaque, u64, Namespace, []const u8) anyerror!void,
     enqueue_tracked_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, *Receipt) anyerror!void = null,
-    acquire_work_fn: ?*const fn (*anyopaque, u64) anyerror!?WorkToken = null,
+    /// The owner lends the cancellation token only for this call. Never
+    /// retain the owner or its cancellation pointer in a queued proposal.
+    acquire_work_fn: ?*const fn (*anyopaque, u64, @import("antfly_cancellation").CancellationToken) anyerror!?WorkToken = null,
     enqueue_owned_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, WorkToken, *Receipt) anyerror!void = null,
     applied_fn: ?*const fn (*anyopaque, u64, *Receipt.Applied) void = null,
 
