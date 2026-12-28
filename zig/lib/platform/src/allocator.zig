@@ -177,12 +177,47 @@ test "process allocator defaults respect either operator threshold and opt-out" 
     }
 }
 
-test "glibc accepts both startup thresholds" {
-    // Only exercise the global setting in the dedicated allocator test process.
-    if (!is_glibc or !@import("env.zig").getenvBool("ANTFLY_TEST_GLIBC_MALLOPT")) return error.SkipZigTest;
+test "glibc startup policy controls direct mappings after a large free" {
+    if (comptime !is_glibc) return error.SkipZigTest;
+    // CI runs each case in a fresh process. glibc cannot restore adaptive
+    // thresholds after a successful mallopt call.
+    const mode = @import("env.zig").getenv("ANTFLY_TEST_GLIBC_MALLOPT") orelse return error.SkipZigTest;
+    const tuned = std.mem.eql(u8, mode, "1");
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
+    if (!tuned) try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
     try configureProcessAllocator(&env);
+
+    // Only use the mapping count from the glibc 2.28 ABI. Its 32-bit byte
+    // counters can overflow, but this isolated test has few mappings.
+    const Heap = struct {
+        const Info = extern struct {
+            arena: c_int,
+            ordblks: c_int,
+            smblks: c_int,
+            hblks: c_int,
+            hblkhd: c_int,
+            usmblks: c_int,
+            fsmblks: c_int,
+            uordblks: c_int,
+            fordblks: c_int,
+            keepcost: c_int,
+        };
+        extern "c" fn mallinfo() Info;
+    };
+    const before = Heap.mallinfo().hblks;
+    const large = std.c.malloc(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    std.mem.doNotOptimizeAway(large);
+    const peak = Heap.mallinfo().hblks;
+    std.c.free(large);
+    try std.testing.expectEqual(before + 1, peak);
+    try std.testing.expectEqual(before, Heap.mallinfo().hblks);
+
+    // The free above normally raises the mmap cutoff above 1 MiB.
+    const medium = std.c.malloc(1024 * 1024) orelse return error.OutOfMemory;
+    defer std.c.free(medium);
+    std.mem.doNotOptimizeAway(medium);
+    try std.testing.expectEqual(before + @as(c_int, @intFromBool(tuned)), Heap.mallinfo().hblks);
 }
 
 test "process allocator reclamation is a portable best-effort operation" {

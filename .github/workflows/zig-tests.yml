@@ -743,7 +743,10 @@ jobs:
 
       - name: Test process allocator against the Linux release glibc baseline
         working-directory: zig
-        run: ANTFLY_TEST_GLIBC_MALLOPT=1 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
+        run: |
+          unset MALLOC_MMAP_THRESHOLD_ MALLOC_TRIM_THRESHOLD_ MALLOC_MMAP_MAX_ MALLOC_TOP_PAD_ GLIBC_TUNABLES
+          ANTFLY_TEST_GLIBC_MALLOPT=1 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
+          ANTFLY_TEST_GLIBC_MALLOPT=0 zig test lib/platform/src/allocator.zig -lc -target x86_64-linux-gnu.2.28
 
       - name: Test native static-musl process execution
         working-directory: zig
