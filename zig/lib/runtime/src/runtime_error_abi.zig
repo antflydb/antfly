@@ -1491,6 +1491,10 @@ pub const Detail = enum(c_int) {
     missing_statement_preparation = 1359,
     missing_metadata_api = 1360,
     missing_metadata_store = 1361,
+    invalid_sql_backend_response = 1362,
+    query_delivery_failed = 1363,
+    inference_request_too_large = 1364,
+    write_failed = 1365,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2914,6 +2918,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.ResolverMergeNamespaceChange => status(.conflict, .resolver_merge_namespace_change),
         error.IncompatibleTimeline => status(.conflict, .incompatible_timeline),
         error.InvalidTimelineOwner => status(.conflict, .invalid_timeline_owner),
+        error.InvalidSqlBackendResponse => status(.internal, .invalid_sql_backend_response),
+        error.QueryDeliveryFailed => status(.internal, .query_delivery_failed),
+        error.InferenceRequestTooLarge => status(.invalid_argument, .inference_request_too_large),
+        error.WriteFailed => status(.internal, .write_failed),
         error.InvalidTableTransitionFence => status(.conflict, .invalid_table_transition_fence),
         error.StatementPlacementChanged => status(.conflict, .statement_placement_changed),
         error.NativeSnapshotRequired => status(.unavailable, .native_snapshot_required),
@@ -3433,6 +3441,10 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .resolver_merge_namespace_change => "ResolverMergeNamespaceChange",
         .incompatible_timeline => "IncompatibleTimeline",
         .invalid_timeline_owner => "InvalidTimelineOwner",
+        .invalid_sql_backend_response => "InvalidSqlBackendResponse",
+        .query_delivery_failed => "QueryDeliveryFailed",
+        .inference_request_too_large => "InferenceRequestTooLarge",
+        .write_failed => "WriteFailed",
         .invalid_table_transition_fence => "InvalidTableTransitionFence",
         .statement_placement_changed => "StatementPlacementChanged",
         .native_snapshot_required => "NativeSnapshotRequired",
@@ -5434,6 +5446,10 @@ test "ranked and timeline callbacks retain typed owner failures" {
     for ([_]anyerror{
         error.IncompatibleTimeline,
         error.InvalidTimelineOwner,
+        error.InvalidSqlBackendResponse,
+        error.QueryDeliveryFailed,
+        error.InferenceRequestTooLarge,
+        error.WriteFailed,
         error.InvalidTableTransitionFence,
         error.StatementPlacementChanged,
         error.NativeSnapshotRequired,

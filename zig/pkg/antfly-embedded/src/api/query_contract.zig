@@ -5253,7 +5253,7 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         errdefer alloc.free(empty);
         try checkResponseActivity(req);
         try validateHandoff(validation, delivery);
-        try sink.start_fn(sink.ptr, plan.length);
+        try sink.start(plan.length);
         var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
         output.init(sink);
         plan.emit(&output.writer, req) catch return error.QueryDeliveryFailed;
@@ -5523,7 +5523,7 @@ pub const DeliveryValidation = @import("query_response.zig").DeliveryValidation;
 fn validateHandoff(validation: ?DeliveryValidation, delivery: ?@import("query_response.zig").Delivery) !void {
     // Remote owner validation may block. Recheck the local principal last.
     if (validation) |owner| try owner.validate();
-    if (delivery) |sink| if (sink.authorization) |auth| try auth.validate();
+    if (delivery) |sink| if (sink.authorization) |auth| try auth.revalidate();
 }
 
 pub fn encodeValidatedQueryResponses(
@@ -5538,7 +5538,7 @@ pub fn encodeValidatedQueryResponses(
     try checkResponseActivity(req);
     if (delivery) |sink| if (sink.native_graph_result) |target| {
         try validateHandoff(validation, delivery);
-        try target.consume(target.ptr, result.graph_results);
+        try target.deliver(result.graph_results);
         // Native relations consume the authorized engine result directly.
         // Do not encode and parse a second public graph representation.
         return .{ .json = try alloc.alloc(u8, 0), .delivered_bytes = 0 };
@@ -5634,7 +5634,10 @@ pub fn encodeValidatedQueryResponses(
             if (sink.hydrator != null) return error.InvalidArgument;
             try checkResponseActivity(req);
             try validateHandoff(validation, delivery);
-            target.consume(target.ptr, .{ .result = query_results[0], .encoded_sources = encoded_sources }) catch return error.QueryDeliveryFailed;
+            target.deliver(.{ .result = query_results[0], .encoded_sources = encoded_sources }) catch |err| switch (err) {
+                error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded => return err,
+                else => return error.QueryDeliveryFailed,
+            };
             delivered = 0;
             break :blk try alloc.alloc(u8, 0);
         };

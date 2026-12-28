@@ -16,6 +16,8 @@
 //! Owned JSON response passed across table runtime callback boundaries.
 
 const std = @import("std");
+const callbacks = @import("../runtime_callback_abi.zig");
+const types = @import("../storage/db/types.zig");
 
 pub const QueryResponse = struct {
     /// Internal group-query response header used to carry the storage snapshot
@@ -54,29 +56,43 @@ pub const DeliveryValidation = struct {
     }
 };
 
+// Typed rows and graph relations are borrowed by the caller's runtime.
+// A wrapper can replace either callback without replacing the wire sink.
+fn Consumer(comptime Value: type) type {
+    return struct {
+        ptr: *anyopaque,
+        consume: *const fn (*anyopaque, Value) anyerror!void,
+        boundary_dispatch: Abi.Dispatch = Abi.local_dispatch,
+        const Self = @This();
+        const Abi = callbacks.Boundary(struct { consume: @FieldType(Self, "consume") });
+
+        pub fn deliver(self: Self, value: Value) !void {
+            try Abi.call("consume", self.boundary_dispatch, self.consume, .{ self.ptr, value });
+        }
+    };
+}
+
 /// Synchronous delivery: the producer retains query state until the final write
 /// returns. start runs only after validation and exact byte counting, allowing
 /// transports to reject a response before committing headers. Backpressure and
 /// disconnects propagate through write; no background producer outlives a query.
 pub const Delivery = struct {
+    // Producer validation is local. Authorization belongs to the request
+    // owner and can cross back from a separately compiled storage runtime.
+    pub const Authorization = types.SearchRequest.DerivedRelease;
     /// Borrowed from the current request. Never retain on a shared reader.
-    authorization: ?DeliveryValidation = null,
+    authorization: ?Authorization = null,
     prefer_retained_snapshot: bool = false,
     ptr: *anyopaque,
     /// Optional in-process consumer of the same admitted public result. The
     /// borrow ends when consume returns; retain only caller-owned copies.
-    typed_result: ?struct {
-        ptr: *anyopaque,
-        consume: *const fn (*anyopaque, ResultView) anyerror!void,
-    } = null,
+    typed_result: ?Consumer(ResultView) = null,
     /// Internal synchronous graph relation handoff. This preserves native
     /// per-binding depth/distance without expanding the public graph schema.
     /// The receiver must copy values before returning; the graph snapshot and
     /// authorization lease remain owned by the producer throughout the call.
-    native_graph_result: ?struct {
-        ptr: *anyopaque,
-        consume: *const fn (*anyopaque, []const @import("../storage/db/types.zig").GraphSearchResult) anyerror!void,
-    } = null,
+    native_graph_result: ?Consumer([]const types.GraphSearchResult) = null,
+    boundary_dispatch: Abi.Dispatch = local_dispatch,
     start_fn: *const fn (*anyopaque, usize) anyerror!void,
     write_fn: *const fn (*anyopaque, []const u8) anyerror!void,
     max_bytes: usize = std.math.maxInt(usize),
@@ -92,6 +108,20 @@ pub const Delivery = struct {
         load: *const fn (*anyopaque, std.mem.Allocator, []@import("../storage/db/types.zig").SearchHit) anyerror!void,
         release: *const fn (*anyopaque, []@import("../storage/db/types.zig").SearchHit) void,
     } = null,
+    const Abi = callbacks.Boundary(struct {
+        start: @FieldType(Delivery, "start_fn"),
+        write: @FieldType(Delivery, "write_fn"),
+    });
+    pub const local_dispatch = Abi.local_dispatch;
+
+    pub fn start(self: Delivery, size: usize) !void {
+        try Abi.call("start", self.boundary_dispatch, self.start_fn, .{ self.ptr, size });
+    }
+
+    pub fn write(self: Delivery, bytes: []const u8) !void {
+        try Abi.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, bytes });
+    }
+
     /// Public typed rows do not attest graph enumeration or retained query
     /// continuation. A native graph consumer instead receives the complete
     /// engine relation and validates truncation before publishing SQL rows.
@@ -112,7 +142,7 @@ pub const Delivery = struct {
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.buffer };
         }
         fn send(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
-            self.sink.write_fn(self.sink.ptr, bytes) catch |err| {
+            self.sink.write(bytes) catch |err| {
                 self.failure = err;
                 return error.WriteFailed;
             };

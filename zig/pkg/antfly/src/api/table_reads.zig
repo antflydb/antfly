@@ -12123,6 +12123,67 @@ test "retained read client search cohort forwards published pins only from a cap
     }
 }
 
+test "retained read client search cohort revalidates caller authority before cross-runtime row and graph delivery" {
+    const sink = @import("antfly_local_sources").api_query_response;
+    const runtime = @import("antfly_runtime_abi");
+    const Gate = struct {
+        failure: ?anyerror = null,
+        checks: usize = 0,
+        consumers: usize = 0,
+
+        fn check(raw: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(raw));
+            gate.checks += 1;
+            if (gate.failure) |failure| return failure;
+        }
+        fn entered(raw: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(raw));
+            gate.consumers += 1;
+            return error.UnexpectedDelivery;
+        }
+        fn start(raw: *anyopaque, _: usize) !void {
+            return entered(raw);
+        }
+        fn write(raw: *anyopaque, _: []const u8) !void {
+            return entered(raw);
+        }
+        fn rows(raw: *anyopaque, _: sink.ResultView) !void {
+            return entered(raw);
+        }
+        fn graph(raw: *anyopaque, _: []const db_mod.types.GraphSearchResult) !void {
+            return entered(raw);
+        }
+
+        // Simulate a foreign caller declining delivery. Bypassing its
+        // dispatch would invoke the local body and increment consumers.
+        fn decline(contract: *const runtime.native_abi.CallContract, _: *const anyopaque, _: *const anyopaque, _: ?*anyopaque) callconv(.c) runtime.error_abi.Status {
+            if (contract.method_id != runtime.native_abi.stableId("consume")) return runtime.error_abi.statusFromError(error.InvalidArgument);
+            return runtime.error_abi.statusFromError(error.GraphWorkBudgetExceeded);
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |graph| {
+        var gate = Gate{};
+        const delivery = sink.Delivery{
+            .ptr = &gate,
+            .start_fn = Gate.start,
+            .write_fn = Gate.write,
+            .authorization = sink.Delivery.Authorization.init(&gate, Gate.check),
+            .typed_result = if (graph) null else .{ .ptr = &gate, .consume = Gate.rows, .boundary_dispatch = Gate.decline },
+            .native_graph_result = if (graph) .{ .ptr = &gate, .consume = Gate.graph, .boundary_dispatch = Gate.decline } else null,
+        };
+        const result = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+        for ([_]anyerror{ error.Forbidden, error.Cancelled, error.DeadlineExceeded }) |failure| {
+            gate.failure = failure;
+            try std.testing.expectError(failure, query_api.encodeValidatedQueryResponses(a, "docs", .{}, .{}, result, delivery, null));
+        }
+        gate.failure = null;
+        try std.testing.expectError(if (graph) error.GraphWorkBudgetExceeded else error.QueryDeliveryFailed, query_api.encodeValidatedQueryResponses(a, "docs", .{}, .{}, result, delivery, null));
+        try std.testing.expectEqual(4, gate.checks);
+        try std.testing.expectEqual(0, gate.consumers);
+    }
+}
+
 test "retained read client search cohort keeps derived release at the coordinator through graph rebinding" {
     const Gate = struct {
         allowed: bool = true,
@@ -37513,7 +37574,7 @@ fn implementationTests() type {
                             .ptr = &started,
                             .start_fn = Sink.start,
                             .write_fn = Sink.write,
-                            .authorization = .{ .ptr = &denied, .check = Authorization.check },
+                            .authorization = db_mod.types.SearchRequest.DerivedRelease.init(&denied, Authorization.check),
                             .spill_io = std.testing.io,
                             .consume_columns = true,
                             .hydrator = .{ .ptr = &denied, .load = Sink.hydrate, .release = Sink.release },

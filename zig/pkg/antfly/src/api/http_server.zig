@@ -19025,7 +19025,7 @@ pub const ApiHttpServer = struct {
     };
 
     const PublicReadHandoff = struct {
-        const Validation = @import("antfly_local_sources").api_query_response.DeliveryValidation;
+        const Validation = @import("antfly_local_sources").api_query_response.Delivery.Authorization;
         identity: ?AuthenticatedIdentity,
         table: []const u8,
         request: api_operation.RequestContext,
@@ -19042,7 +19042,7 @@ pub const ApiHttpServer = struct {
 
         fn check(raw: *anyopaque) !void {
             const guard: *@This() = @ptrCast(@alignCast(raw));
-            if (guard.parent) |parent| try parent.validate();
+            if (guard.parent) |parent| try parent.revalidate();
             if (guard.identity) |identity| {
                 if (!permissionsAllow(identity.permissions, .table, guard.table, .read)) return error.Forbidden;
                 if (identity.live_user_manager) |manager| {
@@ -19718,7 +19718,7 @@ pub const ApiHttpServer = struct {
         var guarded_delivery = release.wrap(delivery);
         if (guarded_delivery) |*sink| {
             guard.parent = sink.authorization;
-            sink.authorization = .{ .ptr = &guard, .check = PublicReadHandoff.beforeDelivery };
+            sink.authorization = PublicReadHandoff.Validation.init(&guard, PublicReadHandoff.beforeDelivery);
         }
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
             const lake = @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope) catch |err| {
@@ -29607,18 +29607,18 @@ pub const ApiHttpServer = struct {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, length);
                 self_.pages.exposed = true;
-                try self_.target.start_fn(self_.target.ptr, length);
+                try self_.target.start(length);
             }
             fn write(raw: *anyopaque, bytes: []const u8) !void {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
-                try self_.target.write_fn(self_.target.ptr, bytes);
+                try self_.target.write(bytes);
             }
             fn consume(raw: *anyopaque, result: @import("antfly_local_sources").api_query_response.ResultView) !void {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, 0);
                 const target = self_.target.typed_result.?;
                 self_.pages.exposed = true;
-                try target.consume(target.ptr, result);
+                try target.deliver(result);
             }
         };
         var bridge: ?Bridge = if (delivery) |target| .{ .pages = &pages, .server = self, .table_name = table_name, .target = target } else null;

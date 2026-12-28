@@ -431,6 +431,7 @@ for required in \
     "ordered worker drains overlapping readers without blocking driver" \
     "lsm writers finish bulk mode once when deferred work fails after publication" \
     "lsm publication keeps candidate charged through pinned snapshot retirement" \
+    "retained read client search cohort revalidates caller authority before cross-runtime row and graph delivery" \
     "keeps derived release at the coordinator through graph rebinding" \
     "ordered late publication contention preserves the staged batch before WAL" \
     "docstore statement timeline current primary verifies receipt once and rejects a stale cut" \

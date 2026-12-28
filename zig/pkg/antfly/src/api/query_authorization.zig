@@ -614,6 +614,7 @@ pub fn Release(comptime Grant: type) type {
             inline for (comptime std.meta.tags(Field).*) |field| {
                 @field(sink, @tagName(field)) = switch (field) {
                     .ptr => self,
+                    .boundary_dispatch => response.Delivery.local_dispatch,
                     .start_fn => start,
                     .write_fn => write,
                     .typed_result => if (original.typed_result != null) .{ .ptr = self, .consume = typed } else null,
@@ -630,7 +631,7 @@ pub fn Release(comptime Grant: type) type {
             errdefer self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.start_fn(sink.ptr, size);
+            try sink.start(size);
             self.expected = size;
             self.stream = .started;
         }
@@ -644,7 +645,7 @@ pub fn Release(comptime Grant: type) type {
             if (bytes.len > self.expected - self.written) return error.QueryDeliveryFailed;
             if (bytes.len != 0) try self.grant.?.revalidate();
             const sink = self.original.?;
-            try sink.write_fn(sink.ptr, bytes);
+            try sink.write(bytes);
             self.written += bytes.len;
         }
 
@@ -655,7 +656,7 @@ pub fn Release(comptime Grant: type) type {
             self.stream = .failed;
             try self.grant.?.revalidate();
             const sink = @field(self.original.?, field).?;
-            try sink.consume(sink.ptr, value);
+            try sink.deliver(value);
             self.stream = .consumed;
         }
 
