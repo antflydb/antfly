@@ -300,6 +300,30 @@ pub const ControlWake = struct {
     }
 };
 
+/// Keep independent PREPAREs on a common physical tick. Per-owner ordering
+/// still comes from the successor of last, closed and the supplied dependency.
+/// This is a proposal policy, never a decoder rule or a wall-clock timestamp
+/// for expiration, history, ordinary writes or recovery.
+pub const PrepareWindow = struct {
+    const period = std.time.ns_per_s;
+
+    pub fn physical(sample: u64) u64 {
+        // Preserve the nonzero origin before the first complete tick.
+        const start = sample / period * period;
+        return if (start == 0) sample else start;
+    }
+
+    /// Reserve a fixed low portion of this tick's logical counter space.
+    /// No carry or sliding addition. Even if the idle owner becomes a
+    /// voter, a slower peer at the same physical tick can cover its vote.
+    fn idleLimit(at: Time, sampled_ns: u64) ?Time {
+        const value = @backingInt(at);
+        const end = value | std.math.maxInt(u16);
+        if (value >= end or end >= @backingInt(Time.tick(sampled_ns))) return null;
+        return @as(Time, @fromBackingInt(end));
+    }
+};
+
 /// Only a scheduling hint. A bit never certifies a timestamp or authorizes
 /// a close. Collisions can cause extra probes, never a skipped dirty table.
 /// The sole sweep worker owns active and periodic_ns across dispatches.
@@ -521,6 +545,7 @@ pub const CloseSchedule = struct {
         decision: ?Time = null,
         sample_last: bool = false,
         allow_reorder: bool = false,
+        idle_limit: ?Time = null,
 
         pub fn through(self: Target, progress: visibility.Progress) !?Time {
             const at = self.decision orelse return progress.idleClose(self.physical_ns);
@@ -540,6 +565,11 @@ pub const CloseSchedule = struct {
                 @backingInt(progress.closed) < @backingInt(progress.last) and
                 @backingInt(progress.last) <= @backingInt(at))
                 return error.StatementCloseAfterSiblings;
+            // A decision already covered needs no proposal. Only extend a
+            // close we have to send anyway, on the first pass over idle
+            // siblings. An unresolved vote still caps the readable prefix.
+            if (self.allow_reorder and @backingInt(progress.last) <= @backingInt(progress.closed))
+                return self.idle_limit orelse limit;
             return limit;
         }
     };
@@ -669,12 +699,22 @@ pub const CloseSchedule = struct {
     }
 
     pub fn target(self: *const CloseSchedule, table: []const u8, mounted: bool) Target {
-        const floor = self.detached[slot(table)];
+        const i = slot(table);
+        const floor = self.detached[i];
         const sample = self.sweep_physical_ns.?;
         const clock = if (mounted) sample / quantum * quantum else sample;
-        const sweep = self.sample_slots & (@as(u64, 1) << slot(table)) != 0;
-        if (floor != 0 and (!sweep or floor > @backingInt(Time.tick(clock))))
-            return .{ .physical_ns = sample, .decision = @as(Time, @fromBackingInt(floor)), .sample_last = sweep };
+        const sweep = self.sample_slots & (@as(u64, 1) << i) != 0;
+        if (floor != 0 and (!sweep or floor > @backingInt(Time.tick(clock)))) {
+            const at: Time = @fromBackingInt(floor);
+            // sweepTime records visited only for an exact, single-publisher
+            // dispatch. Keep sampled, retried and borrowed targets exact.
+            return .{
+                .physical_ns = sample,
+                .decision = at,
+                .sample_last = sweep,
+                .idle_limit = if (!sweep and self.visited[i] == floor) PrepareWindow.idleLimit(at, clock) else null,
+            };
+        }
         return .{ .physical_ns = clock };
     }
 
@@ -1856,9 +1896,79 @@ fn checkVisitCreditAfterOwnerLoss() !void {
     }
 }
 
+fn checkPrepareWindows(seed: visibility.Progress, mounted: bool) !void {
+    const period = PrepareWindow.period;
+    const start = 3 * period;
+    const step = CloseSchedule.quantum;
+    try std.testing.expectEqual(0, PrepareWindow.physical(0));
+    try std.testing.expectEqual(2, PrepareWindow.physical(2));
+    try std.testing.expectEqual(start - period, PrepareWindow.physical(start - 1));
+    try std.testing.expectEqual(start, PrepareWindow.physical(start));
+    try std.testing.expectEqual(start, PrepareWindow.physical(start + 1));
+
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    _ = schedule.sweepTime(start - 1);
+    schedule.finish(0);
+    var ranges: [16]visibility.Progress = @splat(seed);
+    const job: CloseSchedule.Visit = .{ .table = "docs", .table_id = 9, .group = 7, .catalog_until = period, .started_ns = step };
+    // Four hot participants replace one batch. Simulate a full close
+    // dispatch against the twelve idle owners, then another decision
+    // after those owners have already been pinned by a new reader.
+    for (0..3) |round| {
+        const now = (round + 2) * step;
+        const sample = start + now;
+        const vote = try ranges[0].propose(PrepareWindow.physical(sample), Time.tick(0));
+        const at = vote.proposed;
+        try std.testing.expectEqual(@backingInt(Time.tick(start)) + round, @backingInt(at));
+        for (ranges[0..4]) |*hot| {
+            hot.last = at;
+            hot.closed = at;
+        }
+        var encoded: [16]u8 = undefined;
+        std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+        schedule.committed("docs", job.table_id, encoded, sample);
+        schedule.dispatch(now);
+        _ = schedule.sweepTime(sample);
+        const exact = schedule.target("docs", mounted);
+        const ordered = job.orderedTarget(exact, null);
+        try std.testing.expectEqual(@as(?Time, at), ordered.decision);
+        try std.testing.expectEqual(@as(?Time, at), try exact.through(seed));
+        var retry = job;
+        retry.attempt = 1;
+        try std.testing.expectEqual(@as(?Time, at), try retry.orderedTarget(exact, null).through(seed));
+        var accepted: usize = 0;
+        for (&ranges) |*owner| {
+            if (try ordered.through(owner.*)) |through| {
+                try std.testing.expect(@backingInt(through) < @backingInt(Time.tick(sample)));
+                owner.closed = through;
+                accepted += 1;
+            }
+            try std.testing.expect(@backingInt(owner.closed) >= @backingInt(at));
+        }
+        try std.testing.expectEqual(@as(usize, if (round == 0) 12 else 0), accepted);
+        try std.testing.expectEqual(@backingInt(at), schedule.attempted[CloseSchedule.slot("docs")].load(.acquire));
+        schedule.finish(now);
+    }
+
+    // The fast idle owner joins the next write. The slow owner can
+    // cover its vote even with its physical clock stopped at start.
+    const fast = ranges[6];
+    const rotated = try fast.propose(PrepareWindow.physical(start + 8 * step), Time.tick(0));
+    try std.testing.expectEqual(try fast.closed.next(), rotated.proposed);
+    const slow: CloseSchedule.Target = .{ .physical_ns = start, .decision = rotated.proposed };
+    try std.testing.expectEqual(@as(?Time, rotated.proposed), try slow.through(ranges[7]));
+    try std.testing.expect(PrepareWindow.idleLimit(rotated.proposed, start + step) == null);
+    try std.testing.expect(PrepareWindow.idleLimit(Time.tick(start), start) == null);
+    const dependency = Time.tick(start + period);
+    try std.testing.expectEqual(try dependency.next(), (try fast.propose(start, dependency)).proposed);
+    try std.testing.expectError(error.ClockExhausted, fast.propose(start, @fromBackingInt(std.math.maxInt(u128) - 1)));
+}
+
 fn checkDecisionSchedule(progress: visibility.Progress) !void {
     try checkVisitCreditAfterOwnerLoss();
     for ([_]bool{ false, true }) |mounted| {
+        try checkPrepareWindows(progress, mounted);
         try checkStationaryClose(progress, mounted);
         try checkPendingVisits(progress, mounted, false);
         try checkPendingVisits(progress, mounted, true);

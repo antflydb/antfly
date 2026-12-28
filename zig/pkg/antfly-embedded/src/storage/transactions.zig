@@ -10940,7 +10940,9 @@ test "docstore statement timeline reserves and resolves with real transaction in
     defer cleanupTestDir(path);
     const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
     const id: TxnId = @splat(7);
-    const T = @import("statement_timeline.zig").Time;
+    const timeline = @import("statement_timeline.zig");
+    const T = timeline.Time;
+    const ahead: T = @fromBackingInt(@backingInt(T.tick(9)) | std.math.maxInt(u16));
     const entry = struct {
         fn at(index: u64) range_visibility.Entry {
             return .{ .owner = owner, .term = 5, .index = index, .predecessor = index - 1 };
@@ -10988,7 +10990,7 @@ test "docstore statement timeline reserves and resolves with real transaction in
         errdefer txn.abort();
         try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageSeal(&txn, entry(3), entry(2).term, .freeze, .{ .plan = @splat(5), .bounds = @splat(2) }));
         try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&txn, owner));
-        _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
+        _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = ahead });
         try txn.commit();
     }
     {
@@ -11010,6 +11012,11 @@ test "docstore statement timeline reserves and resolves with real transaction in
             try std.testing.expectEqual(3, marker.index);
             const observed = try range_visibility.component(&read, owner, marker, &.{});
             try std.testing.expectEqual(@as(?T, T.tick(3)), observed.unresolved_min);
+            try std.testing.expectEqual(ahead, observed.closed);
+            var span: [1]timeline.Interval = undefined;
+            const pinned = try range_visibility.primary(&read, owner, &span);
+            try std.testing.expectEqual(1, pinned.history.len);
+            try std.testing.expectEqual(T.tick(3), pinned.history[0].upper);
         }
         {
             var background = try store.beginWriteBatchWithOptions(.{ .write_domain = .projection });
@@ -11062,7 +11069,12 @@ test "docstore statement timeline reserves and resolves with real transaction in
     try std.testing.expectEqual(5, marker.index);
     const observed = try range_visibility.component(&read, owner, marker, &.{});
     try std.testing.expectEqual(@as(?T, null), observed.unresolved_min);
-    try std.testing.expectEqual(T.tick(9), observed.closed);
+    try std.testing.expectEqual(ahead, observed.closed);
+    var span: [1]timeline.Interval = undefined;
+    const resolved = try range_visibility.primary(&read, owner, &span);
+    try std.testing.expectEqual(1, resolved.history.len);
+    try std.testing.expectEqual(T.tick(5), resolved.history[0].since);
+    try std.testing.expectEqual(try ahead.next(), resolved.history[0].upper);
 }
 
 test "recoverTransactions resolves committed orphaned intents and cleans old record" {

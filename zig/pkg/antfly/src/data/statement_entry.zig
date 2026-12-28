@@ -1377,7 +1377,7 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
 fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) ![]u8 {
     const prepared = try validatePrepare(target, clock, rows, observed);
     const p = rows.transaction.?.prepare;
-    const assignment = try probe.progress.propose(clock.physical, clock.dependency);
+    const assignment = try probe.progress.propose(admission.PrepareWindow.physical(clock.physical), clock.dependency);
     const writes = try a.alloc(Participant.Write, rows.writes.len);
     defer a.free(writes);
     for (rows.writes, writes) |row, *out| {
@@ -1825,7 +1825,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         .maintenance_allowed = true,
         .outstanding_index = null,
     };
-    const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 20 };
+    const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
     var observed = ParticipantProbe{ .phase = .begun, .count = 1, .timestamp = 10 };
     observed.groups[0] = 2;
     var req: Request = .{
@@ -1890,7 +1890,27 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     try checkPrepareRejection(a, target, probe, &decoded.stamp, body);
     const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(&decoded.stamp, target.fence)).participant, body);
     defer parsed.deinit();
-    const prepared = parsed.value.operation.prepare.prepared_v1.?;
+    const staged_vote = parsed.value.operation.prepare;
+    try std.testing.expectEqual(3 * std.time.ns_per_s, staged_vote.physical);
+    try std.testing.expectEqual(encodeTime(Time.tick(staged_vote.physical)), staged_vote.proposed);
+    const direct = try encodePrepare(a, target, probe, clock, req, observed);
+    defer a.free(direct);
+    try std.testing.expectEqualSlices(u8, wire, direct);
+    // A pre-existing entry carries its original unrounded vote. Changing
+    // proposal cadence cannot require rewriting persisted participant logs.
+    var previous = parsed.value;
+    previous.operation.prepare.physical = clock.physical;
+    previous.operation.prepare.proposed = encodeTime(Time.tick(clock.physical));
+    const prior_wire = try proposeParticipant(a, target, proof, probe, ready, 7, previous);
+    defer a.free(prior_wire);
+    var prior = try decode(a, target, prior_wire);
+    defer prior.deinit(a);
+    const restored = try Participant.parse(a, target.fence, (try Stamp.decode(&prior.stamp, target.fence)).participant, prior.participant_body.?);
+    defer restored.deinit();
+    try std.testing.expectEqual(clock.physical, restored.value.operation.prepare.physical);
+    try std.testing.expectEqual(encodeTime(Time.tick(clock.physical)), restored.value.operation.prepare.proposed);
+
+    const prepared = staged_vote.prepared_v1.?;
     var intent: local.storage_db_selected_root.db.types.TransactionIntentRequest = .{};
     try prepared.restore(&intent);
     try std.testing.expectEqualStrings(json, intent.prepared_enrichments_json.?);

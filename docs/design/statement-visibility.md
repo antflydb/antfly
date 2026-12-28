@@ -95,6 +95,27 @@ is a distinct failure. Never construct a new baseline or submit an
 abort based on a missed sample. A local response callback belongs to
 the proposing process and cannot enter replicated effect validation.
 
+Literal distributed PREPARE votes use a one-second physical tick. Each
+owner takes the later of that tick and the successor of its dependency,
+last assignment and closed floor. This keeps a run of dependent writes
+on successive logical counters. Single-range row stamps, expiration
+clocks, decision recovery and replay of older votes keep their original
+times. Wall-clock ordering across independent ranges is outside this
+contract.
+
+An idle sibling that already needs a close for a new decision can cover
+more counters with the same proposal. On the first exact dispatch, when
+the owner has no later open assignment, it can close through counter
+65,535 at the decision's own physical tick. Use this ceiling only if it
+exceeds the decision and is strictly below the frozen clock sample.
+A decision above that counter stays exact. This fixed ceiling cannot
+ratchet with each write or carry into another physical tick. A formerly
+idle range joining the next write can still propose a logical successor
+reachable by a stationary peer at that tick. The schedule credits only
+the actual decision. A retry or a periodic sample never depends on the
+extension. The ordinary receipt and unresolved-vote checks still apply.
+No close is submitted solely to extend coverage.
+
 An idle-close dispatch can reuse an authoritative routing snapshot for
 consecutive ranges of one table. Drop it on a table change or dispatch
 exit. Only the route lookup is shared. Each close requires fresh local
