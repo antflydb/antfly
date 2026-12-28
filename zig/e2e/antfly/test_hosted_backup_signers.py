@@ -35,166 +35,19 @@ import pytest
 import requests
 from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
 from helpers import wait_until
+from native_backup_signers import (
+    ManifestAuthority,
+    StrictEndpoint,
+    _generate_signer_key,
+    record_verified_native_restore,
+)
 from port_reservations import LoopbackPortReservations
 from test_backup_restore import BACKUP_CONNECTION
-from test_managed_enrollment import ManagedEnrollmentCluster, _write_keyring
-from test_post_quantum_ingress import _tls_certificate
-
-
-def _openssl(executable, *args):
-    return subprocess.run(
-        [executable, *map(str, args)], check=True, capture_output=True, timeout=15
-    ).stdout
-
-
-class StrictEndpoint:
-    """One loopback TLS 1.3 exchange with ML-KEM-1024 and ML-DSA-87."""
-
-    def __init__(self, openssl, root, port):
-        self.openssl = openssl
-        self.root = root
-        self.port = port
-        root.mkdir(mode=0o700)
-        self.ca, self.certificate, _ = _tls_certificate(root, openssl, "ML-DSA-87")
-
-    def start(self, ports):
-        ports.ensure_reserved(self.port)
-        self.process = ports.handoff_to(
-            (self.port,),
-            lambda: subprocess.Popen(
-                [
-                    self.openssl,
-                    "s_server",
-                    "-quiet",
-                    "-naccept",
-                    "1",
-                    "-accept",
-                    f"127.0.0.1:{self.port}",
-                    "-cert",
-                    str(self.certificate),
-                    "-key",
-                    str(self.root / "private.pem"),
-                    "-tls1_3",
-                    "-groups",
-                    "SecP384r1MLKEM1024",
-                    "-sigalgs",
-                    "mldsa87",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            ),
-        )
-
-    def close(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-        try:
-            self.process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.communicate(timeout=5)
-
-    def read_post(self, path):
-        data = b""
-        fd = self.process.stdout.fileno()
-        deadline = time.monotonic() + 30
-        while (remaining := deadline - time.monotonic()) > 0:
-            readable, _, _ = select.select([fd], [], [], remaining)
-            if not readable:
-                break
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            data += chunk
-            if len(data) > 8192:
-                pytest.fail("oversized fixture request")
-            if b"\r\n\r\n" not in data:
-                continue
-            head, body = data.split(b"\r\n\r\n", 1)
-            lines = head.split(b"\r\n")
-            assert lines[0] == b"POST " + path + b" HTTP/1.1"
-            headers = {
-                name.strip().lower(): value.strip()
-                for name, _, value in (line.partition(b":") for line in lines[1:])
-            }
-            length = int(headers[b"content-length"])
-            if length <= 0 or len(body) > length:
-                pytest.fail("invalid fixture request length")
-            if len(body) == length:
-                return headers, body
-        pytest.fail("strict TLS endpoint did not receive a complete POST")
-
-    def refuse_wrap(self):
-        headers, body = self.read_post(b"/")
-        target = headers[b"x-amz-target"].decode()
-        key_id = json.loads(body)["KeyId"]
-        self.process.stdin.write(
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n"
-            b"Content-Type: application/x-amz-json-1.1\r\nConnection: close\r\n\r\n{}"
-        )
-        self.process.stdin.flush()
-        return target, key_id
-
-
-def _generate_signer_key(openssl, private_key, algorithm, key_bytes):
-    _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", private_key)
-    der = _openssl(openssl, "pkey", "-in", private_key, "-pubout", "-outform", "DER")
-    return der[-key_bytes:].hex()
-
-
-class ManifestSigner(StrictEndpoint):
-    def __init__(self, openssl, root, algorithm, key_bytes, port):
-        super().__init__(openssl, root, port)
-        self.token = secrets.token_urlsafe(24)
-        self.uri = f"https://localhost:{port}/sign"
-        self.credential = root / "credential"
-        self.credential.touch(mode=0o600)
-        self.credential.write_text(self.token + "\n")
-        self.private_key = root / "signer.pem"
-        self.public_key = _generate_signer_key(
-            openssl, self.private_key, algorithm, key_bytes
-        )
-
-    def endpoint(self):
-        return {
-            "uri": self.uri,
-            "credential_file": str(self.credential),
-            "ca_file": str(self.ca),
-        }
-
-    def serve(self):
-        payload = self._read_statement()
-        statement = self.root / "statement"
-        statement.write_bytes(payload)
-        signature = _openssl(
-            self.openssl,
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            self.private_key,
-            "-in",
-            statement,
-            "-pkeyopt",
-            "context-string:antfly-backup-manifest-v1",
-        )
-        self.process.stdin.write(
-            f"HTTP/1.1 200 OK\r\nContent-Length: {len(signature)}\r\n".encode()
-            + b"Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
-            + signature
-        )
-        self.process.stdin.flush()
-        return payload
-
-    def _read_statement(self):
-        headers, body = self.read_post(b"/sign")
-        assert headers[b"content-type"] == b"application/octet-stream"
-        assert headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
-        authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
-        assert authorized, "signer received an invalid credential"
-        assert len(body) == 173
-        return body
+from test_managed_enrollment import (
+    ManagedEnrollmentCluster,
+    _check_manifest_policy,
+    _write_keyring,
+)
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -217,29 +70,14 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
     with ExitStack() as resources:
         ports = LoopbackPortReservations("127.0.0.1")
         resources.callback(ports.close)
-        mldsa_port, slhdsa_port = ports.reserve_many(2)
-        mldsa = ManifestSigner(
-            openssl, tmp_path / "mldsa", "ML-DSA-87", 2592, mldsa_port
-        )
-        slhdsa = ManifestSigner(
-            openssl, tmp_path / "slhdsa", "SLH-DSA-SHA2-256s", 64, slhdsa_port
-        )
-        # Generation 42 is stored in path component 2a. Cover both a
-        # single-digit policy and a rotated policy with hex letters.
+        # Exercise single-digit and hexadecimal generation paths.
         policy_generation = 42 if coordinator == "metadata" else 1
-        generation_path = "2a" if coordinator == "metadata" else "1"
-        policy = tmp_path / "policy.json"
-        policy.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "repository_id": secrets.token_hex(32),
-                    "generation": policy_generation,
-                    "mldsa_public_key": mldsa.public_key,
-                    "slhdsa_public_key": slhdsa.public_key,
-                }
-            )
+        generation_path = f"{policy_generation:x}"
+        authority = ManifestAuthority(
+            tmp_path / "publication", ports, generation=policy_generation
         )
+        mldsa, slhdsa = authority.mldsa, authority.slhdsa
+        policy, config = authority.policy, authority.config
         required_policy = tmp_path / "required-writer-policy.json"
         required_policy.write_text(
             json.dumps(
@@ -250,20 +88,10 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 }
             )
         )
-        config = tmp_path / "signers.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "policy_file": str(policy),
-                    "openssl_library": library,
-                    "mldsa": mldsa.endpoint(),
-                    "slhdsa": slhdsa.endpoint(),
-                }
-            )
-        )
         monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
-        monkeypatch.setenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1")
+        monkeypatch.delenv(
+            "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES", raising=False
+        )
         monkeypatch.setenv(
             "ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY", str(required_policy)
         )
@@ -274,10 +102,6 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         )
         failed = True
         try:
-            mldsa.start(ports)
-            resources.callback(mldsa.close)
-            slhdsa.start(ports)
-            resources.callback(slhdsa.close)
             primary_key = secrets.token_hex(16)
             _write_keyring(cluster.primary_keyrings / f"{primary_key}.json")
             table_path = "/databases/default/namespaces/public/tables/signed"
@@ -318,10 +142,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             assert wait_until(read, timeout_s=30) == {"value": 7}, cluster.debug_logs()
             repository = cluster.root / "signed-backups"
             repository.mkdir()
-            endpoint = table
-            if coordinator == "metadata":
-                leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+
+            def metadata_endpoint():
+                worker = cluster.wait_for_metadata_work_owner()
+                return cluster.metadata_public_urls[worker] + table_path
+
+            endpoint = metadata_endpoint() if coordinator == "metadata" else table
 
             def publish(backup_id):
                 return requests.post(
@@ -336,44 +162,14 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
 
             def publish_signed(backup_id):
-                with ThreadPoolExecutor(max_workers=1) as callers:
-                    request = callers.submit(publish, backup_id)
-                    first = mldsa.serve()
-                    second = slhdsa.serve()
-                    result = request.result(timeout=50)
-                assert first == second
-                assert result.status_code == 201, (result.text, cluster.debug_logs())
-                ref = json.loads((repository / "refs" / backup_id).read_bytes())
-                digest = ref["manifest_sha256"]
-                manifest = repository / "manifests" / digest
-                encoded = manifest.read_bytes()
-                assert hashlib.sha256(encoded).hexdigest() == digest
-                assert hashlib.sha512(encoded).digest() == first[-64:]
-                signatures = (
-                    repository / "attestations" / "v1" / generation_path / digest
-                )
-                reply = subprocess.run(
-                    [
-                        binary,
-                        "backup",
-                        "verify-manifest",
-                        "--manifest",
-                        str(manifest),
-                        "--policy",
-                        str(policy),
-                        "--manifest-sha256",
-                        digest,
-                        "--openssl-library",
-                        library,
-                        "--signature-set",
-                        str(signatures),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=20,
-                )
-                assert json.loads(reply.stdout)["backup_id"] == backup_id
-                return ref, json.loads(encoded)
+                def submit(name):
+                    result = publish(name)
+                    assert result.status_code == 201, (
+                        result.text,
+                        cluster.debug_logs(),
+                    )
+
+                return authority.publish(binary, repository, backup_id, submit)
 
             if coordinator == "data":
                 # Force a new data leader while retaining the old catalog hint.
@@ -583,8 +379,7 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 # of the deployment-owned publication policy.
                 cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"] = "unsupported"
                 cluster.cold_restart_metadata_voters()
-                leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                endpoint = metadata_endpoint()
                 stale_launch = publish("withdrawn-launch-cipher")
                 assert stale_launch.status_code == 503, (
                     stale_launch.text,
@@ -595,18 +390,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
                 del cluster.process_env["ANTFLY_BACKUP_WRITE_CIPHER"]
                 cluster.cold_restart_metadata_voters()
-                leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                endpoint = metadata_endpoint()
                 cluster.cold_restart_data_voters()
                 assert wait_until(read, timeout_s=45) == {"value": 8}, (
                     cluster.debug_logs()
                 )
-                leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
-                mldsa.close()
-                slhdsa.close()
-                mldsa.start(ports)
-                slhdsa.start(ports)
+                endpoint = metadata_endpoint()
                 aes_ref, upgraded = publish_signed("signed-aes")
                 record_property(
                     "key_rotation_to_publication_seconds",
@@ -642,15 +431,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 catalog = cluster.backup_catalog_keyring
                 local_keyring = catalog.read_bytes()
                 arn = "arn:aws:kms:us-east-1:123456789012:key/test-cipher-cutover"
-                mldsa.close()
-                slhdsa.close()
-                mldsa.start(ports)
-                slhdsa.start(ports)
                 (port,) = ports.reserve_many(1)
                 kms = StrictEndpoint(openssl, tmp_path / "kms-outage", port)
-                kms.start(ports)
                 with ExitStack() as outage:
-                    outage.callback(kms.close)
+                    for service in (mldsa, slhdsa, kms):
+                        service.start(ports)
+                        outage.callback(service.close)
                     ring = json.loads(local_keyring)
                     ring["active"] = arn
                     ring["keys"].append(
@@ -682,17 +468,19 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
             # Neither signer can publish a new ref alone. The retained backup
             # must then restore with both signer processes stopped.
-            mldsa.close()
-            slhdsa.close()
             slhdsa.start(ports)
-            missing_mldsa = publish("missing-mldsa")
-            slhdsa.close()
+            try:
+                missing_mldsa = publish("missing-mldsa")
+            finally:
+                slhdsa.close()
             mldsa.start(ports)
-            with ThreadPoolExecutor(max_workers=1) as callers:
-                request = callers.submit(publish, "missing-slhdsa")
-                mldsa.serve()
-                missing_slhdsa = request.result(timeout=50)
-            mldsa.close()
+            try:
+                with ThreadPoolExecutor(max_workers=1) as callers:
+                    request = callers.submit(publish, "missing-slhdsa")
+                    mldsa.serve()
+                    missing_slhdsa = request.result(timeout=50)
+            finally:
+                mldsa.close()
             for rejected in (missing_mldsa, missing_slhdsa):
                 assert rejected.status_code == 503, (
                     rejected.text,
@@ -781,6 +569,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         "value": expected
                     }, cluster.debug_logs()
                 assert restored["job_id"] == job["job_id"]
+                for receipt in (job, restored):
+                    _check_manifest_policy(receipt, json.loads(policy.read_text()))
                 return restored
 
             if cutover_started is not None:
@@ -840,14 +630,14 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             # The same destination and idempotency key remain available after
             # both rejections. Cold recovery still needs neither live signer.
             recover("signed", destination_name, destination_key)
+            record_verified_native_restore(record_property)
             destination = cluster.data_api_urls[0] + destination_name
 
             def restart_coordinator():
                 nonlocal endpoint
                 if coordinator == "metadata":
                     cluster.cold_restart_metadata_voters()
-                    leader = cluster.current_metadata_leader()
-                    endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                    endpoint = metadata_endpoint()
                 else:
                     cluster.data_procs[0].kill()
                     cluster.data_procs[0].wait(timeout=10)
@@ -856,8 +646,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     "value": 8 if coordinator == "metadata" else 7
                 }, cluster.debug_logs()
 
-            # Lose the signer configuration while retaining the trusted
-            # launch requirement. Reads and completed backups remain usable.
+            # With neither an optional publication pin nor signer configuration,
+            # fresh encrypted publication must still fail on both coordinators.
+            del cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY"]
             del cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG"]
             if coordinator == "metadata":
                 cluster.configure_manifest_verifier(None, None)
@@ -916,7 +707,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
             cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG"] = str(
                 config
             )
-            del cluster.process_env["ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING"]
+            cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY"] = str(
+                required_policy
+            )
             restart_coordinator()
             denied = publish("stale-signer-config")
             assert denied.status_code == 503, (denied.text, cluster.debug_logs())

@@ -30,6 +30,20 @@ from recovery import local_transport as local
 from recovery import loopback_s3
 
 
+NATIVE_CASES = {
+    "test_managed_enrollment.py::test_native_encrypted_document_lifecycle"
+    f"[{mode}{backend}]"
+    for mode in ("signed", "signed-cold-worker")
+    for backend in ("", "-quepaxa")
+} | {
+    "test_hosted_backup_signers.py::"
+    f"test_hosted_native_backup_round_trips_with_two_signatures[{coordinator}]"
+    for coordinator in ("data", "metadata")
+}
+MANIFEST = {
+    "native_manifest_signatures": "ML-DSA-87+SLH-DSA-SHA2-256s",
+    "native_manifest_verifier": "independent",
+}
 TIMINGS = {
     "key_rotation_to_publication_seconds": 13.125,
     "key_rotation_to_verified_restore_seconds": 24.0,
@@ -411,6 +425,12 @@ def results(path, names, *, volume=False):
             properties = ET.SubElement(case, "properties")
             for key, value in TIMINGS.items():
                 ET.SubElement(properties, "property", name=key, value=str(value))
+        if name in NATIVE_CASES:
+            properties = case.find("properties")
+            if properties is None:
+                properties = ET.SubElement(case, "properties")
+            for key, value in MANIFEST.items():
+                ET.SubElement(properties, "property", name=key, value=value)
     ET.ElementTree(suite).write(path)
     return suite
 
@@ -420,7 +440,7 @@ def results(path, names, *, volume=False):
 )
 def test_require_historical_verifier_evidence(tmp_path, missing):
     path = tmp_path / "report.xml"
-    for matrix in (local.VERIFIER_ARCHIVE, local.SERVER, local.SIGNED_SERVER):
+    for matrix in (local.VERIFIER_ARCHIVE, local.SERVER):
         names = local.expected_cases(matrix)
         assert missing in names
         results(path, names - {missing})
@@ -781,24 +801,27 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
     assert replacement - raft == {
         case.removesuffix("[raft]") + "[quepaxa]" for case in raft
     }
-    for matrix in (local.SERVER, local.SIGNED_SERVER):
-        assert cases <= local.expected_cases(matrix)
+    assert cases <= local.expected_cases(local.SERVER)
 
 
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 74),
-        (local.SIGNED_SERVER, 76),
+        (local.SERVER, 80),
+        (local.SIGNED_NATIVE, 6),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
         names = sorted(local.expected_cases(matrix))
         assert len(names) == size
         results(path, reversed(names))
-        expected = TIMINGS if matrix is local.SIGNED_SERVER else {}
+        expected = TIMINGS if matrix in (local.SERVER, local.SIGNED_NATIVE) else {}
         cases, metrics = local.verify_results(path, matrix)
-        if matrix in (local.SERVER, local.SIGNED_SERVER):
+        if expected:
+            assert metrics.pop("native_manifests") == {
+                name: MANIFEST for name in NATIVE_CASES
+            }
+        if matrix is local.SERVER:
             assert len(metrics.pop("relay_sessions")) == 15
             assert len(metrics.pop("issuer_tls")) == 18
             assert metrics.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
@@ -828,7 +851,7 @@ def test_exact_inventory(tmp_path):
 )
 def test_reject_invalid_cutover_evidence(tmp_path, change):
     path = tmp_path / "report.xml"
-    suite = results(path, sorted(local.expected_cases(local.SIGNED_SERVER)))
+    suite = results(path, sorted(local.expected_cases(local.SERVER)))
     case = next(
         item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
     )
@@ -846,12 +869,12 @@ def test_reject_invalid_cutover_evidence(tmp_path, change):
         properties[0].set("value", change)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError):
-        local.verify_results(path, local.SIGNED_SERVER)
+        local.verify_results(path, local.SERVER)
 
 
 def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     path = tmp_path / "report.xml"
-    suite = results(path, local.expected_cases(local.SIGNED_SERVER))
+    suite = results(path, local.expected_cases(local.SERVER))
     properties = next(
         item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
     ).find("properties")
@@ -859,12 +882,15 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     properties[2].set("value", "10.876")
     ET.SubElement(properties, "property", name="debug", value="omit this")
     ET.ElementTree(suite).write(path)
-    _, measurements = local.verify_results(path, local.SIGNED_SERVER)
+    _, measurements = local.verify_results(path, local.SERVER)
     assert len(measurements.pop("relay_sessions")) == 15
     assert len(measurements.pop("issuer_tls")) == 18
     assert measurements.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
     assert measurements.pop("managed_checkpoint_replacement") == {
         catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
+    }
+    assert measurements.pop("native_manifests") == {
+        name: MANIFEST for name in NATIVE_CASES
     }
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
@@ -1008,14 +1034,23 @@ def test_case_inventory_cli_does_not_require_binaries(monkeypatch, capsys):
         assert error.value.code == 2
 
 
-def test_isolated_projects_and_local_identities(tools, monkeypatch):
+@pytest.fixture
+def libcrypto(tmp_path):
+    path = tmp_path / "libcrypto"
+    path.write_bytes(b"local library")
+    return path
+
+
+def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     ambient = {
         "AWS_PROFILE",
         "AZURE_STORAGE_CONNECTION_STRING",
         "AZURE_CLIENT_SECRET",
         "AZURE_FEDERATED_TOKEN_FILE",
         "GCE_METADATA_HOST",
-        "ANTFLY_PQ_OPENSSL_LIBRARY",
+        "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG",
+        "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY",
+        "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "CLOUDSDK_AUTH_ACCESS_TOKEN",
         "ANTFLY_KMS_TEST_TLS_CERT",
@@ -1024,11 +1059,13 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     }
     for key in ambient:
         monkeypatch.setenv(key, "ambient")
+    monkeypatch.setenv("ANTFLY_PQ_OPENSSL_LIBRARY", "ambient")
     calls = []
 
     def run(directory, matrix, env):
         assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
         assert ambient.isdisjoint(env)
+        assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(libcrypto.resolve())
         assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
         assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
         assert (
@@ -1041,21 +1078,139 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
         calls.append(directory)
         return sorted(
             local.expected_cases(matrix)
-        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+        ), TIMINGS if matrix is local.SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
-    report = local.qualify(*tools)
+    report = local.qualify(*tools, openssl_library=libcrypto)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
     assert sorted(report["passed"]) == sorted(
         local.expected_cases(local.SERVER) | local.expected_cases(local.ARCHIVE)
     )
-    assert "signed_recovery" not in report
+    assert report["signed_recovery"] == TIMINGS
     assert report["sha256"]["released"] == tools[3]
 
 
+@pytest.mark.parametrize("module", sorted(local.SIGNED_NATIVE))
+def test_signed_native_inventory_matches_pytest_collection(module):
+    cases = collected_cases(
+        f"{module}.py", "-k", " or ".join(local.SIGNED_NATIVE[module])
+    )
+    assert cases == sorted(
+        name for name in NATIVE_CASES if name.startswith(module + ".")
+    )
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_signed_native_runner_pins_dependencies_and_case_evidence(
+    tools, libcrypto, monkeypatch, capsys, selected
+):
+    assert local.expected_cases(local.SIGNED_NATIVE) == NATIVE_CASES
+    assert NATIVE_CASES < local.expected_cases(local.SERVER)
+    cases = sorted(NATIVE_CASES) if not selected else [min(NATIVE_CASES)]
+    monkeypatch.setenv("ANTFLY_PQ_OPENSSL_LIBRARY", "ambient")
+    monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", "ambient")
+    monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", "ambient")
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == local.E2E
+        assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(libcrypto.resolve())
+        assert env["ANTFLY_PQ_OPENSSL"] == str(tools[0].parent / "utility")
+        assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        assert "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG" not in env
+        assert "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY" not in env
+        assert "ANTFLY_RESTORE_SDK_PACKAGES" not in env
+        junit = next(arg for arg in command if arg.startswith("--junitxml="))
+        selectors = command[command.index(junit) + 1 :]
+        assert sorted(selectors) == (
+            cases if selected else sorted({name.split("[")[0] for name in cases})
+        )
+        results(Path(junit.split("=", 1)[1]), cases)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = [
+        "local_transport",
+        "--binary",
+        str(tools[0]),
+        "--focus",
+        "signed-native-primary",
+        "--openssl-library",
+        str(libcrypto),
+    ]
+    if selected:
+        args.extend(["--case", cases[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"] == cases
+    assert report["native_manifests"] == {name: MANIFEST for name in cases}
+    assert set(report["sha256"]) == {"antfly", "openssl", "libcrypto"}
+    assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
+    if selected:
+        assert report["selection"]["focus_case_count"] == 6
+    else:
+        assert report["signed_recovery"] == TIMINGS
+
+
+def test_native_manifest_library_required_before_dispatch(
+    tools, libcrypto, monkeypatch
+):
+    monkeypatch.setattr(local, "run_suite", lambda *a: pytest.fail("started"))
+    monkeypatch.setenv("ANTFLY_PQ_OPENSSL_LIBRARY", str(libcrypto))
+    for missing in (None, libcrypto.parent):
+        with pytest.raises(ValueError, match="--openssl-library"):
+            local.qualify(*tools, openssl_library=missing)
+        with pytest.raises(ValueError, match="--openssl-library"):
+            local.qualify_focused(
+                tools[0], local.SIGNED_NATIVE_FOCUS, openssl_library=missing
+            )
+    with pytest.raises(ValueError, match="unexpected"):
+        local.qualify_focused(tools[0], local.NATIVE_FOCUS, openssl_library=libcrypto)
+    monkeypatch.setattr(local.shutil, "which", lambda _: None)
+    with pytest.raises(ValueError, match="openssl"):
+        local.qualify_focused(
+            tools[0], local.SIGNED_NATIVE_FOCUS, openssl_library=libcrypto
+        )
+
+
+@pytest.mark.parametrize("name", sorted(NATIVE_CASES))
+@pytest.mark.parametrize("field", sorted(MANIFEST))
+@pytest.mark.parametrize("change", ["missing", "duplicate", "misplaced", "changed"])
+def test_native_signature_evidence_is_per_case(tmp_path, name, field, change):
+    path = tmp_path / "report.xml"
+    suite = results(path, [name])
+    properties = suite[0].find("properties")
+    prop = properties.find(f"property[@name='{field}']")
+    if change == "missing":
+        properties.remove(prop)
+    elif change == "duplicate":
+        properties.append(prop)
+    elif change == "misplaced":
+        ET.SubElement(suite, "properties").append(prop)
+    else:
+        prop.set("value", "ML-DSA-87" if field.endswith("signatures") else "writer")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="native manifest evidence"):
+        local.verify_results(path, local.SIGNED_NATIVE, selection=[name])
+
+
+def test_unsigned_native_selections_and_missing_cold_workers_are_rejected(tmp_path):
+    path = tmp_path / "report.xml"
+    for name in NATIVE_CASES:
+        results(path, NATIVE_CASES - {name})
+        with pytest.raises(ValueError, match="missing"):
+            local.verify_results(path, local.SIGNED_NATIVE)
+    for backend in ("", "-quepaxa"):
+        name = (
+            "test_managed_enrollment.py::test_native_encrypted_document_lifecycle"
+            f"[unsigned{backend}]"
+        )
+        with pytest.raises(ValueError, match="unknown cases"):
+            local.selected_cases(local.SIGNED_NATIVE, [name])
+
+
 @pytest.mark.parametrize("change", ["copy", "same", "digest"])
-def test_reject_unqualified_writer_before_start(tools, monkeypatch, change):
+def test_reject_unqualified_writer_before_start(tools, monkeypatch, change, libcrypto):
     binary, released, proxy, digest = tools
     if change == "copy":
         released.write_bytes(binary.read_bytes())
@@ -1065,19 +1220,19 @@ def test_reject_unqualified_writer_before_start(tools, monkeypatch, change):
         digest = "0" * 64
     monkeypatch.setattr(local, "run_suite", lambda *args: pytest.fail("started"))
     with pytest.raises(ValueError, match="released"):
-        local.qualify(binary, released, proxy, digest)
+        local.qualify(binary, released, proxy, digest, openssl_library=libcrypto)
 
 
-def test_build_replaced_during_run(tools, monkeypatch):
+def test_build_replaced_during_run(tools, monkeypatch, libcrypto):
     def run(directory, matrix, env):
         tools[0].write_bytes(b"another build")
         return sorted(
             local.expected_cases(matrix)
-        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+        ), TIMINGS if matrix is local.SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     with pytest.raises(ValueError, match="changed during"):
-        local.qualify(*tools)
+        local.qualify(*tools, openssl_library=libcrypto)
 
 
 @pytest.mark.parametrize("replace", [False, True])
@@ -1090,12 +1245,12 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
     def run(directory, matrix, env):
         assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(library.resolve())
         if directory == local.E2E:
-            assert matrix is local.SIGNED_SERVER
+            assert matrix is local.SERVER
             if replace:
                 library.write_bytes(b"other")
         return sorted(
             local.expected_cases(matrix)
-        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+        ), TIMINGS if matrix is local.SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     if replace:
@@ -1105,7 +1260,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
     assert sorted(report["passed"]) == sorted(
-        local.expected_cases(local.SIGNED_SERVER) | local.expected_cases(local.ARCHIVE)
+        local.expected_cases(local.SERVER) | local.expected_cases(local.ARCHIVE)
     )
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
@@ -1116,7 +1271,9 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
 
 
 @pytest.mark.parametrize("replace", [False, True])
-def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, replace):
+def test_sdk_recovery_requires_stable_library(
+    tools, monkeypatch, tmp_path, replace, libcrypto
+):
     library = tmp_path / "libantfly"
     library.write_bytes(b"embedded")
     monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
@@ -1133,14 +1290,14 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
             assert "ANTFLY_LIBRARY" not in env
         return sorted(
             local.expected_cases(matrix)
-        ), TIMINGS if matrix is local.SIGNED_SERVER else {}
+        ), TIMINGS if matrix is local.SERVER else {}
 
     monkeypatch.setattr(local, "run_suite", run)
     if replace:
         with pytest.raises(ValueError, match="changed during qualification"):
-            local.qualify(*tools, embedded_library=library)
+            local.qualify(*tools, embedded_library=library, openssl_library=libcrypto)
         return
-    report = local.qualify(*tools, embedded_library=library)
+    report = local.qualify(*tools, embedded_library=library, openssl_library=libcrypto)
     assert report["sha256"]["embedded"] == hashlib.sha256(b"embedded").hexdigest()
     assert set(local.expected_cases(local.SDK_RECOVERY)) <= set(report["passed"])
 

@@ -60,6 +60,8 @@ from managed_rotation_retention import (
     audit_stopped_rotation,
     pin_stopped_rotation,
 )
+from native_backup_signers import ManifestAuthority, record_verified_native_restore
+from port_reservations import LoopbackPortReservations
 from recovery_files import assert_no_cleartext, assert_same_contents, file_sha256
 from test_backup_restore import (
     BACKUP_CONNECTION,
@@ -2655,10 +2657,27 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         assert previous.is_file() and not previous.samefile(binary)
         previous_package = str(previous)
     strict_pq = callspec is not None and callspec.params.get("strict_pq", False)
-    signed_manifest = callspec is not None and callspec.params.get(
-        "signed_manifest", False
+    cold_worker = callspec is not None and callspec.params.get("cold_worker", False)
+    native_backup = (
+        getattr(request.node, "originalname", request.node.name)
+        == "test_native_encrypted_document_lifecycle"
     )
     with ExitStack() as resources:
+        if native_backup:
+            ports = resources.enter_context(LoopbackPortReservations())
+            authority = ManifestAuthority(tmp_path / "generation-1", ports)
+            monkeypatch.setenv(
+                "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(authority.config)
+            )
+            # Test the default publisher without an optional policy pin, and
+            # prove its signing configuration cannot authorize a fresh restore.
+            for setting in (
+                "ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY",
+                "ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY",
+                "ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY",
+                "ANTFLY_NATIVE_RESTORE_RETAINED_MANIFEST_POLICIES",
+            ):
+                monkeypatch.delenv(setting, raising=False)
         volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
         rotation = request.node.name == "test_live_replica_rotation_waits_for_quorum"
         child_proof = (
@@ -2691,7 +2710,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             _strict_tls_enrollment_cluster(tmp_path, resources)
             if strict_pq
             else _enrollment_cluster_with_restore_gate(resources)
-            if signed_manifest
+            if cold_worker
             else _enrollment_cluster_with_rotation_gate(resources)
             if request.node.name == "test_live_replica_rotation_waits_for_quorum"
             else _document_confirmation_cluster(resources)
@@ -2708,8 +2727,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             data_health=bool(callspec and callspec.params.get("checkpoint_compaction")),
             previous_metadata_package=previous_package,
             previous_data_package=previous_package if mixed_relational else None,
-            native_backup=getattr(request.node, "originalname", request.node.name)
-            == "test_native_encrypted_document_lifecycle",
+            native_backup=native_backup,
             pgwire_retained_bytes=(
                 16 * 1024 * 1024
                 if request.node.name == "test_clustered_managed_relational_range_reads"
@@ -2718,6 +2736,10 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             ),
         )
         try:
+            if native_backup:
+                cluster.manifest_authority = authority
+                # Only the server processes should inherit signer configuration.
+                monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
             if mounted:
                 device = tmp_path.stat().st_dev
                 assert cluster.root.stat().st_dev == device
@@ -2734,97 +2756,6 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         finally:
             report = getattr(request.node, "rep_call", None)
             cluster.stop(test_failed=bool(report and report.failed))
-
-
-def _install_native_archive_signatures(
-    cluster,
-    repository,
-    backup_id,
-    library,
-    *,
-    repository_id=None,
-    generation=1,
-    additional_ids=(),
-):
-    openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
-    manifest_tool = os.environ.get("ANTFLY_PQ_MANIFEST_BIN", cluster.binary)
-
-    def crypto(*args):
-        return subprocess.run(
-            [openssl, *map(str, args)], check=True, capture_output=True, timeout=30
-        ).stdout
-
-    def backup(*args):
-        subprocess.run(
-            [manifest_tool, "backup", *map(str, args)],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-
-    trust_root = cluster.root / f"manifest-trust-{generation}"
-    trust_root.mkdir(mode=0o700)
-    policy_path = trust_root / "policy.json"
-    policy = {
-        "version": 1,
-        "repository_id": repository_id or secrets.token_hex(32),
-        "generation": generation,
-    }
-    schemes = (("mldsa", "ML-DSA-87", 2592), ("slhdsa", "SLH-DSA-SHA2-256s", 64))
-    for name, algorithm, size in schemes:
-        private = trust_root / f"{name}.pem"
-        crypto("genpkey", "-algorithm", algorithm, "-out", private)
-        der = crypto("pkey", "-in", private, "-pubout", "-outform", "DER")
-        policy[f"{name}_public_key"] = der[-size:].hex()
-    policy_path.write_text(json.dumps(policy))
-    for ordinal, backup_id in enumerate((backup_id, *additional_ids)):
-        output = trust_root / str(ordinal)
-        output.mkdir(mode=0o700)
-        statement = output / "statement"
-        ref = json.loads((repository / "refs" / backup_id).read_bytes())
-        manifest_digest = ref["manifest_sha256"]
-        manifest = repository / "manifests" / manifest_digest
-        assert hashlib.sha256(manifest.read_bytes()).hexdigest() == manifest_digest
-
-        common = (
-            "--manifest",
-            manifest,
-            "--policy",
-            policy_path,
-            "--manifest-sha256",
-            manifest_digest,
-        )
-        backup("manifest-statement", *common, "--out", statement)
-        for name, _, _ in schemes:
-            private = trust_root / f"{name}.pem"
-            crypto(
-                "pkeyutl",
-                "-sign",
-                "-rawin",
-                "-inkey",
-                private,
-                "-in",
-                statement,
-                "-out",
-                output / f"{name}.sig",
-                "-pkeyopt",
-                "context-string:antfly-backup-manifest-v1",
-            )
-        backup(
-            "verify-manifest",
-            *common,
-            "--openssl-library",
-            library,
-            "--mldsa-signature",
-            output / "mldsa.sig",
-            "--slhdsa-signature",
-            output / "slhdsa.sig",
-            "--install-repository",
-            repository,
-        )
-    for name, _, _ in schemes:
-        (trust_root / f"{name}.pem").unlink()
-    return policy_path
 
 
 @pytest.mark.parametrize(
@@ -3150,14 +3081,13 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
             "native_manifest_sha256",
         ):
             assert replay[field] == completed[field], (client, field, replay[field])
-        if "manifest_policy_generation" in completed:
-            for field in (
-                "manifest_policy_generation",
-                "manifest_repository_id",
-                "manifest_mldsa_key_sha256",
-                "manifest_slhdsa_key_sha256",
-            ):
-                assert replay[field] == completed[field], (client, field)
+        for field in (
+            "manifest_policy_generation",
+            "manifest_repository_id",
+            "manifest_mldsa_key_sha256",
+            "manifest_slhdsa_key_sha256",
+        ):
+            assert replay[field] == completed[field], (client, field)
         if packages:
             record_property("packaged_restore_client", client)
 
@@ -3181,33 +3111,22 @@ def _check_manifest_policy(job, policy):
         )
 
 
-_requires_manifest_verifier = pytest.mark.skipif(
+@pytest.mark.skipif(
     not os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY"),
     reason="set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path",
 )
-
-
 @pytest.mark.parametrize(
-    "managed_enrollment_cluster,signed_manifest",
+    "managed_enrollment_cluster,cold_worker",
     [
-        pytest.param({"backend": "raft"}, False, id="unsigned"),
-        pytest.param(
-            {"backend": "raft"},
-            True,
-            id="signed-cold-worker",
-            marks=_requires_manifest_verifier,
-        ),
-        _quepaxa_backend(False, test_id="unsigned-quepaxa"),
-        _quepaxa_backend(
-            True,
-            test_id="signed-cold-worker-quepaxa",
-            marks=(_requires_manifest_verifier,),
-        ),
+        pytest.param({"backend": "raft"}, False, id="signed"),
+        pytest.param({"backend": "raft"}, True, id="signed-cold-worker"),
+        _quepaxa_backend(False, test_id="signed-quepaxa"),
+        _quepaxa_backend(True, test_id="signed-cold-worker-quepaxa"),
     ],
     indirect=["managed_enrollment_cluster"],
 )
 def test_native_encrypted_document_lifecycle(
-    managed_enrollment_cluster, signed_manifest, record_property
+    managed_enrollment_cluster, cold_worker, record_property
 ):
     cluster = managed_enrollment_cluster
     policy = secrets.token_hex(16)
@@ -3284,27 +3203,27 @@ def test_native_encrypted_document_lifecycle(
         )
         assert denial.status_code == 401, denial.text
         packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
-        writers = {"data": None, "metadata": None}
+        writers = {}
         if packages:
             writers["sdk-zig-cli"] = "zig-cli"
             for probe in _sdk_probes(packages):
-                # Restore the archive created by the installed Go module below.
-                writers[
-                    "metadata" if probe[0] == "go-module" else "sdk-" + probe[0]
-                ] = probe
-        for backup_id, writer in writers.items():
-            catalog_key = (
-                cluster.backup_shard_keyring
-                if backup_id == "data"
-                else cluster.backup_catalog_keyring
-            )
+                writers["sdk-" + probe[0]] = probe
+
+        def submit(backup_id, writer):
             body = {
                 "backup_id": backup_id,
                 "location": repository.as_uri(),
                 "connection": BACKUP_CONNECTION,
             }
             if writer is None:
-                endpoint = table if backup_id == "data" else metadata_table
+                endpoint = (
+                    table
+                    if backup_id == "data"
+                    else cluster.metadata_public_urls[
+                        cluster.wait_for_metadata_work_owner()
+                    ]
+                    + f"/databases/default/namespaces/public/tables/{name}"
+                )
                 response = session.post(endpoint + "/backup", json=body, timeout=45)
                 assert response.status_code == 201, (
                     backup_id,
@@ -3341,9 +3260,15 @@ def test_native_encrypted_document_lifecycle(
                     _run_sdk_probe(
                         writer, base_url, name, backup={**body, "format": "portable"}
                     )
-            ref = json.loads((repository / "refs" / backup_id).read_bytes())
-            manifest = json.loads(
-                (repository / "manifests" / ref["manifest_sha256"]).read_bytes()
+
+        def publish(authority, backup_id, writer=None):
+            ref, manifest = authority.publish(
+                cluster.binary, repository, backup_id, lambda name: submit(name, writer)
+            )
+            catalog_key = (
+                cluster.backup_shard_keyring
+                if backup_id == "data"
+                else cluster.backup_catalog_keyring
             )
             assert (
                 manifest["compatibility"]["storage_engine"]
@@ -3376,11 +3301,13 @@ def test_native_encrypted_document_lifecycle(
                     timeout=30,
                 )
                 assert verified.returncode == 0, (verified.stdout, verified.stderr)
-            if writer is not None:
-                record_property(
-                    "packaged_backup_client",
-                    writer if writer == "zig-cli" else writer[0],
-                )
+            return ref["manifest_sha256"]
+
+        initial = cluster.manifest_authority
+        publish(initial, "data")
+        # In package qualification the Go client submits the archive whose
+        # admission is replayed by every installed SDK after the ref is gone.
+        published_digest = publish(initial, "metadata", writers.get("sdk-go-module"))
         assert_no_cleartext(repository, [private_value.encode()])
         assert wait_until(
             lambda: not any(cluster.root.rglob(".native-backup-*")),
@@ -3886,17 +3813,59 @@ def test_native_encrypted_document_lifecycle(
 
         backup_ref = repository / "refs" / "metadata"
         source_digest = json.loads(backup_ref.read_bytes())["manifest_sha256"]
-        manifest_policy = None
-        rotated_policy = None
-        if signed_manifest:
-            library = os.environ["ANTFLY_PQ_OPENSSL_LIBRARY"]
-            manifest_policy = _install_native_archive_signatures(
-                cluster, repository, "metadata", library
-            )
-            cluster.configure_manifest_verifier(manifest_policy, library)
-            cluster.cold_restart_metadata_voters()
+        assert source_digest == published_digest
+        refused = wait_until(
+            lambda: admit_public_restore(
+                expected_status=503,
+                expected_error="native restores require a configured backup manifest verifier",
+            ),
+            timeout_s=35,
+        )
+        assert refused is not None, (last_admission, cluster.debug_logs())
+        assert "job_id" not in refused and not restore_leases(), lease_diagnostics()
 
-            signatures = repository / "attestations" / "v1" / "1" / source_digest
+        # Pin the verifier independently of publication. The cold worker will
+        # need this exact public key pair even after the active pair changes.
+        library = initial.library
+        pinned_policy = json.loads(initial.policy.read_text())
+        active = initial
+        if cold_worker:
+            active = ManifestAuthority(
+                initial.root.parent / "generation-2",
+                initial.ports,
+                generation=initial.generation + 1,
+                repository_id=initial.repository_id,
+            )
+            cluster.process_env["ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG"] = str(
+                active.config
+            )
+        cluster.configure_manifest_verifier(initial.policy, library)
+        cluster.cold_restart_metadata_voters()
+
+        # A new policy signs a new publication. Never attach a signature to a
+        # previously published ref when exercising key rotation.
+        fresh_backup = "metadata"
+        fresh_digest = source_digest
+        if cold_worker:
+            fresh_backup = "metadata-next"
+            fresh_digest = publish(active, fresh_backup)
+            assert fresh_digest != source_digest
+        for backup_id, writer in writers.items():
+            publish(active, backup_id, writer)
+            record_property(
+                "packaged_backup_client",
+                writer if writer == "zig-cli" else writer[0],
+            )
+        assert_no_cleartext(repository, [private_value.encode()])
+        active_policy = json.loads(active.policy.read_text())
+        if cold_worker:
+            signatures = (
+                repository
+                / "attestations"
+                / "v1"
+                / f"{initial.generation:x}"
+                / source_digest
+            )
             original_set = signatures.read_bytes()
             # The v1 set ends with fixed-width, concatenated ML-DSA-87 and
             # SLH-DSA-SHA2-256s signatures. Touch one signature at a time.
@@ -3937,19 +3906,9 @@ def test_native_encrypted_document_lifecycle(
             finally:
                 signatures.write_bytes(original_set)
 
-            pinned_policy = json.loads(manifest_policy.read_text())
-            rotated_policy = _install_native_archive_signatures(
-                cluster,
-                repository,
-                "metadata",
-                library,
-                repository_id=pinned_policy["repository_id"],
-                generation=pinned_policy["generation"] + 1,
-                additional_ids=[bid for bid in writers if bid.startswith("sdk-")],
-            )
-
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
         assert accepted_job is not None, cluster.debug_logs()
+        _check_manifest_policy(accepted_job, pinned_policy)
         active_leases = restore_leases()
         assert len(active_leases) == 1, lease_diagnostics()
         (lease_path,) = active_leases
@@ -3985,17 +3944,16 @@ def test_native_encrypted_document_lifecycle(
         # cannot finish before its source loses the mutable repository ref.
         backup_ref.rename(displaced_ref)
         try:
-            if manifest_policy is not None:
+            if cold_worker:
                 before_restart = wait_until(
                     lambda: request_restore_job(accepted_job["job_id"]), timeout_s=20
                 )
                 assert before_restart is not None, cluster.debug_logs()
-                _check_manifest_policy(accepted_job, pinned_policy)
                 _check_manifest_policy(before_restart, pinned_policy)
                 cluster.configure_manifest_verifier(None, None)
                 cluster.cold_restart_metadata_voters()
             staged_keyring.rename(public_keyring)
-            if manifest_policy is not None:
+            if cold_worker:
 
                 def assert_blocked_after_restart(previous_attempt):
                     def blocked_attempt():
@@ -4030,13 +3988,13 @@ def test_native_encrypted_document_lifecycle(
                 missing_policy_attempt = assert_blocked_after_restart(
                     before_restart["attempt_id"]
                 )
-                downgrade_name = name + "_unsigned_downgrade"
+                downgrade_name = name + "_missing_verifier"
                 retained_leases = restore_leases()
                 refused = wait_until(
                     lambda: admit_public_restore(
                         downgrade_name,
                         {**public_request, "backup_id": "data"},
-                        "unsigned-after-verifier-loss",
+                        "signed-after-verifier-loss",
                         expected_status=503,
                         expected_error="native restores require a configured backup manifest verifier",
                     ),
@@ -4045,31 +4003,28 @@ def test_native_encrypted_document_lifecycle(
                 assert refused is not None, (last_admission, cluster.debug_logs())
                 assert "job_id" not in refused
                 assert restore_leases() == retained_leases, lease_diagnostics()
-                assert rotated_policy is not None
-                cluster.configure_manifest_verifier(rotated_policy, library)
+                cluster.configure_manifest_verifier(active.policy, library)
                 cluster.cold_restart_metadata_voters()
                 assert_blocked_after_restart(missing_policy_attempt)
 
-                retained_policies = manifest_policy.with_name("retained-policies.json")
+                retained_policies = initial.policy.with_name("retained-policies.json")
                 retained_policies.write_text(
-                    json.dumps({"version": 1, "policy_files": [str(manifest_policy)]})
+                    json.dumps({"version": 1, "policy_files": [str(initial.policy)]})
                 )
                 cluster.configure_manifest_verifier(
-                    rotated_policy, library, retained=retained_policies
+                    active.policy, library, retained=retained_policies
                 )
                 cluster.cold_restart_metadata_voters()
             completed_job = wait_until(observe_public_restore, timeout_s=100)
             assert completed_job is not None, cluster.debug_logs()
             assert completed_job["native_manifest_sha256"] == source_digest
-            if signed_manifest:
-                _check_manifest_policy(completed_job, pinned_policy)
+            _check_manifest_policy(completed_job, pinned_policy)
             retried_job = wait_until(admit_public_restore, timeout_s=40)
             assert retried_job is not None, cluster.debug_logs()
             assert retried_job["job_id"] == accepted_job["job_id"]
             assert retried_job["phase"] == "succeeded"
             assert retried_job["destination_primary_key_policy_id"] == public_policy
-            if signed_manifest:
-                _check_manifest_policy(retried_job, pinned_policy)
+            _check_manifest_policy(retried_job, pinned_policy)
             assert wait_until(lambda: not lease_path.exists(), timeout_s=15), (
                 cluster.debug_logs()
             )
@@ -4125,10 +4080,12 @@ def test_native_encrypted_document_lifecycle(
         assert public_response.json() == {"secret": private_value}
         assert int(public_response.headers["X-Antfly-Version"]) == source_version
 
+        record_verified_native_restore(record_property)
         cancelled_name = name + "_cancelled_restore"
         cancelled_policy = secrets.token_hex(16)
         cancelled_request = {
             **public_request,
+            "backup_id": fresh_backup,
             "destination_primary_key_policy_id": cancelled_policy,
         }
 
@@ -4139,12 +4096,13 @@ def test_native_encrypted_document_lifecycle(
 
         pending_job = wait_until(admit_cancelled_restore, timeout_s=40)
         assert pending_job is not None, cluster.debug_logs()
+        _check_manifest_policy(pending_job, active_policy)
         pending_id = pending_job["job_id"]
         active_leases = restore_leases()
         assert len(active_leases) == 1, lease_diagnostics()
         (cancelled_lease,) = active_leases
         assert (
-            json.loads(cancelled_lease.read_bytes())["manifest_sha256"] == source_digest
+            json.loads(cancelled_lease.read_bytes())["manifest_sha256"] == fresh_digest
         )
         # First-generation, one-shard group for this fixture's fixed name.
         # Wait for a real reservation while its destination key is absent.
@@ -4160,14 +4118,14 @@ def test_native_encrypted_document_lifecycle(
         assert old_reservation.get("admitted_plan") is None
         original_destination_id = int(old_reservation["table"]["table_id"])
         admitted_cancel_route = None
-        if signed_manifest:
+        if cold_worker:
             # Let the authorized job mount its own destination, then hold its
             # first replay request until the cancellation has fenced the job.
             cluster.hold_restore_replay.set()
             _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
             admitted_source = {
                 "table_id": int(original["table_id"]),
-                "manifest_sha256": list(bytes.fromhex(source_digest)),
+                "manifest_sha256": list(bytes.fromhex(fresh_digest)),
                 "job_id": int(pending_id),
             }
 
@@ -4287,6 +4245,7 @@ def test_native_encrypted_document_lifecycle(
         )
         assert replacement_job is not None, cluster.debug_logs()
         assert replacement_job["job_id"] != pending_id
+        _check_manifest_policy(replacement_job, active_policy)
 
         def observe_replacement():
             job = request_restore_job(replacement_job["job_id"])
@@ -4298,7 +4257,9 @@ def test_native_encrypted_document_lifecycle(
             )
             return job if job["phase"] == "succeeded" else None
 
-        assert wait_until(observe_replacement, timeout_s=100), cluster.debug_logs()
+        replacement = wait_until(observe_replacement, timeout_s=100)
+        assert replacement is not None, cluster.debug_logs()
+        _check_manifest_policy(replacement, active_policy)
         replacement_route = wait_until(
             lambda: cluster.catalog_read(
                 {
@@ -4372,13 +4333,9 @@ def test_native_encrypted_document_lifecycle(
         if packages:
             # A fresh admission must recover this client's archive even after
             # the source name has been reused for a different table and row.
-            if signed_manifest:
-                active_policy = json.loads(rotated_policy.read_text())
             jobs = {completed_job["job_id"]}
             destinations = {}
             for backup_id, writer in writers.items():
-                if writer is None:
-                    continue
                 client = writer if writer == "zig-cli" else writer[0]
                 destination = "recovered_" + client.replace("-", "_")
                 key = "fresh-restore-" + client
@@ -4418,8 +4375,7 @@ def test_native_encrypted_document_lifecycle(
                     assert job["backup_id"] == backup_id
                     assert job["idempotency_key"] == key
                     assert job["native_manifest_sha256"] == digest
-                    if signed_manifest:
-                        _check_manifest_policy(job, active_policy)
+                    _check_manifest_policy(job, active_policy)
                     assert job["destination_primary_key_policy_id"] == policy_id
                 assert finished["result"] == {
                     "restore": "committed",

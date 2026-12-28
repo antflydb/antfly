@@ -207,6 +207,23 @@ MIXED_INDEX_CASES = {
     ),
 }
 NATIVE_FOCUS = "encrypted-native-archives"
+SIGNED_NATIVE_FOCUS = "signed-native-primary"
+SIGNED_NATIVE = {
+    "test_managed_enrollment": {
+        "test_native_encrypted_document_lifecycle": (
+            "signed",
+            "signed-quepaxa",
+            "signed-cold-worker",
+            "signed-cold-worker-quepaxa",
+        )
+    },
+    "test_hosted_backup_signers": {
+        "test_hosted_native_backup_round_trips_with_two_signatures": (
+            "data",
+            "metadata",
+        )
+    },
+}
 ROTATION_FOCUS = "encrypted-managed-rotation"
 MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
@@ -588,6 +605,7 @@ FOCUSED = {
             )
         },
     },
+    SIGNED_NATIVE_FOCUS: SIGNED_NATIVE,
     NATIVE_FOCUS: {
         "test_backup_restore": {
             **{
@@ -722,6 +740,12 @@ SERVER = {
     "test_auth": ISSUER_CASES,
     **VERIFIER_ARCHIVE,
     **MANAGED_CHECKPOINTS,
+    **SIGNED_NATIVE,
+    # Both suites have selectors in test_managed_enrollment.
+    "test_managed_enrollment": {
+        **MANAGED_CHECKPOINTS["test_managed_enrollment"],
+        **SIGNED_NATIVE["test_managed_enrollment"],
+    },
     "test_post_quantum_ingress": {
         **GO_TLS_CASES,
         **PEER_CASES,
@@ -749,15 +773,6 @@ SERVER = {
             "quepaxa",
             "plaintext-upgrade",
             "released-upgrade",
-        ),
-    },
-}
-SIGNED_SERVER = {
-    **SERVER,
-    "test_hosted_backup_signers": {
-        "test_hosted_native_backup_round_trips_with_two_signatures": (
-            "data",
-            "metadata",
         ),
     },
 }
@@ -822,6 +837,11 @@ def selected_cases(matrix, selection):
     return requested
 
 
+SIGNED_NATIVE_CASES = expected_cases(SIGNED_NATIVE)
+MANIFEST_EVIDENCE = {
+    "native_manifest_signatures": "ML-DSA-87+SLH-DSA-SHA2-256s",
+    "native_manifest_verifier": "independent",
+}
 CUTOVER_CASE = (
     "test_hosted_backup_signers.py::"
     "test_hosted_native_backup_round_trips_with_two_signatures[metadata]"
@@ -1602,6 +1622,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     seen = set()
     timings = {}
     report = ET.parse(path)
+    unmatched_manifests = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("native_manifest_")
+    }
     unmatched_s3 = {
         prop
         for prop in report.iter("property")
@@ -1635,6 +1660,22 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
+        # Bind the signer pair and independent verifier to this case even
+        # for selected reruns and packaged SDK restore drills.
+        if name in SIGNED_NATIVE_CASES:
+            properties = [
+                prop
+                for prop in case.findall("./properties/property")
+                if prop in unmatched_manifests
+            ]
+            observed = {p.get("name"): p.get("value") for p in properties}
+            if (
+                len(properties) != len(MANIFEST_EVIDENCE)
+                or observed != MANIFEST_EVIDENCE
+            ):
+                raise ValueError(f"missing or invalid native manifest evidence: {name}")
+            unmatched_manifests.difference_update(properties)
+            timings.setdefault("native_manifests", {})[name] = observed
         if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
             consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
             checks = [
@@ -1815,6 +1856,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
+    if unmatched_manifests:
+        raise ValueError("misplaced native manifest evidence")
     if unmatched_s3:
         raise ValueError("duplicate or misplaced loopback S3 TLS evidence")
     if unmatched_sql:
@@ -1945,6 +1988,15 @@ def check_released_writer(builds, released_sha256):
         raise ValueError("released writer does not match the pinned SHA-256")
 
 
+def manifest_library(path):
+    if path is None:
+        raise ValueError("signed native recovery requires --openssl-library")
+    library = path.resolve(strict=True)
+    if not library.is_file():
+        raise ValueError("--openssl-library must name a libcrypto file")
+    return library
+
+
 def qualify_focused(
     binary,
     focus,
@@ -1953,6 +2005,7 @@ def qualify_focused(
     released_sha256=None,
     proxy=None,
     client_binary=None,
+    openssl_library=None,
     selection=None,
 ):
     matrix = FOCUSED[focus]
@@ -1977,6 +2030,11 @@ def qualify_focused(
         PEER_DISK_FOCUS,
     )
     required = TLS_TOOLS if tls else ()
+    if focus == SIGNED_NATIVE_FOCUS:
+        tools["libcrypto"] = manifest_library(openssl_library)
+        required = (("openssl", "ANTFLY_PQ_OPENSSL"),)
+    elif openssl_library is not None:
+        raise ValueError("unexpected --openssl-library for this focus")
     if focus in (
         TENANT_FOCUS,
         TENANT_STORAGE_FOCUS,
@@ -2007,6 +2065,8 @@ def qualify_focused(
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
+    if focus == SIGNED_NATIVE_FOCUS:
+        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     if client_binary is not None:
         env["ANTFLY_TLS_CLIENT_BIN"] = str(tools["antfly_client"])
     if focus == ISSUER_FOCUS:
@@ -2019,6 +2079,7 @@ def qualify_focused(
         SESSION_FOCUS,
         CONTINUITY_FOCUS,
         NATIVE_FOCUS,
+        SIGNED_NATIVE_FOCUS,
         PEER_FOCUS,
         PEER_DISK_FOCUS,
         OWNER_FOCUS,
@@ -2103,6 +2164,7 @@ def qualify(
         "antfly": binary.resolve(),
         "released": released.resolve(),
         "proxy": proxy.resolve(),
+        "libcrypto": manifest_library(openssl_library),
     }
     if tools["antfly"].samefile(tools["released"]):
         raise ValueError("released plaintext writer must differ from candidate")
@@ -2123,11 +2185,7 @@ def qualify(
         ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
         ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
     )
-    server_matrix = SERVER
-    if openssl_library is not None:
-        tools["libcrypto"] = openssl_library.resolve(strict=True)
-        env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
-        server_matrix = SIGNED_SERVER
+    env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     embedded_matrix = ARCHIVE
     if embedded_library is not None:
         tools["embedded"] = embedded_library.resolve(strict=True)
@@ -2136,7 +2194,7 @@ def qualify(
     check_released_writer(builds, released_sha256)
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
-    cases, timings = run_suite(E2E, server_matrix, env)
+    cases, timings = run_suite(E2E, SERVER, env)
     embedded_env = env.copy()
     if embedded_library is not None:
         embedded_env.update(
@@ -2185,7 +2243,7 @@ def main():
     parser.add_argument(
         "--openssl-library",
         type=Path,
-        help="Require both signed native recovery cases using this OpenSSL 3.5+ libcrypto",
+        help="OpenSSL 3.5+ libcrypto matching ANTFLY_PQ_OPENSSL, required for full and signed-native-primary runs",
     )
     parser.add_argument(
         "--embedded-library",
@@ -2210,7 +2268,7 @@ def main():
             if any(
                 (
                     args.proxy and args.focus not in PROXY_FOCUSES,
-                    args.openssl_library,
+                    args.openssl_library and args.focus != SIGNED_NATIVE_FOCUS,
                     args.embedded_library,
                 )
             ):
@@ -2225,6 +2283,8 @@ def main():
                 }
             elif args.released is not None or args.released_sha256 is not None:
                 parser.error("unexpected released writer for this focus")
+            if args.focus == SIGNED_NATIVE_FOCUS:
+                writer["openssl_library"] = args.openssl_library
             if args.client_binary is not None:
                 writer["client_binary"] = args.client_binary
             if args.case is not None:

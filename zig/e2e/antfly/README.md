@@ -849,20 +849,32 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
   > zig/zig-out/local-recovery.json
 ```
 
-Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 61 server cases cover 18 OAuth issuer checks,
-10 enrollment and historical verifier checks, 10 ingress and peer checks,
-four managed checkpoint transfers, two standby connections, one S3 restore
-and 16 lake cases. The runner also launches the embedded archive test
-separately. Adding `--openssl-library` selects two signed native recovery
-cases. Each signed case runs a cold restore and reconciles the published
-generation with simulated GCS and ZIP copies.
+Both the full run and the signed native primary run require
+`ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
+libcrypto. The full run checks 80 server cases and one embedded archive
+restore. It covers issuer and verifier history, managed checkpoints,
+signed backups, peer and proxy connections, standby, S3 and lake storage.
+
+To check just the six native primary cases, run the following from the
+repository root with the candidate and both OpenSSL paths set.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus signed-native-primary --binary "$ANTFLY_BIN" \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  > zig/zig-out/signed-native-primary.json
+```
+
+Raft and QuePaxa each exercise normal recovery and recovery with a cold
+worker. The other two cases publish through the metadata and data
+coordinators. Every case must attest to ML-DSA-87 and SLH-DSA-SHA2-256s
+signatures and an independently configured verifier. Simulated GCS and ZIP
+copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The JSON lists 64 passed cases with signed recovery
-or 62 without, UTC timestamps, issuer and relay measurements and tool digests.
-With `--openssl-library`, the JSON includes `signed_recovery`. The
+exits successfully. The full report lists 81 passed cases, UTC timestamps,
+issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
 
@@ -879,7 +891,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 79 passes with signed recovery or 77 without. The eighteen embedded
+Expect 98 passes with the native library. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

@@ -2371,6 +2371,61 @@ jobs:
       artifact_suite: ${{ needs.e2e-base-build.result == 'success' && 'base' || 'full' }}
       versions: ${{ github.event_name == 'schedule' && '["supported","latest","beta"]' || '["supported"]' }}
 
+  signed-native-primary:
+    if: >-
+      ${{ always() && !cancelled() && needs.admission.result == 'success' &&
+      (inputs.pr_number == '' || github.run_attempt == 1) &&
+      (needs.e2e-base-build.result == 'success' || needs.e2e-full-build.result == 'success') }}
+    name: signed-native-primary
+    needs: [admission, e2e-base-build, e2e-full-build]
+    runs-on: arc-antfly-standard-runtime
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Load pinned toolchain policy
+        id: toolchain
+        uses: ./.github/actions/load-toolchain-policy
+      - name: Download candidate E2E executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-e2e-${{ needs.e2e-base-build.result == 'success' && 'base' || 'full' }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/signed-native-artifact
+      - name: Install candidate E2E executable
+        run: tar -xzf "${RUNNER_TEMP}/signed-native-artifact/"*.tar.gz -C zig
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.toolchain.outputs.python_build }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ steps.toolchain.outputs.zig_nixpkgs_revision }}.tar.gz
+
+      - name: Verify dual signatures and fresh restores on Raft and QuePaxa
+        env:
+          PYTHONPATH: ${{ github.workspace }}/scripts
+        run: |
+          set -euo pipefail
+          openssl_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; lib.getBin openssl')"
+          openssl_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; lib.getLib openssl')"
+          export ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"
+          "$ANTFLY_PQ_OPENSSL" version
+          uv run --locked --project zig/e2e/antfly python -m recovery.local_transport \
+            --focus signed-native-primary --binary zig/zig-out/bin/antfly \
+            --openssl-library "$openssl_lib/lib/libcrypto.so.3" \
+            > "$RUNNER_TEMP/signed-native-primary.json"
+      - name: Retain native manifest recovery evidence and tool digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-native-primary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-native-primary.json
+          if-no-files-found: error
+
   pgwire-driver-conformance:
     if: >-
       ${{ always() && !cancelled() && needs.admission.result == 'success' &&
@@ -2942,7 +2997,7 @@ jobs:
       inputs.pr_number != '' &&
       needs.changes.outputs.e2e == 'true') }}
     name: e2e-base
-    needs: [admission, changes, e2e-base-build, e2e-base-plan, e2e-base-tests, e2e-base-low-fd, embedded-sdk-native, source-sdk-native, pgwire-driver-conformance, better-auth]
+    needs: [admission, changes, e2e-base-build, e2e-base-plan, e2e-base-tests, e2e-base-low-fd, embedded-sdk-native, source-sdk-native, signed-native-primary, pgwire-driver-conformance, better-auth]
     runs-on: arc-antfly-standard-runtime
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -2957,6 +3012,7 @@ jobs:
           LOW_FD_RESULT: ${{ needs.e2e-base-low-fd.result }}
           NATIVE_SDK_RESULT: ${{ needs.embedded-sdk-native.result }}
           SOURCE_SDK_RESULT: ${{ needs.source-sdk-native.result }}
+          SIGNED_NATIVE_RESULT: ${{ needs.signed-native-primary.result }}
           PGWIRE_DRIVER_RESULT: ${{ needs.pgwire-driver-conformance.result }}
           BETTER_AUTH_RESULT: ${{ needs.better-auth.result }}
         run: |
@@ -2967,6 +3023,7 @@ jobs:
           test "$LOW_FD_RESULT" = "success"
           test "$NATIVE_SDK_RESULT" = "success"
           test "$SOURCE_SDK_RESULT" = "success"
+          test "$SIGNED_NATIVE_RESULT" = "success"
           test "$PGWIRE_DRIVER_RESULT" = "success"
           test "$BETTER_AUTH_RESULT" = "success"
 
@@ -3461,7 +3518,7 @@ jobs:
       github.event_name == 'workflow_dispatch') ||
       github.event.schedule == '0 8 * * *')) }}
     name: e2e-full
-    needs: [admission, changes, e2e-base-build, e2e-full-build, e2e-base-plan, e2e-full-tests, e2e-base-low-fd, embedded-sdk-native, source-sdk-native, pgwire-driver-conformance, better-auth]
+    needs: [admission, changes, e2e-base-build, e2e-full-build, e2e-base-plan, e2e-full-tests, e2e-base-low-fd, embedded-sdk-native, source-sdk-native, signed-native-primary, pgwire-driver-conformance, better-auth]
     runs-on: arc-antfly-standard-runtime
     steps:
       - name: Verify full E2E suites
@@ -3472,6 +3529,7 @@ jobs:
           LOW_FD_RESULT: ${{ needs.e2e-base-low-fd.result }}
           NATIVE_SDK_RESULT: ${{ needs.embedded-sdk-native.result }}
           SOURCE_SDK_RESULT: ${{ needs.source-sdk-native.result }}
+          SIGNED_NATIVE_RESULT: ${{ needs.signed-native-primary.result }}
           PGWIRE_DRIVER_RESULT: ${{ needs.pgwire-driver-conformance.result }}
           BETTER_AUTH_RESULT: ${{ needs.better-auth.result }}
           REQUIRE_LOW_FD: ${{ inputs.full_validation && inputs.pr_number != '' }}
@@ -3482,6 +3540,7 @@ jobs:
           test "$PLAN_RESULT" = "success"
           test "$NATIVE_SDK_RESULT" = "success"
           test "$SOURCE_SDK_RESULT" = "success"
+          test "$SIGNED_NATIVE_RESULT" = "success"
           test "$PGWIRE_DRIVER_RESULT" = "success"
           test "$BETTER_AUTH_RESULT" = "success"
           if [[ "$REQUIRE_LOW_FD" == "true" ]]; then
