@@ -35,6 +35,7 @@ from conftest import (
     StatefulAntflyServer,
     internal_service_headers,
     lookup_key_path,
+    observe_committed_create,
     raise_request_error_with_logs,
     resolve_binary_path,
     wait_for_server,
@@ -3250,10 +3251,7 @@ def test_changefeed_control_apply_allows_other_groups():
             client.auth = feeder.auth = auth
             groups = {}
             for table in ("captured", "sibling"):
-                reply = client.post(
-                    f"{base}/tables/{table}", json={"num_shards": 3}, timeout=30
-                )
-                assert reply.status_code in (200, 201), reply.text
+                _create_feed_table(client, base, table)
                 groups[table] = _published_feed_roster(client, base, table)
             assert groups["captured"].isdisjoint(groups["sibling"])
             feeds = f"{base}/changefeeds"
@@ -3328,8 +3326,7 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
         with requests.Session() as client:
             client.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
             table_url = f"{server.api_url}/tables/{table}"
-            created_table = client.post(table_url, json={"num_shards": 3}, timeout=30)
-            assert created_table.status_code in (200, 201), created_table.text
+            _create_feed_table(client, server.api_url, table)
 
             def restart():
                 # The first page remains unacknowledged. Reopen the same store
@@ -3366,7 +3363,23 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
         server.stop()
 
 
-def _published_feed_roster(client, base, table):
+def _create_feed_table(client, base, table):
+    url = f"{base}/tables/{table}"
+    reply = client.post(url, json={"num_shards": 3}, timeout=30)
+    if reply.status_code == 202:
+
+        def check(observed):
+            assert observed.status_code == 200, observed.text
+            return observed.json()
+
+        observe_committed_create(
+            table, reply.json(), lambda: client.get(url, timeout=5), check
+        )
+    else:
+        assert reply.status_code in (200, 201), reply.text
+
+
+def _published_feed_roster(client, base, table, shards=3):
     reply = client.post(
         f"{base}/tables/{table}/query",
         json={
@@ -3377,7 +3390,7 @@ def _published_feed_roster(client, base, table):
         },
         timeout=15,
     )
-    return fresh_roster(reply, 3)
+    return fresh_roster(reply, shards)
 
 
 def _exercise_partitioned_changefeed(

@@ -95,6 +95,17 @@ def finish_create_table(api, table_name: str, response, *, timeout_s: float = 30
     api._created_tables.add(table_name)
     if response.status_code != 202:
         return created
+    return observe_committed_create(
+        table_name,
+        created,
+        lambda: api._request("GET", f"/tables/{table_name}"),
+        api._check,
+        timeout_s=timeout_s,
+    )
+
+
+def observe_committed_create(table_name, created, get_table, check, *, timeout_s=30.0):
+    """A 202 acknowledges a committed CREATE. Only observe its readiness."""
     status = created.get("status")
     if status not in ("committed_visibility_pending", "committed_repair_required"):
         raise AssertionError(
@@ -103,15 +114,15 @@ def finish_create_table(api, table_name: str, response, *, timeout_s: float = 30
     deadline = time.monotonic() + timeout_s
     last = created
     while time.monotonic() < deadline:
-        observed = api._request("GET", f"/tables/{table_name}")
+        observed = get_table()
         if observed.status_code == 200:
-            last = api._check(observed)
+            last = check(observed)
             if (last.get("name") or last.get("table_name")) == table_name and last.get(
                 "statement_ready", True
             ) is True:
                 return last
         elif observed.status_code not in (404, 500, 503):
-            api._check(observed)
+            check(observed)
             raise AssertionError(
                 f"Unexpected table observation: {observed.status_code}"
             )

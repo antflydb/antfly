@@ -730,6 +730,10 @@ run_case test_public_changefeed_bootstraps_multiple_partitions_and_replays owner
     for backend in raft quepaxa; do
         ANTFLY_E2E_QUEPAXA=1 run_case \
             "test_distributed_changefeed_replays_snapshot_after_cold_voters[$backend]" "owner-controls-$backend" test_changefeed_cluster
+        ANTFLY_E2E_QUEPAXA=1 run_case \
+            "test_changefeed_starts_on_published_restore[$backend]" "owner-restore-$backend" test_changefeed_cluster
+        ANTFLY_E2E_QUEPAXA=1 run_case \
+            "test_changefeed_continues_after_manual_shard_split[$backend]" "owner-split-$backend" test_changefeed_cluster
     done
     ANTFLY_E2E_QUEPAXA=1 run_case test_disjoint_hourly_activation disjoint test_mounted_statement
     for cut in commit prepare proposal lost_ack unchanged index_ddl; do
