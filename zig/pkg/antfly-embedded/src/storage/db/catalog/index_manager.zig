@@ -12801,7 +12801,7 @@ pub const IndexManager = struct {
     /// shared vector WAL and one posting WAL, rotating past busy siblings.
     /// No table apply, backup or index writer gate spans a WAL scan.
     pub fn publishIdleWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock) !void {
-        if (self.protection.owner() == null or !self.idle_wal_mu.tryLock()) return;
+        if (!self.protection.protectsIndexWals() or !self.idle_wal_mu.tryLock()) return;
         defer self.idle_wal_mu.unlock();
         // Avoid a full scan when a backup or an existing publisher already
         // owns this turn. Final admission below is still mandatory.

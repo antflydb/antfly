@@ -43,6 +43,12 @@ pub const IndexProtection = union(enum) {
         return self != .plaintext;
     }
 
+    /// Maintenance only needs to know whether durable index WALs are
+    /// enrolled. The storage bindings retain the key and directory scope.
+    pub fn protectsIndexWals(self: IndexProtection) bool {
+        return self.owner() != null;
+    }
+
     /// A policy can cross mounts, a borrowed key cannot. Inspect only the
     /// tag, since the previous owner may already have closed.
     pub fn scratchRequirement(self: IndexProtection) IndexProtection {
@@ -69,7 +75,7 @@ pub const IndexProtection = union(enum) {
     /// An algebraic index stays in the primary. All other kinds allocate
     /// separate storage and must never fall back to plaintext on a managed mount.
     pub fn requireIndex(self: IndexProtection, kind: Kind) !void {
-        if (kind != .algebraic and self == .directory and self.owner() == null)
+        if (kind != .algebraic and self == .directory and !self.protectsIndexWals())
             return error.LsmDirectoryIndexProtectionRequired;
     }
 
