@@ -182,6 +182,9 @@ pub const Planned = struct {
     /// values, `both` both. Off by default.
     round_stream: bool = false,
     round_kv: bool = false,
+    /// `logits`: the vocabulary projection's output, before the softcap
+    /// (the resident forward and vLLM publish BF16 logits); `all` = all three.
+    round_logits: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -219,8 +222,9 @@ pub const Planned = struct {
         options.assume_optional_answers = true;
         const round_mode = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND") orelse "";
         self.* = .{
-            .round_stream = std.mem.eql(u8, round_mode, "stream") or std.mem.eql(u8, round_mode, "both"),
-            .round_kv = std.mem.eql(u8, round_mode, "kv") or std.mem.eql(u8, round_mode, "both"),
+            .round_stream = std.mem.eql(u8, round_mode, "stream") or std.mem.eql(u8, round_mode, "both") or std.mem.eql(u8, round_mode, "all"),
+            .round_kv = std.mem.eql(u8, round_mode, "kv") or std.mem.eql(u8, round_mode, "both") or std.mem.eql(u8, round_mode, "all"),
+            .round_logits = std.mem.eql(u8, round_mode, "logits") or std.mem.eql(u8, round_mode, "all"),
             .streamed = streamed,
             .allocator = allocator,
             .cb = cb,
@@ -525,7 +529,7 @@ pub const Planned = struct {
         const rows = ids.len;
         const embeddings = try embed(f, text, ids);
         defer f.free(embeddings);
-        var hidden = try selfConditioning(f, text, embeddings, soft, rows);
+        var hidden = try roundedIf(f, try selfConditioning(f, text, embeddings, soft, rows), self.round_stream);
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
             if (entry.key == null) return error.InvalidCheckpoint;
@@ -535,7 +539,7 @@ pub const Planned = struct {
         }
         const normed = try f.rmsNorm(hidden, text.final_norm, text.cfg.hidden_size, text.cfg.norm_eps);
         defer f.free(normed);
-        const logits = try f.linearNoBias(normed, text.embedding, rows, text.cfg.hidden_size, text.cfg.vocab_size);
+        const logits = try roundedIf(f, try f.linearNoBias(normed, text.embedding, rows, text.cfg.hidden_size, text.cfg.vocab_size), self.round_logits);
         const cap = text.cfg.final_logit_softcapping;
         const down = down: {
             defer f.free(logits);
