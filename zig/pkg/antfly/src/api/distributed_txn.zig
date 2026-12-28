@@ -225,6 +225,18 @@ pub const StatementInstaller = struct {
     inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
     install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
+    // The data runtime owns these callbacks. Only the owning module can
+    // translate its Zig error numbers to the shared runtime status codes.
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+        copy: @FieldType(StatementInstaller, "copy"),
+        parent: @FieldType(StatementInstaller, "parent"),
+        successor: @FieldType(StatementInstaller, "successor"),
+        barrier: @FieldType(StatementInstaller, "barrier"),
+        inspect: @FieldType(StatementInstaller, "inspect"),
+        install: @FieldType(StatementInstaller, "install"),
+    });
 };
 
 /// The request identifies durable metadata. It never supplies the
@@ -264,15 +276,15 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     if (parsed.value.barrier) {
         const barrier = installer.barrier orelse return error.InvalidInstallRequest;
-        return .{ .owner = try barrier(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+        return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
     }
     if (parsed.value.copy) {
         const inspect = installer.copy orelse return error.InvalidInstallRequest;
-        return .{ .copy = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+        return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
     }
     if (parsed.value.parent) |action| {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
-        const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
+        const reply = try StatementInstaller.Boundary.call("parent", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire });
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) try InstallationReply.frozenReply(proof) else error.InvalidInstallRequest,
             .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
@@ -282,15 +294,15 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     }
     if (parsed.value.successor) {
         const deliver = installer.successor orelse return error.InvalidInstallRequest;
-        const ack = try deliver(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns);
+        const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns });
         if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
         return .{ .successor = ack };
     }
     if (parsed.value.inspect) {
         const inspect = installer.inspect orelse return error.InvalidInstallRequest;
-        return .{ .owner = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, parsed.value.drain) };
+        return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, parsed.value.drain }) };
     }
-    return .{ .installed = try installer.install(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+    return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
 }
 
 /// The activation owner checks this receipt against the exact preparation
@@ -385,6 +397,12 @@ pub const StatementParticipantReader = struct {
     assignment: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, StatementFence, u64, db_mod.types.CancellationToken) anyerror!u128 = null,
     ptr: *anyopaque,
     read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+        assignment: @FieldType(StatementParticipantReader, "assignment"),
+        read: @FieldType(StatementParticipantReader, "read"),
+    });
 };
 
 // No transaction identifier is needed to sample the durable clock. A
@@ -428,7 +446,7 @@ pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.All
     _ = try remainingDeadlineTimeoutMs(deadline);
     const sample = reader.assignment orelse return error.ReadUnavailable;
     try cancellation.check();
-    const at = try sample(reader.ptr, alloc, table, parsed.value.fence, deadline, cancellation);
+    const at = try StatementParticipantReader.Boundary.call("assignment", reader.boundary_dispatch, sample, .{ reader.ptr, alloc, table, parsed.value.fence, deadline, cancellation });
     try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline);
     var result = StatementClockResponse{ .request_digest = participantRequestDigest(body), .row_since = undefined };
@@ -511,7 +529,7 @@ pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, gr
     const input = parsed.value;
     const id = try input.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
-    const instant = try port.submit(port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline, .none);
+    const instant = try DecisionHandoff.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, alloc, table, input.coordinator.fence, id, input.version, input.groups, deadline, .none });
     // A timeout here means the owner accepted the work. Distinguish it
     // from admission failure without returning sensitive participant data.
     _ = remainingDeadlineTimeoutMs(deadline) catch |err| {
@@ -561,7 +579,7 @@ pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.m
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
-    const result = try reader.read(reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns);
+    const result = try StatementParticipantReader.Boundary.call("read", reader.boundary_dispatch, reader.read, .{ reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns });
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     const response: StatementParticipantResponse = .{
         .request_digest = participantRequestDigest(body),
@@ -631,6 +649,51 @@ fn statementReadbackFixture(epoch: u64) !StatementParticipantRequest {
     };
 }
 
+// Taking a distinct dispatch address forces the same checked call used when
+// the HTTP kernel and the data owner are in different compilation units.
+fn testOwnerDispatch(comptime Owner: type) Owner.Boundary.Dispatch {
+    const abi = @import("kernel_abi.zig");
+    return struct {
+        fn dispatch(contract: *const abi.native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) abi.Status {
+            return Owner.Boundary.local_dispatch(contract, callback, args, output);
+        }
+    }.dispatch;
+}
+
+test "retained read client search cohort transports statement failures through the owner's checked callback" {
+    const abi = @import("kernel_abi.zig");
+    const Owner = struct {
+        failure: anyerror,
+        calls: usize = 0,
+
+        fn install(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: u64, _: [32]u8, _: u64) anyerror!StatementInstallAck {
+            const owner: *@This() = @ptrCast(@alignCast(raw));
+            owner.calls += 1;
+            return owner.failure;
+        }
+
+        fn reject(_: *const abi.native_abi.CallContract, _: *const anyopaque, _: *const anyopaque, _: ?*anyopaque) callconv(.c) abi.Status {
+            return abi.statusFromError(error.InvalidArgument);
+        }
+    };
+    const a = std.testing.allocator;
+    const body = try std.json.Stringify.valueAlloc(a, StatementInstallRequest{ .group = 3, .table = "docs", .table_id = 7, .digest = @splat(1) }, .{});
+    defer a.free(body);
+    var owner = Owner{ .failure = error.NotLeader };
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    var installer = StatementInstaller{ .ptr = &owner, .install = Owner.install, .boundary_dispatch = Owner.reject };
+    try std.testing.expectError(error.InvalidArgument, installStatement(installer, a, 3, "docs", body, deadline));
+    try std.testing.expectEqual(0, owner.calls);
+
+    installer.boundary_dispatch = testOwnerDispatch(StatementInstaller);
+    const failures = [_]anyerror{ error.NotLeader, error.ReadUnavailable, error.InvalidTableTransitionFence, error.ShardWorkChanged, error.Cancelled, error.Timeout };
+    for (failures) |failure| {
+        owner.failure = failure;
+        try std.testing.expectError(failure, installStatement(installer, a, 3, "docs", body, deadline));
+    }
+    try std.testing.expectEqual(failures.len, owner.calls);
+}
+
 test "retained read client search cohort samples committed row clocks only on the bound maintenance route" {
     const a = std.testing.allocator;
     const req = try statementReadbackFixture(1);
@@ -662,7 +725,7 @@ test "retained read client search cohort samples committed row clocks only on th
         }
 
         fn reader(self: *@This()) StatementParticipantReader {
-            return .{ .ptr = self, .read = read, .assignment = sample };
+            return .{ .ptr = self, .read = read, .assignment = sample, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
         }
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
@@ -729,7 +792,7 @@ test "retained read client search cohort binds participant readback to transacti
         }
     };
     var probe: Probe = .{};
-    const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read };
+    const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read, .boundary_dispatch = testOwnerDispatch(StatementParticipantReader) };
     const req = try statementReadbackFixture(1);
     const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
     defer a.free(bytes);
@@ -759,7 +822,7 @@ test "retained read client search cohort binds participant readback to transacti
         }
     };
     var handoffs: usize = 0;
-    const port: DecisionHandoff = .{ .ptr = &handoffs, .submit = Handoff.submit };
+    const port: DecisionHandoff = .{ .ptr = &handoffs, .submit = Handoff.submit, .boundary_dispatch = testOwnerDispatch(DecisionHandoff) };
     const handoff: HandoffRequest = .{ .coordinator = req, .version = 42, .groups = &.{ 6, 9 } };
     const envelope = try std.json.Stringify.valueAlloc(a, handoff, .{});
     defer a.free(envelope);
@@ -784,7 +847,7 @@ test "retained read client search cohort binds participant readback to transacti
         .{ .table_name = "docs", .group_id = 9, .topology_epoch = 4 },
     };
     var options: ExecuteOptions = .{
-        .decision_handoff = .{ .ptr = &proof_calls, .submit = Handoff.lose, .observe = Handoff.submit },
+        .decision_handoff = .{ .ptr = &proof_calls, .submit = Handoff.lose, .observe = Handoff.submit, .boundary_dispatch = testOwnerDispatch(DecisionHandoff) },
         .completion_context = .{ .batch_decision = &floor },
         .report_post_commit_failure = false,
     };
@@ -2501,11 +2564,18 @@ const CompletionOwner = @import("completion_plan.zig").completion.RoutedOwner;
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     /// Schedule a recovery pass on the current owner of the selected shard.
-    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
+    may_schedule: ?*const fn (*anyopaque, u64, *bool) DagPortStatus = null,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
     release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
+
+    pub fn maySchedule(self: DagSourceResolver, group: u64) !bool {
+        const probe = self.may_schedule orelse return true;
+        var allowed = false;
+        try checkDagPort(probe(self.ptr, group, &allowed));
+        return allowed;
+    }
 };
 
 /// Copy only the immutable identity after all participant visibility barriers.
@@ -2537,6 +2607,12 @@ pub const StatementRetirement = struct {
         ptr: *anyopaque,
         submit: *const fn (*anyopaque, *const StatementRetirement) anyerror!void,
         submit_observed: ?*const fn (*anyopaque, *const StatementRetirement, ?*Observation) anyerror!void = null,
+        boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+        const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+            submit: @FieldType(Port, "submit"),
+            submit_observed: @FieldType(Port, "submit_observed"),
+        });
     };
 
     fn handoff(port: Port, id: db_mod.types.TxnId, participants: []const ParticipantTxn, observation: ?*Observation) bool {
@@ -2553,10 +2629,10 @@ pub const StatementRetirement = struct {
         if (observation) |sample| {
             sample.outcome = .inline_submission_failed;
             if (port.submit_observed) |submit| {
-                submit(port.ptr, &job, sample) catch return false;
-            } else port.submit(port.ptr, &job) catch return false;
+                Port.Boundary.call("submit_observed", port.boundary_dispatch, submit, .{ port.ptr, &job, sample }) catch return false;
+            } else Port.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, &job }) catch return false;
             if (sample.outcome != .deferred_duplicate) sample.outcome = .background;
-        } else port.submit(port.ptr, &job) catch return false;
+        } else Port.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, &job }) catch return false;
         return true;
     }
 
@@ -2597,6 +2673,12 @@ pub const DecisionHandoff = struct {
     submit: Operation,
     // Read-only, independently fenced proof. Never enqueue a second job.
     observe: ?Operation = null,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct {
+        submit: @FieldType(DecisionHandoff, "submit"),
+        observe: @FieldType(DecisionHandoff, "observe"),
+    });
 };
 
 pub const ExecuteOptions = struct {
@@ -8286,7 +8368,7 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     for (participants, 0..) |participant, i| groups[i] = participant.group_id;
     const deadline = @min(context.deadline_ns orelse cap, options.external_deadline_ns orelse cap, cap);
     const roster = groups[0..participants.len];
-    const accepted = port.submit(port.ptr, alloc, first.table_name, fence, id, version, roster, deadline, options.post_commit_cancellation) catch |err| failed: {
+    const accepted = DecisionHandoff.Boundary.call("submit", port.boundary_dispatch, port.submit, .{ port.ptr, alloc, first.table_name, fence, id, version, roster, deadline, options.post_commit_cancellation }) catch |err| failed: {
         if (StatementWriteTimer.trace) std.debug.print("statement_handoff side=coordinator stage=submit group={} cause={s}\n", .{ first.group_id, @errorName(err) });
         // Only an already verified coordinator receipt permits the usual
         // cleanup queue on a transient handoff failure. Still deliver every
@@ -8318,7 +8400,7 @@ fn tryDecisionHandoff(alloc: std.mem.Allocator, options: ExecuteOptions, partici
     allowStatementRediscovery(options) catch return .none;
     const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
     const until = @min(limit, context.deadline_ns orelse limit, options.external_deadline_ns orelse limit);
-    const proven = observe(port.ptr, alloc, first.table_name, fence, id, version, roster, until, options.post_commit_cancellation) catch return .none;
+    const proven = DecisionHandoff.Boundary.call("observe", port.boundary_dispatch, observe, .{ port.ptr, alloc, first.table_name, fence, id, version, roster, until, options.post_commit_cancellation }) catch return .none;
     if (platform_time.monotonicNs() >= until or proven == 0 or proven == std.math.maxInt(u128)) return .none;
     receipt.* = .{ .table_id = fence.table_id, .lineage = timeline.lineage, .instant = proven };
     return .none;
@@ -8740,7 +8822,7 @@ fn implementationTests() type {
                 }
             };
             var receiver = Receiver{};
-            const installer = StatementInstaller{ .ptr = &receiver, .install = Receiver.accept };
+            const installer = StatementInstaller{ .ptr = &receiver, .install = Receiver.accept, .boundary_dispatch = testOwnerDispatch(StatementInstaller) };
             const a = std.testing.allocator;
             const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
             const command = StatementInstallRequest{ .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
@@ -9912,7 +9994,7 @@ fn implementationTests() type {
                 }
             };
             var queue = Queue{};
-            var opt = ExecuteOptions{ .report_post_commit_failure = false, .statement_retirement = .{ .ptr = &queue, .submit = Queue.submit } };
+            var opt = ExecuteOptions{ .report_post_commit_failure = false, .statement_retirement = .{ .ptr = &queue, .submit = Queue.submit, .boundary_dispatch = testOwnerDispatch(StatementRetirement.Port) } };
             var failed_seal = Recorder{ .failure = error.ConnectionRefused };
             try std.testing.expectError(error.ConnectionRefused, finishStatementParticipants(failed_seal.worker(), txn, &ordered_members, &roster, &ready, opt, &pending));
             try std.testing.expect(queue.job == null);

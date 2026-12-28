@@ -409,6 +409,7 @@ for required in \
     "retained read client search cohort treats a limiting applied wake as a hint only" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
     "retained read client search cohort bounds recovery fanout independently of hint hash" \
+    "retained read client search cohort transports statement failures through the owner's checked callback" \
     "retained read client search cohort samples committed row clocks only on the bound maintenance route" \
     "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" \
     "api query contract published consistency identifies the physical vector index locally and per shard" \

@@ -1257,9 +1257,7 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
         const source_member = for (record.participants) |member| {
             if (member.dag) |dag| if (dag.capturesSource()) break member;
         } else return error.InvalidCatalogRecord;
-        if (resolver.may_schedule) |may_schedule| {
-            if (!try may_schedule(resolver.ptr, source_member.route.route.group_id)) return;
-        }
+        if (!try resolver.maySchedule(source_member.route.route.group_id)) return;
         source.context.deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s;
     } else if (!general_maintenance) return;
     if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {

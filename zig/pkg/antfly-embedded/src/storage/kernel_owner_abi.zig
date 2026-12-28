@@ -1730,7 +1730,9 @@ pub const StatementParticipantResult = extern struct {
         }
     }
 
-    phase: enum(u32) { absent, begun, prepared, committed, aborted, _ } = .absent,
+    pub const Phase = enum(u32) { absent, begun, prepared, committed, aborted, _ };
+
+    phase: Phase = .absent,
     ordinal: u32 = 0,
     count: u32 = 0,
     certified: u32 = 0,

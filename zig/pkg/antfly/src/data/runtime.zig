@@ -31090,7 +31090,12 @@ pub const DataServer = struct {
         return .ok;
     }
 
-    fn mayScheduleDagRecovery(ptr: *anyopaque, group: u64) !bool {
+    fn mayScheduleDagRecovery(ptr: *anyopaque, group: u64, allowed: *bool) DagKernelAbi.Status {
+        allowed.* = mayScheduleDagRecoveryImpl(ptr, group) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn mayScheduleDagRecoveryImpl(ptr: *anyopaque, group: u64) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return false;
         if (self.quepaxa_shards) |host| switch (host.route(group)) {

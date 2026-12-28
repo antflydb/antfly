@@ -64,7 +64,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 58 binds publication and restore callbacks to stable error codes.
 // Version 59 carries one deadline-aware catalog observation through StatusSource.
 // Version 60 negotiates metadata ownership of changefeed pressure probes.
-pub const abi_version: u32 = 60;
+// Version 61 transports statement owner, participant and delivery errors by stable status.
+pub const abi_version: u32 = 61;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
