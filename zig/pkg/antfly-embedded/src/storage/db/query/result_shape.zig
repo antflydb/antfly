@@ -591,7 +591,7 @@ pub fn reshapeChunkBackedResult(
             // Unit grouping has already proved chunk identity by resolving the
             // chunk's parent-unit metadata. Parent grouping also accepts direct
             // document members, so it must filter those out explicitly.
-            if (req.return_mode == .parent_with_chunks and !try hitHasChunkIdentity(alloc, chunk_hit)) continue;
+            if (req.return_mode == .parent_with_chunks and !hitHasChunkIdentity(chunk_hit)) continue;
             if (req.max_chunks_per_parent > 0 and parent_hit.chunk_hits.len >= req.max_chunks_per_parent) {
                 continue;
             }
@@ -984,53 +984,23 @@ fn chunkStorageKeyForArtifactRefAlloc(alloc: Allocator, artifact_ref: types.Arti
     return try artifact_ids.internalKeyForArtifactRefAlloc(alloc, chunk_ref);
 }
 
+// An untyped hit id can be an ordinary document even if it spells a
+// valid public artifact id. Only physical keys carry structural provenance.
 fn chunkStorageKeyForHitAlloc(alloc: Allocator, hit: types.SearchHit) !?[]u8 {
-    if (hit.artifact_ref) |artifact_ref| {
-        if (try chunkStorageKeyForArtifactRefAlloc(alloc, artifact_ref)) |chunk_key| return chunk_key;
-    }
-
-    if (internal_keys.isChunkArtifactRecordKey(hit.id)) return try alloc.dupe(u8, hit.id);
-
-    const maybe_embedding_identity = artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, hit.id) catch |err| switch (err) {
-        error.InvalidInternalUserKey => null,
-        else => return err,
-    };
-    if (maybe_embedding_identity) |identity_value| {
-        var identity = identity_value;
-        defer identity.deinit(alloc);
-        if (internal_keys.isChunkArtifactRecordKey(identity.doc_key)) return try alloc.dupe(u8, identity.doc_key);
-    }
-
-    var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id)) orelse return null;
-    defer artifact_ref.deinit(alloc);
-    return try chunkStorageKeyForArtifactRefAlloc(alloc, artifact_ref);
+    if (hit.artifact_ref) |ref| return chunkStorageKeyForArtifactRefAlloc(alloc, ref);
+    const base = internal_keys.derivedEmbeddingBaseKey(hit.id) orelse hit.id;
+    if (internal_keys.isChunkArtifactRecordKey(base) or
+        internal_keys.isDocumentUnitArtifactRecordKey(base) or
+        (base.len == hit.id.len and internal_keys.isAssetArtifactKey(base))) return try alloc.dupe(u8, base);
+    return null;
 }
 
-fn hitHasChunkIdentity(alloc: Allocator, hit: types.SearchHit) !bool {
-    if (hit.artifact_ref) |artifact_ref| {
-        if (artifact_ref.kind == .chunk) return true;
-        return artifact_ref.kind == .embedding and
-            artifact_ref.source != null and
-            artifact_ref.source.?.kind == .chunk;
+fn hitHasChunkIdentity(hit: types.SearchHit) bool {
+    if (hit.artifact_ref) |ref| {
+        if (ref.kind == .chunk) return true;
+        return ref.kind == .embedding and ref.source != null and ref.source.?.kind == .chunk;
     }
-    if (internal_keys.isChunkArtifactRecordKey(hit.id)) return true;
-
-    const maybe_embedding_identity = artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, hit.id) catch |err| switch (err) {
-        error.InvalidInternalUserKey => null,
-        else => return err,
-    };
-    if (maybe_embedding_identity) |identity_value| {
-        var identity = identity_value;
-        defer identity.deinit(alloc);
-        return internal_keys.isChunkArtifactRecordKey(identity.doc_key);
-    }
-
-    var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id)) orelse return false;
-    defer artifact_ref.deinit(alloc);
-    if (artifact_ref.kind == .chunk) return true;
-    return artifact_ref.kind == .embedding and
-        artifact_ref.source != null and
-        artifact_ref.source.?.kind == .chunk;
+    return internal_keys.isChunkArtifactRecordKey(internal_keys.derivedEmbeddingBaseKey(hit.id) orelse hit.id);
 }
 
 fn hydrateDirectChunkAncestors(
@@ -2173,15 +2143,6 @@ pub fn resolveChunkParentId(
     }
 
     if (try artifact_ids.memberDocumentIdAlloc(alloc, hit.id)) |id| return id;
-
-    if (artifact_ids.decodeArtifactPublicIdAlloc(alloc, hit.id) catch |err| switch (err) {
-        error.InvalidInternalUserKey => null,
-        else => return err,
-    }) |artifact_ref_value| {
-        var artifact_ref = artifact_ref_value;
-        defer artifact_ref.deinit(alloc);
-        return try alloc.dupe(u8, artifact_ref.document_id);
-    }
 
     const stored = if (hit.stored_data) |stored_data|
         stored_data

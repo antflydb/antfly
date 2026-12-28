@@ -125609,6 +125609,36 @@ fn primaryParentMatchAllEligible(req: types.SearchRequest) bool {
         !req.hasHitEvaluation() and req.evaluation_limit == 0 and req.pruner == null;
 }
 
+test "db default full text index searches opted-in chunks with no other consumer" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("implicit-chunk");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .enrichment = .{ .enable_without_producers = true }, .start_index_workers = false });
+    defer db.close();
+
+    try db.addEnrichment(.{ .name = "paragraphs", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addEnrichment(.{ .name = "other", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    try std.testing.expect(!db.core.hasGeneratedEnrichmentTargets());
+    try db.batch(.{ .writes = &.{.{ .key = "before", .value = "{\"body\":\"quartz\"}" }}, .sync_level = .full_index });
+    try db.addIndex(.{ .name = "implicit", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expect(db.core.hasGeneratedEnrichmentTargets());
+    try db.batch(.{ .writes = &.{.{ .key = "after", .value = "{\"body\":\"topaz\"}" }}, .sync_level = .full_index });
+    for ([_][]const u8{ "topaz", "quartz" }) |term| {
+        var results = try db.search(a, .{
+            .index_name = "implicit",
+            .full_text = .{ .match = .{ .field = "body", .text = term } },
+            .return_mode = .member,
+            .limit = 10,
+        });
+        defer results.deinit();
+        // One primary plus its opted-in chunk, on initial replay and live writes.
+        try std.testing.expectEqual(2, results.hits.len);
+        try std.testing.expectEqual(2, results.total_hits);
+    }
+    try std.testing.expect(try db.deleteIndex("implicit"));
+    try std.testing.expect(!db.core.hasGeneratedEnrichmentTargets());
+}
+
 test "db default full text index searches template chunk text when chunker full text indexing is enabled (#1095)" {
     const alloc = std.testing.allocator;
 
@@ -130505,6 +130535,24 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
     defer result.deinit();
     try std.testing.expectEqual(@as(u32, 1), result.total_hits);
     try std.testing.expectEqualStrings(shaped_key, result.hits[0].id);
+
+    // A valid public chunk id can also be the key of an ordinary document.
+    // Grouping and hydration must preserve its own source and TTL.
+    try std.testing.expect(try isVisibleSearchHit(&db, alloc, result.hits[0]));
+    for ([_]types.ReturnMode{ .parent_with_chunks, .member }) |mode| {
+        var page = try db.search(alloc, .{
+            .index_name = "full_text_index_v0",
+            .full_text = .{ .match = .{ .field = "title", .text = "zebracorn" } },
+            .return_mode = mode,
+            .include_stored = true,
+        });
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.hits.len);
+        try std.testing.expectEqualStrings(shaped_key, page.hits[0].id);
+        try std.testing.expect(page.hits[0].artifact_ref == null);
+        try std.testing.expectEqual(0, page.hits[0].chunk_hits.len);
+        try std.testing.expect(std.mem.indexOf(u8, page.hits[0].stored_data orelse return error.MissingPrimaryStored, "zebracorn") != null);
+    }
 }
 
 test "db full-text ttl filters before pagination and count-only totals" {
