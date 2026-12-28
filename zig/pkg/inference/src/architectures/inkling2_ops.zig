@@ -1354,9 +1354,8 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
 fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT) !CT {
     const text = model.text;
     const rows: u32 = @intCast(tokens.len);
-    try state.uploadPageIds();
-    const embedded = try state.needAt(@src(), try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
-    try state.copyRows(seq.stack, 0, embedded, 0, rows);
+    _ = seq;
+    // The page tables and the token rows are in place (`embedPlanned`).
     for (model.schedule, 0..) |visit, ordinal| {
         try state.advance(visit);
         try state.captureTap(ordinal);
@@ -1410,6 +1409,22 @@ pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, alloc
     return pending.takeLogits();
 }
 
+/// A planned step's inputs that change from token to token, written on the
+/// raw backend before the forward: the page tables (rewritten in place when
+/// a page opens) and the tokens' embedded rows in the residual stack. Host
+/// ids inside the forward would make every recording differ, and an upload
+/// there only some steps make would move the plan arena's places. Returns
+/// the page tables for the forward's `Step`.
+fn embedPlanned(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, pending: *kv.Append, tokens: []const u32) ![2]?CT {
+    const text = model.text;
+    var pre: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = pending, .position = @intCast(seq.position()), .rows = @intCast(tokens.len) };
+    defer pre.deinit();
+    try pre.uploadPageIds();
+    const embedded = try pre.needAt(@src(), try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    try pre.copyRows(seq.stack, 0, embedded, 0, tokens.len);
+    return pre.page_ids;
+}
+
 /// `stepRows` through a recorded plan (see `stepPlanned`). The plan key
 /// carries the row count, so each block width keeps its own recording.
 ///
@@ -1429,6 +1444,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
     } };
     errdefer result.deinit();
     const position: usize = seq.position();
+    const page_ids = try embedPlanned(cb, allocator, model, seq, &result.append, tokens);
 
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
@@ -1451,7 +1467,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         const sliding = try result.append.stagedRange(.sliding);
         plan.beginStepWithExtra(key, position, position + rows, &.{ position -| @as(usize, text.sliding_window_size), full.page_count, sliding.first_page, sliding.page_count });
         var forward = plan.backend();
-        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features };
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
             const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached) catch |err| break :blk err;
