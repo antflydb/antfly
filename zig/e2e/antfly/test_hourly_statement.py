@@ -304,6 +304,34 @@ def successful(outcome):
     )
 
 
+def hourly_query_result(body):
+    # A single statement cannot be certified by the first of several
+    # replies. Count a malformed envelope just like a failed request.
+    children = body.get("responses", [body]) if isinstance(body, dict) else None
+    if (
+        not isinstance(children, list)
+        or len(children) != 1
+        or not isinstance(children[0], dict)
+    ):
+        return None, "query_invalid_response"
+    result = children[0]
+    status = result.get("status")
+    if type(status) is not int or not 100 <= status <= 599:
+        return None, "query_invalid_status"
+    return result, None
+
+
+def exact_hourly_total(result, expected):
+    hits = result.get("hits")
+    total = hits.get("total") if isinstance(hits, dict) else None
+    return (
+        isinstance(total, dict)
+        and total.get("relation") == "exact"
+        and type(total.get("value")) is int
+        and total["value"] == expected
+    )
+
+
 def hourly_read_response(session, url, payload):
     """One request. Return a bounded failure key without inspecting server logs."""
     try:
@@ -318,19 +346,10 @@ def hourly_read_response(session, url, payload):
         body = response.json()
     except (ValueError, RecursionError):
         return None, ("query_invalid_response",)
-    # A single statement cannot be certified by the first of several
-    # replies. Count a malformed envelope just like a failed request.
-    children = body.get("responses", [body]) if isinstance(body, dict) else None
-    if (
-        not isinstance(children, list)
-        or len(children) != 1
-        or not isinstance(children[0], dict)
-    ):
-        return None, ("query_invalid_response",)
-    result = children[0]
-    status = result.get("status")
-    if type(status) is not int or not 100 <= status <= 599:
-        return None, ("query_invalid_status",)
+    result, issue = hourly_query_result(body)
+    if issue:
+        return None, (issue,)
+    status = result["status"]
     if status != 200:
         return None, (f"query_{status}", failure_category(response))
     return result, None
@@ -481,6 +500,7 @@ def report_hourly_read_failure(api, outcome):
             ("query_504", "query_timeout"),
         ),
         ((200, b'{"status":"private"}'), ("query_invalid_status",)),
+        ((200, b'{"status":200.0}'), ("query_invalid_status",)),
         ((200, b"private"), ("query_invalid_response",)),
         ((200, b'{"responses":[]}'), ("query_invalid_response",)),
         (
@@ -568,11 +588,11 @@ def activation_observation(response, shards, *, mode="published"):
     if response.status_code == 503:
         return "http_503", None
     assert response.status_code == 200, ("activation HTTP error", response.status_code)
-    payload = response.json()
-    result = payload.get("responses", [payload])[0]
-    if result.get("status") == 503:
+    result, issue = hourly_query_result(response.json())
+    assert issue is None, ("activation query error", issue)
+    if result["status"] == 503:
         return "query_503", None
-    assert result.get("status") == 200, ("activation query error", result.get("status"))
+    assert result["status"] == 200, ("activation query error", result["status"])
     instant = result.get("profile", {}).get("statement_read_time")
     if instant is None:
         return "legacy", None
@@ -1126,13 +1146,32 @@ def shard_proof_error(
     return None
 
 
+def hourly_buckets(result, key):
+    groups = result.get("aggregations")
+    group = groups.get(key) if isinstance(groups, dict) else None
+    return group.get("buckets") if isinstance(group, dict) else None
+
+
 def histogram_errors(key, buckets, expected):
-    if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
+    if not isinstance(buckets, list):
+        yield f"{key}_invalid_buckets"
+        return
+    observed = {}
+    mass = 0
+    for bucket in buckets:
+        if (
+            not isinstance(bucket, dict)
+            or type(bucket.get("key")) not in (str, int)
+            or type(bucket.get("doc_count")) is not int
+            or bucket["doc_count"] < 0
+        ):
+            yield f"{key}_invalid_bucket"
+            return
+        mass += bucket["doc_count"]
+        observed[bucket["key"]] = bucket["doc_count"]
+    if mass != sum(expected.values()):
         yield f"{key}_wrong_mass"
-    if (
-        len(buckets) != len(expected)
-        or {b["key"]: b["doc_count"] for b in buckets} != expected
-    ):
+    if len(buckets) != len(expected) or observed != expected:
         yield f"{key}_mixed_bins"
 
 
@@ -2966,13 +3005,12 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             if mode == "empty_ranges":
                 # All ranges are still pristine. Empty exact scans also
                 # produce the right count but do not demonstrate coverage.
-                payload = response.json()
-                empty = payload.get("responses", [payload])[0]
+                empty, issue = hourly_query_result(response.json())
+                assert issue is None, issue
                 assert (
                     empty["profile"]["aggregation_execution"] == "materialized_temporal"
                 )
-                assert empty["hits"]["total"]["relation"] == "exact"
-                assert empty["hits"]["total"]["value"] == 0
+                assert exact_hourly_total(empty, 0)
                 assert not empty["aggregations"]["h"].get("buckets")
         except AssertionError:
             print_admission_failure(api.debug_logs())
@@ -3097,9 +3135,10 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 report_hourly_read_failure(api, failure)
                 report_failure_phases()
             return failure
+        if not exact_hourly_total(result, n):
+            return ("inexact_total",)
         if offset:
             assert not result["hits"].get("hits")
-        total = result["hits"]["total"]
         errors = []
         if shards > 1:
             if qualified:
@@ -3135,11 +3174,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             elif proof is not None:
                 for item in observations:
                     proof[item["group_id"]] = item["consistency"]["read_revision"]
-        if total["relation"] != "exact" or total["value"] != n:
-            errors.append("inexact_total")
         if tagged:
-            bins = result["aggregations"]["h"].get("buckets", [])
-            if len(bins) != 1 or bins[0]["key"] not in hours[0 : rounds * 2 + 1 : 2]:
+            bins = hourly_buckets(result, "h")
+            if (
+                not isinstance(bins, list)
+                or len(bins) != 1
+                or not isinstance(bins[0], dict)
+                or bins[0].get("key") not in hours[0 : rounds * 2 + 1 : 2]
+            ):
                 return ("mixed_batch",)
             batch = hours.index(bins[0]["key"]) // 2
             with versions_lock:
@@ -3154,7 +3196,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             if not writing and batch != committed:
                 errors.append("wrong_batch")
         for key in keys:
-            buckets = result["aggregations"][key].get("buckets", [])
+            buckets = hourly_buckets(result, key)
             desired = expected if key == "h" else {hours[0]: n}
             if tagged:
                 desired = {hours[2 * batch + int(key == "x")]: n}
@@ -4041,12 +4083,10 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 timeout=min(8, remaining),
             )
             assert fresh_roster(proof, len(groups[name])) == groups[name]
-            result = proof.json()
-            view = result.get("responses", [result])[0]
+            view, issue = hourly_query_result(proof.json())
+            assert issue is None, issue
             buckets = view["aggregations"]["h"].get("buckets", [])
-            total = view["hits"]["total"]
-            assert total["relation"] == "exact"
-            assert total["value"] == sum(b["doc_count"] for b in buckets)
+            assert exact_hourly_total(view, sum(b["doc_count"] for b in buckets))
             caught_up = all(
                 item["freshness"]["caught_up"] for item in view["shard_reads"]
             )
@@ -4117,10 +4157,9 @@ def test_ordered_storage_managed_isolation(stateful_api):
                 api.url + f"/tables/{parked}/query", json=query, timeout=8
             )
             assert fresh_roster(before, 1) == groups[parked]
-            result = before.json()
-            snapshot = result.get("responses", [result])[0]
-            assert snapshot["hits"]["total"]["relation"] == "exact"
-            assert snapshot["hits"]["total"]["value"] == 0
+            snapshot, issue = hourly_query_result(before.json())
+            assert issue is None, issue
+            assert exact_hourly_total(snapshot, 0)
             assert not snapshot["aggregations"]["h"].get("buckets")
         evidence += trace.read()
         assert time.monotonic() - started < 10
@@ -4234,11 +4273,10 @@ def test_hourly_index_activation_write(stateful_api, create_late):
             response = api._request(
                 "POST", path + "/query", hourly_query(hours, "h", 0, False, False)
             )
-            payload = api._check(response)
-            result = payload.get("responses", [payload])[0]
+            result, issue = hourly_query_result(api._check(response))
+            assert issue is None, issue
             assert result["status"] == 200
-            assert result["hits"]["total"]["relation"] == "exact"
-            assert result["hits"]["total"]["value"] == total
+            assert exact_hourly_total(result, total)
             buckets = result["aggregations"]["h"]["buckets"]
             assert not list(histogram_errors("h", buckets, {hours[0]: 1}))
             route = result["profile"]["aggregation_execution"]

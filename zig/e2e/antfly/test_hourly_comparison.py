@@ -52,7 +52,10 @@ from test_hourly_statement import (
     fence_profile,
     fold_profile,
     fold_records,
+    exact_hourly_total,
     histogram_errors,
+    hourly_buckets,
+    hourly_query_result,
     shard_proof_error,
     scan_route,
     valid_instant,
@@ -2060,16 +2063,14 @@ def check_read(
         if routes is not None:
             routes["failure_" + failure_category(response)] += 1
         return f"http_{response.status_code}"
-    payload = response.json()
-    result = payload.get("responses", [payload])[0]
+    result, issue = hourly_query_result(response.json())
+    if issue:
+        return issue
     if result["status"] != 200:
         return f"query_{result['status']}"
-    total = result["hits"]["total"]
-    if total["relation"] != "exact" or total["value"] != sum(expected.values()):
+    if not exact_hourly_total(result, sum(expected.values())):
         return "inexact_total"
-    errors = list(
-        histogram_errors("h", result["aggregations"]["h"]["buckets"], expected)
-    )
+    errors = list(histogram_errors("h", hourly_buckets(result, "h"), expected))
     if errors:
         return errors[0]
     profile = result.get("profile", {})
@@ -4157,6 +4158,42 @@ def test_balanced_histogram_requires_progress_and_same_final_versions():
     assert not advanced(first, last, last, 3)
 
 
+def test_single_hourly_result_requires_integer_status_and_counts():
+    from types import SimpleNamespace
+
+    def result(status=200, total=1, count=1):
+        return dict(
+            status=status,
+            hits={"total": {"value": total, "relation": "exact"}},
+            aggregations={"h": {"buckets": [{"key": "a", "doc_count": count}]}},
+            profile={"aggregation_execution": "materialized_temporal"},
+        )
+
+    def check(body, expected):
+        response = SimpleNamespace(status_code=200, json=lambda: body)
+        routes, samples = Counter(), []
+        status = check_read(response, {"a": 1}, False, False, routes, sample=samples)
+        assert status == expected
+        if status == "ok":
+            assert routes == {"materialized_temporal": 1} and samples == [result()]
+        else:
+            assert not routes and not samples
+
+    check(result(), "ok")
+    check({"responses": [result()]}, "ok")
+    check({"responses": [result(status=503)]}, "query_503")
+    for children in (None, [], [None], [result(), {"status": 503}]):
+        check({"responses": children}, "query_invalid_response")
+    for bad in (True, 200.0, "200", 600):
+        check(result(status=bad), "query_invalid_status")
+    # JSON booleans and integral floats compare equal to Python integers.
+    for bad in (True, 1.0, "1", None):
+        check(result(total=bad), "inexact_total")
+        check(result(count=bad), "h_invalid_bucket")
+    check(dict(result(), hits=None), "inexact_total")
+    check(dict(result(), aggregations={}), "h_invalid_buckets")
+
+
 def test_control_rejects_torn_bins_and_wrong_mode():
     from types import SimpleNamespace
 
@@ -5172,6 +5209,7 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
         # Synchronous acknowledgments carry no proposal token. Verify the
         # actual rows before the crash, then reuse their read floor on restart.
         routes = Counter()
+        sample = []
         prior = api.s.post(url, json=query, timeout=30)
         assert (
             check_read(
@@ -5182,13 +5220,13 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
                 routes,
                 shards=4,
                 expected_groups=initial_groups,
+                sample=sample,
             )
             == "ok"
         ), prior.text[:512]
         if level == "full_index":
             assert routes["materialized_temporal"] == 1, routes
-        payload = prior.json()
-        token = payload.get("responses", [payload])[0]["revision_token"]
+        token = sample[0]["revision_token"]
     assert token.startswith("rev3_")
     if crash:
         api._server.pause(crash=True)
