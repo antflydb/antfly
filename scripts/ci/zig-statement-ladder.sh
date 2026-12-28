@@ -261,6 +261,8 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-api-storage-authority-test "${flags[@]}" \
     -Dtest-filter="system catalog NDJSON reuses one query definition without administrative snapshots" \
+    -Dtest-filter="api http server exposes operation-specific query result assembly" \
+    -Dtest-filter="public table query rejects revocation at owned, joined, typed and wire result assembly" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" "${targets[@]}" "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
 if [[ "$stage" == release ]]; then
@@ -343,11 +345,14 @@ for required in \
     "lsm remaining wins writer cursors pin base and promoted overlay roots" \
     "statement repair negative algebraic exclusions preserve source scope on key-list and pinned vector paths" \
     "docstore read and statement forks each retain one private session with the pinned payload policy" \
+    "statement repair replaces an idle dense generation under a one-head file budget" \
     "statement repair rechecks privacy before delivering exact and materialized histograms" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
     "execution separates queue and retains correlatable slow events on profile overflow" \
     "system catalog NDJSON reuses one query definition without administrative snapshots" \
+    "api http server exposes operation-specific query result assembly" \
+    "public table query rejects revocation at owned, joined, typed and wire result assembly" \
     "execution separates queue and coordinator policy from worker and fold time" \
     "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \

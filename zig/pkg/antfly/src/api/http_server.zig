@@ -18530,6 +18530,11 @@ pub const ApiHttpServer = struct {
         var local_catalog = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
         const resolver = catalog_resolver orelse &local_catalog;
         defer resolver.native_capture_token = null;
+        // Nested reads share catalog bindings but never hand their intermediate
+        // rows to the outer request's observer or consumer.
+        const public_result = resolver.public_result;
+        resolver.public_result = null;
+        defer resolver.public_result = public_result;
 
         try ensureRequestActive(cancellation);
         try ensureRequestDeadline(request_deadline_ns);
@@ -18547,7 +18552,9 @@ pub const ApiHttpServer = struct {
                 response_label,
                 resolver,
                 delivery,
+                public_result,
             ) catch |err| switch (err) {
+                error.QueryDeliveryFailed,
                 error.InvalidQueryRequest,
                 error.InvalidFilterQueryRequest,
                 error.InvalidExclusionQueryRequest,
@@ -18658,7 +18665,8 @@ pub const ApiHttpServer = struct {
         };
         const join_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none, .request_id = resolver.request_id };
         var foreign_execution = CatalogJoinExecution{ .server = self, .source = source, .resolver = resolver, .identity = authenticated_identity, .request = join_request };
-        if (self.executeForeignPublicTableQueryIfAny(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, cancellation, bound_join, foreign_execution.context()) catch |err| switch (err) {
+        if (self.executeForeignPublicTableQueryIfAny(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, cancellation, bound_join, foreign_execution.context(), public_result) catch |err| switch (err) {
+            error.QueryDeliveryFailed => return err,
             error.InvalidQueryRequest => return error.InvalidQueryRequest,
             error.GraphMetricPersonalizationRequiresFresh, error.UnsupportedGraphMetric => return error.InvalidQueryRequest,
             // Valid requests outside the foreign source's capabilities use
@@ -18777,6 +18785,7 @@ pub const ApiHttpServer = struct {
             const json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
             {
                 errdefer alloc.free(json);
+                if (public_result) |result| try result.assembled(json.len);
                 try execution.validateDelivery();
                 if (owns_reads) try join_reads.revalidate(self, authenticated_identity, join_request, resolver.revision);
             }
@@ -18797,7 +18806,9 @@ pub const ApiHttpServer = struct {
             response_label,
             resolver,
             delivery,
+            public_result,
         ) catch |err| switch (err) {
+            error.QueryDeliveryFailed,
             error.InvalidQueryRequest,
             error.InvalidFilterQueryRequest,
             error.InvalidExclusionQueryRequest,
@@ -18938,6 +18949,7 @@ pub const ApiHttpServer = struct {
         cancellation: ?CancellationToken,
         bound_join: ?*const distributed_join.ParsedSupportedJoinRequest,
         query_execution: ?distributed_join.JoinContext.QueryExecution,
+        public_result: ?*PublicQueryResult,
     ) anyerror!?[]u8 {
         try ensureRequestActive(cancellation);
         try ensureRequestDeadline(request_deadline_ns);
@@ -18985,10 +18997,12 @@ pub const ApiHttpServer = struct {
                 cancellation,
                 query_execution,
             );
+            if (public_result) |handoff| try handoff.owned(alloc, .{ .json = json });
             return try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, context, &parsed_join.join, json);
         }
 
         const json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, body, request.*, foreign_source, request_deadline_ns, cancellation);
+        if (public_result) |handoff| try handoff.owned(alloc, .{ .json = json });
         return try LiveRootRead.finishJson(alloc, &authenticated_identity, table_name, context, null, json);
     }
 
@@ -19279,7 +19293,7 @@ pub const ApiHttpServer = struct {
         response_label: ?[]const u8,
         catalog_resolver: ?*CatalogQueryResolver,
     ) !query_api.QueryResponse {
-        return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
+        return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null, null);
     }
 
     /// Retain ownership across encoding and the final response callback.
@@ -19302,6 +19316,78 @@ pub const ApiHttpServer = struct {
                 node.repo.deinit();
             }
         }
+    };
+
+    /// The assembly observer can suspend or revoke a credential. Run it
+    /// while the request still owns all evidence needed to authorize release.
+    const PublicQueryResult = struct {
+        server: *ApiHttpServer,
+        table: []const u8,
+        failure: ?anyerror = null,
+
+        fn assembled(self: *@This(), length: usize) !void {
+            self.server.reachQueryResultLifecycle("public.table.query", self.table, length) catch |err| {
+                self.failure = err;
+                return error.QueryDeliveryFailed;
+            };
+        }
+
+        fn owned(self: *@This(), a: std.mem.Allocator, value: query_api.QueryResponse) !void {
+            if (value.delivered_bytes != null) return;
+            errdefer a.free(value.json);
+            try self.assembled(value.json.len);
+        }
+
+        const Bridge = struct {
+            const Output = @import("antfly_local_sources").api_query_response;
+            handoff: *PublicQueryResult,
+            pages: ?*FirstPageScope,
+            target: Output.Delivery,
+            guard: *PublicReadHandoff,
+            grant: ?*const DerivedRead,
+
+            fn delivery(self: *@This()) Output.Delivery {
+                return .{
+                    .ptr = self,
+                    .authorization = self.target.authorization,
+                    .typed_result = if (self.target.typed_result != null) .{ .ptr = self, .consume = consume } else null,
+                    .start_fn = start,
+                    .write_fn = write,
+                    .max_bytes = self.target.max_bytes,
+                    .preparation_bytes = self.target.preparation_bytes,
+                    .spill_io = self.handoff.server.embedding_provider_runtime.io,
+                    .consume_columns = self.target.typed_result == null,
+                };
+            }
+
+            fn admit(self: *@This(), length: usize) !void {
+                // The producer and Release have already checked the sink.
+                // A blocking observer requires a fresh check before exposure.
+                if (self.handoff.server.cfg.query_result_lifecycle_hook != null) {
+                    try self.handoff.assembled(length);
+                    try PublicReadHandoff.check(self.guard);
+                    if (self.grant) |grant| try grant.revalidate();
+                }
+                if (self.pages) |pages| pages.exposed = true;
+            }
+
+            fn start(raw: *anyopaque, length: usize) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.admit(length);
+                try self.target.start(length);
+            }
+
+            fn write(raw: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.target.write(bytes);
+            }
+
+            fn consume(raw: *anyopaque, result: Output.ResultView) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.admit(0);
+                try self.target.typed_result.?.deliver(result);
+            }
+        };
     };
 
     const PublicReadHandoff = struct {
@@ -19845,6 +19931,7 @@ pub const ApiHttpServer = struct {
         response_label: ?[]const u8,
         catalog_resolver: ?*CatalogQueryResolver,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        public_result: ?*PublicQueryResult,
     ) !query_api.QueryResponse {
         var catalog_arena = std.heap.ArenaAllocator.init(alloc);
         defer catalog_arena.deinit();
@@ -20006,7 +20093,21 @@ pub const ApiHttpServer = struct {
         query_req.req.derived_release = release.checkpoint();
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
         var guard = PublicReadHandoff{ .identity = authenticated_identity, .table = table_name, .request = lake_request };
-        var guarded_delivery = release.wrap(delivery);
+        var bridge: PublicQueryResult.Bridge = undefined;
+        var requested_delivery = delivery;
+        if (public_result) |handoff| {
+            if (requested_delivery) |*sink| {
+                bridge = .{
+                    .handoff = handoff,
+                    .pages = resolver.first_pages,
+                    .target = sink.*,
+                    .guard = &guard,
+                    .grant = if (release.grant) |*grant| grant else null,
+                };
+                sink.* = bridge.delivery();
+            }
+        }
+        var guarded_delivery = release.wrap(requested_delivery);
         if (guarded_delivery) |*sink| {
             guard.parent = sink.authorization;
             sink.authorization = PublicReadHandoff.Validation.init(&guard, PublicReadHandoff.beforeDelivery);
@@ -20016,7 +20117,10 @@ pub const ApiHttpServer = struct {
                 if (err == error.OutOfMemory and retained.denied) return error.GraphWorkBudgetExceeded;
                 return err;
             };
-            if (lake) |result| return guard.finish(alloc, try release.finish(alloc, result));
+            if (lake) |result| {
+                if (public_result) |handoff| try handoff.owned(alloc, result);
+                return guard.finish(alloc, try release.finish(alloc, result));
+            }
         }
         if (query_req.req.remote_snapshot != null and query_req.req.native_query_cut == null) return error.InvalidQueryRequest;
         // Source-program preparation is a physical delivery choice, not a
@@ -20071,6 +20175,7 @@ pub const ApiHttpServer = struct {
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
+        if (public_result) |handoff| try handoff.owned(alloc, result);
         const owned_result = try guard.finish(alloc, try release.finish(alloc, result));
         if (pending) |repo| if (resolver.first_pages) |pages| {
             const node = resolver.arena.create(FirstPageScope.Node) catch |err| {
@@ -28894,6 +28999,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        public_result: ?*PublicQueryResult = null,
         telemetry_statement_id: u128 = 0,
         public_preparation: query_contract.operation_trace.Preparation = .{},
         joined_statement: bool = false,
@@ -30133,31 +30239,15 @@ pub const ApiHttpServer = struct {
         defer catalog_arena.deinit();
         var pages: FirstPageScope = .{};
         defer pages.finish();
-        const Bridge = struct {
-            pages: *FirstPageScope,
-            server: *ApiHttpServer,
-            table_name: []const u8,
-            target: @import("antfly_local_sources").api_query_response.Delivery,
-            fn start(raw: *anyopaque, length: usize) !void {
-                const self_: *@This() = @ptrCast(@alignCast(raw));
-                try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, length);
-                self_.pages.exposed = true;
-                try self_.target.start(length);
-            }
-            fn write(raw: *anyopaque, bytes: []const u8) !void {
-                const self_: *@This() = @ptrCast(@alignCast(raw));
-                try self_.target.write(bytes);
-            }
-            fn consume(raw: *anyopaque, result: @import("antfly_local_sources").api_query_response.ResultView) !void {
-                const self_: *@This() = @ptrCast(@alignCast(raw));
-                try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, 0);
-                const target = self_.target.typed_result.?;
-                self_.pages.exposed = true;
-                try target.deliver(result);
-            }
+        var resolver = CatalogQueryResolver{
+            .first_pages = &pages,
+            .arena = catalog_arena.allocator(),
+            .request_id = request_id,
+            .query_started_ns = public_started,
+            .response_started_ns = response_started,
+            .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false,
+            .delivery = delivery,
         };
-        var bridge: ?Bridge = if (delivery) |target| .{ .pages = &pages, .server = self, .table_name = table_name, .target = target } else null;
-        var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .response_started_ns = response_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .authorization = value.target.authorization, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
@@ -30167,7 +30257,6 @@ pub const ApiHttpServer = struct {
         };
         defer binding.deinit();
         defer public_active.enter(.cleanup);
-        if (bridge) |*value| value.table_name = binding.physical;
         const dispatch_started = platform_time.monotonicNs();
         public_active.enter(.dispatch);
         defer public_profile.record(&self.lake_query_metrics, .public_dispatch, dispatch_started);
@@ -30968,7 +31057,15 @@ pub const ApiHttpServer = struct {
         const source = self.table_reads orelse return try contextual_operations.textAlloc(self.alloc, 404, "not found");
         db_mod.resetLastSortRejectionDiagnostic();
         query_request_diagnostics.reset();
-        var query_response = self.executePublicTableQueryDispatchWithReadinessRetry(
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var local_catalog = CatalogQueryResolver{ .arena = arena.allocator() };
+        const active_resolver = catalog_resolver orelse &local_catalog;
+        var public_result = PublicQueryResult{ .server = self, .table = table_name };
+        const previous_result = active_resolver.public_result;
+        active_resolver.public_result = &public_result;
+        defer active_resolver.public_result = previous_result;
+        const query_response = self.executePublicTableQueryDispatchWithReadinessRetry(
             self.alloc,
             source,
             table_name,
@@ -30978,16 +31075,15 @@ pub const ApiHttpServer = struct {
             if (cancellation) |value| value.token() else null,
             response_label,
             bound_join,
-            catalog_resolver,
-        ) catch |err| return try self.publicQueryOperationErrorResponseWithRetryHint(table_name, body, err, catalog_resolver);
-        if (query_response.delivered_bytes == null) self.reachQueryResultLifecycle("public.table.query", table_name, query_response.json.len) catch |err| {
-            query_response.deinit(self.alloc);
-            return err;
+            active_resolver,
+        ) catch |err| {
+            if (public_result.failure) |failure| return failure;
+            return try self.publicQueryOperationErrorResponseWithRetryHint(table_name, body, err, active_resolver);
         };
         const success = contextual_operations.json(query_response.json, false);
-        if (catalog_resolver) |resolver| if (resolver.first_pages) |pages| {
+        if (active_resolver.first_pages) |pages| {
             if (!pages.composed_leaf) pages.exposed = true;
-        };
+        }
         return success;
     }
 
@@ -56272,6 +56368,7 @@ test "api http server exposes operation-specific query result assembly" {
 
         fn reach(ptr: *anyopaque, event: QueryResultLifecycleEvent) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.count == self.events.len) return error.ObserverStopped;
             self.events[self.count] = event;
             self.events[self.count].table_name = try self.alloc.dupe(u8, event.table_name);
             self.count += 1;
@@ -56297,6 +56394,101 @@ test "api http server exposes operation-specific query result assembly" {
     for (observer.events) |event| {
         try std.testing.expectEqualStrings("docs", event.table_name);
         try std.testing.expect(event.response_bytes > 0);
+    }
+    // A failing observer must preserve its error and release the owned JSON.
+    try std.testing.expectError(error.ObserverStopped, server.handlePublicTableQuery("docs", "{\"query\":{\"match_all\":{}}}", null));
+}
+
+test "public table query rejects revocation at owned, joined, typed and wire result assembly" {
+    const alloc = std.testing.allocator;
+    const Mode = enum { owned, joined, typed, wire };
+    const Fake = struct {
+        const Output = @import("antfly_local_sources").api_query_response;
+        manager: *usermgr.UserManager,
+        mode: Mode,
+        observed: usize = 0,
+        exposed: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"hits\":{\"hits\":[]}}]}") };
+        }
+
+        fn deliver(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, delivery: ?Output.Delivery) !?query_api.QueryResponse {
+            const sink = delivery orelse return query(ptr, a, table, req, consistency);
+            return try query_api.encodeValidatedQueryResponses(a, table, req, .{}, .{ .alloc = a, .hits = &.{}, .total_hits = 0 }, sink, null);
+        }
+
+        fn revoke(ptr: *anyopaque, event: QueryResultLifecycleEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.observed += 1;
+            try std.testing.expectEqualStrings("public.table.query", event.operation_id);
+            try std.testing.expectEqualStrings("docs", event.table_name);
+            try std.testing.expectEqual(self.mode == .typed, event.response_bytes == 0);
+            try self.manager.removePermissionFromUser("reader", if (self.mode == .joined) "other" else "docs", .table);
+        }
+
+        fn consume(ptr: *anyopaque, _: Output.ResultView) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.exposed += 1;
+        }
+
+        fn start(ptr: *anyopaque, _: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.exposed += 1;
+        }
+
+        fn write(ptr: *anyopaque, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.exposed += 1;
+        }
+    };
+    for ([_]Mode{ .owned, .joined, .typed, .wire }) |mode| {
+        var auth = try initTestAuthManager(alloc);
+        try bindTestAuthManager(alloc, &auth);
+        defer auth.manager.deinit();
+        defer auth.policy_store.deinit();
+        defer auth.store.deinit();
+        var docs = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
+        defer docs.deinit(alloc);
+        var other = try usermgr.Permission.initOwned(alloc, .table, "other", .read);
+        defer other.deinit(alloc);
+        var reader = try auth.manager.createUser("reader", "secret", &.{ docs, other });
+        reader.deinit(alloc);
+        var fake = Fake{ .manager = &auth.manager, .mode = mode };
+        const reads: table_reads.TableReadSource = .{ .ptr = &fake, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = Fake.query, .query_with_delivery = Fake.deliver } };
+        var server = ApiHttpServer.init(alloc, .{
+            .auth_enabled = true,
+            .user_manager = &auth.manager,
+            .query_result_lifecycle_hook = .{ .ptr = &fake, .reach_fn = Fake.revoke },
+        }, .{ .ptr = &fake, .vtable = &.{ .status = Fake.status } }, reads, null);
+        defer server.deinit();
+        const authorization = try encodeBasicAuthorization(alloc, "reader", "secret");
+        defer alloc.free(authorization);
+        var admitted = try server.authenticateRequest(.{ .authorization = authorization });
+        defer admitted.deinit(alloc);
+        const body: []const u8 = if (mode == .joined)
+            \\{"full_text_search":{"match_all":{}},"join":{"right_table":"other","on":{"left_field":"customer_id","right_field":"_id"}}}
+        else
+            \\{"full_text_search":{"match_all":{}}}
+        ;
+        var response = if (mode == .typed or mode == .wire)
+            try server.consumePublicTableQuery("docs", body, admitted, null, .{
+                .ptr = &fake,
+                .typed_result = if (mode == .typed) .{ .ptr = &fake, .consume = Fake.consume } else null,
+                .start_fn = Fake.start,
+                .write_fn = Fake.write,
+            })
+        else
+            try server.handlePublicTableQuery("docs", body, admitted);
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.observed);
+        try std.testing.expectEqual(@as(usize, 0), fake.exposed);
+        try std.testing.expectEqual(@as(u16, 403), response.status);
+        try std.testing.expectEqualStrings("{\"error\":\"forbidden\"}", response.body);
     }
 }
 
@@ -70741,12 +70933,12 @@ test "api http server executes direct foreign table query through registry" {
 
     try std.testing.expectError(
         error.Timeout,
-        server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, 0, null, null, null),
+        server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, 0, null, null, null, null),
     );
     try std.testing.expect(DummyForeign.last_dsn == null);
 
     var cancellation = std.atomic.Value(bool).init(false);
-    const json = (try server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, null, CancellationToken.fromAtomic(&cancellation), null, null)).?;
+    const json = (try server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, null, CancellationToken.fromAtomic(&cancellation), null, null, null)).?;
     defer alloc.free(json);
 
     var parsed = try std.json.parseFromSlice(metadata_openapi.QueryResponses, alloc, json, .{});
@@ -70789,6 +70981,7 @@ test "api http server executes direct foreign table query through registry" {
             null,
             null,
             CancellationToken.fromAtomic(&cancellation),
+            null,
             null,
             null,
         ),
@@ -70883,7 +71076,7 @@ test "api http server executes direct foreign table aggregations through registr
     ;
 
     var cancellation = std.atomic.Value(bool).init(false);
-    const json = (try server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, null, CancellationToken.fromAtomic(&cancellation), null, null)).?;
+    const json = (try server.executeForeignPublicTableQueryIfAny(alloc, dummy_source, "pg_customers", body, null, null, null, CancellationToken.fromAtomic(&cancellation), null, null, null)).?;
     defer alloc.free(json);
 
     var parsed = try std.json.parseFromSlice(metadata_openapi.QueryResponses, alloc, json, .{});
