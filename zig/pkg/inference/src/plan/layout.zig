@@ -325,6 +325,40 @@ pub const Planner = struct {
         return @import("ml").graph.passes.memory.alignedBytes(bytes, self.slot_alignment);
     }
 
+    /// Whether a replayed forward's next allocation is one its recording
+    /// kept past the forward's end (`Slot.planned` false: a result the
+    /// caller holds into the next forward), at this size. The owner may
+    /// then serve it from storage of its own and take the slot with
+    /// `skipEscaped`, instead of `place`.
+    pub fn nextEscaped(self: *const Planner, len: usize, alignment: usize) ?usize {
+        if (self.mode != .replaying or self.cursor >= self.slots.len) return null;
+        const slot = self.slots[self.cursor];
+        if (slot.planned or slot.bytes != len or slot.alignment != alignment) return null;
+        return self.cursor;
+    }
+
+    pub fn skipEscaped(self: *Planner) void {
+        std.debug.assert(self.mode == .replaying and !self.slots[self.cursor].planned);
+        self.requested[self.cursor % 8] = self.slots[self.cursor].bytes;
+        self.cursor += 1;
+    }
+
+    /// The escaped slots of the layout recorded under `key`: index and
+    /// size, for an owner that keeps storage for them.
+    pub fn escapedSlots(self: *const Planner, key: u64, out: []EscapedSlot) usize {
+        const layout = self.layouts.get(key) orelse return 0;
+        var count: usize = 0;
+        for (layout.slots, 0..) |slot, index| {
+            if (slot.planned) continue;
+            if (count == out.len) break;
+            out[count] = .{ .index = index, .bytes = slot.bytes };
+            count += 1;
+        }
+        return count;
+    }
+
+    pub const EscapedSlot = struct { index: usize, bytes: usize };
+
     /// Where a replayed forward's next allocation goes, or null for the
     /// owner to allocate it.
     pub fn place(self: *Planner, len: usize, alignment: usize) ?u64 {

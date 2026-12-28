@@ -17746,6 +17746,52 @@ test "a CUDA plan arena that grows on an idle stream frees the cache it retires 
     plan_arena.endForward(ctx, true);
 }
 
+test "a CUDA plan arena serves a result its recording kept past the forward from storage of its own" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    // The recording: a scratch released inside, and a 6 KiB history the
+    // caller keeps into the next forward.
+    try std.testing.expect(!plan_arena.beginForward(ctx, 0xe5c));
+    var scratch = try allocDeviceBuffer(&compute, 1 << 16);
+    var kept = try allocDeviceBuffer(&compute, 6144);
+    releaseDeviceBuffer(&compute, &scratch);
+    plan_arena.endForward(ctx, true);
+    releaseDeviceBuffer(&compute, &kept);
+    // Each replay's history comes from the escaped slot's own buffer, the
+    // same address every time, once the last one was released.
+    var first_address: u64 = 0;
+    for (0..3) |round| {
+        try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
+        var s = try allocDeviceBuffer(&compute, 1 << 16);
+        var history = try allocDeviceBuffer(&compute, 6144);
+        releaseDeviceBuffer(&compute, &s);
+        plan_arena.endForward(ctx, true);
+        if (round == 0) first_address = history.ptr;
+        try std.testing.expectEqual(first_address, history.ptr);
+        try std.testing.expect(!compute.plan_arena.planner.?.owns(history.ptr));
+        releaseDeviceBuffer(&compute, &history);
+        try std.testing.expectEqual(@as(u64, 0), history.ptr);
+    }
+    try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+    // Still held when the next replay asks: that replay allocates as
+    // usual and says where it parted.
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
+    var held = try allocDeviceBuffer(&compute, 1 << 16);
+    var history = try allocDeviceBuffer(&compute, 6144);
+    releaseDeviceBuffer(&compute, &held);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
+    var s2 = try allocDeviceBuffer(&compute, 1 << 16);
+    var other = try allocDeviceBuffer(&compute, 6144);
+    releaseDeviceBuffer(&compute, &s2);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(other.ptr != history.ptr);
+    try std.testing.expectEqual(@import("../../plan/layout.zig").Planner.Miss.unplanned, plan_arena.divergence(&compute).first.?.why);
+    releaseDeviceBuffer(&compute, &history);
+    releaseDeviceBuffer(&compute, &other);
+}
+
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
     if (!cudaDeferredFreeEnabled()) return error.SkipZigTest;
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
