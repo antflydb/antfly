@@ -6295,13 +6295,12 @@ const LinearizableMetadataReadTracker = struct {
     // once another member has submitted our shared barrier. Only submission
     // can be coalesced. Standalone owners must still drive Raft progress.
     fn lockReadTurn(self: *@This(), mutex: *std.Io.Mutex, request: api_operation.RequestContext, deadline_ns: u64, submission: ?AppliedReadTracker.Token) !bool {
-        try request.ensureActive();
-        const start = self.nowNs();
-        if (start >= deadline_ns) return false;
-        if (mutex.tryLock()) return true;
+        var waited_since: ?u64 = null;
         var coalesced = false;
-        defer self.barriers.noteReadWait(self.nowNs() -| start, coalesced);
+        defer if (waited_since) |start| self.barriers.noteReadWait(self.nowNs() -| start, coalesced);
         while (true) {
+            // Only call cancellation hooks outside the runtime. They can
+            // make a nested read, including submission on this same token.
             try request.ensureActive();
             const now = self.nowNs();
             if (now >= deadline_ns) return false;
@@ -6311,7 +6310,14 @@ const LinearizableMetadataReadTracker = struct {
                     return false;
                 }
             }
-            if (mutex.tryLock()) return true;
+            if (mutex.tryLock()) {
+                errdefer mutex.unlock(std.Options.debug_io);
+                try request.ensureDeadlineActive();
+                if (self.nowNs() < deadline_ns) return true;
+                mutex.unlock(std.Options.debug_io);
+                return false;
+            }
+            if (waited_since == null) waited_since = now;
             try self.io.sleep(.fromNanoseconds(@intCast(@min(deadline_ns - now, 100 * std.time.ns_per_us))), .awake);
         }
     }
@@ -8145,7 +8151,7 @@ pub const MetadataService = struct {
         defer barriers.cancel(registration.token);
         while (tracker.nowNs() < deadline_ns) {
             const progress = try tracker.poll(registration.token, request);
-            if (progress.index != null) return requireCatalogReadAssignment(self, request);
+            if (progress.index != null) return requireCatalogReadAssignment(self, request, deadline_ns);
             if (!try tracker.lockReadTurn(&self.runtime_mutex, request, deadline_ns, null)) break;
             {
                 defer self.unlockRuntime();
@@ -8157,10 +8163,10 @@ pub const MetadataService = struct {
                 }
                 try self.raft.runRaftProgressOnly();
             }
-            if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request);
+            if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request, deadline_ns);
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request);
+        if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request, deadline_ns);
         return error.MetadataLinearizableReadTimeout;
     }
 
@@ -15766,7 +15772,7 @@ pub const MetadataHttpService = struct {
         while (tracker.nowNs() < deadline_ns) {
             const progress = try tracker.poll(registration.token, request);
             if (progress.index) |index| {
-                try requireCatalogReadAssignment(self, request);
+                try requireCatalogReadAssignment(self, request, deadline_ns);
                 return index;
             }
             if (progress.due and try tracker.lockReadTurn(&self.runtime_mutex, request, deadline_ns, registration.token)) {
@@ -15791,14 +15797,14 @@ pub const MetadataHttpService = struct {
                 }
             }
             if ((try tracker.poll(registration.token, request)).index) |index| {
-                try requireCatalogReadAssignment(self, request);
+                try requireCatalogReadAssignment(self, request, deadline_ns);
                 return index;
             }
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
         const final_progress = try tracker.poll(registration.token, request);
         if (final_progress.index) |index| {
-            try requireCatalogReadAssignment(self, request);
+            try requireCatalogReadAssignment(self, request, deadline_ns);
             return index;
         }
         self.logLinearizableReadTimeout(registration.token.request_id, final_progress.submissions, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
@@ -19431,9 +19437,10 @@ fn captureCatalogAssignment(service: anytype) !?api_operation.GroupWorkToken {
 
 // A follower can complete a quorum read, as can a leader in a new term.
 // Workers using that read to authorize feedback still need their original assignment.
-fn requireCatalogReadAssignment(service: anytype, request: api_operation.RequestContext) !void {
+fn requireCatalogReadAssignment(service: anytype, request: api_operation.RequestContext, deadline_ns: u64) !void {
     const scheduled = request.metadata_work orelse return;
-    try lockProposalRuntime(service, request);
+    if (!try service.linearizable_read_tracker.lockReadTurn(&service.runtime_mutex, request, deadline_ns, null))
+        return error.MetadataLinearizableReadTimeout;
     defer service.unlockRuntime();
     const current = (try captureCatalogAssignmentLocked(service)) orelse return error.NotLeader;
     if (!std.meta.eql(current, scheduled)) return error.NotLeader;
@@ -27889,30 +27896,6 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     for (0..20) |_| try svc.runRaftRoundOnly();
     try std.testing.expect(svc.raft.host.http_host.host.isLocalLeader(2910));
     const before_read = svc.raft.host.http_host.host.runtime_host.virtualTimeMs();
-    {
-        // Keep the driver busy beyond a short local budget. The caller has
-        // no deadline of its own. A joined waiter should also leave without
-        // acquiring the driver once its peer has submitted the read.
-        const tracker = svc.linearizable_read_tracker;
-        const before_wait = svc.readAdmissionCounts();
-        svc.lockRuntime();
-        defer svc.unlockRuntime();
-        try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, .{}, tracker.nowNs() + std.time.ns_per_ms, null));
-        var buffer: [96]u8 = undefined;
-        const registration = try tracker.barriers.registerPending(svc.metadata_group_id, &buffer);
-        defer tracker.barriers.cancel(registration.token);
-        try std.testing.expect(try tracker.barriers.claimPending(registration.token, tracker.nowNs(), std.time.ns_per_s, std.time.ns_per_s));
-        try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, .{}, tracker.nowNs() + std.time.ns_per_s, registration.token));
-        const after_wait = svc.readAdmissionCounts();
-        // A descheduled client may observe the first deadline before it
-        // ever attempts to lock. The shared wait must still be accounted.
-        try std.testing.expect(after_wait.runtime_waits > before_wait.runtime_waits);
-        try std.testing.expectEqual(before_wait.coalesced_waits + 1, after_wait.coalesced_waits);
-        if (after_wait.runtime_waits == before_wait.runtime_waits + 2) {
-            try std.testing.expect(after_wait.runtime_wait_ns > before_wait.runtime_wait_ns);
-        }
-        try std.testing.expectError(error.DeadlineExceeded, tracker.lockReadTurn(&svc.runtime_mutex, .{ .deadline_ns = 0 }, std.math.maxInt(u64), null));
-    }
     try svc.ensureLinearizableRead();
     var executor = try @import("vopr").vopr_io.VoprIo.init(.{});
     defer executor.deinit();
@@ -27943,6 +27926,53 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     _ = try svc.ensureMetadataIncarnation();
     try svc.runRaftProgressOnly();
     try std.testing.expect(try svc.metadataIncarnation() != null);
+
+    {
+        // Keep the driver busy beyond a short local budget. The caller has
+        // no deadline of its own. A joined waiter should also leave without
+        // acquiring the driver once its peer has submitted the read.
+        const tracker = svc.linearizable_read_tracker;
+        const assignment = (try captureCatalogAssignment(&svc)).?;
+        {
+            svc.lockRuntime();
+            defer svc.unlockRuntime();
+            try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, .{}, tracker.nowNs() + std.time.ns_per_ms, null));
+            try std.testing.expectError(error.MetadataLinearizableReadTimeout, requireCatalogReadAssignment(&svc, .{ .metadata_work = assignment }, tracker.nowNs() + std.time.ns_per_ms));
+            try std.testing.expectError(error.DeadlineExceeded, tracker.lockReadTurn(&svc.runtime_mutex, .{ .deadline_ns = 0 }, std.math.maxInt(u64), null));
+        }
+        const Peer = struct {
+            owner: *LinearizableMetadataReadTracker,
+            token: AppliedReadTracker.Token,
+            at: u8,
+            calls: usize = 0,
+
+            fn submit(raw: *const anyopaque) anyerror!void {
+                const peer: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                peer.calls += 1;
+                if (peer.calls != peer.at) return;
+                try std.testing.expect(try peer.owner.barriers.claimPending(peer.token, peer.owner.nowNs(), std.time.ns_per_s, std.time.ns_per_s));
+            }
+        };
+        for ([_]bool{ false, true }) |contended| {
+            var contexts: [2][96]u8 = undefined;
+            const first = try tracker.barriers.registerPending(svc.metadata_group_id, &contexts[0]);
+            defer tracker.barriers.cancel(first.token);
+            const second = try tracker.barriers.registerPending(svc.metadata_group_id, &contexts[1]);
+            defer tracker.barriers.cancel(second.token);
+            var peer = Peer{ .owner = tracker, .token = second.token, .at = if (contended) 2 else 1 };
+            const before_wait = tracker.barriers.readCounts();
+            if (contended) svc.lockRuntime();
+            defer if (contended) svc.unlockRuntime();
+            const request = api_operation.RequestContext{ .cancellation = .{ .ptr = &peer, .check_fn = Peer.submit } };
+            try std.testing.expect(!try tracker.lockReadTurn(&svc.runtime_mutex, request, tracker.nowNs() + std.time.ns_per_s, first.token));
+            const after_wait = tracker.barriers.readCounts();
+            try std.testing.expectEqual(peer.at, peer.calls);
+            try std.testing.expectEqual(before_wait.submissions + 1, after_wait.submissions);
+            try std.testing.expectEqual(before_wait.runtime_waits + @as(u64, @intFromBool(contended)), after_wait.runtime_waits);
+            try std.testing.expectEqual(before_wait.coalesced_waits + @as(u64, @intFromBool(contended)), after_wait.coalesced_waits);
+            if (contended) try std.testing.expect(after_wait.runtime_wait_ns > before_wait.runtime_wait_ns);
+        }
+    }
 
     // Enter the second read at the first registered waiter's cancellable
     // checkpoint. The second caller drives the single-voter quorum while
