@@ -132,9 +132,13 @@ test "worker IO counters measure span deltas across wrap" {
     try std.testing.expectEqual(5, receipt.index_owner_ns.?);
     try std.testing.expectEqual(3, receipt.index_status_ns.?);
     try std.testing.expectEqual(2, receipt.index_report_ns.?);
-    try std.testing.expectEqual(21, span.ioElapsed(.capture_yield_ns).?);
-    try std.testing.expectEqual(7, span.ioElapsed(.wal_append_ns).?);
-    try std.testing.expectEqual(0, span.ioElapsed(.wal_lock_ns).?);
+    try std.testing.expectEqual(21, span.ioElapsed(io, .capture_yield_ns).?);
+    try std.testing.expectEqual(7, span.ioElapsed(io, .wal_append_ns).?);
+    try std.testing.expectEqual(0, span.ioElapsed(io, .wal_lock_ns).?);
+    var moved = span;
+    moved.thread +%= 1;
+    const missing = moved.delivery(17, span.start_ns, span.start_ns + 10);
+    try std.testing.expectEqualDeep(Delivery{ .shard = 17, .queued_ns = 0, .wall_ns = 10, .cpu_ns = null, .local_apply_ns = null, .sync_ns = null, .backend_ns = null }, missing);
 }
 
 const BackendWait = @import("operation_state.zig").shared("antfly_operation_wait_v1", u64, 0, true);
@@ -441,6 +445,11 @@ pub const Recovery = struct {
     }
 };
 
+fn cpuElapsed(same: bool, start: ?u64) ?u64 {
+    if (!same or start == null) return null;
+    return (time.threadCpuNs() orelse return null) -| start.?;
+}
+
 // For synchronous pinned calls only. Inline CPU overlaps the caller.
 // These operations have no executor dispatch and must not contribute
 // synthetic zero samples to the scheduler histogram.
@@ -457,7 +466,7 @@ pub const Inline = struct {
         const end = time.monotonicNs();
         const wall = end -| self.start;
         const same = self.thread == std.Thread.getCurrentId();
-        const cpu = if (same and self.cpu != null) if (time.threadCpuNs()) |last| last -| self.cpu.? else null else null;
+        const cpu = cpuElapsed(same, self.cpu);
         stats.observe(shard, 0, wall, cpu, true, if (same) lockWaitTotal() -% self.backend else 0);
         metrics.record(.shard_execution, wall, failed);
         metrics.recordCpu(.shard_execution, cpu);
@@ -870,9 +879,9 @@ pub const Span = struct {
     statement_id: u128 = 0,
     shard: u64 = 0,
 
-    fn ioElapsed(self: *const Span, comptime field: std.meta.FieldEnum(IoCounters)) ?u64 {
-        if (self.thread != std.Thread.getCurrentId()) return null;
-        return @field(WorkerIo.get().*, @tagName(field)) -% @field(self.io_start, @tagName(field));
+    fn ioElapsed(self: *const Span, current: ?*const IoCounters, comptime field: std.meta.FieldEnum(IoCounters)) ?u64 {
+        const io = current orelse return null;
+        return @field(io.*, @tagName(field)) -% @field(self.io_start, @tagName(field));
     }
 
     pub fn begin(op: metrics.Operation) Span {
@@ -881,29 +890,23 @@ pub const Span = struct {
 
     pub fn delivery(self: Span, group: u64, submitted: u64, end: u64) Delivery {
         const same = self.thread == std.Thread.getCurrentId();
-        return .{
+        const cpu = cpuElapsed(same, self.cpu);
+        const io = if (same) WorkerIo.get() else null;
+        var sample: Delivery = .{
             .shard = group,
             .queued_ns = self.start_ns -| submitted,
             .wall_ns = end -| self.start_ns,
-            .cpu_ns = if (same and self.cpu != null) if (time.threadCpuNs()) |cpu| cpu -| self.cpu.? else null else null,
-            .local_apply_ns = self.ioElapsed(.consensus_apply_wait_ns),
-            .statement_admission_ns = self.ioElapsed(.statement_admission_ns),
-            .admission_probe_ns = self.ioElapsed(.admission_probe_ns),
-            .decision_collect_ns = self.ioElapsed(.decision_collect_ns),
-            .admission_refresh_ns = self.ioElapsed(.admission_refresh_ns),
-            .terminal_confirmation_ns = self.ioElapsed(.terminal_confirmation_ns),
-            .proposal_wait_ns = self.ioElapsed(.proposal_wait_ns),
-            .proposal_hold_ns = self.ioElapsed(.proposal_hold_ns),
-            .route_lookup_ns = self.ioElapsed(.route_lookup_ns),
-            .decision_route_ns = self.ioElapsed(.decision_route_ns),
-            .decision_validate_ns = self.ioElapsed(.decision_validate_ns),
-            .index_wait_ns = self.ioElapsed(.index_wait_ns),
-            .index_owner_ns = self.ioElapsed(.index_owner_ns),
-            .index_status_ns = self.ioElapsed(.index_status_ns),
-            .index_report_ns = self.ioElapsed(.index_report_ns),
-            .sync_ns = self.ioElapsed(.append_fsync_ns),
+            .cpu_ns = cpu,
+            .local_apply_ns = self.ioElapsed(io, .consensus_apply_wait_ns),
+            .sync_ns = self.ioElapsed(io, .append_fsync_ns),
             .backend_ns = if (same) lockWaitTotal() -% self.backend_start else null,
         };
+        // Delivery defines the reported phases. Only apply and sync have different counter names.
+        inline for (@typeInfo(Delivery).@"struct".field_names) |field| {
+            if (comptime @hasField(IoCounters, field))
+                @field(sample, field) = self.ioElapsed(io, @field(std.meta.FieldEnum(IoCounters), field));
+        }
+        return sample;
     }
 
     pub fn finish(self: Span, execution: ?Execution) void {
@@ -925,10 +928,8 @@ pub const Span = struct {
     fn emit(self: Span, execution: ?Execution, admission: ?Admission, comptime allow_log: bool) void {
         const end = time.monotonicNs();
         const elapsed = end -| self.start_ns;
-        const cpu: ?u64 = if (self.thread == std.Thread.getCurrentId() and self.cpu != null)
-            if (time.threadCpuNs()) |last| last -| self.cpu.? else null
-        else
-            null;
+        const same = self.thread == std.Thread.getCurrentId();
+        const cpu = cpuElapsed(same, self.cpu);
         metrics.record(self.op, elapsed, self.failure != null);
         if (self.rows) |n| metrics.scanned(n);
         if (execution) |stats| {
@@ -976,6 +977,7 @@ pub const Span = struct {
         if (!allow_log) return;
         const slow = inclusive >= threshold();
         if (!slow and self.failure == null) return;
+        const io = if (same) WorkerIo.get() else null;
         var buf: [4096]u8 = undefined;
         const line = encodeOperation(&buf, .{
             .event = if (slow) @as([]const u8, "slow_operation") else "operation_error",
@@ -994,20 +996,20 @@ pub const Span = struct {
             .thread_cpu_ns = cpu,
             // The public write can yield before the transaction ID and
             // inner commit span exist. Count each offer on its own worker.
-            .capture_yield_ns = if (self.op == .write) self.ioElapsed(.capture_yield_ns) else null,
-            .wal_lock_ns = self.ioElapsed(.wal_lock_ns),
-            .wal_append_ns = self.ioElapsed(.wal_append_ns),
-            .append_open_ns = self.ioElapsed(.append_open_ns),
-            .append_position_ns = self.ioElapsed(.append_position_ns),
-            .append_write_ns = self.ioElapsed(.append_write_ns),
-            .append_end_ns = self.ioElapsed(.append_end_ns),
-            .append_fsync_ns = self.ioElapsed(.append_fsync_ns),
-            .append_close_ns = self.ioElapsed(.append_close_ns),
-            .reader_route_ns = self.ioElapsed(.reader_route_ns),
-            .reader_prefix_ns = self.ioElapsed(.reader_prefix_ns),
-            .reader_validation_ns = self.ioElapsed(.reader_validation_ns),
-            .reader_release_ns = self.ioElapsed(.reader_release_ns),
-            .backend_lock_wait_ns = if (self.thread == std.Thread.getCurrentId()) lockWaitTotal() -% self.backend_start else null,
+            .capture_yield_ns = if (self.op == .write) self.ioElapsed(io, .capture_yield_ns) else null,
+            .wal_lock_ns = self.ioElapsed(io, .wal_lock_ns),
+            .wal_append_ns = self.ioElapsed(io, .wal_append_ns),
+            .append_open_ns = self.ioElapsed(io, .append_open_ns),
+            .append_position_ns = self.ioElapsed(io, .append_position_ns),
+            .append_write_ns = self.ioElapsed(io, .append_write_ns),
+            .append_end_ns = self.ioElapsed(io, .append_end_ns),
+            .append_fsync_ns = self.ioElapsed(io, .append_fsync_ns),
+            .append_close_ns = self.ioElapsed(io, .append_close_ns),
+            .reader_route_ns = self.ioElapsed(io, .reader_route_ns),
+            .reader_prefix_ns = self.ioElapsed(io, .reader_prefix_ns),
+            .reader_validation_ns = self.ioElapsed(io, .reader_validation_ns),
+            .reader_release_ns = self.ioElapsed(io, .reader_release_ns),
+            .backend_lock_wait_ns = if (same) lockWaitTotal() -% self.backend_start else null,
             .cause = if (self.failure) |err| @errorName(err) else null,
             .execution = execution,
             .admission = admission,
