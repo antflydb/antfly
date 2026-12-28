@@ -80,6 +80,8 @@ REMOTE_DOCUMENT_STATUS = {
     "get_missing": 404,
     "join_source": 200,
     "join_unfiltered": 200,
+    "ranked_reply": 200,
+    "ranked_reply_unfiltered": 200,
 }
 
 

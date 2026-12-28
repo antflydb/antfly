@@ -48,12 +48,12 @@ class _RemoteReads:
         self.pending = None
         self.traffic = {}
 
-    def observe(self, index, path, body):
+    def observe(self, index, path, body, *, reply_status=None):
         with self.lock:
             if self.pending is None:
                 return False
-            match, change, done = self.pending
-            if not match(path, body):
+            match, change, done, expected_reply = self.pending
+            if reply_status != expected_reply or not match(path, body):
                 return False
             self.pending = None
         try:
@@ -62,13 +62,13 @@ class _RemoteReads:
             done.set_exception(exc)
         else:
             done.set_result((index, path))
-        # Forward the original request, including its original filter.
+        # Forward the original request or the already completed owner page.
         return False
 
-    def observe_during(self, match, change, read):
+    def observe_during(self, match, change, read, *, reply_status=None):
         done = Future()
         with self.lock:
-            self.pending = (match, change, done)
+            self.pending = (match, change, done, reply_status)
         try:
             response = read()
         finally:
@@ -76,9 +76,13 @@ class _RemoteReads:
                 self.pending = None
         return response, done
 
-    def during(self, match, change, read, owner_status, owner_method):
+    def during(
+        self, match, change, read, owner_status, owner_method, *, at_reply=False
+    ):
         starts = {index: len(log) for index, log in self.traffic.items()}
-        response, done = self.observe_during(match, change, read)
+        response, done = self.observe_during(
+            match, change, read, reply_status=owner_status if at_reply else None
+        )
         assert done.done(), ("no intercepted owner read", response.status_code)
         index, path = done.result()
         # Prove an owner actually completed the lookup or page. A proxy
@@ -110,6 +114,9 @@ def remote_document_cluster(request, monkeypatch, tmp_path):
                 self.data_ports[index],
                 None,
                 deny=lambda path, body: reads.observe(index, path, body),
+                before_reply=lambda path, status, body: reads.observe(
+                    index, path, body, reply_status=status
+                ),
             )
             return [*super()._data_command(index), "--api-advertise-url", proxy]
 
@@ -208,11 +215,24 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
         },
     }
 
+    ranked_query = {
+        "full_text_search": {"field": "title", "match": "marker"},
+        "fields": ["tier", "title"],
+        "highlight": {"fields": ["title"]},
+        "aggregations": {"tiers": {"type": "terms", "field": "tier"}},
+        "profile": True,
+        "limit": 5,
+    }
+
     def check(surface, *, key=None, expected=200, filtered=True):
         # Short unfiltered keys still take the GET transport during upgrades.
         # A credential alone must fence both the body and the absence result.
         owner_method = "GET" if key is not None and not filtered else "POST"
         joining = surface in ("join_source", "join_unfiltered")
+        ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
+        sources = {"doc-a": visible}
+        if not filtered:
+            sources["doc-b"] = hidden
         start, end = ("none-", "none.") if surface == "empty" else ("doc-", "doc.")
         token = api.post(keys, {"name": f"remote-{surface}"})
 
@@ -226,6 +246,13 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
         def match(path, body):
             if not path.startswith(prefix):
                 return False
+            if ranked:
+                # Change the gateway revision only after a successful remote
+                # ranking includes exactly the originally authorized hits.
+                if not path.endswith("/query"):
+                    return False
+                page = json.loads(body)["responses"][0]
+                return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(sources)
             if joining:
                 return path.endswith("/query") and bool(body)
             if key is None:
@@ -254,9 +281,10 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 if as_owner
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
-            if joining:
+            if joining or ranked:
+                target, query = (orders, joined) if joining else (table, ranked_query)
                 return requests.post(
-                    f"{api.url}/tables/{orders}/query", json=joined, timeout=30, **creds
+                    f"{api.url}/tables/{target}/query", json=query, timeout=30, **creds
                 )
             if key is not None:
                 return requests.get(
@@ -276,7 +304,25 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
-            if joining:
+            if ranked:
+                result = response.json()["responses"][0]
+                hits = result["hits"]["hits"]
+                assert int(result["hits"]["total"]["value"]) == len(sources)
+                assert sorted(h["_id"] for h in hits) == sorted(sources)
+                for hit in hits:
+                    source = sources[hit["_id"]]
+                    assert hit["_source"] == source
+                    snippets = [
+                        part["text"].lower() for part in hit["_highlights"]["title"]
+                    ]
+                    assert any(
+                        source["tier"] in text and "marker" in text for text in snippets
+                    ), snippets
+                buckets = result["aggregations"]["tiers"]["buckets"]
+                assert sorted(
+                    (b["key"], int(b["doc_count"])) for b in buckets
+                ) == sorted((row["tier"], 1) for row in sources.values())
+            elif joining:
                 result = response.json()["responses"][0]
                 profile = result["profile"]["join"]
                 assert profile["strategy_used"] == "broadcast"
@@ -317,18 +363,26 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 '"_id"',
                 '"tier"',
                 '"rows_matched"',
+                '"_score"',
+                '"doc_count"',
+                "gold",
+                "silver",
             )
             _assert_query_withheld(response, private, statuses)
 
         allowed(fetch())
-        replaced = reads.during(match, replace_filter, fetch, expected, owner_method)
+        replaced = reads.during(
+            match, replace_filter, fetch, expected, owner_method, at_reply=ranked
+        )
         denied(replaced, (403,))
         allowed(fetch())
 
         def revoke_key():
             api.delete(f"{keys}/{token['key_id']}")
 
-        withdrawn = reads.during(match, revoke_key, fetch, expected, owner_method)
+        withdrawn = reads.during(
+            match, revoke_key, fetch, expected, owner_method, at_reply=ranked
+        )
         denied(withdrawn, (401, 403))
 
         # Authentication must stop the retry before any owner dispatch,
@@ -354,6 +408,7 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             f"{withdrawn.status_code}:{retry.status_code}",
         )
 
+    check("ranked_reply")
     check("present", key="doc-a")
     check("hidden", key="doc-b", expected=404)
     check("missing", key="doc-missing", expected=404)
@@ -361,6 +416,7 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
     check("empty")
     check("join_source")
     api.delete(policy)
+    check("ranked_reply_unfiltered", filtered=False)
     check("unfiltered", filtered=False)
     check("get_present", key="doc-a", filtered=False)
     check("get_missing", key="doc-missing", expected=404, filtered=False)
