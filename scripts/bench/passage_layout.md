@@ -974,16 +974,29 @@ retention on and compare `ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=0` and
 `1` with both values of `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES`. Keep
 explicit sync and collection enabled for the comparison.
 
-For the coverage marker comparison, use 133,120 rows and
-`ANTFLY_BENCH_CATCHUP_IO=1`. Hold directory retention on. Compare
-`ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS=0` with `1` in alternating order
-using the same binary and a fresh database each time. The Python case
+For the coverage marker comparison start with 133,120 rows, then repeat
+at 204,800 if the point control does not reproduce a slow marker probe.
+Keep a separate ordered reference for each size. Apply these overrides
+to the container settings above for the larger reproduction.
+
+```sh
+export ANTFLY_BENCH_MEMORY_ROWS=204800 ANTFLY_BENCH_CATCHUP_IO=1
+export ANTFLY_EXPERIMENT_CAPTURE_STAGES=1 ANTFLY_BENCH_HBC_WRITE_PROFILE=1
+export ANTFLY_EXPERIMENT_RETAIN_VECTOR_DIRECTORY=1 ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=1
+export ANTFLY_EXPERIMENT_LSM_MERGE_PACING=0 ANTFLY_EXPERIMENT_ORDINAL_SCOPE=0
+```
+
+Set `ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS` to `0` for point lookups
+and `1` for batches. Reverse the order for the second pair. Use the
+same binary and a fresh database each time. The Python case
 pairs are `keep_with_directory` and `keep_with_directory_batched`, and
 `keep_with_reserve` and `keep_with_reserve_batched`. The experimental
 path sorts at most 512 unique keys per probe and applies coverage
 transitions in their original order. Compare `bookkeeping.markers` CPU
-time, the full-index barrier, and the number of table flushes. Repeat
-without file tracing to test sensitivity to scheduling. The sampler
+time, the full-index barrier, and the number of table flushes. Run
+without file tracing first. Compare full `dense_vector.apply` CPU time
+even if the individual marker spans fall below the logging threshold.
+Table flush count alone does not identify a slow control. The sampler
 labels early catch-up intervals it could not cover as
 `capture_started_late`. Their cgroup counters remain in the fixture log.
 
