@@ -125,6 +125,7 @@ const ScalarInputs = struct {
         .{ "encrypt", .encrypt },
         .{ "encrypt_iv", .encrypt_iv },
         .{ "floor", .floor },
+        .{ "get_byte", .get_byte },
         .{ "greatest", .greatest },
         .{ "hmac", .hmac },
         .{ "initcap", .initcap },
@@ -147,6 +148,8 @@ const ScalarInputs = struct {
         .{ "nullif", .nullif },
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
+        .{ "pg_catalog\x00get_byte", .get_byte },
+        .{ "pg_catalog\x00set_byte", .set_byte },
         .{ "pg_catalog\x00sha224", .sha224 },
         .{ "pg_catalog\x00sha256", .sha256 },
         .{ "pg_catalog\x00sha384", .sha384 },
@@ -168,6 +171,7 @@ const ScalarInputs = struct {
         .{ "round", .round },
         .{ "rpad", .rpad },
         .{ "rtrim", .rtrim },
+        .{ "set_byte", .set_byte },
         .{ "sha224", .sha224 },
         .{ "sha256", .sha256 },
         .{ "sha384", .sha384 },
@@ -2354,6 +2358,30 @@ test "managed pgcrypto encryption binds every operand only in final projections"
             try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
         }
     }
+}
+
+test "managed pgcrypto byte access requires source, both offsets and replacement grants" {
+    const Scalar = local.sql_ast.Scalar;
+    const data: Scalar = .{ .column = "payload" };
+    const write_at: Scalar = .{ .column = "write_at" };
+    const replacement: Scalar = .{ .column = "replacement" };
+    const read_at: Scalar = .{ .column = "read_at" };
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{
+        .source = null,
+        .target = .{ .table = "records" },
+        .names = &.{ "payload", "write_at", "replacement", "read_at", "unrelated" },
+        .selected = &selected,
+    };
+    inline for (.{ "", "pg_catalog\x00" }) |prefix| {
+        selected = .empty;
+        const write: Scalar = .{ .call = .{ .name = prefix ++ "set_byte", .args = &.{ &data, &write_at, &replacement } } };
+        const read: Scalar = .{ .call = .{ .name = prefix ++ "get_byte", .args = &.{ &write, &read_at } } };
+        try ScalarInputs.visitProjection(inputs, &read);
+        try std.testing.expect(selected.count() == 4 and !selected.isSet(4));
+    }
+    const malformed: Scalar = .{ .call = .{ .name = "set_byte", .args = &.{ &data, &write_at } } };
+    try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }
 
 test "managed pgcrypto armor binds optional header arrays and skips unrelated columns" {

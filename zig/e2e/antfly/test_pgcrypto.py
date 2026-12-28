@@ -65,6 +65,25 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
                 == expected
             )
 
+    read_byte = "SELECT get_byte(%s::bytea, %s::int)"
+    write_byte = "SELECT set_byte(%s::bytea, %s::int, %s::int)"
+    for query, args in (
+        (read_byte, (raw, 1)),
+        (read_byte, (raw, None)),
+        (read_byte, (None, -1)),
+        (write_byte, (raw, 0, -3)),
+        (write_byte, (raw, 1, 256)),
+        (write_byte, (raw, 4, 1023)),
+        (write_byte, (raw, 222, None)),
+        (write_byte, (raw, None, 1)),
+        (write_byte, (None, -1, 0)),
+    ):
+        expected = reference.execute(query, args).fetchone()
+        for binary in (True, False):
+            cursor = antfly.execute(query, args, prepare=True, binary=binary)
+            assert cursor.description[0].type_code == (23 if query == read_byte else 17)
+            assert cursor.fetchone() == expected
+
     for value, fmt in (
         (" 0F\t12\r\nab ", "hex"),
         ("Y Q\t=\r=\n", "base64"),
@@ -85,6 +104,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
     for query in (
         "SELECT encode(digest(decode('00ff', 'hex'), 'sha256'), 'hex')",
         "SELECT encode(substr(decode('00ff80', 'hex'), 2), 'hex')",
+        "SELECT get_byte(digest('abc', 'sha256'), 0)",
+        "SELECT pg_catalog.get_byte(pg_catalog.set_byte('abc', 1::smallint, 200::smallint), '1')",
         "SELECT substring(convert_to('é', 'UTF8') FOR 1), substring('é' FOR 1)",
         (
             "SELECT encode(NULL::bytea, 'bad'), decode(NULL::text, 'bad'), "
@@ -95,6 +116,13 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
 
     for query, args, state in (
         (statement, (raw, 1, -1), "22011"),
+        (read_byte, (raw, -1), "2202E"),
+        (read_byte, (raw, len(raw)), "2202E"),
+        (write_byte, (b"", 0, 0), "2202E"),
+        (write_byte, (raw, len(raw), 0), "2202E"),
+        ("SELECT get_byte('abc'::text, 1)", (), "42883"),
+        ("SELECT get_byte('abc', 1::bigint)", (), "42883"),
+        ("SELECT set_byte('abc', 1, 0::bigint)", (), "42883"),
         (encode, (b"x", " hex"), "22023"),
         (decode, ("0 F", "hex"), "22023"),
         (decode, ("abc", "hex"), "22023"),
@@ -176,9 +204,32 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
         ).fetchone()[0]
         == plaintext
     )
-    assert antfly.execute(
-        "SELECT armor(NULL::bytea), dearmor(NULL::text), armor('x'::bytea,NULL::text[], ARRAY['x'])"
-    ).fetchone() == (None, None, None)
+    for conn in (reference, antfly):
+        assert conn.execute(
+            "SELECT armor(NULL::bytea), dearmor(NULL::text), "
+            "armor('x'::bytea,NULL::text[], ARRAY['x']), pgp_key_id(NULL::bytea)"
+        ).fetchone() == (None, None, None, None)
+        for query in (
+            "SELECT armor()",
+            "SELECT armor(NULL::bytea, NULL::text[])",
+            "SELECT armor(NULL::bytea, NULL::text[], NULL::text[], NULL::text[])",
+            "SELECT dearmor()",
+            "SELECT dearmor(NULL::text, NULL::text)",
+            "SELECT pgp_key_id()",
+            "SELECT pgp_key_id(NULL::bytea, NULL::bytea)",
+            "SELECT armor(10)",
+            "SELECT dearmor(NULL::bytea)",
+            "SELECT pgp_key_id(NULL::text)",
+            "SELECT pg_catalog.armor(NULL::bytea)",
+            "SELECT pg_catalog.dearmor(NULL::text)",
+            "SELECT pg_catalog.pgp_key_id(NULL::bytea)",
+        ):
+            with pytest.raises(psycopg.Error) as failure:
+                conn.execute(query)
+            assert failure.value.sqlstate == "42883", (
+                query,
+                failure.value.diag.message_primary,
+            )
 
     body = armored.splitlines()
     body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
@@ -811,6 +862,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             postgres() as reference,
             psycopg.connect(**connection) as antfly,
         ):
+            # The interoperability matrix runs more distinct prepared shapes
+            # than one pgwire session retains. Exercise statement eviction too.
+            antfly.prepared_max = 32
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)

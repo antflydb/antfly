@@ -889,6 +889,8 @@ pub const Function = enum {
     sha256,
     sha384,
     sha512,
+    get_byte,
+    set_byte,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
@@ -1477,6 +1479,13 @@ pub fn validateTypedInstructions(instructions: []const Instruction, root: u32, o
                         const element = array_type.element_type orelse return error.InvalidSqlProgram;
                         if (array_type.kind != .array or instruction.type.kind != arrayScalarType(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
                         for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
+                    },
+                    .get_byte, .set_byte => {
+                        try requireInstructionKind(instructions[op.args[0]].type, .bytea);
+                        for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
+                        if (op.function == .get_byte) {
+                            if (instruction.type.kind != .integer or instruction.type.element_type != .int32) return error.InvalidSqlProgram;
+                        } else if (instruction.type.kind != .bytea) return error.InvalidSqlProgram;
                     },
                     .array_position => if (op.args.len == 3) try requireInstructionKind(instructions[op.args[2]].type, .integer),
                     .@"$series_step" => {
@@ -3771,8 +3780,15 @@ pub fn statementConstant(node: *const ast.Scalar) bool {
     };
 }
 
+// A known extension function explicitly qualified into pg_catalog has
+// already failed lookup. Neither aggregate classification nor scalar binding
+// should submit that name to the user routine resolver.
+fn finalCatalogMiss(name: []const u8, err: anyerror) bool {
+    return err == error.SqlUndefinedFunction and std.mem.startsWith(u8, name, "pg_catalog\x00");
+}
+
 pub fn builtinFunction(name: []const u8) bool {
-    _ = functionId(name) catch return false;
+    _ = functionId(name) catch |err| return finalCatalogMiss(name, err);
     return true;
 }
 
@@ -3784,7 +3800,14 @@ fn functionId(name: []const u8) !Function {
     if (std.mem.eql(u8, name, "antfly\x00json_patch")) return .@"$document_patch";
     if (std.mem.startsWith(u8, name, "pg_catalog\x00")) {
         const builtin = try functionId(name[11..]);
-        if (pgpSignature(builtin) != null or rawCipher(builtin) or builtin == .crypt or builtin == .gen_salt or builtin == .digest or builtin == .hmac or builtin == .gen_random_bytes or builtin == .fips_mode or std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
+        // pgcrypto lives outside pg_catalog. A qualified call must not
+        // silently resolve to one of its unqualified extension functions.
+        if (pgpSignature(builtin) != null or rawCipher(builtin)) return error.SqlUndefinedFunction;
+        switch (builtin) {
+            .armor, .dearmor, .pgp_key_id, .crypt, .gen_salt, .digest, .hmac, .gen_random_bytes, .fips_mode => return error.SqlUndefinedFunction,
+            else => {},
+        }
+        if (std.mem.startsWith(u8, @tagName(builtin), "$") or std.mem.startsWith(u8, @tagName(builtin), "ai_")) return error.UnsupportedSqlShape;
         return builtin;
     }
     if (std.mem.eql(u8, name, "$regex_operator")) return .regexp_like;
@@ -4244,20 +4267,18 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         if (count != 2 and count != 3) return error.SqlUndefinedFunction;
         return;
     }
-    if (function == .gen_salt) {
-        if (count != 1 and count != 2) return error.SqlUndefinedFunction;
-        return;
-    }
-    const crypto_arity: ?usize = switch (function) {
-        .digest, .crypt => 2,
-        .hmac, .encrypt, .decrypt => 3,
-        .encrypt_iv, .decrypt_iv => 4,
-        .gen_random_bytes, .sha224, .sha256, .sha384, .sha512 => 1,
-        .fips_mode => 0,
+    const valid_signature: ?bool = switch (function) {
+        .armor => count == 1 or count == 3,
+        .gen_salt => count == 1 or count == 2,
+        .digest, .crypt, .get_byte => count == 2,
+        .hmac, .encrypt, .decrypt, .set_byte => count == 3,
+        .encrypt_iv, .decrypt_iv => count == 4,
+        .dearmor, .pgp_key_id, .gen_random_bytes, .sha224, .sha256, .sha384, .sha512 => count == 1,
+        .fips_mode => count == 0,
         else => null,
     };
-    if (crypto_arity) |arity| {
-        if (count != arity) return error.SqlUndefinedFunction;
+    if (valid_signature) |matches| {
+        if (!matches) return error.SqlUndefinedFunction;
         return;
     }
     const valid = switch (function) {
@@ -4268,8 +4289,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
-        .armor => count == 1 or count == 3,
-        .dearmor, .pgp_key_id => count == 1,
+        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte => unreachable,
         .convert_from, .convert_to, .encode, .decode => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4661,7 +4681,7 @@ const Binder = struct {
                     break :blk .{ .kind = .boolean, .element_type = .boolean, .nullable = user.nullable or role.nullable };
                 }
                 const function = functionId(call.name) catch |err| {
-                    if (err == error.SqlUndefinedFunction and self.limits.routines == null and (self.limits.invocation == null or self.limits.invocation.?.routine_resolver == null)) return err;
+                    if (!self.canResolveCallable(call.name, err)) return err;
                     break :blk (try self.resolveCallable(call.name, call.args, call.operator, depth + 1)).output;
                 };
                 try validateFunctionArity(function, call.args.len);
@@ -4737,9 +4757,11 @@ const Binder = struct {
                     if (function == .crypt or function == .gen_salt) break :blk .{ .kind = .string, .element_type = .text, .nullable = input.nullable };
                     break :blk .{ .kind = .bytea, .nullable = input.nullable };
                 }
-                if (function == .substring) {
+                if (function == .substring or function == .get_byte or function == .set_byte) {
                     const source = try self.infer(call.args[0], depth + 1);
-                    if (source.kind == .bytea) {
+                    if (function != .substring or source.kind == .bytea) {
+                        const unknown_source = call.args[0].* == .literal and call.args[0].literal == .string;
+                        if (source.kind != null and source.kind != .bytea and !unknown_source) return error.SqlUndefinedFunction;
                         var nullable = source.nullable;
                         for (call.args[1..]) |arg| {
                             const bound = try self.infer(arg, depth + 1);
@@ -4748,6 +4770,7 @@ const Binder = struct {
                                 (bound.element_type != null and bound.element_type != .int16 and bound.element_type != .int32))) return error.SqlUndefinedFunction;
                             nullable = nullable or bound.nullable;
                         }
+                        if (function == .get_byte) break :blk .{ .kind = .integer, .element_type = .int32, .nullable = nullable };
                         break :blk .{ .kind = .bytea, .nullable = nullable };
                     }
                 }
@@ -5275,6 +5298,12 @@ const Binder = struct {
         return self.compileArrayContext(expression, expected, null, depth);
     }
 
+    fn canResolveCallable(self: *const Binder, name: []const u8, err: anyerror) bool {
+        if (finalCatalogMiss(name, err)) return false;
+        return err != error.SqlUndefinedFunction or self.limits.routines != null or
+            (self.limits.invocation != null and self.limits.invocation.?.routine_resolver != null);
+    }
+
     fn resolveCallable(self: *Binder, name: []const u8, args: []const *const ast.Scalar, operator: bool, depth: usize) !*const @import("routine_bindings.zig").Resolved {
         const routines = @import("routine_bindings.zig");
         const resolver = self.limits.routines orelse (if (self.limits.invocation) |invocation| invocation.routine_resolver else null) orelse return error.UnsupportedSqlShape;
@@ -5438,7 +5467,7 @@ const Binder = struct {
                 break :blk .{ .binary = .{ .op = .@"and", .left = try self.compile(is_user, .boolean, depth + 1), .right = try self.compile(is_role, .boolean, depth + 1) } };
             }
             const function = functionId(call.name) catch |err| {
-                if (err == error.SqlUndefinedFunction and self.limits.routines == null and (self.limits.invocation == null or self.limits.invocation.?.routine_resolver == null)) return err;
+                if (!self.canResolveCallable(call.name, err)) return err;
                 const routine = try self.resolveCallable(call.name, call.args, call.operator, depth + 1);
                 self.uses_nested_effects = self.uses_nested_effects or routine.program.externalEffects();
                 self.uses_nested_ordered_effects = self.uses_nested_ordered_effects or routine.program.orderedEffects();
@@ -5648,6 +5677,7 @@ const Binder = struct {
                     .term_coverage => .string,
                     .initcap, .md5, .soundex, .difference => .string,
                     .substring => if (i == 0) kind.kind else .integer,
+                    .get_byte, .set_byte => if (i == 0) .bytea else .integer,
                     .repeat, .left, .right => if (i == 0) .string else .integer,
                     .split_part => if (i == 2) .integer else .string,
                     .overlay => if (i < 2) .string else .integer,
@@ -5725,7 +5755,7 @@ const Binder = struct {
                     } else out.* = try self.compileArrayContext(arg, .array, .text, depth + 1);
                     continue;
                 }
-                if (function == .substring and kind.kind == .bytea and i != 0) {
+                if (i != 0 and (function == .get_byte or function == .set_byte or (function == .substring and kind.kind == .bytea))) {
                     if (arg.* == .literal and arg.literal == .string) {
                         const coercion = try self.alloc.create(ast.Scalar);
                         coercion.* = .{ .cast = .{ .operand = arg, .type = .integer, .element_type = .int32 } };
@@ -6917,6 +6947,28 @@ const Evaluator = struct {
                     const owned = try self.alloc.create(exact.Value);
                     owned.* = value.value;
                     break :blk Datum.typedNumeric(owned);
+                }
+                if (call.function == .get_byte or call.function == .set_byte) {
+                    const input = try self.runDatum(call.args[0], depth + 1);
+                    const offset = try self.runDatum(call.args[1], depth + 1);
+                    const replacement = if (call.args.len == 3) try self.runDatum(call.args[2], depth + 1) else null;
+                    if (input.sql_null or offset.sql_null or (replacement != null and replacement.?.sql_null)) break :blk .{};
+                    if (offset.value != .integer or (replacement != null and replacement.?.value != .integer)) return error.SqlTypeMismatch;
+                    const bytes = input.bytes() orelse return error.SqlTypeMismatch;
+                    const position = std.math.cast(usize, offset.value.integer) orelse return error.SqlArraySubscriptError;
+                    if (position >= bytes.len) return error.SqlArraySubscriptError;
+                    const value = replacement orelse break :blk Datum.json(.{ .integer = bytes[position] });
+
+                    // Parameters, columns and bytea slices can alias the same
+                    // storage. PostgreSQL replaces only the low eight bits.
+                    try self.charge(@sizeOf(Bytea.Value) + bytes.len);
+                    try self.workOwner().charge(bytes.len);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    errdefer self.alloc.destroy(owned);
+                    const updated = try self.alloc.dupe(u8, bytes);
+                    updated[position] = @intCast(value.value.integer & 0xff);
+                    owned.* = .{ .bytes = updated };
+                    break :blk Datum.typedBytes(owned);
                 }
                 if (call.function == .substring and instruction.type.kind == .bytea) {
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -12356,6 +12408,57 @@ test "pgcrypto digest and core SHA-2 share bounded bytea results" {
     }
 }
 
+test "pgcrypto armor and key ID signatures resolve before strict NULL evaluation" {
+    const a = std.testing.allocator;
+    const compiler = @import("compiler.zig");
+    const routines = @import("routine_bindings.zig");
+    const Owner = struct {
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8, _: []const routines.Argument) anyerror!*const routines.Resolved {
+            return error.UnexpectedRoutineLookup;
+        }
+    };
+    var owner: u8 = 0;
+    try std.testing.expect(builtinFunction("pg_catalog\x00armor"));
+    try std.testing.expect(!builtinFunction("public\x00custom_armor"));
+    for ([_][]const u8{
+        "armor()",
+        "armor(NULL::bytea, NULL::text[])",
+        "armor(NULL::bytea, NULL::text[], NULL::text[], NULL::text[])",
+        "dearmor()",
+        "dearmor(NULL::text, NULL::text)",
+        "pgp_key_id()",
+        "pgp_key_id(NULL::bytea, NULL::bytea)",
+        "armor(10)",
+        "dearmor(NULL::bytea)",
+        "pgp_key_id(NULL::text)",
+        "pg_catalog.armor(NULL::bytea)",
+        "pg_catalog.dearmor(NULL::text)",
+        "pg_catalog.pgp_key_id(NULL::bytea)",
+    }) |query| {
+        var parsed = try compiler.compileScalar(a, query, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bind(a, parsed.expression, &.{}, &.{}, .{}));
+        try std.testing.expectError(error.SqlUndefinedFunction, bind(a, parsed.expression, &.{}, &.{}, .{
+            .routines = .{ .ptr = &owner, .resolve = Owner.resolve },
+        }));
+    }
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "armor(NULL::bytea)",
+        "armor('x'::bytea, NULL::text[], ARRAY['value'])",
+        "dearmor(NULL::text)",
+        "pgp_key_id(NULL::bytea)",
+    }) |query| {
+        var parsed = try compiler.compileScalar(a, query, .{});
+        defer parsed.deinit();
+        var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+}
+
 test "pgcrypto fips_mode reports the native SQL provider as a volatile boolean" {
     const a = std.testing.allocator;
     var compiled = try @import("compiler.zig").compileScalar(a, "fips_mode()", .{});
@@ -12370,7 +12473,7 @@ test "pgcrypto fips_mode reports the native SQL provider as a volatile boolean" 
     const result = try program.evaluate(a, &.{}, &.{}, .{});
     try std.testing.expect(!result.sql_null and !result.value.bool);
     try std.testing.expectError(error.SqlUndefinedFunction, validateFunctionArity(.fips_mode, 1));
-    try std.testing.expectError(error.UnsupportedSqlShape, functionId("pg_catalog\x00fips_mode"));
+    try std.testing.expectError(error.SqlUndefinedFunction, functionId("pg_catalog\x00fips_mode"));
 }
 
 test "pgcrypto bcrypt SQL observes strict NULLs, volatility and entropy" {
@@ -12500,6 +12603,73 @@ test "SQL binary comparison charges cumulative input and expression steps separa
     try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
     vm.limits.input_bytes = 128;
     try std.testing.expectError(error.SqlProgramLimitExceeded, vm.compareValues(key, key));
+}
+
+test "pgcrypto get_byte and set_byte use zero-based raw octets and preserve bound inputs" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const compiler = @import("compiler.zig");
+    for ([_]struct { sql: []const u8, expected: ?i64 }{
+        .{ .sql = "get_byte(decode('00ff11','hex'), 1)", .expected = 255 },
+        .{ .sql = "get_byte(digest('abc','sha256'), 0)", .expected = 186 },
+        .{ .sql = "pg_catalog.get_byte(pg_catalog.set_byte('abc', 1::smallint, 200::smallint), '1')", .expected = 200 },
+        .{ .sql = "get_byte(set_byte('abc', 2, 256), 2)", .expected = 0 },
+        .{ .sql = "get_byte(NULL::bytea, -1)", .expected = null },
+        .{ .sql = "get_byte('a', NULL::int)", .expected = null },
+        .{ .sql = "get_byte(set_byte('a', 222, NULL::int), 0)", .expected = null },
+    }) |case| {
+        var parsed = try compiler.compileScalar(a, case.sql, .{});
+        defer parsed.deinit();
+        var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expect(bound.output_type.kind == .integer and bound.output_type.element_type == .int32);
+        const result = try bound.evaluate(arena.allocator(), &.{}, &.{}, .{});
+        if (case.expected) |expected|
+            try std.testing.expectEqual(expected, result.value.integer)
+        else
+            try std.testing.expect(result.sql_null);
+    }
+
+    var parsed = try compiler.compileScalar(a, "set_byte($1, $2, $3)", .{});
+    defer parsed.deinit();
+    var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+    defer bound.deinit();
+    try std.testing.expect(bound.output_type.kind == .bytea);
+    try std.testing.expect(bound.parameter_descriptors[0].kind == .bytea);
+    for (bound.parameter_descriptors[1..]) |descriptor| try std.testing.expect(descriptor.element_type == .int32);
+    var frame = try @import("parameter_frame.zig").Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x00ff11" }, .{ .text = "1" }, .{ .text = "-3" } }, .{});
+    defer frame.deinit();
+    const ready = try bound.bindParameters(&frame);
+    const updated = try ready.evaluate(arena.allocator(), &.{}, .{});
+    try std.testing.expectEqualSlices(u8, "\x00\xfd\x11", updated.bytes().?);
+    try std.testing.expectEqualSlices(u8, "\x00\xff\x11", frame.values[0].bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(arena.allocator(), &.{}, .{ .output_bytes = @sizeOf(Bytea.Value) + 2 }));
+}
+
+test "pgcrypto byte offsets check typed signatures and reject invalid subscripts" {
+    const a = std.testing.allocator;
+    const compiler = @import("compiler.zig");
+    for ([_][]const u8{
+        "get_byte('abc')",
+        "get_byte('abc'::text, 1)",
+        "get_byte('abc', 1::bigint)",
+        "set_byte('abc', 1)",
+        "set_byte('abc', 1, 0::bigint)",
+    }) |query| {
+        var parsed = try compiler.compileScalar(a, query, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, parsed.expression, &.{}, &.{}, .{}));
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{ "get_byte('abc', -1)", "get_byte('abc', 3)", "set_byte('', 0, 0)", "set_byte('abc', 3, 0)" }) |query| {
+        var parsed = try compiler.compileScalar(a, query, .{});
+        defer parsed.deinit();
+        var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+        defer bound.deinit();
+        try std.testing.expectError(error.SqlArraySubscriptError, bound.evaluate(arena.allocator(), &.{}, &.{}, .{}));
+    }
 }
 
 test "pgcrypto bytea substring slices raw octets and preserves strict SQL semantics" {
