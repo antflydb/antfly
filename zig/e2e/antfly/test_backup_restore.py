@@ -113,7 +113,12 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.generations import current_generations, recovery_generation
     from recovery.key_dependency import restore_decoder_owner
-    from recovery.replica_directories import DATA_JOBS, job_directory
+    from recovery.replica_directories import (
+        CATALOG_JOBS,
+        DATA_JOBS,
+        add_catalog_jobs,
+        job_directory,
+    )
     from recovery.retained_inventory import (
         restore_primary_envelopes,
         directory_envelope_members,
@@ -14135,8 +14140,129 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     )
 
 
+def _catalog_job_request(endpoint, path, *, body=None):
+    # Job IDs belong to the accepting process. A proxy or redirect could
+    # silently turn a cold read into a read from a surviving voter.
+    with requests.Session() as client:
+        client.trust_env = False
+        return client.request(
+            "GET" if body is None else "POST",
+            endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog" + path,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            json=body,
+            allow_redirects=False,
+            timeout=10,
+        )
+
+
+def _queue_catalog_jobs(endpoint, root, marker, *, repair_first):
+    def ready():
+        response = _catalog_job_request(endpoint, "")
+        if response.status_code in (404, 502, 503, 504):
+            return False
+        assert response.status_code == 200, response.status_code
+        return True
+
+    assert wait_until(ready, timeout_s=30)
+    journal = root / CATALOG_JOBS
+    assert not journal.exists()
+    routes = [
+        ("/repair/jobs", "cursor"),
+        ("/artifacts/summary/reprocess-jobs", "from_key"),
+    ]
+    jobs = {}
+    # Exercise either store opening the shared journal first. Never retry
+    # a POST that could already have allocated a durable job ID.
+    for path, field in routes if repair_first else reversed(routes):
+        value = f"{marker}-{field}"
+        response = _catalog_job_request(
+            endpoint, path, body={"advance": False, field: value}
+        )
+        assert response.status_code == 202, response.status_code
+        job = response.json()
+        assert job["phase"] == "queued" and job[field] == value
+        assert "owner_table_id" not in job and 2**51 <= job["job_id"] < 2**53
+        assert (journal / "directory.key").is_file()
+        jobs[f"{path}/{job['job_id']}"] = job
+    return jobs
+
+
+def _check_catalog_jobs(endpoint, issued, foreign):
+    assert len(issued) == len(foreign) == 2 and issued.keys().isdisjoint(foreign)
+
+    def read(path, job, local):
+        try:
+            response = _catalog_job_request(endpoint, path)
+        except (requests.ConnectionError, requests.Timeout):
+            return False
+        if response.status_code in (502, 503, 504):
+            return False
+        if local:
+            assert response.status_code == 200, response.status_code
+            assert response.json() == job
+        else:
+            assert response.status_code == 404, response.status_code
+            assert str(job["job_id"]) not in response.text
+            assert (job.get("from_key") or job["cursor"]) not in response.text
+            assert (
+                '"job_id"' not in response.text
+                and '"owner_table_id"' not in response.text
+            )
+        return True
+
+    for local, jobs in ((True, issued), (False, foreign)):
+        for path, job in jobs.items():
+            assert wait_until(partial(read, path, job, local), timeout_s=30)
+
+
+@pytest.mark.parametrize("change", ["redirect", "cursor", "foreign", "leak", "marker"])
+def test_cold_catalog_jobs_require_exact_issuer_state(monkeypatch, change):
+    from types import SimpleNamespace
+
+    endpoint = "http://metadata-voter-2"
+    base = endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog"
+    issued = {
+        "/repair/jobs/21": {"job_id": 21, "cursor": "repair"},
+        "/artifacts/summary/reprocess-jobs/22": {"job_id": 22, "from_key": "summary"},
+    }
+    foreign = {
+        "/repair/jobs/31": {"job_id": 31, "cursor": "private"},
+        "/artifacts/summary/reprocess-jobs/32": {"job_id": 32, "from_key": "private"},
+    }
+    seen = []
+
+    def request(session, method, url, *, auth, json, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects and timeout > 0
+        assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert method == "GET" and json is None and url.startswith(base)
+        path = url.removeprefix(base)
+        seen.append(path)
+        job = issued.get(path)
+        status, text = (200, "") if job else (404, "not found")
+        if invalid:
+            if change == "redirect":
+                status = 307
+            elif change == "cursor" and job and "cursor" in job:
+                job = job | {"cursor": "stale"}
+            elif change == "foreign" and path in foreign:
+                status, job = 200, foreign[path]
+            elif change == "leak" and path in foreign:
+                text = str(foreign[path]["job_id"])
+            elif change == "marker" and path in foreign:
+                text = "private"
+        return SimpleNamespace(status_code=status, text=text, json=lambda: job)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    invalid = False
+    _check_catalog_jobs(endpoint, issued, foreign)
+    assert seen == [*issued, *foreign]
+    invalid = True
+    with pytest.raises(AssertionError):
+        _check_catalog_jobs(endpoint, issued, foreign)
+
+
 def _rolling_catalog_rotation(monkeypatch, request, backend):
-    """Keep a writable majority while replacing catalog and account keys."""
+    """Keep a writable majority while replacing catalog, issuer and account keys."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
@@ -14233,6 +14359,24 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 if raft_catalog_caught_up(statuses, [1, 2, 3], incarnation, cut):
                     return statuses
 
+            endpoints = cluster.metadata_admin_urls
+            job_marker = secrets.token_hex(32)
+            markers = [
+                *embedded_markers(marker.encode()),
+                *embedded_markers(job_marker.encode()),
+            ]
+            jobs = {
+                index: _queue_catalog_jobs(
+                    endpoint,
+                    cluster.root / f"metadata-{index + 1}-replicas",
+                    f"{job_marker}-{index + 1}",
+                    repair_first=index % 2 == 0,
+                )
+                for index, endpoint in enumerate(endpoints)
+            }
+            for index, endpoint in enumerate(endpoints):
+                _check_catalog_jobs(endpoint, jobs[index], jobs[(index + 1) % 3])
+
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
             prior_after = None
@@ -14240,6 +14384,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
             accounts = {}
+            envelopes = {}
             steps = []
             for amount, index in enumerate(order, 1):
                 if raft:
@@ -14266,7 +14411,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 proc = cluster.metadata_procs[index]
                 proc.kill()
                 proc.wait(timeout=10)
-                _assert_markers_absent(root, [marker.encode()])
+                _assert_markers_absent(root, markers)
                 command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
                 auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
                 assert plan["auth"] == auth.document()
@@ -14278,6 +14423,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         for t in catalog_targets(node, incarnation.encode().hex())
                     }
                 )
+                add_catalog_jobs(stores)
                 stores["auth"] = auth.target()
                 assert plan["stores"].keys() == stores.keys()
                 records = _catalog_account_counts(
@@ -14330,6 +14476,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     cut = during[0]["index"]
                     assert cut > before[0]["index"]
                 assert cut and cut > previous
+                projection = step("--advance")
+                assert projection["pending"] == [CATALOG_JOBS, "auth"]
+                for label in projection["pending"]:
+                    assert projection["stores"][label] == plan["stores"][label]
+                assert step() == projection
                 catalog_only = step("--advance")
                 assert catalog_only["pending"] == ["auth"]
                 assert catalog_only["stores"]["auth"] == plan["stores"]["auth"]
@@ -14348,6 +14499,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     assert row == completed["stores"][label]
                     assert row["store_id"] == plan["stores"][label]["store_id"]
                     identities.add(row["store_id"])
+                    envelopes[path / "directory.key"] = (
+                        target.owner,
+                        role + "-next",
+                        row["sha256"],
+                    )
                     _verify_directory_key(
                         binary,
                         path,
@@ -14391,12 +14547,17 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         node,
                         prior_prefix,
                     )
+                _check_catalog_jobs(
+                    endpoints[index], jobs[index], jobs[(index + 1) % 3]
+                )
                 steps.append([node, cut])
-            assert len(identities) == 9
+            assert len(identities) == len(envelopes) == 12
             auth_ring.rename(work / "withdrawn-AUTH.json")
+            rings["METADATA"].rename(work / "withdrawn-METADATA.json")
+            survivors = (order[0], order[2])
             cluster.restart_cold_majority(
                 metadata=True,
-                voters=(order[0], order[2]),
+                voters=survivors,
                 inspect_stopped=partial(
                     _audit_rolling_catalog,
                     binary,
@@ -14405,12 +14566,16 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     incarnation,
                     accounts,
                     next_rings,
+                    envelopes,
+                    markers,
                 ),
             )
             with cluster.connect_after_recovery() as db:
                 assert wait_until(
                     partial(_frozen_read, db, query, [(3, marker)]), timeout_s=45
                 )
+            for index, peer in (survivors, survivors[::-1]):
+                _check_catalog_jobs(endpoints[index], jobs[index], jobs[peer])
         finally:
             cluster.stop()
     request.node.user_properties.append(
@@ -14465,8 +14630,10 @@ def test_rolling_catalog_account_audit_rejects_invalid_recovery(monkeypatch, cha
         _catalog_account_counts("antfly", auth, "AUTH-next", receipt)
 
 
-def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_rings):
-    """Verify every stopped account store and its catalog using successor keys only."""
+def _audit_rolling_catalog(
+    binary, backend, work, incarnation, accounts, next_rings, envelopes, markers
+):
+    """Match every stopped store to its approved successor receipt after restart."""
     scripts = REPO_ROOT.parent / "scripts"
     collect = [
         sys.executable,
@@ -14478,8 +14645,8 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     if backend == "quepaxa":
         collect.extend(["--incarnation", incarnation])
     roots = []
-    expected = {}
     for node, (root, auth, receipt, records) in accounts.items():
+        _assert_markers_absent(root, markers)
         roots.extend([root, auth.root])
         collect.extend(["--voter", str(node), root])
         if backend == "quepaxa":
@@ -14489,15 +14656,15 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
             _catalog_account_counts(binary, auth, next_rings["AUTH"], receipt)
             == records
         )
-        expected[auth.root / "directory.key"] = (auth.owner, receipt["sha256"])
     inventory = work / "rolling-inventory.json"
     inventory.write_bytes(subprocess.check_output(collect, timeout=30))
     copies = json.loads(inventory.read_bytes())["copies"]
+    directories = [row for row in copies if row["format"] == "directory_key"]
+    assert len(directories) == len(envelopes)
     assert {
-        Path(row["path"]): (row["owner"], row["sha256"])
-        for row in copies
-        if row["format"] == "directory_key" and row["recovery_profile"] == "AUTH-next"
-    } == expected
+        Path(row["path"]): (row["owner"], row["recovery_profile"], row["sha256"])
+        for row in directories
+    } == envelopes
     profiles = work / "rolling-profiles.json"
     profiles.write_text(
         json.dumps(
@@ -14528,7 +14695,7 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     assert report["status"] == "verified_clear"
     assert sorted(
         item["envelope_count"] for item in report["directory_envelope_coverage"]
-    ) == [1, 1, 1, 2, 2, 2]
+    ) == [1, 1, 1, 3, 3, 3]
 
 
 def _metadata_rotation_plan(
