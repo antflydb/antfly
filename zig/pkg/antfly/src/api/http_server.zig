@@ -19738,8 +19738,14 @@ pub const ApiHttpServer = struct {
             try request.ensureActive();
             const caller = self.identity orelse return;
             if (!caller.oauthCurrent()) return error.Forbidden;
-            const manager = caller.live_user_manager orelse return;
-            try manager.confirmReadRevision(self.revision, caller.username, caller.user_instance_id, caller.credential_principal);
+            if (caller.live_user_manager) |manager|
+                try manager.confirmReadRevision(self.revision, caller.username, caller.user_instance_id, caller.credential_principal);
+            // Policy lookup and local credential validation can both block.
+            // Never run a request checkpoint with the user manager locked.
+            try request.ensureActive();
+            if (caller.live_user_manager) |manager| {
+                if (manager.authorization_revision.load(.acquire) != self.revision) return error.Forbidden;
+            }
         }
     };
 
@@ -56470,6 +56476,28 @@ test "public table query rejects revocation at owned, joined, typed and wire res
         defer alloc.free(authorization);
         var admitted = try server.authenticateRequest(.{ .authorization = authorization });
         defer admitted.deinit(alloc);
+        if (mode == .owned) {
+            const Checkpoint = struct {
+                calls: usize = 0,
+
+                fn check(ptr: *const anyopaque) !void {
+                    const probe: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    probe.calls += 1;
+                    if (probe.calls == 2) return error.DeadlineExceeded;
+                }
+            };
+            for ([_]bool{ true, false }) |managed| {
+                var identity = admitted;
+                if (!managed) identity.live_user_manager = null;
+                var release = try ApiHttpServer.ReadRelease.init(identity);
+                defer release.deinit();
+                var checkpoint: Checkpoint = .{};
+                try std.testing.expectError(error.DeadlineExceeded, release.confirm(.{
+                    .cancellation = .{ .ptr = &checkpoint, .check_fn = Checkpoint.check },
+                }));
+                try std.testing.expectEqual(2, checkpoint.calls);
+            }
+        }
         const body: []const u8 = if (mode == .joined)
             \\{"full_text_search":{"match_all":{}},"join":{"right_table":"other","on":{"left_field":"customer_id","right_field":"_id"}}}
         else
