@@ -56,10 +56,13 @@ fn hintMiss(err: anyerror, cancellation: Cancellation) !bool {
 /// Register discovery before publishing a capability. Even a failed physical
 /// capture must leave its descriptor discoverable after restart or table drop.
 pub fn saveWithCover(a: A, store: *Store, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: anytype, cancellation: Cancellation) ![]const u8 {
+    return saveSelectedWithCover(a, store, io, table, now, retention_ms, cover, .all, cancellation);
+}
+pub fn saveSelectedWithCover(a: A, store: *Store, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: anytype, selection: @import("native_retained_cut.zig").Selection, cancellation: Cancellation) ![]const u8 {
     for (cover) |range| try registerOwner(a, store, range.namespace, cancellation);
     var artifact_store = store.artifactStore();
     const retained = @import("native_retained_cut.zig");
-    return retained.saveWithCover(a, &artifact_store, try retained.storeIdentity(a, store.locator), io, table, now, retention_ms, cover, cancellation);
+    return retained.saveSelectedWithCover(a, &artifact_store, try retained.storeIdentity(a, store.locator), io, table, now, retention_ms, cover, selection, cancellation);
 }
 fn registerOwner(a: A, store: *Store, namespace: Namespace, cancellation: Cancellation) !void {
     try cancellation.check();
