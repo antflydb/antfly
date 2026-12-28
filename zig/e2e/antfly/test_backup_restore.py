@@ -102,6 +102,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
+    from recovery import envelope_rotation
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.key_dependency import restore_decoder_owner
@@ -6195,7 +6196,14 @@ def _assert_table_workspace(cluster):
         assert cluster.root.parent == workspace
         assert cluster.process_env["TMPDIR"] == str(workspace)
         _assert_workspace_paths(
-            workspace, *_owner_paths(cluster), *cluster.voter_primary_keyrings.values()
+            workspace,
+            *_owner_paths(cluster),
+            *cluster.voter_primary_keyrings.values(),
+            *(
+                path
+                for overrides in cluster.voter_consensus_keyrings.values()
+                for path in overrides.values()
+            ),
         )
     elif cluster.backend == "raft":
         # Host qualification always requires a mounted encrypted image.
@@ -6248,6 +6256,9 @@ def _assert_table_protection(
     assert nodes and set(nodes) <= set(cluster.data_node_ids)
     for node in nodes:
         node_ring = cluster.voter_primary_keyrings.get(node, ring)
+        overrides = cluster.voter_consensus_keyrings.get(node, {})
+        node_wal = overrides.get("ANTFLY_RAFT_WAL_KEYRING", wal_ring)
+        node_projection = overrides.get("ANTFLY_RAFT_DATA_KEYRING", projection_ring)
         home = cluster.data_volumes[node - 4]
         assert home == cluster.root or home.is_mount()
         replica = home / f"data-{node}-replicas"
@@ -6259,12 +6270,12 @@ def _assert_table_protection(
             _assert_markers_absent(path, markers)
         if wal_ring:
             for path, owner in _raft_wal_directories(replica, node, groups, identity):
-                verify_store(path, owner, wal_ring)
+                verify_store(path, owner, node_wal)
             # Include inactive groups, snapshots and staging files.
             _assert_markers_absent(replica, markers)
         if projection_ring:
             for path, owner in _data_apply_directories(replica, groups, identity):
-                verify_store(path, owner, projection_ring)
+                verify_store(path, owner, node_projection)
                 _assert_markers_absent(path, markers)
         for group in groups:
             primary = replica / f"group-{group}" / "table-db"
@@ -6305,10 +6316,6 @@ def _assert_quepaxa_table_protection(
     epoch=1,
 ):
     default_ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
-    projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
-    projection_key_id = json.loads(projection_keyring.read_text())["active"]
-    journal_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"])
-    journal_key_id = json.loads(journal_keyring.read_text())["active"]
     incarnation = cluster.catalog_incarnation.encode().hex()
     applications = {}
     # Keep the owner binding so a restart cannot silently swap two stores.
@@ -6328,6 +6335,11 @@ def _assert_quepaxa_table_protection(
     for node in nodes:
         keyring = cluster.voter_primary_keyrings.get(node, default_ring)
         key_id = json.loads(keyring.read_text())["active"]
+        env = cluster.process_env | cluster.voter_consensus_keyrings.get(node, {})
+        projection_keyring = Path(env["ANTFLY_QUEPAXA_DATA_KEYRING"])
+        projection_key_id = json.loads(projection_keyring.read_text())["active"]
+        journal_keyring = Path(env["ANTFLY_QUEPAXA_WAL_KEYRING"])
+        journal_key_id = json.loads(journal_keyring.read_text())["active"]
         volume = cluster.data_volumes[node - 4]
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
@@ -6425,7 +6437,6 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
-        from recovery.envelope_rotation import rewrap, verified_successor
         from recovery.evidence import data_root_id
         from recovery.replica_directories import raft_catalog_targets
         from recovery.quepaxa import catalog_targets
@@ -6508,26 +6519,11 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
     }
     roles = {ring: role for role, ring in original.items()}
     snapshots = set()
-    for path, owner, key, before in targets:
+    for entry in targets:
+        path, owner, key, _ = entry
         role = roles[Path(key)]
         successor = successors[role]
-        if backend == "raft" and role == "wal":
-            for snapshot in (path.parent.parent / "snapshots").rglob("*.snap"):
-                _raft_snapshot_command(binary, snapshot, owner, key, successor)
-                _raft_snapshot_command(binary, snapshot, owner, key, reject=True)
-                _raft_snapshot_command(binary, snapshot, owner, successor)
-                snapshots.add(snapshot)
-        rewrap(binary, path, owner, key, successor)
-        receipt = verified_successor(
-            binary,
-            path,
-            owner,
-            key,
-            successor,
-            {"id": "test"},
-            {"id": ids[role]},
-            before,
-        )
+        receipt = _rewrap_index_store(cluster, entry, successor, ids[role], snapshots)
         if path in auth_records:
             assert verify_auth(path, owner, successor, receipt) == auth_records[path]
         assert receipt["store_id"] == identities[owner]
@@ -6541,6 +6537,22 @@ def _rotate_stopped_replica_stores(cluster, inventory, observed, *, shards=1):
         successors["primary"],
         {successors[role]: ids[role] for role in counts},
         len(targets),
+    )
+
+
+def _rewrap_index_store(cluster, entry, successor, key_id, snapshots):
+    """Rotate a stopped index fixture store and any Raft WAL-owned snapshots."""
+    binary = cluster.cli_binary
+    path, owner, key, before = entry
+    if cluster.backend == "raft" and path.parts[-2:] == ("raft-log", "state-wal"):
+        for snapshot in (path.parent.parent / "snapshots").rglob("*.snap"):
+            _raft_snapshot_command(binary, snapshot, owner, key, successor)
+            _raft_snapshot_command(binary, snapshot, owner, key, reject=True)
+            _raft_snapshot_command(binary, snapshot, owner, successor)
+            snapshots.add(snapshot)
+    envelope_rotation.rewrap(binary, path, owner, key, successor)
+    return envelope_rotation.verified_successor(
+        binary, path, owner, key, successor, {"id": "test"}, {"id": key_id}, before
     )
 
 

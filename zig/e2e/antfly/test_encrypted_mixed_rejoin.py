@@ -115,6 +115,54 @@ def test_encrypted_mixed_index_rejoin(
     assert provider.stats() == cut
 
 
+def _rotate_rejoining_consensus(cluster, node, group, markers):
+    """Give the stopped voter independent WAL and apply keys before catch-up."""
+    assert cluster.data_procs[cluster.data_node_ids.index(node)].poll() is not None
+    root = cluster._data_volume(node) / f"data-{node}-replicas"
+    inventory = []
+    backups._assert_table_protection(
+        cluster, (group,), markers, selected_nodes=(node,), inventory=inventory
+    )
+    targets = [row for row in inventory if backups._is_replica_store(row[0])]
+    roles = ("wal", "data")
+    settings = {
+        role: f"ANTFLY_{cluster.backend.upper()}_{role.upper()}_KEYRING"
+        for role in roles
+    }
+    original = {role: cluster.root / f"{role}-keyring.json" for role in roles}
+    # One group WAL, one group projection and the shared apply root. Never
+    # apply a fixture rotation to an externally supplied profile.
+    assert Counter(Path(row[2]) for row in targets) == {
+        original["wal"]: 1,
+        original["data"]: 2,
+    }
+    assert all(row[3]["wrapping_key_id"] == "test" for row in targets)
+    assert {path / "directory.key" for path, *_ in inventory} == set(
+        root.rglob("directory.key")
+    )
+    ids = {role: f"rejoined-{role}" for role in roles}
+    successors = {
+        role: keyring(cluster.root / f"{ids[role]}.json", ids[role]) for role in roles
+    }
+    snapshots = set()
+    receipts = {}
+    by_ring = {ring: role for role, ring in original.items()}
+    for entry in targets:
+        role = by_ring[Path(entry[2])]
+        receipt = backups._rewrap_index_store(
+            cluster, entry, successors[role], ids[role], snapshots
+        )
+        receipts[entry[0] / "directory.key"] = receipt["sha256"]
+    if cluster.backend == "raft":
+        assert snapshots == set(root.rglob("*.snap"))
+    # Keep the catalog, transfer profile and surviving majority on their
+    # existing credentials. Publish the override only after both roles verify.
+    cluster.voter_consensus_keyrings.setdefault(node, {}).update(
+        {setting: str(successors[role]) for role, setting in settings.items()}
+    )
+    return receipts, {successors[role]: ids[role] for role in roles}
+
+
 def _recover_mixed_indexes(cluster, session, provider):
     table = "mixed_rejoin"
     indexes = {
@@ -233,6 +281,9 @@ def _recover_mixed_indexes(cluster, session, provider):
     ring = Path(
         cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
     )
+    consensus, consensus_ids = _rotate_rejoining_consensus(
+        cluster, node, group, markers
+    )
     successor = keyring(cluster.root / "rejoined.json", "rejoined")
     receipts, inspect = backups._rewrap_replacement_primary(
         cluster, group, node, ring, successor
@@ -263,6 +314,8 @@ def _recover_mixed_indexes(cluster, session, provider):
     assert provider.stats() == cut
 
     def audit_rotation():
+        for path, digest in consensus.items():
+            assert file_sha256(path).hex() == digest
         for name, receipt in receipts.items():
             assert (
                 file_sha256(replica / name / "directory.key").hex() == receipt["sha256"]
@@ -306,6 +359,7 @@ def _recover_mixed_indexes(cluster, session, provider):
             for role in ("PRIMARY", "WAL", "DATA")
         }
         raft_ids[successor] = "rejoined"
+        raft_ids.update(consensus_ids)
 
     recovery = _recover_placement_indexes(
         cluster,
@@ -718,6 +772,127 @@ def test_mixed_placement_audits_each_voter_and_keyring(tmp_path, monkeypatch, ba
         )
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_mixed_rejoin_mounts_verified_consensus_keys(
+    tmp_path, monkeypatch, backend, confirmed
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    settings = {
+        f"ANTFLY_{backend.upper()}_{role.upper()}_KEYRING": str(
+            keyring(tmp_path / f"{role}-keyring.json", "test")
+        )
+        for role in ("primary", "data", "wal", "data_snapshot")
+    }
+    cluster = SimpleNamespace(
+        root=tmp_path,
+        backend=backend,
+        catalog_incarnation="c" * 32,
+        process_env=settings.copy(),
+        cli_binary=tmp_path / "antfly",
+        data_volumes=[tmp_path] * 3,
+        data_node_ids=(4, 5, 6),
+        data_procs=[Mock(), Mock(), Mock(poll=Mock(return_value=-9))],
+        _data_volume=lambda node: tmp_path,
+        voter_primary_keyrings={},
+        voter_consensus_keyrings={},
+    )
+    expected = {}
+    for node in cluster.data_node_ids:
+        root = tmp_path / f"data-{node}-replicas"
+        group = root / "group-42"
+        group.mkdir(parents=True)
+        (root / "root_identity.checkpoint").write_bytes(
+            b"AFROOTI1" + bytes(4) + node.to_bytes(16, "little") + bytes(4)
+        )
+        (group / "table-directory-key.enrolled").touch()
+        wal = (
+            group
+            / f"node-{node}"
+            / ("wal" if backend == "quepaxa" else "raft-log/state-wal")
+        )
+        for directory, role in (
+            (wal, "wal"),
+            (root / "data-apply-store", "data"),
+            (root / "data-apply-groups/group-42", "data"),
+            (root / "api-transaction-sessions", "primary"),
+            (group / "table-db", "primary"),
+            (group / "table-db/change_journal", "primary"),
+        ):
+            directory.mkdir(parents=True)
+            (directory / "directory.key").touch()
+            rotated = node == 6 and role != "primary"
+            name = f"rejoined-{role}" if rotated else f"{role}-keyring"
+            expected[directory] = (
+                tmp_path / f"{name}.json",
+                name if rotated else "test",
+            )
+        (wal / "wal.protection").touch()
+    monkeypatch.setattr(backups, "_assert_table_workspace", Mock())
+    monkeypatch.setattr(backups, "_quepaxa_application", Mock(return_value=1))
+    monkeypatch.setattr(
+        backups,
+        "_verify_directory_key",
+        lambda binary, path, owner, keyring, expected_id: {
+            "store_id": owner,
+            "wrapping_key_id": expected_id,
+        },
+    )
+    rewrap = Mock()
+    monkeypatch.setattr(backups.envelope_rotation, "rewrap", rewrap)
+    snapshot = Mock()
+    monkeypatch.setattr(backups, "_raft_snapshot_command", snapshot)
+    if backend == "raft":
+        retained = (
+            tmp_path
+            / "data-6-replicas/group-42/node-6/snapshots/retained/committed.snap"
+        )
+        retained.parent.mkdir(parents=True)
+        retained.touch()
+    receipt = {"sha256": "f" * 64}
+    verified = Mock(
+        side_effect=[
+            receipt,
+            receipt,
+            receipt if confirmed else ValueError("unverified rotation"),
+        ]
+    )
+    monkeypatch.setattr(backups.envelope_rotation, "verified_successor", verified)
+    markers = [b"private-source-token"]
+    if not confirmed:
+        with pytest.raises(ValueError, match="unverified rotation"):
+            _rotate_rejoining_consensus(cluster, 6, 42, markers)
+        assert not cluster.voter_consensus_keyrings and cluster.process_env == settings
+        return
+    receipts, ids = _rotate_rejoining_consensus(cluster, 6, 42, markers)
+    assert cluster.process_env == settings and set(
+        cluster.voter_consensus_keyrings
+    ) == {6}
+    assert {call.args[1] / "directory.key" for call in rewrap.call_args_list} == set(
+        receipts
+    )
+    assert len(receipts) == 3 and set(ids.values()) == {"rejoined-data", "rejoined-wal"}
+    if backend == "raft":
+        assert snapshot.call_count == 3
+        assert {call.args[1] for call in snapshot.call_args_list} == {retained}
+    else:
+        snapshot.assert_not_called()
+    inventory = []
+    backups._assert_table_protection(
+        cluster,
+        (42,),
+        markers,
+        inventory=inventory,
+        raft_key_ids=ids | {Path(path): "test" for path in settings.values()},
+    )
+    assert {
+        path: (Path(ring), receipt["wrapping_key_id"])
+        for path, _, ring, receipt in inventory
+    } == expected
+
+
 def test_index_storage_only_is_scoped_to_the_fixture(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -751,6 +926,7 @@ def test_index_storage_only_is_scoped_to_the_fixture(tmp_path, monkeypatch):
             data_volumes=[root],
             process_env=env,
             voter_primary_keyrings={},
+            voter_consensus_keyrings={},
             stop=Mock(),
         )
 
@@ -761,6 +937,10 @@ def test_index_storage_only_is_scoped_to_the_fixture(tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             backups._assert_table_workspace(cluster)
         cluster.voter_primary_keyrings.clear()
+        cluster.voter_consensus_keyrings[6] = {"ANTFLY_RAFT_WAL_KEYRING": str(tmp_path)}
+        with pytest.raises(AssertionError):
+            backups._assert_table_workspace(cluster)
+        cluster.voter_consensus_keyrings.clear()
         with monkeypatch.context() as patch:
             patch.setitem(
                 cluster.process_env, "ANTFLY_RAFT_METADATA_KEYRING", str(tmp_path)
