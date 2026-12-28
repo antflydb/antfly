@@ -32837,7 +32837,33 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     var lease = try takeOpScratch(self, .relative_attention, scratch_bytes, relative.narrowScratchBound(q));
     defer lease.release(self);
     const scratch = lease.buffer;
-    try self.relative_attention.run(&self.ctx, .{
+    if (replay == null and q.rows > 1 and q.rows <= 8) {
+        // A call plans its key splits from its last row's keys, so a
+        // several-row call splits a row's keys differently from that row's
+        // own one-row call once the rows straddle a split boundary. Each row
+        // attends as its one-row call would.
+        const q_width: usize = @as(usize, q.q_heads) * 128;
+        const relative_row: usize = @as(usize, q.q_heads) * q.relative_extent * 2;
+        for (0..rows) |r| {
+            var one = q;
+            one.rows = 1;
+            one.start = q.start + @as(u32, @intCast(r));
+            var range = request.range;
+            range.visible_end = @as(usize, one.start) + 1;
+            range.page_count = (range.visible_end - 1) / range.page_tokens + 1 - range.first_page;
+            try self.relative_attention.run(&self.ctx, .{
+                .geometry = one,
+                .kv = .{ .planes = view.planes, .range = range },
+                .device_page_ids = page_ids,
+                .query = try tensorFromCt(request.query).buffer.borrowRange(r * q_width * 2, q_width * 2),
+                .relative = if (request.relative) |t| try tensorFromCt(t).buffer.borrowRange(r * relative_row, relative_row) else .{},
+                .sinks = try tensorFromCt(request.sinks).buffer.borrowRange(r * @as(usize, q.q_heads) * 2, @as(usize, q.q_heads) * 2),
+                .gate = try tensorFromCt(request.gates).buffer.borrowRange(r * q_width * 2, q_width * 2),
+                .scratch = scratch,
+                .output = try output.buffer.borrowRange(r * q_width * 2, q_width * 2),
+            });
+        }
+    } else try self.relative_attention.run(&self.ctx, .{
         // Wide appends take the tensor-core prefill tiles, as the resident
         // decoder's prefill does; the module checks the rest of the shape.
         .use_native_prefill = use_native_prefill,
