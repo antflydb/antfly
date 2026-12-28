@@ -101,6 +101,16 @@ def executable_digest(binary):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def read_evidence(path):
+    # A killed worker can leave an incomplete report. Never recover a
+    # percentile from one, or let it obscure the reason for termination.
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def sources_unchanged(controls, candidate):
     for path, expected in (*controls.values(), (ROOT, candidate)):
         if git(path, "rev-parse", "HEAD") != expected or git(
@@ -642,6 +652,12 @@ def main():
         help="per-reader cadence, 100 for paced latency or zero for saturation",
     )
     parser.add_argument(
+        "--measurement-timeout-s",
+        type=int,
+        default=3600,
+        help="wall-time limit for each pytest run including setup and teardown (default 3600)",
+    )
+    parser.add_argument(
         "--isolated",
         action="store_true",
         help="diagnostic only: time fixed read-only traffic, then write-only traffic",
@@ -660,6 +676,8 @@ def main():
         parser.error("Data control interval must be 1..60000 ms")
     if args.reader_period_ms < 0:
         parser.error("Reader cadence cannot be negative")
+    if args.measurement_timeout_s <= 0:
+        parser.error("Measurement timeout must be positive")
     scope = qualification_kind(
         args.size,
         args.layout,
@@ -717,7 +735,9 @@ def main():
         zig=subprocess.check_output(["zig", "version"], text=True).strip(),
         binaries={},
         build_verified=False,
+        complete=False,
         runs=[],
+        measurement_timeout_s=args.measurement_timeout_s,
         reader_period_ms=args.reader_period_ms,
         data_control_tick_ms=args.data_control_tick_ms,
         qualification=scope in ("latency", "saturation"),
@@ -727,7 +747,9 @@ def main():
     )
 
     def save():
-        (output / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        pending = output / "manifest.json.tmp"
+        pending.write_text(json.dumps(manifest, indent=2))
+        pending.replace(output / "manifest.json")
 
     def verify_executable(arm, index, phase):
         # A long build or idle wait can separate the install from a measured
@@ -882,10 +904,26 @@ def main():
             break
         if not verify_executable(arm, index, "before"):
             return 1
+        progress = dest / f"{index}.progress.json"
+        # The first fixture callback runs only after both servers start.
+        progress.write_text(
+            json.dumps(dict(phase="pytest_setup", sampled_ns=time.monotonic_ns()))
+        )
+        manifest["running"] = dict(
+            arm=arm, index=index, progress=str(progress.relative_to(output))
+        )
+        save()
         print("Measuring", arm, index, flush=True)
+        launched = time.monotonic()
         with (dest / f"{index}.log").open("w") as log:
+            # The existing supervisor owns a new process group, so a stalled
+            # fixture cannot leave servers competing with the next repeat.
             proc = subprocess.run(
                 [
+                    sys.executable,
+                    str(ROOT / "scripts/ci/run_e2e_case.py"),
+                    "--timeout",
+                    str(args.measurement_timeout_s),
                     sys.executable,
                     "-m",
                     "pytest",
@@ -907,16 +945,36 @@ def main():
                     ANTFLY_COMPARISON_LAYOUT=args.layout,
                     ANTFLY_COMPARISON_UNIQUE_DOCUMENTS=str(int(args.unique_documents)),
                     ANTFLY_COMPARISON_REPORT=str(report),
+                    ANTFLY_COMPARISON_PROGRESS=str(progress),
                 ),
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
+        run["measurement_seconds"] = time.monotonic() - launched
+        del manifest["running"]
         after = host_sample()
         if not verify_executable(arm, index, "after"):
             return 1
         run.update(exit_code=proc.returncode, post_load=after["load"], after=after)
-        if report.exists():
-            metrics = json.loads(report.read_text())
+        termination = {124: "measurement_timeout", 130: "measurement_interrupted"}.get(
+            proc.returncode
+        )
+        # Never qualify a report left by a timed-out teardown, even when the
+        # worker finished writing all of its measured samples before hanging.
+        metrics = None if termination else read_evidence(report)
+        if proc.returncode or metrics is None:
+            run["last_progress"] = read_evidence(progress)
+            failed = True
+        if metrics is None:
+            run["timing_exclusions"] = [termination or "missing_or_invalid_report"]
+            print(
+                "Timing excluded",
+                arm,
+                run["timing_exclusions"],
+                run["last_progress"],
+                flush=True,
+            )
+        else:
             run["metrics"] = metrics
             if proc.returncode == 0:
                 mismatch = workload_mismatches(manifest, arm, metrics)
@@ -977,6 +1035,9 @@ def main():
                 {
                     "arm": arm,
                     "outcomes": metrics.get("outcomes"),
+                    "create_http": metrics.get("create_http"),
+                    "startup_ns": metrics.get("startup_ns"),
+                    "cold_reads": metrics.get("cold_reads"),
                     "p99_observations": metrics.get("p99_observations"),
                     "delivery_p99_by_route": metrics.get("delivery_p99_by_route"),
                     "pacing_by_intent": metrics.get("pacing_by_intent"),
@@ -991,11 +1052,11 @@ def main():
                 },
                 flush=True,
             )
-        if proc.returncode or not report.exists():
-            failed = True
         manifest["runs"].append(run)
         manifest["comparison_coverage"] = comparison_coverage(manifest["runs"], order)
         save()
+        if termination == "measurement_interrupted":
+            break
     if args.size == "release" and manifest["runs"]:
         loads = [run["pre_load"][0] for run in manifest["runs"]]
         if max(loads) - min(loads) > os.cpu_count() / 4:

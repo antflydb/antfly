@@ -155,7 +155,15 @@ class ComparisonTests(unittest.TestCase):
         return True
 
     def measure(self, cmd, *, env, **kwargs):
-        self.assertEqual(cmd[1:3], ["-m", "pytest"])
+        self.assertEqual(Path(cmd[1]), compare.ROOT / "scripts/ci/run_e2e_case.py")
+        self.assertEqual(cmd[2], "--timeout")
+        self.assertEqual(cmd[4:7], [sys.executable, "-m", "pytest"])
+        progress = Path(env["ANTFLY_COMPARISON_PROGRESS"])
+        output = progress.parents[1]
+        manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual(manifest["running"]["arm"], env["ANTFLY_COMPARISON_ARM"])
+        self.assertEqual(output / manifest["running"]["progress"], progress)
+        self.assertEqual(manifest["measurement_timeout_s"], int(cmd[3]))
         self.launches.append(env)
         if self.report:
             report = self.report(env["ANTFLY_COMPARISON_ARM"])
@@ -189,6 +197,58 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(compare.main(), expected)
             self.message = message.getvalue()
         return json.loads((output / "manifest.json").read_text())
+
+    def test_timeout_retains_progress_without_qualifying_even_a_finished_report(self):
+        self.report = lambda arm: release_report(arm)
+        measure = self.measure
+
+        def stalled(cmd, *, env, **kwargs):
+            result = measure(cmd, env=env, **kwargs)
+            self.assertEqual(cmd[3], "37")
+            if len(self.launches) == 1:
+                Path(env["ANTFLY_COMPARISON_REPORT"]).write_text('{"incomplete":')
+                phase, count = "workload", 42
+            elif len(self.launches) == 2:
+                phase, count = "teardown", 100
+            else:
+                return result
+            Path(env["ANTFLY_COMPARISON_PROGRESS"]).write_text(
+                json.dumps(dict(phase=phase, confirmed_batches=count))
+            )
+            return SimpleNamespace(returncode=124)
+
+        self.measure = stalled
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            result = self.invoke(
+                "stalled", "--size", "release", "--measurement-timeout-s", "37"
+            )
+        self.assertNotIn("running", result)
+        self.assertTrue(result["build_verified"])
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["measured_all_arms"])
+        self.assertEqual(len(self.launches), 6)
+        for run, count in zip(result["runs"], (42, 100)):
+            self.assertEqual(run["timing_exclusions"], ["measurement_timeout"])
+            self.assertEqual(run["last_progress"]["confirmed_batches"], count)
+            self.assertNotIn("metrics", run)
+            self.assertFalse(result["comparison_coverage"][run["arm"]]["covered"])
+        self.assertTrue(result["comparison_coverage"]["fresh"]["covered"])
+
+    def test_interrupted_measurement_stops_before_launching_another_server(self):
+        measure = self.measure
+
+        def interrupt(cmd, **kwargs):
+            measure(cmd, **kwargs)
+            return SimpleNamespace(returncode=130)
+
+        self.measure = interrupt
+        result = self.invoke("interrupted")
+        self.assertEqual(len(self.launches), 1)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["runs"][0]["last_progress"]["phase"], "pytest_setup")
+        self.assertEqual(
+            result["runs"][0]["timing_exclusions"], ["measurement_interrupted"]
+        )
 
     def test_changed_binary_invalidates_build_and_excludes_affected_timing(self):
         # The test runner stands in for an unrelated install during measurement.

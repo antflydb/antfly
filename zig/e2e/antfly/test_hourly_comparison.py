@@ -31,6 +31,7 @@ from threading import Barrier, Event, Lock
 import pytest
 import requests
 from conftest import data_control_tick_ms, finish_create_table
+from helpers import write_private_fixture
 from test_hourly_statement import (
     recovery_evidence,
     ADMISSION_MISS_FIELDS,
@@ -2897,10 +2898,20 @@ def timed_read(client, url, query, *args, **kwargs):
     return status, delivered, time.monotonic_ns()
 
 
-def probe_read(client, url, query, *args, **kwargs):
+def read_clocks_ns(started, delivered, finished):
+    return dict(
+        client_ns=finished - started,
+        delivery_ns=None if delivered is None else delivered - started,
+    )
+
+
+def probe_read(client, url, query, *args, timing=None, **kwargs):
     # A lost reply to a quiet or sentinel read invalidates the run. Keep
     # its bounded failure status until record_workload saves the evidence.
-    status, _, _ = timed_read(client, url, query, *args, **kwargs)
+    started = time.monotonic_ns()
+    status, delivered, finished = timed_read(client, url, query, *args, **kwargs)
+    if timing is not None:
+        timing.update(status=status, **read_clocks_ns(started, delivered, finished))
     return status
 
 
@@ -5885,6 +5896,85 @@ def between_receipts_ns(receipts):
     ]
 
 
+def comparison_progress(phase, **fields):
+    # Keep the last observation independent of the final report. Only the
+    # host monitor publishes during timed traffic, never a reader or writer.
+    if path := os.getenv("ANTFLY_COMPARISON_PROGRESS"):
+        write_private_fixture(
+            Path(path), dict(phase=phase, sampled_ns=time.monotonic_ns(), **fields)
+        )
+
+
+def sampled_progress(receipts, deliveries, *, draining):
+    count = len(receipts)
+    pending = count > 0 and "confirmed_ns" not in receipts[count - 1]
+    comparison_progress(
+        "reader_drain" if draining else "workload",
+        acknowledged_batches=count,
+        confirmed_batches=count - int(pending),
+        completed_by_reader=[len(values) for values in deliveries],
+    )
+    return count
+
+
+def startup_timings(start, response, resolved, visible, activated):
+    # The 202 path observes committed CREATE before the common GET loop.
+    # Account for that work even if the first GET already sees a ready table.
+    return dict(
+        create_response=response - start,
+        create_resolution=resolved - response,
+        visibility_after_resolution=visible - resolved,
+        empty_query=activated - visible,
+        create_to_visible=visible - start,
+        create_to_activation=activated - start,
+    )
+
+
+def test_comparison_progress_separates_acknowledgment_from_confirmation(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "progress.json"
+    monkeypatch.setenv("ANTFLY_COMPARISON_PROGRESS", str(path))
+    receipts = [dict(confirmed_ns=3), dict(ack_ns=1)]
+    readers = [[100, 200], [None]]
+    assert sampled_progress(receipts, readers, draining=False) == 2
+    sample = json.loads(path.read_text())
+    assert sample["phase"] == "workload"
+    assert sample["confirmed_batches"] == 1 and sample["acknowledged_batches"] == 2
+    assert sample["completed_by_reader"] == [2, 1]
+    receipts[-1]["confirmed_ns"] = 50
+    sampled_progress(receipts, readers, draining=True)
+    drained = json.loads(path.read_text())
+    assert drained["phase"] == "reader_drain" and drained["confirmed_batches"] == 2
+
+
+def test_comparison_startup_includes_create_observation_and_first_populated_read(
+    monkeypatch,
+):
+    clocks = startup_timings(100, 110, 280, 282, 290)
+    assert clocks == dict(
+        create_response=10,
+        create_resolution=170,
+        visibility_after_resolution=2,
+        empty_query=8,
+        create_to_visible=182,
+        create_to_activation=190,
+    )
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(args)
+        return "ok", 315, 320
+
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 300)
+    monkeypatch.setitem(probe_read.__globals__, "timed_read", read)
+    timing = {}
+    assert probe_read(None, "/query", {}, timing=timing) == "ok"
+    assert len(calls) == 1
+    assert timing == dict(status="ok", delivery_ns=15, client_ns=20)
+    assert read_clocks_ns(300, None, 320) == dict(client_ns=20, delivery_ns=None)
+
+
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_COMPARISON_ARM"), reason="dedicated local comparison"
 )
@@ -5910,10 +6000,18 @@ def test_hourly_comparison(stateful_api):
     active = arm == "fresh"
     api.s.headers["Connection"] = "keep-alive"
     require_disk_headroom(api._server.root)
+    comparison_progress("enrollment")
+    enroll_start = time.monotonic_ns()
     enroll_local_owner(api)
+    enrollment_ns = time.monotonic_ns() - enroll_start
     config, _ = hourly_config(shards, "distributed")
     table = f"/tables/{name}"
-    finish_create_table(api, name, api._request("POST", table, config))
+    comparison_progress("activation")
+    create_start = time.monotonic_ns()
+    create_response = api._request("POST", table, config)
+    received = time.monotonic_ns()
+    finish_create_table(api, name, create_response)
+    resolved = time.monotonic_ns()
     # All arms must see the new catalog entry before the first query.
     # Never repeat creation, a failed query, or an ambiguous mutation.
     started = time.monotonic()
@@ -5929,10 +6027,8 @@ def test_hourly_comparison(stateful_api):
         missing += 1
         assert time.monotonic() - started < 30, "new table not visible"
         time.sleep(0.1)
-    ready_ms = round((time.monotonic() - started) * 1000)
-    print(
-        f"table visible after {ready_ms} ms, {missing} absent observations", flush=True
-    )
+    visible = time.monotonic_ns()
+    ready_ms = round((visible - resolved) / 1e6)
     url = api.url + table + "/query"
     startup_failure = None
     initial_groups = None
@@ -5947,8 +6043,14 @@ def test_hourly_comparison(stateful_api):
     else:
         state, initial_groups = activation_observation(response, shards)
         assert state == ("active" if active else "legacy"), (state, response.text[:512])
-    activation_ms = round((time.monotonic() - started) * 1000)
-    print(f"activation after {activation_ms} ms", flush=True)
+    activated = time.monotonic_ns()
+    startup = startup_timings(create_start, received, resolved, visible, activated)
+    startup["enrollment"] = enrollment_ns
+    if startup_failure:
+        startup["create_to_activation"] = None
+    # Preserve the historical post-resolution fields for older readers.
+    activation_ms = round((activated - resolved) / 1e6)
+    print(f"startup_ns={startup} absent_observations={missing}", flush=True)
 
     sync = os.getenv("ANTFLY_COMPARISON_SYNC", "full_index")
     assert sync in ("write", "full_index")
@@ -5974,6 +6076,7 @@ def test_hourly_comparison(stateful_api):
 
     seed_receipts = []
     for start in range(0, rows, 5000):
+        comparison_progress("seed", confirmed_rows=start)
         failure = measured_write(
             write, range(start, min(start + 5000, rows)), 0, seed_receipts
         )
@@ -5986,6 +6089,8 @@ def test_hourly_comparison(stateful_api):
                         shards=shards,
                         layout=layout,
                         unique_documents=unique_documents,
+                        create_http=create_response.status_code,
+                        startup_ns=startup,
                         seed_rows_by_range=seed_rows_by_range,
                         seed_receipts=seed_receipts,
                         stopped=dict(failure, seed_offset=start),
@@ -6045,7 +6150,7 @@ def test_hourly_comparison(stateful_api):
     # cut on either side of the timed workload, including the forced scan.
     cuts = [{}, {}, {}]
 
-    def quiet(index, exact=False):
+    def quiet(index, exact=False, *, timing=None):
         return probe_read(
             api.s,
             url,
@@ -6053,6 +6158,7 @@ def test_hourly_comparison(stateful_api):
             expected,
             active,
             exact,
+            timing=timing,
             proof=cuts[index],
             shards=shards,
             expected_groups=initial_groups,
@@ -6060,7 +6166,10 @@ def test_hourly_comparison(stateful_api):
 
     # The fixture never splits. Even the first populated read must
     # match the roster established by the empty-table observation.
-    initial = quiet(0)
+    comparison_progress("first_populated_read")
+    cold_reads = dict(first_populated={}, first_by_reader=[])
+    initial = quiet(0, timing=cold_reads["first_populated"])
+    cold_reads["first_populated"]["route"] = cuts[0].get("route", "failed")
 
     failed_windows = [[] for _ in range(4)]
     deliveries = [[] for _ in range(reader_count)]
@@ -6191,8 +6300,11 @@ def test_hourly_comparison(stateful_api):
     # first write. Adding a sampler slot there would run serial readers
     # concurrently and could start a queued reader before the barrier.
     slots = workers if isolated else workers + 1 + int(check_drain)
+
     with (
-        host_activity.monitoring(lambda: len(receipts)),
+        host_activity.monitoring(
+            lambda: sampled_progress(receipts, deliveries, draining=stop.is_set())
+        ),
         ThreadPoolExecutor(slots) as pool,
     ):
         sampler = ResourceSampler(pool, sample)
@@ -6260,6 +6372,7 @@ def test_hourly_comparison(stateful_api):
         # sentinel mutation. Neither is part of the measured workload.
         if drain is not None:
             drain = drain.result()
+    comparison_progress("validation", confirmed_batches=batches.total())
     cpu = (
         {
             "reads": cpu_interval(
@@ -6294,6 +6407,20 @@ def test_hourly_comparison(stateful_api):
         stream = reader_stream(
             completions, clock[0], read_end_ns if isolated else clock[1], period
         )
+        # A fresh session's first forced scan is already part of the pooled
+        # population. Do not warm that path with a second, untimed query.
+        if completions:
+            first, finished, _, route = completions[0]
+            delivered = deliveries[i][0]
+            cold_reads["first_by_reader"].append(
+                dict(
+                    reader=i,
+                    kind=kind,
+                    route=route or "failed",
+                    admission_ns=admissions[0],
+                    **read_clocks_ns(first, delivered, finished),
+                )
+            )
         assert stream["started_after_window"] == 0, stream
         streams.append(dict(reader=i, kind=kind, **stream))
         reader_events.append((kind, completions))
@@ -6336,6 +6463,7 @@ def test_hourly_comparison(stateful_api):
     sentinel = []
     sentinel_receipts = []
     if not stopped and final == ["ok", "ok"]:
+        comparison_progress("sentinel", confirmed_batches=batches.total())
         failure = measured_write(write, [0], rounds + 1, sentinel_receipts)
         if failure:
             sentinel.append(failure)
@@ -6354,6 +6482,7 @@ def test_hourly_comparison(stateful_api):
                         expected_groups=initial_groups,
                     )
                 )
+    comparison_progress("report", confirmed_batches=batches.total())
     clients = client_latencies(latency)
     recovery_windows(receipts, pauses)
     pause_ns = sum(item["elapsed_ns"] for item in pauses)
@@ -6465,6 +6594,9 @@ def test_hourly_comparison(stateful_api):
         retired_after_workload=retired_after_workload,
         requested=rounds,
         startup_failure=startup_failure,
+        create_http=create_response.status_code,
+        startup_ns=startup,
+        cold_reads=cold_reads,
         visibility_ms=ready_ms,
         activation_ms=activation_ms,
         catalog_misses=missing,
@@ -6615,6 +6747,7 @@ def test_hourly_comparison(stateful_api):
                 )
         if check_drain:
             assert report["drain"]["state"] == "drained", report["drain"]
+    comparison_progress("teardown", confirmed_batches=batches.total())
 
 
 @pytest.mark.skipif(
