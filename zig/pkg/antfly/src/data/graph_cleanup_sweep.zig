@@ -91,14 +91,14 @@ pub const Sweep = struct {
         return self.cursor < ranges.len and ranges[self.cursor].table_id == table_id;
     }
 
-    /// Release the generation at a dispatch boundary after the caller has
-    /// finished using its last borrowed visit. A full slice ending exactly
-    /// at the last range should not require a separate empty dispatch.
     pub fn exhausted(self: *const Sweep) bool {
         const generation = self.generation orelse return false;
         return self.cursor == generation.indexed.snapshot.value.ranges.len;
     }
 
+    /// Release the generation at a dispatch boundary after the caller has
+    /// finished using its last borrowed visit. A full slice ending exactly
+    /// at the last range should not require a separate empty dispatch.
     pub fn finishIfExhausted(self: *Sweep) bool {
         if (!self.exhausted()) return false;
         self.deinit();

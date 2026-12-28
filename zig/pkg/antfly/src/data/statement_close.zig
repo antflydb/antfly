@@ -706,8 +706,6 @@ pub const CloseSchedule = struct {
         return false;
     }
 
-    /// Distinct dirty hash slots awaiting the next sweep. Several tables
-    /// may share a slot. This is a pressure signal, never a table count.
     /// Only retry pre-proposal conflicts. The catalog sweep owns the names
     /// for this dispatch. Never enqueue a lease, proof or admission guard.
     pub const Visit = struct {
@@ -773,6 +771,8 @@ pub const CloseSchedule = struct {
         }
     };
 
+    /// Distinct dirty hash slots awaiting the next sweep. Several tables
+    /// may share a slot. This is a pressure signal, never a table count.
     pub fn pendingSlots(self: *const CloseSchedule) u8 {
         return @popCount(self.pending.load(.acquire) | self.changes.load(.acquire));
     }
@@ -1179,7 +1179,7 @@ fn checkDecisionSpacing() !void {
             try std.testing.expectEqual(second, schedule.nextNotice(q, 2 * q));
             try std.testing.expect(!schedule.due(second - 1));
         }
-        const next = if (clock_work) q else second;
+        const next: u64 = if (clock_work) q else second;
         try std.testing.expect(schedule.due(next));
         schedule.dispatch(next);
         _ = schedule.sweepTime(next);

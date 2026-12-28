@@ -12345,6 +12345,7 @@ pub const DataServer = struct {
                 },
                 else => return err,
             };
+            if (self.background_jobs_shutdown.load(.acquire)) return;
             // A compact sweep can evict a dropped table, but can never
             // authorize the retained definition for a new dispatch.
             if (opening) if (batch.point) |*prior| {
