@@ -5271,6 +5271,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "schema projection expectation uses",
             "api http server create table with local writes",
             "catalog creation keeps the same recovery handle",
+            "catalog creation observes only the exact initial FK reservation",
             "initial foreign-key create distinguishes unknown admission",
             "FK publication distinguishes unavailable preflight",
             "api http server serves table create and drop",

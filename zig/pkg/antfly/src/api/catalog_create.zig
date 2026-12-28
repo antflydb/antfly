@@ -26,6 +26,7 @@ const Identity = http.AuthenticatedIdentity;
 const tables = @import("tables.zig");
 const responses = @import("contextual_operations.zig");
 const initial = @import("fk_initial_create_plan_builder.zig");
+const publication = @import("../metadata/fk_generation_publication.zig");
 
 pub const Kind = enum { ordinary, initial_fk };
 
@@ -189,6 +190,92 @@ const Replies = struct {
 
 pub fn publicationStatus(accepted: Server.FkInitialCreateBegin) u16 {
     return if (accepted.state == .admission_unknown) 409 else 202;
+}
+
+/// Admission is identified by the exact plan, even when the child is
+/// still hidden. Decode only the proof, without rebuilding the schema or
+/// retaining a second copy of every parent and shard receipt.
+const InitialAdmission = struct {
+    plan: struct { id: [16]u8, catalog_id: u64, child: struct { table_id: u64 } },
+    plan_digest: publication.Digest,
+    revision: u64,
+    phase: publication.InitialPhase,
+};
+
+pub fn matchesInitialAdmission(a: std.mem.Allocator, bytes: []const u8, expected: Server.FkInitialCreateBegin, digest: publication.Digest) bool {
+    if (bytes.len > publication.max_bytes) return false;
+    const parsed = std.json.parseFromSlice(InitialAdmission, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const proof = parsed.value;
+    return proof.revision != 0 and proof.phase != .canceling and proof.phase != .canceled and
+        proof.plan.catalog_id == expected.catalog_id and proof.plan.child.table_id == expected.child_table_id and
+        std.mem.eql(u8, &proof.plan.id, &expected.plan_id) and std.mem.eql(u8, &proof.plan_digest, &digest);
+}
+
+/// A lost BEGIN response permits one consistent observation, never a new
+/// reservation. The caller already owns both public response buffers.
+pub fn observeInitialAdmission(source: anytype, a: std.mem.Allocator, request: Context, expected: Server.FkInitialCreateBegin, digest: publication.Digest) Server.FkInitialCreateBegin {
+    var unknown = expected;
+    unknown.state = .admission_unknown;
+    var read = request.platformDeadline() catch return unknown;
+    read.deadline_ns = @min(read.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
+    read.deadline_io = null;
+    read.sql_completion_submission = null;
+    const bytes = source.systemCatalog(a, read, .{ .fk_initial_create_status = expected.child_table_id }) catch return unknown;
+    defer a.free(bytes);
+    read.ensureActive() catch return unknown;
+    return if (matchesInitialAdmission(a, bytes, expected, digest)) expected else unknown;
+}
+
+test "catalog creation observes only the exact initial FK reservation after a lost response" {
+    const Source = struct {
+        reads: usize = 0,
+        failure: ?anyerror = null,
+        proof: InitialAdmission,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, context: Context, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            self.reads += 1;
+            try std.testing.expect(context.fk_generation_publication_authority and context.deadline_ns != null);
+            try std.testing.expect(context.sql_completion_submission == null);
+            try std.testing.expect(call == .fk_initial_create_status and call.fk_initial_create_status == 27);
+            if (self.failure) |err| return err;
+            return std.json.Stringify.valueAlloc(a, self.proof, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    const expected: Server.FkInitialCreateBegin = .{ .plan_id = @splat(5), .catalog_id = 3, .child_table_id = 27, .state = .pending };
+    const digest: publication.Digest = @splat(8);
+    const proof: InitialAdmission = .{
+        .plan = .{ .id = expected.plan_id, .catalog_id = 3, .child = .{ .table_id = 27 } },
+        .plan_digest = digest,
+        .revision = 1,
+        .phase = .provisioning_child,
+    };
+    var submitted = true;
+    const context: Context = .{ .fk_generation_publication_authority = true, .sql_completion_submission = &submitted };
+    var source: Source = .{ .proof = proof };
+    try std.testing.expectEqualDeep(expected, observeInitialAdmission(&source, a, context, expected, digest));
+    var unknown = expected;
+    unknown.state = .admission_unknown;
+    for (0..6) |index| {
+        source.proof = proof;
+        switch (index) {
+            0 => source.proof.plan.id[0] ^= 1,
+            1 => source.proof.plan.catalog_id += 1,
+            2 => source.proof.plan.child.table_id += 1,
+            3 => source.proof.plan_digest[0] ^= 1,
+            4 => source.proof.phase = .canceled,
+            5 => source.proof.revision = 0,
+            else => unreachable,
+        }
+        try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
+    }
+    source.proof = proof;
+    source.failure = error.GenerationPublicationNotFound;
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{ .deadline_ns = 0 }, expected, digest));
+    try std.testing.expectEqual(@as(usize, 8), source.reads);
+    try std.testing.expect(submitted);
 }
 
 pub fn beginInitial(

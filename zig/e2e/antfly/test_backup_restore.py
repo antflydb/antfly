@@ -1807,20 +1807,38 @@ def _create_cluster_table_when_admitted(
                 assert receipt.get("status") == committed_statuses[outcome], (
                     f"table create cannot be reconciled from this receipt: {receipt}"
                 )
+            if last_response.status_code in (202, 409):
+                try:
+                    publication = last_response.json()
+                except ValueError:
+                    publication = None
+                if (
+                    isinstance(publication, dict)
+                    and publication.get("code") == "fk_initial_create_publication"
+                ):
+                    # The candidate identity survives a lost admission reply.
+                    # Only visibility of that child can settle the outcome.
+                    assert (last_response.status_code, publication.get("state")) in (
+                        (202, "pending"),
+                        (409, "admission_unknown"),
+                    ), "unexpected initial FK publication outcome"
+                    assert re.fullmatch(
+                        r"[0-9a-f]{32}", publication.get("publication_id", "")
+                    ), "invalid initial FK publication ID"
+                    for field in ("catalog_id", "table_id"):
+                        assert re.fullmatch(
+                            r"[1-9][0-9]*", publication.get(field, "")
+                        ), f"invalid initial FK publication {field}"
+                    return await_observed_create(
+                        verify_definition=False,
+                        expected_table_id=int(publication["table_id"]),
+                    )
             if unknown or committed:
                 # A durable proposal may have committed. Never send another
                 # POST, even when visibility is delayed or reads are shed.
                 return await_observed_create(verify_definition=True)
             if last_response.status_code == 202:
                 result = _check_response(last_response)
-                if (
-                    result.get("code") == "fk_initial_create_publication"
-                    and result.get("state") == "pending"
-                ):
-                    return await_observed_create(
-                        verify_definition=False,
-                        expected_table_id=int(result["table_id"]),
-                    )
                 if result.get("status") in (
                     "committed_visibility_pending",
                     "committed_repair_required",
@@ -1872,6 +1890,59 @@ def _create_cluster_table_when_admitted(
             f"last_observation={last_observation.text if last_observation is not None else None}\n"
             f"{cluster.debug_logs()}"
         ) from exc
+
+
+@pytest.mark.parametrize(
+    "status,state,observed_id,failure",
+    [
+        (202, "pending", 17, None),
+        (409, "admission_unknown", 17, None),
+        (409, "admission_unknown", 18, "does not match the reserved publication"),
+        (409, "pending", 17, "unexpected initial FK publication outcome"),
+    ],
+)
+def test_setup_create_follows_only_the_reserved_child(
+    status, state, observed_id, failure
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def reply(code, body=None):
+        result = requests.Response()
+        result.status_code = code
+        result._content = json.dumps(body).encode()
+        return result
+
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = [
+        reply(404),
+        reply(404),
+        reply(200, {"name": "child", "table_id": str(observed_id)}),
+    ]
+    session.post.return_value = reply(
+        status,
+        {
+            "code": "fk_initial_create_publication",
+            "state": state,
+            "publication_id": "a1" * 16,
+            "catalog_id": "4",
+            "table_id": "17",
+        },
+    )
+    cluster = SimpleNamespace(
+        data_api_urls=["http://fixture"],
+        assert_processes_alive=Mock(),
+        debug_logs=Mock(return_value=""),
+        table_ids={},
+    )
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            _create_cluster_table_when_admitted(cluster, session, "child", {})
+        assert not cluster.table_ids
+    else:
+        _create_cluster_table_when_admitted(cluster, session, "child", {})
+        assert cluster.table_ids == {"child": 17}
+    session.post.assert_called_once()
 
 
 def _seed_cluster_docs_when_writable(

@@ -6513,29 +6513,12 @@ pub const ApiHttpServer = struct {
         const response = self.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_begin = plan }) catch |err| switch (err) {
             error.MetadataAdmissionMemoryUnavailable => return error.OutOfMemory,
             error.GenerationPublicationChanged => return error.CatalogGenerationChanged,
-            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => {
-                var unknown = result;
-                unknown.state = .admission_unknown;
-                return unknown;
-            },
+            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest),
             else => return err,
         };
         defer alloc.free(response);
-        var parsed = std.json.parseFromSlice(@import("../metadata/fk_generation_publication.zig").InitialPublication, alloc, response, .{ .allocate = .alloc_always }) catch {
-            var unknown = result;
-            unknown.state = .admission_unknown;
-            return unknown;
-        };
-        defer parsed.deinit();
-        const accepted = parsed.value;
-        if (!std.mem.eql(u8, &accepted.plan.id, &plan.id) or !std.mem.eql(u8, &accepted.plan_digest, &expected_digest) or
-            accepted.plan.catalog_id != plan.catalog_id or
-            accepted.plan.child.table_id != plan.child.table_id)
-        {
-            var unknown = result;
-            unknown.state = .admission_unknown;
-            return unknown;
-        }
+        if (!catalog_create.matchesInitialAdmission(alloc, response, result, expected_digest))
+            return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest);
         return result;
     }
 
