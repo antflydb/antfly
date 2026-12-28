@@ -23589,7 +23589,7 @@ pub const ProvisionedTableWriteSource = struct {
         // local write owner for those groups until the live catalog publishes
         // them. Completion admission resolves tables in the live catalog, so it
         // likewise applies only there.
-        const live_catalog = catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable;
+        const live_catalog = catalog.sameSource(self.catalog);
         var hosted_worker = if (live_catalog) self.hosted_transaction_worker else null;
         var worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         worker.owned_prepare = owned_prepare;

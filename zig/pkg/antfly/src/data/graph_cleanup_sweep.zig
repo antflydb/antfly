@@ -78,6 +78,11 @@ pub const Sweep = struct {
         return catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
     }
 
+    pub fn containsTable(self: *const Sweep, table_id: u64) bool {
+        const generation = self.generation orelse return false;
+        return generation.indexed.table_id_indexes.get(table_id) != null;
+    }
+
     /// Inspect the retained generation without consuming a visit or
     /// refreshing a potentially different generation at a slice boundary.
     pub fn nextBelongsTo(self: *const Sweep, table_id: u64) bool {
@@ -161,6 +166,7 @@ fn checkRoutingSweep() !void {
     var count: usize = 0;
     try std.testing.expect(!sweep.nextBelongsTo(7));
     while (try sweep.next(alloc, source, null)) |visit| {
+        try std.testing.expect(sweep.containsTable(7));
         try std.testing.expectEqual(count + 1 < ranges.len, sweep.nextBelongsTo(7));
         try std.testing.expect(!sweep.nextBelongsTo(8));
         try std.testing.expectEqualStrings("facts", visit.table.?.name);
@@ -177,11 +183,14 @@ fn checkRoutingSweep() !void {
     const next = (try sweep.next(alloc, source, null)).?;
     try std.testing.expectEqual(@as(u64, 20_000), next.range.group_id);
     try std.testing.expectEqualStrings("new", next.table.?.name);
+    try std.testing.expect(!sweep.containsTable(7));
+    try std.testing.expect(sweep.containsTable(9));
     try std.testing.expectEqual(@as(usize, 2), provider.captures);
     // The single replacement range fills a dispatch exactly.
     try std.testing.expect(!sweep.nextBelongsTo(next.range.table_id));
     try std.testing.expect(sweep.finishIfExhausted());
     try std.testing.expect(!sweep.finishIfExhausted());
+    try std.testing.expect(!sweep.containsTable(9));
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
     provider.current = initial;
     _ = (try sweep.next(alloc, source, null)).?;

@@ -12308,6 +12308,7 @@ pub const DataServer = struct {
             // Capturing the shared catalog is prerequisite to every visit.
             // Preserve its independent budget even on a cold directory.
             const lookup_deadline = Schedule.lookupDeadline(budget.nowNs());
+            const opening = self.statement_sweep.generation == null;
             const next = self.statement_sweep.next(self.alloc, catalog, lookup_deadline) catch |err| switch (err) {
                 // Keep the active sweep and every pending dirty notification.
                 error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
@@ -12315,6 +12316,11 @@ pub const DataServer = struct {
                     return;
                 },
                 else => return err,
+            };
+            // A compact sweep can evict a dropped table, but can never
+            // authorize the retained definition for a new dispatch.
+            if (opening) if (batch.point) |*prior| {
+                if (!self.statement_sweep.containsTable(prior.table_id)) batch.clear(self.alloc);
             };
             const visit = next orelse {
                 self.statement_closes.finish(self.dataRaftMonotonicNs());
@@ -13751,7 +13757,14 @@ pub const DataServer = struct {
         var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
         defer guard.deinit();
         visit.enter(.validate, self.dataRaftMonotonicNs());
-        try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
+        // Ordinary admission just validated this exact fence under its
+        // table gate. An independently configured issuer still needs its
+        // own observation. Keep the dispatch deadline on both paths.
+        if (catalog.sameSource(admission_source.catalog)) {
+            var budget = catalog.budget(until);
+            budget.cancellation = fence.admission_cancellation;
+            try budget.checkpoint();
+        } else try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
         visit.enter(.append, self.dataRaftMonotonicNs());
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
@@ -75582,7 +75595,9 @@ fn consumerTests() type {
                     try std.testing.expect(batch.current() == null);
                     const cut = (try node.acquireStatementCloseProjection(batch, 7, "docs", until)) orelse return error.TestUnexpectedResult;
                     // All other ranges in this dispatch share the first check.
-                    try std.testing.expect(cut == (try node.acquireStatementCloseProjection(batch, 7, "docs", until)).?);
+                    const contacts = state.downloads + state.tokens;
+                    _ = try node.acquireStatementCloseProjection(batch, 7, "docs", until) orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(contacts, state.downloads + state.tokens);
                     const snapshot = cut.authoritativePoint(storage.catalog) orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(state.revision, snapshot.catalog_revision);
                     var desc = try storage.loadDescriptorFromRoutingSnapshot(node.alloc, group, "docs", snapshot.*);

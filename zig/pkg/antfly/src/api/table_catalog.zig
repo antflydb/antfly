@@ -67,6 +67,12 @@ pub const CatalogSource = struct {
     /// request-scoped projections as well as remote capture and retries.
     io: ?runtime_io_abi.Borrow = null,
 
+    /// Exact local source identity. Matching metadata group IDs alone
+    /// cannot certify equal routing policies or a common cache.
+    pub fn sameSource(self: CatalogSource, other: CatalogSource) bool {
+        return self.ptr == other.ptr and self.vtable == other.vtable;
+    }
+
     pub fn budget(self: CatalogSource, deadline_ns: ?u64) RoutingBudget {
         return .{ .deadline_ns = deadline_ns, .io = self.io };
     }
