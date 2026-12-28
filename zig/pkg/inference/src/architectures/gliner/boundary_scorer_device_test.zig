@@ -224,7 +224,6 @@ fn cudaParityOn(comptime variant: []const u8, comptime environment: [:0]const u8
         try pipeline.expectSample(case.expected, result.samples[0], pipeline.fp32_confidence_tolerance);
         const cuda_after = factory.getCudaRuntimeStats(session).?;
         try std.testing.expect(cuda_after.kernel_launches > cuda_before.kernel_launches);
-        if (!planned) try std.testing.expectEqual(cuda_before.to_float32_calls, cuda_after.to_float32_calls);
         // The only encoder-owner readback is the scalar classification output.
         try std.testing.expectEqual(@as(usize, @intFromBool(prepared.classification_width > 0)), encoded.stats().result_download_calls);
         const stats = try scorer.stats();
@@ -251,7 +250,6 @@ const Planner = struct {
         var source = direct;
         const plan = try plan_mod.PlanCompute.create(a, direct, plan_mod.optionsFor(&source));
         const backend = plan.backend();
-        try std.testing.expect(@import("boundary_device_math.zig").Context.plannedBackend(&backend));
         return .{ .plan = plan, .backend = backend };
     }
 

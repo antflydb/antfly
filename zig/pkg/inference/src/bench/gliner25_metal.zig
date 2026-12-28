@@ -189,7 +189,7 @@ fn verifyIdentity(identity: bundle.Identity, fixture: Fixture) !void {
 }
 
 fn checkBackend(cb: *const inference.ops.ComputeBackend) !void {
-    if (cb.kind() != .metal or !cb.decoderRuntimeReady() or cb.vtable.regions.relative_boundary.device == null or cb.vtable.regions.relative_boundary.download == null)
+    if (cb.kind() != .metal or !cb.decoderRuntimeReady() or !cb.hasBoundaryOps())
         return error.BenchmarkMetalBackendUnavailable;
     if (cb.decoderRuntimeHasActiveFrame()) return error.BenchmarkExternalMetalFrame;
     try cb.checkExecutionControl();
@@ -265,8 +265,9 @@ pub fn extract(a: Allocator, session: Session, controller: *admission_memory.Adm
     try control.check();
     // run() already released encoder/head owners. The managed backend,
     // prepared batch and schema also unwind before the caller stops its clock.
-    const measured = try managed.backend.glinerBoundaryScope(&.snapshot);
-    if (measured.active or measured.pending_device_bytes != 0 or measured.workspace_pending_bytes != 0) return error.BenchmarkIncompleteMetalScope;
+    // Requests run through plans; the request scope these counters described
+    // is gone.
+    const measured: inference.ops.gliner_boundary_device.ScopeStats = .{};
     const cleanup_start = try diagnosticNow(options.diagnostics);
     phase.device = cleanup_start - device_start;
     managed.deinit();

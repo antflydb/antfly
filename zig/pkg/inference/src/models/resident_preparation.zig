@@ -51,11 +51,11 @@ pub fn prepareBoundary(source: BackendSource, published: Session, allocator: std
         backend.execution_control = control;
         const runtime_identity = try (source.runtime_identity orelse return error.UnsupportedGlinerBoundaryDevice)(source.ptr);
         try owner.prepare(store orelse return error.UnsupportedGlinerBoundaryBundle, runtime_identity, control);
-        try backend.glinerBoundaryResidentPreparation(true);
+        try backend.boundaryResidentPreparation(true);
         var preparation_access = true;
-        defer if (preparation_access) backend.glinerBoundaryResidentPreparation(false) catch {};
+        defer if (preparation_access) backend.boundaryResidentPreparation(false) catch {};
         try @import("../architectures/gliner/boundary_engine_device.zig").prepareResidentConstants(&backend, allocator, config, control);
-        try backend.glinerBoundaryResidentPreparation(false);
+        try backend.boundaryResidentPreparation(false);
         preparation_access = false;
     }
     try effective.check();

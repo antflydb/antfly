@@ -76,7 +76,7 @@ pub fn readInto(backend: *const ops.ComputeBackend, tensor: ops.CT, destination:
         const instruction = ops.resident_program.Instruction{ .op = .{ .slice = attrs }, .output = ml.Shape.init(.f32, &.{@intCast(end - offset)}), .inputs = .{ input_shape, .{}, .{}, .{} }, .num_inputs = 1 };
         const chunk = try cb.residentTrainingInstruction(&instruction, &.{flat}, .{ .primitive = limits.primitive, .max_scratch_bytes = limits.max_scratch_bytes });
         defer cb.free(chunk);
-        try cb.glinerBoundaryDownload(chunk, destination[offset..end]);
+        try cb.boundaryDownload(chunk, destination[offset..end]);
         try active.check();
         for (destination[offset..end]) |value| if (!std.math.isFinite(value)) return error.NonFiniteTrainingUpdate;
         offset = end;

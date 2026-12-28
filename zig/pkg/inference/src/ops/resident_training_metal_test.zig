@@ -61,7 +61,7 @@ fn upload(cb: *const ops.ComputeBackend, values: []const f32, shape: []const i32
 fn expectFloats(cb: *const ops.ComputeBackend, value: ops.CT, expected: []const f32) !void {
     const output = try std.testing.allocator.alloc(f32, expected.len);
     defer std.testing.allocator.free(output);
-    try cb.glinerBoundaryDownload(value, output);
+    try cb.boundaryDownload(value, output);
     try std.testing.expectEqualSlices(f32, expected, output);
 }
 

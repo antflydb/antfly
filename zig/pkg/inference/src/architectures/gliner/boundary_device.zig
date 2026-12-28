@@ -295,12 +295,9 @@ pub fn prepare(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, 
     const query_count = try count(&.{ input.batch, input.queries, config.encoder.hidden_size });
     // A planned encoder's outputs are pending plan nodes: their recorded
     // sizes answer this without ending the plan's segment for a shape query.
-    if (input.segment_donor) |donor| if (donor.planned) {
+    if (input.segment_donor) |donor| {
         try donor.expectOwned(input.text_states, text_count);
         try donor.expectOwned(input.query_states, query_count);
-    } else {
-        try validateInputTensor(cb, allocator, input.text_states, text_count);
-        try validateInputTensor(cb, allocator, input.query_states, query_count);
     } else {
         try validateInputTensor(cb, allocator, input.text_states, text_count);
         try validateInputTensor(cb, allocator, input.query_states, query_count);

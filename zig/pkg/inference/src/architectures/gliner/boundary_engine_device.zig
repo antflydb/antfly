@@ -319,7 +319,6 @@ pub fn prepareResidentConstants(cb: *const ops.ComputeBackend, allocator: std.me
 pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, options: Options) !Result {
     if (!math_mod.Context.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
     if (config.encoder.family != .deberta) return error.UnsupportedGlinerBoundaryEncoder;
-    if (!math_mod.Context.plannedBackend(cb) and cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
     try cb.checkExecutionControl();
     if (options.control) |control| try control.check();
     var planning_options = options;

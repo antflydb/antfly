@@ -185,7 +185,7 @@ test "boundary training backend Metal uploads frozen weights once and owns tempo
         try std.testing.expectEqual(@as(usize, 1), owner.receipt.upload_tensors);
         try std.testing.expectError(error.TrainingBackendBindingStillLive, owner.bindFrozen(&g, null));
         var actual: [2]f32 = undefined;
-        try owner.cb.glinerBoundaryDownload(bindings.inputs[0].value, &actual);
+        try owner.cb.boundaryDownload(bindings.inputs[0].value, &actual);
         try std.testing.expectEqualSlices(f32, originals[0].values, &actual);
     }
 }

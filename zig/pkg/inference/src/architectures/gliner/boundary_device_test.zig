@@ -71,10 +71,6 @@ test "gliner boundary device admission separates transfer and query chunk budget
     try std.testing.expectError(error.InvalidInputShape, device.plan(&config, invalid, .{}));
 }
 
-fn unavailableDevice(_: *anyopaque, _: *const ops.gliner_boundary_device.Request) anyerror!ops.CT {
-    return error.UnsupportedGlinerBoundaryDevice;
-}
-
 fn metalKind(_: *anyopaque) ops.BackendKind {
     return .metal;
 }
@@ -102,12 +98,12 @@ test "gliner boundary device rejects fallback and cleans failed preparation allo
     defer cb.free(queries);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = text, .query_states = queries, .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, device.prepare(&cb, a, &config, input, .{}));
-    try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.glinerBoundaryDevice(&.{ .resident_f32 = .{ .input = text } }));
+    try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.boundaryActivation(&.{ .input = text }));
     // Backend-independent rejection after owner construction proves that
     // absence of a device primitive cannot enter CPU math as a fallback.
     var vt = cb.vtable.*;
     vt.backendKind = metalKind;
-    vt.regions.relative_boundary.device = unavailableDevice;
+    ops.ComputeBackend.installUnavailableBoundaryEntries(&vt);
     cb.vtable = &vt;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, failedPrepare, .{ &cb, &config, input });
     cb.execution_control = .{ .check_fn = struct {

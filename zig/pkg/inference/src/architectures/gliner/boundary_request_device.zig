@@ -208,10 +208,7 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
 }
 
 fn checkBackend(cb: *const ops.ComputeBackend) !void {
-    const planned = Math.plannedBackend(cb);
-    if (!Math.supportedBackend(cb) or (!planned and cb.vtable.regions.relative_boundary.download == null))
-        return error.UnsupportedGlinerBoundaryDevice;
-    if (!planned and cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
+    if (!Math.supportedBackend(cb)) return error.UnsupportedGlinerBoundaryDevice;
     try cb.checkExecutionControl();
 }
 
@@ -229,15 +226,6 @@ pub fn runWindows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, c
 /// evidence has a separate owner and cap spanning the complete document.
 pub fn runWindowsWithOutputAllocator(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) !WindowResult {
     return execute(true, cb, allocator, output_allocator, config, prepared, schemas, options);
-}
-
-/// Whether boundary requests run through a plan: by default; with
-/// `ANTFLY_INFERENCE_GLINER_PLAN=0` or `ANTFLY_INFERENCE_PLAN=0` they run
-/// directly on the backend's region (being removed).
-pub fn planRequested() bool {
-    if (!plan_mod.requested()) return false;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_GLINER_PLAN") orelse return true;
-    return !std.mem.eql(u8, value, "0");
 }
 
 /// The plans kept between boundary requests, shared by every boundary model
@@ -269,8 +257,8 @@ fn planKey(comptime windows: bool, config: *const model.Config, prepared: *const
 }
 
 /// The request through a plan over `cb`: every boundary operation is one
-/// `ComputeBackend` entry (`boundary_device_math.Context.planned`). Null when
-/// the plan cannot represent the forward; the caller then runs it directly.
+/// `ComputeBackend` entry. Null when the plan cannot represent the forward;
+/// the caller then makes the same calls on `cb` itself.
 fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) anyerror!?(if (windows) WindowResult else Result) {
     const R = if (windows) WindowResult else Result;
     const Forward = struct {
@@ -282,7 +270,7 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
         options: Options,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) anyerror!R {
-            return execute(windows, backend, f.allocator, f.output_allocator, f.config, f.prepared, f.schemas, f.options);
+            return executeForward(windows, backend, f.allocator, f.output_allocator, f.config, f.prepared, f.schemas, f.options);
         }
 
         pub fn discard(_: @This(), result: R) void {
@@ -296,12 +284,14 @@ fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
     return plan_mod.runOnce(allocator, cb.*, options.plan_cache orelse planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
 }
 
-fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {
-    if (!Math.plannedBackend(cb) and cb.hasBoundaryOps() and planRequested()) {
-        if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, requested_options)) |result| return result;
+fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) anyerror!(if (windows) WindowResult else Result) {
+    if (plan_mod.requested()) {
+        if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, options)) |result| return result;
     }
-    const direct_started = if (!Math.plannedBackend(cb) and plan_mod.stats_requested()) platform.time.monotonicNs() else 0;
-    defer if (direct_started != 0) std.log.info("gliner boundary request us: direct={d}", .{(platform.time.monotonicNs() -| direct_started) / 1000});
+    return executeForward(windows, cb, allocator, output_allocator, config, prepared, schemas, options);
+}
+
+fn executeForward(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {
     var options = requested_options;
     options.backend = cb.kind();
     try checkBackend(cb);

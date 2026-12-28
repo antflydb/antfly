@@ -365,6 +365,14 @@ pub const ActivationCall = struct {
 };
 
 /// `linear` (F32 `weight`) or `linear_reduced` (`precision` other than F32).
+/// Publish a derived table into the model's prepared owner
+/// (`boundaryPublishDerived`), during resident preparation only.
+pub const PublishCall = struct {
+    key: DerivedKey,
+    shape: []const i64,
+    input: CT,
+};
+
 pub const LinearCall = struct {
     input: CT,
     weight: CT,

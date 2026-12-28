@@ -42,8 +42,7 @@ const Fake = struct {
         result.vtable.tensorDType = dtype;
         result.vtable.residentTrainingPrimitive = primitive;
         result.vtable.residentTrainingInstruction = instruction;
-        result.vtable.regions.relative_boundary.download = download;
-        result.vtable.regions.relative_boundary.scope = null;
+        result.vtable.boundaryDownload = download;
         return result;
     }
     fn cb(self: *Fake) ops.ComputeBackend {

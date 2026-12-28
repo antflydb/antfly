@@ -7505,17 +7505,13 @@ pub fn getManagedGlinerBoundaryComputeBackend(
         try owner.workspace.install(&pending);
     }
     try effective.check();
-    var borrow = try owner.workspace.begin(runtime_identity, owner.generation);
+    const borrow = try owner.workspace.begin(runtime_identity, owner.generation);
     managed.completion = .{
         .ptr = borrow.workspace.?,
         .generation = borrow.generation,
         .epoch = borrow.epoch,
         .finish_fn = finishBoundaryWorkspace,
     };
-    // Only this architecture's Metal constructor supplied this concrete CB.
-    // The backend copies the borrow's generation/epoch and never finishes it.
-    const compute: *MetalCompute = @ptrCast(@alignCast(managed.backend.ptr));
-    try compute.bindBoundaryWorkspace(&borrow, plan.max_product_elements);
     try effective.check();
     return managed;
 }

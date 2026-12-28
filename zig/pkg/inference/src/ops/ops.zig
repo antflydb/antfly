@@ -3124,104 +3124,12 @@ pub const ComputeBackend = struct {
         if (self.execution_control) |control| try control.check();
     }
 
-    /// Executes only a resident implementation. This contract intentionally has
-    /// no generic/host fallback and is safe to use with request-local budgets.
-    pub fn glinerBoundaryDevice(self: *const ComputeBackend, request: *const gliner_boundary_device.Request) !CT {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
+    /// A strict F32 boundary result read into `output`, with no host
+    /// fallback (`boundaryDownload`).
+    pub fn boundaryDownload(self: *const ComputeBackend, tensor: CT, output: []f32) !void {
         try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.device orelse return error.UnsupportedGlinerBoundaryDevice;
-        const output = try op(self.ptr, request);
-        errdefer self.free(output);
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    /// Fixed-shape, strictly resident FP32 Q/K/V projection. This remains a
-    /// separate boundary contract so generic multi-dot outputs cannot escape
-    /// the request scope's physical ownership and accounting.
-    pub fn glinerBoundaryPackedQkv(self: *const ComputeBackend, request: *const gliner_boundary_device.PackedQkvRequest) !gliner_boundary_device.PackedQkvResult {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.packedQkv orelse return error.UnsupportedGlinerBoundaryPackedQkv;
-        const output = try op(self.ptr, request);
-        errdefer {
-            self.free(output.query);
-            self.free(output.key);
-            self.free(output.value);
-        }
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    pub fn glinerBoundaryFusedFfn(self: *const ComputeBackend, request: *const gliner_boundary_device.FusedFfnRequest) !CT {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.fusedFfn orelse return error.UnsupportedGlinerBoundaryFusedFfn;
-        const output = try op(self.ptr, request);
-        errdefer self.free(output);
-        try self.checkExecutionControl();
-        return output;
-    }
-
-    pub fn glinerBoundaryFusedFfnAvailable(self: *const ComputeBackend) bool {
-        const op = self.vtable.regions.relative_boundary.fusedFfnAvailable orelse return false;
-        return op(self.ptr);
-    }
-
-    pub fn glinerBoundaryDownload(self: *const ComputeBackend, tensor: CT, output: []f32) !void {
-        errdefer self.cancelGlinerBoundaryOwnedScope();
-        try self.checkExecutionControl();
-        const op = self.vtable.regions.relative_boundary.download orelse return error.UnsupportedGlinerBoundaryDevice;
+        const op = self.vtable.boundaryDownload orelse return error.UnsupportedGlinerBoundaryDevice;
         try op(self.ptr, tensor, output);
-        try self.checkExecutionControl();
-    }
-
-    /// Downloads of `tensors` are about to follow; a backend without staged
-    /// downloads ignores the hint.
-    pub fn glinerBoundaryStageDownloads(self: *const ComputeBackend, tensors: []const CT) void {
-        const op = self.vtable.regions.relative_boundary.stageDownloads orelse return;
-        op(self.ptr, tensors);
-    }
-
-    fn cancelGlinerBoundaryOwnedScope(self: *const ComputeBackend) void {
-        const op = self.vtable.regions.relative_boundary.scope orelse return;
-        const state = op(self.ptr, &.{ .snapshot = {} }) catch return;
-        if (state.active) _ = op(self.ptr, &.{ .cancel = .{ .generation = state.generation } }) catch {};
-    }
-
-    /// Explicit ownership of the existing serial Metal frame. Cleanup and
-    /// snapshots must remain available after a request's control is cancelled.
-    pub fn glinerBoundaryScope(self: *const ComputeBackend, request: *const gliner_boundary_device.ScopeRequest) !gliner_boundary_device.ScopeStats {
-        const op = self.vtable.regions.relative_boundary.scope orelse return error.UnsupportedGlinerBoundaryScope;
-        switch (request.*) {
-            .snapshot, .cancel => return op(self.ptr, request),
-            .begin => {
-                try self.checkExecutionControl();
-                const result = try op(self.ptr, request);
-                errdefer _ = op(self.ptr, &.{ .cancel = .{ .generation = result.generation } }) catch {};
-                try self.checkExecutionControl();
-                return result;
-            },
-            .finish => |finish| {
-                self.checkExecutionControl() catch |err| {
-                    _ = op(self.ptr, &.{ .cancel = .{ .generation = finish.generation } }) catch {};
-                    return err;
-                };
-                const result = try op(self.ptr, request);
-                try self.checkExecutionControl();
-                return result;
-            },
-        }
-    }
-
-    /// Private session preparation grant on a freshly leased request wrapper.
-    /// It never persists request controls or CT handles in the physical owner.
-    pub fn glinerBoundaryResidentPreparation(self: *const ComputeBackend, enabled: bool) !void {
-        const op = self.vtable.regions.relative_boundary.residentPreparation orelse return error.UnsupportedGlinerBoundaryResidentWeights;
-        if (!enabled) return op(self.ptr, false);
-        try self.checkExecutionControl();
-        try op(self.ptr, true);
-        errdefer op(self.ptr, false) catch {};
         try self.checkExecutionControl();
     }
 
@@ -3462,7 +3370,6 @@ pub const ComputeBackend = struct {
         sequence_projection: SequenceProjectionRegion = .{},
         relative_encoder: RelativeEncoderRegion = .{},
         decoder: DecoderRegion = .{},
-        relative_boundary: RelativeBoundaryRegion = .{},
         replay: ReplayRegion = .{},
     };
 
@@ -3743,21 +3650,6 @@ pub const ComputeBackend = struct {
         applyMultiplyAdd: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyMultiplyAddRequest) anyerror!?CT = null,
         /// Apply `lhs0 * rhs0 + lhs1 * rhs1` inside the backend runtime.
         applyMultiplyAdd2: ?*const fn (ctx: *anyopaque, request: *const DecoderRuntimeApplyMultiplyAdd2Request) anyerror!?CT = null,
-    };
-
-    pub const RelativeBoundaryRegion = struct {
-        device: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.Request) anyerror!CT = null,
-        packedQkv: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.PackedQkvRequest) anyerror!gliner_boundary_device.PackedQkvResult = null,
-        fusedFfnAvailable: ?*const fn (ctx: *anyopaque) bool = null,
-        fusedFfn: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
-        scope: ?*const fn (ctx: *anyopaque, request: *const gliner_boundary_device.ScopeRequest) anyerror!gliner_boundary_device.ScopeStats = null,
-        residentPreparation: ?*const fn (ctx: *anyopaque, enabled: bool) anyerror!void = null,
-        download: ?*const fn (ctx: *anyopaque, tensor: CT, output: []f32) anyerror!void = null,
-        /// Append copies of `tensors` into mapped storage to the open
-        /// scope's frame, so the `download` of each after the scope's fence
-        /// reads memory instead of committing and waiting for a command
-        /// buffer of its own.
-        stageDownloads: ?*const fn (ctx: *anyopaque, tensors: []const CT) void = null,
     };
 
     pub const ReplayRegion = struct {
@@ -4777,10 +4669,17 @@ pub const ComputeBackend = struct {
         /// Boundary operations as plan-recordable entries
         /// (`gliner_boundary_device.UploadCall` and the calls after it):
         /// the strict F32 device contracts of the GLiNER boundary forward,
-        /// on the same kernels as `regions.relative_boundary.device`.
+        /// on the backend's boundary kernels.
         boundaryUpload: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.UploadCall) anyerror!CT = null,
         boundaryWeight: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.WeightCall) anyerror!CT = null,
         boundaryActivation: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.ActivationCall) anyerror!CT = null,
+        /// Read a strict F32 boundary tensor to host memory (fine-tuning and
+        /// test readbacks outside plans).
+        boundaryDownload: ?*const fn (ctx: *anyopaque, tensor: CT, output: []f32) anyerror!void = null,
+        /// Resident preparation of the model's immutable boundary owner:
+        /// grant it on a fresh backend, publish derived tables, revoke it.
+        boundaryResidentPreparation: ?*const fn (ctx: *anyopaque, enabled: bool) anyerror!void = null,
+        boundaryPublishDerived: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PublishCall) anyerror!void = null,
         boundaryLinear: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.LinearCall) anyerror!CT = null,
         boundaryEmbedding: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.EmbeddingCall) anyerror!CT = null,
         boundaryKernel: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.KernelCall) anyerror!CT = null,
@@ -4789,8 +4688,7 @@ pub const ComputeBackend = struct {
         relativeBoundaryAttention: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.RelativeAttentionCall) anyerror!CT = null,
         /// One packed resident Q/K/V projection and the strict FP32 FFN
         /// with its residual norm, with request-local scratch instead of a
-        /// request scope's workspace (`regions.relative_boundary.packedQkv`,
-        /// `fusedFfn`). `boundaryFusedFfnAvailable` reports whether the
+        /// request scope's workspace. `boundaryFusedFfnAvailable` reports whether the
         /// device has the fused program.
         boundaryPackedQkv: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.PackedQkvCall) anyerror!gliner_boundary_device.PackedQkvResult = null,
         boundaryFusedFfn: ?*const fn (ctx: *anyopaque, call: *const gliner_boundary_device.FusedFfnRequest) anyerror!CT = null,
@@ -7115,6 +7013,38 @@ pub const ComputeBackend = struct {
         return try op(self.ptr, qkv, qr_kr, attn_bias, batch, seq_len, num_heads, head_dim);
     }
 
+    /// Test support: boundary entries that all fail, for checking that a
+    /// backend without the device primitives never reaches host math.
+    pub fn installUnavailableBoundaryEntries(vt: *VTable) void {
+        const B = gliner_boundary_device;
+        const Fail = struct {
+            fn upload(_: *anyopaque, _: *const B.UploadCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn weight(_: *anyopaque, _: *const B.WeightCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn activation(_: *anyopaque, _: *const B.ActivationCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn linear(_: *anyopaque, _: *const B.LinearCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn kernel(_: *anyopaque, _: *const B.KernelCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+            fn attention(_: *anyopaque, _: *const B.RelativeAttentionCall) anyerror!CT {
+                return error.UnsupportedGlinerBoundaryDevice;
+            }
+        };
+        vt.boundaryUpload = Fail.upload;
+        vt.boundaryWeight = Fail.weight;
+        vt.boundaryActivation = Fail.activation;
+        vt.boundaryLinear = Fail.linear;
+        vt.boundaryKernel = Fail.kernel;
+        vt.relativeBoundaryAttention = Fail.attention;
+    }
+
     /// Whether this backend has every planned boundary entry.
     pub fn hasBoundaryOps(self: *const ComputeBackend) bool {
         const v = self.vtable;
@@ -7134,6 +7064,20 @@ pub const ComputeBackend = struct {
 
     pub fn boundaryActivation(self: *const ComputeBackend, call: *const gliner_boundary_device.ActivationCall) !CT {
         const op = self.vtable.boundaryActivation orelse return error.UnsupportedGlinerBoundaryDevice;
+        return op(self.ptr, call);
+    }
+
+    pub fn boundaryResidentPreparation(self: *const ComputeBackend, enabled: bool) !void {
+        const op = self.vtable.boundaryResidentPreparation orelse return error.UnsupportedGlinerBoundaryResidentWeights;
+        if (!enabled) return op(self.ptr, false);
+        try self.checkExecutionControl();
+        try op(self.ptr, true);
+        errdefer op(self.ptr, false) catch {};
+        try self.checkExecutionControl();
+    }
+
+    pub fn boundaryPublishDerived(self: *const ComputeBackend, call: *const gliner_boundary_device.PublishCall) !void {
+        const op = self.vtable.boundaryPublishDerived orelse return error.UnsupportedGlinerBoundaryResidentWeights;
         return op(self.ptr, call);
     }
 
@@ -9483,88 +9427,6 @@ test "DeBERTa embeddings forward controls and release cancelled backend outputs"
             try std.testing.expect(!fake.output_live);
             if (has_backend_control) try std.testing.expectEqual(@as(usize, 0), request_probe.checks);
         }
-    }
-}
-
-test "packed boundary QKV releases all outputs and cancels its owned scope on request cancellation" {
-    const Probe = struct {
-        checks: usize = 0,
-        cancelled: bool = false,
-
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.checks += 1;
-            if (self.cancelled) return error.Cancelled;
-        }
-        fn control(self: *@This()) InferenceExecutionControl {
-            return .{ .ptr = self, .check_fn = check };
-        }
-    };
-    const Fake = struct {
-        probe: *Probe,
-        cancel_during: bool,
-        calls: usize = 0,
-        frees: usize = 0,
-        scope_active: bool = true,
-        outputs: [3]u8 = @splat(0),
-
-        fn packedOp(raw: *anyopaque, _: *const gliner_boundary_device.PackedQkvRequest) !gliner_boundary_device.PackedQkvResult {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            if (self.cancel_during) self.probe.cancelled = true;
-            return .{
-                .query = @ptrCast(&self.outputs[0]),
-                .key = @ptrCast(&self.outputs[1]),
-                .value = @ptrCast(&self.outputs[2]),
-            };
-        }
-        fn free(raw: *anyopaque, tensor: CT) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            for (&self.outputs) |*output| if (tensor == @as(CT, @ptrCast(output))) {
-                self.frees += 1;
-                return;
-            };
-            unreachable;
-        }
-        fn scope(raw: *anyopaque, request: *const gliner_boundary_device.ScopeRequest) !gliner_boundary_device.ScopeStats {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            switch (request.*) {
-                .snapshot => {},
-                .cancel => self.scope_active = false,
-                .begin, .finish => unreachable,
-            }
-            return .{ .active = self.scope_active, .generation = 1 };
-        }
-    };
-    const Case = enum { success, pre_cancel, post_cancel };
-    for ([_]Case{ .success, .pre_cancel, .post_cancel }) |case| {
-        var probe = Probe{ .cancelled = case == .pre_cancel };
-        var fake = Fake{ .probe = &probe, .cancel_during = case == .post_cancel };
-        var vtable: ComputeBackend.VTable = undefined;
-        vtable.regions.relative_boundary.packedQkv = Fake.packedOp;
-        vtable.regions.relative_boundary.scope = Fake.scope;
-        vtable.freeTensor = Fake.free;
-        const cb = ComputeBackend{ .ptr = &fake, .vtable = &vtable, .execution_control = probe.control() };
-        const marker: CT = @ptrCast(&fake.outputs[0]);
-        const request = gliner_boundary_device.PackedQkvRequest{
-            .input = marker,
-            .packed_weight = marker,
-            .biases = @splat(marker),
-            .rows = 1,
-            .hidden = 1,
-        };
-        if (case == .success) {
-            const result = try cb.glinerBoundaryPackedQkv(&request);
-            cb.free(result.query);
-            cb.free(result.key);
-            cb.free(result.value);
-            try std.testing.expect(fake.scope_active);
-        } else {
-            try std.testing.expectError(error.Cancelled, cb.glinerBoundaryPackedQkv(&request));
-            try std.testing.expect(!fake.scope_active);
-        }
-        try std.testing.expectEqual(@as(usize, if (case == .pre_cancel) 0 else 1), fake.calls);
-        try std.testing.expectEqual(@as(usize, if (case == .post_cancel or case == .success) 3 else 0), fake.frees);
     }
 }
 

@@ -36624,15 +36624,6 @@ pub fn gliner25NormMirror(self: *CudaCompute, output: buffer_mod.DeviceBuffer, i
     return .{ .generation = self.gliner.relative_cache.publishNorm(output.ptr, count) };
 }
 
-fn gliner25BoundaryFusedFfn(ctx: *anyopaque, request: *const ops.gliner_boundary_device.FusedFfnRequest) anyerror!CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const output = try gliner25DenseFfnLayerNorm(ctx, &.{ .input = request.input, .residual = request.residual, .first_weight = request.first_weight, .first_bias = request.first_bias, .second_weight = request.second_weight, .second_bias = request.second_bias, .layer_norm_weight = request.norm_weight, .layer_norm_bias = request.norm_bias, .rows = request.rows, .hidden_size = request.hidden, .intermediate_size = request.intermediate, .eps = request.eps, .activation = .gelu_exact }) orelse return error.UnsupportedGlinerBoundaryFusedFfn;
-    tensorFromCt(output).resident_owner = self;
-    tensorFromCt(output).strict_resident_training = true;
-    self.boundary_scope.stats.dispatches +|= 5;
-    return output;
-}
-
 pub fn tryGliner25Bf16Attention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool, native: bool) !bool {
     const attention = @import("families/gliner/gliner25_bf16_attention.zig");
     if (!self.gliner25Bf16CapabilitiesAvailable() or attention.planWithReference(batch, sequence, heads, 64, relative, native, self.gliner.bf16_reference) == null) return false;
@@ -39948,15 +39939,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .applyLinearQkvInto = &reducedLinearQkvInto,
             .applyScaledAddScale = &decoderRuntimeApplyScaledAddScaleOp,
         },
-        .relative_boundary = .{
-            .device = &resident_structured.glinerBoundaryDevice,
-            .fusedFfnAvailable = &gliner25Bf16FfnAvailable,
-            .fusedFfn = &gliner25BoundaryFusedFfn,
-            .download = &resident_structured.glinerBoundaryDownload,
-            .scope = &resident_structured.glinerBoundaryScope,
-        },
     },
     .boundaryUpload = &resident_structured.boundaryUpload,
+    .boundaryDownload = &resident_structured.glinerBoundaryDownload,
     .boundaryWeight = &resident_structured.boundaryWeight,
     .boundaryActivation = &resident_structured.boundaryActivation,
     .boundaryQkv = &resident_structured.boundaryQkv,
@@ -51895,7 +51880,7 @@ test "CUDA retained cache storage survives actual cache retirement and releases 
     {
         // Exercise the serving adapter, not just a metadata predicate: its
         // acquire must accept the cache's independently retained handle.
-        const matrix = try cb.glinerBoundaryDevice(&.{ .load_matrix = .{ .name = "held-cache", .rows = 2, .columns = 2, .precision = .f32 } });
+        const matrix = try cb.boundaryWeight(&.{ .source = .matrix, .name = "held-cache", .rows = 2, .columns = 2, .precision = .f32 });
         defer cb.free(matrix);
         const values = try cb.toFloat32(matrix, a);
         defer a.free(values);

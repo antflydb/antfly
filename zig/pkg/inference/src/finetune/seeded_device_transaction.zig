@@ -988,9 +988,9 @@ test "CUDA boundary optimizer rejects nonzero absent accumulators across norm ba
     try std.testing.expectEqual(slots.len, pending.receipt.selected_slots);
     try std.testing.expectEqual(@as(f64, 0), pending.receipt.grad_norm);
     var value: [1]f32 = undefined;
-    try cb.glinerBoundaryDownload(clean, &value);
+    try cb.boundaryDownload(clean, &value);
     try std.testing.expectEqual(@as(f32, 0), value[0]);
-    try cb.glinerBoundaryDownload(dirty, &value);
+    try cb.boundaryDownload(dirty, &value);
     try std.testing.expectEqual(@as(f32, 1), value[0]);
 }
 

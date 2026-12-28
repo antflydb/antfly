@@ -83,7 +83,7 @@ fn finish(a: Allocator, cb: *const ops.ComputeBackend, tape: *seeded.Tape, cotan
     const values = if (cb.kind() == .metal) download: {
         const result = try a.alloc(f32, 2);
         errdefer a.free(result);
-        try cb.glinerBoundaryDownload(try tape.logits(0), result);
+        try cb.boundaryDownload(try tape.logits(0), result);
         break :download result;
     } else try cb.toFloat32(try tape.logits(0), a);
     defer a.free(values);

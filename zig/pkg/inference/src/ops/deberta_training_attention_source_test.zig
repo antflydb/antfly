@@ -283,8 +283,8 @@ fn deviceCase(a: Allocator, device: anytype, case: Case, input: Inputs) !void {
     defer a.free(output_values);
     const gradient_values = try a.alloc(f32, input.gradient.len);
     defer a.free(gradient_values);
-    try cb.glinerBoundaryDownload(output, output_values);
-    try cb.glinerBoundaryDownload(gradient, gradient_values);
+    try cb.boundaryDownload(output, output_values);
+    try cb.boundaryDownload(gradient, gradient_values);
     try compare(case, input.output, output_values, "context");
     try compareGradients(case, input.gradient, gradient_values);
 }

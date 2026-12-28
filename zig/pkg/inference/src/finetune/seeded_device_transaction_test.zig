@@ -489,7 +489,7 @@ fn diagnostic(a: Allocator, cb: *const ops.ComputeBackend, value: CT, expected: 
     else blk: {
         const output = try a.alloc(f32, expected.len);
         errdefer a.free(output);
-        try cb.glinerBoundaryDownload(value, output);
+        try cb.boundaryDownload(value, output);
         break :blk output;
     };
     defer a.free(values);
