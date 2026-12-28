@@ -4217,6 +4217,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed coordinator retries only definitely unsubmitted writes",
             "managed point routing requires an unambiguous",
             "managed point write rechecks the admission cut",
+            "managed cohort peer executor shares a bounded pool",
             "managed point progress follows checkpoint replacement",
             "managed point write budget is shared",
             "managed write recovery requires the original committed decision",

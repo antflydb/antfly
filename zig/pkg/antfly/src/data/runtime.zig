@@ -6608,6 +6608,16 @@ test "managed range operator keys load exact bytes and reject missing files" {
     try std.testing.expectEqualStrings(grant, isolated.grant_secret.?);
 }
 
+test "managed cohort peer executor shares a bounded pool across concurrent delivery lanes" {
+    var ranges = try ManagedRaftRanges.init(std.testing.allocator, std.testing.io, 1);
+    defer ranges.deinit();
+    const config = ranges.executor.cfg;
+    try std.testing.expect(config.keep_alive and config.reuse_resolved_connections);
+    try std.testing.expect(config.resolve_before_connect and !config.cache_resolved_addresses);
+    try std.testing.expect(ranges.executor.executor().supportsConcurrentRequests());
+    try std.testing.expectEqual(0, ranges.executor.resolved_client.config.retry_policy.max_retries);
+}
+
 test "managed point write rechecks the admission cut after waiting for the range lock" {
     var ranges = try ManagedRaftRanges.init(std.testing.allocator, std.testing.io, 1);
     defer ranges.deinit();
@@ -6731,18 +6741,19 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
-        const executor_config = try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
         var incarnation: u128 = 0;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         if (incarnation == 0) return error.InvalidControlReceiptPosition;
-        return .{
+        var ranges: ManagedRaftRanges = .{
             .reads = .init(a, incarnation),
             .alloc = a,
             .io = io,
             .router = .init(a, io, node_id),
             .progress = .{ .io = io },
-            .executor = .init(a, executor_config),
+            .executor = undefined,
         };
+        try @import("../replication/transport/mod.zig").initPeerExecutor(&ranges.executor, a, null);
+        return ranges;
     }
 
     fn nativePlanDigest(self: *ManagedRaftRanges, group: u64) ?@import("../metadata/native_primary_readiness.zig").Digest {

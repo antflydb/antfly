@@ -4367,6 +4367,46 @@ def test_native_encrypted_document_lifecycle(
                 record_property("packaged_admission_client", client)
 
 
+def _cohort_batch_connection_reused(lines):
+    # HAProxy's HTTP log identifies the client address and the TLS listener.
+    # Bound the distance between calls so eventual port recycling during a
+    # long compaction run cannot qualify as reuse.
+    recent = {}
+    for i, line in enumerate(lines):
+        if '"POST /raft/v2/managed-cohort/batch ' not in line or not line.endswith('"'):
+            continue
+        fields = line.split()
+        if len(fields) < 6 or fields[5] != "202" or not fields[2].endswith("~"):
+            continue
+        connection = (fields[0], fields[2])
+        previous = recent.get(connection)
+        if previous is not None and i - previous <= 32:
+            return True
+        recent[connection] = i
+    return False
+
+
+def test_cohort_tls_reuse_requires_two_accepted_batches_on_one_listener():
+    def batch(client, listener, status=202):
+        return (
+            f"127.0.0.1:{client} [time] {listener} peer/raft 0/0/0/4/4 {status} "
+            '"POST /raft/v2/managed-cohort/batch HTTP/1.1"'
+        )
+
+    accepted = batch(43000, "peer0~")
+    assert not _cohort_batch_connection_reused(
+        [
+            accepted,
+            batch(43001, "peer0~"),
+            batch(43000, "peer1~"),
+            batch(43000, "peer0~", 403),
+            accepted[:-1],
+        ]
+    )
+    assert not _cohort_batch_connection_reused([accepted] + [""] * 32 + [accepted])
+    assert _cohort_batch_connection_reused([accepted, batch(43002, "peer0~"), accepted])
+
+
 def _strict_tls_enrollment_cluster(tmp_path, resources):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
@@ -5500,7 +5540,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 }
                 if len(accepted) < required_listeners:
                     return False
-            return True
+            return _cohort_batch_connection_reused(lines)
 
         assert wait_until(observed_cohort_requests, timeout_s=15), (
             cluster.cohort_tls_log.read_text()

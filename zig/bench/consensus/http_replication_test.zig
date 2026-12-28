@@ -35,7 +35,7 @@ test "QuePaxa HTTP peer startup unwinds each allocation failure" {
     const Check = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var executor: transport.StdHttpExecutor = undefined;
-            try antfly.quepaxa.initPeerExecutor(&executor, alloc, 1 << 20);
+            try antfly.replication.transport.initPeerExecutor(&executor, alloc, 1 << 20);
             defer executor.deinit();
             try std.testing.expect(executor.cfg.resolve_before_connect);
             try std.testing.expectEqual(1 << 20, executor.cfg.max_response_bytes);
@@ -73,7 +73,7 @@ test "QuePaxa HTTP peers reuse independent connections across cancellation witho
     const uri = try std.mem.concat(a, u8, &.{ listener.base_uri, antfly.quepaxa.peer_route });
     defer a.free(uri);
     var owner: transport.StdHttpExecutor = undefined;
-    try antfly.quepaxa.initPeerExecutor(&owner, a, 1 << 20);
+    try antfly.replication.transport.initPeerExecutor(&owner, a, 1 << 20);
     defer owner.deinit();
     const executor = owner.executor();
     try std.testing.expect(executor.supportsConcurrentRequests());
@@ -116,7 +116,7 @@ test "QuePaxa HTTP timed peer call reclaims its worker budget after timeout and 
     try cluster.init(group_id);
     defer cluster.deinit();
     var executor: transport.StdHttpExecutor = undefined;
-    try antfly.quepaxa.initPeerExecutor(&executor, a, 1 << 20);
+    try antfly.replication.transport.initPeerExecutor(&executor, a, 1 << 20);
     defer executor.deinit();
     // One controller, one HTTPX request and its watchdog. A stranded
     // task would prevent the next probe from using the same budget.
