@@ -188,21 +188,20 @@ pub const Client = struct {
         cancelled: ?@import("antfly_cancellation").CancellationToken = null,
 
         pub fn deinit(self: *@This()) void {
-            Client.close(self.client);
-            self.* = undefined;
+            self.deinitWithGraph(null);
         }
 
         /// The coordinator has allotted one slice of its cleanup budget
         /// to this owner. Both immutable leases must share that deadline,
         /// even when the graph transport is unresponsive.
         pub fn deinitWithGraph(self: *@This(), graph: ?RetainedSnapshot) void {
-            const child = graph orelse return self.deinit();
+            const cancellation = self.cancelled;
             const end = time.monotonicNs() +| @as(u64, self.client.cleanup_timeout_ms) * std.time.ns_per_ms;
             var cleanup = SnapshotCleanup{};
             cleanup.enqueue(self.client);
-            cleanup.collect(&.{child});
+            if (graph) |child| cleanup.collect(&.{child});
             self.* = undefined;
-            cleanup.finishUntil(end);
+            cleanup.finishLeases(end, cancellation);
         }
 
         fn invoke(self: *@This(), a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
@@ -864,6 +863,12 @@ pub const Client = struct {
         }
 
         fn finishUntil(self: *@This(), deadline_ns: ?u64) void {
+            self.finishLeases(deadline_ns, null);
+        }
+
+        // Fences can hold back writers. Always attempt to release those, even on
+        // cancellation. Only immutable forks may fall back to server-side expiry.
+        fn finishLeases(self: *@This(), deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken) void {
             var budget = @import("search_cohort.zig").Cleanup{ .remaining = self.count, .deadline_ns = deadline_ns };
             // A fence can stop apply. Give each one a chance before spending
             // any remaining allowance on immutable cursor and snapshot leases.
@@ -879,7 +884,7 @@ pub const Client = struct {
                     client.destroy();
                     continue;
                 };
-                Client.close(client);
+                client.closeWithCancellation(cancellation);
             }
             self.count = 0;
         }
@@ -1029,8 +1034,13 @@ pub const Client = struct {
 
     fn close(ptr: *anyopaque) void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = self.token });
-        self.destroy();
+        self.closeWithCancellation(null);
+    }
+
+    fn closeWithCancellation(self: *Client, cancellation: ?@import("antfly_cancellation").CancellationToken) void {
+        defer self.destroy();
+        if (cancellation) |token| token.check() catch return;
+        self.releaseRemoteWithCancellation(.{ .operation = .close, .schema_version = self.schema_version, .token = self.token }, cancellation);
     }
 
     fn rangeProofs(ptr: *anyopaque, alloc: std.mem.Allocator) ![]@import("antfly_local_sources").storage_range_protection.Proof {
@@ -1084,13 +1094,17 @@ pub const Client = struct {
     // A request that exhausted its arena must still be able to retire its
     // owner handles. Only cleanup may draw on this separate transport budget.
     fn releaseRemote(self: *Client, request: rpc.Request) void {
+        self.releaseRemoteWithCancellation(request, null);
+    }
+
+    fn releaseRemoteWithCancellation(self: *Client, request: rpc.Request, cancellation: ?@import("antfly_cancellation").CancellationToken) void {
         std.debug.assert(request.operation == .close or request.operation == .cancel);
         var memory: @import("antfly_local_sources").sql_memory_budget = .{
             .backing = if (@import("builtin").is_test) std.testing.allocator else @import("antfly_platform").allocator.processAllocator(std.heap.smp_allocator),
             .limit = 1024 * 1024,
         };
         const a = memory.allocator();
-        var response = self.callAlloc(a, request) catch return;
+        var response = self.callAllocWithCancellation(a, request, cancellation) catch return;
         response.deinit(a);
     }
 
@@ -1180,6 +1194,7 @@ fn consumerTests() type {
                 graph_ms: ?u32 = null,
                 ranked_ms: ?u32 = null,
                 unexpected: bool = false,
+                cancel_on_dispatch: ?*std.atomic.Value(bool) = null,
 
                 fn release(raw: *anyopaque) void {
                     const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1189,7 +1204,8 @@ fn consumerTests() type {
 
                 fn execute(raw: *anyopaque, _: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
-                    if (request.cancellation != null) self.unexpected = true;
+                    if ((request.cancellation != null) != (self.cancel_on_dispatch != null)) self.unexpected = true;
+                    if (self.cancel_on_dispatch) |signal| signal.store(true, .release);
                     if (std.mem.startsWith(u8, request.uri, "http://graph/")) {
                         if (self.ranked != 0) self.unexpected = true;
                         self.graph += 1;
@@ -1230,6 +1246,29 @@ fn consumerTests() type {
                     if (!local) try std.testing.expect(fixture.graph_ms.? > 0 and fixture.graph_ms.? <= 40);
                     try std.testing.expect(fixture.ranked_ms.? > 0 and fixture.ranked_ms.? <= 80);
                 }
+            }
+
+            // No graph is still one immutable lease, never a zero-timeout RPC.
+            // A cancellation inside graph close must also suppress ranked close.
+            for ([_]enum { expired, cancelled, active, interrupted }{ .expired, .cancelled, .active, .interrupted }) |mode| {
+                var signal = std.atomic.Value(bool).init(mode == .cancelled);
+                fixture = .{ .cancel_on_dispatch = &signal };
+                const rank = try Client.create(a, executor, "http://ranked", "rows", route, 5, 0);
+                rank.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                rank.cleanup_timeout_ms = if (mode == .expired) 0 else 80;
+                var ranked = Client.Ranked{
+                    .client = rank,
+                    .proof = undefined,
+                    .cancelled = @import("antfly_cancellation").CancellationToken.fromAtomic(&signal),
+                };
+                if (mode == .interrupted) {
+                    const child = try Client.create(a, executor, "http://graph", "rows", route, 5, 0);
+                    child.token = .{ .incarnation = 1, .sequence = 2, .slot = 1 };
+                    ranked.deinitWithGraph(Client.localSnapshot(child));
+                } else ranked.deinit();
+                try std.testing.expect(!fixture.unexpected);
+                try std.testing.expectEqual(@as(usize, @intFromBool(mode == .active)), fixture.ranked);
+                try std.testing.expectEqual(@as(usize, @intFromBool(mode == .interrupted)), fixture.graph);
             }
         }
 
