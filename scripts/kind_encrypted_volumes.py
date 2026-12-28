@@ -485,6 +485,8 @@ class VolumeDrill(DataDrill):
             verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
         self.check_bindings(volumes, "restored")
+        for item in volumes:
+            item["restored_auth_sha256"] = self.auth[item["voter"]]["sha256"]
         restored = self.capture_data_checkpoints()
         before = len(self.docs)
         self.write(DATA[0])

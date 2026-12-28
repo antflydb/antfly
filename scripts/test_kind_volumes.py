@@ -213,6 +213,7 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     drill.groups = groups
     drill.shards = len(groups)
     drill.docs = {}
+    drill.auth = {n: {"sha256": f"{100 + n:064x}"} for n in drill.diagnostic_nodes}
     evidence = [
         dict(voter=n, restored_uid=f"uid-{n}", restored_volume=f"pv-{n}")
         for n in drill.diagnostic_nodes
@@ -283,6 +284,8 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     else:
         result = drill.exercise()
         assert result["post_restore_writes"] == len(groups)
+        for row in result["volumes"]:
+            assert row["restored_auth_sha256"] == drill.auth[row["voter"]]["sha256"]
         assert result["post_restore_placement"] == placement
         assert result["post_restore_checkpoints"] == checkpoints()
         assert result["restored_checkpoints"] != result["post_restore_checkpoints"]

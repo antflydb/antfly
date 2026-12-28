@@ -52,6 +52,7 @@ from recovery.key_dependency import (
 from recovery.index_controls import WAL_CONTROLS
 from recovery.kind_receipts import (
     DataProgress,
+    auth_receipt,
     checked_controls,
     data_groups,
     verify_receipts,
@@ -323,6 +324,9 @@ def verify_restarts(report, voters):
     pods = set()
     bindings = set()
     claims = {}
+    stores = {row["store_id"] for row in rows}
+    envelopes = {row["envelope_sha256"] for row in rows}
+    owners = set()
     for restart, check in zip(restarts, checks, strict=True):
         voter = restart["voter"]
         if (
@@ -337,6 +341,18 @@ def verify_restarts(report, voters):
         if not isinstance(claim, str) or not claim or claim in claims.values():
             raise ValueError("invalid restart PVC inventory")
         claims[voter] = claim
+        auth = restart.get("auth", {})
+        owner = auth.get("key_dependency", {}).get("member")
+        if (
+            auth_receipt(voter, owner, auth) != auth
+            or owner in owners
+            or auth["store_id"] in stores
+            or auth["sha256"] in envelopes
+        ):
+            raise ValueError("duplicate or invalid kind auth enrollment")
+        owners.add(owner)
+        stores.add(auth["store_id"])
+        envelopes.add(auth["sha256"])
         if restart.get("worker_stops") != [name for name, _ in ROTATION_STOPS]:
             raise ValueError("incomplete rotation worker stops")
         binding = restart.get("checkpoint_sha256")
@@ -482,7 +498,7 @@ def _verify_lite(report):
         raise ValueError("inconsistent kind Lite recovery")
 
 
-def _verify_volumes(report, claims):
+def _verify_volumes(report, claims, auth):
     copies = report["volumes"]
     if not isinstance(copies, list) or len(copies) != len(claims):
         raise ValueError("incomplete volume recovery")
@@ -505,6 +521,8 @@ def _verify_volumes(report, claims):
         voter = row["voter"]
         if type(voter) is not int or claims.get(voter) != row["source_uid"]:
             raise ValueError("volume source differs from rotation PVC")
+        if row.get("restored_auth_sha256") != auth[voter]:
+            raise ValueError("restored auth differs from rotation PVC")
         if (
             type(row.get("archive_bytes")) is not int
             or not VOLUME_OVERHEAD
@@ -515,7 +533,7 @@ def _verify_volumes(report, claims):
     _count(
         report,
         "restored_envelopes",
-        len(report["rotations"]) + len(report["catalog_rotations"]),
+        len(report["rotations"]) + len(report["catalog_rotations"]) + len(auth),
     )
     _count(report, "post_restore_writes", len(data_groups(report)))
 
@@ -529,7 +547,10 @@ def _verify_fleet(report, audit):
         incarnation, applications = identity
         progress = DataProgress(applications)
     claims = verify_restarts(report, order)
+    auth = {row["voter"]: row["auth"]["sha256"] for row in report["rotation_restarts"]}
     cold = report["cold_catalog"]
+    if cold.get("auth_sha256") != [auth[n] for n in (1, 2, 3)]:
+        raise ValueError("cold catalog auth inventory changed")
     if cold["pvc_uids"] != [claims[n] for n in (1, 2, 3)]:
         raise ValueError("cold catalog PVC inventory changed")
     groups = () if catalog else data_groups(report)
@@ -563,6 +584,8 @@ def _verify_fleet(report, audit):
         _count(row, "local_rows", 7 * width)
         if row["pvc_uid"] != claims[voter]:
             raise ValueError("isolated recovery PVC changed")
+        if row.get("auth_sha256") != auth[voter]:
+            raise ValueError("isolated recovery auth changed")
     progress.after_isolation(report["isolated_reopens"])
     progress.after_write(report.get("post_recovery_checkpoints"))
     _count(report, "post_recovery_writes", width)
@@ -570,7 +593,7 @@ def _verify_fleet(report, audit):
     if volumes:
         progress.sample(report.get("restored_checkpoints"), (4, 5, 6))
         progress.after_write(report.get("post_restore_checkpoints"))
-        _verify_volumes(report, claims)
+        _verify_volumes(report, claims, auth)
 
 
 def _check_run(report, *, cluster=None, max_age=None):

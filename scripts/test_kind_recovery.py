@@ -216,6 +216,20 @@ def report(gen):
     )
 
 
+def auth_report(node):
+    row = report(1)
+    row.pop("wal_controls")
+    row.update(
+        store_id=f"{100 + node:032x}",
+        sha256=f"{100 + node:064x}",
+        wrapping_key_id=f"{node}-auth",
+    )
+    row["key_dependency"].update(
+        member=f"antfly/auth-store/v1/{200 + node:032x}", key_reference=f"{node}-auth"
+    )
+    return row
+
+
 def pod_log(receipt):
     row = receipt.copy()
     controls = row.pop("wal_controls")
@@ -392,6 +406,118 @@ fi
         check=False,
     )
     assert (result.returncode == 0) == accepted
+
+
+def test_all_kind_voters_keep_independent_auth_across_rotation(monkeypatch):
+    import kind_encrypted_data as data
+    import kind_encrypted_voters as voters
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    secrets = {}
+
+    def create(kind, name, **fields):
+        if kind == "Secret":
+            secrets[name] = fields["stringData"]
+
+    monkeypatch.setattr(drill, "create", create)
+    monkeypatch.setattr(drill, "connect", lambda _: None)
+    monkeypatch.setattr(drill, "check", lambda: None)
+    monkeypatch.setattr(drill, "wait_for_registration", lambda: None)
+    for module in (voters, data):
+        monkeypatch.setattr(module, "run", lambda _: "127.0.0.1")
+    drill.start()
+    password = "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"
+    assert password not in secrets["peers"]
+    assert secrets["bootstrap"][password] == drill.api.credentials[password]
+    for node in drill.diagnostic_nodes:
+        old, new = (secrets[f"voter-{node}-{gen}"] for gen in (1, 2))
+        assert old["auth"] == new["auth"]
+        assert json.loads(new["auth"])["active"] == f"{node}-auth"
+        roles = voters.CATALOG_STORES if node in voters.NODES else data.ROLES
+        assert all(old[role] != new[role] for role in roles)
+        for generation in (1, 2):
+            pod = drill.voter_pod(node, generation)["spec"]["containers"][0]
+            env = {item["name"]: item["value"] for item in pod["env"]}
+            assert env["ANTFLY_AUTH_DIRECTORY_KEYRING"] == "/current/auth"
+            sources = [item["secretRef"]["name"] for item in pod["envFrom"]]
+            assert ("bootstrap" in sources) == (generation == 1)
+
+
+def test_kind_auth_checks_durable_owner_and_retains_no_credentials(monkeypatch):
+    import base64
+    import zlib
+
+    import kind_encrypted_voters as voters
+
+    drill = voters.Drill("unused", "fixture", "fixture")
+    row = auth_report(4)
+    owner = row["key_dependency"]["member"]
+    checkpoint = (
+        b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(owner.split("/")[-1])
+    )
+    checkpoint += zlib.crc32(checkpoint).to_bytes(4, "little")
+    account_reads = []
+
+    def execute(cmd):
+        if cmd[-2] == "base64":
+            assert cmd[-1] == voters.AUTH_ROOT + "/root_identity.checkpoint"
+            return base64.b64encode(checkpoint).decode() + "\n"
+        assert cmd[-4:] == [
+            "verify-directory-key",
+            voters.AUTH_ROOT + "/directory.key",
+            owner,
+            "/current/auth",
+        ]
+        return json.dumps(dict(row, secret="discard"))
+
+    monkeypatch.setattr(voters, "run", execute)
+    monkeypatch.setattr(
+        voters, "verify_account", lambda address, _: account_reads.append(address)
+    )
+    drill.verify_auth(4, "source")
+    drill.verify_auth(4, "restored")
+    assert drill.auth[4] == row
+    assert account_reads == ["source", "restored"]
+    row["sha256"] = "b" * 64
+    with pytest.raises(RuntimeError, match="auth enrollment changed"):
+        drill.verify_auth(4, "changed")
+
+
+@pytest.mark.parametrize("anonymous,authorized", [(200, 200), (403, 302), (401, 200)])
+def test_kind_account_probe_requires_denial_then_direct_read(
+    monkeypatch, anonymous, authorized
+):
+    from types import SimpleNamespace
+
+    import kind_encrypted_voters as voters
+
+    requests = []
+
+    class Connection:
+        def __init__(self, address, timeout):
+            assert address == "127.0.0.1:12345"
+            assert timeout > 0
+
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/auth/v1/me")
+            requests.append("Authorization" in headers)
+
+        def getresponse(self):
+            return SimpleNamespace(
+                status=authorized if requests[-1] else anonymous,
+                read=lambda: b'{"username":"admin"}',
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(voters, "HTTPConnection", Connection)
+    if anonymous == 200 or authorized != 200:
+        with pytest.raises(RuntimeError):
+            voters.verify_account("127.0.0.1:12345", "fixture")
+    else:
+        voters.verify_account("127.0.0.1:12345", "fixture")
+    assert requests == ([False] if anonymous == 200 else [False, True])
 
 
 def test_cold_launch_mounts_only_replacement_key(monkeypatch):
@@ -669,6 +795,7 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
     claims = {n: f"claim-{n}" for n in voters.NODES}
     monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: len(targets))
     drill.receipts = {"docs": 41}
+    drill.auth = {n: auth_report(n) for n in voters.NODES}
     drill.forwards.update(dict.fromkeys(voters.NODES))
     events = []
 
@@ -706,6 +833,7 @@ def test_cold_catalog_requires_outage_and_same_catalog(monkeypatch, fault):
         return
     assert drill.recover_catalog(claims) == {
         "pvc_uids": list(claims.values()),
+        "auth_sha256": [auth_report(n)["sha256"] for n in voters.NODES],
         "tables": 1,
     }
     assert events[:6] == [
@@ -793,8 +921,16 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
     targets = [("wal", "wal", "journal")]
     path = "/disk/replicas/wal/directory.key"
     digest = "2" * 64
-    monkeypatch.setattr(voters, "run", lambda cmd: f"{digest}  {path}\n")
-    assert drill.verify_envelopes(3, targets) == 1
+    drill.auth[3] = auth_report(3)
+    auth = f"{drill.auth[3]['sha256']}  {voters.AUTH_ROOT}/directory.key"
+    original = f"{digest}  {path}"
+
+    def inventory(cmd):
+        assert voters.AUTH_ROOT in cmd
+        return f"{original}\n{auth}\n"
+
+    monkeypatch.setattr(voters, "run", inventory)
+    assert drill.verify_envelopes(3, targets) == 2
     with pytest.raises(ValueError):
         drill.verify_envelopes(3, [("wal", "wal", "unexpected-owner")])
     with pytest.raises(ValueError):
@@ -802,9 +938,10 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
     with pytest.raises(RuntimeError, match="inventory"):
         drill.verify_envelopes(3, targets + [("data", "other", "apply")])
     for output in [
-        f"{digest}  {path}\n{digest}  /disk/replicas/extra/directory.key",
-        f"{'1' * 64}  {path}",
-        f"{digest}  {path}.old",
+        original,  # rotated roles alone omit the separately keyed auth directory
+        f"{original}\n{auth}\n{digest}  /disk/replicas/extra/directory.key",
+        f"{'1' * 64}  {path}\n{auth}",
+        f"{original}.old\n{auth}",
         "",
     ]:
         monkeypatch.setattr(voters, "run", lambda cmd: output)
@@ -949,6 +1086,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     drill = voters.Drill("unused", "fixture", "fixture")
     drill.binary = "a" * 64
     drill.claims = {3: "claim"}
+    drill.auth[3] = auth_report(3)
     from recovery.kind_rotation import Rotation
 
     objects = {}
@@ -1419,6 +1557,7 @@ def fleet_report(audit="kind-volume-recovery"):
             dict(
                 voter=node,
                 pvc_uid=claims[node],
+                auth=auth_report(node),
                 inventory_pod_uid=f"prepare-{node}",
                 interrupted_pod_uid=f"old-{node}",
                 worker_stops=[
@@ -1437,7 +1576,9 @@ def fleet_report(audit="kind-volume-recovery"):
     )
     report["offline_writes"] = 3
     report["cold_catalog"] = dict(
-        pvc_uids=[claims[n] for n in (1, 2, 3)], tables=7 if catalog else 1
+        pvc_uids=[claims[n] for n in (1, 2, 3)],
+        tables=7 if catalog else 1,
+        auth_sha256=[auth_report(n)["sha256"] for n in (1, 2, 3)],
     )
     for index, check in enumerate(report["rolling_checks"]):
         rows = [3, 5, 7, 7, 7, 7][index]
@@ -1452,18 +1593,25 @@ def fleet_report(audit="kind-volume-recovery"):
             writes=8,
             post_recovery_writes=1,
             isolated_reopens=[
-                dict(voter=n, pvc_uid=claims[n], local_rows=7) for n in (4, 5, 6)
+                dict(
+                    voter=n,
+                    pvc_uid=claims[n],
+                    local_rows=7,
+                    auth_sha256=auth_report(n)["sha256"],
+                )
+                for n in (4, 5, 6)
             ],
         )
     if audit == "kind-volume-recovery":
         report.update(
             writes=9,
             post_restore_writes=1,
-            restored_envelopes=24,
+            restored_envelopes=30,
             volumes=[
                 dict(
                     voter=n,
                     source_uid=claims[n],
+                    restored_auth_sha256=auth_report(n)["sha256"],
                     source_volume=f"source-{n}",
                     restored_uid=f"new-{n}",
                     restored_volume=f"restored-{n}",
@@ -1486,7 +1634,10 @@ def fleet_report(audit="kind-volume-recovery"):
     "section,field,value",
     [
         (None, "volumes", []),
-        (None, "restored_envelopes", 23),
+        (None, "restored_envelopes", 24),
+        ("cold_catalog", "auth_sha256", []),
+        ("isolated_reopens", "auth_sha256", auth_report(5)["sha256"]),
+        ("volumes", "restored_auth_sha256", auth_report(2)["sha256"]),
         (None, "post_restore_writes", True),
         (None, "writes", 8),
         (None, "post_recovery_writes", 0),
@@ -1746,6 +1897,21 @@ def test_replay_rechecks_mounted_report_after_qualification(tmp_path, monkeypatc
         )
 
 
+@pytest.mark.parametrize("voter", [1, 4])
+def test_saved_fleet_requires_auth_even_with_recomputed_digest(voter):
+    from recovery.kind import rotation_receipt_digest
+
+    report = fleet_report()
+    restart = next(row for row in report["rotation_restarts"] if row["voter"] == voter)
+    del restart["auth"]
+    rows = report["rotations"] + report["catalog_rotations"]
+    restart["rotation_receipts_sha256"] = rotation_receipt_digest(
+        rows, restart, report["binary_sha256"]
+    )
+    with pytest.raises(ValueError, match="auth"):
+        qualify_report(report, None)
+
+
 def multi_volume_report():
     report = fleet_report()
     for check in [report, *report["rolling_checks"]]:
@@ -1762,7 +1928,7 @@ def multi_volume_report():
         "post_restore_writes",
     ):
         report[key] *= 3
-    report["restored_envelopes"] = 48
+    report["restored_envelopes"] = 54
     if "isolated_reopens" in report:
         add_checkpoints(report)
     return add_receipts(report)

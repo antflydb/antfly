@@ -21,6 +21,7 @@ local-path storage, and a preloaded Antfly image with a POSIX shell. Each voter
 has a dedicated PVC. The drill removes its own namespace on exit.
 """
 
+import base64
 import json
 import secrets
 import selectors
@@ -28,9 +29,12 @@ import subprocess
 import sys
 import time
 import urllib.error
+from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
 
+from recovery.envelope_rotation import verification_command
+from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import (
     binary_digest,
     control_digest,
@@ -40,7 +44,7 @@ from recovery.kind import (
     rotation_receipt_digest,
     rotation_scripts,
 )
-from recovery.kind_receipts import verify_reopened
+from recovery.kind_receipts import AUTH_ROOT, auth_receipt, verify_reopened
 from recovery.kind_rotation import Rotation
 from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
 
@@ -67,6 +71,42 @@ def keyring(key_id):
     return json.dumps(
         {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]}
     )
+
+
+def voter_env(roles):
+    return [
+        {"name": "ANTFLY_AUTH_DIRECTORY_KEYRING", "value": "/current/auth"},
+        *(
+            {
+                "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
+                "value": f"/current/{role}",
+            }
+            for role in roles
+        ),
+    ]
+
+
+def verify_account(address, password):
+    # Use this pod's loopback forward directly. Do not send credentials to
+    # an environment proxy or follow a redirect to a different voter.
+    if not address.startswith("127.0.0.1:"):
+        raise RuntimeError("unexpected auth probe address")
+    auth = base64.b64encode(f"admin:{password}".encode()).decode()
+    for headers in ({}, {"Authorization": "Basic " + auth}):
+        conn = HTTPConnection(address, timeout=8)
+        try:
+            conn.request("GET", "/auth/v1/me", headers=headers)
+            response = conn.getresponse()
+            if not headers:
+                if response.status not in (401, 403):
+                    raise RuntimeError("expected an anonymous auth rejection")
+            elif (
+                response.status != 200
+                or json.loads(response.read()).get("username") != "admin"
+            ):
+                raise RuntimeError("could not reopen the original admin account")
+        finally:
+            conn.close()
 
 
 def voter_scheduling(role):
@@ -112,6 +152,7 @@ class Drill:
             cluster={},
             credentials={
                 "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": secrets.token_hex(32),
+                "ANTFLY_BOOTSTRAP_ADMIN_INSTANCE": secrets.token_hex(16),
                 "ANTFLY_QUEPAXA_PEER_KEY": secrets.token_hex(32),
                 "ANTFLY_INTERNAL_SERVICE_SECRET": secrets.token_hex(32),
                 "ANTFLY_INTERNAL_SERVICE_ISSUER": "kind-qualification",
@@ -119,6 +160,7 @@ class Drill:
         )
         self.forwards = {}
         self.receipts = {}
+        self.auth = {}
         self.peers = {}
         self.evidence = []
         self.restarts = []
@@ -137,7 +179,12 @@ class Drill:
         )
 
     def provision(self):
-        self.create("Secret", "peers", stringData=self.api.credentials)
+        # An empty replacement auth store cannot recreate the admin. Only
+        # the initial pods receive the bootstrap password.
+        peers = self.api.credentials.copy()
+        password = "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"
+        self.create("Secret", "bootstrap", stringData={password: peers.pop(password)})
+        self.create("Secret", "peers", stringData=peers)
         for node in NODES:
             name = f"voter-{node}"
             self.create(
@@ -168,11 +215,13 @@ class Drill:
                     "resources": {"requests": {"storage": "1Gi"}},
                 },
             )
+            auth = keyring(f"{node}-auth")
             for generation, mode in enumerate(("provision", "recover"), 1):
                 keys = {
                     role: keyring(f"{node}-{role}-{generation}")
                     for role in CATALOG_STORES
                 }
+                keys["auth"] = auth
                 keys["profile"] = json.dumps(
                     {
                         "group": CATALOG_GROUP,
@@ -256,16 +305,14 @@ class Drill:
                     "command": command,
                     "readinessProbe": {"tcpSocket": {"port": 9011}, "periodSeconds": 1},
                     "envFrom": [{"secretRef": {"name": "peers"}}],
-                    "env": [
-                        {
-                            "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
-                            "value": f"/current/{role}",
-                        }
-                        for role in CATALOG_STORES
-                    ],
+                    "env": voter_env(CATALOG_STORES),
                 }
             ],
         }
+        if generation == 1:
+            spec["containers"][0]["envFrom"].append(
+                {"secretRef": {"name": "bootstrap"}}
+            )
         if rotation_step is not None:
             if generation != 2 or rotation_step not in (
                 "prepare-rotation",
@@ -348,6 +395,25 @@ class Drill:
             if not address or address[0] != "Forwarding":
                 raise RuntimeError(f"port-forward failed for {name}")
         self.api.cluster[str(node)] = {"orchestration_url": "http://" + address[2]}
+        self.verify_auth(node, address[2])
+
+    def verify_auth(self, node, address):
+        # Both catalog and data voters open a local account database beside
+        # the replica tree. Re-derive its owner on every new pod, including
+        # the first boot and the replacement PVC.
+        command = self.kube + ["exec", f"voter-{node}", "--"]
+        encoded = run(command + ["base64", AUTH_ROOT + "/root_identity.checkpoint"])
+        identity = data_root_id(base64.b64decode(encoded.strip(), validate=True))
+        owner = "antfly/auth-store/v1/" + identity.hex()
+        verify = verification_command(CLI, AUTH_ROOT, owner, "/current/auth")
+        observed = json.loads(
+            run(command + list(map(str, verify))), object_pairs_hook=unique_fields
+        )
+        receipt = auth_receipt(node, owner, observed)
+        if node in self.auth and self.auth[node] != receipt:
+            raise RuntimeError(f"auth enrollment changed on voter {node}")
+        verify_account(address, self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"])
+        self.auth[node] = receipt
 
     def disconnect(self, node):
         proc = self.forwards.pop(node)
@@ -424,6 +490,7 @@ class Drill:
         if not expected or len(rows) != len(targets) or digests.keys() != expected:
             raise RuntimeError("incomplete envelope inventory")
         verify_reopened(rows, node, targets)
+        digests[AUTH_ROOT + "/directory.key"] = self.auth[node]["sha256"]
         output = run(
             self.kube
             + [
@@ -432,6 +499,7 @@ class Drill:
                 "--",
                 "find",
                 "/disk/replicas",
+                AUTH_ROOT,
                 "-name",
                 "directory.key",
                 "-exec",
@@ -444,7 +512,7 @@ class Drill:
             f"{digest}  {path}" for path, digest in digests.items()
         ):
             raise RuntimeError(f"reopened envelope mismatch on voter {node}")
-        return len(rows)
+        return len(digests)
 
     def complete_rotation(self, node, receipts):
         stores = [item["store_id"] for item in [*self.evidence, *receipts]]
@@ -506,6 +574,7 @@ class Drill:
             resumed_pod_uid=resumed,
             checkpoint_sha256=binding,
             wal_controls_sha256=control_digest(receipts, node),
+            auth=self.auth[node],
         )
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             receipts, restart, self.binary
@@ -556,7 +625,11 @@ class Drill:
                 raise RuntimeError("catalog PVC replaced")
             self.verify_envelopes(node, self.catalog_stores(node))
         self.check()
-        return {"pvc_uids": [claims[n] for n in NODES], "tables": len(self.receipts)}
+        return {
+            "pvc_uids": [claims[n] for n in NODES],
+            "tables": len(self.receipts),
+            "auth_sha256": [self.auth[n]["sha256"] for n in NODES],
+        }
 
     def exercise(self):
         self.provision()

@@ -25,7 +25,7 @@ import time
 from urllib.error import URLError
 from urllib.parse import quote
 
-from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
+from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, voter_env
 from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import (
@@ -127,13 +127,7 @@ class DataDrill(Drill):
             for peer in self.peers.values():
                 command.extend(["--metadata-api", peer["orchestration_url"]])
             container["command"] = command
-            container["env"] = [
-                {
-                    "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
-                    "value": f"/current/{role}",
-                }
-                for role in (*ROLES, "data_snapshot")
-            ]
+            container["env"] = voter_env((*ROLES, "data_snapshot"))
             container["env"].append(
                 {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
             )
@@ -189,9 +183,10 @@ class DataDrill(Drill):
                     "resources": {"requests": {"storage": "2Gi"}},
                 },
             )
+            auth = keyring(f"{node}-auth")
             for generation in (1, 2):
                 keys = {role: keyring(f"{node}-{role}-{generation}") for role in ROLES}
-                keys.update(config=config, data_snapshot=transfer)
+                keys.update(config=config, data_snapshot=transfer, auth=auth)
                 self.create("Secret", f"{name}-{generation}", stringData=keys)
             self.launch(node, 1)
         for node in DATA:
@@ -586,6 +581,7 @@ class DataDrill(Drill):
                     voter=node,
                     pvc_uid=self.claims[node],
                     local_rows=len(self.docs),
+                    auth_sha256=self.auth[node]["sha256"],
                     data_checkpoints=capture,
                 )
             )

@@ -17,6 +17,7 @@
 
 import re
 
+from recovery.evidence import auth_root_id
 from recovery.index_controls import WAL_CONTROLS
 from recovery.replica_roster import (
     check_placement_sample,
@@ -32,6 +33,36 @@ from recovery.quepaxa import (
     data_directories,
     data_store_count,
 )
+
+
+AUTH_ROOT = "/disk/data/metadata/auth"
+
+
+def auth_receipt(node, owner, row):
+    """Require the independent local auth key and retain only public evidence."""
+    if not isinstance(row, dict) or not auth_root_id(owner):
+        raise ValueError("missing or invalid kind auth receipt")
+    dependency = EnvelopeDependency.directory_receipt(row, owner=owner, path=AUTH_ROOT)
+    if (
+        dependency.key_reference != f"{node}-auth"
+        or dependency.cipher != "aes256-gcm"
+        or not int(row["store_id"], 16)
+        or not valid_source_pin(row["sha256"])
+    ):
+        raise ValueError("unexpected kind auth key or enrollment")
+    return {
+        field: row[field]
+        for field in (
+            "format",
+            "store_id",
+            "sha256",
+            "index_format",
+            "required_wal_cipher",
+            "envelope_cipher",
+            "wrapping_key_id",
+            "key_dependency",
+        )
+    }
 
 
 def data_groups(report):
