@@ -10503,7 +10503,7 @@ pub const MetadataHttpService = struct {
         var owned_backend_runtime: ?backend_runtime_mod.BackendRuntimeHandle = null;
         errdefer if (owned_backend_runtime) |*runtime| runtime.deinit();
         const backend_runtime = cfg.backend_runtime orelse blk: {
-            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{});
+            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .catalog_server);
             break :blk owned_backend_runtime.?.ptr();
         };
         var http_deps = deps.http;
@@ -10595,7 +10595,7 @@ pub const MetadataHttpService = struct {
         self.backend_runtime_mutex.lockUncancelable(std.Options.debug_io);
         defer self.backend_runtime_mutex.unlock(std.Options.debug_io);
         if (self.backend_runtime == null) {
-            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .{});
+            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .catalog_server);
             self.backend_runtime = self.owned_backend_runtime.?.ptr();
         }
         if (self.backend_runtime) |runtime| return runtime;

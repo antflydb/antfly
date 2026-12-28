@@ -7919,7 +7919,7 @@ pub fn runFromIterator(
         try storage_kernel_context.configureNativeQueries(retained_setup);
     }
 
-    var node_backend_runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .{});
+    var node_backend_runtime = try antfly.db.background_runtime.BackendRuntimeHandle.init(alloc, .catalog_server);
     defer {
         supervisor.enterShutdownStage(.backend);
         node_backend_runtime.deinit();

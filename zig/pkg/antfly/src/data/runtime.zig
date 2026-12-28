@@ -22539,7 +22539,7 @@ pub const DataServer = struct {
         lockAtomic(&self.backend_runtime_mutex);
         defer self.backend_runtime_mutex.unlock();
         if (self.backend_runtime == null) {
-            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .{});
+            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .catalog_server);
             self.backend_runtime = self.owned_backend_runtime.?.ptr();
         }
         if (self.backend_runtime) |ptr| {
@@ -48936,7 +48936,7 @@ pub const DataServer = struct {
         errdefer if (owned_backend_runtime) |*runtime| runtime.deinit();
         var backend_runtime = cfg.backend_runtime;
         if (backend_runtime == null) {
-            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{});
+            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .catalog_server);
             backend_runtime = owned_backend_runtime.?.ptr();
         }
         const api_io = backend_runtime.?.apiIo() orelse return error.HttpRuntimeUnavailable;

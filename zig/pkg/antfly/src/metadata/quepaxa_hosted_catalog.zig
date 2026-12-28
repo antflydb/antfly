@@ -58,7 +58,7 @@ pub fn Runtime(comptime Group: type) type {
                 .group = group,
                 .listener = .{ .io = group.peer.io },
                 .executor = undefined,
-                .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .{}),
+                .backend_runtime = try backend.BackendRuntimeHandle.init(alloc, .catalog_server),
                 // This process reaches every storage owner through its data endpoint.
                 .router = router_mod.CatalogBackedGroupRouter.init(catalog, 0),
                 .issuers = router_mod.CatalogBackedGroupRouter.init(catalog, group.peer.log.config.node),

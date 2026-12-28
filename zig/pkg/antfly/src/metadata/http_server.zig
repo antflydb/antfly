@@ -59,13 +59,7 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
-/// Registration and partition recovery can nest retained catalog apply and
-/// schema projection inside a request. Debug frames exceed 16 MiB on both
-/// Linux and macOS. Use the same budget for peer, admin and worker threads.
-pub const catalog_handler_stack_size: usize = if (@import("builtin").mode == .debug)
-    32 * 1024 * 1024
-else
-    std.Thread.SpawnConfig.default_stack_size;
+pub const catalog_handler_stack_size = @import("antfly_local_sources").runtime_thread_config.catalog_stack_size;
 
 pub const MetadataHttpServerConfig = struct {
     setting_authority_secret: ?[]const u8 = null,
