@@ -10993,7 +10993,7 @@ pub const AntflyApiHandler = struct {
     fn sqlConnectionError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         if (metadata_authority.isRetryableError(err)) return metadataNotLeaderResponse(ctx);
         var buffer: [256]u8 = undefined;
-        return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{ .code = sql_execution.sqlState(err), .message = sql_execution.diagnosticMessage(err, &buffer) });
+        return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{ .code = sql_execution.sqlState(err), .message = sql_execution.diagnosticMessage(err, &buffer), .retryable = sql_execution.diagnostic(err).retryable });
     }
 
     pub fn openSQLConnection(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11028,7 +11028,8 @@ pub const AntflyApiHandler = struct {
             defer setting_scratch.deinit();
             var capture_adapter: sql_execution.Adapter = .{ .server = self.api_server, .identity = &identity, .context = operationContext(ctx, identity), .database = parsed.value.database, .namespace = parsed.value.namespace };
             const capture = capture_adapter.settingCapture().?;
-            const raw = try capture.owner.load(capture.owner.ptr, setting_scratch.allocator(), capture.scope);
+            const raw = capture.owner.load(capture.owner.ptr, setting_scratch.allocator(), capture.scope) catch |err|
+                return @import("antfly_local_sources").sql_errors.catalogReadError(err);
             login_defaults = try @import("antfly_local_sources").sql_setting_catalog.Baseline.init(ctx.allocator, raw);
             for (raw.definitions, login_defaults.?.entries) |definition, entry| {
                 if (!std.ascii.eqlIgnoreCase(definition.name, "statement_timeout")) continue;

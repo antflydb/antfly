@@ -109,6 +109,9 @@ accept integer milliseconds or quoted `ms`, `s`, and `min` units. Session change
 inside a transaction commit/roll back with it; local changes expire at the
 transaction boundary; savepoint rollback restores both values. Zero disables
 the client-requested timeout but never the operator's hard statement deadline.
+The server reserves the last 5% of the hard limit, up to one second, for
+canceling work and sending the result. A shorter client limit still applies
+in full. If cleanup exceeds the hard limit, the watchdog closes the connection.
 `SET [SESSION|LOCAL] application_name`, `SHOW application_name`, and
 `RESET application_name` accept at most 128 bytes of UTF-8 text without
 control characters. Startup `application_name` obeys the same bound. Local and

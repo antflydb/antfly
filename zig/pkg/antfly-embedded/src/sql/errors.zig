@@ -152,6 +152,34 @@ pub fn commandAdmissionError(err: anyerror) anyerror {
     };
 }
 
+/// A failed catalog read can be repeated without changing its input
+/// generation. This alone is never evidence that a write was not submitted.
+pub fn catalogReadUnavailable(err: anyerror) bool {
+    return switch (err) {
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.StorageKernelOwnerUnavailable,
+        error.NotLeader,
+        error.GroupLeaderUnavailable,
+        error.LeaderUnavailable,
+        error.UnknownGroup,
+        error.ReadIndexTimeout,
+        error.MetadataSnapshotUnavailable,
+        error.CatalogRoutingSnapshotTimeout,
+        => true,
+        else => false,
+    };
+}
+
+/// Use only for a read or a proved refusal during admission. Preserve an
+/// unknown outcome even if the action was preceded by successful reads.
+pub fn catalogReadError(err: anyerror) anyerror {
+    const classified = commandAdmissionError(err);
+    if (classified == error.SqlCommandAdmissionUnavailable or classified == error.QuorumUnavailable or
+        catalogReadUnavailable(classified)) return error.SqlStatementReadUnavailable;
+    return classified;
+}
+
 pub fn describe(err: anyerror) Diagnostic {
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {

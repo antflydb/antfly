@@ -140,6 +140,8 @@ const Mock = struct {
     namespace_count: usize = 0,
     namespace_checks: usize = 0,
     track_sql_connection_start: bool = false,
+    setting_load_error: ?anyerror = null,
+    connection_start_error: ?anyerror = null,
     sql_connection_starts: usize = 0,
     sql_connection_start_delay_ms: u32 = 0,
     saw_distinct_owner_namespace: bool = false,
@@ -210,6 +212,7 @@ const Mock = struct {
         if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
         try request.check();
         self.sql_connection_starts += 1;
+        if (self.connection_start_error) |err| return err;
     }
     fn openReplication(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !backend.ReplicationSession {
         const self: *Mock = @ptrCast(@alignCast(raw));
@@ -318,6 +321,7 @@ const Mock = struct {
     fn loadSettings(raw: *anyopaque, alloc: std.mem.Allocator, _: backend.Identity, request: backend.Request) !@import("antfly_local_sources").sql_setting_catalog.RawSnapshot {
         const self: *Mock = @ptrCast(@alignCast(raw));
         self.setting_snapshots += 1;
+        if (self.setting_load_error) |err| return err;
         const definitions = try alloc.alloc(@import("antfly_local_sources").sql_setting_catalog.Definition, if (self.role_timeout_default != null) 4 else 3);
         definitions[0] = .{ .identity = .{ .id = 1, .generation = self.setting_generation }, .name = "app.limit", .kind = .integer, .session_writable = true, .default = .{ .integer = 3 } };
         definitions[1] = .{ .identity = .{ .id = 2, .generation = 1 }, .name = "app.tenant", .kind = .string, .policy_sensitive = true, .default = .{ .string = "owner" } };
@@ -3275,6 +3279,32 @@ test "pgwire allocation failures release prepared portal and result owners" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailureTranscript, .{input.written()});
 }
 
+test "pgwire startup separates catalog read refusals from uncertain connection enrollment" {
+    for ([_]struct { settings: ?anyerror = null, enrollment: ?anyerror = null, expected: anyerror, code: []const u8, retryable: bool }{
+        .{ .settings = error.MetadataSnapshotUnavailable, .expected = error.SqlStatementReadUnavailable, .code = "53300", .retryable = true },
+        .{ .settings = error.QuorumUnavailable, .expected = error.SqlStatementReadUnavailable, .code = "53300", .retryable = true },
+        .{ .settings = error.Forbidden, .expected = error.Forbidden, .code = "42501", .retryable = false },
+        .{ .enrollment = error.SessionWriteNotLeaderBeforeProposal, .expected = error.SqlCommandAdmissionUnavailable, .code = "53300", .retryable = true },
+        .{ .enrollment = error.SessionWriteOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown, .code = "40003", .retryable = false },
+    }) |case| {
+        var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer input.deinit();
+        try startup(&input.writer);
+        var reader = std.Io.Reader.fixed(input.written());
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var mock: Mock = .{ .track_sql_connection_start = true, .setting_load_error = case.settings, .connection_start_error = case.enrollment };
+        var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer };
+        defer session.deinit();
+        try std.testing.expectError(case.expected, session.run());
+        try std.testing.expectEqual(@as(usize, 1), mock.authentications);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.enrollment != null)), mock.sql_connection_starts);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), case.code) != null);
+        try std.testing.expectEqual(case.retryable, std.mem.indexOf(u8, output.written(), "\"retryable\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "XX000") == null);
+    }
+}
+
 test "pgwire startup rejects unchecked options before authentication" {
     var input = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer input.deinit();
@@ -3448,6 +3478,15 @@ test "pgwire statement timeout returns 57014 and the same connection remains usa
     try frame(&writer.interface, 'Q', "SET statement_timeout = 40\x00");
     try writer.interface.flush();
     try expectPoolReady(&reader.interface, 'I', null);
+    try sendQuery(client);
+    try expectPoolReady(&reader.interface, 'I', "57014");
+    try std.testing.expect(mock.canceled.load(.acquire));
+    // Also exercise the listener default. With identical execution and
+    // transport deadlines the hard watchdog could win and drop the socket.
+    try frame(&writer.interface, 'Q', "RESET statement_timeout\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    mock.canceled.store(false, .release);
     try sendQuery(client);
     try expectPoolReady(&reader.interface, 'I', "57014");
     try std.testing.expect(mock.canceled.load(.acquire));

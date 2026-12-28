@@ -61,7 +61,26 @@ pub const Limits = struct {
         if (!in_transaction) return self.idle_timeout_ms;
         return @min(self.idle_timeout_ms, self.idle_transaction_timeout_ms orelse self.idle_timeout_ms);
     }
+
+    fn executionBudget(self: Limits, hint: ?u32) u32 {
+        const cap = self.statement_timeout_ms;
+        // Leave the last 5% (at most a second) for cancellation, joining
+        // execution and sending the outcome before the socket watchdog fires.
+        const budget = cap - @min(cap / 20, 1000);
+        const requested = hint orelse return budget;
+        return if (requested == 0) budget else @min(requested, budget);
+    }
 };
+
+test "pgwire cooperative deadline leaves delivery time without extending a client limit" {
+    const limits: Limits = .{};
+    try std.testing.expectEqual(29000, limits.executionBudget(null));
+    try std.testing.expectEqual(29000, limits.executionBudget(0));
+    try std.testing.expectEqual(29000, limits.executionBudget(60000));
+    try std.testing.expectEqual(30, limits.executionBudget(30));
+    try std.testing.expectEqual(950, (Limits{ .statement_timeout_ms = 1000 }).executionBudget(null));
+    try std.testing.expectEqual(1, (Limits{ .statement_timeout_ms = 1 }).executionBudget(null));
+}
 
 test "pgwire omitted transaction idle timeout inherits the listener idle policy" {
     var limits: Limits = .{ .idle_timeout_ms = 120000 };
@@ -250,8 +269,8 @@ pub const Session = struct {
     cancel_key: i32 = 0,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     executing: std.atomic.Value(bool) = .init(false),
-    // A shorter client hint bounds SQL and its queue wait. Only the hard
-    // deadline interrupts the underlying transport and joins execution.
+    // SQL and queue waits end before the hard transport deadline. A client
+    // hint can shorten them further without arming an earlier socket close.
     statement_deadline_ns: ?i64 = null,
     deadline_ns: std.atomic.Value(i64) = .init(0),
     connection_budget: ?*Budget = null,
@@ -354,10 +373,8 @@ pub const Session = struct {
     fn startStatementDeadline(self: *Session) void {
         const cap = self.limits.statement_timeout_ms;
         self.setDeadline(cap);
-        if (self.statement_timeout) |hint| {
-            if (hint != 0 and hint < cap)
-                self.statement_deadline_ns = self.deadline_ns.load(.acquire) - @as(i64, cap - hint) * std.time.ns_per_ms;
-        }
+        const budget = self.limits.executionBudget(self.statement_timeout);
+        self.statement_deadline_ns = self.deadline_ns.load(.acquire) - @as(i64, cap - budget) * std.time.ns_per_ms;
     }
 
     fn executionDeadline(self: *Session) i64 {
@@ -619,11 +636,12 @@ pub const Session = struct {
         self.slot.principal = self.identity.?.principal;
         // Credentials and startup frames are complete. Settings and
         // backend enrollment run on the authenticated execution budget.
-        self.setDeadline(self.limits.statement_timeout_ms);
+        self.startStatementDeadline();
         // Authenticate first; database is only an untrusted
         // resolution hint carried to the authorized backend.
         if (database) |value| self.database = try self.alloc.dupe(u8, value);
-        try self.captureLoginDefaults();
+        self.captureLoginDefaults() catch |err|
+            return self.startupFailure(@import("antfly_local_sources").sql_errors.catalogReadError(err));
         if (self.replication_mode == .logical and self.source.vtable.open_replication_session != null) {
             self.replication = try self.source.openReplicationSession(self.alloc, self.identity.?, self.request("", &.{}, &.{}));
             const owner = self.replication.?;
@@ -642,7 +660,8 @@ pub const Session = struct {
                 var accepted = false;
                 for (0..8) |_| {
                     start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
-                        if (err != error.SqlBackendPidInUse) return err;
+                        if (err != error.SqlBackendPidInUse)
+                            return self.startupFailure(@import("antfly_local_sources").sql_errors.commandAdmissionError(err));
                         if (self.hooks) |hooks| {
                             try (hooks.rekey orelse return err)(hooks.context, self);
                         } else {
@@ -1397,6 +1416,22 @@ pub const Session = struct {
             result.rows = try alloc.dupe([]const std.json.Value, &.{row});
         }
         return result;
+    }
+
+    var startup_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
+    fn startupFailure(self: *Session, err: anyerror) anyerror {
+        // Before ReadyForQuery there may be no statement job to attach a
+        // diagnostic. Preserve any more specific one supplied by the backend.
+        if (self.diagnostic.code == null) {
+            const safe = @import("antfly_local_sources").sql_errors.describe(err);
+            if (std.mem.eql(u8, safe.code, "XX000") and std.mem.eql(u8, sqlstate(err), "XX000") and
+                startup_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                std.log.warn("pgwire session startup failed internally err={s}", .{@errorName(err)});
+            if (safe.retryable != null or err == error.SqlMutationOutcomeUnknown)
+                self.diagnostic.set(safe.code, safe.message, null, safe.retryable);
+        }
+        return err;
     }
 
     fn captureLoginDefaults(self: *Session) !void {

@@ -128,7 +128,10 @@ pub const Listener = struct {
             .max_session_bytes = config.max_session_bytes,
             .max_retained_bytes = config.max_retained_bytes,
             .transaction_wait_timeout_ms = config.transaction_wait_timeout_ms,
-            .limits = .{ .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms },
+            .limits = .{
+                .idle_timeout_ms = config.idle_timeout_ms,
+                .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms,
+            },
             .allow_insecure_non_loopback = config.externally_protected_transport,
         });
         return self;
@@ -4035,7 +4038,8 @@ const Job = struct {
         const locks = @import("../../../system_catalog/lock_authority.zig");
         var native_port: @import("../session/command_producer.zig").NativePort = .{ .server = server, .context = context };
         const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
-        const bytes = try native_port.port().call(native_port.port().ptr, self.alloc, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" } });
+        const bytes = native_port.port().call(native_port.port().ptr, self.alloc, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" } }) catch |err|
+            return @import("antfly_local_sources").sql_errors.catalogReadError(err);
         defer self.alloc.free(bytes);
         var cut = try std.json.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
         defer cut.deinit();
@@ -4127,7 +4131,10 @@ const Job = struct {
         if (self.kind == .execute) self.credential.notification_observation.revision = null;
         try validateRequest(self.request);
         if (self.kind == .probe) {
-            self.catalog_stamp = try catalogStamp(self.adapter.server, self.alloc, self.credential, self.request);
+            // Extended protocol can revalidate the description before we
+            // enter the statement, including before a ticketed EXECUTE.
+            self.catalog_stamp = catalogStamp(self.adapter.server, self.alloc, self.credential, self.request) catch |err|
+                return @import("antfly_local_sources").sql_errors.catalogReadError(err);
             return;
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
