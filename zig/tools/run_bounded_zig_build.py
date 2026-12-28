@@ -267,17 +267,21 @@ def main() -> int:
         ):
             import zig_cache_gc
 
-            cache = zig_cache_gc.cache_for(build_arguments)
-            if (
-                cache is not None
-                and (Path.cwd() / "build_support/antfly/cache_records.zig").is_file()
-            ):
-                command.insert(2, "-Drecord-compiler-outputs=true")
-                return zig_cache_gc.run(
-                    args.zig,
-                    lambda: execute_build(command, args.report),
-                    cache=cache,
-                )
+            cwd = Path.cwd()
+            root = Path(__file__).resolve().parents[1]
+            supported = (cwd / "build_support/antfly/cache_records.zig").is_file() or (
+                cwd == root / "pkg/inference"
+                and (root / "build_support/build.zig").is_file()
+            )
+            if supported:
+                with zig_cache_gc.build_cache(command) as cache:
+                    if cache is not None:
+                        command.insert(2, "-Drecord-compiler-outputs=true")
+                        return zig_cache_gc.run(
+                            args.zig,
+                            lambda: execute_build(command, args.report),
+                            cache=cache,
+                        )
         return execute_build(command, args.report)
 
 

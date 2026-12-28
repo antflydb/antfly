@@ -115,6 +115,8 @@ fn configureNativeTool(
 }
 
 pub fn build(b: *std.Build) void {
+    const support = b.lazyImport(@This(), "cache_records") orelse return;
+    defer support.cache_records.add(b);
     const product_licenses = b.lazyImport(@This(), "product_licenses") orelse return;
     b.getInstallStep().dependOn(product_licenses.installApache(b, b.path("../../.."), "antfly-inference", "share/licenses/antfly-inference"));
     defer @import("antfly_platform").finalizeMacosSdk(b);
