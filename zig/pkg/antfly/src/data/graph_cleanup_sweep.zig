@@ -94,9 +94,13 @@ pub const Sweep = struct {
     /// Release the generation at a dispatch boundary after the caller has
     /// finished using its last borrowed visit. A full slice ending exactly
     /// at the last range should not require a separate empty dispatch.
-    pub fn finishIfExhausted(self: *Sweep) bool {
+    pub fn exhausted(self: *const Sweep) bool {
         const generation = self.generation orelse return false;
-        if (self.cursor != generation.indexed.snapshot.value.ranges.len) return false;
+        return self.cursor == generation.indexed.snapshot.value.ranges.len;
+    }
+
+    pub fn finishIfExhausted(self: *Sweep) bool {
+        if (!self.exhausted()) return false;
         self.deinit();
         return true;
     }

@@ -10507,6 +10507,9 @@ const StatementStats = struct {
         close_periodic_bounded,
         close_clock_samples,
         close_clock_misses,
+        close_retries,
+        close_retry_sleeps,
+        close_retry_wait_ns,
         close_deferred_busy,
         close_deferred_clock,
         close_deferred_prefix,
@@ -12308,8 +12311,16 @@ pub const DataServer = struct {
         }
         // Budget actual close attempts separately from the in-memory scan.
         // Unrelated legacy ranges must not consume every dispatch slot.
+        var retries: Schedule.Retries = .{};
+        defer {
+            const left = retries.deferRemaining(&self.statement_closes);
+            if (left != 0) self.statement_stats.add(.close_deferred_busy, left);
+        }
         var attempted: usize = 0;
         for (0..1024) |_| {
+            // next() releases the directory at EOF. Borrowed table names
+            // must remain valid until the last retry or deferral.
+            if (self.statement_sweep.exhausted()) break;
             if (self.background_jobs_shutdown.load(.acquire)) return;
             const now = self.dataRaftMonotonicNs();
             if (now >= deadline) return;
@@ -12318,7 +12329,7 @@ pub const DataServer = struct {
                 const same_table = if (batch.current()) |projection| self.statement_sweep.nextBelongsTo(projection.table_id) else false;
                 if (!Schedule.canReuseSlice(attempted, now -| dispatch_ns, same_table)) {
                     self.statement_closes.yieldSlice(now);
-                    return;
+                    break;
                 }
                 if (attempted == Schedule.slice_attempts) self.statement_stats.add(.close_slice_reuses, 1);
             }
@@ -12346,59 +12357,16 @@ pub const DataServer = struct {
             const table = visit.table orelse continue;
             if (table.statement_timeline == null or !self.statement_closes.includes(table.name)) continue;
             attempted += 1;
-            // A single contended capture must not strand an idle shard for
-            // an entire catalog sweep. Reacquire all evidence after releasing
-            // the failed attempt. Bound retries per visit so a busy shard
-            // cannot monopolize the worker or reset the operation deadline.
-            const until = budget.nowNs() +| operation_ns;
-            const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
-            // Keep the same proposed decision across this visit's attempts.
-            // Retry accounting stays on the detached goal so it cannot
-            // suppress the following pass for already visited ranges.
             const pending_visit = self.statement_closes.pendingVisit(table.name, self.dataRaftRealtimeNs());
             if (pending_visit != null) self.statement_stats.add(.close_raised_targets, 1);
-            for (0..Schedule.visit_attempts) |attempt| {
-                if (self.background_jobs_shutdown.load(.acquire)) return;
-                const route = self.statementCloseRoute(visit.range.group_id);
-                // The local QuePaxa mount may have retired permanently.
-                // A fresh dispatch will recheck the placement.
-                if (route == .unavailable) {
-                    self.statement_closes.lostOwner(table.name);
-                    break;
-                }
-                const goal = self.statement_closes.target(table.name, route != .raft);
-                var retry_goal = goal;
-                self.tryCloseStatementRange(batch, table.table_id, table.name, visit.range.group_id, until, close_deadline, route, pending_visit orelse goal, &retry_goal) catch |err| switch (err) {
-                    // Discard the local sample without retrying this
-                    // proposal on a follower.
-                    error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => {
-                        self.statement_closes.lostOwner(table.name);
-                        break;
-                    },
-                    // A different prefix won or we lost a quorum reply.
-                    // Resample on a later sweep and never resend this close.
-                    error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {
-                        self.statement_stats.add(if (err == error.StatementClockBehind) .close_deferred_clock else .close_deferred_prefix, 1);
-                        self.statement_closes.retry(table.name, retry_goal);
-                        break;
-                    },
-                    error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
-                        self.statement_stats.add(.close_deferred_timeout, 1);
-                        self.statement_closes.retry(table.name, retry_goal);
-                        break;
-                    },
-                    else => {
-                        const remaining = @min(deadline, close_deadline) -| self.dataRaftMonotonicNs();
-                        if (!try self.statement_closes.retryBusy(table.name, retry_goal, err, attempt, remaining)) {
-                            self.statement_stats.add(.close_deferred_busy, 1);
-                            break;
-                        }
-                        try self.sleepDataRaftRetry(Schedule.busy_retry_ns);
-                        continue;
-                    },
-                };
-                break;
-            }
+            try self.visitStatementClose(batch, &retries, deadline, .{
+                .table = table.name,
+                .table_id = table.table_id,
+                .group = visit.range.group_id,
+                .catalog_until = budget.nowNs() +| operation_ns,
+                .started_ns = self.dataRaftMonotonicNs(),
+                .raised = pending_visit,
+            });
 
             // On a stationary clock, a new leader may host none of the
             // participants. Sample the row floor once per range during
@@ -12420,6 +12388,69 @@ pub const DataServer = struct {
                 self.statement_closes.observeAssignment(table.name, stamp);
             }
         }
+
+        // No busy owner sleeps ahead of an unvisited sibling. Retry only
+        // the busy groups, in rounds, retaining the original deadlines.
+        while (retries.first()) |next| {
+            const now = self.dataRaftMonotonicNs();
+            if (self.background_jobs_shutdown.load(.acquire) or now >= deadline) return;
+            if (now < next.ready_ns) {
+                self.statement_stats.add(.close_retry_sleeps, 1);
+                try self.sleepDataRaftRetry(next.ready_ns - now);
+                const woke = self.dataRaftMonotonicNs();
+                self.statement_stats.add(.close_retry_wait_ns, woke -| now);
+                // A stopped or replaced clock cannot strand the maintenance
+                // lane. Outstanding targets return to the periodic sweep.
+                if (woke <= now) return;
+                continue;
+            }
+            const job = retries.pop();
+            if (now >= job.deadline() or budget.nowNs() >= job.catalog_until) {
+                self.statement_stats.add(.close_deferred_timeout, 1);
+                self.statement_closes.retry(job.table, job.fallback);
+                continue;
+            }
+            self.statement_stats.add(.close_retries, 1);
+            try self.visitStatementClose(batch, &retries, deadline, job);
+        }
+    }
+
+    const CloseSchedule = @import("statement_close.zig").CloseSchedule;
+
+    fn visitStatementClose(self: *DataServer, batch: *StatementCloseProjection, retries: *CloseSchedule.Retries, deadline: u64, job: CloseSchedule.Visit) !void {
+        const route = self.statementCloseRoute(job.group);
+        // The local QuePaxa mount may have retired permanently.
+        // A fresh dispatch will recheck the placement.
+        if (route == .unavailable) {
+            self.statement_closes.lostOwner(job.table);
+            return;
+        }
+        const goal = self.statement_closes.target(job.table, route != .raft);
+        var retry_goal = goal;
+        self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, job.raised orelse goal, &retry_goal) catch |err| switch (err) {
+            // Discard the local sample without retrying this
+            // proposal on a follower.
+            error.NotLeader, error.LeaderTransferInProgress, error.TopologyChanged => {
+                self.statement_closes.lostOwner(job.table);
+                return;
+            },
+            // A different prefix won or we lost a quorum reply.
+            // Resample on a later sweep and never resend this close.
+            error.PrefixChanged, error.RaftBatchWriteOutcomeUnknown, error.StatementClockBehind => {
+                self.statement_stats.add(if (err == error.StatementClockBehind) .close_deferred_clock else .close_deferred_prefix, 1);
+                self.statement_closes.retry(job.table, retry_goal);
+                return;
+            },
+            error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
+                self.statement_stats.add(.close_deferred_timeout, 1);
+                self.statement_closes.retry(job.table, retry_goal);
+                return;
+            },
+            else => {
+                if (!try retries.busy(&self.statement_closes, job, retry_goal, err, self.dataRaftMonotonicNs(), deadline))
+                    self.statement_stats.add(.close_deferred_busy, 1);
+            },
+        };
     }
 
     /// Both recovery traffic and live decision reads resolve the same authoritative

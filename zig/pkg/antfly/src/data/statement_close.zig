@@ -708,6 +708,71 @@ pub const CloseSchedule = struct {
 
     /// Distinct dirty hash slots awaiting the next sweep. Several tables
     /// may share a slot. This is a pressure signal, never a table count.
+    /// Only retry pre-proposal conflicts. The catalog sweep owns the names
+    /// for this dispatch. Never enqueue a lease, proof or admission guard.
+    pub const Visit = struct {
+        table: []const u8,
+        table_id: u64,
+        group: u64,
+        catalog_until: u64,
+        started_ns: u64,
+        raised: ?Target,
+        attempt: u8 = 0,
+        ready_ns: u64 = 0,
+        fallback: Target = undefined,
+
+        pub fn deadline(v: Visit) u64 {
+            return v.started_ns +| operation_ns;
+        }
+    };
+
+    /// FIFO keeps every range's first attempt ahead of any retries.
+    /// Time spent visiting siblings counts toward the cooldown.
+    pub const Retries = struct {
+        const capacity = 2 * slice_attempts;
+        jobs: [capacity]Visit = undefined,
+        head: usize = 0,
+        count: usize = 0,
+
+        pub fn first(queue: *const Retries) ?Visit {
+            return if (queue.count == 0) null else queue.jobs[queue.head];
+        }
+
+        pub fn pop(queue: *Retries) Visit {
+            const visit = queue.first().?;
+            queue.head = (queue.head + 1) % capacity;
+            queue.count -= 1;
+            return visit;
+        }
+
+        pub fn busy(queue: *Retries, schedule: *CloseSchedule, job: Visit, goal: Target, err: anyerror, now: u64, end: u64) !bool {
+            const limit = @min(job.deadline(), end);
+            if (!try schedule.retryBusy(job.table, goal, err, job.attempt, limit -| now)) return false;
+            var next = job;
+            next.attempt += 1;
+            next.fallback = goal;
+            next.ready_ns = now +| busy_retry_ns;
+            // Give outstanding applies one scheduling interval before
+            // the final probe. Never extend an existing deadline.
+            const last = job.started_ns +| minimum_spacing;
+            if (next.attempt + 1 == visit_attempts and last < limit)
+                next.ready_ns = @max(next.ready_ns, last);
+            std.debug.assert(queue.count < capacity);
+            queue.jobs[(queue.head + queue.count) % capacity] = next;
+            queue.count += 1;
+            return true;
+        }
+
+        pub fn deferRemaining(queue: *Retries, schedule: *CloseSchedule) usize {
+            const left = queue.count;
+            while (queue.count != 0) {
+                const visit = queue.pop();
+                schedule.retry(visit.table, visit.fallback);
+            }
+            return left;
+        }
+    };
+
     pub fn pendingSlots(self: *const CloseSchedule) u8 {
         return @popCount(self.pending.load(.acquire) | self.changes.load(.acquire));
     }
@@ -729,8 +794,13 @@ pub const CloseSchedule = struct {
     pub fn due(self: *const CloseSchedule, now: u64) bool {
         if (now < self.earliest.load(.acquire)) return false;
         if (now >= self.wake.load(.acquire)) return true;
-        if (now >= self.next_sweep_ns.load(.acquire)) return self.pendingSlots() != 0;
-        return now >= self.next_early_ns.load(.acquire) and self.promotions() != 0;
+        const regular = now >= self.next_sweep_ns.load(.acquire);
+        if (regular and self.changes.load(.acquire) != 0) return true;
+        // Crossing a regular tick must not turn two adjacent decisions
+        // into back-to-back passes. Continuations and clock work above
+        // have their own deadlines.
+        if (now < self.next_early_ns.load(.acquire)) return false;
+        return if (regular) self.pending.load(.acquire) != 0 else self.promotions() != 0;
     }
 
     // Sample 'after' before checking due(). Never rearm a deadline already
@@ -743,10 +813,11 @@ pub const CloseSchedule = struct {
         if (earliest > after and earliest == self.wake.load(.acquire)) return earliest;
         // Exact retries keep their full cooldown. A newer decision may
         // also qualify at the end of the shorter spacing interval.
-        var first = self.next_sweep_ns.load(.acquire);
-        if (self.promotions() != 0) {
-            first = @min(first, self.next_early_ns.load(.acquire));
-        } else if (self.deferred.load(.acquire) == 0) return regular;
+        var first = self.next_early_ns.load(.acquire);
+        if (self.promotions() == 0) {
+            if (self.deferred.load(.acquire) == 0) return regular;
+            first = @max(first, self.next_sweep_ns.load(.acquire));
+        }
         first = @max(first, earliest);
         return if (first > after) @min(first, regular) else regular;
     }
@@ -1080,6 +1151,114 @@ pub fn checkCloseSchedule() !void {
     schedule.changed("docs");
     schedule.dispatch(std.time.ns_per_s);
     try std.testing.expect(schedule.includes("idle"));
+}
+
+fn checkDecisionSpacing() !void {
+    const q = CloseSchedule.quantum;
+    const first = q - std.time.ns_per_ms;
+    const second = first + CloseSchedule.minimum_spacing;
+    var encoded: [16]u8 = undefined;
+    for ([_]bool{ false, true }) |clock_work| {
+        var schedule: CloseSchedule = .{};
+        schedule.dispatch(0);
+        schedule.finish(0);
+        std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(1)), .big);
+        schedule.committed("orders", 9, encoded, first);
+        try std.testing.expect(schedule.due(first));
+        schedule.dispatch(first);
+        _ = schedule.sweepTime(first);
+        schedule.finish(first);
+
+        std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(2)), .big);
+        schedule.committed("orders", 9, encoded, q);
+        if (clock_work) {
+            schedule.changed("idle");
+            try std.testing.expect(schedule.due(q));
+        } else {
+            try std.testing.expect(!schedule.due(q));
+            try std.testing.expectEqual(second, schedule.nextNotice(q, 2 * q));
+            try std.testing.expect(!schedule.due(second - 1));
+        }
+        const next = if (clock_work) q else second;
+        try std.testing.expect(schedule.due(next));
+        schedule.dispatch(next);
+        _ = schedule.sweepTime(next);
+        try std.testing.expect(schedule.includes("orders"));
+        try std.testing.expectEqual(@as(?Time, Time.tick(2)), schedule.target("orders", false).decision);
+        if (clock_work) try std.testing.expect(schedule.includes("idle"));
+        schedule.yieldSlice(next);
+        try std.testing.expect(schedule.due(next));
+    }
+}
+
+fn checkCloseRounds() !void {
+    const Schedule = CloseSchedule;
+    const ms = std.time.ns_per_ms;
+    const end = Schedule.quantum;
+    const goal = Schedule.Target{ .physical_ns = 1, .decision = Time.tick(1) };
+    const first = Schedule.Visit{ .table = "orders", .table_id = 9, .group = 1, .catalog_until = 40 * ms, .started_ns = 0, .raised = null };
+    var schedule: Schedule = .{};
+    var retries: Schedule.Retries = .{};
+
+    // One busy owner becomes available four milliseconds after dispatch.
+    // Other siblings finish first, without inheriting either cooldown.
+    try std.testing.expect(try retries.busy(&schedule, first, goal, error.StorageBusy, 0, end));
+    var finished: u16 = 0;
+    var now: u64 = 0;
+    for (1..16) |i| {
+        finished |= @as(u16, 1) << @intCast(i);
+        now += 100 * std.time.ns_per_us;
+    }
+    try std.testing.expectEqual(0xfffe, finished);
+    try std.testing.expect(retries.first().?.ready_ns < now);
+    var attempts: usize = 16;
+    while (retries.first()) |next| {
+        const job = retries.pop();
+        now = @max(now, next.ready_ns);
+        try std.testing.expectEqual(1, job.group);
+        try std.testing.expectEqual(first.catalog_until, job.catalog_until);
+        try std.testing.expectEqual(first.deadline(), job.deadline());
+        attempts += 1;
+        if (now < 4 * ms) {
+            try std.testing.expect(try retries.busy(&schedule, job, goal, error.ReadUnavailable, now, end));
+        } else finished |= 1;
+    }
+    try std.testing.expectEqual(0xffff, finished);
+    try std.testing.expectEqual(18, attempts);
+    try std.testing.expectEqual(Schedule.minimum_spacing, now);
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+
+    // Every owner conflicts at once. Preserve FIFO order across ring
+    // wrap and the original bound on proposals even under overload.
+    const width = 2 * Schedule.slice_attempts;
+    for (0..width) |i| {
+        var job = first;
+        job.group += i;
+        try std.testing.expect(try retries.busy(&schedule, job, goal, error.MountedOwnerPending, 0, end));
+    }
+    for (1..Schedule.visit_attempts) |attempt| {
+        for (0..width) |i| {
+            const job = retries.pop();
+            try std.testing.expectEqual(i + 1, job.group);
+            try std.testing.expectEqual(attempt, job.attempt);
+            const again = try retries.busy(&schedule, job, goal, error.RaftApplyWriterUnavailable, job.ready_ns, end);
+            try std.testing.expectEqual(attempt + 1 < Schedule.visit_attempts, again);
+        }
+    }
+    try std.testing.expectEqual(0, retries.count);
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+
+    // A failed ACK has an unknown outcome. Neither a new proposal nor
+    // an extended time budget is allowed. Dropping a slice preserves debt.
+    schedule = .{};
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, retries.busy(&schedule, first, goal, error.RaftBatchWriteOutcomeUnknown, 0, end));
+    try std.testing.expectEqual(0, retries.count);
+    try std.testing.expectEqual(0, schedule.pendingSlots());
+    try std.testing.expect(try retries.busy(&schedule, first, goal, error.StorageBusy, 0, end));
+    try std.testing.expectEqual(1, retries.deferRemaining(&schedule));
+    try std.testing.expectEqual(1, schedule.pendingSlots());
+    try std.testing.expect(!try retries.busy(&schedule, first, goal, error.StorageBusy, end - 1, end));
+    try std.testing.expectEqual(0, retries.count);
 }
 
 fn checkBusyClose(progress: visibility.Progress) !void {
@@ -1560,6 +1739,8 @@ fn checkDecisionSchedule(progress: visibility.Progress) !void {
         try checkPendingVisits(progress, mounted, false);
         try checkPendingVisits(progress, mounted, true);
     }
+    try checkDecisionSpacing();
+    try checkCloseRounds();
     try checkBusyClose(progress);
     const quantum = CloseSchedule.quantum;
     var schedule: CloseSchedule = .{};
