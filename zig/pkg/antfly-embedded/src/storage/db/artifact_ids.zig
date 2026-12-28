@@ -20,6 +20,18 @@ const internal_keys = @import("../internal_keys.zig");
 
 const public_id_prefix = "af1:";
 
+pub fn isPublicArtifactId(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, public_id_prefix);
+}
+
+/// In mixed namespaces even a malformed "af1:" key can be a literal document.
+pub fn possibleArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
+    return decodeArtifactPublicIdAlloc(alloc, key) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
 pub const PublicIdentity = struct {
     id: []u8,
     artifact_ref: ?types.ArtifactRef = null,

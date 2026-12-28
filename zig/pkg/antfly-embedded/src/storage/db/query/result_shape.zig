@@ -47,6 +47,7 @@ pub const VisibleHitEvaluator = struct {
 
 pub const ChunkParentResultShaper = struct {
     ctx: ?*anyopaque,
+    worker_stop: ?*const std.atomic.Value(bool) = null,
     resolve_parent_id: *const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -317,90 +318,79 @@ pub fn dedupeSearchHitsById(alloc: Allocator, result: *types.SearchResult) !void
 }
 
 fn dedupeSearchHitsByExactId(alloc: Allocator, result: *types.SearchResult) !void {
-    const source = result.*;
-    const original_hits_len = result.hits.len;
-    var seen = std.StringHashMapUnmanaged(void).empty;
-    defer seen.deinit(alloc);
-
-    var deduped = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (deduped.items) |*hit| hit.deinit(alloc);
-        deduped.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        const gop = try seen.getOrPut(alloc, hit.id);
-        if (gop.found_existing) continue;
-        try deduped.append(alloc, try hit.clone(alloc));
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, deduped.items);
-    deduped.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    rewriteLocalTotalAfterObservedDrop(result, source, original_hits_len, result.hits.len);
+    return dedupeSearchHits(alloc, result, .id);
 }
 
 fn dedupeSearchHitsByMemberIdentity(alloc: Allocator, result: *types.SearchResult) !void {
-    const source = result.*;
-    const original_hits_len = result.hits.len;
-    var seen = std.HashMapUnmanaged(
-        member_identity.Identity,
-        void,
-        member_identity.Context,
-        std.hash_map.default_max_load_percentage,
-    ).empty;
-    defer seen.deinit(alloc);
-
-    var deduped = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (deduped.items) |*hit| hit.deinit(alloc);
-        deduped.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        const identity = member_identity.Identity.fromHit(hit);
-        const gop = try seen.getOrPut(alloc, identity);
-        if (gop.found_existing) continue;
-        try deduped.append(alloc, try hit.clone(alloc));
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, deduped.items);
-    deduped.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    rewriteLocalTotalAfterObservedDrop(result, source, original_hits_len, result.hits.len);
+    return dedupeSearchHits(alloc, result, .member);
 }
 
 fn dedupeSearchHitsByOrdinal(alloc: Allocator, result: *types.SearchResult) !void {
-    const source = result.*;
-    const original_hits_len = result.hits.len;
-    var seen = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, void).empty;
-    defer seen.deinit(alloc);
+    return dedupeSearchHits(alloc, result, .ordinal);
+}
 
-    var deduped = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (deduped.items) |*hit| hit.deinit(alloc);
-        deduped.deinit(alloc);
+// Store positions instead of copying identities and payloads. The first hit
+// wins. In the common unique case we never replace the result's hit buffer.
+fn dedupeSearchHits(alloc: Allocator, result: *types.SearchResult, comptime by: enum { id, member, ordinal }) !void {
+    if (result.hits.len < 2) return;
+    const Context = struct {
+        hits: []const types.SearchHit,
+
+        pub fn hash(self: @This(), i: usize) u64 {
+            const hit = &self.hits[i];
+            return switch (by) {
+                .id => std.hash.Wyhash.hash(0, hit.id),
+                .member => member_identity.Context.hash(.{}, member_identity.Identity.fromHit(hit.*)),
+                .ordinal => std.hash.Wyhash.hash(0, std.mem.asBytes(&hit.doc_ordinal.?)),
+            };
+        }
+        pub fn eql(self: @This(), i: usize, j: usize) bool {
+            const l = &self.hits[i];
+            const r = &self.hits[j];
+            return switch (by) {
+                .id => std.mem.eql(u8, l.id, r.id),
+                .member => member_identity.Context.eql(.{}, member_identity.Identity.fromHit(l.*), member_identity.Identity.fromHit(r.*)),
+                .ordinal => l.doc_ordinal.? == r.doc_ordinal.?,
+            };
+        }
+    };
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const ctx = Context{ .hits = result.hits };
+    var seen = std.HashMapUnmanaged(usize, void, Context, std.hash_map.default_max_load_percentage).empty;
+    defer seen.deinit(scratch);
+    try seen.ensureTotalCapacityContext(scratch, @intCast(result.hits.len), ctx);
+    var keep: ?[]bool = null;
+    defer if (keep) |mask| scratch.free(mask);
+    for (0..result.hits.len) |i| {
+        const gop = try seen.getOrPutContext(scratch, i, ctx);
+        if (!gop.found_existing) continue;
+        if (keep == null) {
+            keep = try scratch.alloc(bool, result.hits.len);
+            @memset(keep.?, true);
+        }
+        keep.?[i] = false;
     }
-
-    for (result.hits) |hit| {
-        const gop = try seen.getOrPut(alloc, hit.doc_ordinal.?);
-        if (gop.found_existing) continue;
-        try deduped.append(alloc, try hit.clone(alloc));
+    if (keep) |mask| {
+        const source = result.*;
+        try retainSearchHits(result, mask, seen.count());
+        rewriteLocalTotal(result, source, source.hits.len, result.hits.len);
     }
+}
 
-    const owned_hits = try alloc.dupe(types.SearchHit, deduped.items);
-    deduped.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    rewriteLocalTotalAfterObservedDrop(result, source, original_hits_len, result.hits.len);
+/// Allocate before moving anything. On failure every hit remains owned by
+/// the input, including bodies owned by a separate hydration allocator.
+fn retainSearchHits(result: *types.SearchResult, mask: []const bool, count: usize) !void {
+    if (count == result.hits.len) return;
+    const kept = try result.alloc.alloc(types.SearchHit, count);
+    var output: usize = 0;
+    for (result.hits, mask) |*hit, keep| {
+        if (keep) {
+            kept[output] = hit.*;
+            output += 1;
+        } else result.deinitHit(hit);
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 pub fn filterVisibleSearchResult(
@@ -430,20 +420,10 @@ pub fn filterVisibleSearchResult(
     defer alloc.free(keep_mask);
     try control.check();
 
+    if (keep_mask.len != owned.hits.len) return error.InvalidArgument;
     const kept_len = std.mem.count(bool, keep_mask, &.{true});
-    if (kept_len == owned.hits.len) return owned;
-    const kept = try alloc.alloc(types.SearchHit, kept_len);
-    // All fallible work happens before moving any hit out of the input.
-    var output: usize = 0;
-    for (owned.hits, keep_mask) |*hit, keep| {
-        if (keep) {
-            kept[output] = hit.*;
-            output += 1;
-        } else hit.deinit(alloc);
-    }
-    alloc.free(owned.hits);
-    owned.hits = kept;
-    rewriteLocalTotalAfterObservedDrop(&owned, raw, raw.hits.len, kept.len);
+    try retainSearchHits(&owned, keep_mask, kept_len);
+    rewriteLocalTotalAfterObservedDrop(&owned, raw, raw.hits.len, kept_len);
     return owned;
 }
 
@@ -507,108 +487,94 @@ pub fn reshapeChunkBackedResult(
     var input = raw;
     defer input.deinit();
     const group_by_unit = req.return_mode == .unit or req.return_mode == .unit_with_chunks;
-    const loaded_unit_chunk_payloads = if (group_by_unit)
-        try loadMissingUnitChunkPayloads(alloc, raw.hits, shaper)
-    else
-        null;
-    defer if (loaded_unit_chunk_payloads) |payloads| freeOptionalOwnedBytes(alloc, payloads);
+    const with_children = req.return_mode == .parent_with_chunks or req.return_mode == .unit_with_chunks;
+    const defer_unit = group_by_unit and req.defer_hierarchy_child_hydration;
+    const control = @import("../../../search/query.zig").ExecutionControl{
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+        .worker_stop = shaper.worker_stop,
+    };
+    try control.check();
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var groups: ChunkGroups = .empty;
+    defer {
+        for (groups.keys(), groups.values()) |key, group| {
+            scratch.free(key);
+            if (group.fingerprint) |fp| scratch.free(fp);
+        }
+        groups.deinit(scratch);
+    }
+    // One backward link per candidate replaces a growing array per parent.
+    // A capped group keeps its first N children while later hits still
+    // contribute to its best score and revision check.
+    const previous = try scratch.alloc(u32, if (with_children) raw.hits.len else 0);
+    defer scratch.free(previous);
+    var start: usize = 0;
+    while (start < raw.hits.len) : (start += 256) {
+        try control.check();
+        const window = raw.hits[start..@min(start + 256, raw.hits.len)];
+        const payloads = if (group_by_unit) try loadMissingUnitChunkPayloads(scratch, window, shaper) else null;
+        defer if (payloads) |values| freeOptionalOwnedBytes(scratch, values);
 
-    var grouped = std.StringHashMapUnmanaged(usize).empty;
-    defer grouped.deinit(alloc);
-    var parents = std.ArrayListUnmanaged(types.SearchHit).empty;
+        for (window, 0..) |hit, local| {
+            const index: u32 = @intCast(start + local);
+            var identity = if (group_by_unit)
+                try resolveHitUnitIdentity(scratch, hit, hit.stored_data orelse payloads.?[local] orelse return error.StoredDocMissing)
+            else
+                ChunkUnitIdentity{ .key = try shaper.resolve_parent_id(shaper.ctx, scratch, hit) };
+            defer identity.deinit(scratch);
+            if (defer_unit and identity.fingerprint == null) return error.StorageReadTemporarilyUnavailable;
+            const entry = try groups.getOrPut(scratch, identity.key);
+            const group = entry.value_ptr;
+            if (!entry.found_existing) {
+                group.* = .{ .best = index };
+                identity.key = &.{};
+                if (defer_unit) {
+                    group.fingerprint = identity.fingerprint;
+                    identity.fingerprint = null;
+                }
+            } else if (defer_unit and !std.mem.eql(u8, group.fingerprint.?, identity.fingerprint.?)) {
+                return error.StorageReadTemporarilyUnavailable;
+            }
+            if (group.doc_ordinal == null) group.doc_ordinal = hit.doc_ordinal;
+            const best = raw.hits[group.best].score;
+            if (best == null or (hit.score != null and hit.score.? > best.?)) group.best = index;
+            if (!with_children or (!group_by_unit and !hitHasChunkIdentity(hit))) continue;
+            if (req.max_chunks_per_parent != 0 and group.count >= req.max_chunks_per_parent) continue;
+            previous[index] = group.last;
+            group.last = index;
+            group.count += 1;
+        }
+    }
+
+    const parent_count: u32 = @intCast(groups.count());
+    const first = @min(parent_count, req.offset);
+    const end = @min(parent_count, first +| req.limit);
+    const order = try groupedPageOrder(scratch, &groups, raw.hits, first, end);
+    defer scratch.free(order);
+    var parents = try std.ArrayListUnmanaged(types.SearchHit).initCapacity(alloc, end - first);
     errdefer {
         for (parents.items) |*hit| hit.deinit(alloc);
         parents.deinit(alloc);
     }
-    for (raw.hits, 0..) |chunk_hit, chunk_index| {
-        var unit_identity = if (group_by_unit)
-            try resolveHitUnitIdentity(
-                alloc,
-                chunk_hit,
-                chunk_hit.stored_data orelse loaded_unit_chunk_payloads.?[chunk_index] orelse return error.StoredDocMissing,
-            )
-        else
-            null;
-        defer if (unit_identity) |*identity| identity.deinit(alloc);
-        const parent_id = if (unit_identity) |identity|
-            identity.key
-        else
-            try shaper.resolve_parent_id(shaper.ctx, alloc, chunk_hit);
-        defer if (!group_by_unit) alloc.free(parent_id);
-
-        const gop = try grouped.getOrPut(alloc, parent_id);
-        if (!gop.found_existing) {
-            var unit_ref = if (group_by_unit)
-                try artifact_ids.decodeArtifactRefAlloc(alloc, parent_id)
-            else if (chunk_hit.artifact_ref) |artifact_ref|
-                try artifact_ref.clone(alloc)
-            else
-                null;
-            errdefer if (unit_ref) |*artifact_ref| artifact_ref.deinit(alloc);
-            var parent = types.SearchHit{
-                .id = try alloc.dupe(u8, parent_id),
-                .doc_ordinal = chunk_hit.doc_ordinal,
-                .score = chunk_hit.score,
-                .distance = chunk_hit.distance,
-                .stored_data = if (req.defer_hierarchy_child_hydration and group_by_unit)
-                    try groupedUnitRevisionEnvelopeAlloc(
-                        alloc,
-                        unit_identity.?.fingerprint orelse return error.StorageReadTemporarilyUnavailable,
-                    )
-                else
-                    null,
-                .artifact_ref = unit_ref,
-                .chunk_hits = &.{},
-            };
-            unit_ref = null;
-            errdefer parent.deinit(alloc);
-            try parents.append(alloc, parent);
-            gop.key_ptr.* = parents.items[parents.items.len - 1].id;
-            gop.value_ptr.* = parents.items.len - 1;
-        } else if (req.defer_hierarchy_child_hydration and group_by_unit) {
-            const expected = try groupedUnitRevisionEnvelopeFingerprint(
-                alloc,
-                parents.items[gop.value_ptr.*].stored_data orelse return error.StorageReadTemporarilyUnavailable,
-            );
-            defer alloc.free(expected);
-            const actual = unit_identity.?.fingerprint orelse return error.StorageReadTemporarilyUnavailable;
-            if (!std.mem.eql(u8, expected, actual)) return error.StorageReadTemporarilyUnavailable;
-        }
-
-        const parent_hit = &parents.items[gop.value_ptr.*];
-        if (parent_hit.doc_ordinal == null) parent_hit.doc_ordinal = chunk_hit.doc_ordinal;
-        if (parent_hit.score == null or (chunk_hit.score != null and chunk_hit.score.? > parent_hit.score.?)) {
-            parent_hit.score = chunk_hit.score;
-            parent_hit.distance = chunk_hit.distance;
-            if (!group_by_unit) {
-                if (parent_hit.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
-                parent_hit.artifact_ref = if (chunk_hit.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null;
-            }
-        }
-        if (req.return_mode == .parent_with_chunks or req.return_mode == .unit_with_chunks) {
-            // Unit grouping has already proved chunk identity by resolving the
-            // chunk's parent-unit metadata. Parent grouping also accepts direct
-            // document members, so it must filter those out explicitly.
-            if (req.return_mode == .parent_with_chunks and !hitHasChunkIdentity(chunk_hit)) continue;
-            if (req.max_chunks_per_parent > 0 and parent_hit.chunk_hits.len >= req.max_chunks_per_parent) {
-                continue;
-            }
-            var chunks = std.ArrayListUnmanaged(types.ChunkHit).fromOwnedSlice(parent_hit.chunk_hits);
-            errdefer {
-                for (chunks.items) |*chunk| chunk.deinit(alloc);
-                chunks.deinit(alloc);
-            }
-            try chunks.append(alloc, .{
-                .id = try alloc.dupe(u8, chunk_hit.id),
-                .score = chunk_hit.score,
-                .distance = chunk_hit.distance,
-                .stored_data = if (chunk_hit.stored_data) |stored| try alloc.dupe(u8, stored) else null,
-                .ancestor_source_data = if (chunk_hit.ancestor_source_data) |stored| try alloc.dupe(u8, stored) else null,
-                .ancestor_unit_data = if (chunk_hit.ancestor_unit_data) |stored| try alloc.dupe(u8, stored) else null,
-                .artifact_ref = if (chunk_hit.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null,
-            });
-            parent_hit.chunk_hits = try chunks.toOwnedSlice(alloc);
-        }
+    const move_children = raw.alloc.ptr == alloc.ptr and raw.alloc.vtable == alloc.vtable and raw.stored_data_allocator == null;
+    for (order[first..end]) |slot| {
+        try control.check();
+        const group = groups.values()[slot];
+        const best = &raw.hits[group.best];
+        const key = groups.keys()[slot];
+        parents.appendAssumeCapacity(.{
+            .id = try alloc.dupe(u8, key),
+            .doc_ordinal = group.doc_ordinal,
+            .score = best.score,
+            .distance = best.distance,
+        });
+        const parent = &parents.items[parents.items.len - 1];
+        parent.artifact_ref = if (group_by_unit)
+            try artifact_ids.decodeArtifactRefAlloc(alloc, key)
+        else if (best.artifact_ref) |ref| try ref.clone(alloc) else null;
+        if (group.fingerprint) |fp| parent.stored_data = try groupedUnitRevisionEnvelopeAlloc(alloc, fp);
+        if (group.count != 0) parent.chunk_hits = try group.takeChildren(alloc, input.hits, previous, move_children, control);
     }
 
     if (parents.items.len > 0) {
@@ -622,19 +588,81 @@ pub fn reshapeChunkBackedResult(
             try loadParentStoredForGroupedHits(alloc, req, &parents, shaper);
         }
     }
-    try normalizeGroupedParentHitOrder(alloc, &parents);
-
-    const source = raw;
-    const original_hits_len = raw.hits.len;
-    const parent_count: u32 = @intCast(parents.items.len);
-    const owned_hits = try paginateParentChunkHits(alloc, &parents, req.offset, req.limit);
     return .{
         .alloc = alloc,
-        .hits = owned_hits,
+        .hits = try parents.toOwnedSlice(alloc),
         .total_hits = parent_count,
-        .total_hits_relation = relationForRewrittenLocalTotal(source, original_hits_len),
-        .graph_results = &.{},
+        .total_hits_relation = relationForRewrittenLocalTotal(raw, raw.hits.len),
     };
+}
+
+const ChunkGroups = std.StringArrayHashMapUnmanaged(ChunkGroup);
+
+const ChunkGroup = struct {
+    best: u32,
+    doc_ordinal: ?u32 = null,
+    fingerprint: ?[]u8 = null,
+    last: u32 = 0,
+    count: u32 = 0,
+
+    fn takeChildren(self: @This(), alloc: Allocator, hits: []types.SearchHit, previous: []const u32, move: bool, control: @import("../../../search/query.zig").ExecutionControl) ![]types.ChunkHit {
+        const children = try alloc.alloc(types.ChunkHit, self.count);
+        var remaining: usize = children.len;
+        errdefer {
+            for (children[remaining..]) |*child| child.deinit(alloc);
+            alloc.free(children);
+        }
+        var index = self.last;
+        while (remaining != 0) {
+            if (remaining % 256 == 0) try control.check();
+            const hit = &hits[index];
+            const child: types.ChunkHit = .{
+                .id = hit.id,
+                .score = hit.score,
+                .distance = hit.distance,
+                .stored_data = hit.stored_data,
+                .ancestor_source_data = hit.ancestor_source_data,
+                .ancestor_unit_data = hit.ancestor_unit_data,
+                .artifact_ref = hit.artifact_ref,
+                .highlights = hit.highlights,
+            };
+            children[remaining - 1] = if (move) child else try child.clone(alloc);
+            if (move) {
+                hit.id = &.{};
+                hit.stored_data = null;
+                hit.ancestor_source_data = null;
+                hit.ancestor_unit_data = null;
+                hit.artifact_ref = null;
+                hit.highlights = &.{};
+            }
+            remaining -= 1;
+            index = previous[index];
+        }
+        return children;
+    }
+};
+
+/// Preserve encounter order between unequal scores. Only tie runs that
+/// intersect the page need to be ordered by ID. Sort compact positions
+/// instead of repeatedly moving hydrated parents and their children.
+fn groupedPageOrder(alloc: Allocator, groups: *const ChunkGroups, hits: []const types.SearchHit, first: u32, end: u32) ![]u32 {
+    const order = try alloc.alloc(u32, groups.count());
+    var start: usize = 0;
+    while (start < end) {
+        var stop = start + 1;
+        const score = hits[groups.values()[start].best].score;
+        while (stop < groups.count() and searchHitScoresEqual(score, hits[groups.values()[stop].best].score)) stop += 1;
+        if (stop > first) {
+            for (order[start..stop], start..) |*slot, i| slot.* = @intCast(i);
+            if (stop - start > 1) std.mem.sortUnstable(u32, order[start..stop], groups.keys(), struct {
+                fn less(keys: []const []const u8, l: u32, r: u32) bool {
+                    return std.mem.order(u8, keys[l], keys[r]) == .lt;
+                }
+            }.less);
+        }
+        start = stop;
+    }
+    return order;
 }
 
 const ChunkUnitIdentity = struct {
@@ -747,16 +775,6 @@ fn groupedUnitRevisionEnvelopeAlloc(alloc: Allocator, fingerprint: []const u8) !
     return try std.json.Stringify.valueAlloc(alloc, .{
         ._hierarchy_unit_revision_token = fingerprint,
     }, .{});
-}
-
-fn groupedUnitRevisionEnvelopeFingerprint(alloc: Allocator, stored: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stored, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.StorageReadTemporarilyUnavailable;
-    const value = parsed.value.object.get(hierarchy_navigation.grouped_unit_revision_envelope_field) orelse
-        return error.StorageReadTemporarilyUnavailable;
-    if (value != .string or value.string.len == 0) return error.StorageReadTemporarilyUnavailable;
-    return try alloc.dupe(u8, value.string);
 }
 
 fn loadMissingUnitChunkPayloads(
@@ -1346,43 +1364,6 @@ fn hydrateDirectChunkUnitAncestors(
     }
 }
 
-fn normalizeGroupedParentHitOrder(
-    alloc: Allocator,
-    parents: *std.ArrayListUnmanaged(types.SearchHit),
-) !void {
-    if (parents.items.len < 2) return;
-
-    const original_ordinals = try alloc.alloc(usize, parents.items.len);
-    defer alloc.free(original_ordinals);
-    for (original_ordinals, 0..) |*ordinal, i| ordinal.* = i;
-
-    var i: usize = 1;
-    while (i < parents.items.len) : (i += 1) {
-        var j = i;
-        while (j > 0 and groupedParentHitLess(
-            parents.items[j],
-            original_ordinals[j],
-            parents.items[j - 1],
-            original_ordinals[j - 1],
-        )) : (j -= 1) {
-            std.mem.swap(types.SearchHit, &parents.items[j], &parents.items[j - 1]);
-            std.mem.swap(usize, &original_ordinals[j], &original_ordinals[j - 1]);
-        }
-    }
-}
-
-fn groupedParentHitLess(
-    left: types.SearchHit,
-    left_ordinal: usize,
-    right: types.SearchHit,
-    right_ordinal: usize,
-) bool {
-    if (searchHitScoresEqual(left.score, right.score)) {
-        return std.mem.order(u8, left.id, right.id) == .lt;
-    }
-    return left_ordinal < right_ordinal;
-}
-
 fn searchHitScoresEqual(left: ?f32, right: ?f32) bool {
     if (left == null and right == null) return true;
     if (left == null or right == null) return false;
@@ -1644,6 +1625,7 @@ fn loadParentStoredForGroupedHits(
     if (shaper.load_parent_stored_many) |load_many| {
         var loaded = try load_many(shaper.ctx, alloc, req, parent_ids);
         defer freeOptionalOwnedBytes(alloc, loaded);
+        if (loaded.len != parent_ids.len) return error.InvalidChunkArtifact;
         for (parents.items, 0..) |*hit, i| {
             if (loaded[i]) |stored| {
                 hit.stored_data = stored;
@@ -1981,24 +1963,8 @@ pub fn applyStoredSearchPatternFilters(
         if (keep) kept_len += 1;
     }
 
-    const filtered_hits: []types.SearchHit = if (kept_len == 0)
-        &.{}
-    else
-        try alloc.alloc(types.SearchHit, kept_len);
-    var output_index: usize = 0;
-    for (result.hits, keep_hits) |*hit, keep| {
-        if (keep) {
-            filtered_hits[output_index] = hit.*;
-            hit.* = undefined;
-            output_index += 1;
-        } else {
-            hit.deinit(alloc);
-        }
-    }
-    if (result.hits.len > 0) alloc.free(result.hits);
-
     var owned = result;
-    owned.hits = filtered_hits;
+    try retainSearchHits(&owned, keep_hits, kept_len);
     rewriteLocalTotal(&owned, source, original_hits_len, kept_len);
     return owned;
 }
@@ -2010,10 +1976,10 @@ fn freeOptionalOwnedBytes(alloc: Allocator, values: []?[]u8) void {
     alloc.free(values);
 }
 
-fn stripCountOnlySearchHits(alloc: Allocator, result: types.SearchResult) types.SearchResult {
+fn stripCountOnlySearchHits(result: types.SearchResult) types.SearchResult {
     var owned = result;
-    for (owned.hits) |*hit| hit.deinit(alloc);
-    if (owned.hits.len > 0) alloc.free(owned.hits);
+    for (owned.hits) |*hit| owned.deinitHit(hit);
+    if (owned.hits.len > 0) owned.alloc.free(owned.hits);
     owned.hits = &.{};
     return owned;
 }
@@ -2052,10 +2018,9 @@ pub fn postprocessTextSearchResult(
     });
     try (@import("../../../search/query.zig").ExecutionControl{ .worker_stop = processor.worker_stop }).check();
     if (chunk_backed) {
-        // Chunk members intentionally share their parent document ordinal.
-        // Preserve distinct source chunks until hierarchy grouping while still
-        // collapsing duplicate vectors for the same exact artifact member.
-        try dedupeSearchHitsByExactId(alloc, &filtered);
+        // Siblings can share an ordinal, and a literal primary key can
+        // coincide with the public spelling of an unrelated artifact.
+        try dedupeSearchHitsByMemberIdentity(alloc, &filtered);
     } else {
         try dedupeSearchHitsById(alloc, &filtered);
     }
@@ -2064,6 +2029,7 @@ pub fn postprocessTextSearchResult(
         const reshaped = try reshapeChunkBackedResult(alloc, req, filtered, .{
             .ctx = processor.ctx,
             .resolve_parent_id = processor.resolve_parent_id,
+            .worker_stop = processor.worker_stop,
             .load_parent_stored = processor.load_parent_stored,
             .load_parent_stored_many = processor.load_many_parent_stored,
             .load_stored = processor.load_stored,
@@ -2072,10 +2038,10 @@ pub fn postprocessTextSearchResult(
             .load_projected_stored = processor.load_projected_stored,
             .load_many_projected_stored = processor.load_many_projected_stored,
         });
-        if (req.count_only) return stripCountOnlySearchHits(alloc, reshaped);
+        if (req.count_only) return stripCountOnlySearchHits(reshaped);
         return reshaped;
     }
-    if (req.count_only) return stripCountOnlySearchHits(alloc, filtered);
+    if (req.count_only) return stripCountOnlySearchHits(filtered);
     return filtered;
 }
 
@@ -2112,6 +2078,7 @@ pub fn postprocessVectorSearchResult(
         filtered = try reshapeChunkBackedResult(alloc, req, filtered, .{
             .ctx = processor.ctx,
             .resolve_parent_id = processor.resolve_parent_id,
+            .worker_stop = processor.worker_stop,
             .load_parent_stored = processor.load_parent_stored,
             .load_parent_stored_many = processor.load_many_parent_stored,
             .load_stored = processor.load_stored,
@@ -2263,33 +2230,6 @@ fn externalizeChunkHitIdentity(alloc: Allocator, hit: *types.ChunkHit) !void {
         if (hit.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
         hit.artifact_ref = null;
     }
-}
-
-fn paginateParentChunkHits(
-    alloc: Allocator,
-    parents: *std.ArrayListUnmanaged(types.SearchHit),
-    offset: u32,
-    limit: u32,
-) ![]types.SearchHit {
-    const total: u32 = @intCast(parents.items.len);
-    const start = @min(offset, total);
-    const end = @min(start + limit, total);
-    const start_usize: usize = @intCast(start);
-    const end_usize: usize = @intCast(end);
-
-    const selected = try alloc.alloc(types.SearchHit, end_usize - start_usize);
-    errdefer alloc.free(selected);
-
-    for (parents.items, 0..) |*hit, i| {
-        if (i >= start_usize and i < end_usize) {
-            selected[i - start_usize] = hit.*;
-        } else {
-            hit.deinit(alloc);
-        }
-    }
-
-    parents.deinit(alloc);
-    return selected;
 }
 
 fn loadStoredForVisibleHit(
@@ -3294,6 +3234,165 @@ test "search result postprocessing releases owned hits when stored filtering fai
         .hits = vector_hits,
         .total_hits = 1,
     }, false, processor));
+}
+
+fn groupingCandidates(alloc: Allocator) !types.SearchResult {
+    const hits = try alloc.alloc(types.SearchHit, 3);
+    var count: usize = 0;
+    errdefer {
+        for (hits[0..count]) |*hit| hit.deinit(alloc);
+        alloc.free(hits);
+    }
+    for ([_][]const u8{ "z#0", "z#1", "a#0" }, hits, 0..) |key, *hit, i| {
+        const template: types.SearchHit = .{
+            .id = @constCast(key),
+            .doc_ordinal = if (i == 0) 17 else null,
+            .score = if (i == 0) 1 else 2,
+            .distance = if (i == 0) 5 else 1,
+            .stored_data = @constCast("{\"_artifact_unit_fingerprint\":\"v1\"}"),
+            .ancestor_source_data = @constCast("source"),
+            .ancestor_unit_data = @constCast("unit"),
+            .artifact_ref = .{
+                .kind = .chunk,
+                .document_id = @constCast(key[0..1]),
+                .name = @constCast("chunks"),
+                .chunk_id = if (i == 1) 1 else 0,
+                .source = .{ .kind = .asset, .name = @constCast("pages"), .unit_id = @constCast("first") },
+            },
+        };
+        hit.* = try template.clone(alloc);
+        count += 1;
+    }
+    return .{ .alloc = alloc, .hits = hits, .total_hits = 3 };
+}
+
+test "reshapeChunkBackedResult owns grouped hits on every allocation failure" {
+    const Harness = struct {
+        fn run(alloc: Allocator, by_unit: bool, separate: bool) !void {
+            const raw = try groupingCandidates(if (separate) std.testing.allocator else alloc);
+            var result = try reshapeChunkBackedResult(alloc, .{
+                .return_mode = if (by_unit) .unit_with_chunks else .parent_with_chunks,
+                .defer_hierarchy_child_hydration = by_unit,
+                .offset = 1,
+                .limit = 1,
+            }, raw, .{ .ctx = null, .resolve_parent_id = TestChunkParentShaper.resolveParentId, .load_parent_stored = TestChunkParentShaper.loadParentStored });
+            defer result.deinit();
+            try std.testing.expectEqual(2, result.total_hits);
+            try std.testing.expectEqual(1, result.hits.len);
+            const selected = result.hits[0];
+            try std.testing.expectEqual(@as(?u32, 17), selected.doc_ordinal);
+            try std.testing.expectEqual(@as(?f32, 2), selected.score);
+            try std.testing.expectEqual(@as(?f32, 1), selected.distance);
+            try std.testing.expectEqualStrings("z", selected.artifact_ref.?.document_id);
+            if (by_unit) {
+                try std.testing.expectEqualStrings("{\"_hierarchy_unit_revision_token\":\"v1\"}", selected.stored_data.?);
+            } else {
+                try std.testing.expectEqualStrings("z", selected.id);
+                try std.testing.expectEqual(@as(?u32, 1), selected.artifact_ref.?.chunk_id);
+            }
+            try std.testing.expectEqual(2, selected.chunk_hits.len);
+            try std.testing.expectEqualStrings("z#0", selected.chunk_hits[0].id);
+            try std.testing.expectEqualStrings("z#1", selected.chunk_hits[1].id);
+            try std.testing.expectEqualStrings("source", selected.chunk_hits[0].ancestor_source_data.?);
+            try std.testing.expectEqualStrings("unit", selected.chunk_hits[1].ancestor_unit_data.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ false, false });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ true, true });
+}
+
+test "reshapeChunkBackedResult hydrates only the selected page and validates batch size" {
+    const alloc = std.testing.allocator;
+    const Loader = struct {
+        short: bool = false,
+
+        fn load(ctx: ?*anyopaque, a: Allocator, _: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try std.testing.expectEqual(1, keys.len);
+            try std.testing.expectEqualStrings("z", keys[0]);
+            if (self.short) return &.{};
+            const result = try a.alloc(?[]u8, 1);
+            errdefer a.free(result);
+            result[0] = try a.dupe(u8, "payload");
+            return result;
+        }
+    };
+    var loader = Loader{};
+    const shaper: ChunkParentResultShaper = .{ .ctx = &loader, .resolve_parent_id = TestChunkParentShaper.resolveParentId, .load_parent_stored = TestChunkParentShaper.loadParentStored, .load_parent_stored_many = Loader.load };
+    const req: types.SearchRequest = .{ .return_mode = .parent_with_chunks, .offset = 1, .limit = std.math.maxInt(u32), .max_chunks_per_parent = 1 };
+    var result = try reshapeChunkBackedResult(alloc, req, try groupingCandidates(alloc), shaper);
+    defer result.deinit();
+    try std.testing.expectEqual(2, result.total_hits);
+    try std.testing.expectEqual(1, result.hits.len);
+    const parent = result.hits[0];
+    try std.testing.expectEqualStrings("payload", parent.stored_data.?);
+    try std.testing.expectEqual(@as(?f32, 2), parent.score);
+    try std.testing.expectEqual(1, parent.chunk_hits.len);
+    try std.testing.expectEqualStrings("z#0", parent.chunk_hits[0].id);
+    loader.short = true;
+    try std.testing.expectError(error.InvalidChunkArtifact, reshapeChunkBackedResult(alloc, req, try groupingCandidates(alloc), shaper));
+}
+
+test "reshapeChunkBackedResult bounds unit lookups and checks revisions past the chunk limit" {
+    const a = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        mismatch: bool,
+        fn load(ctx: ?*anyopaque, alloc: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try std.testing.expectEqual(@as(usize, if (self.calls == 0) 256 else 1), keys.len);
+            self.calls += 1;
+            const revision = if (self.mismatch and self.calls > 1) "b" else "a";
+            const out = try alloc.alloc(?[]u8, keys.len);
+            @memset(out, null);
+            errdefer freeOptionalOwnedBytes(alloc, out);
+            for (out) |*payload| payload.* = try std.json.Stringify.valueAlloc(alloc, .{ ._artifact_unit_fingerprint = revision }, .{});
+            return out;
+        }
+    };
+    for ([_]bool{ false, true }) |mismatch| {
+        var loader = Loader{ .mismatch = mismatch };
+        const hits = try a.alloc(types.SearchHit, 257);
+        for (hits, 0..) |*hit, i| {
+            const source: types.SearchHit = .{ .id = @constCast("page"), .score = @floatFromInt(i), .artifact_ref = .{ .kind = .chunk, .document_id = @constCast("doc"), .name = @constCast("chunks"), .chunk_id = @intCast(i), .source = .{ .kind = .asset, .name = @constCast("pages"), .unit_id = @constCast("one") } } };
+            hit.* = try source.clone(a);
+        }
+        const grouped = reshapeChunkBackedResult(a, .{ .return_mode = .unit_with_chunks, .max_chunks_per_parent = 1, .defer_hierarchy_child_hydration = true }, .{ .alloc = a, .hits = hits, .total_hits = 257 }, .{
+            .ctx = &loader,
+            .resolve_parent_id = TestChunkParentShaper.resolveParentId,
+            .load_parent_stored = TestChunkParentShaper.loadParentStored,
+            .load_many_stored = Loader.load,
+        });
+        if (mismatch) {
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, grouped);
+        } else {
+            var result = try grouped;
+            defer result.deinit();
+            try std.testing.expectEqual(1, result.hits.len);
+            try std.testing.expectEqual(@as(?f32, 256), result.hits[0].score);
+            try std.testing.expectEqual(1, result.hits[0].chunk_hits.len);
+            try std.testing.expectEqual(@as(?u32, 0), result.hits[0].chunk_hits[0].artifact_ref.?.chunk_id);
+        }
+        try std.testing.expectEqual(2, loader.calls);
+    }
+}
+
+test "dedupeSearchHitsByMemberIdentity retains owned payloads across allocation failures" {
+    const Harness = struct {
+        fn run(alloc: Allocator) !void {
+            var raw = try groupingCandidates(alloc);
+            defer raw.deinit();
+            raw.hits[1].artifact_ref.?.chunk_id = 0;
+            const first_ptr = raw.hits[0].stored_data.?.ptr;
+            try dedupeSearchHitsByMemberIdentity(alloc, &raw);
+            try std.testing.expectEqual(2, raw.hits.len);
+            try std.testing.expectEqual(2, raw.total_hits);
+            try std.testing.expectEqualStrings("z#0", raw.hits[0].id);
+            try std.testing.expectEqualStrings("a#0", raw.hits[1].id);
+            try std.testing.expectEqual(first_ptr, raw.hits[0].stored_data.?.ptr);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
 }
 
 const TestChunkParentShaper = struct {
