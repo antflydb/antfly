@@ -310,11 +310,22 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
 }
 
 fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const timed = stats_requested();
+    var marks: [4]u64 = @splat(0);
+    if (timed) marks[0] = platform.time.monotonicNs();
     const plan = try cache.checkout(plan_key, backend, options);
+    if (timed) marks[1] = platform.time.monotonicNs();
     // Kept for the next request only after a forward that finished through
     // it; a failed or unsupported forward drops the plan.
     var keep = false;
-    defer if (keep) cache.checkin(plan_key, plan) else cache.discard(plan);
+    defer {
+        const before_checkin = if (timed) platform.time.monotonicNs() else 0;
+        if (keep) cache.checkin(plan_key, plan) else cache.discard(plan);
+        if (timed) {
+            const now = platform.time.monotonicNs();
+            std.log.info("plan request us: checkout={d} forward={d} end={d} checkin={d}", .{ (marks[1] -| marks[0]) / 1000, (marks[2] -| marks[1]) / 1000, (marks[3] -| marks[2]) / 1000, (now -| before_checkin) / 1000 });
+        }
+    }
     var forward = plan.backend();
     forward.execution_control = backend.execution_control;
     var attempt: usize = 0;
@@ -322,10 +333,12 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
         plan.begin(plan_key);
         const failure: anyerror = blk: {
             const result = Forward.run(context, &forward) catch |err| break :blk err;
+            if (timed) marks[2] = platform.time.monotonicNs();
             plan.end() catch |err| {
                 Finish.drop(context, &forward, result);
                 break :blk err;
             };
+            if (timed) marks[3] = platform.time.monotonicNs();
             // A region the model relies on: its eager run keeps the fast path.
             if (plan.usedUnsupported() != null) {
                 Finish.drop(context, &forward, result);
