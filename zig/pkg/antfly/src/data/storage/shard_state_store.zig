@@ -1927,14 +1927,15 @@ const RouteLineage = struct {
         for (0..edges.len / size) |i| {
             const edge = edges[i * size ..][0..size];
             if (i != 0 and !std.mem.eql(u8, edge[0..32], edges[(i - 1) * size + 32 ..][0..32])) return error.InvalidTimelineOwner;
-            if (std.mem.eql(u8, edge[0..32], edge[32..64])) return error.InvalidTimelineOwner;
+            // A receiver can be empty at install and still have an earlier
+            // committed entry replayed against this edge on its next boot.
+            if (std.mem.allEqual(u8, edge[0..32], 0) or std.mem.eql(u8, edge[0..32], edge[32..64])) return error.InvalidTimelineOwner;
             _ = try decodeStatementDrain(edge[64..96]);
             const frozen = try decodeStatementEffect(edge[96..208]);
             const next = try decodeStatementEffect(edge[208..224]);
             if (frozen.index <= last.index or frozen.term < last.term or next.index <= frozen.index or next.term < frozen.term)
                 return error.InvalidTimelinePosition;
             if (replay) |entry| {
-                if (std.mem.allEqual(u8, edge[0..32], 0)) return error.InvalidTimelineOwner;
                 // Install belongs to the next route. Freeze is the last
                 // statement on the prior one. Never cover slots in between.
                 if (entry.index >= next.index) {
@@ -6618,6 +6619,18 @@ test "shard state snapshot recovers the installed statement route after owner re
                     const damaged_lineage = try a.dupe(u8, cut.edges);
                     defer a.free(damaged_lineage);
                     broken.edges = damaged_lineage;
+                    {
+                        const cold_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/cold-cut", .{target_tmp.sub_path}, 0);
+                        defer a.free(cold_path);
+                        var cold = try docstore.DocStore.open(a, cold_path.ptr, .{});
+                        defer cold.close();
+                        try requireRetainedStatementCut(a, &cold, 91, 0, drain, cut);
+                        @memset(damaged_lineage[0..32], 0);
+                        try std.testing.expectError(error.InvalidTimelineOwner, RouteLineage.validate(broken.edges, cut.route, successor_route.installed));
+                        try std.testing.expectError(error.InvalidTimelineOwner, RouteLineage.inspect(broken.edges, cut.route, successor_route.installed, point.position));
+                        try std.testing.expectError(error.InvalidTimelineOwner, requireRetainedStatementCut(a, &cold, 91, 0, drain, broken));
+                        @memcpy(damaged_lineage[0..32], cut.edges[0..32]);
+                    }
                     for ([_]usize{ 0, 32, 64, 112 }) |offset| {
                         damaged_lineage[offset] ^= 1;
                         try std.testing.expectError(error.InvalidTimelineOwner, requireRetainedStatementCut(a, &source, 91, 31, drain, broken));
