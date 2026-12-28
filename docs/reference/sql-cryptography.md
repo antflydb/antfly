@@ -71,6 +71,16 @@ of the first byte. `set_bit` returns a copy and accepts only 0 or 1.
 Cast the input to `bytea` to select the supported overload. PostgreSQL's
 separate `bit` and `bit varying` types are unsupported.
 
+Strict pgcrypto functions return NULL if any input is NULL. An explicit
+NULL literal can let the planner skip the entire call. When a value comes
+from a row or a parameter, another argument can still raise an error before
+the function returns NULL. Use `CASE` to guard an expression that must
+only run for non-NULL rows.
+
+Call `pgp_armor_headers(text)` in the `FROM` clause. NULL input yields
+zero rows. The function belongs to the extension, so qualifying it with
+`pg_catalog` yields SQLSTATE `42883` (undefined function).
+
 ## Match the bytes before hashing
 
 When an application hashes text in a specific encoding, use that same
@@ -107,6 +117,23 @@ when one table uses ordinary storage.
 Use a direct equality when the goal is to compare the values themselves.
 Applying a hash still requires access to the values. Repeated values also
 produce repeated digests.
+
+For a lookup by a public text key, keep the equalities explicit. A bound
+on an ordinary table can then restrict both managed inputs in a chain
+of inner joins.
+
+```sql
+SELECT n.score, r.notes, l.notes
+FROM range_native AS n
+JOIN range_records AS r ON n.id = r._id
+JOIN range_labels AS l ON r._id = l._id
+WHERE n.id = $1;
+```
+
+Each managed input still needs its own grants, even if the key matches
+no rows. The planner only passes a bound along direct public equalities.
+It keeps private and computed keys, row filters and security barriers
+out of this optimization.
 
 ## Limits and verification
 
