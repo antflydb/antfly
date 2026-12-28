@@ -18678,6 +18678,105 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     assert reconcile()["status"] == evidence.UNVERIFIED
 
 
+@pytest.mark.parametrize(
+    "table",
+    ["table-db", "table-db.restore-stage-1-a", "table-db/frozen-archive-" + "ab" * 32],
+)
+def test_fleet_requires_each_text_segment_generation(retirement, tmp_path, table):
+    from collect_vector_inventory import collect
+    from recovery.index_controls import SecondaryInventory
+    from recovery.retained_inventory import directory_envelope_members
+
+    root = tmp_path / "replica"
+    primary = root / table
+    live = primary / "indexes/body/segments/1.seg"
+    retained = primary / ".repair-shadow-12-0/indexes/body/segments/1.seg"
+    for path in live, retained:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(str(path.relative_to(primary)).encode())
+    (primary / "directory.key").write_bytes(b"wrapped key")
+    binary, ring = tmp_path / "cli", tmp_path / "ring"
+    binary.touch()
+    ring.touch()
+    document = collect(binary, primary, "node", ring)
+    copies = document["copies"]
+    assert {row["path"] for row in copies[1:]} == {str(live), str(retained)}
+
+    # Simulate verified native receipts. The collector, mounted comparison
+    # and detached retirement review all use their production code.
+    plan, reports, write, now = retirement
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    plan.update(
+        version=3, fleet_retiring_keys=["old"], scopes=[local], require_audit_pins=True
+    )
+    report = reports["local"]
+    local["inventory"] = "local.inventory.json"
+    results = {}
+    for row in copies:
+        receipt = dict(
+            ref=row["ref"],
+            format=row["format"],
+            status="verified_other_key",
+            wrapping_key_id="current",
+            object_id="dd" * 16,
+            expected_sha256=row["sha256"],
+        )
+        if row["format"] == "directory_index_artifact":
+            for field in ("kind", "index_name", "artifact_id", "envelope_sha256"):
+                receipt[field] = row[field]
+            receipt["index_cipher"] = "aes256-gcm"
+        results[row["ref"]] = receipt
+
+    def check_mounted():
+        mounted = SecondaryInventory()
+        for item in copies:
+            mounted.register(tmp_path, item, results[item["ref"]])
+        mounted.verify(directory_envelope_members(root)[2])
+
+    def reconcile():
+        raw = json.dumps(document).encode()
+        (tmp_path / local["inventory"]).write_bytes(raw)
+        local["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        report["copies"] = list(results.values())
+        write()
+        local["report_sha256"] = hashlib.sha256(
+            (tmp_path / local["report"]).read_bytes()
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    check_mounted()
+    (coverage,) = report["directory_envelope_coverage"]
+    coverage["secondary_index_sha256"] = evidence.secondary_commitment(
+        root, tmp_path, copies, results
+    )
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    resources = manifest_scopes(result)["local"]["resources"]
+    assert {entry["resource"]["ref"]: entry["sha256"] for entry in resources} == {
+        row["ref"]: row["sha256"] for row in copies
+    }
+    assert all(
+        [part["key_reference"] for part in entry["components"]] == ["current"]
+        for entry in resources
+    )
+
+    # Re-export both documents without the retained segment. The current
+    # segment has the same logical ID, but cannot satisfy the physical scan.
+    missing = next(row for row in copies if row["path"] == str(retained))
+    copies.remove(missing)
+    del results[missing["ref"]]
+    with pytest.raises(ValueError, match="missing or duplicated index member"):
+        check_mounted()
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["scopes"][0]["reason"] == (
+        "secondary index coverage differs from inventory"
+    )
+    assert "dependency_manifest" not in result
+
+
 def test_empty_table_index_scan_requires_pinned_fleet_report(inventories, tmp_path):
     from pathlib import Path
 
