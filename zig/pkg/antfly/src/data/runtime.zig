@@ -32486,29 +32486,49 @@ pub const DataServer = struct {
     };
 
     fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, request_cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return receiveParticipant(self, self.write_source.catalog, alloc, group_id, table_name, txn_id, fence, deadline_ns, request_cancellation, evidence);
+    }
+
+    // Both backends must recheck the same assignment after storage returns,
+    // then certify the same mount and applied prefix. Neither consensus
+    // driver is locked while the catalog is consulted.
+    fn receiveParticipant(source: anytype, catalog: antfly.public_api.table_catalog.CatalogSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, request_cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
         const pair = antfly.public_api.table_catalog.AdmissionCancellation{
             .request = request_cancellation,
             .admission = fence.admission_cancellation,
         };
         const cancellation = pair.token();
         try cancellation.check();
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (fence.statement_timeline == null) return error.MissingTimelineBaseline;
         if (group_id != fence.route.group_id) return error.InvalidTimelineOwner;
         if (comptime @hasField(@TypeOf(fence.route), "execution")) if (fence.route.execution != .replicated) return error.InvalidTimelineOwner;
-        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const routes = antfly.public_api.table_catalog;
-        const catalog = self.write_source.catalog;
         // Only the synchronous local validator borrows the combined token.
         var validation = fence;
         validation.admission_cancellation = cancellation;
+        const until = catalog.deadlineFrom(.{ .deadline_ns = deadline_ns });
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
+        try cancellation.check();
+        const cut = try source.captureParticipant(alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation, evidence);
+        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
+        try cancellation.check();
+        return source.confirmParticipant(group_id, cut, deadline_ns, cancellation);
+    }
+
+    const ParticipantCut = struct {
+        proof: antfly.raft.ReadSafetyBarrier.FrozenProof,
+        observed: antfly.public_api.ProvisionedKernelOwnerSource.StatementObservation,
+        mounted: ?*@import("quepaxa_table.zig").TableHost = null,
+    };
+
+    fn captureParticipant(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantCut {
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         const controls: antfly.public_api.operation.RequestContext = .{
             .deadline_ns = deadline_ns,
             .cancellation = cancellation,
         };
-        const until = catalog.deadlineFrom(.{ .deadline_ns = deadline_ns });
-        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
-        try cancellation.check();
         if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
             .unavailable => return error.ReadUnavailable,
             .mounted => |mounted| {
@@ -32528,17 +32548,7 @@ pub const DataServer = struct {
                     .cancellation = cancellation,
                     .deadline_ns = deadline_ns,
                 });
-                try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
-                try cancellation.check();
-                switch (shards.route(group_id)) {
-                    .mounted => |current| if (current != mounted) return error.ReadUnavailable,
-                    else => return error.ReadUnavailable,
-                }
-                const barrier = mounted.readSafetyBarrier();
-                try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
-                try cancellation.check();
-                if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-                return ParticipantOwner.fromObservation(&cut.observed);
+                return .{ .proof = cut.proof, .observed = cut.observed, .mounted = mounted };
             },
             .raft => {},
         };
@@ -32561,16 +32571,34 @@ pub const DataServer = struct {
         // turn a stale descriptor into a vote. Keep both proof checks.
         const point = StatementPoint.bind(owner, table_name, fence, &desc);
         const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, point);
-        try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, validation, until);
-        try cancellation.check();
-        if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
-        defer self.data_raft_mutex.unlock();
-        if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-        const completed = try self.statementBarrierLocked(group_id, sample);
-        // Exact Raft position alone cannot detect a local catalog swap
-        // while the owner observed the participant.
-        try @import("statement_recovery.zig").checkParticipantCatalog(sample, completed);
-        return ParticipantOwner.fromObservation(&observed);
+        return .{ .proof = sample, .observed = observed };
+    }
+
+    fn confirmParticipant(self: *DataServer, group_id: u64, cut: ParticipantCut, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) !ParticipantOwner {
+        if (cut.mounted) |mounted| {
+            const shards = self.quepaxa_shards orelse return error.ReadUnavailable;
+            switch (shards.route(group_id)) {
+                .mounted => |current| if (current != mounted) return error.ReadUnavailable,
+                else => return error.ReadUnavailable,
+            }
+            const barrier = mounted.readSafetyBarrier();
+            try barrier.vtable.validate_frozen.?(barrier.ptr, group_id, cut.proof, deadline_ns, cancellation);
+            try cancellation.check();
+            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+        } else {
+            if (self.quepaxa_shards) |shards| switch (shards.route(group_id)) {
+                .raft => {},
+                else => return error.ReadUnavailable,
+            };
+            if (!try statementLockControlled(&self.data_raft_mutex, deadline_ns, cancellation)) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+            const completed = try self.statementBarrierLocked(group_id, cut.proof);
+            // Exact Raft position alone cannot detect a local catalog swap
+            // while the owner observed the participant.
+            try @import("statement_recovery.zig").checkParticipantCatalog(cut.proof, completed);
+        }
+        return ParticipantOwner.fromObservation(&cut.observed);
     }
 
     fn localRaftTxnStatusTargetUri(
@@ -76711,30 +76739,37 @@ fn consumerTests() type {
                 live: *Catalog,
                 roster: Probe,
                 attempts: usize = 0,
+                confirmations: usize = 0,
 
-                pub fn read(self: *@This(), group: u64, _: [16]u8) !Probe {
+                pub fn read(self: *@This(), group: u64, id: [16]u8) !Probe {
                     const captures = self.live.captures;
                     var budget = DataServer.ObservationBudget{ .deadline = self.peers.deadline };
                     const peer = try self.peers.select(group, &budget);
                     try std.testing.expectEqual(captures, self.live.captures);
-                    return self.peers.readWithBudget(&budget, Probe, observe, .{ self, peer });
+                    return self.peers.readWithBudget(&budget, Probe, observe, .{ self, peer, id });
                 }
 
-                fn observe(self: *@This(), peer: antfly.metadata_api.CatalogRouteFence) !Probe {
-                    self.attempts += 1;
+                fn observe(self: *@This(), peer: antfly.metadata_api.CatalogRouteFence, id: [16]u8) !Probe {
                     const p = self.peers;
-                    const catalog = p.server.write_source.catalog;
-                    const until = catalog.deadlineFrom(.{ .deadline_ns = p.deadline });
-                    // Model the receiver's two fence checks around a prepared
-                    // vote. The old group still exists and the coordinator
-                    // still owns the same range, but "t" now belongs to 33.
-                    try routes.validateCatalogRouteFenceUntil(p.alloc, catalog, p.table, peer, until);
+                    const reply = try DataServer.receiveParticipant(self, p.server.write_source.catalog, p.alloc, peer.route.group_id, p.table, id, peer, p.deadline, p.cancellation, .decision);
+                    return reply.participant;
+                }
+
+                fn captureParticipant(self: *@This(), _: std.mem.Allocator, group: u64, _: []const u8, id: [16]u8, _: antfly.metadata_api.CatalogRouteFence, _: u64, _: antfly.db.types.CancellationToken, _: DataServer.StatementEvidence) !Probe {
+                    self.attempts += 1;
+                    try std.testing.expectEqual(group, @as(u64, id[0]));
                     var vote = self.roster;
                     vote.ordinal = 1;
                     std.mem.writeInt(u128, &vote.logical, 37, .big);
+                    // The receiver has passed its first catalog check. The old
+                    // range survives but loses "t" during the storage read.
                     self.live.split = true;
-                    try routes.validateCatalogRouteFenceUntil(p.alloc, catalog, p.table, peer, until);
                     return vote;
+                }
+
+                fn confirmParticipant(self: *@This(), _: u64, vote: Probe, _: u64, _: antfly.db.types.CancellationToken) !DataServer.ParticipantOwner {
+                    self.confirmations += 1;
+                    return .{ .participant = vote, .target = .{ .root = 77 }, .history = .{ .lineage = @splat(1), .incarnation = @splat(2) } };
                 }
             };
 
@@ -76780,6 +76815,9 @@ fn consumerTests() type {
                     try std.testing.expectError(error.TopologyChanged, plan);
                     try std.testing.expect(state.split);
                     try std.testing.expectError(error.TopologyChanged, peers.routeFor(33));
+                    // Replaying the saved pre-split assignment is rejected
+                    // before any second storage observation.
+                    try std.testing.expectError(error.TopologyChanged, reader.observe(try peers.routeFor(group), id));
                 } else {
                     const accepted = try plan;
                     try std.testing.expectEqual(group, accepted.groups[1]);
@@ -76787,6 +76825,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u128, 37), std.mem.readInt(u128, &logical, .big));
                 }
                 try std.testing.expectEqual(1, reader.attempts);
+                try std.testing.expectEqual(@as(usize, @intFromBool(group == 33)), reader.confirmations);
                 try std.testing.expect(peers.selected_route);
                 try std.testing.expectEqual(state.captures - 1, state.releases);
             }
