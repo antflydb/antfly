@@ -6709,7 +6709,10 @@ pub const DB = struct {
                 const cut = candidate.acquireCut() orelse break;
                 defer cut.release();
                 if (cut.revision != revision or cut.binding.instance != candidate.instance_id) break;
-                var pin = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDense(entry, revision) catch break else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch break) orelse break;
+                var pin = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDenseNow(entry, revision) catch |err| switch (err) {
+                    error.DensePublicationBusy => return .busy,
+                    else => break,
+                } else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch break) orelse break;
                 defer pin.deinit();
                 entry.publishHybrid(cut, &pin);
                 manager.refreshTextCohort(revision, group);
@@ -6736,7 +6739,10 @@ pub const DB = struct {
                         (revision - prior < 64 and entry.statement_requested.load(.acquire) <= prior)) continue;
                 }
                 if (builtin.is_test and entry.test_miss_capture.swap(false, .acq_rel)) return .busy;
-                var pin = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDense(entry, revision) catch continue else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse {
+                var pin = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDenseNow(entry, revision) catch |err| switch (err) {
+                    error.DensePublicationBusy => return .busy,
+                    else => continue,
+                } else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse {
                     if (name != null and std.mem.eql(u8, entry.config.name, name.?)) busy = true;
                     continue;
                 };
@@ -6764,7 +6770,10 @@ pub const DB = struct {
             if (!text_finished and name != null and !std.mem.eql(u8, entry.config.name, name.?) and entry.cohort_until.load(.acquire) < revision and entry.hasStatement(text.instance_id)) continue;
             if (entry.memberBacked() or entry.embedding_names.len != 0 or entry.vector_loader_context == null or
                 (!entry.index.supportsNamespaceRead() and !manager.vectorBlockProjectionRequiredForDenseIndex(entry.config.name))) continue;
-            var dense = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDense(entry, revision) catch continue else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse continue;
+            var dense = (if (entry.index.supportsNamespaceRead()) manager.captureNamespaceDenseNow(entry, revision) catch |err| switch (err) {
+                error.DensePublicationBusy => return .busy,
+                else => continue,
+            } else manager.captureDenseReadSnapshotWithPrimary(entry, revision, true) catch continue) orelse continue;
             defer dense.deinit();
             entry.publishHybrid(cut, &dense);
             const group = entry.vector_group.load(.acquire);
@@ -70343,28 +70352,30 @@ pub const DB = struct {
     }
 
     fn admitDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
-        // Only a missing frontier is waitable. A late rebuild error belongs
-        // to this statement, even when the minimum revision is satisfied.
+        // Retry only failed acquisition. The frame holding the old primary
+        // and catalog leases has unwound before waiting. A late execution
+        // error cannot be retried against a different revision.
+        const minimum = req.read_mode == .at_least;
+        if (minimum and req.minimum_revision == null) return error.InvalidQueryRequest;
         var admitted = false;
-        if (req.read_mode == .at_least) {
-            if (req.minimum_revision == null) return error.InvalidQueryRequest;
-            var bounded = req;
-            bounded.execution_deadline_ns = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
-            while (true) {
-                try db_query_search.checkSearchRequestDeadline(bounded);
-                return self.captureDenseStatement(alloc, bounded, dense, include_profile, &admitted) catch |err| switch (err) {
-                    error.IndexRebuilding => {
-                        if (admitted) return err;
-                        const remaining = bounded.execution_deadline_ns.? -| platform_time.monotonicNs();
-                        if (remaining == 0) return error.Timeout;
-                        sleepNs(@min(std.time.ns_per_ms * 5, remaining));
-                        continue;
-                    },
+        var bounded = req;
+        const deadline = req.execution_deadline_ns orelse platform_time.monotonicNs() +| std.time.ns_per_s;
+        if (minimum) bounded.execution_deadline_ns = deadline;
+        while (true) {
+            try db_query_search.checkSearchRequestDeadline(bounded);
+            return self.captureDenseStatement(alloc, bounded, dense, include_profile, &admitted) catch |err| {
+                if (admitted) return err;
+                const delay: u64 = switch (err) {
+                    error.DensePublicationBusy => std.time.ns_per_ms,
+                    error.IndexRebuilding => if (minimum) 5 * std.time.ns_per_ms else return err,
                     else => return err,
                 };
-            }
+                const remaining = deadline -| platform_time.monotonicNs();
+                if (remaining == 0) return error.Timeout;
+                sleepNs(@min(remaining, delay));
+                continue;
+            };
         }
-        return self.captureDenseStatement(alloc, req, dense, include_profile, &admitted);
     }
 
     // Standalone named lists use the same acquisition, ranking and fusion
@@ -70705,7 +70716,14 @@ pub const DB = struct {
                 // without advancing the document sequence. Prefer the current
                 // physical pair when available, retaining the old pair for lag.
             }
-            if (try if (entry.index.supportsNamespaceRead()) catalog.captureNamespaceDense(entry, target) else catalog.captureDenseReadSnapshotWithPrimary(entry, target, pin_primary)) |fresh| {
+            const current = if (entry.index.supportsNamespaceRead())
+                catalog.captureNamespaceDenseNow(entry, target) catch |err| switch (err) {
+                    error.DensePublicationBusy => if (pair != null) null else return err,
+                    else => return err,
+                }
+            else
+                try catalog.captureDenseReadSnapshotWithPrimary(entry, target, pin_primary);
+            if (current) |fresh| {
                 var view = fresh;
                 if (standalone and !catalog.textCutPressure())
                     entry.publishVector(&view, snapshot_req.identity_read_generation.?, self.core.root_generation, self.core.schemaNamespaceGeneration(), catalog.activeSchemaVersion());
@@ -157694,7 +157712,11 @@ fn checkStandaloneVector(comptime lite: bool) !void {
         pin.release(entry);
         return error.StaleVectorOwner;
     }
+    // An absent owner plus one transient namespace admission miss must
+    // retry acquisition without turning a healthy prefix into a rebuild.
+    if (entry.index.supportsNamespaceRead()) entry.test_busy_capture.store(true, .release);
     try scoped.check(&db, first, "new", 2, 2);
+    try std.testing.expect(!entry.test_busy_capture.load(.acquire));
     {
         try std.testing.expect(try db.executor.pauseWorker("vec"));
         defer db.executor.resumeWorker("vec");

@@ -2238,6 +2238,9 @@ test "lite reclamation counts growth once through overlapping pins and replaceme
     defer manager.deinit(a);
     var store = try Store.createWithOptions(a, path, .{ .resource_manager = &manager, .no_sync = true, .io = std.testing.io, .use_redo_log = false, .reclamation = .{ .enabled = false } });
     defer store.close();
+    // Disabling automatic shrinking still allows a background retirement
+    // commit when a reader leaves. Drive all checkpoint changes here.
+    store.maintenance_start_suppressed = true;
     var write = try store.beginWrite();
     try write.put("doc", "old");
     try write.commit();
@@ -2247,15 +2250,18 @@ test "lite reclamation counts growth once through overlapping pins and replaceme
     var same = try store.beginRead();
     var same_open = true;
     defer if (same_open) same.abort();
-    const large: [65536]u8 = @splat('a');
-    for (0..8) |_| {
+    var large: [65536]u8 = @splat('a');
+    for (0..8) |i| {
+        large[0] = @intCast('a' + i);
         write = try store.beginWrite();
         try write.put("doc", &large);
         try write.commit();
     }
     const growth = &manager.statement_pinned_growth_bytes;
     const peak = growth.load(.acquire);
+    const page_size = store.file.header.page_size;
     try std.testing.expect(peak >= large.len);
+    try std.testing.expectEqual((store.file.servingCheckpoint().page_count - first.read_pin.?.page_count) * page_size, peak);
     try std.testing.expect(manager.statementRetentionPressureIsHard());
     try std.testing.expectEqualStrings("old", try first.get("doc"));
     var next = try store.beginRead();
@@ -2268,16 +2274,29 @@ test "lite reclamation counts growth once through overlapping pins and replaceme
     first_open = false;
     try std.testing.expectEqual(@as(u64, 0), growth.load(.acquire));
     try std.testing.expect(!manager.statementRetentionPressureIsHard());
+    // The advanced floor allows reuse of the obsolete versions. A tiny
+    // update can fit entirely in those pages, so force actual file growth
+    // with a value larger than the entire pinned checkpoint.
+    const pinned_pages = next.read_pin.?.page_count;
+    const extra = try a.alloc(u8, @intCast(pinned_pages * page_size + 1));
+    defer a.free(extra);
+    @memset(extra, 'x');
     write = try store.beginWrite();
     try write.put("doc", "latest");
+    try write.put("extra", extra);
     try write.commit();
-    try std.testing.expect(growth.load(.acquire) > 0);
+    const pages = store.file.servingCheckpoint().page_count;
+    try std.testing.expect(pages > pinned_pages);
+    try std.testing.expectEqual((pages - pinned_pages) * page_size, growth.load(.acquire));
+    const old_bytes = (try store.file.file.stat(std.testing.io)).size;
     _ = try store.vacuum();
+    try std.testing.expectEqual(old_bytes, manager.statement_retained_file_bytes.load(.acquire));
     try std.testing.expectEqual(@as(u64, 0), growth.load(.acquire));
     try std.testing.expect(manager.statementRetentionPressureIsHard());
     try std.testing.expectEqualStrings(&large, try next.get("doc"));
     next.abort();
     next_open = false;
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
     try std.testing.expect(!manager.statementRetentionPressureIsHard());
 }
 

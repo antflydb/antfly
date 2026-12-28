@@ -25336,6 +25336,29 @@ pub const HBCIndex = struct {
     /// `error.StagedPublicationUnsupported` for a leann-backed index (no
     /// stage-without-commit mode) or any backend but `.native_catalog`
     /// (checked by the library call itself; see `nativeCatalogScope`).
+    /// Only the private inline writer may stamp a pending publication. Its
+    /// metadata mutation goes into the same catalog commit as the postings,
+    /// primary rows and replay cursor. Failed staging cannot advance the live
+    /// checkpoint or the checkpoint cached by the next private write.
+    pub fn stageInlineProjection(
+        self: *HBCIndex,
+        vector_id: u64,
+        vector_data: []const f32,
+        metadata_value: []const u8,
+        next: ProjectionCheckpointMetadata,
+    ) !vectorindex_hbc_index.StagedWrite {
+        if (self.env_owner != .native_catalog or self.env_owner.native_catalog.writer_view_parent == null)
+            return error.StagedPublicationUnsupported;
+        const prior = self.metadata.projectionCheckpoint();
+        if (next.applied_sequence == 0 or prior.applied_sequence >= next.applied_sequence or
+            prior.status != next.status or (prior.config_hash != 0 and prior.config_hash != next.config_hash) or
+            (prior.generation != 0 and prior.generation != next.generation))
+            return error.StagedPublicationUnsupported;
+        self.metadata.setProjectionCheckpoint(next);
+        defer self.metadata.setProjectionCheckpoint(prior);
+        return self.insertWithMetadataStaged(vector_id, vector_data, metadata_value);
+    }
+
     pub fn insertWithMetadataStaged(self: *HBCIndex, vector_id: u64, vector_data: []const f32, metadata_value: []const u8) !vectorindex_hbc_index.StagedWrite {
         if (self.leann != null) return error.StagedPublicationUnsupported;
         try self.captureExactVectorBatch(&.{.{
@@ -27257,6 +27280,16 @@ pub const HBCIndex = struct {
         try backend.applyExternallyCommittedMutations(converted);
     }
 
+    fn stagedMetadata(staged: *const vectorindex_hbc_index.StagedWrite) !IndexMetadata {
+        var metadata: ?IndexMetadata = null;
+        for (staged.mutations) |mutation| {
+            const namespace = mutation.namespace orelse continue;
+            if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.eql(u8, mutation.key, meta_key) and !mutation.is_delete)
+                metadata = IndexMetadata.decode(mutation.value);
+        }
+        return metadata orelse return error.InvalidQueuedIndexMetadata;
+    }
+
     /// Advances only the private runtime. The host still owns the queued
     /// mutation bytes and releases them when the durable ticket resolves.
     pub fn advancePrivateStagedWrite(self: *HBCIndex, staged: *vectorindex_hbc_index.StagedWrite) !void {
@@ -27264,20 +27297,16 @@ pub const HBCIndex = struct {
         std.debug.assert(self.env_owner.native_catalog.writer_view_parent != null);
         defer staged.publishing = false;
         errdefer self.abortPublishedSearchStateRefresh();
+        const next = try stagedMetadata(staged);
         try self.applyStagedCatalogMutations(staged.mutations);
+        self.metadata = next;
         self.finishPublishedSearchStateRefresh();
     }
 
     /// Publishes a previously prepared mutation on the durable serving
     /// tree. Routing metadata and cache invalidation share its search epoch.
     pub fn publishQueuedStagedWrite(self: *HBCIndex, staged: *const vectorindex_hbc_index.StagedWrite, vector_id: u64) !void {
-        var metadata: ?IndexMetadata = null;
-        for (staged.mutations) |mutation| {
-            const namespace = mutation.namespace orelse continue;
-            if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.eql(u8, mutation.key, meta_key) and !mutation.is_delete)
-                metadata = IndexMetadata.decode(mutation.value);
-        }
-        const next = metadata orelse return error.InvalidQueuedIndexMetadata;
+        const next = try stagedMetadata(staged);
         try self.beginPublishedSearchStateRefreshIo();
         errdefer self.abortPublishedSearchStateRefresh();
         try self.markPublishedSearchStateCommitting();

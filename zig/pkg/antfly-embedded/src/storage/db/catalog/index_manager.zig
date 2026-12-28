@@ -2995,6 +2995,7 @@ pub const IndexManager = struct {
         // mappings become durable only when that worker finishes replay.
         statement_requested: std.atomic.Value(u64) = .init(0),
         test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+        test_busy_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
         hybrid_cut: ?HybridCut = null,
         // Share the last common generation while independent replay moves
         // the current cuts forward. These references own no new snapshots.
@@ -22589,7 +22590,18 @@ pub const IndexManager = struct {
     /// Pin the posting namespace and a primary transaction at exactly the
     /// same replay sequence. The caller owns a catalog lease.
     pub fn captureNamespaceDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
-        if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return declineSnapshotCapture("namespace_busy", sequence);
+        return self.captureNamespaceDenseNow(entry, sequence) catch |err| switch (err) {
+            error.DensePublicationBusy => return declineSnapshotCapture("namespace_busy", sequence),
+            else => return err,
+        };
+    }
+
+    /// A busy publisher and an uncovered revision have different admission
+    /// semantics. Never wait for a publisher while holding catalog or apply.
+    pub fn captureNamespaceDenseNow(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+        if (active_dense_vector_load_session != null) return declineSnapshotCapture("namespace_reentrant", sequence);
+        if (builtin.is_test and entry.test_busy_capture.swap(false, .acq_rel)) return error.DensePublicationBusy;
+        if (!entry.apply_mutex.tryLock()) return error.DensePublicationBusy;
         defer entry.apply_mutex.unlock();
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);

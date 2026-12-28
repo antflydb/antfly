@@ -2356,6 +2356,16 @@ test "WS4-for-dense: a synchronous dense vector write lands in one native commit
     // cost this single vector insert pays on its own. 7 is comfortably
     // above the observed 5, not tight to it.
     try std.testing.expect(commits_for_this_write <= 7);
+    // The physical root must certify the same prefix as the primary at
+    // acknowledgement, before a background catch-up could repair the cursor.
+    {
+        const manager = handle.db.core.index_manager;
+        var guard = try manager.lockManagedIndexApply(.{ .name = "dv_idx", .kind = .dense_vector });
+        defer guard.unlock();
+        const checkpoint = manager.denseProjectionCheckpointMetadata("dv_idx") orelse return error.MissingProjectionCheckpoint;
+        try std.testing.expectEqual(handle.db.core.nextDerivedSequence(), checkpoint.applied_sequence);
+        try std.testing.expect(checkpoint.status == .clean);
+    }
 
     {
         var result = try handle.db.search(allocator, .{

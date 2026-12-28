@@ -286,6 +286,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // when an earlier consumer already needs ordered replay.
             var replay = tip != through;
             for (names) |name| {
+                // A queued Lite commit can finish after releasing apply.
+                // Its serving checkpoint is mutable until the completion
+                // callback releases the per-index guard. Never wait under
+                // apply. The append fence checks durable progress separately.
+                const dense = core.index_manager.denseIndex(name);
+                if (dense) |entry| if (!entry.apply_mutex.tryLock()) {
+                    replay = true;
+                    continue;
+                };
+                defer if (dense) |entry| entry.apply_mutex.unlock();
                 const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
                     error.ArtifactRepairRequired => {
                         replay = true;

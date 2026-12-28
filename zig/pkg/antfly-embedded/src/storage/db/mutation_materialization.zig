@@ -4286,7 +4286,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer queue.view.?.alloc.free(owner);
                 if (!std.mem.eql(u8, owner, write.doc_key)) return error.InlineDensePublicationUnsupported;
             }
-            var staged = queue.view.?.insertWithMetadataStaged(assignment.vector_id, write.vector, write.doc_key) catch |err| switch (err) {
+            // The caller has proved the preceding replay prefix under the
+            // publication gate. The cursor alone cannot certify an ANN root.
+            const progress: apply_state.Progress = .{
+                .consumer = index_ref.name,
+                .sequence = sequence,
+                .generation = entry.config.coverage_generation,
+                .config_hash = types.indexConfigHash(entry.config),
+            };
+            var staged = queue.view.?.stageInlineProjection(assignment.vector_id, write.vector, write.doc_key, .{
+                .applied_sequence = progress.sequence,
+                .status = @backingInt(apply_state.ProjectionStatus.clean),
+                .generation = progress.generation,
+                .config_hash = progress.config_hash,
+            }) catch |err| switch (err) {
                 error.StagedPublicationUnsupported => return error.InlineDensePublicationUnsupported,
                 else => return err,
             };
@@ -4305,12 +4318,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .vector_id = assignment.vector_id,
                 .vector = write.vector,
                 .coverage_plan = coverage_plan,
-                .progress = .{
-                    .consumer = index_ref.name,
-                    .sequence = sequence,
-                    .generation = entry.config.coverage_generation,
-                    .config_hash = types.indexConfigHash(entry.config),
-                },
+                .progress = progress,
             };
             return result;
         }
