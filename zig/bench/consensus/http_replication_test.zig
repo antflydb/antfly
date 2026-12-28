@@ -184,27 +184,38 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     const H = transport.http_common;
     const Link = struct {
         inner: H.RequestExecutor,
+        target: []const u8,
         calls: usize = 0,
+        other_calls: usize = 0,
         lost: usize = 1,
         mode: enum { deliver, expire, reject } = .deliver,
-        tag: ?@import("quepaxa").wire.Tag = null,
-        first_timeout: u32 = 0,
+        tags: [2]?@import("quepaxa").wire.Tag = @splat(null),
+        timeouts: [2]?u32 = @splat(null),
+
+        fn expectOneRetry(link: *const @This()) !void {
+            try std.testing.expectEqual(2, link.calls);
+            try std.testing.expectEqual(1, link.other_calls);
+            try std.testing.expectEqual(link.tags[0].?, link.tags[1].?);
+            try std.testing.expect(link.timeouts[1].? > 0 and link.timeouts[1].? <= link.timeouts[0].?);
+        }
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: H.HttpRequest) !H.HttpResponse {
             const link: *@This() = @ptrCast(@alignCast(ptr));
+            // Both peers are probed concurrently. A different peer's first
+            // request has a different nonce and must never consume this fault.
+            if (!std.mem.eql(u8, req.uri, link.target)) {
+                link.other_calls += 1;
+                return link.inner.execute(alloc, req);
+            }
             link.calls += 1;
             if (link.mode == .reject) return .{ .status = 503 };
             if (link.mode == .expire) {
                 try std.testing.io.sleep(.fromMilliseconds(3), .awake);
                 return error.UpstreamResponseTruncated;
             }
-            const tag = try Log.PeerProtocol.tag(req.body);
-            if (link.calls == 1) {
-                link.tag = tag;
-                link.first_timeout = req.timeout_ms.?;
-            } else if (link.calls == 2) {
-                try std.testing.expectEqual(link.tag.?, tag);
-                try std.testing.expect(req.timeout_ms.? <= link.first_timeout);
+            if (link.calls <= link.tags.len) {
+                link.tags[link.calls - 1] = try Log.PeerProtocol.tag(req.body);
+                link.timeouts[link.calls - 1] = req.timeout_ms;
             }
             var response = try link.inner.execute(alloc, req);
             if (link.calls > link.lost) return response;
@@ -223,29 +234,33 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     }
     const peer = &cluster.peers[0];
     const upstream = peer.transport;
-    var link: Link = .{ .inner = upstream };
+    const target = peer.config.endpoints[1];
+    var link: Link = .{ .inner = upstream, .target = target };
     peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
     defer peer.transport = upstream;
 
     try peer.requireDecoderVersion(45);
-    try std.testing.expectEqual(3, link.calls); // Two attempts for voter 1, one for voter 2.
-    link = .{ .inner = upstream, .lost = 2 };
+    try link.expectOneRetry();
+    link = .{ .inner = upstream, .target = target, .lost = 2 };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
-    try std.testing.expectEqual(2, link.calls);
-    link = .{ .inner = upstream, .mode = .reject };
+    try link.expectOneRetry();
+    link = .{ .inner = upstream, .target = target, .mode = .reject };
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
-    link = .{ .inner = upstream, .mode = .expire };
+    try std.testing.expectEqual(1, link.other_calls);
+    link = .{ .inner = upstream, .target = target, .mode = .expire };
     peer.config.request_timeout_ms = 1;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
     try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqual(1, link.other_calls);
 
     peer.config.request_timeout_ms = 2000;
-    link = .{ .inner = upstream };
+    link = .{ .inner = upstream, .target = target };
     var rng = std.Random.DefaultPrng.init(41);
     var proposal = try peer.log.proposeWithPayload(1, Log.digest(1, "value"), 1, "value");
     try std.testing.expectError(error.UpstreamResponseTruncated, peer.vote(1, try proposal.request(1, rng.random())));
     try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqual(0, link.other_calls);
 }
 
 test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
