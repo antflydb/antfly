@@ -68,8 +68,20 @@ def _check_split_postings(
     )
 
 
-@pytest.mark.parametrize("recover", [False, True])
-def test_split_posting_diagnostics(monkeypatch, recover):
+@pytest.mark.parametrize(
+    "recover,body,expected",
+    [
+        (False, b"ReadIndexTimeout", "HTTP 503 ReadIndexTimeout"),
+        (
+            False,
+            b"storage read temporarily unavailable",
+            "HTTP 503 StorageReadTemporarilyUnavailable",
+        ),
+        (False, b"ReadIndexTimeout private detail", "HTTP 503"),
+        (True, b"GenerationTransitionActive", None),
+    ],
+)
+def test_split_posting_diagnostics(monkeypatch, recover, body, expected):
     from types import SimpleNamespace
 
     cluster = SimpleNamespace(
@@ -88,7 +100,7 @@ def test_split_posting_diagnostics(monkeypatch, recover):
         healthy = recover and calls.count((left, name)) > 1
         if name == "profiles" and left and not healthy:
             if calls.count((left, name)) == 1:
-                return SimpleNamespace(status_code=503)
+                return SimpleNamespace(status_code=503, content=body)
             raise requests.ReadTimeout()
         if name == "generated" and not left:
             keys = ["y-private"] if healthy else ["a-private", "a-private", "x-private"]
@@ -129,10 +141,59 @@ def test_split_posting_diagnostics(monkeypatch, recover):
         check()
     report = str(error.value)
     assert "group=50 side=left-parent index=profiles node=7" in report
-    assert "'HTTP 503': 1" in report and "'ReadTimeout': 1" in report
+    assert f"'{expected}': 1" in report and "'ReadTimeout': 1" in report
     assert "group=31 side=right-child index=generated node=7" in report
     assert "missing=1 duplicate=1 retired=1 unowned=1" in report
     assert "private" not in report and len(calls) == 8
+
+
+@pytest.mark.parametrize("case", ["misplaced", "unhealthy", "missing", "extra"])
+def test_split_generated_coverage_requires_exact_shards(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import test_encrypted_mixed_rejoin as mixed
+
+    def status(skipped, produced, healthy=True):
+        return {
+            "coverage": {
+                "source_total": skipped + produced,
+                "covered": skipped + produced,
+                "skipped": skipped,
+                "produced": produced,
+                "healthy": healthy,
+            }
+        }
+
+    correct = {"50": status(17, 1), "31": status(17, 1)}
+    shards = dict(correct)
+    if case == "misplaced":
+        shards.update({"50": status(16, 2), "31": status(18, 0)})
+    elif case == "unhealthy":
+        shards["31"] = status(17, 1, False)
+    elif case == "missing":
+        del shards["31"]
+    else:
+        shards["77"] = status(0, 0)
+    body = {"status": status(34, 2), "shard_status": shards}
+    response = SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None, json=lambda: body
+    )
+
+    def settle(probe, *, timeout_s):
+        assert timeout_s == 45
+        assert not probe()
+        body["shard_status"] = correct
+        return probe()
+
+    monkeypatch.setattr(mixed, "wait_until", settle)
+    _check_generated_coverage(
+        SimpleNamespace(get=lambda *args, **kwargs: response),
+        "http://replica",
+        "mixed",
+        34,
+        2,
+        expected_by_shard={group: {"skipped": 17, "produced": 1} for group in correct},
+    )
 
 
 @e2e_resource("antfly_process")
@@ -281,12 +342,14 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         skipped = len(rows) + len(extra)
         owners = {}
         coverage = {}
+        expected_by_shard = {}
         for group, bounds in ranges.items():
             side = "left-parent" if group in parent[1] else "right-child"
-            coverage[f"{side} group={group}"] = {
+            expected_by_shard[str(group)] = {
                 "produced": len(_owned(generated, bounds)),
                 "skipped": len(_owned(rows, bounds)) + len(_owned(extra, bounds)),
             }
+            coverage[f"{side} group={group}"] = expected_by_shard[str(group)]
             for family, sources in (
                 ("profiles/terms", rows),
                 ("generated", generated),
@@ -313,7 +376,14 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         apis = [cluster.data_api_urls[i] for i in voters]
         for i, api in zip(voters, apis, strict=True):
             try:
-                _check_generated_coverage(session, api, table, skipped, len(generated))
+                _check_generated_coverage(
+                    session,
+                    api,
+                    table,
+                    skipped,
+                    len(generated),
+                    expected_by_shard=expected_by_shard,
+                )
             except AssertionError as exc:
                 exc.add_note(
                     f"generated coverage node={cluster.data_node_ids[i]} "

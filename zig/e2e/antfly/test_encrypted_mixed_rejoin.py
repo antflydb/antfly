@@ -20,7 +20,7 @@ import os
 import secrets
 import struct
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from urllib.parse import quote
 
@@ -59,11 +59,65 @@ def _interrupt_journal_publication(primary):
     return staged
 
 
-def _check_generated_coverage(session, api, table, skipped, produced):
+def _check_generated_coverage(
+    session, api, table, skipped, produced, *, expected_by_shard=None
+):
     # An external-only insert can already rank while the generated producer
     # is still publishing its skip. Retry only the status read.
-    total = skipped + produced
-    observed = []
+    observed = deque(maxlen=3)
+
+    def replay(row):
+        fields = (
+            "dense_replay_applied_sequence",
+            "dense_replay_target_sequence",
+            "replay_applied_sequence",
+            "replay_target_sequence",
+            "replay_catch_up_required",
+            "catch_up_active",
+            "catch_up_applied_sequence",
+            "catch_up_target_sequence",
+            "dense_publish_pending",
+            "dense_vector_projection_pending",
+            "runtime_fresh",
+            "serving_snapshot_ready",
+            "published_doc_count",
+            "query_visible_doc_count",
+        )
+        summary = {k: row[k] for k in fields if type(row.get(k)) in (int, bool)}
+        phase = row.get("catch_up_phase")
+        if phase in (
+            "idle",
+            "replay",
+            "bulk_finish",
+            "bulk_split",
+            "bulk_publish",
+            "applied_sequence_flush",
+        ):
+            summary["catch_up_phase"] = phase
+        return summary
+
+    def snapshot(row):
+        # A node can have all terminal counts at a stale or incomplete cut.
+        # Record the health decision without retaining source documents.
+        coverage = row.get("coverage") or {}
+        fields = ("source_total", "covered", "skipped", "produced")
+        return {
+            "counts": tuple(coverage.get(field) for field in fields),
+            "healthy": coverage.get("healthy"),
+            "summary": coverage.get("summary_ready"),
+            "complete": coverage.get("observation_complete"),
+            "reasons": coverage.get("observation_incomplete_reasons"),
+            "mismatched": coverage.get("config_mismatch_group_count"),
+            "failed": coverage.get("terminal_failed"),
+            "replay": replay(row),
+        }
+
+    def matches(row, skipped, produced):
+        total = skipped + produced
+        return (
+            row["counts"] == (total, total, skipped, produced)
+            and row["healthy"] is True
+        )
 
     def healthy():
         try:
@@ -74,36 +128,27 @@ def _check_generated_coverage(session, api, table, skipped, produced):
         if response.status_code in (404, 409, 503):
             observed.append(response.status_code)
             return False
-        status = backups._check_response(response)["status"]
-        coverage = status.get("coverage") or {}
-        fields = ("source_total", "covered", "skipped", "produced")
-        counts = tuple(coverage.get(field) for field in fields)
-        # A node can have all terminal counts at a stale or incomplete cut.
-        # Record the health decision without retaining source documents.
-        observed.append(
-            {
-                "counts": counts,
-                "healthy": coverage.get("healthy"),
-                "summary": coverage.get("summary_ready"),
-                "complete": coverage.get("observation_complete"),
-                "reasons": coverage.get("observation_incomplete_reasons"),
-                "mismatched": coverage.get("config_mismatch_group_count"),
-                "failed": coverage.get("terminal_failed"),
-                "applied": status.get("dense_replay_applied_sequence"),
-                "target": status.get("dense_replay_target_sequence"),
-                "publish_pending": status.get("dense_publish_pending"),
-                "projection_pending": status.get("dense_vector_projection_pending"),
-                "ready": status.get("serving_snapshot_ready"),
-                "published": status.get("published_doc_count"),
-                "visible": status.get("query_visible_doc_count"),
-            }
-        )
-        return (
-            counts == (total, total, skipped, produced)
-            and coverage.get("healthy") is True
+        body = backups._check_response(response)
+        status = snapshot(body["status"])
+        shards = {
+            group: snapshot(shard)
+            for group, shard in (body.get("shard_status") or {}).items()
+        }
+        observed.append({**status, "shards": shards})
+        if not matches(status, skipped, produced):
+            return False
+        # Require both owners in this same response. A surplus on the parent
+        # can exactly mask a missing generated receipt on the new child.
+        return expected_by_shard is None or (
+            shards.keys() == expected_by_shard.keys()
+            and all(
+                matches(shards[group], **expected)
+                for group, expected in expected_by_shard.items()
+            )
         )
 
-    assert wait_until(healthy, timeout_s=45), observed[-3:]
+    if not wait_until(healthy, timeout_s=45):
+        raise AssertionError(f"generated coverage did not settle {list(observed)!r}")
 
 
 @e2e_resource("antfly_process")
@@ -563,6 +608,24 @@ def _ownership_error(hits, expected, retired):
     )
 
 
+# Only classify fixed text returned by internalGroupErrorResponse. Never
+# report arbitrary response bodies from an owner or an intermediary.
+_POSTING_UNAVAILABLE = {
+    b"group leader unavailable": "GroupLeaderUnavailable",
+    b"storage read temporarily unavailable": "StorageReadTemporarilyUnavailable",
+    b"temporarily unavailable": "Unavailable",
+    b"ReadIndexTimeout": "ReadIndexTimeout",
+    b"CapacityUnavailable": "CapacityUnavailable",
+    b"IndexRebuilding": "IndexRebuilding",
+    b"IncompletePublishedSnapshot": "IncompletePublishedSnapshot",
+    b"GenerationTransitionActive": "GenerationTransitionActive",
+    b"RestoreStagingInProgress": "RestoreStagingInProgress",
+    b"EnrichmentRetryInProgress": "EnrichmentRetryInProgress",
+    b"MetricNotReady": "MetricNotReady",
+    b"MetricStale": "MetricStale",
+}
+
+
 def _check_local_postings(
     cluster, session, placement, ranges, voters, indexes, retired, deadline, *, phase
 ):
@@ -622,7 +685,11 @@ def _check_local_postings(
                 observe(label, type(exc).__name__)
                 continue
             if response.status_code in (404, 409, 503):
-                observe(label, f"HTTP {response.status_code}")
+                outcome = f"HTTP {response.status_code}"
+                if response.status_code == 503:
+                    if reason := _POSTING_UNAVAILABLE.get(response.content):
+                        outcome += f" {reason}"
+                observe(label, outcome)
                 continue
             if response.status_code != 200:
                 pytest.fail(f"{label} HTTP {response.status_code}")
