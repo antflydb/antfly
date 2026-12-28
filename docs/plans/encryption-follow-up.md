@@ -3768,9 +3768,64 @@ disposable encrypted APFS volumes.
 - At `480690a216`, the [rolling mixed-index
   test](../../zig/e2e/antfly/test_encrypted_mixed_rejoin.py) passed on both
   Raft and QuePaxa in 249 seconds with CLI `ce010794a173` on encrypted
-  APFS. The test interrupted voter 6 during journal publication, replaced
-  both sources while it was down and required it in two cold majorities.
+  APFS. The test left torn and unrenamed journal writes on stopped voter 6,
+  replaced both sources while it was down and required it in two cold majorities.
   Voters 4 and 5 rotated one at a time after rejoin. Each step verified
   the surviving and reopened ranks and all six envelopes per voter.
   The embedding request counters stayed fixed through the final remount.
   This complements the chained replacement and retained-copy checks above.
+
+### December 28 UTC account recovery and catalog delegation
+
+These are local macOS arm64 checks. The three stripped Debug servers
+below are identified by SHA-256 prefix. Tests use disposable credentials.
+
+| CLI | Evidence |
+|---|---|
+| `ce010794a173` | The [cold session and lost commit cases](../../zig/e2e/antfly/test_backup_restore.py) at `b8da726f7c` passed in 68 seconds. Both metadata quorums reopened the same account envelopes without bootstrap credentials. |
+| `846c4b4a8bc1` | The [chained replacements](../../zig/e2e/antfly/test_backup_restore.py) passed on both backends in 692 seconds with the rolling checks at `480690a216`. Offline repository signing and the PostgreSQL 18.7 symmetric pgcrypto comparison passed in 100 seconds. |
+| `f1fe2bfcedd1` | [Protected QuePaxa tenant replacement](../../zig/e2e/antfly/test_tenant_failover.py) at `38e4876443` passed in 58 seconds. Each data voter had applied the new probe before the stopped inventory. The catalog owner read used the scoped policy grant. Both contract suites passed all 148 tests, including denial for a caller with administrative access alone. |
+
+An initial restart lost access to the account database because it inherited
+the old metadata wrapping key. With `3a500ec39e` the offline rotator
+looks for the account store next to the default replica root. A custom
+layout needs its [actual account path](../operations/metadata-storage.md#include-the-account-store).
+The seven inventory, rewrap and retirement suites passed 1,874 tests.
+Rejection by both catalog keys cannot establish that the dedicated
+account profile can recover the store.
+
+The [managed lifecycle tests](../../scripts/test_managed_lifecycle.py)
+passed all 473 cases with native library `7b6b93ed4534`, including
+document and released plaintext column imports. At `46fca56c2c`,
+resuming a lost first page checks the signed file reservation before
+dispatch and binds the returned successor to it.
+
+At `46ca57643a`, all 55 mounted QuePaxa tests passed. The successor
+rejected a context command before observing the committed decoder
+version. Observation preserved the existing assignment and log index.
+The test build gave the compiler object a distinct name to set its
+14 GiB memory reservation independently from the final executable.
+
+CLI `f1fe2bfcedd1` passed the four encrypted
+[handoffs](../../zig/e2e/antfly/test_backup_restore.py) in 232 seconds.
+They covered document and relational data in both directions between
+Raft and QuePaxa. It also passed three [released enrollment
+checks](../../zig/e2e/antfly/test_released_enrollment_archive.py).
+Dropping or changing the verifier in the response prevented the CLI from
+confirming enrollment. The subsequent change at `6979d6d505` also keeps
+the human reconciliation hint out of machine output.
+
+One [signed restore](../../zig/e2e/antfly/test_managed_enrollment.py)
+initially counted a lease and its in-progress renewal as separate owners.
+With `833ac6eb1c` the Raft case passed in 154 seconds on `f1fe2bfcedd1`.
+The observer waits up to two seconds for the exact temporary file to
+disappear. An independent lease or an abandoned renewal still fails the
+single-owner check.
+
+The [metadata restart checks](../../zig/e2e/antfly/test_backup_restore.py)
+and [tenant replacement](../../zig/e2e/antfly/test_tenant_failover.py)
+then passed together on `f1fe2bfcedd1` in 136 seconds. They used the
+Raft lost-commit, QuePaxa session and protected tenant fixtures. The
+tenant report includes 51 live stores. Removing one of its three
+independently keyed metadata account observations withheld clearance.
+This fixture keeps the retired catalog copy separate from live account stores.
