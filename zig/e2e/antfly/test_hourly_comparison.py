@@ -381,6 +381,14 @@ class LoggedExecution:
         )
 
 
+def execution_statement_id(result):
+    """Private join key for local log analysis, never a report field."""
+    wrapper = result.get("profile")
+    stats = wrapper.get("execution_stats") if isinstance(wrapper, dict) else None
+    key = stats.get("statement_id") if isinstance(stats, dict) else None
+    return key if type(key) is int and 2**127 <= key < 2**128 else None
+
+
 class LoggedQueries:
     """Pair only unambiguous server spans from the measured log window.
 
@@ -392,6 +400,26 @@ class LoggedQueries:
         self.capacity = capacity
         self.spans = {}
         self.skipped = Counter()
+        self.clients = {}
+        self.coverage = defaultdict(Counter)
+
+    def client(self, bucket, key, wall, delivery, admission):
+        # Observe every measured attempt, including unprofiled controls.
+        # A duplicate in a different reader invalidates both observations.
+        counts = self.coverage[bucket]
+        counts["requests"] += 1
+        if key is None:
+            counts["missing_id"] += 1
+        elif key in self.clients:
+            previous = self.clients[key]
+            if previous is not None:
+                self.coverage[previous[0]]["ambiguous_id"] += 1
+            self.clients[key] = None
+            counts["ambiguous_id"] += 1
+        elif len(self.clients) >= self.capacity:
+            counts["over_capacity"] += 1
+        else:
+            self.clients[key] = (bucket, wall, delivery, admission)
 
     def observe(self, line):
         if not any(
@@ -446,14 +474,11 @@ class LoggedQueries:
             assert type(stats["statement_id"]) is int
             assert stats["statement_id"] == event["statement_id"]
             phases = check_execution_clocks(event)
-            route = stats.get("aggregation_route")
-            if route not in ("materialized_temporal", "scan"):
-                route = "other"
             # Binding and physical authorization are nested in dispatch.
             # Preparation.elapsed includes dispatch, but the query span
             # starts just after it. Count only the part inside query.
             selected = stats["before_execution_ns"] - phases["before_dispatch_ns"]
-            return start, start + wall, selected, phases["admission_ns"], route
+            return start, start + wall, selected, stats.get("aggregation_route"), phases
         assert inclusive == wall
         if event["operation"] == "statement_admission":
             elapsed = event["admission"]["elapsed_ns"]
@@ -464,7 +489,8 @@ class LoggedQueries:
     def report(self):
         counts = self.skipped.copy()
         bins = defaultdict(lambda: defaultdict(Counter))
-        for spans in self.spans.values():
+        matched = defaultdict(lambda: defaultdict(Counter))
+        for key, spans in self.spans.items():
             if isinstance(spans, str):
                 counts[spans] += 1
                 continue
@@ -472,7 +498,8 @@ class LoggedQueries:
                 counts["incomplete"] += 1
                 continue
             start, end = spans["query"]
-            ranked, finished, selected, elapsed, route = spans["ranked_execution"]
+            ranked, finished, selected, route, phases = spans["ranked_execution"]
+            elapsed = phases["admission_ns"]
             # Admission may fall below the independent logging threshold.
             # When present it must match the selected ranked attempt.
             if "statement_admission" in spans:
@@ -487,21 +514,76 @@ class LoggedQueries:
             counts["paired"] += 1
             # before + after = query.wall + dispatch - ranked.inclusive.
             # The total and its components are reduced on the same request.
-            for name, ns in (
+            server_route = (
+                route if route in ("materialized_temporal", "scan") else "other"
+            )
+            server_clocks = (
                 ("query_wall", end - start),
                 ("ranked_in_query", finished - ranked + selected),
                 ("query_outside_ranked", before + after),
                 ("other_before_ranked", before),
                 ("after_ranked", after),
+            )
+            for name, ns in server_clocks:
+                bins[server_route][name][duration_bin_us(ns)] += 1
+            client = self.clients.pop(key, None)
+            if client is None:
+                continue
+            bucket, wall, delivery, admission = client
+            coverage = self.coverage[bucket]
+            if route != bucket.partition("/")[2]:
+                coverage["route_mismatch"] += 1
+                continue
+            if type(admission) is not int or admission != elapsed:
+                coverage["admission_mismatch"] += 1
+                continue
+            if (
+                type(delivery) is not int
+                or type(wall) is not int
+                or not 0 <= delivery <= wall < 2**64
             ):
-                bins[route][name][duration_bin_us(ns)] += 1
+                coverage["invalid_client_clocks"] += 1
+                continue
+            # The query span starts after public dispatch. Compare durations
+            # only. A streamed response may arrive before server cleanup ends.
+            # The remainder includes HTTP ingress, flush and client scheduling.
+            covered = end - start + phases["before_dispatch_ns"]
+            if covered > delivery:
+                coverage["non_nested_clocks"] += 1
+                continue
+            coverage["paired"] += 1
+            for name, ns in (
+                *server_clocks,
+                *phases.items(),
+                ("delivery_outside_dispatch_and_query_ns", delivery - covered),
+                ("client_after_delivery_ns", wall - delivery),
+                ("buffered_delivery_ns", delivery),
+                ("client_wall_ns", wall),
+            ):
+                matched[bucket][name][duration_bin_us(ns)] += 1
         self.spans.clear()
-        return dict(
+        for client in self.clients.values():
+            if client is not None:
+                self.coverage[client[0]]["missing_or_invalid_server"] += 1
+        self.clients.clear()
+        report = dict(
             counts=dict(counts),
             milliseconds={
                 route: phase_quantiles(parts) for route, parts in bins.items()
             },
         )
+        if self.coverage:
+            # Conditional distributions, never used for the release targets.
+            report["clients"] = {
+                bucket: dict(
+                    counts=dict(
+                        c, paired=c["paired"], missing=c["requests"] - c["paired"]
+                    ),
+                    matched_milliseconds=phase_quantiles(matched[bucket]),
+                )
+                for bucket, c in self.coverage.items()
+            }
+        return report
 
 
 def phase_quantiles(bins_by_phase):
@@ -668,6 +750,85 @@ def test_logged_query_separates_selected_attempt_from_server_dispatch(tmp_path):
     assert times["other_before_ranked"]["p99_ms"] == 8
     assert times["after_ranked"]["p99_ms"] == 8
     assert times["query_outside_ranked"]["p99_ms"] == 11
+
+
+def test_logged_query_pairs_delivery_by_id_not_log_order_or_admission_duration():
+    ms = 1_000_000
+    pairs = LoggedQueries()
+    attempts = []
+    for index, (bucket, residual) in enumerate(
+        (
+            ("normal/materialized_temporal", 0),
+            ("normal/scan_temporal_index_not_ready", 6),
+            ("forced/scan", 12),
+        )
+    ):
+        events = logged_query_spans(index)
+        stats = events[1]["execution"]
+        stats["aggregation_route"] = bucket.split("/")[1]
+        key = execution_statement_id({"profile": {"execution_stats": stats}})
+        # Same admission, execution, and dispatch on every route. Only the
+        # statement key can associate each buffered delivery with its spans.
+        pairs.client(bucket, key, (55 + residual) * ms, (52 + residual) * ms, 8 * ms)
+        attempts.append(events)
+    for events in reversed(attempts):
+        for event in events:
+            pairs.observe(json.dumps(event))
+    report = pairs.report()
+    assert not pairs.clients and not pairs.spans
+    assert "statement_id" not in json.dumps(report)
+    for index, events in enumerate(attempts):
+        assert str(events[0]["statement_id"]) not in json.dumps(report)
+        route = events[1]["execution"]["aggregation_route"]
+        bucket = ("forced/" if route == "scan" else "normal/") + route
+        client = report["clients"][bucket]
+        assert client["counts"] == dict(requests=1, paired=1, missing=0)
+        times = client["matched_milliseconds"]
+        assert times["client_wall"]["p99_ms"] == 55 + 6 * index
+        assert times["buffered_delivery"]["p99_ms"] == 52 + 6 * index
+        assert times["client_after_delivery"]["p99_ms"] == 3
+        assert times["query_wall"]["p99_ms"] == 45
+        assert times["ranked_in_query"]["p99_ms"] == 34
+        assert times["query_outside_ranked"]["p99_ms"] == 11
+        assert times["handoff_policy"]["p99_ms"] == 5
+        assert times["delivery_outside_dispatch_and_query"]["p99_ms"] == 6 * index
+
+
+def test_logged_query_never_fills_missing_or_ambiguous_client_clocks():
+    ms = 1_000_000
+    pairs = LoggedQueries()
+    bucket = "normal/materialized_temporal"
+    for index in range(1, 7):
+        for event in logged_query_spans(index):
+            pairs.observe(json.dumps(event))
+    for bad in (None, True, -1, 2**128, str(2**127)):
+        result = {"profile": {"execution_stats": {"statement_id": bad}}}
+        assert execution_statement_id(result) is None
+    assert execution_statement_id({}) is None
+    pairs.client(bucket, None, 55 * ms, 52 * ms, None)
+    for i in (1, 1, 2, 3, 4, 5, 6, 7):
+        pairs.client(
+            bucket if i != 2 else "forced/scan",
+            2**127 + i,
+            55 * ms,
+            {3: 51 * ms, 4: None}.get(i, 52 * ms),
+            7 * ms if i == 5 else 8 * ms,
+        )
+    pairs.observe(json.dumps(logged_query_spans(6)[1]))
+    report = pairs.report()["clients"]
+    assert report[bucket]["counts"] == dict(
+        requests=8,
+        missing=8,
+        paired=0,
+        missing_id=1,
+        ambiguous_id=2,
+        non_nested_clocks=1,
+        invalid_client_clocks=1,
+        admission_mismatch=1,
+        missing_or_invalid_server=2,
+    )
+    assert report["forced/scan"]["counts"]["route_mismatch"] == 1
+    assert all(not item["matched_milliseconds"] for item in report.values())
 
 
 def test_logged_query_rejects_late_duplicates_errors_and_incomplete_pairs():
@@ -1914,6 +2075,12 @@ def metadata_read_sample(server):
                 "antfly_metadata_read_runtime_waits_total",
                 "antfly_metadata_read_runtime_wait_ns_total",
                 "antfly_metadata_read_coalesced_waits_total",
+                # One completion per applied ReadIndex cohort. Observation
+                # counts the first waiter to see it, not every joined caller.
+                "antfly_metadata_read_completed_total",
+                "antfly_metadata_read_submit_to_ready_ns_total",
+                "antfly_metadata_read_observed_total",
+                "antfly_metadata_read_ready_to_observe_ns_total",
                 "antfly_service_read_index_requests_total",
             )
             and value.isdecimal()
@@ -1930,7 +2097,10 @@ def metadata_read_sample(server):
     return {"metadata_reads": values}
 
 
-def test_metadata_quorum_probes_keep_their_own_generation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("progress", [False, True])
+def test_metadata_quorum_probes_keep_their_own_generation(
+    monkeypatch, tmp_path, progress
+):
     from types import SimpleNamespace
     from conftest import _metadata_command
 
@@ -1942,6 +2112,14 @@ def test_metadata_quorum_probes_keep_their_own_generation(monkeypatch, tmp_path)
     assert enabled[enabled.index("--health-port") + 1] == "3"
     assert enabled[enabled.index("--health") + 1] == "true"
     assert metadata_read_sample(SimpleNamespace()) == {}
+    cohorts = {}
+    if progress:
+        cohorts = dict(
+            antfly_metadata_read_completed_total=51,
+            antfly_metadata_read_submit_to_ready_ns_total=178,
+            antfly_metadata_read_observed_total=49,
+            antfly_metadata_read_ready_to_observe_ns_total=0,
+        )
 
     def get(url, *, timeout, allow_redirects):
         assert url == "http://localhost:3/metrics"
@@ -1958,6 +2136,7 @@ def test_metadata_quorum_probes_keep_their_own_generation(monkeypatch, tmp_path)
                 "antfly_metadata_read_joins_total 31\n"
                 "antfly_metadata_read_submissions_total 53\n"
                 'antfly_metadata_read_retries_total{table="private"} 7\n'
+                + "".join(f"{k} {v}\n" for k, v in cohorts.items())
             ),
         )
 
@@ -1974,6 +2153,7 @@ def test_metadata_quorum_probes_keep_their_own_generation(monkeypatch, tmp_path)
         antfly_metadata_read_submissions_total=53,
         generation=4,
         age_ms=817,
+        **cohorts,
     )
 
 
@@ -5851,6 +6031,7 @@ def test_hourly_comparison(stateful_api):
 
     failed_windows = [[] for _ in range(4)]
     deliveries = [[] for _ in range(reader_count)]
+    statement_ids = [[] for _ in range(reader_count)]
     advanced_rows = [bytearray() for _ in range(reader_count)]
     data_path = api._server.data_log_path
 
@@ -5895,6 +6076,9 @@ def test_hourly_comparison(stateful_api):
                 )
                 elapsed_ns = finished - started
                 deliveries[index].append(delivered)
+                statement_ids[index].append(
+                    execution_statement_id(sample[0]) if status == "ok" else None
+                )
                 # One bit of evidence per response. Reuse the parsed proof
                 # after stopping the clock. Retain no shard vectors or hits.
                 advanced_rows[index].append(
@@ -6069,6 +6253,7 @@ def test_hourly_comparison(stateful_api):
     # Preserve anonymous raw clocks after the timed work. A failed POST and
     # a missing server profile retain their positions beside client latency.
     read_samples_ns = defaultdict(lambda: dict(client=[], admission=[], delivery=[]))
+    logged_queries = LoggedQueries()
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases, admissions = future.result()
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
@@ -6082,14 +6267,18 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for (started, finished, _, key), observed, delivered in zip(
-            completions, admissions, deliveries[i], strict=True
+        for (started, finished, _, key), observed, delivered, statement in zip(
+            completions, admissions, deliveries[i], statement_ids[i], strict=True
         ):
-            samples = read_samples_ns[kind + "/" + (key or "failed")]
+            bucket = kind + "/" + (key or "failed")
+            samples = read_samples_ns[bucket]
             samples["client"].append(finished - started)
             samples["admission"].append(observed)
             samples["delivery"].append(
                 None if delivered is None else delivered - started
+            )
+            logged_queries.client(
+                bucket, statement, finished - started, samples["delivery"][-1], observed
             )
             if finished < writer_start:
                 window["before"] += 1
@@ -6100,6 +6289,7 @@ def test_hourly_comparison(stateful_api):
                 if key is not None:
                     verified[kind + "/" + key] += 1
                     window["correct"] += 1
+        statement_ids[i].clear()
         route_counts.append(routes)
         for route, bins in times.items():
             latency[kind + "/" + route].update(bins)
@@ -6137,7 +6327,6 @@ def test_hourly_comparison(stateful_api):
     worker_io = Counter()
     projection_samples = Counter()
     logged_execution = LoggedExecution()
-    logged_queries = LoggedQueries()
     report = dict(
         active_batches_s=batches.total()
         * 1e9
