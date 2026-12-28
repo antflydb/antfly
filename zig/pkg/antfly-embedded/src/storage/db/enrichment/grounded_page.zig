@@ -641,6 +641,18 @@ pub fn failedSheetPlan(a: std.mem.Allocator, work: std.mem.Allocator, unit: *doc
 // searchable text. Only a single, attributable whole-page reading can
 // corroborate a retained transcript. A crop cannot speak for the rest.
 pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    return confirmPage(a, unit, literal, false);
+}
+
+/// Failed primary reads have no complete literal of their own. Require
+/// byte equality (including cell boundaries), a single attributable page
+/// read and no outstanding region or layout ambiguity. This can retain a
+/// disputed reading for review, never establish human verification.
+pub fn confirmsFailedPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8) !bool {
+    return confirmPage(a, unit, literal, true);
+}
+
+fn confirmPage(a: std.mem.Allocator, unit: document.Unit, literal: []const u8, failed: bool) !bool {
     const receipt = unit.ocr_recovery orelse return false;
     if (receipt.outcome != .review or receipt.route != .quality_retry or receipt.calls == 0 or receipt.calls > 2) return false;
     const raw = unit.grounded_page_json orelse return false;
@@ -651,6 +663,9 @@ pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []con
         width: u32,
         height: u32,
         recovery_reader: []const u8,
+        missing: []const PixelBox = &.{},
+        ambiguous_table: []const u16 = &.{},
+        rejected_visual: bool = false,
         candidates: [1]Candidate,
     };
     var parsed = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -673,6 +688,8 @@ pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []con
         // independently decoded identifier. Leave that conflict for review.
         if (code.len != 0 and !d.corroborated) return false;
     }
+    if (failed) return receipt.calls == 1 and page.missing.len == 0 and page.ambiguous_table.len == 0 and
+        !page.rejected_visual and literal.len != 0 and std.mem.eql(u8, literal, item.text);
     return sameLiteral(literal, item.text);
 }
 
