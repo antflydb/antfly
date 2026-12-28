@@ -68719,7 +68719,13 @@ pub const ApplyStore = struct {
         expected_source_epoch: u64,
         record: metadata.SplitTransitionRecord,
     ) !void {
-        if (!try self.rangeMutationAllowedTxn(txn, group_id, record.table_contract.table_id)) return;
+        // A plan may have been computed before CREATE published its work
+        // record. Fence only fresh split admission, never bootstrap placement
+        // or the completion/rollback of an existing split.
+        const table = record.table_contract.table_id;
+        var buf: [192]u8 = undefined;
+        if (try stagingGet(txn, try statementInitializationKey(&buf, group_id, table)) != null or
+            !try self.rangeMutationAllowedTxn(txn, group_id, table)) return;
         return self.admitCheckedSplitTxn(txn, group_id, expected_source_epoch, record);
     }
 
@@ -95694,6 +95700,39 @@ test "system catalog publishes names and table topology atomically and fences st
     const repaired = (try restored.resolveSystemCatalogTable(alloc, 21, .{ .database = "reports", .table = "events" })).?;
     defer metadata_table_manager.freeTable(alloc, repaired);
     try std.testing.expectEqualStrings("table:42", repaired.name);
+}
+
+test "metadata raft apply store statement frontier rejects new split before initial timeline preparation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = group_ids.main_metadata_group_id;
+    for ([_]bool{ false, true }) |marked| {
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/split-before-prepare-{}", .{ tmp.sub_path, marked });
+        defer a.free(root);
+        var store = try ApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        var table = testTransitionTableRecord();
+        table.requires_statement_timeline = marked;
+        try store.applyStandaloneCommand(group, .{ .upsert_table = table });
+        try store.applyStandaloneCommand(group, .{ .upsert_range = testTransitionRangeRecord(101, test_transition_table_contract.source_identity, "a", "z") });
+        try store.applyStandaloneCommand(group, .{ .admit_split_transition = .{
+            .expected_source_epoch = 0,
+            .record = .{
+                .transition_id = 71,
+                .attempt_epoch = 1,
+                .source_group_id = 101,
+                .destination_group_id = 102,
+                .phase = .prepare,
+                .split_key = "m",
+                .source_range_end = "z",
+                .table_contract = test_transition_table_contract,
+            },
+        } });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try std.testing.expectEqual(!marked, try store.nextActiveSplitTransition(arena.allocator(), group, 0) != null);
+    }
 }
 
 test "metadata raft apply store statement frontier fresh work survives reopen skips legacy and retires on drop" {

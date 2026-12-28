@@ -11954,7 +11954,7 @@ pub const MetadataHttpService = struct {
         };
         after.* = row.transition_id;
         if (row.phase == .prepare or row.phase == .replay_deltas) {
-            if (!try isStatementSplit(self, a, row)) return;
+            if (!try isStatementSplit(self, a, row, false)) return;
             const count = (try store.getTableTransitionFence(group, row.table_contract.table_id)).range_membership.count;
             if (count == 0 or count > 4096) return error.InvalidTableTransitionFence;
             request.deadline_ns = deadline +| count * 2 * std.time.ns_per_s;
@@ -13685,10 +13685,13 @@ pub const MetadataHttpService = struct {
 
     // The physical table record owns every split phase, including recovery
     // under another leader or a recovery-only build.
-    fn isStatementSplit(self: anytype, a: std.mem.Allocator, row: transition_state.SplitTransitionRecord) !bool {
+    fn isStatementSplit(self: anytype, a: std.mem.Allocator, row: transition_state.SplitTransitionRecord, admitting: bool) !bool {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const contract = row.table_contract;
         const table = try store.getTable(a, self.metadata_group_id, contract.table_id) orelse return false;
+        // CREATE reserved this route before the initial visibility cut. A
+        // fresh split must use that cut, but recovery may finish an older one.
+        if (admitting and table.awaitingStatementTimeline()) return error.InvalidTableTransitionFence;
         if (table.statement_timeline == null) return false;
         if (!std.mem.eql(u8, table.name, contract.table_name)) return error.InvalidTableTransitionFence;
         return true;
@@ -13699,7 +13702,7 @@ pub const MetadataHttpService = struct {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
-        if (!try isStatementSplit(self, scratch.allocator(), record)) return null;
+        if (!try isStatementSplit(self, scratch.allocator(), record, previous == null)) return null;
         const basis = try store.statementSplitBasis(self.metadata_group_id, record.table_contract.table_id, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation });
         if (basis == null or basis.?.active != (previous != null) or basis.?.ranges == 0 or (previous == null and basis.?.ranges >= 4096)) {
             // Stale copy observations can be discarded. Never translate a
@@ -15552,7 +15555,7 @@ pub const MetadataHttpService = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const group = self.metadata_group_id;
-        if (!try self.isStatementSplit(a, queued)) return true;
+        if (!try self.isStatementSplit(a, queued, false)) return true;
         if (!copying or queued.transition_id == 0) return false;
         const row = try store.nextActiveSplitTransition(a, group, queued.transition_id - 1) orelse return false;
         if (row.transition_id != queued.transition_id or row.attempt_epoch != queued.attempt_epoch or

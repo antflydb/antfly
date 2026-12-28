@@ -300,6 +300,7 @@ for required in \
     "local raft admission leaves global metadata refresh to control" \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
+    "metadata raft apply store statement frontier rejects new split before initial timeline preparation" \
     "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \
     "metadata raft apply store statement frontier reserves a marked restore before owner work" \
     "metadata raft apply store statement frontier ignores old restore identities and progress" \
