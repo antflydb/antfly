@@ -145,6 +145,32 @@ test "document reader provenance catalog requires the v10 decoder on every repli
     try std.testing.expectEqual(protocol.batch_document_reader_provenance_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
+test "data runtime commit requirements share exact prepare admission without lowering a higher mutation floor" {
+    const Request = @import("antfly_local_sources").storage_db_types.BatchRequest;
+    const protocol = @import("common/data_raft_protocol.zig");
+    const a = std.testing.allocator;
+    var request: Request = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
+    const ordinary = try runtime.DataServer.sharedBatchRequirements(a, request);
+    try std.testing.expectEqual(ordinary.version, ordinary.envelopeVersion());
+    request.transaction.?.prepare.completion_owner = .{
+        .metadata_group_id = 2,
+        .metadata_incarnation = @splat('a'),
+        .namespace = @splat(3),
+        .table_binding = @splat(4),
+        .root_generation = 1,
+        .group_id = 5,
+        .topology_epoch = 1,
+    };
+    const shared = try runtime.DataServer.sharedBatchRequirements(a, request);
+    const raft = try runtime.DataServer.raftBatchRequirements(a, request);
+    try std.testing.expect(shared.exact_prepare);
+    try std.testing.expectEqual(@max(shared.version, protocol.batch_exact_prepare_protocol_version), shared.envelopeVersion());
+    try std.testing.expectEqual(shared.envelopeVersion(), raft.envelopeVersion());
+    var newer = shared;
+    newer.version = protocol.batch_seed_effects_protocol_version;
+    try std.testing.expectEqual(newer.version, newer.envelopeVersion());
+}
+
 test "data runtime commit requirements prepare seeds only where a packet is safe" {
     const Request = @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest;
     const Server = runtime.DataServer;
@@ -6460,11 +6486,22 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.model_rotation_protocol);
     try std.testing.expectEqual(inventory.ordered_repair_protocol, protocol.ordered_repair_protocol);
     try std.testing.expectEqual(inventory.max_effect_protocol, protocol.artifact_effect_protocol);
+    const shared = runtime.DataServer.sharedBatchRequirements;
+    const raft = runtime.DataServer.raftBatchRequirements;
+    try std.testing.expectEqual(null, (try shared(a, request)).artifact_reader);
     request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
     const types = sources.storage_db_types;
     try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.model_rotation_protocol));
+    const model = (try shared(a, request)).artifact_reader.?;
+    try std.testing.expectEqual(inventory.model_rotation_protocol, @backingInt(model));
+    try std.testing.expectEqual(model, (try raft(a, request)).artifact_reader.?);
+    try std.testing.expectEqual(mounted.model_rotation_capability, mounted.artifactReaderCapabilities(model));
     try std.testing.expect(!types.requiresOrderedRepairReader(request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.ordered_repair_protocol;
+    const repair = (try shared(a, request)).artifact_reader.?;
+    try std.testing.expectEqual(inventory.max_effect_protocol, @backingInt(repair));
+    try std.testing.expectEqual(repair, (try raft(a, request)).artifact_reader.?);
+    try std.testing.expectEqual(mounted.model_rotation_capability | mounted.ordered_repair_capability, mounted.artifactReaderCapabilities(repair));
     try std.testing.expect(types.requiresOrderedRepairReader(request));
     try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
     const copy: types.BatchRequest = .{ .merge_checkpoint = .{
@@ -6485,6 +6522,8 @@ test "OCR recovery catalog requires every replica to decode duf11" {
         },
     } };
     try std.testing.expect(types.installsCatalogEffectProtocol(copy, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(repair, (try shared(a, copy)).artifact_reader.?);
+    try std.testing.expectEqual(repair, (try raft(a, copy)).artifact_reader.?);
     const page: types.BatchRequest = .{ .merge_page = .{
         .source = copy.merge_checkpoint.?.page_source.?,
         .sequence = 1,
@@ -6493,6 +6532,8 @@ test "OCR recovery catalog requires every replica to decode duf11" {
         .digest = @splat(0),
     } };
     try std.testing.expect(!types.installsCatalogEffectProtocol(page, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(null, (try shared(a, page)).artifact_reader);
+    try std.testing.expectEqual(null, (try raft(a, page)).artifact_reader);
     try std.testing.expect(types.requiresModelRotationReader(page));
     try std.testing.expect(types.requiresOrderedRepairReader(page));
     request.artifact_catalog.?.binding.effect_protocol = inventory.multi_literal_protocol;

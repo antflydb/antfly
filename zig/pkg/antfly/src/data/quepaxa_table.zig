@@ -116,6 +116,13 @@ pub const model_rotation_capability: u64 = 1 << 9;
 pub const ordered_repair_capability: u64 = 1 << 10;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
+pub fn artifactReaderCapabilities(reader: @import("batch_requirements.zig").ArtifactReader) u64 {
+    return switch (reader) {
+        .model_rotation => model_rotation_capability,
+        .ordered_repair => model_rotation_capability | ordered_repair_capability,
+    };
+}
+
 fn validActivatedWriteProtocol(version: u16) bool {
     return version <= decoder_version or version == protected_snapshot_decoder_version;
 }
@@ -2683,8 +2690,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
                 }
             } else try requireRows(req);
-            const requirements = try batchRequirements(a, req);
-            const minimum = requirements.version;
+            const requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
+            const minimum = requirements.envelopeVersion();
             // Activate the final receipt format while all voters can still
             // accept the merge. Cleanup can then run on a cold majority.
             var required_protocol = if (private_control) |control| blk: {
@@ -2707,12 +2714,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
-                const required = if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
-                    model_rotation_capability | ordered_repair_capability
-                else
-                    model_rotation_capability;
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
+            if (requirements.artifact_reader) |reader| {
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, artifactReaderCapabilities(reader) });
             }
 
             var prepared_json: ?[]u8 = null;
@@ -3922,13 +3925,14 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } };
         const a = std.testing.allocator;
         try std.testing.expect(!isDagActivationCommand(req));
-        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        const requirements = runtime.DataServer.sharedBatchRequirements;
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
-        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
-        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
@@ -4723,12 +4727,6 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
     req.row_policy_publication.?.owner_group_id = 3;
     req.deletes = &.{"a"};
     try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
-}
-
-fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {
-    var requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
-    requirements.version = protocol.withExactEnvelopeFloor(requirements.version, local.api_internal_batch.requiresExactPrepareProtocol(req)).?;
-    return requirements;
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

@@ -28656,12 +28656,7 @@ pub const DataServer = struct {
         return @import("antfly_local_sources").storage_db_artifact_seeds.hasExplicitMembers(alloc, req);
     }
 
-    pub const RaftBatchRequirements = struct {
-        version: u16,
-        // Resolution has no original transforms or predicates. A seed
-        // vote must persist the admitted effects before voting to commit.
-        seed_preparation: enum { none, explicit, vote, check_mappings },
-    };
+    pub const BatchRequirements = @import("batch_requirements.zig").BatchRequirements;
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
     /// from enrichment field mappings need the table's mapping signal too
@@ -28870,13 +28865,13 @@ pub const DataServer = struct {
 
     /// The protocol floor and leader preparation use the same document
     /// scan. Only the table's mapping signal needs a resident leader.
-    pub fn raftBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
+    pub fn raftBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !BatchRequirements {
         var result = try sharedBatchRequirements(alloc, req);
         result.version = raftOnlyProtocolFloor(req, result.version);
         return result;
     }
 
-    pub fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
+    pub fn sharedBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !BatchRequirements {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -28950,10 +28945,7 @@ pub const DataServer = struct {
                 else
                     @import("../common/data_raft_protocol.zig").batch_dag_authority_import_protocol_version);
         }
-        return .{
-            .version = required,
-            .seed_preparation = if (!candidate) .none else if (!explicit_seeds) .check_mappings else if (req.transaction != null) .vote else .explicit,
-        };
+        return BatchRequirements.init(req, required, if (!candidate) .none else if (!explicit_seeds) .check_mappings else if (req.transaction != null) .vote else .explicit);
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
@@ -31129,10 +31121,7 @@ pub const DataServer = struct {
         const protocol = @import("../common/data_raft_protocol.zig");
         const requirements = try raftBatchRequirements(alloc, req);
         seeds.required_vote = requirements.seed_preparation == .vote;
-        var minimum_protocol_version = protocol.withExactEnvelopeFloor(
-            requirements.version,
-            @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
-        ).?;
+        var minimum_protocol_version = requirements.envelopeVersion();
         var required_protocol_version = minimum_protocol_version;
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
         const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
@@ -31274,12 +31263,8 @@ pub const DataServer = struct {
                         if (merge_source.phase == .finalized) return error.MergeSourceFenced;
                     }
                 }
-                if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
-                    const floor = if (antfly.db.types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
-                        protocol.ordered_repair_protocol
-                    else
-                        protocol.model_rotation_protocol;
-                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, floor, deadline_ns, route.cancellation);
+                if (requirements.artifact_reader) |reader| {
+                    artifact_preflight = try self.requireArtifactReaders(alloc, group_id, minimum_protocol_version, @backingInt(reader), deadline_ns, route.cancellation);
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
