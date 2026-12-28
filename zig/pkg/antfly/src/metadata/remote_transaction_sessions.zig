@@ -134,7 +134,7 @@ const Read = struct {
     arena: std.heap.ArenaAllocator,
     refs: std.atomic.Value(usize) = .init(1),
 
-    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .count_prefix = count };
+    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .open_read_scope = scope, .count_prefix = count };
 
     fn cast(ptr: *anyopaque) *Read {
         return @ptrCast(@alignCast(ptr));
@@ -189,14 +189,53 @@ const Read = struct {
 
     fn get(ptr: *anyopaque, key: []const u8) ![]const u8 {
         const self = cast(ptr);
+        return self.point(self.arena.allocator(), key, null);
+    }
+
+    fn point(self: *Read, out: A, key: []const u8, prefix: ?u16) ![]const u8 {
         const a = self.arena.child_allocator;
         var group: [96]u8 = undefined;
         const encoded = try wire.encodeBytes(a, try self.logicalKey(key, &group));
         defer a.free(encoded);
-        const value = try self.query(a, .{ .get = encoded });
+        const value = try self.query(a, if (prefix) |length| .{ .prefix = .{ .key = encoded, .length = length } } else .{ .get = encoded });
         defer value.deinit();
-        return (try decodePoint(self.arena.allocator(), value.value, encoded)) orelse error.NotFound;
+        const bytes = (try decodePoint(out, value.value, encoded)) orelse return error.NotFound;
+        if (prefix) |length| {
+            if (bytes.len == 0) return error.EndOfStream;
+            if (bytes.len != length) return error.InvalidTransactionSessionRecord;
+        }
+        return bytes;
     }
+
+    // A prefix probe observes one key. A cursor seek would instead depend
+    // on every mutation of the journal, including unrelated lease renewals.
+    fn scope(a: A, ptr: *anyopaque) !erased.ReadScope {
+        const self = cast(ptr);
+        _ = self.refs.fetchAdd(1, .monotonic);
+        errdefer abort(self.arena.child_allocator, self);
+        return erased.readScopeFrom(a, Scope{ .read = self, .arena = .init(a) });
+    }
+
+    const Scope = struct {
+        read: *Read,
+        arena: std.heap.ArenaAllocator,
+
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+            return self.read.point(self.arena.allocator(), key, null);
+        }
+        pub fn getRange(self: *@This(), key: []const u8, offset: u64, length: usize) ![]const u8 {
+            if (offset > record.cached_prefix_bytes or length > record.cached_prefix_bytes - offset or length == 0) return error.Unsupported;
+            const bytes = try self.read.point(self.arena.allocator(), key, @intCast(offset + length));
+            return bytes[@intCast(offset)..];
+        }
+        pub fn reset(self: *@This()) void {
+            _ = self.arena.reset(.retain_capacity);
+        }
+        pub fn close(self: *@This()) void {
+            self.arena.deinit();
+            Read.abort(self.read.arena.child_allocator, self.read);
+        }
+    };
 
     fn decodePoint(a: A, result: wire.ReadResult, encoded: []const u8) !?[]u8 {
         if (result.count != null) return error.InvalidTransactionSessionRecord;
@@ -329,9 +368,11 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     const Fixture = struct {
         store: *erased.Store,
         competitor: ?*erased.Store = null,
+        competing_writer: ?*erased.Store = null,
         proposals: usize = 0,
         lag_once: bool = false,
-        interrupt_scans: usize = 0,
+        interrupt_prefixes: usize = 0,
+        scans: usize = 0,
         interrupt_gets: usize = 0,
         reject_compare_once: bool = false,
         lose_compare_reply_once: bool = false,
@@ -347,8 +388,17 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                 .transaction_session_read => |query| {
                     self.reads += 1;
                     if (self.malformed) |result| return std.json.Stringify.valueAlloc(a, result, .{});
-                    if (query.selection == .scan and self.interrupt_scans != 0) {
-                        self.interrupt_scans -= 1;
+                    if (query.selection == .scan) self.scans += 1;
+                    if (query.selection == .prefix or query.selection == .scan) {
+                        if (self.competing_writer) |other| {
+                            var edit = try other.beginWrite();
+                            errdefer edit.abort();
+                            try edit.put("unrelated-heartbeat", std.mem.asBytes(&self.reads));
+                            try edit.commit();
+                        }
+                    }
+                    if (query.selection == .prefix and self.interrupt_prefixes != 0) {
+                        self.interrupt_prefixes -= 1;
                         var advanced = query.cut.?;
                         advanced.epoch += 1;
                         return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
@@ -486,6 +536,16 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.NotFound, current.get("still-missing"));
     try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
     try std.testing.expectError(error.SessionLeaseLost, ordered.first());
+    {
+        var scope = try current.openReadScope(a);
+        defer scope.close();
+        const prefix = try scope.probePrefix("receipt", 2);
+        try std.testing.expectEqualStrings("\x80\xff", try scope.getRange("receipt", 1, 2));
+        try std.testing.expectError(error.SessionLeaseLost, scope.probePrefix("another-session", 1));
+        try std.testing.expectError(error.NotFound, scope.probePrefix("still-missing", 1));
+        try std.testing.expectError(error.EndOfStream, scope.probePrefix("receipt", 4));
+        try std.testing.expectEqualStrings("\x00\x80", prefix);
+    }
     try std.testing.expect(try presence.contains("receipt"));
     try std.testing.expect(!try presence.contains("another"));
     try std.testing.expectError(error.SessionLeaseLost, presence.contains("another-session"));
@@ -558,17 +618,28 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     fixture.interrupt_gets = 0;
     try std.testing.expectError(error.SessionLeaseLost, registry.mutation(a, id, 8));
     try std.testing.expectEqual(before_renewal + 1, fixture.proposals);
+    // Reproduce a busy journal during rollback. Every attempt to check the
+    // cached session races another gateway. The first point proof must
+    // succeed and the lease read must still use the original epoch.
+    const before_race = fixture.proposals;
+    fixture.competing_writer = &second.store;
+    var concurrent = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer concurrent.state.deinit(a);
+    fixture.competing_writer = null;
+    try std.testing.expectEqualDeep(guard, concurrent.guard);
+    try std.testing.expectEqual(before_race + 1, fixture.proposals);
     const before_admission = fixture.proposals;
-    fixture.interrupt_scans = 1;
+    const before_scans = fixture.scans;
+    fixture.interrupt_prefixes = 1;
     var cached = try registry.admitSql(a, id, "alice", 7, null, guard);
     defer cached.state.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_prefixes);
     try std.testing.expectEqualDeep(guard, cached.guard);
     try std.testing.expectEqual(before_admission, fixture.proposals);
-    fixture.interrupt_scans = 5;
+    fixture.interrupt_prefixes = 5;
     try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, guard));
-    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_scans);
-    fixture.interrupt_scans = 0;
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_prefixes);
+    fixture.interrupt_prefixes = 0;
     fixture.competitor = &second.store;
     var admission = try registry.admitSql(a, id, "alice", 7, null, null);
     defer admission.state.deinit(a);
@@ -580,15 +651,16 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, stale));
     try std.testing.expectEqual(before_admission + 1, fixture.proposals);
     const before_reader = fixture.proposals;
-    fixture.interrupt_scans = 1;
+    fixture.interrupt_prefixes = 1;
     try std.testing.expect((try first.durable.connectionLifecycle(id)) != null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
-    fixture.interrupt_scans = 1;
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_prefixes);
+    fixture.interrupt_prefixes = 1;
     fixture.interrupt_gets = 1;
     try std.testing.expectEqual(guard.tenure, try registry.sqlReaderTenure(a, id, "alice", 7));
-    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_prefixes);
     try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
     try std.testing.expectEqual(before_reader, fixture.proposals);
+    try std.testing.expectEqual(before_scans, fixture.scans);
 
     // SET TRANSACTION must first reload the authoritative session. A cut
     // invalidated during that point read has not exposed any session bytes.

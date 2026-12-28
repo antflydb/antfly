@@ -40,6 +40,7 @@ pub const Read = struct {
     selection: union(enum) {
         epoch,
         get: []const u8,
+        prefix: struct { key: []const u8, length: u16 },
         scan: Scan,
         count: []const u8,
     },
@@ -94,6 +95,7 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
             if (!std.meta.eql(expected.identity, identity)) return std.json.Stringify.valueAlloc(a, result, .{});
             const logical = switch (request.selection) {
                 .get => |encoded| try decodeBytes(scratch, encoded, 512),
+                .prefix => |probe| try decodeBytes(scratch, probe.key, 512),
                 .scan => |range| point: {
                     // Only an inclusive forward seek bounded immediately
                     // after this key is a point observation. A wider scan
@@ -124,6 +126,25 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
                 result.entry = .{ .key = encoded, .value = try encodeBytes(scratch, value) };
             } else |err| {
                 if (err != error.NotFound) return err;
+            }
+        },
+        .prefix => |probe| {
+            // Read the canonical key and its prefix cache at the same cut as
+            // the history proof. Never ask the gateway to scan cache markers
+            // or to download the staged mutations to validate a session.
+            if (probe.length == 0 or probe.length > record.cached_prefix_bytes) return error.InvalidTransactionSessionRecord;
+            const key = try decodeBytes(scratch, probe.key, 512);
+            if (record.internalKey(key)) return error.InvalidTransactionSessionRecord;
+            const physical = try record.keyAlloc(scratch, identity.group, key);
+            var scope = try txn.openReadScope(scratch);
+            defer scope.close();
+            if (record.readRange(&scope, scratch, identity.group, physical, key, 0, probe.length, .ordinary)) |value| {
+                result.entry = .{ .key = probe.key, .value = try encodeBytes(scratch, value) };
+            } else |err| switch (err) {
+                error.NotFound => {},
+                // A present but short record is distinct from a missing key.
+                error.EndOfStream => result.entry = .{ .key = probe.key, .value = "" },
+                else => return err,
             }
         },
         .scan => |selection| result.entry = try scan(scratch, txn, identity.group, selection),

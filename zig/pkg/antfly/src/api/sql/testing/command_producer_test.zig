@@ -3749,6 +3749,15 @@ test "SQL command producer native population read cancellation retains the paren
             var terminal = (try durable.load(transaction_id)).?;
             defer terminal.deinit(a);
             try std.testing.expect(terminal.terminal_abort and terminal.external_receipt_acknowledged and terminal.external_decision == null);
+            // The very read that establishes physical release also proves the
+            // decision. A different purpose or unfinished release cannot use it.
+            const Observation = @import("../../../sql/session_completion.zig").SealedObservation;
+            const seal = terminal.external_preparation.?;
+            try std.testing.expectEqualDeep(Observation{ .outcome = .aborted, .acknowledged = true }, Observation.fromSession(terminal, seal));
+            try std.testing.expectEqualDeep(Observation{}, Observation.fromSession(terminal, "different-purpose"));
+            var pending_release = terminal;
+            pending_release.external_receipt_acknowledged = false;
+            try std.testing.expectEqualDeep(Observation{ .outcome = .aborted }, Observation.fromSession(pending_release, seal));
             try adapter.owner().vtable.rollback(&adapter, scope, transaction_id);
             var attached = try connections.load(&durable, a, connection, "alice", 0, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
             defer attached.deinit();

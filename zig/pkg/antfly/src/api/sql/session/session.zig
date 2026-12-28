@@ -114,7 +114,12 @@ pub const Coordinator = struct {
         defer if (lease) |held| held.release();
         var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
-        if (state.terminal_abort) return;
+        if (state.terminal_abort) {
+            // The decision can precede physical release. Rejoin only its
+            // durable outbox before allowing the adapter to detach, including
+            // for an earlier statement or a recovered abort.
+            return @import("prepared_coordinator.zig").drainSessionCompletion(self.server, id, self.context);
+        }
         if (state.execution_started or state.terminal != null or state.terminal_prepare) return error.SqlTransactionOutcomeUnknown;
         const result = try @import("prepared_coordinator.zig").commitScoped(self.server, self.identity.*, self.context, guard, &.{}, true);
         if (result.outcome != .aborted or result.pending_abort_cleanup) return error.SqlTransactionOutcomeUnknown;
@@ -612,9 +617,14 @@ pub const Adapter = struct {
 
     fn rollback(ptr: *anyopaque, scope: sql.Scope, id: sql.Id) !void {
         const self = cast(ptr);
+        var phase: enum { admission, decision, detach, retire } = .admission;
+        errdefer if (comptime @import("builtin").mode == .debug) {
+            std.log.debug("SQL rollback failed phase={s} scoped={}", .{ @tagName(phase), self.command_fence != null });
+        };
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
         if (self.command_fence != null) {
+            phase = .decision;
             const callback = self.rollback_fn orelse return error.SqlTransactionOutcomeUnknown;
             callback(self.commit_context, scope, self.admitted.?) catch |err| {
                 if (err == error.SqlTransactionOutcomeUnknown) if (self.connection_id) |connection|
@@ -624,9 +634,11 @@ pub const Adapter = struct {
             // A known ABORT is not complete at this SQL boundary until
             // its exact connection attachment is durably detached. A lost
             // detach reply retains same-ID reconciliation ownership.
+            phase = .detach;
             if (self.connection_id) |connection| try self.connectionMutation(scope, .{ .terminal = .{ .id = connection, .txn_id = id } });
             return;
         }
+        phase = .retire;
         if (self.failed_commit_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
         const retirement = if (self.rollback_for_commit)
             self.registry.finishSqlCommitBeforeExecution(self.alloc, self.admitted.?, state.version, false)

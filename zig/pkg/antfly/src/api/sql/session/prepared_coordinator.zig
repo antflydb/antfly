@@ -23,7 +23,7 @@ const transactions = @import("../../transactions.zig");
 const http = @import("../../http_server.zig");
 const A = std.mem.Allocator;
 
-const ScopedFailureStage = enum { payload, cohort, lock_cohort, admit, prepare, recover, session, session_receipt, session_scope, session_outbox_ack, session_native_recover, session_index_scope, predecessor_resolve, predecessor_lock_release };
+const ScopedFailureStage = enum { payload, cohort, lock_cohort, admit, prepare, recover, session, session_receipt, session_scope, session_outbox_ack, session_native_recover, session_index_scope, predecessor_resolve, predecessor_lock_release, command, seal };
 var scoped_failure_stages: std.atomic.Value(u16) = .init(0);
 fn diagnoseScopedFailure(stage: ScopedFailureStage, err: anyerror, _: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
@@ -1051,7 +1051,7 @@ pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, reque
 /// A sealed request can have a definite admission rejection while its old
 /// native locks still require several cancellation/release quanta. Finish only
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
-fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, context: local.api_operation.RequestContext) !void {
+fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
     // Recovery may need several passes. Share one live client deadline
     // across them, including re-observation after an uncertain response.
     const bounded = try @import("session.zig").completionContext(context);
@@ -1060,6 +1060,7 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
         txn_id: [16]u8,
         expected_seal: []const u8,
         context: local.api_operation.RequestContext,
+        observation: session_completion.SealedObservation = .{},
 
         pub fn check(self: *@This()) !void {
             try self.context.ensureActive();
@@ -1071,7 +1072,8 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
             const retained = state.external_preparation orelse return error.InvalidTransactionSessionRecord;
             if (!std.mem.eql(u8, retained, self.expected_seal)) return error.ExternalTransactionDecisionChanged;
             if (state.external_preparation_prepared) return error.SqlTransactionOutcomeUnknown;
-            if ((state.terminal_abort or state.terminal_commit != null) and state.external_receipt_acknowledged) return true;
+            self.observation = .fromSession(state, self.expected_seal);
+            if (self.observation.acknowledged) return true;
             try recoverSessionWithContext(self.server, self.txn_id, retained, false, state.terminal_abort, state.terminal_commit != null, self.context);
             return false;
         }
@@ -1081,6 +1083,7 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
     };
     var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .context = bounded };
     try session_completion.drainSealedSession(&driver);
+    return driver.observation;
 }
 
 const session_completion = @import("../../../sql/session_completion.zig");
@@ -2008,9 +2011,15 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .manifest_digest = try registry.manifestDigest(a, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)),
     };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
-    if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
+    if (context.sql_completion) |completion| completion.prepare_transaction(completion.ptr, id) catch |err| {
+        diagnoseScopedFailure(.command, err, @errorReturnTrace());
+        return err;
+    };
     const participant_options = try preparationOptions(server, context);
-    var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard)) orelse return error.SqlTransactionNotActive;
+    var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
+        diagnoseScopedFailure(.seal, err, @errorReturnTrace());
+        return err;
+    }) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     const bytes = plan.external_seal;
     // A zero-row transaction can still own transaction locks. It traverses the
@@ -2059,22 +2068,20 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
-    drainSealedSessionCompletion(server, id, bytes, context) catch |err| {
+    const completion = drainSealedSessionCompletion(server, id, bytes, context) catch |err| observe: {
         // A deadline or lost authority still leaves the same sealed purpose
         // pending. Only an authenticated terminal journal below is definitive.
         diagnoseScopedFailure(.session, err, @errorReturnTrace());
+        var observed = (server.txn_sessions.durable.?.loadIntoControlled(server.alloc, id, context) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+        defer observed.deinit(server.alloc);
+        break :observe session_completion.SealedObservation.fromSession(observed, bytes);
     };
-    // Read the retained seal and terminal decision from ONE durable session
-    // observation. externalPreparationSeal is deliberately admission-only and
-    // refuses terminal sessions; it cannot be used to observe completion.
-    var observed = (server.txn_sessions.durable.?.loadIntoControlled(server.alloc, id, context) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
-    defer observed.deinit(server.alloc);
-    const terminal = session_completion.sealedTerminalOutcome(observed, bytes);
+    const terminal = completion.outcome;
     if (terminal == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.
-    if (!observed.external_receipt_acknowledged) drainSessionCompletion(server, id, context) catch |err| {
+    if (!completion.acknowledged) drainSessionCompletion(server, id, context) catch |err| {
         if (comptime @import("builtin").mode == .debug) std.log.debug("SQL terminal cleanup pending outcome={s} err={s} remaining_ms={?d}", .{
             @tagName(terminal), @errorName(err), context.remainingTimeoutMs() catch 0,
         });

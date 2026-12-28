@@ -47,7 +47,7 @@ pub fn diagnoseCatalogConflictTrace(err: anyerror, trace: ?*std.builtin.StackTra
     }
 }
 
-const ImplicitFailureStage = enum { statement, commit, abort, abort_inspect, abort_rollback, abort_delivery };
+const ImplicitFailureStage = enum { statement, commit, abort, abort_inspect, abort_rollback };
 var implicit_failure_stages: std.atomic.Value(u8) = .init(0);
 fn diagnoseImplicitFailure(stage: ImplicitFailureStage, phase: []const u8, mutation: bool, err: anyerror, _: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
@@ -453,16 +453,9 @@ const ImplicitTransaction = struct {
         // PostgreSQL sequence session state survives statement rollback. Flush
         // it while its exact connection attachment is still present.
         try @import("sequence_execution.zig").flush(self.root);
+        // The owner confirms native release before detaching a scoped
+        // transaction. A later read can expire after both already succeeded.
         try rollbackOwnedSession(self.session, id);
-        // Only a command-fenced coordinator owns an external completion
-        // outbox. An unscoped rollback has already proved non-admission and
-        // atomically detached its session; absence there is the expected
-        // result, not authority to skip a scoped decision or native ACK.
-        if (self.coordinator.context.sql_command_fence != null)
-            @import("../session/prepared_coordinator.zig").drainSessionCompletion(self.root.server, id, self.coordinator.context) catch |err| {
-                diagnoseImplicitFailure(.abort_delivery, @tagName(self.phase), self.mutation, err, null);
-                return err;
-            };
         self.session.transaction_id = null;
         self.phase = .done;
         // The selected coordinator has proved completion and released its
