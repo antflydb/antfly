@@ -209,6 +209,36 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
             assert failure.value.sqlstate == state
 
 
+def assert_strict_call_interoperability(antfly, reference, psycopg):
+    # A literal NULL can suppress a volatile sibling. An input row that
+    # happens to be NULL cannot hide an error evaluating another argument.
+    folded = (
+        "SELECT digest(gen_random_bytes(0), NULL::text), "
+        "hmac(NULL::bytea, gen_random_bytes(0), 'sha256'), "
+        "encrypt_iv(gen_random_bytes(0), 'key', NULL::bytea, 'aes'), "
+        "crypt(encode(gen_random_bytes(0), 'hex'), NULL::text), "
+        "gen_salt(encode(gen_random_bytes(0), 'hex'), NULL::integer), "
+        "pgp_sym_encrypt(encode(gen_random_bytes(0), 'hex'), NULL::text), "
+        "armor(gen_random_bytes(0), NULL::text[], ARRAY['value'])"
+    )
+    for connection in (reference, antfly):
+        assert connection.execute(folded).fetchone() == (None,) * 7
+        for expression in (
+            "armor(f.payload::bytea, ARRAY['Key'], ARRAY[get_byte('x'::bytea, f.pos)::text])",
+            "pgp_sym_encrypt(f.payload, 'pw', get_byte('x'::bytea, f.pos)::text)",
+            "pgp_sym_decrypt('x'::bytea, f.payload, get_byte('x'::bytea, f.pos)::text)",
+            "pgp_pub_encrypt(f.payload, 'x'::bytea, get_byte('x'::bytea, f.pos)::text)",
+        ):
+            query = (
+                f"SELECT {expression} FROM "
+                "unnest(ARRAY[NULL::text], ARRAY[%s::integer]) AS f(payload,pos)"
+            )
+            assert connection.execute(query, (0,), prepare=True).fetchone() == (None,)
+            with pytest.raises(psycopg.Error) as failure:
+                connection.execute(query, (1,), prepare=True)
+            assert failure.value.sqlstate == "2202E", expression
+
+
 def assert_armor_interoperability(antfly, reference, psycopg, plaintext, password):
     ciphertext = reference.execute(
         "SELECT pgp_sym_encrypt(%s, %s, 'cipher-algo=aes256')", (plaintext, password)
@@ -287,6 +317,10 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
             "SELECT pg_catalog.armor(NULL::bytea)",
             "SELECT pg_catalog.dearmor(NULL::text)",
             "SELECT pg_catalog.pgp_key_id(NULL::bytea)",
+            "SELECT * FROM pgp_armor_headers()",
+            "SELECT * FROM pgp_armor_headers(NULL::text, NULL::text)",
+            "SELECT * FROM pgp_armor_headers(NULL::bytea)",
+            "SELECT * FROM pg_catalog.pgp_armor_headers(NULL::text)",
         ):
             with pytest.raises(psycopg.Error) as failure:
                 conn.execute(query)
@@ -298,6 +332,10 @@ def assert_armor_interoperability(antfly, reference, psycopg, plaintext, passwor
     body = armored.splitlines()
     body[-2] = "=AAAA" if body[-2] != "=AAAA" else "=AAAB"
     header_query = "SELECT * FROM pgp_armor_headers(%s::text) WITH ORDINALITY"
+    for conn in (reference, antfly):
+        cursor = conn.execute(header_query, (None,), prepare=True)
+        assert cursor.fetchall() == []
+        assert [column.type_code for column in cursor.description] == [25, 25, 20]
     # A bare CR terminates headers even if Base64 starts on that line.
     for separator in ("\r", "\r\r\n"):
         mixed = armored.replace("\n\n", "\n" + separator, 1)
@@ -933,6 +971,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
             assert_byte_codec_interoperability(antfly, reference, psycopg)
+            assert_strict_call_interoperability(antfly, reference, psycopg)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)
             assert_envelope_interoperability(antfly, reference, psycopg, text, password)

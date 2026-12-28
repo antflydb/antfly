@@ -6469,6 +6469,20 @@ const Evaluator = struct {
         return false;
     }
 
+    // Match strict routine and sequence evaluation. A literal NULL folds
+    // the whole call before volatile siblings run. A row or parameter NULL
+    // suppresses the operation only after all arguments have been evaluated.
+    fn strictCryptoInputs(self: *Evaluator, args: []const u32, inputs: []Datum, depth: usize) anyerror!bool {
+        if (args.len > inputs.len) return error.InvalidSqlProgram;
+        for (args) |arg| if (self.literalNull(arg)) return false;
+        var any_null = false;
+        for (args, inputs[0..args.len]) |arg, *input| {
+            input.* = try self.runDatum(arg, depth + 1);
+            any_null = any_null or input.sql_null;
+        }
+        return !any_null;
+    }
+
     fn selectedCase(self: *Evaluator, case: anytype, depth: usize) !?u32 {
         for (case.branches) |branch| {
             const condition = try self.runDatum(branch.condition, depth + 1);
@@ -7075,9 +7089,10 @@ const Evaluator = struct {
                 }
                 if (call.function == .crypt or call.function == .gen_salt) {
                     const codec = @import("pgcrypto_crypt.zig");
-                    const first = try self.runDatum(call.args[0], depth + 1);
-                    const second = if (call.args.len == 2) try self.runDatum(call.args[1], depth + 1) else Datum.json(.{ .integer = 0 });
-                    if (first.sql_null or second.sql_null) break :blk .{};
+                    var inputs: [2]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const first = inputs[0];
+                    const second = if (call.args.len == 2) inputs[1] else Datum.json(.{ .integer = 0 });
                     if (first.value != .string) return error.SqlTypeMismatch;
                     var buffer: [codec.max_length]u8 = undefined;
                     defer std.crypto.secureZero(u8, &buffer);
@@ -7094,12 +7109,7 @@ const Evaluator = struct {
                 if (rawCipher(call.function)) {
                     const Cipher = @import("pgcrypto_cipher.zig").Cipher;
                     var inputs: [4]Datum = undefined;
-                    var any_null = false;
-                    for (call.args, inputs[0..call.args.len]) |arg, *input| {
-                        input.* = try self.runDatum(arg, depth + 1);
-                        any_null = any_null or input.sql_null;
-                    }
-                    if (any_null) break :blk .{};
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
                     const data = inputs[0].bytes() orelse return error.SqlTypeMismatch;
                     const key = inputs[1].bytes() orelse return error.SqlTypeMismatch;
                     const iv = if (call.args.len == 4) inputs[2].bytes() orelse return error.SqlTypeMismatch else "";
@@ -7122,12 +7132,7 @@ const Evaluator = struct {
                 if (fixed_digest != null or call.function == .digest or call.function == .hmac or call.function == .gen_random_bytes) {
                     const codec = @import("pgcrypto_hash.zig");
                     var inputs: [3]Datum = undefined;
-                    var any_null = false;
-                    for (call.args, inputs[0..call.args.len]) |arg, *input| {
-                        input.* = try self.runDatum(arg, depth + 1);
-                        any_null = any_null or input.sql_null;
-                    }
-                    if (any_null) break :blk .{};
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
                     const random = call.function == .gen_random_bytes;
                     const algorithm: ?codec.Algorithm = if (random) null else fixed_digest orelse selected: {
                         const name = inputs[call.args.len - 1].value;
@@ -7172,17 +7177,16 @@ const Evaluator = struct {
                     break :blk Datum.json(.{ .string = try self.alloc.dupe(u8, text) });
                 }
                 if (call.function == .armor or call.function == .dearmor) {
-                    const input = try self.runDatum(call.args[0], depth + 1);
-                    if (input.sql_null) break :blk .{};
+                    var inputs: [3]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const input = inputs[0];
                     const codec = @import("pgcrypto_armor.zig");
                     const limit = self.limits.output_bytes -| self.outputBytes().*;
                     if (call.function == .armor) {
                         const data = input.bytes() orelse return error.SqlTypeMismatch;
-                        const headers: ?codec.Headers = if (call.args.len == 3) headers: {
-                            const keys = try self.runDatum(call.args[1], depth + 1);
-                            const values = try self.runDatum(call.args[2], depth + 1);
-                            if (keys.sql_null or values.sql_null) break :blk .{};
-                            break :headers .{ .keys = keys.array orelse return error.SqlTypeMismatch, .values = values.array orelse return error.SqlTypeMismatch };
+                        const headers: ?codec.Headers = if (call.args.len == 3) .{
+                            .keys = inputs[1].array orelse return error.SqlTypeMismatch,
+                            .values = inputs[2].array orelse return error.SqlTypeMismatch,
                         } else null;
                         const text = try codec.encode(self.alloc, data, headers, limit, self.workOwner());
                         errdefer {
@@ -7204,15 +7208,15 @@ const Evaluator = struct {
                     break :blk Datum.typedBytes(owned);
                 }
                 if (pgpSignature(call.function)) |pgp| {
-                    const input = try self.runDatum(call.args[0], depth + 1);
-                    const pass = try self.runDatum(call.args[1], depth + 1);
-                    if (input.sql_null or pass.sql_null) break :blk .{};
+                    var inputs: [3]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const input = inputs[0];
+                    const pass = inputs[1];
                     if (!pgp.public_key and pass.value != .string) return error.SqlTypeMismatch;
                     const value = if (pgp.input == .bytea) input.bytes() orelse return error.SqlTypeMismatch else if (input.value == .string) input.value.string else return error.SqlTypeMismatch;
                     const codec = @import("pgcrypto_value.zig");
                     const profile = if (call.args.len == 3) selected: {
-                        const options = try self.runDatum(call.args[2], depth + 1);
-                        if (options.sql_null) break :blk .{};
+                        const options = inputs[2];
                         if (options.value != .string) return error.SqlTypeMismatch;
                         try self.workOwner().charge(options.value.string.len);
                         break :selected try codec.parseOptionsFor(options.value.string, if (pgp.encrypting) .encrypt else .decrypt);
@@ -12512,6 +12516,44 @@ test "pgcrypto armor and key ID signatures resolve before strict NULL evaluation
         var program = try bind(a, parsed.expression, &.{}, &.{}, .{});
         defer program.deinit();
         try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+}
+
+test "pgcrypto strict calls distinguish constant NULL from row and parameter NULL" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const compiler = @import("compiler.zig");
+    // The volatile sibling would fail if evaluated. No entropy is available.
+    for ([_][]const u8{
+        "digest(gen_random_bytes(0), NULL::text)",
+        "hmac(NULL::bytea, gen_random_bytes(0), 'sha256')",
+        "encrypt_iv(gen_random_bytes(0), 'key', NULL::bytea, 'aes')",
+        "crypt(encode(gen_random_bytes(0), 'hex'), NULL::text)",
+        "gen_salt(encode(gen_random_bytes(0), 'hex'), NULL::integer)",
+        "pgp_sym_encrypt(encode(gen_random_bytes(0), 'hex'), NULL::text)",
+        "armor(gen_random_bytes(0), NULL::text[], ARRAY['value'])",
+    }) |sql| {
+        var compiled = try compiler.compileScalar(a, sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+    // A parameter NULL must leave the later expression observable, while
+    // still suppressing option parsing, key handling and entropy requests.
+    for ([_][]const u8{
+        "armor($1::bytea, ARRAY['Key'], ARRAY[get_byte('x'::bytea, $2::int)::text])",
+        "pgp_sym_encrypt($1::text, 'pw', get_byte('x'::bytea, $2::int)::text)",
+        "pgp_sym_decrypt('x'::bytea, $1::text, get_byte('x'::bytea, $2::int)::text)",
+        "pgp_pub_encrypt($1::text, 'x'::bytea, get_byte('x'::bytea, $2::int)::text)",
+    }) |sql| {
+        var compiled = try compiler.compileScalar(a, sql, .{});
+        defer compiled.deinit();
+        var program = try bind(a, compiled.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{ .null, .{ .integer = 0 } }, .{})).sql_null);
+        try std.testing.expectError(error.SqlArraySubscriptError, program.evaluate(arena.allocator(), &.{}, &.{ .null, .{ .integer = 1 } }, .{}));
     }
 }
 

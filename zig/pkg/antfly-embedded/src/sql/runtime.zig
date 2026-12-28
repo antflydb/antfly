@@ -5515,6 +5515,30 @@ test "SQL UNNEST implicit lateral inputs retain one capture and outer NULL exten
     }
 }
 
+test "pgcrypto armor header overloads bind before capture and NULL returns no rows" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "SELECT * FROM pgp_armor_headers()",
+        "SELECT * FROM pgp_armor_headers(NULL::text, NULL::text)",
+        "SELECT * FROM pgp_armor_headers(NULL::bytea)",
+        "SELECT * FROM pg_catalog.pgp_armor_headers(NULL::text)",
+    }) |sql| {
+        var backend: TestBackend = .{};
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, execute(a, backend.coordinated(), &compiled, &.{}, .{}));
+        try std.testing.expectEqual(@as(usize, 0), backend.statement_opens);
+    }
+    var backend: TestBackend = .{};
+    var compiled = try compiler.compile(a, "SELECT * FROM pgp_armor_headers(NULL::text) WITH ORDINALITY AS h(k,v,n)", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend.coordinated(), &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(0, result.output.rows.len);
+    try std.testing.expectEqual(3, result.output.columns.len);
+    try std.testing.expectEqualStrings("n", result.output.columns[2].name);
+}
+
 test "SQL UNNEST validates array inputs and lateral scope before capture" {
     for ([_]struct { sql: []const u8, failure: anyerror }{
         .{ .sql = "SELECT * FROM unnest(1)", .failure = error.SqlUndefinedFunction },

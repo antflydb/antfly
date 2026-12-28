@@ -1798,6 +1798,8 @@ const Builder = struct {
                 // PostgreSQL's zipped multi-array form is grammar sugar, not
                 // an overload of the schema-qualified single-array function.
                 if ((function.qualified or function.armor_headers) and function.args.len != 1) return error.SqlUndefinedFunction;
+                // Like scalar armor(), this extension has no pg_catalog entry.
+                if (function.armor_headers and function.qualified) return error.SqlUndefinedFunction;
                 if (function.args.len == 0 or function.args.len > 1024) return error.SqlProgramLimitExceeded;
                 const width = (if (function.armor_headers) @as(usize, 2) else function.args.len) + @intFromBool(function.ordinality);
                 if (function.columns.len > width) return error.InvalidSqlParameters;
