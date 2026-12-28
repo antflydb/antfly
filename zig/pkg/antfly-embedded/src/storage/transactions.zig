@@ -10743,6 +10743,56 @@ test "docstore statement timeline lost follower release survives GC and restart 
     try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
 }
 
+test "docstore statement timeline recovery distinguishes context inbox records from orphaned intents" {
+    const context = @import("db/enrichment/context_dependency_command.zig");
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "context-without-timeline");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+
+    const inbox = try context.inboxKeyAlloc(a, "context-notice");
+    defer a.free(inbox);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0xff, 0x5e, 0x07 }, inbox[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0xff, 0x5d }, &internal_keys.globalReplayPrefix(.refused_extraction));
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        var w = try store.beginWriteTxn();
+        errdefer w.abort();
+        try std.testing.expectEqual(context.Outcome.applied, try context.applyTxn(a, &w, .{ .inbox = &.{"context-notice"} }));
+        try w.commit();
+    }
+    var reopened = try DocStore.open(a, path, .{});
+    defer reopened.close();
+    {
+        var w = try reopened.beginWriteTxn();
+        defer w.abort();
+        try std.testing.expectEqualStrings("context-notice", try w.get(inbox));
+        try std.testing.expect(try range_visibility.recoveryOwner(&w) == null);
+        // Replaying a context effect must never delete a transaction record.
+        const stray = range_visibility.intentKey(@splat(7));
+        const encoder = std.base64.standard.Encoder;
+        var encoded: [encoder.calcSize(stray.len)]u8 = undefined;
+        try std.testing.expectError(error.InvalidContextDependencyCommand, context.applyCommittedEffects(a, &w, &.{.{ .key = encoder.encode(&encoded, &stray) }}, .{}));
+        // A real stray intent must still stop recovery.
+        try w.put(&stray, "orphan");
+        try std.testing.expectError(error.MissingTimelineBaseline, range_visibility.recoveryOwner(&w));
+    }
+    const entry: range_visibility.Entry = .{ .owner = .{ .lineage = @splat(21), .incarnation = @splat(22) }, .term = 3, .index = 8, .predecessor = 0 };
+    {
+        var w = try reopened.beginWriteTxn();
+        errdefer w.abort();
+        const baseline: range_visibility.Command = .{ .baseline = @import("statement_timeline.zig").Time.tick(9) };
+        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageVisibility(&w, entry, baseline));
+        try w.commit();
+    }
+    var read = try reopened.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqualDeep(entry.owner, (try range_visibility.recoveryOwner(&read)).?);
+    try std.testing.expectEqualStrings("context-notice", try read.get(inbox));
+}
+
 test "docstore statement timeline baseline rejects legacy work before and after prepare" {
     const a = std.testing.allocator;
     const path = try tempTestPath(a, "ordered-drain");

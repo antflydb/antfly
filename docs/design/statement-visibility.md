@@ -279,10 +279,13 @@ A failed continuation cannot invalidate a different caller's readers.
 
 ## Range persistence and activation boundary
 
-The versioned storage path reserves global replay family `0x5e`.
-Family `0x5d` keeps its existing refused-extraction meaning. Recreate
-experimental distributed fixtures written with the earlier draft key.
-Lite data requires no conversion.
+GlobalReplayKind reserves each store-wide replay family in one enum.
+Refused extraction keeps `0x5d`, context dependencies keep `0x5e` and the
+distributed timeline uses `0x5f`. A timeline intent without a head blocks
+recovery. Other families must never trigger that check, and context
+replication must never claim timeline records. Recreate experimental
+distributed fixtures written with either earlier draft timeline key.
+Existing Lite stores require no conversion.
 
 The timeline stores
 one checksummed head per physical range incarnation, one vote keyed by

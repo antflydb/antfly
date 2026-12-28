@@ -359,7 +359,7 @@ pub const CommittedEffect = struct {
 
 fn contextEffectKey(key: []const u8) bool {
     const kind = store.docScopedKind(key);
-    return std.mem.startsWith(u8, key, store.familyPrefix(0)[0..3]) or
+    return std.mem.startsWith(u8, key, &store.globalRootPrefix()) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:context_dependency:") or
         kind == store.state_kind or kind == store.history_kind or
         kind == @import("context_notices.zig").shadow_kind;

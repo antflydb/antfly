@@ -134,6 +134,8 @@ pub const extraction_generation_directory_kind: u8 = 0x51;
 /// reservation. Zig rejects duplicate enum values at compile time.
 pub const GlobalReplayKind = enum(u8) {
     replay_init = 0x01,
+    // The legacy cursor must remain recognizable when opening old stores.
+    legacy_next_sequence = 0x02,
     // Journal sharing: moved from 0x02 to sit immediately next to
     // `outcome_receipt`/`journal_format_version`/`journal_credit_ledger`
     // below (0x55, 0x57-0x58) rather than at the head of the family. Those four
@@ -151,9 +153,6 @@ pub const GlobalReplayKind = enum(u8) {
     latest_sequence = 0x03,
     replication_applied = 0x04,
     ordered_document_applied = 0x05,
-    // Distributed transaction state has its own durable family. 0x5d
-    // belongs to refused extraction records, including on Lite stores.
-    statement_timeline = 0x5e,
     artifact_presence = 0x20,
     asset_source_index = 0x21,
     child_range_outbox = 0x22,
@@ -181,6 +180,9 @@ pub const GlobalReplayKind = enum(u8) {
     shared_pdf_consumer = 0x42,
     shared_pdf_attempt = 0x43,
     refused_extraction = 0x5d,
+    context_dependency = 0x5e,
+    // Recovery scans this entire prefix to detect a missing visibility head.
+    statement_timeline = 0x5f,
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,

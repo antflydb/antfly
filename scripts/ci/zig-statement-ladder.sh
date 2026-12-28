@@ -400,6 +400,7 @@ for required in \
     "ordered late publication contention preserves the staged batch before WAL" \
     "docstore statement timeline current primary verifies receipt once and rejects a stale cut" \
     "docstore statement timeline skips retired votes and rejects a missing head" \
+    "docstore statement timeline recovery distinguishes context inbox records from orphaned intents" \
     "docstore statement timeline bounds resolution scans to one transaction" \
     "docstore statement timeline reserves and resolves with real transaction intents" \
     "published Raft prefix survives driver contention but not leader or mount loss" \
