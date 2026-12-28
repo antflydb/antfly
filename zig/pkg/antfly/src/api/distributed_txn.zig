@@ -4462,7 +4462,11 @@ fn executeMultiTableCommitOnce(
             .topology_epoch = participant.topology_epoch,
             .intent = participant.intentRequest(),
         };
-        const completion = completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context) catch |err| switch (err) {
+        const clocks = if (setup.commit) |stats| blk: {
+            stats.history_preflight = .{};
+            break :blk &stats.history_preflight.?;
+        } else null;
+        const completion = completion_coordinator.commitProfiled(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context, clocks) catch |err| switch (err) {
             // The completion coordinator reports uncertain mutation dispatch
             // as CommitDecisionUnknown. These errors come from qualifying
             // participants or reading the decision before it dispatches.

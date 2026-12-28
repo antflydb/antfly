@@ -1858,6 +1858,44 @@ def slow_operation_summary(stream, *, pair_commit=False):
                     sample["commit_delivery_tail_is_projection"] = commit[
                         "delivery_tail_is_projection"
                     ]
+                profile = commit.get("history_preflight")
+                if isinstance(profile, dict):
+                    # This is an optional nested diagnostic. Never add it to
+                    # the coordinator phases or use it as a receipt.
+                    bounded = {
+                        key: profile[key]
+                        for key in ("session_ns", "waves", "wave_ns")
+                        if type(profile.get(key)) is int and 0 <= profile[key] < 2**64
+                    }
+                    check = profile.get("tail")
+                    if isinstance(check, dict):
+                        bounded.update(
+                            {
+                                key: check[key]
+                                for key in ("shard", "start_delay_ns", "wall_ns")
+                                if type(check.get(key)) is int
+                                and 0 <= check[key] < 2**64
+                            }
+                        )
+                        local = check.get("local")
+                        if isinstance(local, dict):
+                            bounded.update(
+                                {
+                                    key: local[key]
+                                    for key in (
+                                        "attempts",
+                                        "catalog_ns",
+                                        "read_index_ns",
+                                        "proof_ns",
+                                        "owner_ns",
+                                        "storage_ns",
+                                        "retry_wait_ns",
+                                    )
+                                    if type(local.get(key)) is int
+                                    and 0 <= local[key] < 2**64
+                                }
+                            )
+                    sample["history_preflight"] = bounded
                 tail = commit.get("delivery_tail")
                 if isinstance(tail, dict):
                     sample["delivery_tail"] = {
@@ -2355,6 +2393,42 @@ def test_write_phases_distinguish_delegation_and_background_retirement():
         "write_protocol_preflight": {2: 1},
         "write_delegated_completion": {2: 1},
     }
+
+
+def test_preflight_diagnostics_keep_one_owner_and_ignore_untrusted_fields():
+    attempt = dict(
+        attempts=2,
+        catalog_ns=13,
+        read_index_ns=30,
+        storage_ns=8,
+        retry_wait_ns=3,
+        owner_ns=-1,
+        proof_ns=True,
+        description="not telemetry",
+    )
+    sample = dict(shard=42, wall_ns=58, start_delay_ns=9, local=attempt)
+    profile = dict(session_ns=7, waves=3, wave_ns=69, tail=sample)
+    event = dict(
+        event="slow_operation",
+        operation="transaction_commit",
+        wall_ns=114,
+        commit=dict(history_preflight=profile, completion_preflight_ns=93),
+    )
+    result = slow_operation_summary([json.dumps(event)])["transaction_commit"]
+    assert result["commit_completion_preflight_ns"] == 93
+    assert result["history_preflight"] == dict(
+        session_ns=7,
+        waves=3,
+        wave_ns=69,
+        shard=42,
+        wall_ns=58,
+        start_delay_ns=9,
+        attempts=2,
+        catalog_ns=13,
+        read_index_ns=30,
+        storage_ns=8,
+        retry_wait_ns=3,
+    )
 
 
 def test_public_write_yield_is_separate_from_delegated_commit():

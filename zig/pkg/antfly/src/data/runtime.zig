@@ -34454,6 +34454,9 @@ pub const DataServer = struct {
                 .control, .source_plan_control, .source_plan_observe, .source_plan_chunk, .source_checkpoint_observe, .source_scope_observe, .source_producer_closure_observe, .source_producer_control, .legacy_terminal_control, .legacy_inventory_observe, .source_scope_control, .source_retirement_control => unreachable,
             }) catch |err| switch (err) {
                 error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageBusy, error.StorageKernelOwnerTransitionRequired, error.StorageOwnerAdmissionPending, error.ResourceBudgetExceeded => {
+                    var retry_clock: @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer = .{};
+                    if (comptime kind == .owner) retry_clock.enter(.retry_wait_ns);
+                    defer if (comptime kind == .owner) retry_clock.finish();
                     try self.sleepDataRaftRetry(std.time.ns_per_ms);
                     continue;
                 },

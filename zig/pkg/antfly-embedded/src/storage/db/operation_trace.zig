@@ -92,6 +92,7 @@ test "worker IO counters measure span deltas across wrap" {
 const BackendWait = @import("operation_state.zig").shared("antfly_operation_wait_v1", u64, 0, true);
 pub fn provideState() void {
     WorkerIo.provide();
+    HistoryPreflight.Worker.provide();
     BackendWait.provide();
     flight.provideState();
     metrics.provideState();
@@ -362,7 +363,131 @@ pub const Delivery = struct {
     backend_ns: ?u64,
 };
 
+// Trace one latest-finishing worker from the slowest owner wave. The
+// interval includes failed attempts. No work counter is a success receipt.
+pub const HistoryPreflight = struct {
+    session_ns: ?u64 = null,
+    waves: usize = 0,
+    wave_ns: u64 = 0,
+    tail: ?Sample = null,
+
+    pub const Local = struct {
+        attempts: u64 = 0,
+        catalog_ns: u64 = 0,
+        read_index_ns: u64 = 0,
+        proof_ns: u64 = 0,
+        owner_ns: u64 = 0,
+        storage_ns: u64 = 0,
+        retry_wait_ns: u64 = 0,
+    };
+    const Worker = @import("operation_state.zig").shared("antfly_operation_history_io_v1", Local, .{}, true);
+
+    pub const Sample = struct {
+        shard: u64,
+        start_delay_ns: u64,
+        wall_ns: u64,
+        local: ?Local = null,
+
+        fn elapsed(self: Sample) u64 {
+            return self.start_delay_ns +| self.wall_ns;
+        }
+    };
+    pub const Watch = struct {
+        start: u64,
+        thread: std.Thread.Id,
+        before: Local,
+
+        pub fn begin() Watch {
+            return .{ .start = time.monotonicNs(), .thread = std.Thread.getCurrentId(), .before = Worker.get().* };
+        }
+
+        pub fn finish(self: Watch, wave_start: u64, group: u64) Sample {
+            return self.finishAt(wave_start, group, time.monotonicNs());
+        }
+
+        fn finishAt(self: Watch, wave_start: u64, group: u64, end: u64) Sample {
+            var sample = Sample{ .shard = group, .start_delay_ns = self.start -| wave_start, .wall_ns = end -| self.start };
+            if (self.thread != std.Thread.getCurrentId()) return sample;
+            const after = Worker.get().*;
+            var delta: Local = .{};
+            inline for (@typeInfo(Local).@"struct".field_names) |field|
+                @field(delta, field) = @field(after, field) -% @field(self.before, field);
+            // Remote and custom callbacks have no local clock. Exclude
+            // partial observations instead of attributing remote work to us.
+            const attributed = delta.catalog_ns +| delta.read_index_ns +| delta.proof_ns +|
+                delta.owner_ns +| delta.storage_ns +| delta.retry_wait_ns;
+            if (delta.attempts != 0 and attributed <= sample.wall_ns) sample.local = delta;
+            return sample;
+        }
+    };
+
+    pub fn observe(self: *HistoryPreflight, duration: u64, checks: anytype) void {
+        self.waves += 1;
+        if (self.waves > 1 and self.wave_ns >= duration) return;
+        self.wave_ns = duration;
+        self.tail = null;
+        for (checks) |check| {
+            const sample = check.sample orelse continue;
+            if (self.tail == null or sample.elapsed() > self.tail.?.elapsed()) self.tail = sample;
+        }
+    }
+
+    // Monotonic, disjoint phase laps. Charge failures through the failing
+    // phase, including every ReadIndex and fresh owner validation on retry.
+    pub const Timer = struct {
+        phase: ?std.meta.FieldEnum(Local) = null,
+        start: u64 = 0,
+
+        pub fn beginAttempt() Timer {
+            Worker.get().attempts +%= 1;
+            return .{ .phase = .catalog_ns, .start = time.monotonicNs() };
+        }
+        pub fn enter(self: *Timer, phase: ?std.meta.FieldEnum(Local)) void {
+            const now = time.monotonicNs();
+            if (self.phase) |last| switch (last) {
+                inline else => |key| @field(Worker.get().*, @tagName(key)) +%= now -| self.start,
+            };
+            self.phase = phase;
+            self.start = now;
+        }
+        pub fn finish(self: *Timer) void {
+            if (self.phase != null) self.enter(null);
+        }
+    };
+};
+
+test "history preflight pairs the latest completion with its own attempts" {
+    const Profile = HistoryPreflight;
+    const Check = struct { sample: ?Profile.Sample };
+    var stats = Profile{};
+    const sample_io = Profile.Worker.get();
+    const saved = sample_io.*;
+    defer sample_io.* = saved;
+    sample_io.catalog_ns = std.math.maxInt(u64) - 2;
+    const watch = Profile.Watch.begin();
+    sample_io.catalog_ns +%= 11;
+    sample_io.attempts +%= 2;
+    sample_io.retry_wait_ns +%= 7;
+    var sample = watch.finishAt(watch.start, 4, watch.start + 25);
+    try std.testing.expectEqual(11, sample.local.?.catalog_ns);
+    sample.start_delay_ns = 40;
+    try std.testing.expect(watch.finishAt(watch.start, 4, watch.start + 5).local == null);
+    try std.testing.expectEqual(25, sample.wall_ns);
+    stats.observe(70, &[_]Check{
+        .{ .sample = .{ .shard = 3, .start_delay_ns = 0, .wall_ns = 60 } },
+        .{ .sample = sample },
+    });
+    stats.observe(8, &[_]Check{.{ .sample = .{ .shard = 5, .start_delay_ns = 0, .wall_ns = 7 } }});
+    try std.testing.expectEqual(2, stats.waves);
+    try std.testing.expectEqual(4, stats.tail.?.shard);
+    try std.testing.expectEqual(2, stats.tail.?.local.?.attempts);
+    try std.testing.expectEqual(7, stats.tail.?.local.?.retry_wait_ns);
+    const remote = Profile.Watch.begin();
+    try std.testing.expect(remote.finish(remote.start, 9).local == null);
+}
+
 pub const Commit = struct {
+    history_preflight: ?HistoryPreflight = null,
     delivery_tail: ?Delivery = null,
     delivery_window_ns: u64 = 0,
     delivery_rediscovery_ns: u64 = 0,

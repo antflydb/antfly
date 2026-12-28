@@ -63,7 +63,10 @@ pub const Prepared = struct {
 // Only the data service opts into concurrent, read-only owner checks.
 // RoutingSession and the caller's allocator remain on the submitting task.
 // Reply is a value (owner identity and publication cut), with no arena loans.
+const HistoryPreflight = local.api_query_contract.operation_trace.HistoryPreflight;
 const OwnerCheck = struct {
+    wave_start: ?u64 = null,
+    sample: ?HistoryPreflight.Sample = null,
     fence: metadata.CatalogRouteFence,
     request: HistoryOwners.Request,
     reply: anyerror!HistoryOwners.Reply = error.StorageReadTemporarilyUnavailable,
@@ -71,7 +74,15 @@ const OwnerCheck = struct {
     fn run(check: *OwnerCheck, port: HistoryOwners.Port, table: []const u8, context: Context) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        check.reply = port.read(arena.allocator(), check.fence, table, check.request, context);
+        check.read(port, arena.allocator(), table, context);
+    }
+
+    fn read(check: *OwnerCheck, port: HistoryOwners.Port, a: A, table: []const u8, context: Context) void {
+        const watch = if (check.wave_start != null) HistoryPreflight.Watch.begin() else null;
+        defer if (watch) |timer| {
+            check.sample = timer.finish(check.wave_start.?, check.fence.route.group_id);
+        };
+        check.reply = port.read(a, check.fence, table, check.request, context);
     }
 };
 
@@ -87,6 +98,10 @@ pub const Coordinator = struct {
     /// installation can qualify the remaining roots before any BEGIN. The
     /// resulting frozen admission still binds every participant's owner.
     pub fn prepare(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context) !?Prepared {
+        return self.prepareProfiled(a, transaction_id, begin_timestamp, inputs, original, null);
+    }
+
+    fn prepareProfiled(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context, clocks: ?*HistoryPreflight) !?Prepared {
         if (inputs.len == 0) return null;
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
@@ -94,7 +109,14 @@ pub const Coordinator = struct {
         var budget = self.recovery.catalog.budget(null);
         budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         budget.cancellation = context.cancellation;
-        var session = try catalog_api.RoutingSession.initWithBudget(a, self.recovery.catalog, budget);
+        const clock = @import("antfly_platform").time;
+        const started = if (clocks != null) clock.monotonicNs() else 0;
+        var session = timed_session: {
+            defer if (clocks) |profile| {
+                profile.session_ns = clock.monotonicNs() -| started;
+            };
+            break :timed_session try catalog_api.RoutingSession.initWithBudget(a, self.recovery.catalog, budget);
+        };
         defer session.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
@@ -119,9 +141,13 @@ pub const Coordinator = struct {
                 fence.admission_cancellation = context.cancellation;
                 check.* = .{ .fence = fence, .request = .{ .version = 1, .expected_table_binding = @import("../metadata/changefeed_control.zig").tableBinding(table) } };
             }
+            const submitted = if (clocks != null) clock.monotonicNs() else null;
+            if (submitted) |stamp| {
+                for (checks) |*check| check.wave_start = stamp;
+            }
             if (window.len == 1) {
                 const check = &checks[0];
-                check.reply = self.owners.read(scratch, check.fence, window[0].table_name, check.request, context);
+                check.read(self.owners, scratch, window[0].table_name, context);
             } else {
                 const io = self.owner_io.?;
                 var group: std.Io.Group = .init;
@@ -132,6 +158,7 @@ pub const Coordinator = struct {
                 // Join even on a failed read before releasing any borrowed inputs.
                 try group.await(io);
             }
+            if (clocks) |profile| profile.observe(clock.monotonicNs() -| submitted.?, checks);
             try context.ensureActive();
             for (window, checks) |*input, *check| {
                 const fence = check.fence;
@@ -265,11 +292,15 @@ pub const Coordinator = struct {
     }
 
     pub fn commit(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, commit_version: u64, inputs: []const Input, sync_level: types.SyncLevel, retain_terminal: bool, original: Context) !?Result {
+        return self.commitProfiled(a, transaction_id, begin_timestamp, commit_version, inputs, sync_level, retain_terminal, original, null);
+    }
+
+    pub fn commitProfiled(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, commit_version: u64, inputs: []const Input, sync_level: types.SyncLevel, retain_terminal: bool, original: Context, clocks: ?*HistoryPreflight) !?Result {
         if (commit_version <= begin_timestamp) return error.InvalidTxnRecord;
         // Only owner discovery is read-only. Once commitPrepared starts, a
         // deadline may hide a durable decision. A retained identity could
         // also have been submitted by an earlier attempt.
-        var prepared = (self.prepare(a, transaction_id, begin_timestamp, inputs, original) catch |err| switch (err) {
+        var prepared = (self.prepareProfiled(a, transaction_id, begin_timestamp, inputs, original, clocks) catch |err| switch (err) {
             error.DeadlineExceeded, error.Timeout, error.CatalogRoutingSnapshotTimeout => {
                 if (retain_terminal) return error.StorageReadTemporarilyUnavailable;
                 return error.PreDispatchDecisionAdmissionUnavailable;

@@ -377,6 +377,7 @@ for required in \
     "retained read client search cohort releases a failed graph pin after its fence and before readmission" \
     "retained read client search cohort keeps one pin when its completed prefix advances" \
     "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
+    "history preflight pairs the latest completion with its own attempts" \
     "worker IO counters measure span deltas across wrap" \
     "projected root fields evaluate hourly scan predicates without scratch allocations" \
     "projected root fields compile signed date bounds once for scalar and array predicates" \

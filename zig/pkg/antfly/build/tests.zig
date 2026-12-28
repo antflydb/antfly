@@ -8757,6 +8757,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catchUpIndex refuses to open an apply window after its deadline",
             "algebraic storage accounting reuses transaction reads for updates",
             "execution separates queue and disjoint page costs across repair yields",
+            "history preflight pairs the latest completion with its own attempts",
             "worker IO counters measure span deltas across wrap",
             "time series RFC3339 fields ",
             "datetime shared contract ",

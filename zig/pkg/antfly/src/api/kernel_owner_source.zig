@@ -5483,10 +5483,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         bounded.admission_deadline_ns = scope.deadline_ns;
         bounded.admission_deadline_io = null;
         bounded.admission_cancellation = context.cancellation;
+        var qualification = @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer.beginAttempt();
+        defer qualification.finish();
         try self.validateRoutedRead(alloc, bounded, fence.route.group_id, table_name);
         var descriptor = try self.loadCompletionDescriptor(alloc, fence.route.group_id, table_name, context);
         defer descriptor.deinit(alloc);
         const owner = try @import("completion_owner_admission.zig").forProbe(alloc, self.catalog, table_name, bounded, descriptor.view(), descriptor.catalog_observation, expected_table_binding, context);
+        qualification.finish();
         const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, .{
             .query = .{ .owner = owner },
             .descriptor = descriptor.view(),
@@ -5548,14 +5551,21 @@ pub const ProvisionedKernelOwnerSource = struct {
             try request.validate();
             if (comptime kind != .admission) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
         }
+        var timing: @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer = .{};
+        defer if (comptime kind == .admission) timing.finish();
+        if (comptime kind == .admission) timing.enter(.read_index_ns);
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
+        if (comptime kind == .admission) timing.enter(.proof_ns);
         const proof = try capture(barrier.ptr, group);
         if (proof.applied_index == 0) {
             if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
             // A quorum-confirmed empty QuePaxa prefix cannot contain a retained
             // grant. A later grant activation still fences non-history BEGIN.
+            if (comptime kind == .admission) timing.enter(.catalog_ns);
             if (comptime kind == .admission) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
+            if (comptime kind == .admission) timing.enter(.proof_ns);
             try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+            if (comptime kind == .admission) timing.enter(.catalog_ns);
             try self.validateRoutedRead(alloc, fence, group, table_name);
             return error.ChangefeedCapabilityUnsupported;
         }
@@ -5573,15 +5583,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (proof.applied_index < request.minimum_applied_index) return error.StorageReadTemporarilyUnavailable;
         }
         if (comptime kind == .resolution or kind == .publication or kind == .admission or kind == .decision) if (proof.applied_index < request.minimum_applied_index) return error.StorageReadTemporarilyUnavailable;
+        if (comptime kind == .admission) timing.enter(.proof_ns);
         try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
         // The route and applied-index fences qualify this retained read even
         // when topology prevents the owner from publishing catalog changes.
         var owner_controls: ReadControls = .from(opts);
         owner_controls.historical_raft_apply = true;
+        if (comptime kind == .admission) timing.enter(.owner_ns);
         var lease = try self.acquireWithControls(group, table_name, owner_controls);
         defer lease.deinit();
         if (lease.entry.identity.table_id != identity.table_id or lease.entry.identity.shard_id != identity.shard_id or lease.entry.identity.range_id != identity.range_id) return error.HistoryResynchronizationRequired;
+        if (comptime kind == .admission) timing.enter(.catalog_ns);
         try self.validateRoutedRead(alloc, fence, group, table_name);
+        if (comptime kind == .admission) timing.enter(.storage_ns);
         var result = switch (kind) {
             // Page/grant requests have no caller-supplied native index: a
             // positive persisted marker establishes native Raft authority.
@@ -5631,8 +5645,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         // History admission checks namespace and root generation on the
         // actual owner. Re-read the authoritative catalog and revalidate
         // the frozen prefix and route before accepting either observation.
+        if (comptime kind == .admission) timing.enter(.catalog_ns);
         if (comptime kind == .publication or kind == .admission or kind == .decision) try @import("completion_owner_admission.zig").require(alloc, self.catalog, table_name, fence, owner_descriptor, requested_owner, context);
+        if (comptime kind == .admission) timing.enter(.proof_ns);
         try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+        if (comptime kind == .admission) timing.enter(.catalog_ns);
         try self.validateRoutedRead(alloc, fence, group, table_name);
         // Preserve the actual persisted native cut. Quorum progress is a
         // separate proof and must never be relabelled as a native mutation.
