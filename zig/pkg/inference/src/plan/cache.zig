@@ -49,6 +49,10 @@ pub const Cache = struct {
         /// A plan holding more than this is trimmed (its arenas freed)
         /// before it is kept.
         max_plan_bytes: usize = 8 << 20,
+        /// Plans keep their persistent results while idle
+        /// (`compute.Options.keep_persistent`): the cache's owner frees it
+        /// before the backend its plans bind to.
+        keep_persistent: bool = false,
 
         /// `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES` and
         /// `ANTFLY_INFERENCE_PLAN_CACHE_MB` override the defaults.
@@ -105,6 +109,7 @@ pub const Cache = struct {
         }
         var made = options;
         made.guides = &self.guides;
+        made.keep_persistent = self.limits.keep_persistent;
         return PlanCompute.create(self.allocator, backend, made);
     }
 

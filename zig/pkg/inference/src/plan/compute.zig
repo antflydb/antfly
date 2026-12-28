@@ -532,6 +532,11 @@ pub const Options = struct {
     regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
+    /// Keep `persistent` entries' results bound while the plan is idle in a
+    /// cache, for the next request on the same backend instance. Only for a
+    /// cache whose owner frees it before that backend goes (a model's own
+    /// cache); a plan rebound to another instance frees them on the old one.
+    keep_persistent: bool = false,
     /// Place the forward's device allocations in the backend's planned
     /// arena (`regions.plan_segment.begin_forward`), which recorded segments
     /// need. A forward whose segments run unframed can turn it off, so its
@@ -799,8 +804,25 @@ pub const PlanCompute = struct {
         const weight_count = self.weights.count();
         defer if (self.options.profile) std.log.info("plan unbind us: {d} ({d} weights)", .{ (monotonicNs() -| unbind_start) / 1000, weight_count });
         self.abandon();
-        self.dropWeights();
-        self.weights.clearRetainingCapacity();
+        if (self.options.keep_persistent) {
+            // `weight` lookups belong to the request; persistent results
+            // stay with the plan for the next request on this backend.
+            var stale: std.ArrayList(u64) = .empty;
+            defer stale.deinit(self.allocator);
+            var it = self.weights.iterator();
+            const listed = while (it.next()) |entry| {
+                if (entry.value_ptr.*.external) stale.append(self.allocator, entry.key_ptr.*) catch break false;
+            } else true;
+            if (listed) {
+                for (stale.items) |id| if (self.weights.fetchRemove(id)) |removed| self.destroyHandle(removed.value);
+            } else {
+                self.dropWeights();
+                self.weights.clearRetainingCapacity();
+            }
+        } else {
+            self.dropWeights();
+            self.weights.clearRetainingCapacity();
+        }
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.clearRetainingCapacity();
@@ -815,8 +837,14 @@ pub const PlanCompute = struct {
     /// has, stays right. Per-request state starts over, as in a new plan.
     pub fn rebind(self: *PlanCompute, inner: ComputeBackend) void {
         std.debug.assert(self.key == null and self.nodes.items.len == 0);
-        std.debug.assert(self.weights.count() == 0 and self.foreign.count() == 0);
+        std.debug.assert(self.foreign.count() == 0);
         std.debug.assert(inner.vtable == self.inner.vtable);
+        // Kept persistent results are this backend instance's; another
+        // instance frees them on the one that made them.
+        if (inner.ptr != self.inner.ptr) {
+            self.dropWeights();
+            self.weights.clearRetainingCapacity();
+        }
         self.inner = inner;
         self.unsupported = null;
         self.deferred_error = null;
