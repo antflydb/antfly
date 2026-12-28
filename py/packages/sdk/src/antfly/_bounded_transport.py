@@ -23,7 +23,9 @@ def bounded_request(client: httpx.Client, operation: str, limit: int, **kwargs: 
     kwargs["follow_redirects"] = False
     with client.stream(**kwargs) as response:
         body = bytearray()
-        for chunk in response.iter_bytes(chunk_size=64 << 10):
+        # Check each decoded chunk as it arrives. Rechunking can wait for
+        # more input even after the first byte over the limit has arrived.
+        for chunk in response.iter_bytes():
             if len(body) + len(chunk) > limit:
                 raise ValueError(f"{operation} response exceeds {limit >> 20} MiB")
             body.extend(chunk)
@@ -34,7 +36,7 @@ async def bounded_request_async(client: httpx.AsyncClient, operation: str, limit
     kwargs["follow_redirects"] = False
     async with client.stream(**kwargs) as response:
         body = bytearray()
-        async for chunk in response.aiter_bytes(chunk_size=64 << 10):
+        async for chunk in response.aiter_bytes():
             if len(body) + len(chunk) > limit:
                 raise ValueError(f"{operation} response exceeds {limit >> 20} MiB")
             body.extend(chunk)

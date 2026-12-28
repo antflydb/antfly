@@ -17,6 +17,26 @@ async def test_generated_model_replacement_has_one_bounded_reply(mode: str) -> N
     base = "https://antfly.test"
     client = AuthenticatedClient(base_url=base, token="token")
     change = ArtifactModelReplacement(provider="openai", model="next")
+
+    class Oversize(httpx.SyncByteStream, httpx.AsyncByteStream):
+        closed = False
+
+        def __iter__(self):
+            yield b"x" * (1 << 20)
+            yield b"!"
+            raise AssertionError("read past the first excess byte")
+
+        async def __aiter__(self):
+            for chunk in self:
+                yield chunk
+
+        def close(self):
+            self.closed = True
+
+        async def aclose(self):
+            self.close()
+
+    refusal = Oversize()
     replies = iter(
         [
             httpx.Response(307, headers={"Location": "/replayed"}),
@@ -24,7 +44,7 @@ async def test_generated_model_replacement_has_one_bounded_reply(mode: str) -> N
             httpx.Response(200, json={"job_id": 23}),
             httpx.Response(202, json={"job_id": 0}),
             httpx.Response(204),
-            httpx.Response(503, content=b"x" * ((1 << 20) + 1)),
+            httpx.Response(503, stream=refusal),
         ]
     )
     methods: list[str] = []
@@ -53,5 +73,6 @@ async def test_generated_model_replacement_has_one_bounded_reply(mode: str) -> N
                 await send()
             with pytest.raises(ValueError, match="exceeds"):
                 await send()
+            assert refusal.closed
             assert methods == ["PATCH"] * 6
             assert sync.follow_redirects and asynchronous.follow_redirects
