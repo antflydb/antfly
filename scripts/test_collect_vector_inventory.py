@@ -728,6 +728,7 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
         pytest.skip("requires packaged CLI and embedded library")
     import antfly_embedded as af
+    from recovery.encrypted_indexes import verify_vector_inventory
 
     binary = Path(os.environ["ANTFLY_BIN"]).resolve()
     root = tmp_path.resolve()
@@ -735,6 +736,25 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
     frozen = primary / ("frozen-archive-" + "ab" * 32)
     profiles = {}
     primaries = {}
+
+    def create_index(db, key):
+        db.add_index(
+            dict(
+                name="profiles",
+                kind="dense_vector",
+                config_json=json.dumps(dict(field="embedding", dims=3, external=True)),
+            )
+        )
+        row = {"title": key, "_embeddings": {"profiles": [1, 0, 0]}}
+        db.batch_json({"inserts": {key: row}, "sync_level": "full_index"})
+        db.run_until_idle()
+
+    def winners(db):
+        result = db.search(
+            {"embeddings": {"profiles": [1, 0, 0]}, "indexes": ["profiles"], "limit": 2}
+        )
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
     for name, store in (("current", primary), ("retained", frozen)):
         ring = root / name
         ring.touch(mode=0o600)
@@ -750,24 +770,8 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
             directory_owner=name,
             directory_keyring=ring,
         ) as db:
-            db.add_index(
-                dict(
-                    name="profiles",
-                    kind="dense_vector",
-                    config_json=json.dumps(
-                        dict(field="embedding", dims=3, external=True)
-                    ),
-                )
-            )
-            db.batch(
-                [
-                    af.WriteIntent(
-                        key=name, value=b'{"_embeddings":{"profiles":[1,0,0]}}'
-                    )
-                ],
-                timestamp=1,
-            )
-            db.run_until_idle()
+            create_index(db, name)
+            assert winners(db) == [name]
         envelope = store / "directory.key"
         primaries[store] = dict(
             ref=name,
@@ -783,13 +787,55 @@ def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
 
     config = root / "profiles.json"
     config.write_text(json.dumps(profiles))
-    indexes = collector.ReplicaIndexes(binary, config)
-    copies = list(primaries.values())
-    generations = retention.directory_envelope_members(primary)[2]
-    with pytest.raises(ValueError, match="missing frozen vector primary"):
-        indexes.extend(copies, generations, {primary: primaries[primary]})
-    indexes.extend(copies, generations, primaries)
-    indexes.finish()
+
+    def inventory():
+        indexes = collector.ReplicaIndexes(binary, config)
+        parents = {path: item.copy() for path, item in primaries.items()}
+        rows = list(parents.values())
+        generations = retention.directory_envelope_members(primary)[2]
+        with pytest.raises(ValueError, match="missing frozen vector primary"):
+            indexes.extend(rows, generations, {primary: parents[primary]})
+        indexes.extend(rows, generations, parents)
+        indexes.finish()
+        verify_vector_inventory(parents, rows)
+        return rows
+
+    # Repopulate the live index under its original name. A document
+    # update alone can leave the previous checkpoint in place.
+    before = inventory()
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="current",
+        directory_keyring=root / "current",
+    )
+    with af.open(primary, **options) as db:
+        assert winners(db) == ["current"]
+        assert db.delete_index("profiles")
+        db.run_until_idle()
+        db.batch_json({"deletes": ["current"], "sync_level": "full_index"})
+        db.run_until_idle()
+        create_index(db, "new")
+
+    with af.open(primary, mode=af.OpenMode.READONLY, **options) as db:
+        assert winners(db) == ["new"]
+
+    copies = inventory()
+
+    def active_blocks(rows):
+        return {
+            item["artifact_id"]
+            for item in rows
+            if item.get("kind") == "exact_vector_block"
+            and item.get("control_ref") == "current/vector-blocks/CURRENT"
+        }
+
+    original = active_blocks(before)
+    assert original and active_blocks(copies) - original
+    with pytest.raises(ValueError, match="stale vector|unexpected vector member"):
+        verify_vector_inventory(primaries, before)
+    assert {r["ref"]: r for r in copies if r["owner"] == "retained"} == {
+        r["ref"]: r for r in before if r["owner"] == "retained"
+    }
     assert len({row["path"] for row in copies}) == len(copies)
     for kind in ("exact_vector_block", "hbc_posting_segment"):
         assert {row["owner"] for row in copies if row.get("kind") == kind} == set(
