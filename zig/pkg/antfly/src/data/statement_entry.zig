@@ -950,28 +950,30 @@ pub const ParticipantProbe = @import("kernel_owner_abi").StatementParticipantRes
 /// Build phase two from authenticated durable owner reads made before
 /// taking the proposal mutex. Votes are immutable while unresolved. The
 /// destination's original leader proof must still hold at append.
-pub const DecisionPlan = struct {
-    id: [16]u8,
-    timestamp: u64,
-    groups: [64]u64,
-    count: u32,
-    ordinal: u32,
-    votes: [64][16]u8 = undefined,
-    logical: ?[16]u8 = null,
+pub const DecisionPlan = union(enum) {
+    resolve: Resolution,
+    completion: struct { id: [16]u8, here: ParticipantProbe },
+    purge: Purge,
 
-    completion: ?ParticipantProbe = null,
-    purge: ?Purge = null,
-
-    // Only the private recovery path has an ordered roster when the
-    // follower missed BEGIN. Never infer it from a zero-valued local probe.
-    missing_abort: ?struct {
+    const Resolution = struct {
         id: [16]u8,
-        destination: u64,
-        coordinator: ParticipantProbe,
-    } = null,
+        timestamp: u64,
+        groups: [64]u64,
+        count: u32,
+        ordinal: u32,
+        logical: ?[16]u8 = null,
+
+        // Only a coordinator commit carries votes. A follower that missed
+        // BEGIN must retain the independent coordinator proof for append.
+        evidence: union(enum) {
+            none,
+            votes: [64][16]u8,
+            missing_abort: struct { id: [16]u8, destination: u64, coordinator: ParticipantProbe },
+        } = .none,
+    };
 
     fn completionPlan(id: [16]u8, here: ParticipantProbe) DecisionPlan {
-        return .{ .id = id, .timestamp = here.timestamp, .groups = here.groups, .count = here.count, .ordinal = here.ordinal, .completion = here };
+        return .{ .completion = .{ .id = id, .here = here } };
     }
 
     /// Recovery can seal the coordinator and retire a peer between the
@@ -1017,11 +1019,12 @@ pub const DecisionPlan = struct {
     }
 
     pub fn encodeCompletion(self: *const DecisionPlan, a: std.mem.Allocator, target: Target, observed: ParticipantProbe) ![]u8 {
-        const held = self.completion orelse return error.IncompleteDelivery;
+        if (self.* != .completion) return error.IncompleteDelivery;
+        const held = &self.completion.here;
         try observed.validate(target.fence.route.group_id);
-        if (!std.meta.eql(held, observed) or held.retired != 0 or
+        if (!std.meta.eql(held.*, observed) or held.retired != 0 or
             (held.phase != .committed and held.phase != .aborted)) return error.InvalidTimelineDecision;
-        return encodeCommand(a, target, .{ .id = self.id, .groups = held.groups[0..held.count], .operation = .{ .complete = .{
+        return encodeCommand(a, target, .{ .id = self.completion.id, .groups = held.groups[0..held.count], .operation = .{ .complete = .{
             .seal = held.ordinal == 0 and held.certified == 0,
             .timestamp = held.timestamp,
             .commit = if (held.phase == .committed) held.logical else null,
@@ -1054,25 +1057,25 @@ pub const DecisionPlan = struct {
     }
 
     fn missingAbortFromRead(id: [16]u8, version: u64, destination: u64, groups: []const u64, ordinal: usize, coordinator: ParticipantProbe) !DecisionPlan {
-        var plan = DecisionPlan{
+        var plan = DecisionPlan{ .resolve = .{
             .id = id,
             .timestamp = version,
             .groups = @splat(0),
             .count = @intCast(groups.len),
             .ordinal = @intCast(ordinal),
-            .missing_abort = .{ .id = id, .destination = destination, .coordinator = coordinator },
-        };
-        @memcpy(plan.groups[0..groups.len], groups);
-        try plan.verifyMissingAbort(destination);
+            .evidence = .{ .missing_abort = .{ .id = id, .destination = destination, .coordinator = coordinator } },
+        } };
+        @memcpy(plan.resolve.groups[0..groups.len], groups);
+        try verifyMissingAbort(&plan.resolve, destination);
         return plan;
     }
 
-    fn verifyMissingAbort(self: *const DecisionPlan, destination: u64) !void {
-        const proof = self.missing_abort orelse return error.InvalidTimelineDecision;
+    fn verifyMissingAbort(self: *const Resolution, destination: u64) !void {
+        const proof = &self.evidence.missing_abort;
         if (self.logical != null or !std.meta.eql(self.id, proof.id) or self.count > self.groups.len or
             self.ordinal == 0 or self.ordinal >= self.count or proof.destination != destination or
             self.groups[self.ordinal] != destination) return error.InvalidTimelineDecision;
-        const state = proof.coordinator;
+        const state = &proof.coordinator;
         try state.validate(self.groups[0]);
         if (state.phase != .aborted or state.ordinal != 0 or state.timestamp != self.timestamp or
             state.certified != 0 or state.retired != 0 or state.count != self.count or
@@ -1086,8 +1089,9 @@ pub const DecisionPlan = struct {
         if (count == 0 or count > 64 or index >= count or version == 0) return error.InvalidTimelineDecision;
         if (local_state.phase == .committed or local_state.phase == .aborted) return error.DecisionConflict;
         if (local_state.phase != .prepared and (commit or local_state.phase != .begun)) return error.IncompletePrepare;
-        var result = DecisionPlan{ .id = id, .timestamp = version, .groups = local_state.groups, .count = count, .ordinal = index };
+        var result = DecisionPlan{ .resolve = .{ .id = id, .timestamp = version, .groups = local_state.groups, .count = count, .ordinal = index } };
         if (index == 0 and !commit) return result;
+        if (index == 0) result.resolve.evidence = .{ .votes = undefined };
         var times: [64]Time = undefined;
         const required: usize = if (index == 0) count else 1;
         for (0..required) |i| {
@@ -1100,26 +1104,28 @@ pub const DecisionPlan = struct {
                 if (commit) {
                     const reservation = std.mem.readInt(u128, &local_state.logical, .big);
                     if (reservation == 0 or instant < reservation or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision;
-                    result.logical = sample.logical;
+                    result.resolve.logical = sample.logical;
                 } else if (instant != 0) return error.InvalidTimelineDecision;
                 return result;
             }
             if (sample.phase != .prepared or instant == 0 or instant == std.math.maxInt(u128)) return error.IncompletePrepare;
-            result.votes[i] = sample.logical;
+            result.resolve.evidence.votes[i] = sample.logical;
             times[i] = @fromBackingInt(instant);
         }
-        result.logical = encodeTime(try local.storage_statement_read_fence.timeline.decision(count, times[0..count]));
+        result.resolve.logical = encodeTime(try local.storage_statement_read_fence.timeline.decision(count, times[0..count]));
         return result;
     }
 
     pub fn encode(self: *const DecisionPlan, a: std.mem.Allocator, target: Target) ![]u8 {
-        if (self.completion != null or self.purge != null) return error.InvalidTimelineDecision;
-        if (self.ordinal >= self.count or self.count > 64 or self.groups[self.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
-        if (self.missing_abort != null) try self.verifyMissingAbort(target.fence.route.group_id);
-        return encodeCommand(a, target, .{ .id = self.id, .groups = self.groups[0..self.count], .operation = .{ .decision = .{
-            .timestamp = self.timestamp,
-            .commit = self.logical,
-            .votes = if (self.ordinal == 0 and self.logical != null) self.votes[0..self.count] else &.{},
+        if (self.* != .resolve) return error.InvalidTimelineDecision;
+        const decision = &self.resolve;
+        if (decision.ordinal >= decision.count or decision.count > 64 or decision.groups[decision.ordinal] != target.fence.route.group_id) return error.InvalidTimelineOwner;
+        if (decision.evidence == .missing_abort) try verifyMissingAbort(decision, target.fence.route.group_id);
+        if ((decision.ordinal == 0 and decision.logical != null) != (decision.evidence == .votes)) return error.InvalidTimelineVote;
+        return encodeCommand(a, target, .{ .id = decision.id, .groups = decision.groups[0..decision.count], .operation = .{ .decision = .{
+            .timestamp = decision.timestamp,
+            .commit = decision.logical,
+            .votes = if (decision.evidence == .votes) decision.evidence.votes[0..decision.count] else &.{},
         } } });
     }
 };
@@ -1154,6 +1160,11 @@ pub fn needsReplayConfirmation(a: std.mem.Allocator, table: []const u8, group: u
     return terminalReplay(a, table, group, rows, sample) catch true;
 }
 
+fn sameReplayRecord(expected: anytype, current: *const ParticipantProbe) bool {
+    return expected.timestamp == current.timestamp and expected.ordinal == current.ordinal and
+        expected.count == current.count and std.meta.eql(expected.groups, current.groups);
+}
+
 /// A background resolver can finish the same operation while a foreground
 /// request gathers votes. Never append those votes against a changed record.
 /// The observation only selects a fast path. A fresh owner read must prove
@@ -1169,18 +1180,23 @@ pub fn confirmReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows: 
         if (plan != null or !std.meta.eql(sample, current)) return error.ReadUnavailable;
         return false;
     }
-    if (plan) |expected| {
-        if (!std.meta.eql(id, expected.id) or expected.purge != null or
-            expected.timestamp != current.timestamp or expected.ordinal != current.ordinal or
-            expected.count != current.count or !std.meta.eql(expected.groups, current.groups))
-            return error.InvalidTimelineDecision;
-        if (expected.completion) |terminal| {
+    if (plan) |expected| switch (expected.*) {
+        .purge => return error.InvalidTimelineDecision,
+        .completion => |*completion| {
+            const terminal = &completion.here;
+            if (txn == .resolve or !std.meta.eql(id, completion.id) or !sameReplayRecord(terminal, &current))
+                return error.InvalidTimelineDecision;
             if (terminal.phase != current.phase or !std.meta.eql(terminal.logical, current.logical))
                 return error.DecisionConflict;
-        } else if (expected.logical) |logical| {
-            if (current.phase != .committed or !std.meta.eql(logical, current.logical)) return error.DecisionConflict;
-        } else if (current.phase != .aborted) return error.DecisionConflict;
-    }
+        },
+        .resolve => |*decision| {
+            if (txn != .resolve or !std.meta.eql(id, decision.id) or !sameReplayRecord(decision, &current))
+                return error.InvalidTimelineDecision;
+            if (decision.logical) |logical| {
+                if (current.phase != .committed or !std.meta.eql(logical, current.logical)) return error.DecisionConflict;
+            } else if (current.phase != .aborted) return error.DecisionConflict;
+        },
+    };
     return true;
 }
 
@@ -1353,14 +1369,16 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
                 ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
             const selected = plan orelse return error.TimelineDecisionRequired;
-            const purge = selected.purge orelse return error.TimelineDecisionRequired;
+            if (selected.* != .purge) return error.TimelineDecisionRequired;
+            const purge = &selected.purge;
             if (!std.meta.eql(cleanup.txn_id, purge.id) or purge.retry_cut != @min(cleanup.cutoff_timestamp, cleanup.retained_cutoff_timestamp)) return error.InvalidTimelineDecision;
             return purge.encode(a, target, observed);
         },
         .acknowledge, .acknowledge_many => {
             const selected = plan orelse return error.TimelineDecisionRequired;
             const id = if (transaction == .acknowledge) transaction.acknowledge.txn_id else transaction.acknowledge_many.txn_id;
-            if (!std.meta.eql(id, selected.id) or try terminalReplay(a, target.table, target.fence.route.group_id, rows, observed)) return error.InvalidTimelineDecision;
+            if (selected.* != .completion or !std.meta.eql(id, selected.completion.id) or try terminalReplay(a, target.table, target.fence.route.group_id, rows, observed))
+                return error.InvalidTimelineDecision;
             return selected.encodeCompletion(a, target, observed);
         },
         .resolve => |resolution| {
@@ -1368,24 +1386,26 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             try visibility.MetadataReceipt.requireEnvelope(&ordinary);
             if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
                 ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
-            const selected = plan orelse return error.TimelineDecisionRequired;
+            const collected = plan orelse return error.TimelineDecisionRequired;
+            if (collected.* != .resolve) return error.InvalidTimelineDecision;
+            const selected = &collected.resolve;
             if (!std.meta.eql(resolution.txn_id, selected.id) or resolution.status == .pending or
                 (resolution.status == .committed) != (selected.logical != null) or resolution.commit_version != selected.timestamp)
                 return error.InvalidTimelineDecision;
             try observed.validate(target.fence.route.group_id);
             if (resolution.statement_abort_group != 0 and
                 (resolution.status != .aborted or selected.count == 0 or selected.groups[0] != resolution.statement_abort_group)) return error.InvalidTimelineDecision;
-            if (selected.missing_abort != null) {
+            if (selected.evidence == .missing_abort) {
                 if (observed.phase != .absent or resolution.status != .aborted) return error.InvalidTimelineDecision;
-                return selected.encode(a, target);
+                return collected.encode(a, target);
             }
             if (selected.count != observed.count or selected.ordinal != observed.ordinal or selected.count > 64 or
                 !std.mem.eql(u64, selected.groups[0..selected.count], observed.groups[0..observed.count])) return error.InvalidTimelineDecision;
             if (selected.logical) |instant| {
                 if (observed.phase != .prepared or std.mem.order(u8, &instant, &observed.logical) == .lt or
-                    (selected.ordinal == 0 and !std.meta.eql(selected.votes[0], observed.logical))) return error.InvalidTimelineVote;
+                    (selected.ordinal == 0 and (selected.evidence != .votes or !std.meta.eql(selected.evidence.votes[0], observed.logical)))) return error.InvalidTimelineVote;
             } else if (observed.phase != .begun and observed.phase != .prepared) return error.InvalidTimelineDecision;
-            return selected.encode(a, target);
+            return collected.encode(a, target);
         },
         .begin => |begin| {
             try requireLiteralControl(begin);

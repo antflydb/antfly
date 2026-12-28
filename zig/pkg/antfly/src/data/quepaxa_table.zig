@@ -2888,7 +2888,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         return error.UnsupportedTableCommand;
                     try commands.validateBackup(rows, &read.fence);
                 } else if (rows.transaction != null) {
-                    try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.purge != null else false);
+                    try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.* == .purge else false);
                 } else try requireRows(rows);
                 if (try runtime.DataServer.requiredSharedBatchProtocolVersion(alloc, rows) > active) return error.UnsupportedRaftBatchProtocolVersion;
             }

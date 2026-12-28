@@ -14887,8 +14887,7 @@ pub const DataServer = struct {
                 const now = limits.clock.nowRealtimeNs();
                 if (cutoff == 0 or cutoff > now -| @max(limits.retained_terminal_ns, limits.cutoff_ns))
                     return error.InvalidTimelineDecision;
-                const purge = try @import("statement_entry.zig").Purge.collect(id, group_id, held, cutoff, &peers);
-                sample.decision = .{ .id = id, .timestamp = held.timestamp, .groups = held.groups, .count = held.count, .ordinal = held.ordinal, .purge = purge };
+                sample.decision = .{ .purge = try ordered.Purge.collect(id, group_id, held, cutoff, &peers) };
             } else if (txn == .acknowledge or txn == .acknowledge_many) {
                 sample.decision = try ordered.DecisionPlan.completionOrReplay(alloc, table_name, group_id, req, held, &decisions, &peers) orelse return peers.replay(route, req);
             }
@@ -34393,8 +34392,11 @@ pub const DataServer = struct {
                 if (self.data_raft_apply == null or self.data_raft_apply.?.statement_server != self)
                     self.statement_closes.changed(table);
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
-                if (input.decision) |*decision| confirmDecisionReceipt(decision_receipt, candidate, req, decision);
-                const logical = if (input.decision) |*decision| decision.logical else null;
+                const logical = if (input.decision) |*plan| resolved: {
+                    if (plan.* != .resolve) break :resolved null;
+                    confirmDecisionReceipt(decision_receipt, candidate, req, &plan.resolve);
+                    break :resolved plan.resolve.logical;
+                } else null;
                 if (logical) |commit| self.statement_closes.committed(table, fence.table_id, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
             }
             break .{ .root = input.probe.binding.root };
@@ -39399,8 +39401,8 @@ pub const DataServer = struct {
                     };
                     if (route.local_write) |observed| observed.result = result;
                     _ = try result.requireSuccess();
-                    if (stamped) |*write| if (write.decision) |*decision| {
-                        confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, decision);
+                    if (stamped) |*write| if (write.decision) |*plan| {
+                        if (plan.* == .resolve) confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, &plan.resolve);
                     };
                     self.reachDataRequestLifecycle(.{
                         .phase = .apply_confirmed,
@@ -80682,7 +80684,7 @@ fn consumerTests() type {
                     // before any second storage observation.
                     try std.testing.expectError(error.TopologyChanged, reader.observe(try peers.routeFor(group), id));
                 } else {
-                    const accepted = try plan;
+                    const accepted = (try plan).resolve;
                     try std.testing.expectEqual(group, accepted.groups[1]);
                     const logical = accepted.logical orelse return error.TestUnexpectedResult;
                     try std.testing.expectEqual(@as(u128, 37), std.mem.readInt(u128, &logical, .big));

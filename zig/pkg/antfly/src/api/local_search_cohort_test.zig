@@ -877,9 +877,12 @@ test "retained read client search cohort intersects native primary pins after co
         }
     };
     const replies = [_]ordered.ParticipantProbe{ try live.read(ids[0], id), try live.read(ids[1], id) };
+    // StatementWrite embeds the plan. Budget for one roster, one vote set
+    // and scalar fields without reserving space for inactive recovery proofs.
+    try std.testing.expect(@sizeOf(ordered.DecisionPlan) <= @sizeOf([64]u64) + @sizeOf([64][16]u8) + 128);
     const commit_plan = try ordered.DecisionPlan.collect(id, true, 200, replies[0], live);
-    for (votes, 0..) |vote, i| try std.testing.expectEqual(@backingInt(vote.at), std.mem.readInt(u128, &commit_plan.votes[i], .big));
-    try std.testing.expectEqual(@backingInt(votes[1].at), std.mem.readInt(u128, &commit_plan.logical.?, .big));
+    for (votes, 0..) |vote, i| try std.testing.expectEqual(@backingInt(vote.at), std.mem.readInt(u128, &commit_plan.resolve.evidence.votes[i], .big));
+    try std.testing.expectEqual(@backingInt(votes[1].at), std.mem.readInt(u128, &commit_plan.resolve.logical.?, .big));
     const resolve_request = db_mod.types.BatchRequest{ .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 200 } } };
     var commit_proof = proof12;
     commit_proof.applied_index = 13;
@@ -893,6 +896,11 @@ test "retained read client search cohort intersects native primary pins after co
     var changed = replies[0];
     std.mem.writeInt(u128, &changed.logical, @backingInt(T.tick(28)), .big);
     try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, target, commit_proof, commit_probe, commit_ready, 13, clock12, resolve_request, changed, &commit_plan));
+    {
+        var unverified = commit_plan;
+        unverified.resolve.evidence = .none;
+        try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, target, commit_proof, commit_probe, commit_ready, 13, clock12, resolve_request, replies[0], &unverified));
+    }
     const leader_bytes = try ordered.proposeMutation(a, target, commit_proof, commit_probe, commit_ready, 13, clock12, resolve_request, replies[0], &commit_plan);
     defer a.free(leader_bytes);
     // A valid reply from the requested group cannot reorder the roster.
@@ -1112,6 +1120,11 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expect(try ordered.terminalReplay(a, target.table, ids[0], seal_retry, coordinator_sample));
         var confirmation = Confirmation{ .latest = .{ .expected = terminal.id, .sample = coordinator_sample } };
         try std.testing.expect(try ordered.confirmReplay(a, target.table, ids[0], seal_retry, coordinator_sample, &sealing, &confirmation));
+        // The same outcome and roster cannot substitute for the requested operation.
+        const resolution = if (terminal.logical != null) &commit_plan else &abort_plan;
+        try std.testing.expectError(error.InvalidTimelineDecision, ordered.confirmReplay(a, target.table, ids[0], seal_retry, coordinator_sample, resolution, &confirmation));
+        if (terminal.logical != null)
+            try std.testing.expectError(error.InvalidTimelineDecision, ordered.confirmReplay(a, target.table, ids[0], resolve_request, coordinator_sample, &sealing, &confirmation));
         confirmation.latest.sample = pending_seal;
         try std.testing.expectError(error.ReadUnavailable, ordered.confirmReplay(a, target.table, ids[0], seal_retry, coordinator_sample, &sealing, &confirmation));
         const retire_retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = terminal.id, .participants = &roster } } };
@@ -1236,6 +1249,18 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectError(error.InvalidTimelineDecision, collect_missing(missed, cancel_version, ids[1], &ids, .{}, untrusted));
     const missed_plan = try collect_missing(missed, cancel_version, ids[1], &ids, absent, live);
     try std.testing.expectError(error.InvalidTimelineOwner, missed_plan.encode(a, target));
+    for (0..5) |i| {
+        var altered = missed_plan;
+        const evidence = &altered.resolve.evidence.missing_abort;
+        switch (i) {
+            0 => evidence.id[0] ^= 1,
+            1 => evidence.destination += 1,
+            2 => evidence.coordinator.timestamp += 1,
+            3 => evidence.coordinator.groups[1] += 1,
+            else => evidence.coordinator.certified = 1,
+        }
+        try std.testing.expectError(error.InvalidTimelineDecision, altered.encode(a, idle_target));
+    }
     var missed_proof = idle_proof;
     missed_proof.term = 10;
     missed_proof.applied_index = 121;
@@ -1289,9 +1314,14 @@ test "retained read client search cohort intersects native primary pins after co
         for ([_]usize{ 1, 0 }) |n| {
             const here = if (n == 1) recipient else authority;
             const destination = if (n == 1) idle_target else target;
-            const sweep = try ordered.Purge.collect(retiring, ids[n], here, 1000, live);
-            try std.testing.expectError(error.InvalidTimelineDecision, sweep.encode(a, destination, .{}));
-            const encoded = try sweep.encode(a, destination, here);
+            const sweep = ordered.DecisionPlan{ .purge = try ordered.Purge.collect(retiring, ids[n], here, 1000, live) };
+            try std.testing.expectError(error.InvalidTimelineDecision, sweep.encode(a, destination));
+            try std.testing.expectError(error.IncompleteDelivery, sweep.encodeCompletion(a, destination, here));
+            const retry = db_mod.types.BatchRequest{ .transaction = .{ .acknowledge_many = .{ .txn_id = retiring, .participants = &roster } } };
+            var confirmation = Confirmation{ .latest = .{ .expected = retiring, .sample = here } };
+            try std.testing.expectError(error.InvalidTimelineDecision, ordered.confirmReplay(a, destination.table, ids[n], retry, here, &sweep, &confirmation));
+            try std.testing.expectError(error.InvalidTimelineDecision, sweep.purge.encode(a, destination, .{}));
+            const encoded = try sweep.purge.encode(a, destination, here);
             defer a.free(encoded);
             const base: u64 = if (n == 1) 125 else 25;
             for (0..2) |_| try ordered.apply(a, live.stores[n], destination, .{ .term = 11, .index = base + offset }, encoded, false);
