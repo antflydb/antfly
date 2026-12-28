@@ -105,6 +105,13 @@ class ComparisonTests(unittest.TestCase):
         self.launches = []
         self.changed = False
         self.report = None
+        self.heads = {
+            compare.ROOT: "candidate",
+            self.root / "base": "base",
+            self.root / "release": "release",
+        }
+        self.dirty = None
+        self.ancestors = {"base", "release"}
 
     def test_build_cleanup_keeps_each_local_cache_in_its_source_worktree(self):
         # Simulate the wrapper. Never start a compiler from the harness tests.
@@ -142,12 +149,22 @@ class ComparisonTests(unittest.TestCase):
 
     def git(self, path, *args):
         if args[0] == "status":
-            return " M dirty" if self.changed and self.builds else ""
+            dirty = path == self.dirty or (self.changed and self.builds)
+            return " M dirty" if dirty else ""
         if args[0] == "diff":
             return ""
-        if args == ("rev-parse", "HEAD") and path == compare.ROOT:
-            return "candidate"
-        return "base"
+        if args == ("rev-parse", "HEAD"):
+            return self.heads[path]
+        self.assertEqual(path, compare.ROOT)
+        if args[0] == "merge-base":
+            self.assertEqual(args[2], self.heads[compare.ROOT])
+            return args[1] if args[1] in self.ancestors else "fork"
+        self.assertEqual(args[:2], ("rev-parse", "--verify"))
+        return {
+            "0e5d52801b^{commit}": "0e5d52801b" + "0" * 30,
+            "refs/remotes/origin/main^{commit}": "base",
+            "refs/remotes/origin/v0.3.x^{commit}": "release",
+        }[args[2]]
 
     def build(self, source, dest, cmd, env):
         self.builds.append(dest.name)
@@ -197,6 +214,82 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(compare.main(), expected)
             self.message = message.getvalue()
         return json.loads((output / "manifest.json").read_text())
+
+    def test_historical_control_only_for_diagnostics(self):
+        revision = "0e5d52801b" + "0" * 30
+        self.heads[self.root / "base"] = revision
+        self.ancestors.add(revision)
+        result = self.invoke("historical", "--base-ref", revision[:10])
+        self.assertEqual(result["base_commit"], revision)
+        self.assertEqual(self.builds, ["upstream", "off", "fresh"])
+        with self.assertRaises(SystemExit):
+            self.invoke("release", "--size", "release", "--base-ref", revision[:10])
+
+    def test_release_baseline_uses_only_v03_and_candidate_arms(self):
+        self.heads[self.root / "base"] = "release"
+        self.ancestors.remove("base")
+        self.report = release_report
+        args = ("--size", "release", "--base-ref", "origin/v0.3.x")
+        prior = self.root / "backport"
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            result = self.invoke("backport", *args, expected=0)
+            reused = self.invoke("repeat", *args, "--reuse", str(prior), expected=0)
+        self.assertEqual(reused["binaries"], result["binaries"])
+        self.assertEqual(result["base_ref"], "origin/v0.3.x")
+        self.assertEqual(result["base_arm"], "v03")
+        self.assertEqual(result["base_commit"], "release")
+        self.assertEqual(result["release_line"], "release")
+        self.assertIsNone(result["upstream"])
+        self.assertTrue(result["enforce_targets"])
+        self.assertTrue(result["build_verified"])
+        self.assertEqual(self.builds, ["v03", "off", "fresh"])
+        self.assertEqual(
+            [run["arm"] for run in result["runs"]], self.builds + self.builds[::-1]
+        )
+        self.assertNotIn("upstream", result["comparison_coverage"])
+        self.assertFalse(result["missing_comparisons"])
+        # Reusing a mislabeled build must fail even with the same commit and arms.
+        result["base_ref"] = "origin/main"
+        (prior / "manifest.json").write_text(json.dumps(result))
+        with self.assertRaises(SystemExit):
+            self.invoke("wrong-profile", *args, "--reuse", str(prior))
+        self.assertEqual(len(self.launches), 12)
+
+    def test_main_upgrade_keeps_v03_as_an_additional_control(self):
+        self.ancestors.remove("release")
+        result = self.invoke("upgrade", "--release-line", str(self.root / "release"))
+        self.assertEqual(result["base_ref"], "origin/main")
+        self.assertEqual(result["base_arm"], "upstream")
+        self.assertEqual(result["base_commit"], "base")
+        self.assertEqual(result["upstream"], "base")
+        self.assertEqual(result["release_line"], "release")
+        self.assertEqual(self.builds, ["v03", "upstream", "off", "fresh"])
+
+    def test_rejects_untrusted_duplicate_dirty_or_unrelated_controls(self):
+        def reject(*args):
+            with self.assertRaises(SystemExit) as error:
+                self.invoke("rejected", "--size", "release", *args)
+            self.assertEqual(error.exception.code, 2)
+            self.assertFalse((self.root / "rejected").exists())
+
+        for ref in ("HEAD", "base", "origin/v0.3.x~1", "origin/other"):
+            with self.subTest(ref=ref):
+                reject("--base-ref", ref)
+        release = ("--base-ref", "origin/v0.3.x")
+        reject(*release)  # Main checkout supplied for a release baseline.
+        self.heads[self.root / "base"] = "release"
+        reject()  # A release checkout does not change the default.
+        reject(*release, "--release-line", str(self.root / "release"))
+        for dirty in (self.root / "base", compare.ROOT):
+            self.dirty = dirty
+            reject(*release)
+        self.dirty = None
+        self.ancestors.remove("release")
+        reject(*release)
+        self.ancestors.add("release")
+        self.heads[compare.ROOT] = "release"
+        reject(*release)
+        self.assertFalse(self.builds)
 
     def test_timeout_retains_progress_without_qualifying_even_a_finished_report(self):
         self.report = lambda arm: release_report(arm)
@@ -309,6 +402,9 @@ class ComparisonTests(unittest.TestCase):
             candidate="other",
             built_candidate="old",
             build_verified=False,
+            base_ref="origin/v0.3.x",
+            base_arm="v03",
+            base_commit="old",
             upstream="old",
             release_line="other",
             host_id="other",

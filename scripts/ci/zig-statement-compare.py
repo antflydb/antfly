@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ARMS = ("upstream", "off", "fresh")
+BASE_ARMS = {"origin/main": "upstream", "origin/v0.3.x": "v03"}
+BASELINE_FIELDS = ("base_ref", "base_arm", "base_commit", "upstream")
 # Rows, ranges, replacement rounds. Change the data volume independently
 # of run length for the isolated and single-client controls.
 SIZES = {
@@ -41,6 +44,11 @@ SIZES = {
 
 def git(path, *args):
     return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+
+def remote_commit(ref):
+    # A local tag or branch called origin/main must never select the control.
+    return git(ROOT, "rev-parse", "--verify", f"refs/remotes/{ref}^{{commit}}")
 
 
 def host_sample():
@@ -138,7 +146,7 @@ def exact_build(prior, manifest, arms):
                 "cpu",
                 "zig",
                 "optimize",
-                "upstream",
+                *BASELINE_FIELDS,
                 "release_line",
                 "candidate",
             )
@@ -604,7 +612,7 @@ def missing_comparisons(coverage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="clean checkout of origin/main")
+    parser.add_argument("baseline", type=Path, help="clean checkout of --base-ref")
     parser.add_argument(
         "output", type=Path, help="new directory for binaries and reports"
     )
@@ -628,14 +636,18 @@ def main():
     parser.add_argument(
         "--release-line",
         type=Path,
-        help="additional clean origin/v0.3.x checkout for upgrade comparisons",
+        help="additional clean origin/v0.3.x checkout for comparisons against main",
     )
     parser.add_argument(
         "--optimized",
         action="store_true",
         help="use release fast builds for diagnostics (automatic for release size)",
     )
-    parser.add_argument("--base-ref", default="origin/main")
+    parser.add_argument(
+        "--base-ref",
+        default="origin/main",
+        help="origin/main (default), origin/v0.3.x, or a commit ID for diagnostics",
+    )
     parser.add_argument(
         "--reuse", type=Path, help="reuse verified binaries, always rerun measurements"
     )
@@ -668,6 +680,14 @@ def main():
         help="run the isolated reader streams sequentially to measure uncontended latency",
     )
     args = parser.parse_args()
+    historic = args.base_ref not in BASE_ARMS
+    if historic and (
+        args.size == "release" or not re.fullmatch("[0-9a-f]{8,40}", args.base_ref)
+    ):
+        parser.error("Use origin/main or origin/v0.3.x for release controls")
+    base_arm = BASE_ARMS.get(args.base_ref, "upstream")
+    if args.release_line and base_arm == "v03":
+        parser.error("--release-line duplicates the origin/v0.3.x baseline")
     if args.serial and not args.isolated:
         parser.error("--serial requires --isolated")
     if args.isolated and (args.size == "release" or args.reader_period_ms):
@@ -687,39 +707,46 @@ def main():
     )
     check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
-    base = git(ROOT, "rev-parse", args.base_ref)
+    if historic:
+        base = git(ROOT, "rev-parse", "--verify", f"{args.base_ref}^{{commit}}")
+        if not base.startswith(args.base_ref):
+            parser.error("The diagnostic baseline must name its commit by ID")
+    else:
+        base = remote_commit(args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
-    if args.size == "release" and base != git(ROOT, "rev-parse", "origin/main"):
-        parser.error("Release controls must match upstream main")
     if baseline == ROOT or candidate == base:
-        parser.error("Use separate upstream and candidate revisions")
+        parser.error("Use separate baseline and candidate revisions")
     if git(baseline, "rev-parse", "HEAD") != base or git(
         baseline, "status", "--porcelain"
     ):
-        parser.error("Baseline must be clean and match the specified reference")
+        parser.error(f"Baseline must be clean and match {args.base_ref}")
     if (
         git(ROOT, "status", "--porcelain")
         or git(ROOT, "merge-base", base, candidate) != base
     ):
         parser.error("Use a clean candidate containing the baseline commit")
-    controls = {"upstream": (baseline, base)}
+    controls = {}
     if args.release_line:
         release = args.release_line.resolve()
-        revision = git(ROOT, "rev-parse", "origin/v0.3.x")
+        revision = remote_commit("origin/v0.3.x")
         if git(release, "rev-parse", "HEAD") != revision or git(
             release, "status", "--porcelain"
         ):
             parser.error("Release-line control must be clean and match origin/v0.3.x")
         controls["v03"] = (release, revision)
-    arms = (("v03",) if args.release_line else ()) + ARMS
+    controls[base_arm] = (baseline, base)
+    arms = (*controls, *ARMS[1:])
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
     optimized = args.optimized or args.size == "release"
     node = platform.node()
     manifest = dict(
         optimize="fast" if optimized else "debug",
-        upstream=base,
-        release_line=controls["v03"][1] if args.release_line else None,
+        base_ref=args.base_ref,
+        base_arm=base_arm,
+        base_commit=base,
+        upstream=base if base_arm == "upstream" else None,
+        release_line=controls["v03"][1] if "v03" in controls else None,
         candidate=candidate,
         size=args.size,
         layout=args.layout,
@@ -784,7 +811,8 @@ def main():
                 "Release reuse requires a verified build of these exact arms on this host"
             )
         if any(
-            prior[key] != manifest[key] for key in ("host", "cpu", "zig", "upstream")
+            prior.get(key) != manifest[key]
+            for key in ("host", "cpu", "zig", *BASELINE_FIELDS)
         ):
             parser.error("Comparison platform or baseline changed")
         if prior.get("optimize", "debug") != manifest["optimize"]:
