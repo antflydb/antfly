@@ -359,6 +359,10 @@ for required in \
     "retained read owner cancellation and expiry during capture or fork release unfinished resources" \
     "statement recovery starts only on a marked eligible CREATE" \
     "statement recovery follows the durable queue without catalog discovery" \
+    "statement recovery rehydrates repeated split attempts without an empty projection round" \
+    "metadata split admission rejects a duplicate after rollback is latched" \
+    "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \
+    "transition service invalidates completed observations only on resubmit" \
     "statement recovery cursor carries only the physical queue key across the projection wire" \
     "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
     "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \

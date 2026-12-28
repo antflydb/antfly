@@ -5120,7 +5120,6 @@ const RequestedSplit = struct {
         const records = try store.listSplitTransitions(a, group);
         const row = findSplitById(records, requested.transition_id) orelse return error.MissingSplitTransition;
         if (row.table_contract.table_id != requested.table_id or row.attempt_epoch != requested.attempt_epoch or
-            row.phase == .rolling_back or row.phase == .rolled_back or row.rollback_reason != null or
             !splitRequestMatches(row, requested.transition_id, requested.source_group_id, requested.destination_group_id, requested.split_key))
             return error.ConflictingSplitTransition;
         return true;
@@ -5134,7 +5133,12 @@ fn splitRequestMatches(
     destination_group_id: u64,
     split_key: []const u8,
 ) bool {
-    return record.transition_id == transition_id and
+    // A latched abort cannot satisfy a duplicate request, even while the
+    // controller still reports a forward phase. Apply the same rule when
+    // confirming the receipt and when observing an existing transition.
+    return record.phase != .rolling_back and record.phase != .rolled_back and
+        record.rollback_reason == null and
+        record.transition_id == transition_id and
         record.source_group_id == source_group_id and
         record.destination_group_id == destination_group_id and
         record.split_key != null and
@@ -8784,6 +8788,39 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
     );
     try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+}
+
+test "metadata split admission rejects a duplicate after rollback is latched" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .name = "docs", .table_id = 10 }};
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{.{ .group_id = 101 }};
+    var transitions = [_]metadata_transition_state.SplitTransitionRecord{.{
+        .transition_id = 77,
+        .attempt_epoch = 9,
+        .source_group_id = 101,
+        .destination_group_id = 102,
+        .split_key = "m",
+        .phase = .bootstrap_peer,
+        .table_contract = .{ .table_id = 10, .table_name = "docs" },
+    }};
+    const snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &.{},
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &transitions,
+        .merge_transitions = &.{},
+        .merged_group_statuses = &statuses,
+    };
+    const request = SplitRequest{ .transition_id = 77, .source_group_id = 101, .destination_group_id = 102, .split_key = "m" };
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) == null);
+    transitions[0].rollback_reason = "copy superseded";
+    try std.testing.expectError(error.SplitInProgress, prepareSplitIntent(&snapshot, "docs", request));
+    transitions[0].rollback_reason = null;
+    transitions[0].phase = .rolling_back;
+    try std.testing.expectError(error.SplitInProgress, prepareSplitIntent(&snapshot, "docs", request));
+    transitions[0].phase = .rolled_back;
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) != null);
 }
 
 test "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" {

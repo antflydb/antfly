@@ -44,9 +44,31 @@ const CachedMergeObservation = struct {
     observation: metadata.MergeObservation,
 };
 
+// A retry of the same split key can reuse the transition ID. Epochs
+// order attempts on a single source within one table incarnation.
+const SplitAttempt = struct {
+    table: u64,
+    source: u64,
+    destination: u64,
+    epoch: u64,
+
+    fn from(record: metadata.SplitTransitionRecord) SplitAttempt {
+        return .{
+            .table = record.table_contract.table_id,
+            .source = record.source_group_id,
+            .destination = record.destination_group_id,
+            .epoch = record.attempt_epoch,
+        };
+    }
+
+    fn newerThan(self: SplitAttempt, other: SplitAttempt) bool {
+        return self.table == other.table and self.source == other.source and self.epoch > other.epoch;
+    }
+};
+
 const CompletedSplitObservation = struct {
     transition_id: u64,
-    attempt_epoch: u64,
+    attempt: SplitAttempt,
     observation: metadata.SplitObservation,
 };
 
@@ -198,23 +220,31 @@ pub const TransitionService = struct {
         self.* = undefined;
     }
 
+    /// A control poll may skip the empty interval between two attempts.
+    /// Preserve the executor's local phase on a repeated projection. Only
+    /// explicit updates carry phase changes for an already queued attempt.
+    pub fn hydrateSplit(self: *TransitionService, record: metadata.SplitTransitionRecord) !void {
+        return self.updateSplit(record, .projection);
+    }
+
     pub fn submitSplit(self: *TransitionService, record: metadata.SplitTransitionRecord) !void {
-        if (findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id)) |index| {
-            if (self.completed_split_observations.items[index].attempt_epoch == record.attempt_epoch) {
-                // A completed attempt is idempotent. Delayed controller
-                // records must not resurrect work the local executor already
-                // drove to a terminal shard state.
-                return;
-            }
-            _ = self.removeCompletedSplit(record.transition_id);
+        return self.updateSplit(record, .delivery);
+    }
+
+    fn updateSplit(self: *TransitionService, record: metadata.SplitTransitionRecord, origin: enum { projection, delivery }) !void {
+        const attempt = SplitAttempt.from(record);
+        const completed = findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id);
+        if (completed) |index| {
+            const prior = self.completed_split_observations.items[index].attempt;
+            if (prior.newerThan(attempt) or std.meta.eql(prior, attempt)) return;
         }
         if (findSplitIndex(self.pending_split.items, record.transition_id)) |index| {
             const previous = self.pending_split.items[index];
+            const prior = SplitAttempt.from(previous);
+            if (prior.newerThan(attempt)) return;
+            const observation_context_changed = !std.meta.eql(prior, attempt);
+            if (origin == .projection and !observation_context_changed) return;
             var effective_record = record;
-            const observation_context_changed =
-                previous.attempt_epoch != record.attempt_epoch or
-                previous.source_group_id != record.source_group_id or
-                previous.destination_group_id != record.destination_group_id;
             const rollback_requested =
                 previous.rollback_reason == null and record.rollback_reason != null;
             if (!observation_context_changed) {
@@ -261,6 +291,8 @@ pub const TransitionService = struct {
             errdefer deinitSplitRecord(self.alloc, &owned);
             try self.pending_split.append(self.alloc, owned);
         }
+        // Allocation failure must not forget a terminal attempt.
+        if (completed != null) _ = self.removeCompletedSplit(record.transition_id);
         self.metrics.queued_split_transitions = self.pending_split.items.len;
     }
 
@@ -620,11 +652,7 @@ pub const TransitionService = struct {
                     updated,
                 );
                 if (record.phase == .finalized or record.phase == .rolled_back) {
-                    try self.rememberCompletedSplitObservation(
-                        record.transition_id,
-                        record.attempt_epoch,
-                        updated,
-                    );
+                    try self.rememberCompletedSplitObservation(record.*, updated);
                 }
             }
             result.stepped_split += 1;
@@ -898,11 +926,7 @@ pub const TransitionService = struct {
             const cached = self.cached_split_observations.get(record.transition_id) orelse continue;
             if (cached.attempt_epoch != record.attempt_epoch) continue;
             if (!splitObservationMatchesTerminalRecord(record, cached.observation)) continue;
-            try self.rememberCompletedSplitObservation(
-                record.transition_id,
-                record.attempt_epoch,
-                cached.observation,
-            );
+            try self.rememberCompletedSplitObservation(record, cached.observation);
         }
 
         for (self.pending_merge.items) |record| {
@@ -925,7 +949,7 @@ pub const TransitionService = struct {
                 record.transition_id,
             )) |index| blk: {
                 const observation = self.completed_split_observations.items[index];
-                break :blk observation.attempt_epoch == record.attempt_epoch and
+                break :blk std.meta.eql(observation.attempt, SplitAttempt.from(record)) and
                     splitObservationMatchesTerminalRecord(record, observation.observation);
             } else false;
             if (completed) {
@@ -976,30 +1000,25 @@ pub const TransitionService = struct {
 
     fn rememberCompletedSplitObservation(
         self: *TransitionService,
-        transition_id: u64,
-        attempt_epoch: u64,
+        record: metadata.SplitTransitionRecord,
         observation: metadata.SplitObservation,
     ) !void {
-        if (findCompletedSplitIndex(self.completed_split_observations.items, transition_id)) |index| {
-            self.completed_split_observations.items[index].attempt_epoch = attempt_epoch;
-            self.completed_split_observations.items[index].observation = observation;
+        const entry = CompletedSplitObservation{
+            .transition_id = record.transition_id,
+            .attempt = SplitAttempt.from(record),
+            .observation = observation,
+        };
+        if (findCompletedSplitIndex(self.completed_split_observations.items, record.transition_id)) |index| {
+            self.completed_split_observations.items[index] = entry;
             return;
         }
         if (self.completed_split_observations.items.len == max_completed_transition_observations) {
-            self.completed_split_observations.items[self.completed_split_evict_index] = .{
-                .transition_id = transition_id,
-                .attempt_epoch = attempt_epoch,
-                .observation = observation,
-            };
+            self.completed_split_observations.items[self.completed_split_evict_index] = entry;
             self.completed_split_evict_index =
                 (self.completed_split_evict_index + 1) % max_completed_transition_observations;
             return;
         }
-        try self.completed_split_observations.append(self.alloc, .{
-            .transition_id = transition_id,
-            .attempt_epoch = attempt_epoch,
-            .observation = observation,
-        });
+        try self.completed_split_observations.append(self.alloc, entry);
     }
 
     fn rememberCachedSplitObservation(
@@ -2158,7 +2177,7 @@ test "transition service compaction preserves live records after terminal record
         .phase = .replay_deltas,
         .split_key = "doc:t",
     });
-    try svc.rememberCompletedSplitObservation(2, 1, .{ .status = .{
+    try svc.rememberCompletedSplitObservation(svc.pending_split.items[1], .{ .status = .{
         .phase = .finalized,
         .source_split_phase = .none,
         .bootstrapped = true,
@@ -2225,7 +2244,8 @@ test "transition service invalidates completed observations only on resubmit" {
     var svc = try TransitionService.init(std.testing.allocator, .{});
     defer svc.deinit();
 
-    try svc.rememberCompletedSplitObservation(17, 1, .{
+    const prior: metadata.SplitTransitionRecord = .{ .transition_id = 17, .attempt_epoch = 1, .source_group_id = 71, .destination_group_id = 72 };
+    try svc.rememberCompletedSplitObservation(prior, .{
         .status = .{
             .phase = .rolled_back,
             .source_split_phase = null,
@@ -2238,13 +2258,14 @@ test "transition service invalidates completed observations only on resubmit" {
             .dest_delta_sequence = 0,
         },
     });
+    try svc.hydrateSplit(prior);
     try std.testing.expect(svc.hasCompletedSplit(17));
-    try svc.submitSplit(.{
-        .transition_id = 17,
-        .attempt_epoch = 2,
-        .source_group_id = 71,
-        .destination_group_id = 72,
-    });
+    try std.testing.expectEqual(0, svc.pending_split.items.len);
+    var retry = prior;
+    retry.attempt_epoch += 1;
+    try svc.hydrateSplit(retry);
+    try svc.hydrateSplit(prior);
+    try std.testing.expectEqual(2, svc.splitRecord(17).?.attempt_epoch);
     try std.testing.expect(!svc.hasCompletedSplit(17));
     try std.testing.expectEqual(@as(usize, 1), svc.pending_split.items.len);
     try std.testing.expect(svc.removeSplit(17));

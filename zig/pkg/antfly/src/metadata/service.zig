@@ -10285,13 +10285,7 @@ pub const MetadataService = struct {
             }
             split_index += 1;
         }
-        for (split_records) |record| {
-            if (findQueuedSplit(transition_svc.pending_split.items, record.transition_id) == null and
-                !transition_svc.hasCompletedSplit(record.transition_id))
-            {
-                try transition_svc.submitSplit(record);
-            }
-        }
+        for (split_records) |record| try transition_svc.hydrateSplit(record);
 
         var merge_index: usize = 0;
         while (merge_index < transition_svc.pending_merge.items.len) {
@@ -17136,13 +17130,7 @@ pub const MetadataHttpService = struct {
             }
             split_index += 1;
         }
-        for (split_records) |record| {
-            if (findQueuedSplit(transition_svc.pending_split.items, record.transition_id) == null and
-                !transition_svc.hasCompletedSplit(record.transition_id))
-            {
-                try transition_svc.submitSplit(record);
-            }
-        }
+        for (split_records) |record| try transition_svc.hydrateSplit(record);
 
         var merge_index: usize = 0;
         while (merge_index < transition_svc.pending_merge.items.len) {
@@ -22146,13 +22134,6 @@ fn findProjectedStore(records: []const metadata_table_manager.StoreRecord, store
     return null;
 }
 
-fn findQueuedSplit(records: []const transition_state.SplitTransitionRecord, transition_id: u64) ?usize {
-    for (records, 0..) |record, i| {
-        if (record.transition_id == transition_id) return i;
-    }
-    return null;
-}
-
 fn findQueuedMerge(records: []const transition_state.MergeTransitionRecord, transition_id: u64) ?usize {
     for (records, 0..) |record, i| {
         if (record.transition_id == transition_id) return i;
@@ -23436,6 +23417,92 @@ test "relation reconciliation worker preserves the activation deadline and cance
         try std.testing.expectError(if (cancel) error.Canceled else error.DeadlineExceeded, proposeRelationActivation(&service, request, readiness, activation));
         try std.testing.expect(service.runtime_mutex.attempted);
     }
+}
+
+test "statement recovery rehydrates repeated split attempts without an empty projection round" {
+    const Fixture = struct {
+        fn build(_: *anyopaque, _: raft_host.catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
+            return error.UnexpectedReplicaConstruction;
+        }
+        fn free(_: *anyopaque, _: std.mem.Allocator, _: *raft_engine.runtime.ReplicaDescriptor) void {}
+        fn clock(_: ?*anyopaque) u64 {
+            return 100;
+        }
+        fn project(svc: *MetadataHttpService, record: transition_state.SplitTransitionRecord) !void {
+            var records = [_]transition_state.SplitTransitionRecord{record};
+            _ = svc.transition_epoch.fetchAdd(1, .monotonic);
+            try svc.refreshLocalTransitions(&.{ .split_transitions = &records, .merge_transitions = &.{} });
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/split-refresh", .{tmp.sub_path});
+    defer a.free(root);
+    const catalog = try std.fmt.allocPrint(a, "{s}/catalog", .{root});
+    defer a.free(catalog);
+    const snapshots = try std.fmt.allocPrint(a, "{s}/snapshots", .{root});
+    defer a.free(snapshots);
+    var token: u8 = 0;
+    var svc = try MetadataHttpService.init(a, .{ .http = .{
+        .host = .{ .local_node_id = 1, .metadata_group_id = 1932, .replica_root_dir = root, .replica_catalog_path = catalog },
+        .transport = .{ .snapshot = .{ .root_dir = snapshots } },
+    } }, .{ .http = .{ .http = .{ .host = .{ .descriptor_factory = .{ .ptr = &token, .vtable = &.{ .build_descriptor = Fixture.build, .free_descriptor = Fixture.free } } } } } }, .{ .observe_local_replica_root = false });
+    defer svc.deinit();
+    svc.raft.disableTransitionOps();
+    svc.raft.transition_svc = try raft_transition_service.TransitionService.initWithRetryClockAndJitterSalt(a, .{}, .{ .now_ms_fn = Fixture.clock }, 0);
+    const worker = &svc.raft.transition_svc.?;
+    const id = 17;
+    var record = transition_state.SplitTransitionRecord{
+        .transition_id = id,
+        .attempt_epoch = 1,
+        .source_group_id = 71,
+        .destination_group_id = 72,
+        .split_key = "m",
+        .table_contract = .{ .table_id = 10, .table_name = "docs" },
+    };
+    try Fixture.project(&svc, record);
+    try std.testing.expectEqual(1, worker.pending_split.items.len);
+    // Local copy progress and retry pressure outlive a repeated projection.
+    worker.pending_split.items[0].phase = .bootstrap_peer;
+    try worker.split_retries.put(a, id, .{ .failures = 1, .retry_at_ms = 200 });
+    try worker.split_observation_retries.put(a, id, .{ .failures = 2, .retry_at_ms = 300 });
+    try Fixture.project(&svc, record);
+    try std.testing.expectEqual(.bootstrap_peer, worker.splitRecord(id).?.phase);
+    try std.testing.expectEqual(200, worker.split_retries.get(id).?.retry_at_ms);
+    try std.testing.expectEqual(300, worker.split_observation_retries.get(id).?.retry_at_ms);
+
+    // A rollback and the next admission can both commit between two polls.
+    const old = record;
+    record.attempt_epoch = 2;
+    try Fixture.project(&svc, record);
+    try Fixture.project(&svc, old); // A delayed poll must not regress the attempt.
+    try std.testing.expectEqual(1, worker.pending_split.items.len);
+    try std.testing.expectEqualDeep(record, worker.splitRecord(id).?);
+    try std.testing.expect(!worker.split_retries.contains(id));
+    try std.testing.expect(!worker.split_observation_retries.contains(id));
+
+    // Exercise real terminal compaction with a fresh observation, no shard I/O.
+    worker.pending_split.items[0].phase = .rolled_back;
+    var observed = transition_state.unpreparedSplitObservation();
+    observed.status.phase = .rolled_back;
+    try worker.cached_split_observations.put(a, id, .{
+        .transition_id = id,
+        .attempt_epoch = record.attempt_epoch,
+        .observed_at_ms = 100,
+        .observation = observed,
+    });
+    try std.testing.expectEqual(1, (try worker.stepPending()).completed_split);
+    try Fixture.project(&svc, record);
+    try Fixture.project(&svc, old);
+    try std.testing.expect(worker.splitRecord(id) == null);
+    try std.testing.expectEqual(.rolled_back, worker.observeSplit(id).?.status.phase);
+
+    record.attempt_epoch = 3;
+    try Fixture.project(&svc, record);
+    try std.testing.expectEqual(1, worker.pending_split.items.len);
+    try std.testing.expectEqualDeep(record, worker.splitRecord(id).?);
+    try std.testing.expect(worker.observeSplit(id) == null);
 }
 
 test "statement recovery cursor carries only the physical queue key across the projection wire" {
