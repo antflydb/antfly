@@ -49,9 +49,15 @@ fn DateHistogram(comptime Timestamp: type) type {
             self.buckets.deinit(self.alloc);
         }
         pub fn collect(self: *@This(), timestamp: Timestamp) !void {
-            const entry = try self.buckets.getOrPut(self.alloc, if (Timestamp == i128) try truncateSignedToInterval(timestamp, self.interval) else std.math.cast(u64, try truncateSignedToInterval(timestamp, self.interval)) orelse return error.InvalidAggregation);
+            _ = try self.collectWithKey(timestamp);
+        }
+        pub fn collectWithKey(self: *@This(), timestamp: Timestamp) !Timestamp {
+            const start = try truncateSignedToInterval(timestamp, self.interval);
+            const key = if (Timestamp == i128) start else std.math.cast(u64, start) orelse return error.InvalidAggregation;
+            const entry = try self.buckets.getOrPut(self.alloc, key);
             if (!entry.found_existing) entry.value_ptr.* = 0;
             entry.value_ptr.* += 1;
+            return key;
         }
         pub fn getCount(self: *const @This(), key: Timestamp) u64 {
             return self.buckets.get(key) orelse 0;

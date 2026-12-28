@@ -8044,10 +8044,53 @@ pub const ExactDateHistograms = struct {
         try self.last.appendSlice(self.arena, id);
     }
 
-    fn add(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, ns: i128) !void {
+    fn add(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, ns: i128) !i128 {
         const before = bin.buckets.count();
-        try bin.collect(ns);
+        const key = try bin.collectWithKey(ns);
         if (bin.buckets.count() != before) try self.budget.charge(1, 0);
+        return key;
+    }
+
+    /// Combine repeats within a projected page. Only UTC intervals that divide
+    /// the full timestamp domain can reuse both validation and truncation.
+    /// Charge a new bucket in row order. A map resize cannot invalidate a key.
+    fn addColumn(self: *@This(), bin: *search_agg_mod.SignedDateHistogramAgg, values: []const ?i128) !usize {
+        const width: i128 = switch (bin.interval) {
+            .minute => std.time.ns_per_min,
+            .hour => std.time.ns_per_hour,
+            .day => std.time.ns_per_day,
+            else => 0,
+        };
+        var local: [4]Cell = undefined;
+        var used: usize = 0;
+        defer {
+            for (local[0..used]) |cell| {
+                if (cell.count != 0) bin.buckets.getPtr(cell.instant).?.* += cell.count;
+            }
+        }
+        var combine = width != 0;
+        var reused: usize = 0;
+        rows: for (values) |value| {
+            const ns = value orelse continue;
+            if (combine) {
+                for (local[0..used]) |*cell| {
+                    if (ns >= cell.instant and ns < cell.instant + width) {
+                        cell.count += 1;
+                        reused += 1;
+                        continue :rows;
+                    }
+                }
+            }
+            const key = try self.add(bin, ns);
+            if (!combine) continue;
+            if (used == local.len) {
+                combine = false;
+                continue;
+            }
+            local[used] = .{ .instant = key, .count = 0 };
+            used += 1;
+        }
+        return reused;
     }
 
     pub fn collect(self: *@This(), scratch: Allocator, id: []const u8, stored: []const u8) !void {
@@ -8055,7 +8098,7 @@ pub const ExactDateHistograms = struct {
         for (self.requests, self.bins) |h, *bin| {
             try self.control.check();
             const ns = try extractTimestampFieldFromStoredJson(scratch, stored, h.field) orelse continue;
-            try self.add(bin, ns);
+            _ = try self.add(bin, ns);
         }
     }
 
@@ -8066,6 +8109,7 @@ pub const ExactDateHistograms = struct {
         const Rows = @import("query/projected_batch.zig").TimestampBatch(timestampFromValue);
         pub const capacity = Rows.capacity;
         rows: Rows,
+        reused_cells: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
         pub fn init(a: Allocator, fold: *ExactDateHistograms, filters: anytype) !?@This() {
             return .{ .rows = try Rows.init(a, fold.arena, fold.requests, filters) orelse return null };
@@ -8085,9 +8129,8 @@ pub const ExactDateHistograms = struct {
         pub fn drain(self: *@This(), fold: *ExactDateHistograms) !void {
             for (fold.bins, self.rows.slots) |*bin, slot| {
                 try fold.control.check();
-                for (self.rows.columns[slot][0..self.rows.used]) |value| {
-                    if (value) |ns| try fold.add(bin, ns);
-                }
+                const reused = try fold.addColumn(bin, self.rows.columns[slot][0..self.rows.used]);
+                if (@import("builtin").is_test) self.reused_cells += reused;
             }
             self.rows.reset();
         }

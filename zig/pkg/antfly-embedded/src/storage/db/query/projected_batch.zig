@@ -732,6 +732,7 @@ test "time series projected timestamps preserve hourly bins on repeated and uniq
             _ = scratch.reset(.retain_capacity);
         }
         try batch.drain(&fold);
+        try std.testing.expectEqual(62, batch.reused_cells);
         try std.testing.expectEqual(@as(u64, if (unique) 0 else 62), batch.rows.dictionary.hits);
         try std.testing.expectEqual(@as(u64, @intFromBool(unique)), batch.rows.dictionary.saturated_pages);
         const bins = (try fold.finish())[0];
@@ -740,5 +741,45 @@ test "time series projected timestamps preserve hourly bins on repeated and uniq
             try std.testing.expectEqual(dt.parseRfc3339ToSignedNs(hour).?, bin.instant);
             try std.testing.expectEqual(32, bin.count);
         }
+        // Reuse an existing hour with no cell budget left. The first new
+        // hour must still stop the page, preserving earlier contributions.
+        const h = dt.parseRfc3339ToSignedNs(hours[0]).?;
+        fold.budget.remaining_cells = 0;
+        const page = [_]?i128{ h, null, h + std.time.ns_per_hour - 1, h + std.time.ns_per_hour, h };
+        @memcpy(batch.rows.columns[0][0..page.len], &page);
+        batch.rows.used = page.len;
+        try std.testing.expectError(error.QueryCandidateBudgetExceeded, batch.drain(&fold));
+        try std.testing.expectEqual(34, fold.bins[0].getCount(h));
+    }
+}
+
+test "time series projected timestamps fold signed boundaries and high cardinality in row order" {
+    const Matcher = @import("graph_exec.zig").PreparedPatternFilter;
+    const Fold = @import("../aggregations.zig").ExactDateHistograms;
+    const hist = @import("../../../search/aggregation.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const filters = try Matcher.RowFilters.init(aa, null, null);
+    for ([_][]const u8{ "minute", "hour", "day", "month" }) |interval| {
+        var fold = try Fold.init(aa, &.{.{ .name = "h", .type = "date_histogram", .field = "at", .calendar_interval = interval, .min_doc_count = 1 }}, .{});
+        var batch = (try Fold.ProjectedBatch.init(a, &fold, &filters)).?;
+        defer batch.deinit();
+        var scalar = hist.SignedDateHistogramAgg.init(aa, fold.bins[0].interval);
+        const h: i128 = std.time.ns_per_hour;
+        const d: i128 = std.time.ns_per_day;
+        const page = [_]?i128{ -h, -1, 0, null, h - 1, h, h + 1, -d, -2 * d, 2 * d, 3 * d, 4 * d, h, -h, 0 };
+        for (page) |maybe| if (maybe) |ns| try scalar.collect(ns);
+        @memcpy(batch.rows.columns[0][0..page.len], &page);
+        batch.rows.used = page.len;
+        try batch.drain(&fold);
+        try std.testing.expectEqual(scalar.buckets.count(), fold.bins[0].buckets.count());
+        for (try scalar.sortedKeys(aa)) |key| try std.testing.expectEqual(scalar.getCount(key), fold.bins[0].getCount(key));
+        const invalid = [_]?i128{ 0, 1, std.math.maxInt(i128), 2 };
+        @memcpy(batch.rows.columns[0][0..invalid.len], &invalid);
+        batch.rows.used = invalid.len;
+        try std.testing.expectError(error.InvalidAggregation, batch.drain(&fold));
+        try std.testing.expectEqual(scalar.getCount(0) + 2, fold.bins[0].getCount(0));
     }
 }
