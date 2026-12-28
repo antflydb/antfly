@@ -401,10 +401,16 @@ def covered_metrics(run):
         "exact": sum(s["issued"] for s in streams if s["kind"] == "forced"),
         "materialized": materialized.get("count"),
     }
-    if metrics.get("workload") == "concurrent" and not (
-        metrics.get("writer_window") or {}
-    ).get("materialized"):
-        del expected["materialized"]
+    if metrics.get("workload") == "concurrent":
+        # A materialization before the first confirmation does not prove
+        # the route remained available during replacements.
+        proof = "advanced" if run.get("arm") == "fresh" else "delivered"
+        evidence = (metrics.get("replacement_overlap") or {}).get(proof) or {}
+        count = evidence.get("normal/materialized_temporal")
+        if not (metrics.get("writer_window") or {}).get("materialized") or (
+            metrics.get("size") == "release" and (type(count) is not int or count <= 0)
+        ):
+            del expected["materialized"]
     clocks = metrics.get("native_phases", {}).get("milliseconds", {})
     if run.get("arm") != "fresh" or all(
         clocks.get("admission_" + part, {}).get("samples") == reads

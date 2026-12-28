@@ -1784,8 +1784,10 @@ def observe_drain(server, baseline, stopped_ns, timeout=30, *, followup=0, shard
             collected = sample.get("antfly_lsm_summary_collected_ns")
             if None in (groups, observed_groups, oldest, newest, collected):
                 return dict(state="missing_owner_coverage", observations=observations)
-            # Subtract the owner's age in the server's monotonic clock
-            # from a lower bound for publication in the client's clock.
+            # The HTTP cache timestamps the start of rendering. The linked
+            # provider publishes gauges and oldest/newest from the very
+            # same summary. Its integer LSM age gauge measures time since
+            # "oldest" too, so subtracting it again would count age twice.
             fresh = (
                 observed_groups == groups == shards
                 and last_owner < oldest <= newest <= collected
@@ -2478,7 +2480,12 @@ def reader_stream(events, origin, end, period):
     """Count attempts in [origin, end). Each event retains its chosen 1-based slot."""
     offered = (end - origin + period - 1) // period if period else None
     issued = completed = correct = overruns = late_slots = 0
+    previous_slot = 0
     for started, finished, slot, route in events:
+        if period:
+            # Two dispatches in the same slot cannot make up a skipped one.
+            assert slot > previous_slot, (previous_slot, slot)
+            previous_slot = slot
         if started >= end:
             # Shutdown may race with starting a POST after the last receipt.
             continue
@@ -2502,6 +2509,11 @@ def reader_stream(events, origin, end, period):
         overruns=overruns if period else None,
         slot_overruns=late_slots if period else None,
     )
+
+
+def test_fixed_rate_reader_cannot_hide_missed_slot_with_duplicate_dispatch():
+    with pytest.raises(AssertionError):
+        reader_stream([(0, 20, 1, "scan"), (40, 50, 1, "scan")], 0, 200, 100)
 
 
 def test_reader_stream_separates_missed_slots_from_drain_and_failures():
@@ -4071,12 +4083,16 @@ def test_target_evidence_replays_strict_nearest_ranks_without_tracing():
     }
 
 
-def test_release_does_not_qualify_a_routing_tail_with_only_a_maximum():
+@pytest.mark.parametrize("arm", ["upstream", "fresh"])
+def test_release_does_not_qualify_a_routing_tail_with_only_a_maximum(arm):
     runner, runs, _ = comparison_coverage_fixture()
-    run = runs[1]
+    run = next(r for r in runs if r["arm"] == arm)
     metrics = run["metrics"]
     metrics["size"] = "release"
     key = "normal/materialized_temporal"
+    metrics["replacement_overlap"] = dict(
+        delivered={key: 1}, advanced={key: 1} if arm == "fresh" else {}
+    )
     for count in (1, 99, 100):
         metrics["read_samples_ns"][key] = dict(
             client=[30_000_000] * count, admission=[10_000_000] * count
@@ -4093,6 +4109,16 @@ def test_release_does_not_qualify_a_routing_tail_with_only_a_maximum():
         assert measured["below_target"] is (True if count == 100 else None)
         assert ("materialized" in runner["covered_metrics"](run)) == (count == 100)
         assert ("materialized" in runner["unmet_targets"](metrics)) == (count < 100)
+
+    # Enough total samples, but only fallbacks have the required evidence
+    # between confirmations. Controls cannot attest native revisions.
+    proof = "advanced" if arm == "fresh" else "delivered"
+    evidence = {"normal/scan_temporal_index_not_ready": 1}
+    metrics["replacement_overlap"][proof] = evidence
+    assert "materialized" not in runner["covered_metrics"](run)
+    for invalid in (0, -1, True):
+        evidence[key] = invalid
+        assert "materialized" not in runner["covered_metrics"](run)
 
 
 def test_target_evidence_rejects_unpaired_samples_and_stale_claims():
@@ -4632,6 +4658,12 @@ def test_comparison_seed_distribution(layout, rows, shards):
         bins.update(doc["at"] for doc in docs.values())
         assert all(doc["other"] == hours[0] for doc in docs.values())
     assert bins == Counter({h: rows // 24 for h in hours})
+    # Both replacement sizes touch every populated range in both layouts.
+    for shift, size in ((1, 24), (2, 120)):
+        updated = [0] * shards
+        replacements = hourly_documents(hours, prefixes, range(size), shift)
+        count_seed_ranges(updated, replacements)
+        assert list(map(bool, updated)) == list(map(bool, counts))
     if layout == "balanced":
         assert counts == [rows // shards] * shards
     else:
@@ -4688,11 +4720,14 @@ def passed_seed(initial, observed):
     if not initial.get("revisions"):
         return False
     seed = initial["revisions"]
+    populated = False
     for shard in observed["shard_reads"]:
         floor = seed[shard["group_id"]]
-        if floor > 0 and shard["consistency"]["read_revision"] > floor:
-            return True
-    return False
+        if floor > 0:
+            if shard["consistency"]["read_revision"] <= floor:
+                return False
+            populated = True
+    return populated
 
 
 def replacement_overlap(streams, deliveries, advanced_rows, receipts, origin):
@@ -4721,6 +4756,22 @@ def replacement_overlap(streams, deliveries, advanced_rows, receipts, origin):
                 if changed:
                     advanced[label] += 1
     return dict(delivered=dict(delivered), advanced=dict(advanced))
+
+
+def test_seed_progress_requires_every_populated_range():
+    initial = dict(revisions={1: 2, 2: 7, 3: 0})
+
+    def changed(*revisions):
+        rows = [
+            dict(group_id=i, consistency=dict(read_revision=n))
+            for i, n in enumerate(revisions, 1)
+        ]
+        return passed_seed(initial, dict(shard_reads=rows))
+
+    assert not changed(3, 7, 1)
+    assert not changed(3, 6, 1)
+    assert not changed(2, 8, 1)
+    assert changed(3, 8, 0)
 
 
 def test_balanced_progress_requires_changed_rows_during_confirmed_writes():
@@ -5757,9 +5808,7 @@ def test_hourly_comparison(stateful_api):
                 # Equal buckets cannot distinguish a changing publication from a
                 # cached seed. Controls without native proofs establish overlap only.
                 evidence = overlap["advanced" if active else "delivered"]
-                assert any(key.startswith("normal/") for key in evidence), overlap
-                if active:
-                    assert evidence.get("normal/materialized_temporal", 0) > 0, overlap
+                assert evidence.get("normal/materialized_temporal", 0) > 0, overlap
                 if reader_mode == "mixed":
                     assert any(key.startswith("forced/") for key in evidence), overlap
         assert not isolated or outcomes.total() == 4 * rounds, report
