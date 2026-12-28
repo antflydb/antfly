@@ -15428,11 +15428,13 @@ after the rebase onto `plan-2106`.
 | 65,536 | **140,301** | – | – | – | – |
 
 The llama.cpp and MPS rows ran in the first wolfspider session (with the
-previous plan binary at 163 / 185 / 313 / 538 ms, 7,100 and 17,179 ms). Before the route change
-the plan took 17,179 ms at 16,384 and 70,078 at 38,912 (per-KV-head GEMM
-tiles) and 386,128 at 65,536 (flash); 0.0063 largest probability
-difference at 65,536. 0 flips everywhere; ours keeps
-the largest probability differences of the section above. Peak footprint
+previous plan binary at 163 / 185 / 313 / 538 ms, 7,100 and 17,179 ms).
+Before the route change the plan took 17,179 ms at 16,384 and 70,078 at
+38,912 (per-KV-head GEMM tiles) and fell to flash at 65,536. A first version
+that raised only the Zig planner's bound sent every long call to flash
+(the encoder still refused past 256 MiB): 32,821 ms at 16,384, 149,729 at
+38,912, 386,128 at 65,536. 0 flips everywhere; the largest probability
+differences are the section above's (0.0063 at 65,536). Peak footprint
 of ours: 0.74 GB short, 2.8 GB at 8,192, 4.8 GB at 16,384, 8.2 GB at
 38,912, 14.2 GB at 65,536 (weights mapped, not in the footprint); MPS 11.5, 13.6 and 16.8 GB;
 llama.cpp 0.55, 1.1 and 2.3 GB with a 10.4 GB RSS (it maps its GGUF).
