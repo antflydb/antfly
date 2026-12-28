@@ -547,14 +547,26 @@ loading, SQL population and lock recovery, collation rename, security
 labels, role grants and revocation, publication capture, schema evolution,
 guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
-rolling restarts and tenant isolation. The online merge scenarios interrupt
+rolling restarts and tenant isolation. The table creation scenarios drop a
+successful catalog reply. The gateway must confirm the original physical
+binding or report an unknown outcome if the observation is unavailable.
+Neither case allows resubmission. Both recover the original table ID on a
+cold quorum without the responding metadata process.
+The online merge scenarios interrupt
 snapshot transfer with an active graph index or a DAG whose cycle authority
 is on the receiver or a third shard. The foreign-key cases check retained
 references after owner crashes and a lost release reply. Donor-owned DAG
 authority and five-voter recovery run separately in the QuePaxa suite.
-The changefeed cases check expiry
-after losing the catalog worker and distinguish a delayed quota report
-from confirmed storage pressure.
+The generated DAG cases check cycle rejection, repaired output and visibility
+after a cold majority restart on one and two shards. Native and portable
+backups exercise lost shard, pin and release replies and owner crashes during
+freeze, export and release. The changefeed cases check published restores,
+replay after a cold restart and expiry after losing the catalog worker.
+They also distinguish a delayed quota report from confirmed storage pressure.
+The direct enrichment gate sends a failing batch through every data gateway
+and verifies that neither the insert nor the delete took effect.
+The store-report tests in [catalog resilience](test_catalog_resilience.py)
+run separately because they use internal endpoints.
 The enrichment tests hold a provider response across a worker handoff,
 including a return to the original node under a new term or assignment.
 The tenant scenarios use authenticated data gateways on
@@ -744,10 +756,13 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 ```
 
 The managed checkpoint cases exercise document and relational tables with
-the default file cipher and AES-GCM on each catalog. The relational cases
-keep each pgwire ticket through catch-up and verify the stored outcome after
-a cold restart. Only a confirmed unknown receipt permits resubmission of
-the same ticket. A failed receipt lookup permits another observation.
+the default file cipher and AES-GCM. They run with Raft on both services,
+a QuePaxa catalog with Raft data hosts, and QuePaxa on both services.
+The protected files use dedicated Raft voters in all three configurations.
+The relational cases keep each pgwire ticket through catch-up and verify
+the stored outcome after a cold restart. Only a confirmed unknown receipt
+permits resubmission of the same ticket. A failed receipt lookup permits
+another observation.
 
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
@@ -846,10 +861,10 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 ```
 
 Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 66 server cases cover 18 OAuth issuer checks,
-10 enrollment and historical verifier checks, 11 ingress and peer checks,
-eight managed checkpoint transfers, two standby connections, one S3 restore
-and 16 lake cases. The runner also launches the embedded archive test
+libcrypto matching `ANTFLY_PQ_OPENSSL`. The 70 server cases cover 18 OAuth
+issuer checks, 10 enrollment and historical verifier checks, 11 ingress and
+peer checks, 12 managed checkpoint transfers, two standby connections,
+one S3 restore and 16 lake cases. The runner also launches the embedded archive test
 separately. Adding `--openssl-library` selects two signed native recovery
 cases. Each signed case runs a cold restore and reconciles the published
 generation with simulated GCS and ZIP copies.
@@ -857,7 +872,7 @@ generation with simulated GCS and ZIP copies.
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
 exits successfully. Including the embedded archive case, the JSON lists
-69 passed cases with signed recovery or 67 without, UTC timestamps,
+73 passed cases with signed recovery or 71 without, UTC timestamps,
 issuer and relay measurements and tool digests.
 With `--openssl-library`, the JSON includes `signed_recovery`. The
 metadata coordinator reports four elapsed times from a monotonic clock.
@@ -876,7 +891,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 79 passes with signed recovery or 77 without. The eighteen embedded
+Expect 90 passes with signed recovery or 88 without. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

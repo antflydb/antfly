@@ -2804,6 +2804,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         elif scenario in (
             "relational",
             "relational-quepaxa",
+            "relational-quepaxa-host",
             "relational-handoff-raft",
             "relational-handoff-quepaxa",
         ):
@@ -4765,16 +4766,16 @@ def _enrollment_variants(
         checkpoint_compaction,
         file_cipher,
     )
+    # The ordinary shard host mounts independently of the protected file
+    # cohort. Exercise every workflow with both host implementations, keeping
+    # the mixed QuePaxa catalog and Raft host profile as well.
     variants = (
         pytest.param({"backend": "raft"}, *settings, id=test_id),
         _quepaxa_backend(*settings, test_id=f"{test_id}-quepaxa"),
+        _quepaxa_backend(
+            *settings, test_id=f"{test_id}-quepaxa-host", data_backend="quepaxa"
+        ),
     )
-    if test_id == "document":
-        variants += (
-            _quepaxa_backend(
-                *settings, test_id=f"{test_id}-quepaxa-host", data_backend="quepaxa"
-            ),
-        )
     if test_id == "relational":
         variants += (
             pytest.param(

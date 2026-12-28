@@ -54,8 +54,8 @@ def managed_cases(*variants, columns=False):
     return {"test_managed_enrollment": tests}
 
 
-# The managed cohort uses the same three data voters under both catalogs.
-# Keep the established Raft node IDs and require a matching QuePaxa result.
+# Exercise both catalogs and the QuePaxa ordinary shard host. All three
+# profiles still use the protected file cohort's dedicated Raft voters.
 MANAGED_CHECKPOINTS = managed_cases(
     *(
         variant + suffix
@@ -65,7 +65,7 @@ MANAGED_CHECKPOINTS = managed_cases(
             "relational-strict-pq-compacted-catchup",
             "relational-aes-strict-pq-compacted-catchup",
         )
-        for suffix in ("", "-quepaxa")
+        for suffix in ("", "-quepaxa", "-quepaxa-host")
     )
 )
 SNAPSHOT_FOCUS = "managed-snapshot-tls"

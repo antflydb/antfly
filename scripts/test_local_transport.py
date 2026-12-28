@@ -313,8 +313,7 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
-def test_derived_inventory_matches_pytest_collection(focus, backend):
+def collected_cases(module, selection):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -331,9 +330,9 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
             "no:cacheprovider",
             "-p",
             "no:e2e_scheduler",
-            "test_context_sources_auth.py",
+            module,
             "-k",
-            backend,
+            selection,
         ],
         cwd=local.E2E,
         env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
@@ -341,24 +340,38 @@ def test_derived_inventory_matches_pytest_collection(focus, backend):
         text=True,
     )
     assert result.returncode == 0, result.stdout
-    cases = [
-        line
-        for line in result.stdout.splitlines()
-        if line.startswith("test_context_sources_auth.py::")
+    return [
+        line for line in result.stdout.splitlines() if line.startswith(f"{module}::")
     ]
+
+
+@pytest.mark.parametrize("focus,backend", local.DERIVED_BACKENDS.items())
+def test_derived_inventory_matches_pytest_collection(focus, backend):
+    cases = collected_cases("test_context_sources_auth.py", backend)
     assert sorted(cases) == sorted(local.expected_cases(local.FOCUSED[focus]))
 
 
-def test_managed_checkpoint_inventory_pairs_both_catalogs():
+def test_managed_checkpoint_inventory_covers_catalog_and_host_profiles():
     cases = local.expected_cases(local.MANAGED_CHECKPOINTS)
-    raft = {case for case in cases if not case.endswith("-quepaxa]")}
+    collected = collected_cases(
+        "test_managed_enrollment.py",
+        "test_managed_enrollment_publishes_after_pgwire_client_disconnect and catchup",
+    )
+    assert sorted(collected) == sorted(cases)
+    raft = {
+        case for case in cases if not case.endswith(("-quepaxa]", "-quepaxa-host]"))
+    }
     assert {case.split("[", 1)[1].removesuffix("]") for case in raft} == {
         "document-strict-pq-compacted-catchup",
         "document-field-roles-strict-pq-catchup",
         "relational-strict-pq-compacted-catchup",
         "relational-aes-strict-pq-compacted-catchup",
     }
-    assert cases - raft == {case.removesuffix("]") + "-quepaxa]" for case in raft}
+    assert cases - raft == {
+        case.removesuffix("]") + suffix
+        for case in raft
+        for suffix in ("-quepaxa]", "-quepaxa-host]")
+    }
     for matrix in (local.SERVER, local.SIGNED_SERVER):
         assert cases <= local.expected_cases(matrix)
 
@@ -366,8 +379,8 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 66),
-        (local.SIGNED_SERVER, 68),
+        (local.SERVER, 70),
+        (local.SIGNED_SERVER, 72),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -615,7 +628,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
-        ("managed-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
+        ("managed-checkpoints", 12, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 27, {"antfly"}),
@@ -637,7 +650,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 2, {"antfly"}),
         ("encrypted-standby-recovery", 3, {"antfly"}),
-        ("managed-encrypted-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
+        ("managed-encrypted-checkpoints", 12, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):

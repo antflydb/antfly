@@ -371,10 +371,16 @@ def test_catalog_dispatch_requires_exact_features_and_protocol_after_teardown(tm
         assert list(matrix.catalog_capability_failures(build())), (field, value)
 
 
-def test_drop_recovery_needs_the_gateway_outcome_even_with_a_matching_create():
+@pytest.mark.parametrize("verb", ["POST", "DELETE"])
+def test_table_recovery_needs_the_gateway_outcome_even_with_a_matching_create(verb):
     import replication_matrix as matrix
 
-    case = matrix._DROP_REPLY
+    case = (
+        matrix._DROP_REPLY
+        if verb == "DELETE"
+        else matrix._CREATE_REPLY + "[create_unconfirmed-{engine}]"
+    )
+    operation = f"{verb} /db/v1/tables/{{tableName}}"
     coverage = Coverage(
         {"/db/v1/tables/{tableName}": {"post": {}, "get": {}, "delete": {}}}
     )
@@ -385,20 +391,20 @@ def test_drop_recovery_needs_the_gateway_outcome_even_with_a_matching_create():
             case,
             f"{engine}/{engine}",
             {
-                ("data", f"{verb} /db/v1/tables/{{tableName}}")
-                for verb in ("POST", "GET")
+                ("data", f"{method} /db/v1/tables/{{tableName}}")
+                for method in ("POST", "GET")
             },
             ("candidate",) * 3,
             set(),
-            {("data", "DELETE /db/v1/tables/{tableName}", 409, "unknown-v1")},
+            {("data", operation, 409, "unknown-v1")},
         )
     report = dict(coverage.report(), builds=[build], excluded_binary_changes=[])
     assert not list(matrix.scenario_failures(report, [case], "candidate"))
     # A passing focused pair cannot certify the complete release matrix.
     assert list(matrix.failures(report, [case], "candidate"))
-    report["routes"]["DELETE /db/v1/tables/{tableName}"]["matched_outcomes"].clear()
+    report["routes"][operation]["matched_outcomes"].clear()
     assert list(matrix.scenario_failures(report, [case], "candidate")) == [
-        f"Missing paired data gateway outcome unknown-v1 for DELETE /db/v1/tables/{{tableName}} in {case}"
+        f"Missing paired data gateway outcome unknown-v1 for {operation} in {case}"
     ]
 
 
