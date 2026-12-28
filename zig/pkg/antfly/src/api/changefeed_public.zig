@@ -1604,6 +1604,16 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
         var policy: Policy = .{ .api = api, .credential = credential, .tables = access };
         return createIceberg(a, &policy, meta, key, definition, input.lease_seconds, .{ .source = source, .captured = &native_routes }, internal);
     }
+    const tracing = comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+    const started = if (tracing) clock.monotonicNs() else 0;
+    var step: []const u8 = "capture";
+    var ordinal: ?usize = null;
+    var round: usize = 0;
+    errdefer if (tracing) {
+        std.log.warn("changefeed enrollment step={s} round={d} root={?d} elapsed_ms={d}", .{
+            step, round, ordinal, (clock.monotonicNs() -| started) / std.time.ns_per_ms,
+        });
+    };
     var captured = try source.captureAdmission(a, definition, internal);
     defer captured.deinit();
     if (captured.roots.len == 0) return error.ChangefeedResynchronizationRequired;
@@ -1622,7 +1632,12 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
         .allocator = a,
     };
     const now = try policy.access.nowSeconds(internal);
-    for (0..@min(64, 8 + captured.roots.len * 4)) |_| {
+    for (0..@min(64, 8 + captured.roots.len * 4)) |iteration| {
+        if (tracing) {
+            step = "load";
+            round = iteration + 1;
+            ordinal = null;
+        }
         var parsed = try load(&client, a, id, internal);
         defer parsed.deinit();
         const state = parsed.value;
@@ -1671,9 +1686,16 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
             try change(&client, a, state, .{ .plan_roots = plans }, internal);
             continue;
         }
+        if (tracing) step = "routes";
         try captured.validateInitialRoutes(state.roots);
-        const pending = for (state.roots, captured.roots) |item, route| {
-            if (item.consumer_epoch == 0) break route;
+        const pending = for (state.roots, captured.roots, 0..) |item, route, idx| {
+            if (item.consumer_epoch == 0) {
+                if (tracing) {
+                    step = "enroll";
+                    ordinal = idx;
+                }
+                break route;
+            }
         } else null;
         if (pending) |route| {
             const table = for (tables) |table| {
@@ -1700,6 +1722,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
             try change(&client, a, state, .{ .seal = .{ .cut = cut } }, internal);
             continue;
         }
+        if (tracing) step = "cut";
         const cut = source_api.qualifyEnrollmentCut(a, source, &policy, &captured, state, internal) catch |err| switch (err) {
             error.ChangefeedEnrollmentCutAdvanced => {
                 try change(&client, a, state, .{ .reset = .history_expired }, internal);
@@ -1707,6 +1730,7 @@ pub fn create(api: *http.ApiHttpServer, a: A, credential: http.AuthenticatedRequ
             },
             else => return err,
         };
+        if (tracing) step = "seal";
         try change(&client, a, state, .{ .seal = .{ .cut = cut } }, internal);
     }
     return error.MetadataMutationOutcomeUnknown;

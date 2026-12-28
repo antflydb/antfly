@@ -3257,11 +3257,13 @@ def test_changefeed_control_apply_allows_other_groups():
             feeds = f"{base}/changefeeds"
             with server.data_log_path.open("rb") as log, ThreadPoolExecutor(1) as pool:
                 log.seek(0, 2)
+                attempts = []
                 pending = pool.submit(
                     _changefeed_call,
                     feeder,
                     "POST",
                     feeds,
+                    attempts=attempts,
                     headers={"Idempotency-Key": "captured"},
                     json={
                         "tables": ["captured"],
@@ -3311,7 +3313,14 @@ def test_changefeed_control_apply_allows_other_groups():
                 )
                 evidence += log.read()
                 assert resumed not in evidence
-                admitted = pending.result(timeout=35)
+                try:
+                    admitted = pending.result(timeout=35)
+                except Exception as exc:
+                    exc.add_note(
+                        f"control resumed={resumed in log.read()} "
+                        f"last POST attempts (result, ms)={attempts[-12:]}"
+                    )
+                    raise
                 assert resumed in log.read()
                 _changefeed_call(client, "DELETE", f"{feeds}/{admitted.json()['id']}")
     finally:
@@ -3632,7 +3641,7 @@ def test_public_changefeed_multiple_tables_use_independent_row_filters():
         server.stop()
 
 
-def _changefeed_call(client, method, url, *, timeout=15, **options):
+def _changefeed_call(client, method, url, *, timeout=15, attempts=None, **options):
     deadline = time.monotonic() + max(30, timeout)
     replay_safe = method == "GET" or (
         method == "POST" and options.get("headers", {}).get("Idempotency-Key")
@@ -3645,16 +3654,23 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
                 f"{method} {url} exceeded the changefeed retry deadline "
                 f"(last response: {last_unavailable})"
             )
+        started = time.monotonic()
         try:
             reply = client.request(
                 method, url, timeout=min(timeout, remaining), **options
             )
         except requests.ReadTimeout:
+            if attempts is not None:
+                attempts.append(("timeout", round((time.monotonic() - started) * 1000)))
             # Enrollment may already have committed. Reuse the exact key and
             # definition so the server returns its original receipt.
             if not replay_safe or time.monotonic() >= deadline:
                 raise
             continue
+        if attempts is not None:
+            attempts.append(
+                (reply.status_code, round((time.monotonic() - started) * 1000))
+            )
         retryable = reply.status_code == 503 or (
             reply.status_code == 409 and "changefeed_retry_required" in reply.text
         )

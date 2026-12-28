@@ -7557,6 +7557,8 @@ pub const AntflyApiHandler = struct {
     }
 
     fn changefeedError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+            std.log.warn("changefeed request failed cause={s}", .{@errorName(err)});
         switch (err) {
             error.Forbidden, error.Unauthorized, error.UserNotFound, error.ApiKeyExpired, error.ApiKeyNotFound => return jsonErrorResponse(ctx, 403, "changefeed access denied"),
             error.InvalidChangefeed => return jsonErrorResponse(ctx, 400, "invalid changefeed request"),
