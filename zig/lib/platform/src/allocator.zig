@@ -155,8 +155,16 @@ pub fn checkAllAllocationFailures(backing: std.mem.Allocator, comptime test_fn: 
 /// the host allocator cannot grow an arena in place.
 pub const StableTestAllocator = struct {
     backing: std.mem.Allocator,
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
     pub fn allocator(self: *StableTestAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    /// The allocator this wrapper forwards to, when `a` is one. Lets
+    /// allocator-identity allowlists treat the wrapper as its backing.
+    pub fn backingOf(a: std.mem.Allocator) ?std.mem.Allocator {
+        if (a.vtable != &vtable) return null;
+        const self: *const StableTestAllocator = @ptrCast(@alignCast(a.ptr));
+        return self.backing;
     }
     fn stableAlignment(alignment: std.mem.Alignment) std.mem.Alignment {
         return @fromBackingInt(@intCast(@max(@backingInt(alignment), 6)));

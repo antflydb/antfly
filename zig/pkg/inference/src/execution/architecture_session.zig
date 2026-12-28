@@ -23580,6 +23580,12 @@ test "Native Whisper shared cache uses only stable Model backing and retains pri
     var decorator = std.testing.FailingAllocator.init(a, .{});
     try std.testing.expect(@import("dense_decoder_schedule.zig").preparationBackingSupported(decorator.allocator()));
     try std.testing.expect(!@import("dense_decoder_schedule.zig").sharedBackingSupported(decorator.allocator()));
+    // platform.allocator.checkAllAllocationFailures enumerates through its
+    // stable wrapper; cold preparation must still see the test backing.
+    var stable: platform.allocator.StableTestAllocator = .{ .backing = a };
+    var stable_failing = std.testing.FailingAllocator.init(stable.allocator(), .{});
+    try std.testing.expect(@import("dense_decoder_schedule.zig").preparationBackingSupported(stable_failing.allocator()));
+    try std.testing.expect(!@import("dense_decoder_schedule.zig").sharedBackingSupported(stable_failing.allocator()));
     const Domain = @import("../runtime/tier/admission_domain.zig").Domain;
     const domain = try Domain.create();
     defer domain.release();
