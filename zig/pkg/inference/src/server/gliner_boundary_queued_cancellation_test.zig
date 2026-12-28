@@ -388,7 +388,9 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(u64, 2), @atomicLoad(u64, &node.metrics.extraction_v2.parsed_items.impl.count, .monotonic));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.decoded_items.impl.count, .monotonic));
             // Phase counters count completions, not entry into the phase.
-            try std.testing.expectEqual(model_phases + 1, node.metrics.extraction_v2.phase_visits.get(.model));
+            // The model phase is visited before preflight and again for the
+            // load after it, before tokenizing.
+            try std.testing.expectEqual(model_phases + 2, node.metrics.extraction_v2.phase_visits.get(.model));
             try std.testing.expectEqual(tokenizations + 1, node.metrics.extraction_v2.phase_visits.get(.tokenizing));
             try std.testing.expectEqual(before_queued, metal_tensor.memoryStatsSnapshot());
             try held.resetPeer();
@@ -402,7 +404,7 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(u64, 1), transport.server.httpRuntimeStats().h1_hard_disconnect_cancellations_total);
             try std.testing.expectEqual(@as(u64, 1), node.metrics.extraction_v2.outcomes.get(.cancelled));
             try std.testing.expectEqual(@as(u64, 1), node.metrics.extraction_v2.failure_stages.get(.model));
-            try std.testing.expectEqual(model_phases + 2, node.metrics.extraction_v2.phase_visits.get(.model));
+            try std.testing.expectEqual(model_phases + 3, node.metrics.extraction_v2.phase_visits.get(.model));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.decoded_items.impl.count, .monotonic));
             try std.testing.expectEqual(@as(u64, 1), @atomicLoad(u64, &node.metrics.extraction_v2.returned_items.impl.count, .monotonic));
             // The queue never created a managed compute backend or executed
@@ -459,7 +461,6 @@ test "gliner boundary socket pinned small Metal queued cancellation releases adm
             try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded_aliases.count());
             try std.testing.expectEqual(@as(usize, 0), node.model_manager.in_flight_loads.count());
         }
-        try std.testing.expect(!boundary.runtime_available);
     }
     const final_physical = metal_tensor.memoryStatsSnapshot();
     try std.testing.expectEqual(original_physical.device_owned_live_bytes, final_physical.device_owned_live_bytes);

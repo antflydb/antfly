@@ -423,6 +423,14 @@ fn prepareGroup(backend: compute.BackendKind, allocator: Allocator, config: *con
                 count = (count + 1) / 2;
                 continue;
             }
+            // A group fails as a whole, so an item it cannot hold is found
+            // by preparing the first item alone: the failing item then
+            // fails in a group of its own and owns the failure.
+            if (count > 1 and err != error.Cancelled) {
+                if (options.control) |control| try control.check();
+                count = 1;
+                continue;
+            }
             return err;
         };
         errdefer prepared.deinit();

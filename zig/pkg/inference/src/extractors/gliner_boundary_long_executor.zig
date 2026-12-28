@@ -1087,6 +1087,9 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
         start += n;
         if (start == group_end) group_index += 1;
     }
+    // The last completed window is a cut too: a request cancelled during
+    // the final group stops before merging.
+    try check(options);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     observation.emit(options.observer, .{ .phase = .merging });

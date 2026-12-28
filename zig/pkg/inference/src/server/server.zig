@@ -14779,6 +14779,9 @@ pub const Node = struct {
         if (!test_qualification and !manifest.mayLoadQualifiedGlinerBoundaryRuntime()) return error.UnsupportedGlinerBoundaryRuntime;
         if (manifest.isGlinerDecisionModel()) try decision_executor.preflightClassification(&request, true);
         try boundary_executor.preflight(&request, execution_options);
+        // Preflight is complete before a cold load can block on the model.
+        failure.* = .{ .stage = "model" };
+        observer.emit(.{ .phase = .model });
         // The model manager owns a separate allocator and resource lifetime.
         // A previous recoverable request-heap failure cannot label its OOM as
         // a declared request limit. The real loader still validates all model
