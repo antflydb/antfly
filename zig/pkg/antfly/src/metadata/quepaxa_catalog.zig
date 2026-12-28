@@ -1148,11 +1148,11 @@ pub fn Group(comptime Peer: type) type {
 
         /// Sessions serialize through the work owner. Bind the proposal to
         /// the exact prefix proving that assignment, including on a retry.
-        pub fn publishSession(self: *Self, expected_generation: u64, request_id: u128, bytes: []const u8, submitted: *bool, context: RequestContext) !CommittedReceipt {
+        pub fn publishSession(self: *Self, expected: jobs.WorkToken, request_id: u128, bytes: []const u8, submitted: *bool, context: RequestContext) !CommittedReceipt {
             try context.ensureActive();
             const observed = try self.readOwnership();
             const token = try self.requireWork(observed);
-            if (expected_generation == 0 or token.generation != expected_generation) return error.NotLeader;
+            if (expected.generation == 0 or !std.meta.eql(token, expected)) return error.NotLeader;
             const command: storage.TransitionCommand = .{ .apply_transaction_sessions = bytes };
             // The compact comparison and splice frames have lower individual
             // decoder versions. They still mutate the same session keyspace.

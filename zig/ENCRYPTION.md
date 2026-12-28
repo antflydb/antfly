@@ -13625,7 +13625,11 @@ historical dependencies in place. Fleet retirement still requires
 independent coverage of every voter and retained copy.
 
 QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).
-The current work assignment fences writes at an exact catalog prefix.
+The opening quorum read supplies the group, incarnation, node and assignment
+generation for the transaction. Opening the local snapshot rechecks this
+assignment. A conditional write checks the same token against the exact
+catalog prefix used for submission. An empty commit performs its own quorum
+check. Returning work to the original node cannot revive a previous token.
 The configuration epoch and committed index identify the result of a
 conditional write. If a later result has replaced that slot, the caller
 must resolve the unknown outcome. Activation must cover the current
@@ -13636,7 +13640,14 @@ and receipt observation. It joins cancelled work before returning the
 submission flag to the caller. A timeout after submission can still mean
 the write committed. The linked voter test holds the quorum lock across
 deadlines and checks that a timed-out proposal never dispatched. It also
-checks lost ownership, conflicting writes and encrypted restart.
+checks stale incarnations, lost ownership, conflicting writes and encrypted
+restart.
+
+A session ownership read can retry a temporary quorum failure after 5 and
+15 milliseconds within the original deadline. A refused conditional write
+can rebuild the same guarded edit only while its identity, version and lease
+remain valid. Losing the reply after submission ends that loop. Both SQL
+frontends report SQLSTATE `40003` and disable automatic replay.
 
 Raft and QuePaxa metadata issuers use the configured `transaction_sessions`
 limits. Defaults are 1,024 sessions, 16 MiB per record, 64 savepoints,
@@ -13661,9 +13672,11 @@ WALs and checkpoints can still contain historical records.
 The encrypted volume tests `test_encrypted_quepaxa_session_expiry` and
 `test_encrypted_raft_session_expiry` set a single available slot, a
 60-second TTL and a one-second cleanup interval. A second pgwire client
-must receive SQLSTATE `53300` on BEGIN before and after crashing all
-metadata voters. The replacement quorum excludes the original issuer and
-must admit a new transaction after expiry without operator intervention.
+must receive the retryable SQL capacity diagnostic on BEGIN before and
+after crashing all metadata voters. Other causes of SQLSTATE `53300`, such
+as a failed quorum read, fail the check. The replacement quorum excludes the
+original issuer and must admit a new transaction after expiry without
+operator intervention.
 
 Run both session cases alone with the same evidence checks as the full
 replica suite.
@@ -13712,8 +13725,8 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 The reconnect case authenticates a new QuePaxa client on every poll.
 The Raft case opens a client after the first probe rolls back and keeps
 that socket through another retention interval. Both cases poll only
-after SQLSTATE `53300`. Startup failures, changed scopes and uncertain
-outcomes fail the run. The JSON report separates `raft_session_continuity`
+after a confirmed capacity refusal. Startup failures, changed scopes and
+uncertain outcomes fail the run. The JSON report separates `raft_session_continuity`
 and `quepaxa_session_continuity` from the ordinary expiry measurements.
 
 QuePaxa SQL lock reads and mutations use the original command and
