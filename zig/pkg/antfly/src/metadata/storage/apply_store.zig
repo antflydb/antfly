@@ -47085,14 +47085,16 @@ pub const ApplyStore = struct {
         var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
         if (history) |h| checkpoint.quepaxa_prefix = h.next;
 
-        if (history == null) {
+        const initial_index = if (history == null) blk: {
             var read = try self.store.beginReadTxn();
             defer read.abort();
-            if (commit_index <= try unboundAppliedIndexTxn(&read, group_id)) return .{
+            const initial = try unboundAppliedIndexTxn(&read, group_id);
+            if (commit_index <= initial) return .{
                 .alloc = self.alloc,
                 .collect_transition_deltas = collect_transition_deltas,
             };
-        }
+            break :blk initial;
+        } else 0;
         // Decoding and source/schema preparation happen outside apply_mutex.
         // Retain one bounded page, not one page per entry in a large batch.
         const decoded: []const replication_apply.DecodedCommittedEntry = replication_apply.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
@@ -47101,6 +47103,59 @@ pub const ApplyStore = struct {
         };
         defer self.alloc.free(decoded);
         if (history != null and (decoded.len != 1 or decoded[0].index != commit_index or decoded[0].entry_type != .normal)) return error.InvalidMetadataApplyBatch;
+        var outcome = CommittedApplyOutcome{
+            .alloc = self.alloc,
+            .collect_transition_deltas = collect_transition_deltas,
+        };
+        errdefer outcome.deinit();
+        var rejected: ?anyerror = null;
+
+        // A Ready can contain a whole job that the proposer drove one
+        // committed step at a time. Each page and publication proof must be
+        // prepared against its durable predecessor. A miss caused by local
+        // batching must never be consumed as a losing coordinator CAS.
+        var start: usize = 0;
+        if (history == null and decoded.len > 1) {
+            // Validate the complete envelope before committing a prefix.
+            var previous = initial_index;
+            for (decoded) |entry| {
+                if (entry.index <= initial_index) continue;
+                if (entry.index <= previous or entry.index > commit_index) return error.InvalidMetadataApplyBatch;
+                previous = entry.index;
+            }
+            var changes_preparation = false;
+            for (decoded, 0..) |entry, i| {
+                if (entry.index <= initial_index or entry.entry_type != .normal) continue;
+                const tag = transitionFrameTag(entry.data) orelse continue;
+                if (tag == @backingInt(TransitionTag.apply_relation_reconciliation)) {
+                    if (changes_preparation) {
+                        var prefix = checkpoint;
+                        prefix.commit_index = decoded[i - 1].index;
+                        try self.applyCommittedCut(group_id, prefix, decoded[start..i], null, &outcome, &rejected);
+                        start = i;
+                    }
+                    changes_preparation = true;
+                } else if (tag == @backingInt(TransitionTag.activate_topology_protocol)) {
+                    // Activation can make a publication proof admissible.
+                    changes_preparation = true;
+                }
+            }
+        }
+        try self.applyCommittedCut(group_id, checkpoint, decoded[start..], history, &outcome, &rejected);
+        outcome.failure = rejected;
+        return outcome;
+    }
+
+    fn applyCommittedCut(
+        self: *ApplyStore,
+        group_id: u64,
+        checkpoint: AppliedMetadataCheckpoint,
+        decoded: []const replication_apply.DecodedCommittedEntry,
+        history: ?PrefixAdvance,
+        outcome: *CommittedApplyOutcome,
+        rejected: *?anyerror,
+    ) !void {
+        const commit_index = checkpoint.commit_index;
         var scopes: std.ArrayList(scope_retirement_wire.Input) = .empty;
         defer {
             for (scopes.items) |*input| input.deinit();
@@ -47167,26 +47222,22 @@ pub const ApplyStore = struct {
                 if (!std.meta.eql(h.prior, expected)) return error.WrongApplicationHistory;
             }
         } else if (previous != null and previous.?.quepaxa_prefix != null) return error.WrongApplicationHistory;
-        if (commit_index <= applied_index) return .{
-            .alloc = self.alloc,
-            .collect_transition_deltas = collect_transition_deltas,
-        };
+        if (commit_index <= applied_index) return;
         try self.checkpoints.ensureUnusedCapacity(self.alloc, 1);
         std.debug.assert(self.active_outcome == null);
         try self.prepareRelationProofObservation(group_id);
-        var outcome = CommittedApplyOutcome{
-            .alloc = self.alloc,
-            .collect_transition_deltas = collect_transition_deltas,
-        };
-        errdefer outcome.deinit();
-        var outcome_guard = ApplyOutcomeGuard.init(&self.active_outcome, &outcome);
+        // The caller gets all changes. Commit barriers and synchronous
+        // listeners cover only the changes in this storage transaction.
+        const before = outcome.checkpointCommand();
+        outcome.projection_kinds = .empty;
+        defer outcome.projection_kinds.setUnion(before.kinds);
+        var outcome_guard = ApplyOutcomeGuard.init(&self.active_outcome, outcome);
         defer outcome_guard.deinit();
 
         if (history != null) {
             try txn.put(key, &encodeBoundMetadataCheckpoint(checkpoint));
         } else try txn.put(key, &encodeMetadataCheckpoint(checkpoint));
         var proof_neutral = false;
-        var authored_rejection: ?anyerror = null;
         {
             std.debug.assert(self.active_table_retirements.len == 0);
             self.active_table_retirements = retirements.items;
@@ -47211,7 +47262,7 @@ pub const ApplyStore = struct {
             self.active_relation_initial_index = applied_index;
             defer self.active_relation_publication = null;
             defer self.active_relation_initial_index = null;
-            proof_neutral = try self.projectEntriesWithRejectionsTxn(&txn, group_id, decoded, applied_index, commit_index, &authored_rejection);
+            proof_neutral = try self.projectEntriesWithRejectionsTxn(&txn, group_id, decoded, applied_index, commit_index, rejected);
         }
         if (outcome.failure) |err| return err;
         // A projection commit barrier begins only after every fallible
@@ -47219,26 +47270,21 @@ pub const ApplyStore = struct {
         // commit and its synchronous signal publication, allowing consumers
         // to compare and mutate external live state without the historical
         // commit-before-epoch-notification race.
-        self.beginProjectionCommitBarriers(&outcome);
+        self.beginProjectionCommitBarriers(outcome);
         var projection_barriers_active = true;
         defer if (projection_barriers_active)
-            self.endProjectionCommitBarriers(&outcome);
+            self.endProjectionCommitBarriers(outcome);
         try txn.commit();
         committed = true;
 
         self.observeRelationProofCommit(group_id, applied_index, commit_index, proof_neutral);
         self.checkpoints.putAssumeCapacity(group_id, checkpoint);
         outcome_guard.release();
-        self.dispatchCommittedOutcome(&outcome);
-        self.endProjectionCommitBarriers(&outcome);
+        self.dispatchCommittedSignals(outcome, before.projections, before.keys);
+        self.endProjectionCommitBarriers(outcome);
         projection_barriers_active = false;
         self.apply_mutex.unlock(io);
         apply_locked = false;
-        // Buffered-signal failures have already aborted before commit. Only
-        // now expose a deterministic command nonadmission to this caller;
-        // ordered apply and its later accepted entries are durably complete.
-        outcome.failure = authored_rejection;
-        return outcome;
     }
 
     fn durableAppliedIndex(self: *ApplyStore, group_id: u64) !u64 {
@@ -47807,9 +47853,13 @@ pub const ApplyStore = struct {
         }
     };
 
+    fn transitionFrameTag(bytes: []const u8) ?u8 {
+        if (bytes.len <= transition_magic.len or !std.mem.startsWith(u8, bytes, transition_magic)) return null;
+        return bytes[transition_magic.len];
+    }
+
     fn isRelationControlFrame(bytes: []const u8) bool {
-        return bytes.len > transition_magic.len and std.mem.eql(u8, bytes[0..transition_magic.len], transition_magic) and
-            bytes[transition_magic.len] == @backingInt(TransitionTag.apply_relation_reconciliation);
+        return transitionFrameTag(bytes) == @backingInt(TransitionTag.apply_relation_reconciliation);
     }
 
     fn prepareRelationBatch(self: *ApplyStore, group: u64, entries: []const replication_apply.DecodedCommittedEntry) !PreparedRelationBatch {
@@ -66119,11 +66169,15 @@ pub const ApplyStore = struct {
     }
 
     fn dispatchCommittedOutcome(self: *ApplyStore, outcome: *const CommittedApplyOutcome) void {
+        self.dispatchCommittedSignals(outcome, 0, 0);
+    }
+
+    fn dispatchCommittedSignals(self: *ApplyStore, outcome: *const CommittedApplyOutcome, projection_start: usize, key_start: usize) void {
         std.debug.assert(outcome.failure == null);
-        for (outcome.projection_signals.items) |owned| {
+        for (outcome.projection_signals.items[projection_start..]) |owned| {
             for (self.projection_listeners.items) |registered| registered.listener.onProjectionSignal(owned.signal);
         }
-        for (outcome.committed_keys.items) |owned| {
+        for (outcome.committed_keys.items[key_start..]) |owned| {
             const signal = CommittedKeySignal{
                 .metadata_group_id = owned.metadata_group_id,
                 .key = owned.key,
@@ -89693,6 +89747,104 @@ const MetadataReplayTest = struct {
         }
     };
 };
+
+test "metadata replay catalog revision is independent of relation control delivery boundaries" {
+    const T = MetadataReplayTest;
+    const r = relation_reconciliation;
+    const a = T.alloc;
+    const group = T.group_id;
+    const activation: topology_protocol.Activation = .{
+        .version = topology_protocol.constraint_occupancy_version,
+        .incarnation = T.incarnation,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    };
+    const Log = struct {
+        alloc: std.mem.Allocator,
+        entries: std.ArrayList(raft_engine.core.Entry) = .empty,
+
+        fn apply(store: *ApplyStore, entries: []const raft_engine.core.Entry) !void {
+            for (0..32) |_| {
+                var result = T.apply(store, group, entries) catch |err| switch (err) {
+                    error.CatalogPublicationProofPending => continue,
+                    else => return err,
+                };
+                defer result.deinit();
+                if (result.failure) |err| return err;
+                try std.testing.expectEqual(entries[entries.len - 1].index, try store.durableAppliedIndex(group));
+                return;
+            }
+            return error.TestExpectedBoundedProgress;
+        }
+
+        fn append(self: *@This(), store: *ApplyStore, cmd: TransitionCommand) !void {
+            const index = self.entries.items.len;
+            try self.entries.append(self.alloc, .{
+                .index = index + 1,
+                .term = 1,
+                .data = try encodeTransitionCommand(self.alloc, cmd),
+            });
+            try apply(store, self.entries.items[index..]);
+        }
+
+        fn control(self: *@This(), store: *ApplyStore, command: relation_control.Command) !void {
+            try self.append(store, .{ .apply_relation_reconciliation = try command.encodeAlloc(self.alloc) });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var log = Log{ .alloc = scratch };
+    const source = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/leader", .{tmp.sub_path});
+    var expected: r.LiveRoot = undefined;
+    {
+        var leader = try ApplyStore.init(a, .{ .root_dir = source });
+        defer leader.deinit();
+        try log.append(&leader, .{ .initialize_metadata_incarnation = T.incarnation });
+        try log.append(&leader, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        try log.control(&leader, .{ .adopt = activation });
+        const epoch = (try leader.relationReconciliationWork(group)).epoch.?;
+        const first = try r.State.initWithCoverage(group, try r.nextJobId(null), epoch, .constraint_names);
+        try log.control(&leader, .{ .start = .{ .next = first } });
+        for (0..32) |_| {
+            const state = (try leader.relationReconciliationWork(group)).current.?;
+            if (state.phase == .ready) {
+                try log.control(&leader, .{ .publish = .{ .state = state, .activation = activation } });
+                break;
+            }
+            try log.control(&leader, .{ .advance = state });
+        } else return error.TestExpectedBoundedProgress;
+        try log.append(&leader, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = "{}" } });
+        var read = try leader.store.beginReadTxn();
+        defer read.abort();
+        expected = (try r.LiveStore(docstore.DocStore.Txn).open(&read, group)).?.root;
+        try std.testing.expectEqual(@as(u64, 1), expected.claims);
+    }
+
+    // Each command was proposed only after the previous one applied. A
+    // lagging voter can receive those same entries in a single Ready.
+    for ([_]usize{ 2, log.entries.items.len }) |width| {
+        const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/follower-{d}", .{ tmp.sub_path, width });
+        {
+            var follower = try ApplyStore.init(a, .{ .root_dir = root });
+            defer follower.deinit();
+            var begin: usize = 0;
+            while (begin < log.entries.items.len) : (begin += width) {
+                try Log.apply(&follower, log.entries.items[begin..@min(log.entries.items.len, begin + width)]);
+            }
+        }
+        var reopened = try ApplyStore.init(a, .{ .root_dir = root });
+        defer reopened.deinit();
+        try Log.apply(&reopened, log.entries.items);
+        var read = try reopened.store.beginReadTxn();
+        defer read.abort();
+        const live = (try r.LiveStore(docstore.DocStore.Txn).open(&read, group)) orelse return error.TestExpectedPublishedRoot;
+        try std.testing.expectEqualDeep(expected, live.root);
+        try std.testing.expect(try ApplyStore.relationWriterEnabledTxn(&read, group));
+    }
+}
 
 test "metadata replay catalog revision is independent of replica batch boundaries" {
     const T = MetadataReplayTest;
