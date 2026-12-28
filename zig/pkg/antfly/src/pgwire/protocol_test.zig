@@ -3332,6 +3332,26 @@ test "pgwire prepared bound rejects growth and unnamed replacement reclaims" {
     defer output.deinit();
     try std.testing.expectEqual(@as(usize, 2), mock.describes);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "54000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Prepared statement limit reached") != null);
+}
+
+test "pgwire prepared bound shares slots between Parse and SQL until deallocation" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try parse(&input.writer, "held", "SELECT 1", false);
+    try frame(&input.writer, 'S', "");
+    try frame(&input.writer, 'Q', "PREPARE second AS SELECT 2\x00");
+    try frame(&input.writer, 'Q', "DEALLOCATE held\x00");
+    try frame(&input.writer, 'Q', "PREPARE second AS SELECT 2\x00");
+    try frame(&input.writer, 'Q', "EXECUTE second\x00");
+    try frame(&input.writer, 'X', "");
+    var mock = Mock{};
+    var output = try run(&mock, input.written(), .{ .prepared_statements = 1 });
+    defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.executions);
+    try std.testing.expectEqual(1, std.mem.count(u8, output.written(), "54000"));
+    try std.testing.expectEqual(1, std.mem.count(u8, output.written(), "Prepared statement limit reached"));
 }
 
 test "pgwire malformed framing is bounded before payload allocation" {

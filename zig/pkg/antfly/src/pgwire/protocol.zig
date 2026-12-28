@@ -1909,7 +1909,7 @@ pub const Session = struct {
                 const count = try cursor.int(u16);
                 if (count > self.limits.parameters) return error.ProgramLimitExceeded;
                 if (name.len != 0 and self.prepared.contains(name)) return error.DuplicatePreparedStatement;
-                if (!self.prepared.contains(name) and self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
+                if (!self.prepared.contains(name)) try self.requirePreparedSlot();
                 var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 var transferred = false;
                 errdefer if (!transferred) arena.deinit();
@@ -2238,7 +2238,7 @@ pub const Session = struct {
         switch (parsed_command) {
             .prepare => |prepare| {
                 if (self.prepared.contains(prepare.name)) return error.DuplicatePreparedStatement;
-                if (self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
+                try self.requirePreparedSlot();
                 var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 errdefer arena.deinit();
                 const a = arena.allocator();
@@ -2695,6 +2695,14 @@ pub const Session = struct {
             entry.value_ptr.arena.deinit();
         }
         self.sql_cursors.clearRetainingCapacity();
+    }
+
+    // SQL PREPARE and protocol Parse share a session quota. An Execute
+    // error does not deallocate a successfully parsed named statement.
+    fn requirePreparedSlot(self: *Session) !void {
+        if (self.prepared.count() < self.limits.prepared_statements) return;
+        self.diagnostic.set("54000", "Prepared statement limit reached for this session. Close or deallocate an existing statement before preparing another.", null, false);
+        return error.ProgramLimitExceeded;
     }
 
     fn removePrepared(self: *Session, name: []const u8) void {
