@@ -1436,6 +1436,32 @@ pub const GatedResidualRequest = struct {
     epsilon: f32,
 };
 
+/// Three gated residual controllers of one row over the same bank and
+/// destination (`GatedResidualRequest` each, with `query<i>`, `down<i>`,
+/// `gates<i>` and `gamma<i>`): one BF16 output `[3, width]`, row `i`
+/// controller `i`'s, each equal to that controller's `gatedResidual`.
+/// Plain fields rather than arrays, so a plan can record the call.
+pub const GatedResidualThreeRequest = struct {
+    destination: CT,
+    bank_first: CT,
+    bank_second: CT,
+    query0: CT,
+    query1: CT,
+    query2: CT,
+    down0: CT,
+    down1: CT,
+    down2: CT,
+    gates0: CT,
+    gates1: CT,
+    gates2: CT,
+    gamma0: CT,
+    gamma1: CT,
+    gamma2: CT,
+    width: u32,
+    rank: u32,
+    epsilon: f32,
+};
+
 /// Per-head RMS norm over BF16 rows `[rows, heads * dim]`, optionally
 /// weighted by `gamma` (`[heads * dim]`). With `clip > 0` each head's L2 norm
 /// is capped at `clip` instead. Rows at absolute position `position + r`
@@ -4472,6 +4498,8 @@ pub const ComputeBackend = struct {
         causalTapConv: ?*const fn (ctx: *anyopaque, request: *const CausalTapConvRequest) anyerror!?CausalTapConvResult = null,
         /// Gated low-rank residual controller (`GatedResidualRequest`).
         gatedResidual: ?*const fn (ctx: *anyopaque, request: *const GatedResidualRequest) anyerror!?CT = null,
+        /// Three one-row controllers over one bank (`GatedResidualThreeRequest`).
+        gatedResidualThree: ?*const fn (ctx: *anyopaque, request: *const GatedResidualThreeRequest) anyerror!?CT = null,
         /// Per-head RMS norm with length-aware scaling (`LogScaledHeadNormRequest`).
         logScaledHeadNorm: ?*const fn (ctx: *anyopaque, request: *const LogScaledHeadNormRequest) anyerror!?CT = null,
         /// Normalized embedding rows (`IndexedRowRmsRequest`).
@@ -9018,6 +9046,11 @@ pub const ComputeBackend = struct {
 
     pub fn gatedResidual(self: *const ComputeBackend, request: *const GatedResidualRequest) !?CT {
         const op = self.vtable.gatedResidual orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn gatedResidualThree(self: *const ComputeBackend, request: *const GatedResidualThreeRequest) !?CT {
+        const op = self.vtable.gatedResidualThree orelse return null;
         return op(self.ptr, request);
     }
 

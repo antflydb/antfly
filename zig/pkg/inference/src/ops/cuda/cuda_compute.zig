@@ -32904,6 +32904,48 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     return result;
 }
 
+/// Three one-row controllers over one bank and destination: one mix of the
+/// pairs and one blend for all three (`mixThreePairs`, `blendThree`), which
+/// run each row as `mixPair` and `blend` do, and each controller's
+/// projections as `gatedResidualOp` makes them for one row.
+fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const blas = if (self.cublaslt) |*value| value else return null;
+    // Training blends through its own staged schedule (`blend`).
+    if (self.residual_mix.training_schedule != null) return null;
+    const width: usize = request.width;
+    const rank: usize = request.rank;
+    const mix = @import("residual_block_mix_bf16.zig");
+    const group: mix.RowGroup = .{ .width = request.width, .broadcast_destination = true };
+    var messages = try allocDeviceBuffer(self, 3 * width * 4);
+    defer releaseDeviceBuffer(self, &messages);
+    var pairs = try allocDeviceBuffer(self, 3 * 2 * width * 2);
+    defer releaseDeviceBuffer(self, &pairs);
+    var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
+    defer releaseDeviceBuffer(self, &rank_rows);
+    var gate_values = try allocDeviceBuffer(self, 3 * 2 * width * 4);
+    defer releaseDeviceBuffer(self, &gate_values);
+    var output = try bf16Output(self, 3, width, false);
+    defer output.deinit();
+    const destination = tensorFromCt(request.destination).buffer;
+    const queries = [3]buffer_mod.DeviceBuffer{ tensorFromCt(request.query0).buffer, tensorFromCt(request.query1).buffer, tensorFromCt(request.query2).buffer };
+    try self.residual_mix.mixThreePairs(&self.ctx, group, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, queries, destination, messages, pairs);
+    const workspace = cublasLtWorkspace(self);
+    const downs = [3]CT{ request.down0, request.down1, request.down2 };
+    const gates = [3]CT{ request.gates0, request.gates1, request.gates2 };
+    for (downs, gates, 0..) |down, gate, index| {
+        const pair = try pairs.borrowRange(index * 2 * width * 2, 2 * width * 2);
+        const ranked = try rank_rows.borrowRange(index * rank * 2, rank * 2);
+        try rowConsistentBf16Matmul(self, blas, ranked, pair, tensorFromCt(down).buffer, workspace, 1, 2 * width, rank, false, rank);
+        try rowConsistentBf16Matmul(self, blas, try gate_values.borrowRange(index * 2 * width * 4, 2 * width * 4), ranked, tensorFromCt(gate).buffer, workspace, 1, rank, 2 * width, true, width);
+    }
+    const gammas = [3]buffer_mod.DeviceBuffer{ tensorFromCt(request.gamma0).buffer, tensorFromCt(request.gamma1).buffer, tensorFromCt(request.gamma2).buffer };
+    try self.residual_mix.blendThree(&self.ctx, group, destination, messages, gate_values, gammas, request.epsilon, output.buffer);
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
 fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     var output = try bf16Output(self, request.rows, @as(usize, request.heads) * request.dim, false);
@@ -40269,6 +40311,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .softcappedSumArgmax = &@import("block_decoder_ops.zig").softcappedSumArgmaxOp,
     .causalTapConv = &causalTapConvOp,
     .gatedResidual = &gatedResidualOp,
+    .gatedResidualThree = &gatedResidualThreeOp,
     .logScaledHeadNorm = &logScaledHeadNormOp,
     .pagedRelativeAttention = &pagedRelativeAttentionOp,
     .bf16Linear = &bf16LinearOp,

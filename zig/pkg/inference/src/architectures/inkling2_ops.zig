@@ -755,6 +755,41 @@ const Step = struct {
 
     /// The controller blend of a later pass: `destination` (the F32 stack
     /// mix) against the two banked blocks.
+    /// A looped local layer's three attention controllers over its one
+    /// mix, as one call where the backend has it (one row); null otherwise,
+    /// and the caller runs them one by one.
+    fn threeControllers(self: *Step, layer_index: usize, partial: CT, layer: anytype) !?CT {
+        const query = layer.attn_query[0] orelse return error.InvalidInkling2Layer;
+        const destination = try self.mix(partial, null, self.depth + 1, query, null);
+        var controls: [3]@TypeOf(layer.controllers[0].?) = undefined;
+        var queries: [3]CT = undefined;
+        for ([_]checkpoint.ControllerStream{ .attn, .k, .v }, &controls, &queries) |stream, *w, *q| {
+            w.* = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
+            q.* = try self.controllerQuery(layer_index, stream);
+        }
+        const out = (try self.cb.gatedResidualThree(&.{
+            .destination = destination,
+            .bank_first = try self.row(self.seq.bank, 0, self.hidden()),
+            .bank_second = try self.row(self.seq.bank, 1, self.hidden()),
+            .query0 = queries[0],
+            .query1 = queries[1],
+            .query2 = queries[2],
+            .down0 = controls[0].down,
+            .down1 = controls[1].down,
+            .down2 = controls[2].down,
+            .gates0 = controls[0].gates,
+            .gates1 = controls[1].gates,
+            .gates2 = controls[2].gates,
+            .gamma0 = layer.norms[0].?,
+            .gamma1 = layer.norms[1].?,
+            .gamma2 = layer.norms[2].?,
+            .width = self.hidden(),
+            .rank = self.model.text.loop_config.gate_rank,
+            .epsilon = self.model.text.rms_norm_eps,
+        })) orelse return null;
+        return try self.keep(out);
+    }
+
     fn controller(self: *Step, layer_index: usize, stream: checkpoint.ControllerStream, destination: CT, gamma: CT) !CT {
         const layer = &self.model.layers[layer_index];
         const weights_for = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
@@ -962,7 +997,15 @@ const Step = struct {
         const streams = [_]checkpoint.ControllerStream{ .attn, .k, .v };
         var inputs: [3]CT = undefined;
         var shared_mix: ?CT = null;
+        const three = if (looped and layer.local and index != 0 and self.rows == 1)
+            try self.threeControllers(index, partial, layer)
+        else
+            null;
+        if (three) |outputs| for (&inputs, 0..) |*input, channel| {
+            input.* = try self.rowsView(outputs, channel, 1, hidden_width);
+        };
         for (&inputs, 0..) |*input, channel| {
+            if (three != null) break;
             if (layer.local and channel > 0 and !looped) {
                 input.* = inputs[0];
                 continue;
