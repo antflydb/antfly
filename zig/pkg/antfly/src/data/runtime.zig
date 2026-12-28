@@ -26715,6 +26715,25 @@ pub const DataServer = struct {
         }
     }
 
+    // A statement can hold write admission and a staged vote while waiting for
+    // its last driver turn. Recheck both cancellation sources outside the
+    // mutex. The caller still validates the proof and the route under it.
+    fn lockStatementProposal(mutex: *std.atomic.Mutex, remaining_ns: u64, route: *const DataRaftBatchRoute) !void {
+        const Active = struct {
+            fn check(ptr: *const anyopaque) !void {
+                const current: *const DataRaftBatchRoute = @ptrCast(@alignCast(ptr));
+                try ensureDataRaftBatchRouteActive(current.*);
+                try current.visibility_cancellation.check();
+            }
+        };
+        const until = platform_time.monotonicNs() +| remaining_ns;
+        const acquired = statementLockControlled(mutex, until, .{ .ptr = route, .check_fn = Active.check }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            else => return err,
+        };
+        std.debug.assert(acquired);
+    }
+
     fn statementPlacement(self: *DataServer, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, deadline: ?u64) !?antfly.raft.ReadSafetyBarrier.Placement {
         if (proof.local_mount == null or proof.applied_index == 0 or proof.term == 0) return null;
         const captured_catalog = proof.local_catalog orelse return null;
@@ -38864,9 +38883,13 @@ pub const DataServer = struct {
 
             {
                 const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
-                const waiting = Timer.begin();
-                lockAtomic(&self.data_raft_mutex);
-                waiting.end(.proposal_wait_ns);
+                {
+                    const waiting = Timer.begin();
+                    defer waiting.end(.proposal_wait_ns);
+                    if (proposal_fence != null and proposal_fence.?.statement_timeline != null) {
+                        try lockStatementProposal(&self.data_raft_mutex, deadline_ns -| self.dataRaftMonotonicNs(), &route);
+                    } else lockAtomic(&self.data_raft_mutex);
+                }
                 const held = Timer.begin();
                 defer held.end(.proposal_hold_ns);
                 defer self.data_raft_mutex.unlock();
@@ -79893,6 +79916,48 @@ fn consumerTests() type {
             mutex.unlock();
             try std.testing.expect(try DataServer.statementLock(&mutex, platform_time.monotonicNs() + std.time.ns_per_s));
             mutex.unlock();
+        }
+
+        test "statement protocol preflight releases staged work when proposal admission stalls" {
+            const Proposal = struct {
+                held: bool = false,
+                submitted: usize = 0,
+                checks: usize = 0,
+
+                fn check(ptr: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    self.checks += 1;
+                    if (self.checks == 2) return error.Canceled;
+                }
+
+                fn trySubmit(self: *@This(), mutex: *std.atomic.Mutex, remaining: u64, route: DataRaftBatchRoute) !void {
+                    self.held = true;
+                    defer self.held = false;
+                    try DataServer.lockStatementProposal(mutex, remaining, &route);
+                    defer mutex.unlock();
+                    self.submitted += 1;
+                }
+            };
+            var state: Proposal = .{};
+            var driver: std.atomic.Mutex = .unlocked;
+            try std.testing.expect(driver.tryLock());
+            try std.testing.expectError(error.Canceled, state.trySubmit(&driver, std.time.ns_per_s, .{
+                .discovery = .catalog,
+                .visibility_cancellation = .{ .ptr = &state, .check_fn = Proposal.check },
+            }));
+            try std.testing.expectEqual(2, state.checks);
+            var signal = antfly.raft.transport.http_common.RequestCancellation{};
+            signal.cancel();
+            try std.testing.expectError(error.Cancelled, state.trySubmit(&driver, std.time.ns_per_s, .{
+                .discovery = .catalog,
+                .cancellation = &signal,
+            }));
+            try std.testing.expectError(error.DeadlineExceeded, state.trySubmit(&driver, 0, .{ .discovery = .catalog }));
+            try std.testing.expect(!state.held and state.submitted == 0);
+            try std.testing.expect(!driver.tryLock());
+            driver.unlock();
+            try state.trySubmit(&driver, std.time.ns_per_s, .{ .discovery = .catalog });
+            try std.testing.expect(!state.held and state.submitted == 1);
         }
 
         test "statement route protocol preflight orders the entire follower batch before a change" {

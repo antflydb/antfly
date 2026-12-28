@@ -482,6 +482,7 @@ for required in \
     "statement protocol preflight binds recovery to the participant's exact owner" \
     "statement protocol preflight rejects a borrowed participant route split during vote collection" \
     "statement protocol preflight shares one authoritative route per roster" \
+    "statement protocol preflight releases staged work when proposal admission stalls" \
     "recovery rejects busy driver before catalog discovery" \
     "ordered worker drains overlapping readers without blocking driver" \
     "lsm writers finish bulk mode once when deferred work fails after publication" \
