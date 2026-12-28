@@ -288,13 +288,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (names) |name| {
                 // A queued Lite commit can finish after releasing apply.
                 // Its serving checkpoint is mutable until the completion
-                // callback releases the per-index guard. Never wait under
-                // apply. The append fence checks durable progress separately.
+                // callback releases the per-index guard. Check the durable
+                // cursor even on a busy index. The full_index path omits the
+                // separate append fence, and an inline commit preserves a
+                // higher progress-v2 watermark even on an older HBC root.
                 const dense = core.index_manager.denseIndex(name);
-                if (dense) |entry| if (!entry.apply_mutex.tryLock()) {
-                    replay = true;
-                    continue;
-                };
+                if (dense) |entry| {
+                    try core.checkReplayAppendCursors(&cut, &.{name}, &.{});
+                    if (!entry.apply_mutex.tryLock()) {
+                        replay = true;
+                        continue;
+                    }
+                }
                 defer if (dense) |entry| entry.apply_mutex.unlock();
                 const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
                     error.ArtifactRepairRequired => {

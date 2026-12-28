@@ -21823,12 +21823,37 @@ pub const HBCIndex = struct {
             var parked = false;
             defer if (!parked) writer.close();
             {
-                var first = try writer.insertWithMetadataStaged(11, &.{ 1.0, 0.0 }, "");
+                // A queued member sees its predecessor's private root before
+                // either member reaches the serving index or durable sink.
+                const base = idx.projectionCheckpointMetadata();
+                var checkpoint = base;
+                checkpoint.applied_sequence += 1;
+                checkpoint.generation = 7;
+                checkpoint.config_hash = 23;
+                var first = try writer.stageInlineProjection(11, &.{ 1.0, 0.0 }, "", checkpoint);
                 defer writer.abortStagedWrite(&first);
+                try std.testing.expectEqualDeep(base, writer.projectionCheckpointMetadata());
                 try writer.advancePrivateStagedWrite(&first);
-                var next = try writer.insertWithMetadataStaged(12, &.{ 0.0, 1.0 }, "");
+                try std.testing.expectEqualDeep(checkpoint, writer.projectionCheckpointMetadata());
+
+                // A duplicate position must not mutate the private tree.
+                if (writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", checkpoint)) |unexpected| {
+                    var rejected = unexpected;
+                    writer.abortStagedWrite(&rejected);
+                    return error.TestUnexpectedResult;
+                } else |err| try std.testing.expect(err == error.StagedPublicationUnsupported);
+                var following = checkpoint;
+                following.applied_sequence += 1;
+                var aborted = try writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", following);
+                writer.abortStagedWrite(&aborted);
+                try std.testing.expectEqualDeep(checkpoint, writer.projectionCheckpointMetadata());
+                try std.testing.expectEqual(@as(u64, 1), writer.publishedActiveCount());
+
+                var next = try writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", following);
                 defer writer.abortStagedWrite(&next);
                 try writer.advancePrivateStagedWrite(&next);
+                try std.testing.expectEqualDeep(following, writer.projectionCheckpointMetadata());
+                try std.testing.expectEqualDeep(base, idx.projectionCheckpointMetadata());
                 try std.testing.expectEqual(@as(u64, 2), writer.publishedActiveCount());
                 try std.testing.expectEqual(@as(u64, 0), idx.publishedActiveCount());
                 try std.testing.expectEqual(submit_calls, test_sink.submit_calls);
@@ -21839,6 +21864,7 @@ pub const HBCIndex = struct {
             var reused = try idx.forkInlineWriter();
             defer reused.close();
             try std.testing.expectEqual(reused_backend, reused.env_owner.native_catalog);
+            try std.testing.expectEqualDeep(idx.projectionCheckpointMetadata(), reused.projectionCheckpointMetadata());
             try std.testing.expectEqual(@as(u64, 0), reused.publishedActiveCount());
         }
 
@@ -25329,13 +25355,6 @@ pub const HBCIndex = struct {
         try vectorindex_hbc_index.insertWithMetadata(self, vector_id, vector_data, metadata_value, nowNs, elapsedSince);
     }
 
-    /// Stage-only counterpart of `insertWithMetadata`:
-    /// lite-single-commit-write-path.md §3.3a's dense extension of WS4
-    /// phase 2. See `vectorindex_hbc_index.StagedWrite`'s doc comment for
-    /// the full stage/install/abort contract. Returns
-    /// `error.StagedPublicationUnsupported` for a leann-backed index (no
-    /// stage-without-commit mode) or any backend but `.native_catalog`
-    /// (checked by the library call itself; see `nativeCatalogScope`).
     /// Only the private inline writer may stamp a pending publication. Its
     /// metadata mutation goes into the same catalog commit as the postings,
     /// primary rows and replay cursor. Failed staging cannot advance the live
@@ -25347,7 +25366,8 @@ pub const HBCIndex = struct {
         metadata_value: []const u8,
         next: ProjectionCheckpointMetadata,
     ) !vectorindex_hbc_index.StagedWrite {
-        if (self.env_owner != .native_catalog or self.env_owner.native_catalog.writer_view_parent == null)
+        if (self.env_owner != .native_catalog or self.env_owner.native_catalog.writer_view_parent == null or
+            self.env_owner.native_catalog.writer_view_parked)
             return error.StagedPublicationUnsupported;
         const prior = self.metadata.projectionCheckpoint();
         if (next.applied_sequence == 0 or prior.applied_sequence >= next.applied_sequence or
@@ -25359,6 +25379,8 @@ pub const HBCIndex = struct {
         return self.insertWithMetadataStaged(vector_id, vector_data, metadata_value);
     }
 
+    /// Stage-only counterpart of `insertWithMetadata`. The caller must
+    /// install or abort the staged write. Only native catalog supports it.
     pub fn insertWithMetadataStaged(self: *HBCIndex, vector_id: u64, vector_data: []const f32, metadata_value: []const u8) !vectorindex_hbc_index.StagedWrite {
         if (self.leann != null) return error.StagedPublicationUnsupported;
         try self.captureExactVectorBatch(&.{.{
@@ -27284,8 +27306,9 @@ pub const HBCIndex = struct {
         var metadata: ?IndexMetadata = null;
         for (staged.mutations) |mutation| {
             const namespace = mutation.namespace orelse continue;
-            if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.eql(u8, mutation.key, meta_key) and !mutation.is_delete)
-                metadata = IndexMetadata.decode(mutation.value);
+            if (!std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) or !std.mem.eql(u8, mutation.key, meta_key)) continue;
+            if (mutation.is_delete or !IndexMetadata.isSupportedEncodedLen(mutation.value.len)) return error.InvalidQueuedIndexMetadata;
+            metadata = IndexMetadata.decode(mutation.value);
         }
         return metadata orelse return error.InvalidQueuedIndexMetadata;
     }
