@@ -47,13 +47,108 @@ pub const AppliedReadTracker = struct {
         ready_ns: ?u64 = null,
     };
 
+    // Visibility changes when the read tracker publishes the applied position.
+    // Subscribe and publish under one lock, including a recovered cursor that
+    // advances without a new write outcome. Each mounted group borrows at
+    // most one signal, allocated only while readers are actually parked.
+    pub const max_progress_waiters: usize = 256;
+
+    const ProgressSignal = struct {
+        io: std.Io,
+        observers: usize = 0,
+        epoch: std.atomic.Value(u32) = .init(0),
+
+        fn wake(self: *@This()) void {
+            _ = self.epoch.fetchAdd(1, .release);
+            std.Io.futexWake(self.io, u32, &self.epoch.raw, std.math.maxInt(u32));
+        }
+    };
+
+    pub const ProgressWatch = struct {
+        tracker: *AppliedReadTracker,
+        group: u64,
+        signal: *ProgressSignal,
+        observed: u32,
+        position: u64,
+
+        pub fn arm(tracker: *AppliedReadTracker, io: std.Io, group: u64, expected: ?u64) ?ProgressWatch {
+            if (!tracker.mutex.tryLock()) return null;
+            defer tracker.mutex.unlock();
+            if (!tracker.accepting or tracker.progress_waiters >= max_progress_waiters) return null;
+            const slot = tracker.applied_indexes.getPtr(group) orelse return null;
+            const position = slot.progress.completed;
+            if (position == 0 or (expected != null and expected.? != position)) return null;
+            const signal = slot.signal orelse blk: {
+                const created = tracker.allocator.create(ProgressSignal) catch return null;
+                created.* = .{ .io = io };
+                slot.signal = created;
+                break :blk created;
+            };
+            tracker.progress_waiters += 1;
+            signal.observers += 1;
+            return .{
+                .tracker = tracker,
+                .group = group,
+                .signal = signal,
+                .observed = signal.epoch.load(.acquire),
+                .position = position,
+            };
+        }
+
+        pub fn notified(self: ProgressWatch) bool {
+            return self.signal.epoch.load(.acquire) != self.observed;
+        }
+
+        // The watch pins its signal across retirement. A replacement cannot
+        // reuse that address until every reader of the old mount has left.
+        pub fn release(self: ProgressWatch) ReadSafetyBarrier.ProgressWake {
+            const tracker = self.tracker;
+            lock(&tracker.mutex);
+            defer tracker.mutex.unlock();
+            tracker.progress_waiters -= 1;
+            self.signal.observers -= 1;
+            const last = self.signal.observers == 0;
+            defer if (last) tracker.allocator.destroy(self.signal);
+            const slot = tracker.applied_indexes.getPtr(self.group) orelse return .replaced;
+            if (slot.signal != self.signal) return .replaced;
+            if (last) slot.signal = null;
+            if (slot.progress.completed <= self.position) return .unchanged;
+            return .{ .applied = slot.progress.completed };
+        }
+
+        pub fn deinit(self: ProgressWatch) void {
+            _ = self.release();
+        }
+
+        pub fn now(io: std.Io) u64 {
+            return @intCast(@max(0, std.Io.Clock.now(.awake, io).nanoseconds));
+        }
+
+        pub fn wait(self: ProgressWatch, end: u64) !bool {
+            while (!self.notified()) {
+                const remaining = end -| now(self.signal.io);
+                if (remaining == 0) return false;
+                try std.Io.futexWaitTimeout(self.signal.io, u32, &self.signal.epoch.raw, self.observed, .{
+                    .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(remaining)) },
+                });
+            }
+            return true;
+        }
+    };
+
     const Applied = struct {
+        signal: ?*ProgressSignal = null,
         progress: ReadSafetyBarrier.Progress = .{},
         leader: ?*raft_engine.core.raft.Raft.LeadershipObservation = null,
         mount: u64 = 0,
         // A published reader can lag the leader's first entry. Recovery
         // must have observed application through an entry in this term.
         current_term_applied: bool = false,
+
+        fn resetObservers(self: *@This()) void {
+            if (self.signal) |signal| signal.wake();
+            self.signal = null;
+        }
 
         fn detach(self: *@This()) void {
             if (self.leader) |leader| leader.release();
@@ -76,6 +171,7 @@ pub const AppliedReadTracker = struct {
         ready_to_observe_ns: u64 = 0,
     };
 
+    progress_waiters: usize = 0,
     counts: ReadCounts = .{},
     allocator: std.mem.Allocator,
     incarnation: u128,
@@ -266,7 +362,10 @@ pub const AppliedReadTracker = struct {
 
     fn detachLeaders(self: *AppliedReadTracker) void {
         var it = self.applied_indexes.valueIterator();
-        while (it.next()) |entry| entry.detach();
+        while (it.next()) |entry| {
+            entry.resetObservers();
+            entry.detach();
+        }
     }
 
     /// Install under the driver mutex after checking the durable cursor.
@@ -278,6 +377,7 @@ pub const AppliedReadTracker = struct {
         defer self.mutex.unlock();
         if (!self.accepting) return error.Canceled;
         const entry = self.applied_indexes.getPtr(group) orelse return error.ReadUnavailable;
+        if (entry.mount != 0 and entry.mount != mount) entry.resetObservers();
         entry.detach();
         entry.mount = mount;
         entry.leader = leader;
@@ -339,6 +439,7 @@ pub const AppliedReadTracker = struct {
         var wake = false;
         entry.value_ptr.progress.completed = applied_index;
         entry.value_ptr.progress.delivered = @max(applied_index, entry.value_ptr.progress.delivered);
+        if (entry.value_ptr.signal) |signal| signal.wake();
         const visible_index = applied_index;
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {
@@ -412,7 +513,10 @@ pub const AppliedReadTracker = struct {
     pub fn retireGroup(self: *AppliedReadTracker, group_id: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        if (self.applied_indexes.getPtr(group_id)) |entry| entry.detach();
+        if (self.applied_indexes.getPtr(group_id)) |entry| {
+            entry.resetObservers();
+            entry.detach();
+        }
         _ = self.applied_indexes.remove(group_id);
         var waiters = self.waiters.iterator();
         while (waiters.next()) |waiter| {

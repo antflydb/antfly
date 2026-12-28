@@ -1997,10 +1997,6 @@ pub const RaftTableApplyStateMachine = struct {
     };
     const CompletionGroup = struct {
         references: usize = 0, // protected by applied_mutex
-        retirements: u64 = 0, // distinguishes reinstallation from apply
-        published: std.atomic.Value(u32) = .init(0),
-        published_index: u64 = 0,
-        observers: usize = 0,
         writes: std.atomic.Value(u32) = .init(0),
         reads: std.atomic.Value(u32) = .init(0),
     };
@@ -2016,9 +2012,6 @@ pub const RaftTableApplyStateMachine = struct {
     const ReadBarrierState = enum { pending, ready, retired, missing };
     const read_barrier_context_prefix = "antfly-data-read-v2:";
     const max_read_barrier_waiters: usize = 4096;
-    // Optional waits use the existing group read epoch. Keep their capacity
-    // separate so disjoint reads cannot crowd out a write or ReadIndex.
-    const max_progress_waiters: usize = 256;
 
     alloc: std.mem.Allocator,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
@@ -2053,7 +2046,6 @@ pub const RaftTableApplyStateMachine = struct {
     // Only live registrations and parked readers retain a signal. Heap-owned
     // addresses survive map growth and retirement while futex waits are parked.
     completion_groups: std.AutoHashMapUnmanaged(u64, *CompletionGroup) = .empty,
-    progress_waiters: usize = 0,
     apply_outcome_io: std.Io = std.Options.debug_io,
     // ReadIndex is asynchronous: enqueuing it is not a read barrier. This
     // shared tracker owns the request identity and waits until the matching
@@ -2341,7 +2333,7 @@ pub const RaftTableApplyStateMachine = struct {
             signal.references += 1;
             return signal;
         }
-        if (self.completion_groups.count() >= max_apply_outcome_waiters + max_read_barrier_waiters + max_progress_waiters) return error.ResourceBudgetExceeded;
+        if (self.completion_groups.count() >= max_apply_outcome_waiters + max_read_barrier_waiters) return error.ResourceBudgetExceeded;
         const signal = try self.alloc.create(CompletionGroup);
         errdefer self.alloc.destroy(signal);
         signal.* = .{ .references = 1 };
@@ -2381,83 +2373,7 @@ pub const RaftTableApplyStateMachine = struct {
     /// A borrowed reference to the existing group apply epoch. Ordered
     /// apply for both protocols publishes that epoch. This does not submit
     /// ReadIndex, acquire the consensus driver or retain a storage lock.
-    const ProgressWatch = struct {
-        sm: *RaftTableApplyStateMachine,
-        group: u64,
-        signal: *CompletionGroup,
-        observed: u32,
-        position: u64,
-        retirements: u64,
-
-        fn arm(sm: *RaftTableApplyStateMachine, group: u64, expected: ?u64) ?ProgressWatch {
-            // Parking is optional. Preserve writer priority under pressure.
-            if (!sm.applied_mutex.tryLock()) return null;
-            defer sm.applied_mutex.unlock();
-            // An old mount, recovery or non-row log entry can leave two
-            // cursors unequal. Keep the ordinary delay in that case.
-            const position = sm.applied_indexes.get(group) orelse return null;
-            if (position == 0 or sm.progress_waiters >= max_progress_waiters or
-                (expected != null and expected.? != position)) return null;
-            const signal = sm.retainCompletionGroupLocked(group) catch return null;
-            sm.progress_waiters += 1;
-            // A duplicate publication at the current cursor must not wake
-            // a fresh subscription. Older live observers still need to see
-            // a pending publication of this very position.
-            if (signal.observers == 0) signal.published_index = position;
-            signal.observers += 1;
-            return .{
-                .sm = sm,
-                .group = group,
-                .signal = signal,
-                .observed = signal.published.load(.acquire),
-                .position = position,
-                .retirements = signal.retirements,
-            };
-        }
-
-        /// Retirement wakes readers so they can discover their replacement.
-        /// Maintenance may only take an extra turn on actual forward progress
-        /// from the same mount. This never certifies a storage or leader cut.
-        fn notified(self: ProgressWatch) bool {
-            return self.signal.published.load(.acquire) != self.observed;
-        }
-
-        // The publisher wakes waiters while holding applied_mutex. Check
-        // the position and retire the reference in the same critical section.
-        // A failed tryLock immediately after the wake is not a lost mount.
-        fn release(self: ProgressWatch) antfly.raft.ReadSafetyBarrier.ProgressWake {
-            lockAtomic(&self.sm.applied_mutex);
-            defer self.sm.applied_mutex.unlock();
-            defer self.sm.releaseCompletionGroupLocked(self.group);
-            self.sm.progress_waiters -= 1;
-            self.signal.observers -= 1;
-            if (self.signal.retirements != self.retirements) return .replaced;
-            if (self.signal.published_index <= self.position) return .unchanged;
-            return .{ .applied = self.signal.published_index };
-        }
-
-        fn deinit(self: ProgressWatch) void {
-            _ = self.release();
-        }
-
-        fn now(sm: *RaftTableApplyStateMachine) u64 {
-            return @intCast(@max(0, std.Io.Clock.now(.awake, sm.apply_outcome_io).nanoseconds));
-        }
-
-        fn wait(self: ProgressWatch, end: u64) !bool {
-            // Ignore unrelated ReadIndex replies. Apply and mount retirement
-            // both invalidate the optional shortcut. A spurious futex wake
-            // cannot shorten the pacing interval.
-            while (!self.notified()) {
-                const remaining = end -| now(self.sm);
-                if (remaining == 0) return false;
-                try std.Io.futexWaitTimeout(self.sm.apply_outcome_io, u32, &self.signal.published.raw, self.observed, .{
-                    .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(remaining)) },
-                });
-            }
-            return true;
-        }
-    };
+    const ProgressWatch = antfly.raft.read_gate.AppliedReadTracker.ProgressWatch;
 
     fn registerReadBarrier(self: *RaftTableApplyStateMachine, group_id: u64) !u64 {
         lockAtomic(&self.applied_mutex);
@@ -3085,37 +3001,10 @@ pub const RaftTableApplyStateMachine = struct {
         committed_entries: []const raft_engine.core.Entry,
         applied_index: u64,
     ) !void {
-        const notice = try self.publishApplyOutcomes(group_id, snapshot_index, committed_entries, applied_index);
+        const position = try self.publishApplyOutcomes(group_id, snapshot_index, committed_entries, applied_index);
         // The tracker may allocate. Do not hold applied_mutex while publishing.
-        errdefer notice.finish(self, group_id, false);
-        try self.read_barriers.noteApplied(group_id, notice.position);
-        notice.finish(self, group_id, true);
-    }
-
-    // A writer can observe its durable outcome before a reader can use
-    // that position. Retain a notification only when this group has
-    // observers. The common case needs no second lock or allocation.
-    const ApplyNotice = struct {
-        position: u64,
-        signal: ?*CompletionGroup = null,
-        retirements: u64 = 0,
-
-        fn finish(notice: ApplyNotice, sm: *RaftTableApplyStateMachine, group: u64, published: bool) void {
-            const signal = notice.signal orelse return;
-            lockAtomic(&sm.applied_mutex);
-            defer sm.applied_mutex.unlock();
-            defer sm.releaseCompletionGroupLocked(group);
-            if (!published or signal.retirements != notice.retirements or
-                notice.position <= signal.published_index) return;
-            signal.published_index = notice.position;
-            sm.notifyProgressLocked(signal);
-        }
-    };
-
-    fn notifyProgressLocked(self: *RaftTableApplyStateMachine, signal: *CompletionGroup) void {
-        if (signal.observers == 0) return;
-        _ = signal.published.fetchAdd(1, .release);
-        std.Io.futexWake(self.apply_outcome_io, u32, &signal.published.raw, std.math.maxInt(u32));
+        // It owns both the visible cursor and notifications of its advance.
+        try self.read_barriers.noteApplied(group_id, position);
     }
 
     fn publishApplyOutcomes(
@@ -3124,7 +3013,7 @@ pub const RaftTableApplyStateMachine = struct {
         snapshot_index: u64,
         committed_entries: []const raft_engine.core.Entry,
         applied_index: u64,
-    ) !ApplyNotice {
+    ) !u64 {
         lockAtomic(&self.applied_mutex);
         defer self.applied_mutex.unlock();
 
@@ -3166,17 +3055,7 @@ pub const RaftTableApplyStateMachine = struct {
         // cannot strand confirmed progress or require another cache-lock pass.
         if (wake_outcomes) self.notifyCompletionGroupLocked(group_id, true);
         if (applied_index > existing) self.notifyCompletionGroupLocked(group_id, false);
-        var notice = ApplyNotice{ .position = @max(existing, applied_index) };
-        if (self.progress_waiters != 0) {
-            if (self.completion_groups.get(group_id)) |signal| {
-                if (signal.observers != 0 and notice.position > signal.published_index) {
-                    signal.references += 1;
-                    notice.signal = signal;
-                    notice.retirements = signal.retirements;
-                }
-            }
-        }
-        return notice;
+        return @max(existing, applied_index);
     }
 
     fn registerApplyOutcomeWaiter(
@@ -3328,13 +3207,6 @@ pub const RaftTableApplyStateMachine = struct {
 
         _ = self.applied_indexes.remove(group_id);
         _ = self.retry_apply_checkpoints.remove(group_id);
-        // Notify while the group signal is pinned by registrations. Parked
-        // waiters retain their own references until they observe retirement.
-        if (self.completion_groups.get(group_id)) |signal| {
-            signal.retirements +%= 1;
-            signal.published_index = 0;
-            self.notifyProgressLocked(signal);
-        }
         self.notifyCompletionGroupLocked(group_id, true);
         self.notifyCompletionGroupLocked(group_id, false);
         var outcomes = self.apply_outcomes.iterator();
@@ -12483,9 +12355,9 @@ pub const DataServer = struct {
                 if (wait_ns) |remaining| if (remaining > 0) {
                     const watch = progress.pending[0].watch;
                     const Watch = RaftTableApplyStateMachine.ProgressWatch;
-                    const waiting_since = Watch.now(watch.sm);
+                    const waiting_since = Watch.now(watch.signal.io);
                     self.statement_stats.add(.close_progress_waits, 1);
-                    defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(watch.sm) -| waiting_since);
+                    defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(watch.signal.io) -| waiting_since);
                     _ = try watch.wait(waiting_since +| remaining);
                 };
                 if (self.background_jobs_shutdown.load(.acquire)) return;
@@ -12596,7 +12468,7 @@ pub const DataServer = struct {
         // routine sampling. QuePaxa and Raft publish the same apply epoch.
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
         var watch = if (retries.canWatch(job, goal) and self.statement_sweep.exhausted())
-            if (self.data_raft_apply) |apply| Watch.arm(apply, job.group, null) else null
+            if (self.data_raft_apply) |apply| Watch.arm(&apply.read_barriers, apply.apply_outcome_io, job.group, null) else null
         else
             null;
         defer if (watch) |armed| armed.deinit();
@@ -26024,8 +25896,8 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const apply = self.data_raft_apply orelse return null;
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
-        const end = Watch.now(apply) +| duration;
-        const watch = Watch.arm(apply, group, position) orelse return null;
+        const end = Watch.now(apply.apply_outcome_io) +| duration;
+        const watch = Watch.arm(&apply.read_barriers, apply.apply_outcome_io, group, position) orelse return null;
         errdefer watch.deinit();
         _ = try watch.wait(end);
         return watch.release();
@@ -67864,19 +67736,19 @@ fn consumerTests() type {
                 null,
             );
             defer sm.deinit();
-            try std.testing.expect(Watch.arm(&sm, 7, 5) == null);
+            try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 5) == null);
             try sm.publishAppliedReady(7, 0, &.{}, 5);
             try sm.publishAppliedReady(8, 0, &.{}, 5);
-            try std.testing.expect(Watch.arm(&sm, 7, 4) == null);
-            try std.testing.expect(Watch.arm(&sm, 7, 6) == null);
-            sm.progress_waiters = RaftTableApplyStateMachine.max_progress_waiters;
-            try std.testing.expect(Watch.arm(&sm, 7, 5) == null);
-            sm.progress_waiters = 0;
+            try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 4) == null);
+            try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6) == null);
+            sm.read_barriers.progress_waiters = antfly.raft.read_gate.AppliedReadTracker.max_progress_waiters;
+            try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 5) == null);
+            sm.read_barriers.progress_waiters = 0;
             {
                 // Race publication between registration and parking.
-                const first = Watch.arm(&sm, 7, 5).?;
+                const first = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 5).?;
                 defer first.deinit();
-                const second = Watch.arm(&sm, 7, 5).?;
+                const second = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 5).?;
                 defer second.deinit();
                 try std.testing.expect(first.signal == second.signal);
                 try sm.publishAppliedReady(8, 0, &.{}, 6);
@@ -67886,34 +67758,65 @@ fn consumerTests() type {
                 sm.applied_mutex.unlock();
                 try std.testing.expect(!try first.wait(0));
                 try sm.publishAppliedReady(7, 0, &.{}, 6);
-                try std.testing.expect(try first.wait(Watch.now(&sm) +| std.time.ns_per_ms));
+                try std.testing.expect(try first.wait(Watch.now(sm.apply_outcome_io) +| std.time.ns_per_ms));
                 try std.testing.expect(try second.wait(0));
                 try std.testing.expectEqual(0, sm.read_barrier_waiters.count());
                 try std.testing.expectEqual(0, sm.apply_outcomes.count());
             }
             try std.testing.expectEqual(0, sm.completion_groups.count());
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             {
                 // The replacement may publish the same index before the old
                 // waiter runs. Only the old watch must observe a transition.
-                const old = Watch.arm(&sm, 7, 6).?;
+                const old = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?;
                 RaftTableApplyStateMachine.retireGroup(&sm, 7);
-                try std.testing.expect(Watch.arm(&sm, 7, 6) == null);
+                try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6) == null);
                 try sm.publishAppliedReady(7, 0, &.{}, 6);
-                const fresh = Watch.arm(&sm, 7, 6).?;
+                const fresh = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?;
                 defer fresh.deinit();
                 try std.testing.expect(try old.wait(0));
                 try std.testing.expect(old.release() == .replaced);
                 try std.testing.expect(!try fresh.wait(0));
             }
             try std.testing.expectEqual(0, sm.completion_groups.count());
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             // A timeout releases the registration but never fabricates a read.
             var server: DataServer = undefined;
             server.data_raft_apply = &sm;
             try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1)).? == .unchanged);
             try std.testing.expectEqual(0, sm.completion_groups.count());
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
+        }
+
+        test "data raft read safety barrier observes publication after a write without earlier subscribers" {
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-progress-between-outcome-and-publication",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            const Watch = RaftTableApplyStateMachine.ProgressWatch;
+            try sm.publishAppliedReady(7, 0, &.{}, 5);
+            const durable = try sm.publishApplyOutcomes(7, 0, &.{}, 6);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
+            const observer = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 5).?;
+            try std.testing.expect(!try observer.wait(0));
+            try sm.read_barriers.noteApplied(7, durable);
+            try std.testing.expect(try observer.wait(0));
+            try std.testing.expectEqual(6, observer.release().applied);
+
+            // A recovered completed prefix can advance with no new apply callback.
+            const next = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?;
+            sm.read_barriers.noteDelivered(7, 7);
+            try std.testing.expect(!try next.wait(0));
+            try sm.read_barriers.noteApplied(7, 7);
+            try std.testing.expectEqual(7, next.release().applied);
+            const stopping = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 7).?;
+            sm.read_barriers.setAccepting(false);
+            try std.testing.expect(try stopping.wait(0));
+            try std.testing.expect(stopping.release() == .replaced);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
         }
 
         test "data raft read safety barrier reopens the last busy close once after its own apply" {
@@ -67944,7 +67847,7 @@ fn consumerTests() type {
             try std.testing.expect(!Schedule.preProposalBusy(error.SqlRelationOwnerChanged));
             try std.testing.expect(Schedule.preProposalBusy(error.RaftApplyWriterUnavailable));
             {
-                const watch = Watch.arm(&sm, visit.group, null).?;
+                const watch = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, visit.group, null).?;
                 try sm.publishAppliedReady(8, 0, &.{}, 6);
                 try std.testing.expect(!try watch.wait(0));
                 // Completion raced the last pre-proposal conflict. No
@@ -67963,16 +67866,16 @@ fn consumerTests() type {
                 try std.testing.expectEqual(1, schedule.pendingSlots());
             }
             {
-                const old = Watch.arm(&sm, 7, null).?;
+                const old = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, null).?;
                 RaftTableApplyStateMachine.retireGroup(&sm, 7);
                 try sm.publishAppliedReady(7, 0, &.{}, 9);
                 try std.testing.expect(try old.wait(0));
                 try std.testing.expect(old.release() == .replaced);
-                const current = Watch.arm(&sm, 7, null).?;
+                const current = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, null).?;
                 defer current.deinit();
-                try std.testing.expect(!try current.wait(Watch.now(&sm) +| 1));
+                try std.testing.expect(!try current.wait(Watch.now(sm.apply_outcome_io) +| 1));
             }
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             try std.testing.expectEqual(0, sm.completion_groups.count());
         }
 
@@ -68007,7 +67910,7 @@ fn consumerTests() type {
                 job.group = id;
                 try sm.publishAppliedReady(id, 0, &.{}, 5);
                 try std.testing.expect(queue.canWatch(job, goal));
-                pending.postpone(job, goal, Watch.arm(&sm, id, 5).?);
+                pending.postpone(job, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, id, 5).?);
             }
             try std.testing.expectEqual(Schedule.minimum_spacing, pending.budget(0, 0, end).?);
             try std.testing.expectEqual(2, pending.budget(0, end - 2, end).?);
@@ -68018,25 +67921,24 @@ fn consumerTests() type {
             const delayed = try sm.publishApplyOutcomes(8, 0, &.{}, 6);
             try std.testing.expectEqual(5, sm.read_barriers.appliedIndex(8));
             try std.testing.expect(!pending.pending[1].watch.notified());
-            const newer = Watch.arm(&sm, 8, 6).?;
-            try sm.read_barriers.noteApplied(8, delayed.position);
-            delayed.finish(&sm, 8, true);
+            try std.testing.expect(Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 8, 6) == null);
+            try sm.read_barriers.noteApplied(8, delayed);
+            const newer = Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 8, 6).?;
             try std.testing.expect(newer.release() == .unchanged);
             // Group 7 is stationary. A ready sibling must prevent parking.
             try std.testing.expect(pending.budget(0, 0, end) == null);
             try sm.publishAppliedReady(9, 0, &.{}, 6);
-            // The publisher may still own the mutex when a watch wakes.
+            // The publisher may still own the tracker when a watch wakes.
             {
-                lockAtomic(&sm.applied_mutex);
-                defer sm.applied_mutex.unlock();
+                lockAtomic(&sm.read_barriers.mutex);
+                defer sm.read_barriers.mutex.unlock();
                 try std.testing.expect(try pending.pending[2].watch.wait(0));
             }
             // A notification retained across unmount cannot grant credit
             // to a replacement, even if it reuses the same group number.
-            const retired = try sm.publishApplyOutcomes(10, 0, &.{}, 6);
+            _ = try sm.publishApplyOutcomes(10, 0, &.{}, 6);
             RaftTableApplyStateMachine.retireGroup(&sm, 10);
             try sm.publishAppliedReady(10, 0, &.{}, 9);
-            retired.finish(&sm, 10, true);
             try std.testing.expectEqual(2, pending.resumeReady(&queue, &schedule, 123, 123, end, false));
             try std.testing.expectEqual(1, pending.count);
             for (8..10) |group| {
@@ -68047,8 +67949,8 @@ fn consumerTests() type {
                 try std.testing.expect(!queue.canWatch(next, goal));
             }
             try std.testing.expectEqual(0, queue.count);
-            try std.testing.expectEqual(1, sm.progress_waiters);
-            try std.testing.expectEqual(1, sm.completion_groups.count());
+            try std.testing.expectEqual(1, sm.read_barriers.progress_waiters);
+            try std.testing.expectEqual(0, sm.completion_groups.count());
 
             // A sibling completing a little later still has the remainder
             // of the original grace, even after a different owner retired.
@@ -68056,17 +67958,15 @@ fn consumerTests() type {
             try sm.publishAppliedReady(7, 0, &.{}, 6);
             try std.testing.expectEqual(1, pending.resumeReady(&queue, &schedule, 125, 125, end, true));
             try std.testing.expectEqual(7, queue.pop().group);
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             try std.testing.expectEqual(0, sm.completion_groups.count());
 
-            // A failed tracker and canceled sweep must release both the
-            // observer's and the in-flight publisher's references.
-            pending.postpone(visit, goal, Watch.arm(&sm, 7, 6).?);
-            const failed = try sm.publishApplyOutcomes(7, 0, &.{}, 7);
-            failed.finish(&sm, 7, false);
+            // On tracker failure a canceled sweep still releases its subscription.
+            pending.postpone(visit, goal, Watch.arm(&sm.read_barriers, sm.apply_outcome_io, 7, 6).?);
+            _ = try sm.publishApplyOutcomes(7, 0, &.{}, 7);
             try std.testing.expect(!pending.pending[0].watch.notified());
             try std.testing.expectEqual(1, pending.cancel(&schedule));
-            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
             try std.testing.expectEqual(0, sm.completion_groups.count());
         }
 
