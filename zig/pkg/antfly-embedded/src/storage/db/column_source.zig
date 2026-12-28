@@ -1095,7 +1095,8 @@ pub const Row = struct {
     }
     fn internal(name: []const u8) bool {
         const hierarchy = @import("../hierarchy_navigation.zig");
-        return std.mem.eql(u8, name, hierarchy.unit_fingerprint_field) or std.mem.eql(u8, name, hierarchy.grouped_unit_revision_envelope_field);
+        inline for (hierarchy.hierarchy_internal_fields) |field| if (std.mem.eql(u8, name, field)) return true;
+        return false;
     }
     fn stripInternal(value_ptr: *std.json.Value) void {
         if (value_ptr.* != .object) return;

@@ -98,15 +98,104 @@ pub fn isRepairKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, repair_record_name_prefix);
 }
 
+/// A complete replacement supplies a physical extraction inventory and
+/// clears the old replay receipt. Partial pages clear the receipt but
+/// deliberately keep the prior directory until their generation commits.
+/// Match the encoded document and producer together (including binary
+/// keys). A private generation may outlive a delete and recreation.
+pub fn replacedHeads(a: Allocator, txn: anytype, store: *@import("../docstore.zig").DocStore, writes: anytype, deletes: []const []const u8, buffers: anytype) !void {
+    const publication = @import("artifact_publication.zig");
+    const active = (try publication.authority(txn)) orelse return;
+    if (!try @import("artifact_catalog_activation.zig").repairFenced(txn, active)) return;
+    var states = std.StringHashMapUnmanaged([]const u8).empty;
+    defer states.deinit(a);
+    for (writes) |write| {
+        if (assetStateName(write.key) == null) continue;
+        try states.put(a, write.key, write.value);
+    }
+    const Txn = @import("../docstore.zig").DocStore.Txn;
+    var scan: ?Txn = null;
+    defer if (scan) |*read| read.abort();
+    var cursor: ?Txn.CursorAdapter = null;
+    defer if (cursor) |*rows| rows.close();
+    var retiring = @import("document_extraction_merge.zig").Members{ .entries = deletes };
+    defer retiring.deinit(a);
+    for (deletes) |receipt| {
+        if (!internal_keys.isAssetReprocessReceiptKey(receipt)) continue;
+        const kind = internal_keys.findComponentTerminator(receipt, 1).? + 2;
+        const key = try a.dupe(u8, receipt);
+        var owned = true;
+        defer if (owned) a.free(key);
+        key[kind] = internal_keys.asset_state_kind;
+        const replacement = states.fetchRemove(key) orelse continue;
+        key[kind] = internal_keys.extraction_generation_head_kind;
+        if (!try txn.contains(key)) continue;
+        if (scan == null) {
+            scan = try store.beginCurrentScanTxn();
+            cursor = try scan.?.openPhysicalKeyCursorAdapter();
+        }
+        try retireShadowedUnits(a, &cursor.?, key, kind, replacement.value, &retiring, buffers);
+        try buffers.owned_delete_keys.append(a, key);
+        owned = false;
+        try buffers.delete_keys.append(a, key);
+    }
+}
+
+/// Removing a directory restores physical point reads. A previous shrink
+/// may have hidden rows absent from the last logical inventory. At this
+/// transition only, seek their exact prefix under the apply lock. Borrow
+/// keys and keep only extra tombstones, including across old seed packets.
+fn retireShadowedUnits(a: Allocator, cursor: anytype, head: []const u8, kind: usize, state: []const u8, retiring: *@import("document_extraction_merge.zig").Members, buffers: anytype) !void {
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(a);
+    try prefix.ensureTotalCapacity(a, head.len + internal_keys.encodedComponentLen("asset") + 1);
+    prefix.appendSliceAssumeCapacity(head[0..kind]);
+    prefix.appendAssumeCapacity(internal_keys.artifact_kind);
+    try internal_keys.appendEncodedComponent(&prefix, a, "asset");
+    prefix.appendSliceAssumeCapacity(head[kind + 1 ..]);
+    prefix.appendAssumeCapacity(internal_keys.document_unit_record_kind);
+    var row = (try cursor.seekAtOrAfter(prefix.items)) orelse return;
+    if (!std.mem.startsWith(u8, row.key, prefix.items)) return;
+    const inventory = try std.json.parseFromSlice(struct { unit_keys: []const []const u8 }, a, state, .{ .ignore_unknown_fields = true });
+    defer inventory.deinit();
+    var current = @import("document_extraction_merge.zig").Members{ .entries = inventory.value.unit_keys };
+    defer current.deinit(a);
+    var i: usize = 0;
+    while (std.mem.startsWith(u8, row.key, prefix.items)) : (i += 1) {
+        if (internal_keys.isDocumentUnitArtifactRecordKey(row.key) and
+            !try current.contains(a, i, row.key) and !try retiring.contains(a, i, row.key))
+        {
+            try buffers.owned_delete_keys.ensureUnusedCapacity(a, 1);
+            try buffers.delete_keys.ensureUnusedCapacity(a, 1);
+            const key = try a.dupe(u8, row.key);
+            buffers.owned_delete_keys.appendAssumeCapacity(key);
+            buffers.delete_keys.appendAssumeCapacity(key);
+        }
+        row = (try cursor.next()) orelse break;
+    }
+}
+
 pub fn isScalarSeedKey(key: []const u8) bool {
     return hasSeedPrefix(seedName(key) orelse return false, record_name_prefix);
 }
 
-fn seedName(key: []const u8) ?[]const u8 {
+fn assetStateName(key: []const u8) ?[]const u8 {
     if (key.len == 0 or key[0] != internal_keys.user_namespace) return null;
     const kind = (internal_keys.findComponentTerminator(key, 1) orelse return null) + 2;
     if (kind >= key.len or key[kind] != internal_keys.asset_state_kind) return null;
-    const name = key[kind + 1 ..];
+    return key[kind + 1 ..];
+}
+
+pub fn isModelState(key: []const u8, value: []const u8) bool {
+    if (!@import("enrichment/asset_producer.zig").ModelReceipt.recognized(value)) return false;
+    const name = assetStateName(key) orelse return false;
+    if (std.mem.startsWith(u8, name, "\x00\xff")) return false;
+    const end = internal_keys.findComponentTerminator(name, 0) orelse return false;
+    return end > 0 and end + 2 == name.len;
+}
+
+fn seedName(key: []const u8) ?[]const u8 {
+    const name = assetStateName(key) orelse return null;
     if (!std.mem.startsWith(u8, name, "\x00\xff")) return null;
     return name;
 }
@@ -478,32 +567,135 @@ fn repairPayloadOffset(bytes: []const u8) !usize {
     return repair_header_size;
 }
 
+/// Upgrade only paired repair receipts, before any store write borrows
+/// their values. Index borrowed keys once. A packet can span many documents
+/// and producers, in any order. Never copy or hash the accumulated pages.
+pub fn orderRepairReceipts(a: Allocator, writes: []@import("types.zig").BatchWrite, entry: @import("types.zig").OrderedApplyReceipt) !bool {
+    const intent = @import("artifact_reprocess_intent.zig");
+    var receipts: std.StringHashMapUnmanaged(*@import("types.zig").BatchWrite) = .empty;
+    defer receipts.deinit(a);
+    for (writes) |*write| {
+        if (internal_keys.isAssetReprocessReceiptKey(write.key)) try receipts.put(a, write.key, write);
+    }
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(a);
+    var paired = false;
+    for (writes) |write| {
+        const name = seedName(write.key) orelse continue;
+        const producer = seedSuffix(name, repair_record_name_prefix) orelse continue;
+        // Reuse the encoded document and producer components, including
+        // any escaped NULs. Only the record kind and seed prefix change.
+        key.clearRetainingCapacity();
+        try key.appendSlice(a, write.key[0 .. write.key.len - name.len - 1]);
+        try key.append(a, internal_keys.asset_reprocess_receipt_kind);
+        try key.appendSlice(a, producer);
+        try key.appendSlice(a, name[name.len - 2 ..]);
+        const receipt = receipts.get(key.items) orelse return error.InvalidArtifactSeed;
+        const revision = (try repairRevision(write.value)).?;
+        const ordered = try intent.orderedRepairReceipt(receipt.value, revision.digest, entry.index);
+        const owned = try a.dupe(u8, &ordered);
+        a.free(receipt.value);
+        receipt.value = owned;
+        paired = true;
+    }
+    return paired;
+}
+
 pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
     if (try repairPayloadOffset(record) == repair_header_size)
         std.mem.writeInt(u64, record[44..52], sequence, .little);
 }
 
+// Both encodings include at least the magic after the original 40 bytes.
+// This also covers the current sequence header and the first payload byte.
+const RepairHeader = [40 + partial_magic.len]u8;
+
+/// Read from the caller's pinned snapshot. A range-capable store need
+/// only fetch the header. Release other stores' value pins immediately.
+pub fn readRepairHeader(a: Allocator, txn: anytype, key: []const u8) !RepairHeader {
+    const size = @sizeOf(RepairHeader);
+    if (comptime @hasDecl(@TypeOf(txn.*), "openReadScope")) {
+        var scope = try txn.openReadScope(a);
+        defer scope.close();
+        const raw = if (scope.supportsRange()) try scope.probePrefix(key, size) else try scope.get(key);
+        if (raw.len < size) return error.InvalidArtifactSeed;
+        return raw[0..size].*;
+    }
+    const raw = try txn.get(key);
+    if (raw.len < size) return error.InvalidArtifactSeed;
+    return raw[0..size].*;
+}
+
 /// A pending review and a reprocess both target generation + 1. Let the
 /// accepted operation publish before another writer claims that generation.
 /// A reprocess may still retry its own failed work when there is no repair.
-pub fn checkPublicationSlot(a: Allocator, core: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, submitting_review: bool) !void {
+pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, review_execution: ?[]const u8, observed: u64) !void {
     const intents = @import("artifact_reprocess_intent.zig");
     const id = try intents.keyAlloc(a, key, name);
     defer a.free(id);
-    const current = try core.getStoreValue(a, id) orelse return;
-    defer a.free(current);
+    const current = read.get(id) catch |err| if (err == error.NotFound) return else return err;
     if (!try intents.pending(current, producer_json, generation)) return;
-    if (submitting_review) return error.VersionConflict;
-    const repair_id = try repairKeyAlloc(a, key, name);
-    defer a.free(repair_id);
-    const record = try core.getStoreValue(a, repair_id) orelse return;
-    defer a.free(record);
     const receipt_id = try intents.receiptKeyAlloc(a, key, name);
     defer a.free(receipt_id);
-    const receipt = try core.getStoreValue(a, receipt_id) orelse return error.VersionConflict;
-    defer a.free(receipt);
+    const raw = read.get(receipt_id) catch |err| if (err == error.NotFound) null else return err;
+    if (review_execution == null) if (raw) |receipt| {
+        // Ordered requests carry their kind. Only legacy local receipts
+        // need to consult the potentially large accumulated repair record.
+        if (intents.orderedRepairDigest(receipt) != null) return error.VersionConflict;
+        if (intents.orderedDigest(receipt) != null) return;
+    };
+    const record = if (review_execution == null) blk: {
+        const repair_id = try repairKeyAlloc(a, key, name);
+        defer a.free(repair_id);
+        break :blk readRepairHeader(a, read, repair_id) catch |err| if (err == error.NotFound) return else return err;
+    } else null;
+    const receipt = raw orelse return error.VersionConflict;
     const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
-    if (try repairPending(record, generation, sequence)) return error.VersionConflict;
+    if (review_execution) |policy| {
+        // A superseded model job cannot publish. Do not let its abandoned
+        // generation block the next correction. Missing evidence fails shut.
+        if (!try intents.sourceSuperseded(a, read, key, receipt, sequence) and
+            try intents.stillApplies(a, receipt, producer_json, policy, observed)) return error.VersionConflict;
+    } else if (try repairPending(&record.?, generation, sequence)) return error.VersionConflict;
+}
+
+test "content aware OCR model rotation releases only superseded slots to transcript reviewers" {
+    const intents = @import("artifact_reprocess_intent.zig");
+    const Reader = struct {
+        id: []const u8,
+        target: []const u8,
+        receipt: ?[]const u8,
+        primary: []const u8,
+        revision: [8]u8 = @splat(0),
+        pub fn get(self: *@This(), key: []const u8) error{ NotFound, ReadFailed }![]const u8 {
+            if (std.mem.eql(u8, self.id, key)) return self.target;
+            if (std.mem.eql(u8, key, self.primary)) return &self.revision;
+            return self.receipt orelse error.NotFound;
+        }
+    };
+    const a = std.testing.allocator;
+    const active =
+        \\{"ocr_reader_model":"new"}
+    ;
+    const other =
+        \\{"ocr_reader_model":"later"}
+    ;
+    const binding = @import("types.zig").ModelRotation.bind(false, "old", "recipe", "new", "");
+    const selected = try intents.ModelSelection.init(binding, .all, 0);
+    const target = intents.modelTarget("recipe", 4);
+    var receipt = intents.modelReceipt(&target, selected.encode());
+    try intents.stampReceipt(&receipt, 5);
+    const primary = try @import("artifact_producer_readiness.zig").localPrimaryRevisionKeyAlloc(a, "doc");
+    defer a.free(primary);
+    var read = Reader{ .id = try intents.keyAlloc(a, "doc", "pdf"), .target = &target, .receipt = &receipt, .primary = primary };
+    std.mem.writeInt(u64, &read.revision, 5, .little);
+    defer a.free(read.id);
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0));
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other, 0);
+    std.mem.writeInt(u64, &read.revision, 6, .little);
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0);
+    read.receipt = null;
+    try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other, 0));
 }
 
 pub fn repairPending(record: []const u8, generation: u64, receipt_sequence: u64) !bool {
@@ -611,6 +803,35 @@ pub fn extractionBindingFingerprint(record: ?[]const u8, source_url: []const u8,
     const expected = extractionSourceDigest(source_url, config_json);
     if (!std.mem.eql(u8, bytes[extraction_magic.len..][0..32], &expected)) return null;
     return bytes[extraction_magic.len + 32 ..];
+}
+
+/// A metadata fingerprint used to suppress the separate full-seed
+/// binding. Rich imports still have a seeded route, and the legacy text
+/// route cannot contain a generated OCR or transcription result. A stale
+/// binding from a different generation must not suppress a generated PDF.
+pub fn protectsExtraction(a: Allocator, manifest: ?[]const u8, marker: ?[]const u8) !bool {
+    const raw = manifest orelse return false;
+    const parsed = try @import("enrichment/document_extraction_completion.zig").parseHeader(a, raw);
+    defer parsed.deinit();
+    return protectsExtractionHeader(&parsed.value, marker);
+}
+
+pub fn protectsExtractionHeader(h: *const @import("enrichment/document_extraction_completion.zig").ManifestHeader, marker: ?[]const u8) bool {
+    const route = h.route_type orelse return false;
+    if (std.mem.eql(u8, route, "seeded") or std.mem.eql(u8, route, "text")) return true;
+    const bytes = marker orelse return false;
+    return bytes.len > extraction_magic.len + 32 and std.mem.startsWith(u8, bytes, extraction_magic) and
+        std.mem.eql(u8, bytes[extraction_magic.len + 32 ..], h.source_fingerprint);
+}
+
+test "model replay protects complete extraction seeds without trusting stale bindings" {
+    const a = std.testing.allocator;
+    const marker = try encodeExtractionBindingAlloc(a, "file", "{}", "prior");
+    defer a.free(marker);
+    try std.testing.expect(try protectsExtraction(a, "{\"route_type\":\"seeded\"}", null));
+    try std.testing.expect(try protectsExtraction(a, "{\"route_type\":\"text\"}", null));
+    try std.testing.expect(!try protectsExtraction(a, "{\"route_type\":\"pdf\",\"source_fingerprint\":\"current\"}", marker));
+    try std.testing.expect(!try protectsExtraction(a, null, marker));
 }
 
 test "seeded extraction bindings name their exact source" {
@@ -915,6 +1136,51 @@ test "seeded chunk records bind to their exact input" {
     const key = try keyAlloc(alloc, "doc:a", "body_chunks_v1");
     defer alloc.free(key);
     try std.testing.expect(internal_keys.isRestoreArtifactKey(key));
+}
+
+test "content aware OCR ordered repairs pair interleaved producers and keep the page digest through retry" {
+    const a = std.testing.allocator;
+    const intent = @import("artifact_reprocess_intent.zig");
+    const target = intent.encode("recipe", 2);
+    const Harness = struct {
+        fn run(alloc: Allocator, selected: *const [intent.encoded_len]u8) !void {
+            // Fixture allocations are independent of the receipt allocator.
+            const fixture = std.testing.allocator;
+            var writes: [4]@import("types.zig").BatchWrite = undefined;
+            var initialized: usize = 0;
+            defer for (0..initialized) |i| {
+                fixture.free(writes[i].key);
+                fixture.free(writes[i].value);
+                fixture.free(writes[3 - i].key);
+                alloc.free(writes[3 - i].value);
+            };
+            const names = [_][]const u8{ "a\x00b", "a" };
+            for (names, 0..) |name, i| {
+                const key = try repairKeyAlloc(fixture, "p\x00df", name);
+                errdefer fixture.free(key);
+                const edit_value = try mergeRepairAlloc(fixture, null, "pdf", name,
+                    \\{"repair":{"generation":1,"source_fingerprint":"old"},"units":[{"page_number":1,"text":"edit"}]}
+                );
+                errdefer fixture.free(edit_value);
+                const receipt = try intent.receiptKeyAlloc(fixture, "p\x00df", name);
+                errdefer fixture.free(receipt);
+                writes[i] = .{ .key = key, .value = edit_value };
+                writes[3 - i] = .{ .key = receipt, .value = try alloc.dupe(u8, &intent.newReceipt(selected)) };
+                initialized += 1;
+            }
+            try std.testing.expect(try orderRepairReceipts(alloc, &writes, .{ .term = 1, .index = 103 }));
+            for (0..names.len) |i| {
+                const revision = (try repairRevision(writes[i].value)).?.digest;
+                const receipt = writes[3 - i].value;
+                try std.testing.expectEqual(@as(?u64, 103), intent.receiptSequence(receipt, selected));
+                try std.testing.expectEqual(revision, intent.orderedRepairDigest(receipt).?);
+                var buffer: intent.RetryBuffer = undefined;
+                const retried = intent.retryInto(&buffer, receipt, 103, .{ .retry_at_ms = 90, .reason = .transient, .stage = .publication }).?;
+                try std.testing.expectEqual(revision, intent.orderedRepairDigest(retried).?);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Harness.run, .{&target});
 }
 
 test "page repair accumulation binds all supplied outputs to the exact source" {

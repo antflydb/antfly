@@ -2030,8 +2030,10 @@ pub const Runtime = struct {
                 raw.location != null or raw.credentials_path != null or raw.capability_token != null or raw.capability_revision != null)
                 return error.InvalidReaderConfig;
 
+            // Readers append /chat/completions to the same OpenAI-compatible
+            // base as an inline adapter. The native extractor uses /ai/run.
             const owned_endpoint = if (connection.url == null and raw.provider == .cloudflare)
-                try extracting.cloudflare.endpoint(alloc, connection.account_id orelse return error.InvalidReaderConfig, reference.model)
+                try reader_config.cloudflare.baseUrl(alloc, connection.account_id, null)
             else
                 null;
             errdefer if (owned_endpoint) |url| alloc.free(url);
@@ -5595,6 +5597,35 @@ test "asset producer runtime resolves a managed reader connection" {
     var overridden = requested;
     overridden.base_url = "https://caller.internal";
     try std.testing.expectError(error.InvalidReaderConfig, runtime.resolveReaderConfig(a, overridden));
+}
+
+test "asset producer runtime resolves a managed reader connection for Cloudflare chat after rotation" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"workers":{"kind":"inference","capabilities":["models.read"],"inference":{"provider":"cloudflare","account_id":"worker-account","gateway_id":"worker-gateway","api_key":"fixture-key"}}}}
+    );
+    defer config.deinit();
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .inference_connections = &config.connections });
+    defer runtime.deinit();
+    const recipe =
+        \\{"type":"reader","config":{"provider":"cloudflare","model":"connections/workers/models/@cf/vendor/old"}}
+    ;
+    const policy =
+        \\{"invocation_model":"connections/workers/models/@cf/mistralai/mistral-small-3.1-24b-instruct"}
+    ;
+    var invocation = try asset_producer.parseInvocation(a, recipe, policy);
+    defer invocation.deinit(a);
+    var parsed = try std.json.parseFromSlice(readers.Config, a, invocation.config_json, .{});
+    defer parsed.deinit();
+    var resolved = try runtime.resolveReaderConfig(a, parsed.value);
+    defer resolved.deinit(a);
+    try std.testing.expectEqualStrings("@cf/mistralai/mistral-small-3.1-24b-instruct", resolved.config.model.?);
+    try std.testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/worker-account/ai/v1", resolved.endpoint.?);
+    try std.testing.expectEqualStrings(resolved.endpoint.?, resolved.config.base_url.?);
+    try std.testing.expectEqualStrings("fixture-key", resolved.config.api_key.?);
+    try std.testing.expectEqualStrings("worker-gateway", resolved.config.gateway_id.?);
 }
 
 test "asset producer runtime resolves native extraction through the configured inference connection" {

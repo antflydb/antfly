@@ -66,20 +66,34 @@ fn canonical(hash: *Hash, alloc: std.mem.Allocator, value: std.json.Value) anyer
     frame(hash, "end");
 }
 pub fn digest(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []const u8, resolvers: []const u8) ![32]u8 {
-    return digestImpl(alloc, indexes, enrichments, resolvers, false);
+    return digestImpl(alloc, indexes, enrichments, resolvers, .current);
 }
 
 /// Validate existing immutable commands without rewriting their signed proof
 /// material. New commands always use policy-independent semantic identity.
 pub fn legacyDigest(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []const u8, resolvers: []const u8) ![32]u8 {
-    return digestImpl(alloc, indexes, enrichments, resolvers, true);
+    return digestImpl(alloc, indexes, enrichments, resolvers, .legacy);
 }
 
-fn digestImpl(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []const u8, resolvers: []const u8, legacy: bool) ![32]u8 {
+/// Compare execution overrides across v0.3 and current catalogs. The
+/// earlier writer omitted the empty context-source field. Never change
+/// the identity of a persisted command or authorize new context inputs.
+pub const ContextEncoding = enum { implicit, explicit };
+pub const ExecutionIdentity = struct { digest: [32]u8, context: ContextEncoding };
+
+pub fn executionIdentity(alloc: std.mem.Allocator, enrichments: []const u8) !ExecutionIdentity {
+    var encoding: ContextEncoding = .implicit;
+    const normalized = try digestImpl(alloc, "", enrichments, "", .{ .execution = &encoding });
+    return .{ .digest = normalized, .context = encoding };
+}
+
+const Mode = union(enum) { current, legacy, execution: *ContextEncoding };
+
+fn digestImpl(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []const u8, resolvers: []const u8, mode: Mode) ![32]u8 {
     var hash = Hash.init(.{});
     frame(&hash, "antfly-row-derived-definitions-v1");
     if (indexes.len == 0) {
-        try producerDefinitions(&hash, alloc, enrichments, resolvers, legacy);
+        try producerDefinitions(&hash, alloc, enrichments, resolvers, mode);
         return hash.finalResult();
     }
     if (indexes.len < 12 or !std.mem.eql(u8, indexes[0..4], "AIDX")) return error.InvalidArtifactCatalogCommand;
@@ -106,7 +120,7 @@ fn digestImpl(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []cons
         frame(&definition, &.{kind});
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, config, .{});
         defer parsed.deinit();
-        if (!legacy and parsed.value == .object) _ = parsed.value.object.swapRemove("execution");
+        if (mode != .legacy and parsed.value == .object) _ = parsed.value.object.swapRemove("execution");
         try canonical(&definition, alloc, parsed.value);
         entry.* = .{ .name = name, .digest = definition.finalResult() };
     }
@@ -120,11 +134,11 @@ fn digestImpl(alloc: std.mem.Allocator, indexes: []const u8, enrichments: []cons
         if (i != 0 and std.mem.eql(u8, entries[i - 1].name, entry.name)) return error.InvalidArtifactCatalogCommand;
         frame(&hash, &entry.digest);
     }
-    try producerDefinitions(&hash, alloc, enrichments, resolvers, legacy);
+    try producerDefinitions(&hash, alloc, enrichments, resolvers, mode);
     return hash.finalResult();
 }
 
-fn producerDefinitions(hash: *Hash, alloc: std.mem.Allocator, enrichments: []const u8, resolvers: []const u8, legacy: bool) !void {
+fn producerDefinitions(hash: *Hash, alloc: std.mem.Allocator, enrichments: []const u8, resolvers: []const u8, mode: Mode) !void {
     for ([_][]const u8{ enrichments, resolvers }, [_][]const u8{ "enrichments", "resolvers" }) |raw, family| {
         if (raw.len == 0) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
@@ -147,12 +161,20 @@ fn producerDefinitions(hash: *Hash, alloc: std.mem.Allocator, enrichments: []con
         for (rows.array.items, entries) |raw_value, *entry| {
             if (raw_value != .object) return error.InvalidArtifactCatalogCommand;
             var value = raw_value;
-            if (!legacy and std.mem.eql(u8, family, "enrichments")) {
+            if (mode != .legacy and std.mem.eql(u8, family, "enrichments")) {
                 // Only declaration-level execution is operational. Never strip
                 // similarly named fields inside a provider recipe or schema.
                 value.object = try value.object.clone(projection_arena.allocator());
                 if (value.object.getPtr("execution_json")) |policy| policy.* = .{ .string = "" };
                 _ = value.object.swapRemove("execution");
+                if (mode == .execution) {
+                    if (value.object.get("context_sources_json")) |sources| {
+                        // The current writer emits this field on every row.
+                        mode.execution.* = .explicit;
+                        if (sources == .string and sources.string.len == 0)
+                            _ = value.object.swapRemove("context_sources_json");
+                    }
+                }
             }
             if (dictionary) |projections| if (value.object.get("projection_ref")) |reference| {
                 if (reference != .string or projections != .object) return error.InvalidArtifactCatalogCommand;

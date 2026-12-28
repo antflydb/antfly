@@ -8012,7 +8012,7 @@ pub const HostedProvisionedTableReadSource = struct {
         return switch (route) {
             .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation)).documentArtifactManifestGroupLocalControlled(alloc, group_id, table_name, doc_key, artifact_name, consistency, opts),
             .remote => |remote| documentArtifactManifestRemoteControlled(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, doc_key, artifact_name, opts) catch |err| switch (err) {
-                error.UnexpectedHttpStatus, error.NotFound => null,
+                error.NotFound => null,
                 else => err,
             },
         };
@@ -8031,7 +8031,7 @@ pub const HostedProvisionedTableReadSource = struct {
         return switch (route) {
             .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{}, null)).documentArtifactManifestsGroupLocal(alloc, group_id, table_name, doc_key, consistency),
             .remote => |remote| documentArtifactManifestsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, doc_key) catch |err| switch (err) {
-                error.UnexpectedHttpStatus, error.NotFound => null,
+                error.NotFound => null,
                 else => err,
             },
         };
