@@ -15901,6 +15901,77 @@ state snapshots, or a re-run of the accepted rows). The references are
 llama.cpp (needs a GGUF that keeps the nextn tensors) and vLLM
 `Qwen4ExpMTP` on the NVFP4 checkpoint.
 
+### Planned speculative rounds: the round cost, 2026-12-28
+
+Planned speculation is opt-in (`ANTFLY_INFERENCE_PLANNED_SPECULATION=1`,
+b6632fd6f9): it is slower than planned greedy decode at every measured
+context, so a draft on the planned route otherwise leaves the request to
+planned greedy decode, and the CLI does not load the assistant at all
+(0c268b2e2a; E2B 713 MB against 1,023 MB with an unused assistant).
+
+What made a round slow, in the order found (wolfspider, E2B, plan stats):
+
+1. **Every round ran unguided.** The assistant activation was adopted by
+   tensor identity, a new foreign tensor every round, so each round
+   diverged from its record at the assistant's input concat: 0 of 8
+   forwards guided, 366 segments, and without frames every paged
+   attention waited on its own command buffer (a `sample` showed 99% in
+   `attention_paged_slot_device` `waitUntilCompleted`). Adopting it by
+   role (337905170a): 32 of 36 forwards guided; 18,291 tokens went from
+   0.5 to 22-29 tok/s.
+2. **Host round trips inside the round.** The verify's choices were host
+   argmax reads (now device tokens, 160cfceec7); the assistant's normed
+   queries went through a host clone in `reshape2dOwned` (Metal declines
+   that clone), ending a segment at every draft layer (now a device row
+   copy under plain KV, da5a3ee2df; 213 host reads per 64 tokens to 0,
+   eager calls 479 to 53).
+3. **A step and a batch per round.** The newest token ran as its own
+   one-row step before the drafts. The drafts now read the rows before it
+   and query its position, as llama.cpp's shared-KV Gemma 4 drafts do, and
+   the newest token is verify row 0 (fac79159c9): one target batch a round.
+
+Measured at 68bb1897da, 256 tokens (decode tok/s; ids equal greedy's
+unless noted):
+
+| Model, prompt | Greedy | Planned MTP k=2 / 3 / 4 | llama.cpp best MTP |
+| --- | ---: | --- | ---: |
+| E2B, 31 | 155 | 107-109 / 89-91 / 74 | 170 |
+| E2B, 18,291 | 132 | 40 / 36 / 22 | 168 |
+| E4B, 31 | 91 | 67 / 57 / 47 | 128 |
+| E4B, 18,291 | 78-80 | 23 / 16 / 15 | 114 |
+| A4B, 31 | 99-105 | 66-74 / 66 / 62, ids differ at k=4 and 5 | 112 |
+
+What remains, measured or traced:
+
+- **Long context is the prefill, not the rounds.** Per-encoder GPU time
+  (`ANTFLY_METAL_TRACE_ENCODER_TIMING`, E2B 18,291 tokens, 48 tokens): the
+  prompt's 18 chunks take 9,411 ms of GPU with the assistant against
+  2,858 ms without it, and the rounds 14.5 ms each (about two greedy
+  steps for 1.7 tokens). The decode timer starts while the prefill's GPU
+  tail still runs, so that tail lands in decode time. Cause (from the
+  routes, not yet confirmed by a fix): a draft model takes the request
+  off the live whole-model route (`config.draft_model == null` in
+  `native_generate`), and the standard Metal route always reserves full
+  history (`decoder_storage.routeCapacityPolicy`), so the sliding layers'
+  prefill attends the whole prompt. Prefill hidden capture
+  (`ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE=1`) changed
+  nothing (38.8 against 39.1 tok/s). Fix: planned rounds on the window
+  ring for the standard route, or the live route with a draft.
+- **26B-A4B, k = 4 and 5: the ids leave greedy's** after about 100 tokens
+  (row 0 of a five-row verify chose 528 where the one-row step chose 529,
+  a near tie). Five rows took `antfly_q4_0_linear_r8_ext4` where four took
+  the r4 schedule; a runtime row-invariant switch (68bb1897da,
+  `decoderRuntimeSetRowInvariantKernels`, with a 1-to-8-row bit-identity
+  test that passes) did not restore equality, so another row-dependent op
+  differs (candidates: the routed experts' grouped against shared input,
+  the F32 router's multi-row reduce, the row norms). MoE rounds stop at
+  three drafts (69f8498934).
+- **Host wait.** 1,825 ms of host wait against 518 ms of GPU per 64 short
+  tokens: one sync per round (the drafts and choices are read after the
+  frame) and three detach segments. Device-side accept and truncate are
+  not written.
+- CUDA was not measured (lowest priority there); Qwen4 MTP is not started.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
