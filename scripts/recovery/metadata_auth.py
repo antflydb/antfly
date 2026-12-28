@@ -41,7 +41,7 @@ from .quepaxa import (
     parse_consensus_owner,
 )
 from .replica_directories import Directory, data_auth_path, raft_catalog_location
-from .retained_inventory import validate_standalone_mounts
+from .retained_inventory import pin_inventory_mount, validate_standalone_mounts
 
 
 def default_catalog_auth(catalog, pins):
@@ -144,6 +144,19 @@ def _default_auth(auth, pins, family):
     return auth if any(auth.iterdir()) else None
 
 
+def _inventory_auth(root, pins, resolve):
+    # Only a missing replica volume explains a missing auth ancestor. A bad
+    # sibling on a mounted voter is still an invalid inventory.
+    if root in pins and pins[root] is None:
+        return None
+    try:
+        return resolve(root, pins)
+    except FileNotFoundError:
+        if pin_inventory_mount(root, pins):
+            raise
+        return None
+
+
 def require_data_auth(copies, base, pins):
     """Check primary inventories independently of voter-supplied path labels."""
     declared = set()
@@ -162,7 +175,7 @@ def require_data_auth(copies, base, pins):
             if primary.name == "table-db" and primary.parent.name.startswith("group-"):
                 disks.add(primary.parent.parent)
     for root in disks:
-        account = default_data_auth(root, pins)
+        account = _inventory_auth(root, pins, default_data_auth)
         if account is not None and account not in declared:
             raise ValueError(
                 "data inventory requires --auth-root for the account store"
@@ -199,7 +212,7 @@ def require_catalog_auth(copies, base, pins):
         if location:
             catalogs.add(location[0])
     for catalog in catalogs:
-        auth = default_catalog_auth(catalog, pins)
+        auth = _inventory_auth(catalog, pins, default_catalog_auth)
         if auth and auth / "directory.key" not in declared:
             raise ValueError(
                 "catalog inventory requires --auth-root for the account store"

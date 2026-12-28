@@ -39,6 +39,10 @@ from recovery.evidence import (
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
 from recovery.replica_directories import (
+    DATA_JOBS,
+    job_directory,
+    jobs_present,
+    transaction_sessions,
     group_projection,
     root_directories,
     table_directories,
@@ -101,6 +105,8 @@ def _projections(root, owner, data, primary, position, cache, layouts, copies):
     parts = validate_wal_owner(owner)
     disk = root.parent.parent
     targets = root_directories(parts[1])
+    if jobs_present(disk, DATA_JOBS):
+        targets.append(job_directory(DATA_JOBS, transaction_sessions(parts[1]).owner))
     targets.append(group_projection(parts[1], int(parts[2])))
     for target in targets:
         directory = disk / target.path
@@ -373,7 +379,7 @@ def collect(
         copies.extend(journal)
 
     manifest = {"version": 1, "copies": copies}
-    inventory(json.dumps(manifest))
+    inventory(json.dumps(manifest), mount_pins=auth_pins)
     metadata_auth.require_data_auth(copies, Path(), auth_pins)
     inputs.extend(auth_pins.items())
     for root, (_, _, snapshot, _) in roots.items():

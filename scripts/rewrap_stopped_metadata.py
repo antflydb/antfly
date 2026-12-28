@@ -30,7 +30,13 @@ from recovery.stopped_rotation import (
     runtime_locks,
     with_voter_root,
 )
-from recovery.replica_directories import raft_catalog_stores, raft_catalog_mount_digest
+from recovery.replica_directories import (
+    CATALOG_JOBS,
+    add_catalog_jobs,
+    jobs_present,
+    raft_catalog_stores,
+    raft_catalog_mount_digest,
+)
 from recovery.evidence import check_catalog_generation
 from recovery.quepaxa import catalog_targets, metadata_mount_digest
 
@@ -113,6 +119,8 @@ def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
             )
         }
         spec = dict(agent_group=args.agent_group)
+    if args.agent_group is None and jobs_present(root, CATALOG_JOBS):
+        add_catalog_jobs(targets)
     if args.voter_generation is not None:
         spec["voter_generation"] = args.voter_generation
 

@@ -30,6 +30,9 @@ from .evidence import (
 )
 from .key_dependency import validate_wal_owner
 from .replica_directories import (
+    DATA_JOBS,
+    ISSUER_JOBS,
+    job_sibling,
     data_auth_path,
     RAFT_CATALOG_GROUP,
     physical_table_role,
@@ -1078,6 +1081,7 @@ def _live_siblings(disk, groups):
     """Only the active generation of each currently served group is live."""
     yield disk / "data-apply-store"
     yield disk / "api-transaction-sessions"
+    yield disk / DATA_JOBS
     for group in groups:
         name = f"group-{group}"
         yield disk / "data-apply-groups" / name
@@ -1264,6 +1268,8 @@ class LiveReplicaOwners:
         disk = None
         metadata_roots = {}
         metadata_roles = {}
+        jobs = {}
+        expected_jobs = {}
         directories = self._directories
         if not self._indexed_scopes:
             directories = Counter(
@@ -1300,6 +1306,20 @@ class LiveReplicaOwners:
                 r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+$", directory.name
             ) or enrollment_envelopes(directory / "manifest.bin"):
                 raise ValueError("historical directory in live voter roster")
+            # Require jobs with their physical parent on the same voter and
+            # in the same scope, independent of the supplied store order.
+            if directory.name in ISSUER_JOBS:
+                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
+                if directories.get(directory.absolute()) != expected:
+                    raise ValueError("ambiguous artifact reprocess directory")
+                jobs[directory.absolute()] = owner
+                bound[ref] = node
+                continue
+            issuer = job_sibling(directory.absolute(), owner)
+            if issuer is not None:
+                root, target = issuer
+                if root / target.path in directories:
+                    expected_jobs[root / target.path] = target.owner
             verified = self.record(member, owner)
             raft_location = raft_catalog_location(directory.absolute(), owner)
             if raft_location is not None:
@@ -1404,6 +1424,10 @@ class LiveReplicaOwners:
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
 
+        if jobs != expected_jobs:
+            raise ValueError(
+                "incomplete or mismatched live artifact reprocess recovery"
+            )
         for group, pair_roles in metadata_roles.items():
             if self.backends[(member["cluster"], group)] == "raft":
                 if pair_roles != {"wal", "apply"}:

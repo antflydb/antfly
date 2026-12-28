@@ -178,6 +178,35 @@ def voter(tmp_path, monkeypatch):
         assert digest(envelope) == original
 
 
+def test_consensus_rotation_preserves_the_reprocess_issuer(voter, tmp_path):
+    import shutil
+
+    jobs = shutil.copytree(
+        voter.root / "api-transaction-sessions",
+        voter.root / "api-artifact-reprocess-jobs",
+    )
+    key = jobs / "directory.key"
+    key.write_bytes(b"issuer")
+    plan = tmp_path / "issuer.json"
+    approval = rotate.run(voter.command)
+    assert approval["stores"].keys() == voter.active.keys()
+    plan.write_text(json.dumps(approval))
+    advance = [
+        *voter.command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        digest(plan),
+        "--advance",
+    ]
+    rotate.run(advance)
+    assert key.read_bytes() == b"issuer" and len(voter.writes) == 1
+    key.unlink()
+    with pytest.raises(ValueError):
+        rotate.run(advance)
+    assert len(voter.writes) == 1
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_bounded_resume_checks_every_successor_and_leaves_primaries_alone(voter, lost):
     def inspect():

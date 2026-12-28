@@ -40,6 +40,9 @@ from recovery.replica_directories import (
     raft_catalog_location,
     standalone_metadata_store,
     validate_workflow_inventory,
+    ISSUER_JOBS,
+    job_sibling,
+    jobs_present,
 )
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
 from recovery.quepaxa import (
@@ -398,7 +401,22 @@ def pin_workflow_mounts(rosters, copies):
     return pins
 
 
-def validate_standalone_mounts(copies, key_descriptors, mount_pins):
+def pin_inventory_mount(root, pins):
+    """An unavailable volume blocks retirement even if the path later returns."""
+    try:
+        generation = file_generation(root.lstat())
+    except FileNotFoundError:
+        # Preserve structured results for all physical copies. No generation
+        # can satisfy this audit pin, including a replacement mount.
+        pins[root] = None
+        return False
+    if pins.setdefault(root, generation) != generation:
+        pins[root] = None
+        return False
+    return True
+
+
+def validate_standalone_mounts(copies, key_descriptors, mount_pins, *, audit=False):
     roots = set()
     for copy in copies:
         if copy["format"] != "directory_key" or "disposition" in copy:
@@ -428,6 +446,10 @@ def validate_standalone_mounts(copies, key_descriptors, mount_pins):
             raise ValueError(f"invalid {family} inventory or missing key descriptors")
         roots.add(root)
         if mount_pins is not None:
+            # Rotation and publication must still fail immediately on a lost
+            # account volume. Only the inventory auditor reports lost copies.
+            if audit and not pin_inventory_mount(root, mount_pins):
+                continue
             if metadata:
                 if root.resolve(strict=True) != root:
                     raise ValueError("expected a physical standalone metadata root")
@@ -445,7 +467,51 @@ def validate_standalone_mounts(copies, key_descriptors, mount_pins):
             reject_pending_publication(root, family)
 
 
-def inventory(raw, *, key_descriptors=None, mount_pins=None):
+def validate_job_inventory(copies, base, pins, key_descriptors, *, audit=False):
+    """Link each issuer to its physical parent and the same recovery profile."""
+    expected = {}
+    found = {}
+    for copy in copies:
+        if copy["format"] != "directory_key" or "disposition" in copy:
+            continue
+        path = Path(os.path.abspath(base / copy["path"]))
+        store = path.parent
+        profile = copy.get("recovery_profile")
+        if store.name in ISSUER_JOBS:
+            if path in found or key_descriptors is False:
+                raise ValueError(
+                    "expected unique authenticated artifact reprocess envelope"
+                )
+            found[path] = copy["owner"], profile
+        sibling = job_sibling(store, copy["owner"])
+        if sibling is None:
+            continue
+        root, target = sibling
+        key = root / target.path / "directory.key"
+        if key in expected:
+            raise ValueError("ambiguous artifact reprocess parent")
+        expected[key] = target.owner, profile
+    if any(expected.get(key) != identity for key, identity in found.items()):
+        raise ValueError("artifact reprocess key differs from issuer mount")
+    if pins is None:
+        return
+    for path in expected:
+        store, root = path.parent, path.parent.parent
+        # Pin absence as well. Creating an issuer changes the parent directory.
+        if not pin_inventory_mount(root, pins):
+            if not audit:
+                raise ValueError("missing or changed artifact reprocess mount")
+            continue
+        if jobs_present(root, store.name):
+            if path not in found:
+                raise ValueError("unlisted artifact reprocess directory")
+            pins.setdefault(store, file_generation(store.lstat()))
+            reject_pending_publication(store, "artifact reprocess")
+        elif path in found:
+            raise ValueError("missing artifact reprocess directory")
+
+
+def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=False):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
         not isinstance(manifest, dict)
@@ -810,9 +876,10 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None):
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
     validate_captures(copies, mount_pins)
-    validate_standalone_mounts(copies, key_descriptors, mount_pins)
+    validate_standalone_mounts(copies, key_descriptors, mount_pins, audit=audit)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)
+    validate_job_inventory(copies, base, mount_pins, key_descriptors, audit=audit)
     if rosters and mount_pins is not None:
         mount_pins.update(pin_workflow_mounts(rosters, copies))
     return copies

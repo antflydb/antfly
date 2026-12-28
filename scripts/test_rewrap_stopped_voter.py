@@ -184,7 +184,9 @@ def voter(tmp_path, monkeypatch, request):
             format="directory_key",
             store_id=data[:1].hex() * 16,
             index_format="primary"
-            if target.parent == paths[0] or owner.startswith("antfly/auth-store/")
+            if target.parent == paths[0]
+            or target.parent.name == rotate.DATA_JOBS
+            or owner.startswith("antfly/auth-store/")
             else "graph",
             envelope_cipher="aes256-gcm",
             required_wal_cipher="aes256-gcm",
@@ -2089,6 +2091,63 @@ def data_auth_command(voter, monkeypatch, independent=False, custom=False):
     else:
         extra = ["--auth-root", str(auth)]
     return common, extra, auth
+
+
+def test_data_reprocess_rotation_pins_the_session_sibling(voter):
+    from recovery import voter_rotation as fleet
+    from recovery.retained_inventory import inventory
+    from recovery.replica_roster import LiveReplicaOwners
+    import shutil
+
+    jobs = shutil.copytree(voter.paths[0], voter.root / "api-artifact-reprocess-jobs")
+    envelope = jobs / "directory.key"
+    envelope.write_bytes(b"\x09\x00")
+    with pytest.raises(ValueError):
+        rotate.run([*voter.command, "--max-envelopes", "1"])
+    assert not voter.writes
+    command = approve_data_auth(voter, voter.command[: voter.command.index("--plan")])
+    assert rotate.run([*command, "--max-envelopes", "1"])["phase"] == "rewrapping"
+    final = rotate.run([*command, "--max-envelopes", "12"])
+    assert final["phase"] == "rewrapped"
+    assert voter.writes.count(jobs) == 1 and envelope.read_bytes() == b"\x09\x01"
+    manifest = rotate.run([*command, "--inventory-profile", "primary"])
+    exported = inventory(json.dumps(manifest), key_descriptors=True, mount_pins={})
+    rows = [item for item in exported if Path(item["path"]).is_relative_to(jobs)]
+    assert len(rows) == 3 and {item["recovery_profile"] for item in rows} == {"primary"}
+    key = next(item for item in rows if item["format"] == "directory_key")
+    assert (
+        key["owner"]
+        == hashlib.sha256(
+            (
+                "antfly/api-workflow/v1/artifact_reprocess/antfly/data-sessions/v1/"
+                + "12" * 16
+            ).encode()
+        ).hexdigest()
+    )
+    keys = [item for item in exported if item["format"] == "directory_key"]
+    paths = {item["ref"]: item["path"] for item in keys}
+    owners = {item["ref"]: item["owner"] for item in keys}
+    member = dict(cluster="test", voter="4", stores=list(reversed(paths)))
+    assert LiveReplicaOwners().bind_member(member, paths, owners)[key["ref"]] == 4
+    member["stores"].remove(key["ref"])
+    with pytest.raises(ValueError, match="artifact reprocess"):
+        LiveReplicaOwners().bind_member(member, paths, owners)
+    missing = [item for item in exported if item not in rows]
+    with pytest.raises(ValueError, match="unlisted artifact reprocess"):
+        inventory(
+            json.dumps(dict(manifest, copies=missing)),
+            key_descriptors=True,
+            mount_pins={},
+        )
+    fleet.require_rotated_primaries(exported, exported, primary_profile="primary")
+    with pytest.raises(ValueError):
+        fleet.require_rotated_primaries(exported, missing, primary_profile="primary")
+    for field, value in (("owner", "aa" * 32), ("recovery_profile", "other")):
+        wrong = [
+            dict(item, **{field: value}) if item is key else item for item in exported
+        ]
+        with pytest.raises(ValueError, match="artifact reprocess"):
+            inventory(json.dumps(dict(manifest, copies=wrong)), key_descriptors=True)
 
 
 def approve_data_auth(voter, options):

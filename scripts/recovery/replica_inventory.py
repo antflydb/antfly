@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 
 from recovery.envelope_rotation import standalone_control_inventory
+from recovery.replica_directories import job_sibling
 from recovery.replica_roster import ReplicaRoster
 from recovery.evidence import file_generation
 from recovery.metadata_auth import (
@@ -74,6 +75,16 @@ def collect_stopped(
             targets, history, fields = prepare(
                 int(node), root, options, generations, cache, kind == "retained"
             )
+            for _, parent, profile in targets:
+                binding = job_sibling(root / parent.path, parent.owner)
+                if binding is None:
+                    continue
+                disk, target = binding
+                if disk != root:
+                    raise ValueError("issuer differs from physical replica root")
+                if root / target.path in generations:
+                    targets = [*targets, (target.path, target, profile)]
+                break
             expected = {root / t.path / "directory.key" for _, t, _ in targets}
             if envelopes != expected or not required <= envelopes or snapshots:
                 difference = (expected ^ envelopes) | (required - envelopes) | snapshots

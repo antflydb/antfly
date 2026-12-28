@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, fields
 from .quepaxa import require_generation_selector
 from .standby_seed import SEEDS
 from .replica_directories import (
+    ISSUER_JOBS,
     STANDALONE_METADATA_OWNER,
     WORKFLOW_ROLES,
     workflow_owner,
@@ -467,6 +468,7 @@ class EnvelopeDependency:
                 )
             )
             or directory.rsplit("/", 1)[-1] in WORKFLOW_ROLES
+            or directory.rsplit("/", 1)[-1] in ISSUER_JOBS
             or directory == "wal"
             or replica_wal_path(directory)
             or managed_wal_path(directory)

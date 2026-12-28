@@ -43,6 +43,7 @@ from .quepaxa import (
     parse_consensus_owner,
 )
 from .replica_directories import (
+    ISSUER_JOBS,
     STANDALONE_METADATA_OWNER,
     WORKFLOW_ROLES,
     managed_wal_path,
@@ -435,8 +436,10 @@ def store_control_members(store, kind, key, members):
             if path in members:
                 require(spec is not None, "unexpected plaintext WAL seek list")
                 expected[path] = spec[0]
-    elif store.name in WORKFLOW_ROLES or any(
-        store / "wal" / name in members for name in WAL_CONTROLS
+    elif (
+        store.name in WORKFLOW_ROLES
+        or store.name in ISSUER_JOBS
+        or any(store / "wal" / name in members for name in WAL_CONTROLS)
     ):
         raise ValueError("unexpected unlogged voter store")
     for path, control in expected.items():
@@ -573,6 +576,8 @@ def voter_control_family(base, item):
     ):
         return "metadata"
     store = Path(os.path.abspath(base / item["path"])).parent
+    if store.name in ISSUER_JOBS:
+        return ISSUER_JOBS[store.name]
     if (
         owner.startswith(("antfly/data-sessions/", "antfly/auth-store/"))
         or store.name in WORKFLOW_ROLES

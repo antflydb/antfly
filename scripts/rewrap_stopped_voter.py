@@ -28,6 +28,7 @@ from pathlib import Path
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.managed_generations import require_idle
+from recovery.replica_directories import DATA_JOBS, jobs_present
 from recovery.metadata_auth import AuthMount, collect_mount, declared_data_auth
 from recovery.stopped_rotation import (
     approved_plan,
@@ -220,12 +221,16 @@ def targets(
     validate_data_root(
         root, {checkpoint: file_generation(checkpoint.stat())}, {}, identity
     )
-    session = root / "api-transaction-sessions"
+    observed = voter_roster(root, groups, allow_history=history is not None)
     selected = {
         root / name: owner
-        for name, owner in store_owners(backend, identity, sorted(groups)).items()
+        for name, owner in store_owners(
+            backend,
+            identity,
+            sorted(groups),
+            include_jobs=jobs_present(root, DATA_JOBS),
+        ).items()
     }
-    observed = voter_roster(root, groups, allow_history=history is not None)
     if roster is not None:
         roster.update(observed)
     for directory in selected:
@@ -233,7 +238,7 @@ def targets(
             continue
         expected = {directory / "directory.key"}
         scope = directory
-        if directory != session:
+        if directory.name not in ("api-transaction-sessions", DATA_JOBS):
             expected.add(directory / "change_journal" / "directory.key")
             scope = directory.parent
             snapshot = directory_envelope_members(
@@ -323,7 +328,8 @@ def primary_inventory(
         primaries = {
             path: row
             for path, row in stores.items()
-            if path.name not in ("change_journal", "api-transaction-sessions")
+            if path.name
+            not in ("change_journal", "api-transaction-sessions", DATA_JOBS)
         }
         indexes.extend(
             copies,
@@ -436,7 +442,9 @@ def rotate_locked(args, root, fd, pins, auth=None):
         pins[marker] = recovery_generation(marker)[1]
     controls = {
         path: storage_controls(
-            path, pins, require_logged=path.name == "api-transaction-sessions"
+            path,
+            pins,
+            require_logged=path.name in ("api-transaction-sessions", DATA_JOBS),
         )
         for path in selected
     }

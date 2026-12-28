@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from dataclasses import asdict
 from recovery.native import native_report
+from recovery.replica_directories import DATA_JOBS
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_inventory import select_data_wals, generation_fields
 from recovery.retained_inventory import (
@@ -71,6 +72,9 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
     directories = [t for _, t, _ in labeled]
     targets = {t.path: t for t in directories if t.role in {"wal", "data"}}
     expected = {root / t.path / "directory.key" for t in directories}
+    if root / DATA_JOBS in original:
+        # Like sessions, the issuer lives under the unchanged primary ring.
+        expected.add(root / DATA_JOBS / "directory.key")
     spec = dict(root_id=args.root_id, shards=[asdict(shard) for shard in shards])
 
     # A frozen table is independent of the consensus keyrings. Bind its

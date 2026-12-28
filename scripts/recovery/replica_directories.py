@@ -17,6 +17,7 @@
 
 import hashlib
 import re
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -136,10 +137,13 @@ def mount_digest(root, generations, directories, domain):
 
 
 def raft_catalog_mount_digest(root, generations, node):
+    directories = [t.path for t in raft_catalog_targets(node)]
+    if root / CATALOG_JOBS in generations:
+        directories.append(CATALOG_JOBS)
     return mount_digest(
         root,
         generations,
-        [t.path for t in raft_catalog_targets(node)],
+        directories,
         b"antfly/raft/metadata-mount/v1\x00",
     )
 
@@ -292,6 +296,60 @@ def workflow_owner(session, role):
     return hashlib.sha256(
         f"antfly/api-workflow/v1/{role}/{session}".encode()
     ).hexdigest()
+
+
+# Distributed issuers allocate a dedicated directory only on first use.
+# Standalone and Lite continue to share the already inventoried repair store.
+DATA_JOBS = "api-artifact-reprocess-jobs"
+CATALOG_JOBS = "metadata-api-artifact-reprocess-jobs"
+ISSUER_JOBS = {DATA_JOBS: "primary", CATALOG_JOBS: "metadata"}
+
+
+def job_directory(name, parent_owner):
+    return Directory(
+        ISSUER_JOBS[name], name, workflow_owner(parent_owner, "artifact_reprocess")
+    )
+
+
+def add_catalog_jobs(targets):
+    """The optional issuer shares the projection ring, never the QuePaxa WAL."""
+    parent = targets["apply" if "apply" in targets else "metadata"]
+    targets[CATALOG_JOBS] = job_directory(CATALOG_JOBS, parent.owner)
+
+
+def job_sibling(store, owner):
+    """Derive the local issuer only from a data session or catalog projection."""
+    if store.name == "api-transaction-sessions" and owner.startswith(
+        "antfly/data-sessions/v1/"
+    ):
+        return store.parent, job_directory(DATA_JOBS, owner)
+    if store.name == "metadata-apply-store":
+        if owner.startswith("antfly/metadata-raft/apply/v1/"):
+            return store.parent, job_directory(CATALOG_JOBS, owner)
+        parts = owner.split("/")
+        if (
+            store.parent.name == "metadata"
+            and len(parts) == 6
+            and parts[0] == "quepaxa-metadata"
+            and parts[3] == str(RAFT_CATALOG_GROUP)
+        ):
+            return store.parent.parent, job_directory(CATALOG_JOBS, owner)
+    return None
+
+
+def jobs_present(root, name):
+    """An existing issuer requires a complete logged envelope, even if empty."""
+    if any(
+        member.name.startswith(name + ".restore-stage-") for member in root.iterdir()
+    ):
+        raise ValueError("pending artifact reprocess generation")
+    try:
+        kind = (root / name).lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(kind):
+        raise ValueError("expected a physical artifact reprocess directory")
+    return True
 
 
 def validate_workflow_inventory(rosters, copies):

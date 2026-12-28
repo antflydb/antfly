@@ -39,6 +39,10 @@ from .evidence import (
 from .key_dependency import EnvelopeDependency
 from .metadata_auth import AuthMount, default_catalog_auth, default_data_auth
 from .replica_directories import (
+    CATALOG_JOBS,
+    DATA_JOBS,
+    add_catalog_jobs,
+    job_directory,
     data_auth_path,
     raft_catalog_mount_digest,
     raft_catalog_stores,
@@ -147,7 +151,7 @@ def rotation_document(pin, field, read):
     return value
 
 
-def _owners(plan):
+def _owners(plan, *, include_jobs):
     identity = plan["root_id"]
     groups = plan["groups"]
     if (
@@ -161,7 +165,7 @@ def _owners(plan):
         or groups != sorted(set(groups))
     ):
         raise ValueError("invalid voter rotation roster")
-    return store_owners(plan["backend"], identity, groups)
+    return store_owners(plan["backend"], identity, groups, include_jobs=include_jobs)
 
 
 def _rotation_keys(plan, fingerprints):
@@ -176,10 +180,13 @@ def _rotation_keys(plan, fingerprints):
     return keyring_ids(plan.get("retained_keyring"), fingerprints, retained=True)
 
 
-def store_owners(backend, identity, groups):
+def store_owners(backend, identity, groups, *, include_jobs=False):
     """Derive the same complete roster at execution and fleet verification."""
     sessions = transaction_sessions(identity)
     owners = {sessions.path: sessions.owner}
+    if include_jobs:
+        jobs = job_directory(DATA_JOBS, sessions.owner)
+        owners[jobs.path] = jobs.owner
     for group in groups:
         for target in table_directories(backend, identity, group):
             if target.path in owners:
@@ -426,6 +433,10 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     raft = plan.get("backend") == "raft"
     roles = {"wal", "apply"} if raft else {"wal", "metadata"}
     ring_roles = {"metadata"} if raft else set(roles)
+    if root / CATALOG_JOBS / "directory.key" in members:
+        if plan.get("agent_group") is not None:
+            raise ValueError("agent cannot rotate catalog issuer")
+        roles.add(CATALOG_JOBS)
     auth = None
     independent = "independent_auth_sha256" in plan
     if independent and (
@@ -505,6 +516,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             )
         }
     )
+    if CATALOG_JOBS in roles:
+        add_catalog_jobs(targets)
     if auth is not None and not independent:
         targets["auth"] = auth.target()
     predecessors = set()
@@ -732,7 +745,10 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             # Require a complete physical disk audit even though this plan
             # never authorizes changes to table, journal or session keys.
             primary = store_owners(
-                "quepaxa", identity, [shard["group"] for shard in plan["shards"]]
+                "quepaxa",
+                identity,
+                [shard["group"] for shard in plan["shards"]],
+                include_jobs=rotation.root / DATA_JOBS / "directory.key" in members,
             )
             for name, owner in primary.items():
                 path = rotation.root / name / "directory.key"
@@ -846,9 +862,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             continue
         if metadata_group is not None:
             raise ValueError("mixed voter rotation roster")
-        owners = _owners(plan)
-        retained_keys = _rotation_keys(plan, fingerprints)
         root = Path(pin["root"])
+        owners = _owners(
+            plan, include_jobs=root / DATA_JOBS / "directory.key" in members
+        )
+        retained_keys = _rotation_keys(plan, fingerprints)
         auth = None
         unchanged = {}
         if "auth" in plan:
@@ -887,6 +905,8 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             key = members[path]
             row = receipts[key["ref"]]
             mode = plan["storage_modes"][name]
+            if name == DATA_JOBS and mode["kind"] != "wal_protection":
+                raise ValueError("data issuer requires logged storage")
             if name == "auth" and mode["kind"] != "wal_protection":
                 raise ValueError("data auth requires logged storage")
             after = final["stores"][name]

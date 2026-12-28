@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 
 from .replica_directories import (
+    CATALOG_JOBS,
     mount_digest,
     Directory,
     group_projection,
@@ -485,11 +486,14 @@ def catalog_targets(node, incarnation, *, agent_group=None):
 
 
 def metadata_mount_digest(root, generations):
-    """Identify the three physical directories across an in-place metadata restart."""
+    """Identify catalog stores and any issuer directory across cold restart."""
+    directories = list(CATALOG_STORES.values())
+    if root / CATALOG_JOBS in generations:
+        directories.append(CATALOG_JOBS)
     return mount_digest(
         root,
         generations,
-        CATALOG_STORES.values(),
+        directories,
         b"antfly/quepaxa/metadata-mount/v1\x00",
     )
 

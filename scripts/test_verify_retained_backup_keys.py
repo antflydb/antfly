@@ -645,6 +645,142 @@ def test_unmarked_physical_primary_still_needs_full_coverage(tmp_path, capsys, l
     assert "requires a covering directory root" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("with_issuer", [False, True])
+def test_missing_voter_volume_reports_unverified_issuer_scope(
+    tmp_path, capsys, with_issuer
+):
+    root = tmp_path / "lost-voter"
+    owner = "antfly/data-sessions/v1/" + "a1" * 16
+    stores = {"api-transaction-sessions": owner}
+    if with_issuer:
+        stores["api-artifact-reprocess-jobs"] = hashlib.sha256(
+            f"antfly/api-workflow/v1/artifact_reprocess/{owner}".encode()
+        ).hexdigest()
+    copies = [
+        dict(
+            ref=name,
+            path=str(root / name / "directory.key"),
+            owner=identity,
+            sha256="ab" * 32,
+            format="directory_key",
+        )
+        for name, identity in stores.items()
+    ]
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(dict(version=1, copies=copies)))
+    with pytest.raises(ValueError, match="artifact reprocess mount"):
+        retention.inventory(path.read_bytes(), mount_pins={}, key_descriptors=True)
+    args = [
+        str(path),
+        "--retiring-key",
+        "old",
+        "--require-key-descriptors",
+        "--directory-envelope-root",
+        str(root),
+    ]
+    assert retention.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out, captured.err
+    report = json.loads(captured.out)
+    assert report["status"] == "unverified"
+    assert {c["ref"]: c["status"] for c in report["copies"]} == dict.fromkeys(
+        stores, "unverified"
+    )
+    (coverage,) = report["directory_envelope_coverage"]
+    assert coverage["reason"] == "invalid_directory_envelope_layout"
+
+
+@pytest.mark.parametrize("role", ["data", "metadata", "table", "wal"])
+@pytest.mark.parametrize("account", [False, True])
+def test_missing_default_voter_and_auth_mounts_block_retirement(
+    tmp_path, capsys, role, account
+):
+    from recovery.replica_directories import (
+        raft_catalog_targets,
+        table_directories,
+        transaction_sessions,
+    )
+
+    base = tmp_path.resolve() / "volume"
+    # Table-only and WAL-only cuts have no issuer parent to pin the root
+    # before the account inventory discovers a missing volume.
+    if role in ("metadata", "wal"):
+        root = base / "metadata" / "replicas"
+        targets = raft_catalog_targets(2)
+        if role == "wal":
+            targets = targets[:1]
+    else:
+        root = base / "data" / "replicas"
+        targets = (
+            table_directories("raft", "a1" * 16, 1)
+            if role == "table"
+            else [transaction_sessions("a1" * 16)]
+        )
+    stores = {root / target.path: target.owner for target in targets}
+    roots = [root]
+    if account:
+        auth = base / "metadata" / "auth"
+        roots.append(auth)
+        stores[auth] = "antfly/auth-store/v1/" + "b2" * 16
+    copies = [
+        dict(
+            ref=f"store-{i}",
+            path=str(store / "directory.key"),
+            format="directory_key",
+            sha256="ab" * 32,
+            owner=owner,
+        )
+        for i, (store, owner) in enumerate(stores.items())
+    ]
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps(dict(version=1, copies=copies)))
+    args = [
+        str(path),
+        "--retiring-key",
+        "old",
+        "--require-key-descriptors",
+        *(
+            arg
+            for directory in roots
+            for arg in ("--directory-envelope-root", str(directory))
+        ),
+    ]
+    assert retention.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out, captured.err
+    report = json.loads(captured.out)
+    assert report["status"] == "unverified"
+    assert {row["ref"]: row["status"] for row in report["copies"]} == {
+        row["ref"]: "unverified" for row in copies
+    }
+    assert {
+        row["path"]: row["reason"] for row in report["directory_envelope_coverage"]
+    } == {str(mount): "invalid_directory_envelope_layout" for mount in roots}
+
+
+def test_reappearing_and_replaced_account_mounts_cannot_satisfy_a_lost_pin(tmp_path):
+    from recovery.metadata_auth import AuthMount
+    from recovery.retained_inventory import pin_inventory_mount
+
+    root = tmp_path.resolve() / "auth"
+    pins = {}
+    assert not pin_inventory_mount(root, pins)
+    with pytest.raises(FileNotFoundError):
+        AuthMount(
+            root, 1, 1, "antfly/auth-store/v1/" + "ab" * 16, "auth"
+        ).check_publication()
+    root.mkdir()
+    assert not pin_inventory_mount(root, pins)
+    assert pins[root] is None
+    fresh = {}
+    assert pin_inventory_mount(root, fresh)
+    previous = root.with_name("previous")
+    root.rename(previous)
+    root.mkdir()
+    assert not pin_inventory_mount(root, fresh)
+    assert fresh[root] is None
+
+
 def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
     entry = dict(
         ref="primary",

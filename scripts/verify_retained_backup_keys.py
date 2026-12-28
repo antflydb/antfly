@@ -2172,6 +2172,8 @@ def main(argv=None):
             raw,
             key_descriptors=args.require_key_descriptors,
             mount_pins=mount_pins,
+            base=args.inventory.parent,
+            audit=True,
         )
         require_catalog_auth(copies, args.inventory.parent, mount_pins)
         require_data_auth(copies, args.inventory.parent, mount_pins)

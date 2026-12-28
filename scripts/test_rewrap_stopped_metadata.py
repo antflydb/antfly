@@ -153,6 +153,64 @@ def test_refuses_stale_or_incomplete_plan_before_writing(voter, fault):
         rotate.run([*approved, "--advance"])
 
 
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_catalog_reprocess_rotation_requires_a_cold_issuer_receipt(voter):
+    from recovery import voter_rotation as fleet
+    from recovery.replica_roster import LiveReplicaOwners
+    import collect_raft_catalog_inventory as raft_catalog
+    import collect_quepaxa_catalog_inventory as quepaxa_catalog
+
+    root, command, approved = voter
+    raft = "--backend" in command
+    parent = root / (
+        "metadata-apply-store" if raft else "metadata/metadata-apply-store"
+    )
+    label = "metadata-api-artifact-reprocess-jobs"
+    shutil.copytree(parent, root / label)
+    with pytest.raises(InvalidRotation):
+        rotate.run([*approved, "--advance"])
+    live = (
+        raft_catalog.collect([2], [("2", root, "projection")])
+        if raft
+        else quepaxa_catalog.collect("ab" * 16, [2], [("2", root, "wal", "projection")])
+    )
+    keys = {
+        row["ref"]: row for row in live["copies"] if row["format"] == "directory_key"
+    }
+    assert len(keys) == 3
+    paths = {ref: row["path"] for ref, row in keys.items()}
+    owners = {ref: row["owner"] for ref, row in keys.items()}
+    issuer = next(ref for ref, path in paths.items() if Path(path).parent.name == label)
+    projection = next(ref for ref, path in paths.items() if Path(path).parent == parent)
+    assert keys[issuer]["recovery_profile"] == "projection"
+    assert (
+        owners[issuer]
+        == hashlib.sha256(
+            ("antfly/api-workflow/v1/artifact_reprocess/" + owners[projection]).encode()
+        ).hexdigest()
+    )
+    member = dict(cluster="test", voter="2", stores=list(reversed(keys)))
+    assert LiveReplicaOwners().bind_member(member, paths, owners)[issuer] == 2
+    member["stores"].remove(issuer)
+    with pytest.raises(ValueError, match="artifact reprocess"):
+        LiveReplicaOwners().bind_member(member, paths, owners)
+    plan = rotate.run(command)
+    assert plan["stores"][label]["store_id"] == owners[issuer]
+    _, copies, rows, member, pin, docs, final = _rotated_catalog(root, plan)
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+    _, rotations = fleet.reconcile(entry, copies, dict(copies=rows), docs.__getitem__)
+    member["cluster"] = plan["incarnation"]
+    assert member["stores"][label] == "metadata-1"
+    fleet.require_live_roster(rotations, [member])
+    del member["stores"][label]
+    with pytest.raises(ValueError):
+        fleet.require_live_roster(rotations, [member])
+
+
 def test_advance_requires_approved_plan(voter):
     _, command, approved = voter
     with pytest.raises(InvalidRotation, match="pinned plan"):
@@ -164,6 +222,10 @@ def test_advance_requires_approved_plan(voter):
 def rotated_catalog(voter):
     root, _, _ = voter
     plan = json.loads((root.parent / "plan").read_bytes())
+    return _rotated_catalog(root, plan)
+
+
+def _rotated_catalog(root, plan):
     targets = (
         rotate.raft_catalog_stores(2)
         if plan.get("backend") == "raft"
@@ -172,6 +234,8 @@ def rotated_catalog(voter):
             for t in rotate.catalog_targets(2, plan["incarnation"].encode().hex())
         }
     )
+    if rotate.CATALOG_JOBS in plan["stores"]:
+        rotate.add_catalog_jobs(targets)
     final = dict(plan, pending=[], stores={})
     for index, (role, target) in enumerate(targets.items()):
         for i, document in enumerate((plan, final)):
