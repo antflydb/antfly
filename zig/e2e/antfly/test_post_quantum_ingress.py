@@ -34,6 +34,7 @@ from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, embedded_markers
 from process_lifecycle import metadata_quorum_leader_id
 from test_backup_restore import (
+    PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _assert_table_protection,
@@ -2015,18 +2016,27 @@ def _require_relay_sessions(log, start, *, accepted):
     return sessions
 
 
-def _check_relay_minimums(openssl, ca, api, pg):
-    for port, protocol in ((api, "http/1.1"), (pg, "postgresql")):
-        for group, signature in (
-            ("X25519", None),
-            ("X25519MLKEM768", None),
-            ("SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
+def _check_relay_minimums(openssl, ca, api, pg, scenario, record):
+    for channel, port, protocol in (
+        ("api", api, "http/1.1"),
+        ("pgwire", pg, "postgresql"),
+    ):
+        for control, group, signature in (
+            ("classical-group", "X25519", None),
+            ("weaker-group", "X25519MLKEM768", None),
+            ("classical-signature", "SecP384r1MLKEM1024", "rsa_pss_rsae_sha256"),
         ):
             rejected = _tls_handshake(
                 openssl, ca, port, protocol, group, sigalgs=signature
             )
             assert rejected.returncode != 0
             assert "handshake failure" in rejected.stderr, rejected.stderr
+            # These probes fail at the edge before any upstream exists.
+            if record is not None:
+                record(
+                    f"relay_frontend.{scenario}.{channel}.{control}",
+                    "handshake failure",
+                )
 
 
 def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
@@ -2089,6 +2099,21 @@ def _held_pg_session(psql, env):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_property):
+    _strict_tls_relay(tmp_path, record_property, clustered=False)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_CLUSTER_RELAY") != "1",
+    reason="set ANTFLY_E2E_CLUSTER_RELAY=1 to run the six-process relay drill",
+)
+def test_clustered_strict_tls_relay_verifies_both_http_and_pgwire_hops(
+    tmp_path, record_property
+):
+    _strict_tls_relay(tmp_path, record_property, clustered=True)
+
+
+def _strict_tls_relay(tmp_path, record_property, *, clustered):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
@@ -2128,10 +2153,27 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
         "openssl_conf = init\n[init]\nssl_conf = conf\n[conf]\nsystem_default = tls\n"
         f"[tls]\nGroups = {group}\nSignatureAlgorithms = mldsa87\n"
     )
-    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    if clustered:
+        server = PgwireBackupCluster(
+            binary,
+            {"bind_host": "127.0.0.1"},
+            backend="raft",
+            root_parent=tmp_path,
+            shared_bootstrap_admin=True,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+    else:
+        server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
     client_binary = os.environ.get("ANTFLY_TLS_CLIENT_BIN", binary)
     success = False
     try:
+        # The sidecar forwards both protocols to one loopback process.
+        # Only the two TLS legs in the relay log are measured.
+        api_port = server.data_ports[0] if clustered else server.port
+        pg_port = server.pgwire_ports[0] if clustered else server.pgwire_port
+        record_frontend = record_property if clustered else None
         # Keep the client-facing chain fixed. Exercise both leaves during
         # overlap, then change only upstream trust for the retired-leaf probe.
         for case, upstream_pem, trust, accepted in (
@@ -2160,8 +2202,8 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                 "ANTFLY_PQ_API_BIND": f"127.0.0.1:{api_up}",
                 "ANTFLY_PQ_PGWIRE_BIND": f"127.0.0.1:{pg_up}",
                 "ANTFLY_PQ_CERT_PEM": str(upstream_pem),
-                "ANTFLY_PQ_API_BACKEND_PORT": str(server.port),
-                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(server.pgwire_port),
+                "ANTFLY_PQ_API_BACKEND_PORT": str(api_port),
+                "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(pg_port),
                 "ANTFLY_PQ_TLS_GROUP": "X25519MLKEM768"
                 if case == "weaker-group"
                 else group,
@@ -2290,7 +2332,9 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                             assert rejected.returncode and not rejected.stdout
 
                 if case == "valid":
-                    _check_relay_minimums(openssl, edge_ca, api, pg)
+                    _check_relay_minimums(
+                        openssl, edge_ca, api, pg, "valid", record_frontend
+                    )
                     rotation = tmp_path / "edge-rotation"
                     rotation.mkdir()
                     next_ca, _, next_pem = _tls_certificate(
@@ -2365,11 +2409,24 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_pr
                                 False,
                                 new_log,
                             )
-                            _check_relay_minimums(openssl, next_ca, api, pg)
+                            _check_relay_minimums(
+                                openssl,
+                                next_ca,
+                                api,
+                                pg,
+                                "edge-successor-only",
+                                record_frontend,
+                            )
                             assert relay.poll() is None
                             query()
                         assert relay.wait(timeout=10) == 0
                         check("edge-drained", next_ca, new_log)
+        if clustered:
+            assert len(server.metadata_procs) == len(server.data_procs) == 3
+            assert wait_until(server.all_data_nodes_registered, timeout_s=10), (
+                server.debug_logs()
+            )
+            record_property("relay_cluster", "raft-3x3")
         success = True
     finally:
         server.stop(test_failed=not success)

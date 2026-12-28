@@ -269,6 +269,10 @@ TENANT_FLEET_FOCUS = "tenant-fleet-recovery"
 TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
+CLUSTER_RELAY_FOCUS = "cluster-relay"
+CLUSTER_RELAY_TEST = (
+    "test_clustered_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+)
 ISSUER_FOCUS = "oauth-issuer-tls"
 S3_FOCUS = "s3-loopback-tls"
 S3_CASES = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
@@ -415,22 +419,18 @@ VERIFIER_ARCHIVE = {
 }
 
 
+QUEPAXA_STATEMENT_CASES = frozenset(
+    "test_context_sources_auth.py::test_statement_producer_uses_current_owner_and_api_key_filters"
+    f"[encrypted-quepaxa-{shards}]"
+    for shards in (1, 3)
+)
+
+
 def derived_matrix(backend):
     planner = {
         "test_query_builder_revocation": {
             "test_query_builder_revocation_across_tool_turns": (backend,),
         },
-    }
-    variants = {
-        "context_asset_point_projection_requires_source_access": (backend,),
-        "context_sources_honor_auth_and_row_policies": (backend,),
-        "retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
-        "retrieval_rechecks_grant_after_model_call": (
-            f"revoked-{backend}",
-            f"regranted-{backend}",
-            f"ranked-revoked-{backend}",
-            f"ranked-regranted-{backend}",
-        ),
     }
     replicated = {
         name: (f"1-{backend}", f"3-{backend}")
@@ -441,26 +441,49 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    replicated["context_asset_point_projection_requires_source_access"] = (backend,)
+    replicated["context_sources_honor_auth_and_row_policies"] = (backend,)
+    replicated["statement_producer_uses_current_owner_and_api_key_filters"] = (
+        f"{backend}-1",
+        f"{backend}-3",
+    )
+    replicated["retrieval_rechecks_grant_before_retry_and_fallback"] = (backend,)
     replicated["lineage_wait_loses_admission"] = (
         f"regrant-{backend}",
         f"withdraw-key-{backend}",
     )
+    replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
+        f"{backend}-{source}"
+        for source in ("document", "graph", "query", "ordered", "truncated")
+    )
+    ranked = ("none",)
     if backend in ("encrypted-raft", "encrypted-quepaxa"):
         replicated["shuffle_join_rechecks_right_row_grants"] = (backend,)
         replicated["generated_graph_and_ranked_index_recheck_source_grants"] += (
             f"ranked-graph-{backend}",
         )
-    replicated["artifact_row_filter_checks_bound_source_image"] = tuple(
-        f"{backend}-{source}"
-        for source in ("document", "graph", "query", "ordered", "truncated")
+        ranked += (
+            "term",
+            "boolean",
+            "unproven",
+            "multiple",
+            "partial",
+            "document",
+            "live",
+            "generated_hit",
+            "generated_document",
+            "graph",
+            "generated_index",
+            "generated_live",
+            "generated_graph",
+        )
+    replicated["ranked_snapshot_descendant_requires_unfiltered_source_access"] = tuple(
+        f"{backend}-{source}" for source in ranked
     )
-    ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
-    inherited = ("graph", "generated_index", "generated_live", "generated_graph")
     if backend == "encrypted-quepaxa":
         planner["test_query_builder_revocation"][
             "test_query_builder_coordinated_revocation"
         ] = (backend,)
-        replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
         for name in (
             "artifact_vector_search_requires_source_access",
             "generated_graph_and_ranked_index_recheck_source_grants",
@@ -473,7 +496,6 @@ def derived_matrix(backend):
                 "test_encrypted_write_during_producer_backfill": (backend,),
                 "test_vector_backfill_with_unrelated_rows": (backend,),
                 "test_generated_chunk_replay_after_skipped_backfill": (backend,),
-                "test_retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
                 "test_quepaxa_retrieval_revocation": tuple(
                     f"{mode}-{change}-{backend}"
                     for mode in ("direct", "ranked")
@@ -481,37 +503,22 @@ def derived_matrix(backend):
                 ),
             },
         }
-    variants.update(replicated)
-    variants["statement_producer_uses_current_owner_and_api_key_filters"] = (
-        f"{backend}-1",
-        f"{backend}-3",
+    replicated["retrieval_rechecks_grant_after_model_call"] = (
+        f"revoked-{backend}",
+        f"regranted-{backend}",
+        f"ranked-revoked-{backend}",
+        f"ranked-regranted-{backend}",
     )
-    ranked = ["none"]
     if backend == "encrypted-volume":
-        variants["hierarchy_unit_scope_preserves_independent_source_grants"] = (
+        replicated["hierarchy_unit_scope_preserves_independent_source_grants"] = (
             backend,
         )
     else:
-        variants["encrypted_write_during_producer_backfill"] = (backend,)
-        ranked.extend(
-            (
-                "term",
-                "boolean",
-                "unproven",
-                "multiple",
-                "partial",
-                "document",
-                "live",
-                "generated_hit",
-                "generated_document",
-                *inherited,
-            )
-        )
-    variants[ranked_case] = tuple(f"{backend}-{source}" for source in ranked)
+        replicated["encrypted_write_during_producer_backfill"] = (backend,)
     return {
         **planner,
         "test_context_sources_auth": {
-            f"test_{name}": values for name, values in variants.items()
+            f"test_{name}": values for name, values in replicated.items()
         },
     }
 
@@ -590,6 +597,7 @@ FOCUSED = {
     },
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    CLUSTER_RELAY_FOCUS: {"test_post_quantum_ingress": {CLUSTER_RELAY_TEST: (None,)}},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
     S3_FOCUS: S3_CASES,
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
@@ -985,6 +993,13 @@ CONTINUITY_BACKENDS = {
 
 
 RELAY_CASE = "test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+CLUSTER_RELAY_CASE = f"test_post_quantum_ingress.py::{CLUSTER_RELAY_TEST}"
+RELAY_FRONTEND_CONTROLS = {
+    f"relay_frontend.{profile}.{channel}.{control}": "handshake failure"
+    for profile in ("valid", "edge-successor-only")
+    for channel in ("api", "pgwire")
+    for control in ("classical-group", "weaker-group", "classical-signature")
+}
 RELAY_ALLOWED = (
     "valid",
     "mutual",
@@ -1006,19 +1021,33 @@ RELAY_DENIED = (
 )
 
 
-def relay_measurements(case, name):
+def relay_measurements(case, name, pending):
     # Each property is a complete HAProxy session. Never combine a frontend
     # from one connection with a backend observed on another.
+    if name not in (RELAY_CASE, CLUSTER_RELAY_CASE):
+        return {}
+    # A failed edge handshake never opens an upstream connection. It has
+    # its own receipt, separate from a relay's rejected upstream session.
+    clustered = name == CLUSTER_RELAY_CASE
+    required = (
+        {"relay_cluster": "raft-3x3", **RELAY_FRONTEND_CONTROLS} if clustered else {}
+    )
     profiles = (*RELAY_ALLOWED, *RELAY_DENIED)
     sessions = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name", "")
-        if not key.startswith("relay_session."):
+        if not key.startswith("relay_"):
             continue
+        pending.discard(prop)
+        if not key.startswith("relay_session."):
+            if key not in required or prop.get("value") != required.pop(key):
+                raise ValueError(f"invalid or duplicate relay control: {key}")
+            continue
+        if key.count(".") != 2:
+            raise ValueError(f"invalid relay session name: {key}")
         _, profile, channel = key.split(".")
         if (
-            name != RELAY_CASE
-            or profile not in profiles
+            profile not in profiles
             or channel not in ("api", "pgwire")
             or channel in sessions.setdefault(profile, {})
         ):
@@ -1077,13 +1106,19 @@ def relay_measurements(case, name):
             observation["upstream"] = {"rejected": True}
         observation["response_bytes"] = int(sent)
         sessions[profile][channel] = observation
-    if name != RELAY_CASE:
-        return {}
+    if required:
+        raise ValueError(f"missing relay controls: {sorted(required)}")
     if any(
         sessions.get(profile, {}).keys() != {"api", "pgwire"} for profile in profiles
     ):
         raise ValueError("missing relay sessions")
-    return {"relay_sessions": sessions}
+    measurements = {"relay_sessions": sessions}
+    if clustered:
+        measurements.update(
+            relay_cluster="raft-3x3",
+            relay_frontend_rejections=sorted(RELAY_FRONTEND_CONTROLS),
+        )
+    return measurements
 
 
 def session_measurements(case, name):
@@ -1329,9 +1364,12 @@ def query_revocation_steps(test):
     denied = ("403",)
     withdrawn = ("401:401", "403:401")
     if name == "test_remote_document_grant_revocation":
-        # A completed GET is withheld, then the same key must see the
-        # narrowed row set via POST and the restored point via GET.
-        return {"point-filter": ("403:404:200:200",)}
+        # Each completed owner response is withheld, then the same key
+        # must see the narrowed and restored rows on fresh owner reads.
+        return {
+            "point-filter": ("403:404:200:200",),
+            "ranked-filter": ("403:200:200",),
+        }
     if name == "test_shuffle_join_rechecks_right_row_grants":
         return {
             # The withheld join precedes fresh reads of the narrowed and
@@ -1811,11 +1849,13 @@ def managed_rotation_progress(receipts):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "relay_": "relay",
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
     "managed_sql_grant": "managed SQL grant",
     "mixed_index_recovery": "mixed index recovery",
     "quepaxa_restore": "QuePaxa restore",
+    "quepaxa_statement_grants": "QuePaxa statement grant",
     "managed_checkpoint_replacement": "managed checkpoint replacement",
     "secondary_index_recovery": "secondary index",
     "cold_data_account": "cold data account recovery",
@@ -1894,6 +1934,18 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
+        if name in QUEPAXA_STATEMENT_CASES:
+            properties = case.findall(
+                "./properties/property[@name='quepaxa_statement_grants']"
+            )
+            if [p.get("value") for p in properties] != [
+                "remote-warm-current-cold-both-revoked"
+            ]:
+                raise ValueError(f"invalid QuePaxa statement grant evidence: {name}")
+            pending["quepaxa_statement_grants"].difference_update(properties)
+            timings.setdefault("quepaxa_statement_grants", {})[name] = properties[
+                0
+            ].get("value")
         # The remounted owner is a property of the case. A focused rerun
         # must exercise the same storage path as a complete matrix.
         expected_marker = (
@@ -2081,7 +2133,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             )
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
-        timings.update(relay_measurements(case, name))
+        timings.update(relay_measurements(case, name, pending["relay_"]))
         timings.update(recovery_timings(case, name))
         seen.add(name)
     for prefix, entries in pending.items():
@@ -2264,7 +2316,7 @@ def qualify_focused(
         if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
             raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
         required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
-    if focus == GO_TLS_FOCUS:
+    if focus in (GO_TLS_FOCUS, CLUSTER_RELAY_FOCUS):
         if not os.environ.get("ANTFLY_GO_TLS_PROBE"):
             raise ValueError("set ANTFLY_GO_TLS_PROBE to the Go TLS probe")
         required = (
@@ -2284,6 +2336,8 @@ def qualify_focused(
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
+    if focus == CLUSTER_RELAY_FOCUS:
+        env["ANTFLY_E2E_CLUSTER_RELAY"] = "1"
     if focus == SIGNED_NATIVE_FOCUS:
         env["ANTFLY_PQ_OPENSSL_LIBRARY"] = str(tools["libcrypto"])
     if client_binary is not None:

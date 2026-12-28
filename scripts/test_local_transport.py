@@ -313,6 +313,13 @@ def results(path, names, *, volume=False):
                 name=f"{backend}_derived_storage",
                 value="authenticated-and-scanned",
             )
+        if name in local.QUEPAXA_STATEMENT_CASES:
+            ET.SubElement(
+                case.find("properties"),
+                "property",
+                name="quepaxa_statement_grants",
+                value="remote-warm-current-cold-both-revoked",
+            )
         if name in local.expected_cases(local.FOCUSED[local.ROTATION_FOCUS]):
             props = ET.SubElement(case, "properties")
             for observation in (
@@ -505,8 +512,14 @@ def results(path, names, *, volume=False):
                     name="issuer_rejection",
                     value=f"{mode} {policy} {group} {leaf} {'signature' if leaf == 'classical' else 'group'}",
                 )
-        if name == local.RELAY_CASE:
+        if name in (local.RELAY_CASE, local.CLUSTER_RELAY_CASE):
             props = ET.SubElement(case, "properties")
+            if name == local.CLUSTER_RELAY_CASE:
+                ET.SubElement(props, "property", name="relay_cluster", value="raft-3x3")
+                for key in local.RELAY_FRONTEND_CONTROLS:
+                    ET.SubElement(
+                        props, "property", name=key, value="handshake failure"
+                    )
             for scenario in (*local.RELAY_ALLOWED, *local.RELAY_DENIED):
                 outcome = "124 --" if scenario in local.RELAY_ALLOWED else "0 SC"
                 for channel in ("api", "pgwire"):
@@ -679,6 +692,35 @@ def test_relay_requires_paired_sessions(tmp_path, channel, change):
         }[change]
         fields[index] = value
         prop.set("value", " ".join(fields))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="relay"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "relay_cluster",
+        "relay_session.valid.api",
+        "relay_session.classical-group.pgwire",
+        *local.RELAY_FRONTEND_CONTROLS,
+    ],
+)
+@pytest.mark.parametrize("fault", ["omit", "duplicate", "misplace", "unexpected"])
+def test_cluster_relay_requires_independent_proofs(tmp_path, key, fault):
+    matrix = local.FOCUSED[local.CLUSTER_RELAY_FOCUS]
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(matrix))
+    properties = suite.find("testcase/properties")
+    proof = properties.find(f"property[@name='{key}']")
+    if fault == "omit":
+        properties.remove(proof)
+    elif fault == "duplicate":
+        properties.append(proof)
+    elif fault == "misplace":
+        ET.SubElement(suite, "properties").append(proof)
+    else:
+        proof.set("value", "timeout")
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="relay"):
         local.verify_results(path, matrix)
@@ -1624,7 +1666,7 @@ def test_sdk_recovery_requires_stable_library(
         ("managed-checkpoints", 8, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 4, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-quepaxa-derived-grants", 33, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 47, {"antfly"}),
         ("encrypted-raft-derived-grants", 42, {"antfly"}),
         ("encrypted-derived-grants", 27, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
@@ -1645,6 +1687,7 @@ def test_sdk_recovery_requires_stable_library(
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("s3-loopback-tls", 1, {"antfly", "proxy", "minio", "aws"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
+        ("cluster-relay", 1, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 1, {"antfly"}),
         ("encrypted-managed-sql", 3, {"antfly"}),
@@ -1718,7 +1761,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             assert env["ANTFLY_ISSUER_GO"] == str(tools[0].parent / "utility")
         else:
             assert "ANTFLY_ISSUER_PROXY" not in env
-        assert ("ANTFLY_GO_TLS_PROBE" in env) == (focus == local.GO_TLS_FOCUS)
+        assert ("ANTFLY_GO_TLS_PROBE" in env) == ("go_tls" in expected_tools)
+        assert env.get("ANTFLY_E2E_CLUSTER_RELAY") == (
+            "1" if focus == local.CLUSTER_RELAY_FOCUS else None
+        )
         assert ("ANTFLY_TENANT_SDK_PROBE" in env) == ("tenant_sdk" in expected_tools)
         assert ("ANTFLY_HAPROXY" in env) == ("haproxy" in expected_tools)
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
@@ -1895,7 +1941,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             else dict(backend="quepaxa", verified_directories=30)
             for name in expected
         }
-    if focus == local.GO_TLS_FOCUS:
+    if focus == local.CLUSTER_RELAY_FOCUS:
+        assert report["relay_cluster"] == "raft-3x3"
+        assert len(report["relay_frontend_rejections"]) == 12
+    if focus in (local.GO_TLS_FOCUS, local.CLUSTER_RELAY_FOCUS):
         sessions = report["relay_sessions"]
         assert len(sessions) == 15
         for channel in ("api", "pgwire"):
@@ -2598,6 +2647,7 @@ def test_tenant_phase_evidence(tmp_path, bad):
         (local.TENANT_FLEET_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.TENANT_VOLUME_FOCUS, "ANTFLY_TENANT_SDK_PROBE"),
         (local.GO_TLS_FOCUS, "ANTFLY_GO_TLS_PROBE"),
+        (local.CLUSTER_RELAY_FOCUS, "ANTFLY_GO_TLS_PROBE"),
     ],
 )
 def test_sdk_focus_requires_explicit_probe(tools, monkeypatch, focus, setting):
@@ -3017,6 +3067,28 @@ def test_derived_storage_evidence(tmp_path, change, focus, consensus):
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong", "misplaced"])
+def test_quepaxa_statement_grants_require_both_producers(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.QUEPAXA_DERIVED_FOCUS]
+    names = sorted(local.QUEPAXA_STATEMENT_CASES)
+    suite = results(path, names)
+    local.verify_results(path, matrix, selection=names)
+    props = suite[0].find("properties")
+    marker = props.find("property[@name='quepaxa_statement_grants']")
+    if change == "missing":
+        props.remove(marker)
+    elif change == "duplicate":
+        props.append(marker)
+    elif change == "wrong":
+        marker.set("value", "only-sql")
+    else:
+        ET.SubElement(suite, "properties").append(marker)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="QuePaxa statement grant evidence"):
+        local.verify_results(path, matrix, selection=names)
+
+
 @pytest.mark.parametrize(
     "change", ["none", "missing", "wrong", "candidate", "replaced"]
 )
@@ -3327,6 +3399,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             [403, 404, 200, 200],
         ),
         (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "remote_document_grant_revocation[quepaxa]",
+            "ranked-filter",
+            [403, 200, 200],
+        ),
+        (
             local.RAFT_DERIVED_FOCUS,
             "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
             "shuffle-left",
@@ -3569,6 +3647,7 @@ def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, c
         "wrong-owner",
         "filter-released",
         "stale-filter",
+        "stale-ranked-filter",
         "withdrawal-released",
         "retry-authenticated",
         "truncated",
@@ -3591,6 +3670,9 @@ def test_remote_document_grant_evidence(tmp_path, backend, change):
     elif change == "stale-filter":
         marker = props.find("property[@name='query_revocation.point-filter']")
         marker.set("value", f"{case.get('name')}:403:200:200:200")
+    elif change == "stale-ranked-filter":
+        marker = props.find("property[@name='query_revocation.ranked-filter']")
+        marker.set("value", f"{case.get('name')}:200:200:200")
     elif change == "duplicate":
         props.append(props[0])
     elif change == "unknown":
@@ -3615,6 +3697,7 @@ def test_remote_document_grant_evidence(tmp_path, backend, change):
     reason = {
         "missing-case": "missing required tests",
         "stale-filter": "invalid query revocation",
+        "stale-ranked-filter": "invalid query revocation",
     }.get(change, "remote document grant")
     with pytest.raises(ValueError, match=reason):
         local.verify_results(path, matrix)
