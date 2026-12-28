@@ -72,6 +72,9 @@ _STORE_ROOT = (
 )
 _ENROLLMENT_STATUS = "POST /db/v1/store-roots/enrollment-status"
 _DISCOVERY = "test_metadata_mutation_discovery.py::"
+_CREATE_REPLY = (
+    _DISCOVERY + "test_create_commit_lost_reply_is_observed_without_redelivery"
+)
 _SCHEMA_REPLY = (
     _DISCOVERY
     + "test_schema_commit_lost_reply_is_observed_without_redelivery[schema_reply-{engine}]"
@@ -92,6 +95,11 @@ _BATCH = f"POST {_TABLE}/batch"
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
+        f"POST {_TABLE}",
+        409,
+        "unknown-v1",
+    ),
     _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
     _DROP_REPLY: (f"DELETE {_TABLE}", 409, "unknown-v1"),
     _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
@@ -145,6 +153,10 @@ RECOVERY_ROLES = {
     + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
         "data": ("POST /db/v1/databases/{databaseName}",),
     },
+    _CREATE_REPLY + "[create_reply-{engine}]": {
+        "data": (f"POST {_TABLE}", f"GET {_TABLE}"),
+    },
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
     _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
     _MANAGED_HANDOFF: {

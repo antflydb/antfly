@@ -583,6 +583,36 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
                 )
                 == 1
             )
+        recovery = extended[len(base) :]
+        for mode in ("create_reply", "create_unconfirmed"):
+            node = (
+                "test_metadata_mutation_discovery.py::"
+                f"test_create_commit_lost_reply_is_observed_without_redelivery[{mode}-{engine}]"
+            )
+            assert recovery.count(node) == 1
+        assert (
+            recovery.count(
+                f"test_commit_requirements.py::test_distributed_direct_enrichment_gate[{engine}]"
+            )
+            == 1
+        )
+        for shards in (1, 2):
+            node = f"test_graph.py::test_hosted_generated_dag_publication[{shards}-{engine}]"
+            assert recovery.count(node) == 1
+        for kind in ("native", "portable"):
+            for fault in (
+                "shard_reply",
+                "pin_reply",
+                "release_reply",
+                "release_crash",
+                "export_crash",
+                "freeze_crash",
+            ):
+                node = (
+                    "test_online_merge_recovery.py::test_backup_recovers_lost_owner_reply"
+                    f"[{kind}-backup_{fault}-{engine}]"
+                )
+                assert recovery.count(node) == 1
 
 
 @pytest.mark.parametrize(
