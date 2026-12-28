@@ -4023,6 +4023,39 @@ def comparison_runner():
     return runpy.run_path(str(root / "scripts/ci/zig-statement-compare.py"))
 
 
+def test_comparison_uses_private_build_and_install_paths(tmp_path, monkeypatch):
+    build = comparison_runner()["build_arm"]
+    stale = tmp_path / "zig/zig-out/bin/antfly"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"unrelated")
+    inherited = {"ZIG_LOCAL_CACHE_DIR": "ambient", "ZIG_GLOBAL_CACHE_DIR": "packages"}
+    workspaces = []
+
+    def install(command, *, cwd, env, stdout, stderr):
+        assert cwd == tmp_path / "zig"
+        prefix = Path(command[command.index("--prefix") + 1])
+        cache = Path(env["ZIG_LOCAL_CACHE_DIR"])
+        assert cache.parent == prefix.parent and cache != prefix
+        assert env["ZIG_GLOBAL_CACHE_DIR"] == "packages"
+        assert not prefix.exists() and not cache.exists()
+        workspaces.append(prefix.parent)
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "bin/antfly").write_bytes(command[0].encode())
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", install)
+    monkeypatch.setitem(build.__globals__, "copy_binary", shutil.copy2)
+    for arm in ("upstream", "off", "fresh"):
+        dest = tmp_path / arm
+        dest.mkdir()
+        assert build(tmp_path, dest, [arm], inherited)
+        assert (dest / "antfly").read_bytes() == arm.encode()
+        assert not workspaces[-1].exists()
+    assert len(set(workspaces)) == 3
+    assert inherited["ZIG_LOCAL_CACHE_DIR"] == "ambient"
+    assert stale.read_bytes() == b"unrelated"
+
+
 def require_convergence(report):
     """Only a verified handoff, terminal retirement and owner drain can stand alone."""
     assert report["arm"] == "fresh" and report["reader_mode"] == "mixed"

@@ -71,6 +71,27 @@ def copy_binary(source, destination):
     shutil.copy2(source, destination)
 
 
+def build_arm(source, dest, cmd, env):
+    # Keep the shared dependency store, but never install over (or pick
+    # up) another arm's server, including a concurrent local development build.
+    with tempfile.TemporaryDirectory(dir=dest) as workspace:
+        prefix = Path(workspace) / "install"
+        command = [*cmd, "--prefix", str(prefix)]
+        with (dest / "build.log").open("w") as log:
+            print(*command, file=log, flush=True)
+            proc = subprocess.run(
+                command,
+                cwd=source / "zig",
+                env=dict(env, ZIG_LOCAL_CACHE_DIR=str(Path(workspace) / "cache")),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        if proc.returncode:
+            return False
+        copy_binary(prefix / "bin/antfly", dest / "antfly")
+    return True
+
+
 def comparable(load, previous, cpus):
     loads = [*previous, load]
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
@@ -654,7 +675,9 @@ def main():
         if optimized:
             cmd.append("--release=fast")
         if arm not in controls:
-            cmd.append(f"-Dstatement-timeline={arm}")
+            cmd.extend(
+                [f"-Dstatement-timeline={arm}", "-Dstatement-terminal-trace=false"]
+            )
             if arm == "off":
                 cmd.append("-Dstatement-ordered-apply=true")
         binary = dest / "antfly"
@@ -671,23 +694,13 @@ def main():
             copy_binary(args.reuse / arm / "antfly", binary)
         else:
             print(arm, *cmd, flush=True)
-            with (dest / "build.log").open("w") as log:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=source / "zig",
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                )
-            if proc.returncode:
+            if not build_arm(source, dest, cmd, env):
                 print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
                 failed = True
                 continue
-
-            copy_binary(source / "zig/zig-out/bin/antfly", binary)
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        artifact = dict(sha256=digest, build=cmd)
+        artifact = dict(sha256=digest, build=cmd, isolated_workspace=True)
         if reuse and prior["binaries"][arm] != artifact:
             parser.error(f"{arm} digest or build options changed")
         manifest["binaries"][arm] = artifact
