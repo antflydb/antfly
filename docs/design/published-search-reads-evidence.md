@@ -9,6 +9,36 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main runs 2126 and 2127
+
+Both runs used the Debug flags from 2122 and included upstream `febf5f8972`.
+Counts below refer to executed test cases within each target. Some targets
+exercise the same cases through different module boundaries.
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| 2126 | `140e4af9f5` | All 78 Lite cases passed, including dense delete and reopen. The explicit minimum let the warm workerless text test pass in the component suite. A missing cached inference archive prevented linking several other targets. The QuePaxa proof test used an invalid hexadecimal fixture. |
+| 2127 | `5743f3b809` | Rebuilt the missing archive and used a valid proof fixture. All 687 component cases and 50 QuePaxa metadata cases passed. The HTTP timing fixture passed. The standalone data runtime target passed 53 of 54. |
+
+The cold metadata test in 2127 observed seven cancellation probes and
+expected six. A probe count cannot identify whether the request reached
+the lock. `9a25249a93` advances a test clock or cancels on the first
+actual suspension and requires zero requests to the transport.
+
+The next candidate propagates the original clock and cancellation through
+policy lookup, including cached, remote and coalesced reads. The storage
+cursor uses the same transaction for the catalog revision, table records
+and ranges. Only a nonblocking cancellation probe runs during that scan.
+A canceled builder must release its projection and let a waiting request
+retry with its own budget.
+
+For performance analysis, `c105560343` partitions a missed client target
+using paired clocks for preparation, admission, execution, delivery and
+client verification. Catalog resolution is inside public binding. The
+delivery residual can include scheduling, transport and final policy checks.
+It does not establish how much time the server spent on each. The focused
+offline harness passed 211 cases, with six cluster cases skipped.
+
 ### Main runs 2124 and 2125
 
 Use server `165a2acb1e` with `--release=fast -Dstatement-timeline=fresh

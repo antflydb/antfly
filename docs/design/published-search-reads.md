@@ -44,10 +44,11 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-Main includes `febf5f8972`. [Runs 2122 and 2123](published-search-reads-evidence.md#main-runs-2122-and-2123)
-passed 72 distributed cases on the merged server and recovered the
-QuePaxa, Lite dense and proof checks in the follow-up build. The warm
-Lite text minimum-revision case still needs a rerun. **Release is blocked.**
+Main includes `febf5f8972`. [Run 2122](published-search-reads-evidence.md#main-runs-2122-and-2123)
+passed 72 distributed cases. [Runs 2126 and 2127](published-search-reads-evidence.md#main-runs-2126-and-2127)
+confirmed the Lite text minimum and dense reopen fixes. The 687 component
+tests and 50 QuePaxa metadata tests passed on 2127. **Release is blocked**
+pending the cancellation rerun and full qualification on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
 workload. It missed 258 scheduled slots and overlapped other builds.
