@@ -13005,6 +13005,7 @@ pub const DataServer = struct {
         // Only the final, linearizable participant read can bind the
         // projection barrier. The earlier admission sample is merely a hint.
         confirmed: ?ParticipantOwner = null,
+        replay_evidence: StatementEvidence = .decision,
 
         pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
@@ -13012,7 +13013,7 @@ pub const DataServer = struct {
             self.confirmed = null;
             var budget = ObservationBudget{ .deadline = self.deadline };
             const current = try self.readWithBudget(&budget, ParticipantOwner, readStatementParticipantOwner, .{
-                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation,
+                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation, self.replay_evidence,
             });
             self.confirmed = current;
             return current.participant;
@@ -13292,6 +13293,7 @@ pub const DataServer = struct {
     // Release acquisition leases before waiting. A verified replay can
     // name an exact source cut. A new proposal only knows the owning root.
     const StatementPoint = antfly.public_api.ProvisionedKernelOwnerSource.StatementPoint;
+    const StatementEvidence = antfly.public_api.ProvisionedKernelOwnerSource.StatementEvidence;
     const AppliedTarget = @import("visibility_wait.zig").AppliedTarget;
     const StatementAdmission = union(enum) { proposal: StatementWrite, replayed: AppliedTarget };
 
@@ -13376,11 +13378,18 @@ pub const DataServer = struct {
         const admission_timer = WorkerTimer.begin();
         defer admission_timer.end(.statement_admission_ns);
         const transaction_id = try @import("statement_entry.zig").transactionId(req);
+        const replay_evidence: StatementEvidence = switch (req.sync_level) {
+            .write, .propose => .decision,
+            .full_index, .full_text, .enrichments => .projection,
+        };
+        const delivered = replay_evidence == .projection and route.delivered_projection and
+            route.expired_coordinator == null and !route.received_forwarded_request and !route.forwarded_participant_only and
+            req.transaction != null and req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed;
         const probe_deadline = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
         var sample = probe: {
             const timer = WorkerTimer.begin();
             defer timer.end(.admission_probe_ns);
-            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation, first_point);
+            break :probe try self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, if (delivered) .projection else .decision, probe_deadline, route.visibility_cancellation, first_point);
         };
         if (req.transaction) |txn| {
             const id = transaction_id.?;
@@ -13410,10 +13419,7 @@ pub const DataServer = struct {
                 const policy = @import("../storage/server_transaction_recovery_contract.zig").Config{};
                 try @import("statement_recovery.zig").requireExpired(expected.*, held, policy.clock.nowRealtimeNs(), policy.cutoff_ns);
             }
-            if (route.delivered_projection and route.expired_coordinator == null and !route.received_forwarded_request and
-                !route.forwarded_participant_only and txn == .resolve and txn.resolve.status == .committed and
-                (req.sync_level == .full_index or req.sync_level == .full_text or req.sync_level == .enrichments))
-            {
+            if (delivered) {
                 const started = platform_time.monotonicNs();
                 self.statement_stats.add(.delivered_projection_checks, 1);
                 defer self.statement_stats.add(.delivered_projection_check_ns, platform_time.monotonicNs() -| started);
@@ -13424,7 +13430,7 @@ pub const DataServer = struct {
                     return .{ .replayed = current.target };
                 }
             }
-            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation };
+            var peers = StatementPeers{ .server = self, .alloc = alloc, .table = table_name, .fence = fence, .deadline = probe_deadline, .cancellation = route.visibility_cancellation, .replay_evidence = replay_evidence };
             defer peers.deinit();
             const ordered = @import("statement_entry.zig");
             if (try ordered.confirmReplay(alloc, table_name, group_id, req, held, null, &peers)) {
@@ -13466,7 +13472,7 @@ pub const DataServer = struct {
                     // Include retry backoff in the refresh, outside of decision fanout.
                     const timer = WorkerTimer.begin();
                     defer timer.end(.admission_refresh_ns);
-                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, probe_deadline, route.visibility_cancellation, null) catch |err| {
+                    break self.prepareStatementWrite(alloc, group_id, table_name, &fence, desc, transaction_id, .decision, probe_deadline, route.visibility_cancellation, null) catch |err| {
                         try self.waitForStatementObservation(&budget, err);
                         continue;
                     };
@@ -13492,7 +13498,7 @@ pub const DataServer = struct {
         return .{ .proposal = sample };
     }
 
-    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, deadline: u64, cancellation: antfly.db.types.CancellationToken, point: ?StatementPoint) !StatementWrite {
+    fn prepareStatementWrite(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, fence: *const antfly.metadata_api.CatalogRouteFence, desc: antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor, id: ?[16]u8, evidence: StatementEvidence, deadline: u64, cancellation: antfly.db.types.CancellationToken, point: ?StatementPoint) !StatementWrite {
         try cancellation.check();
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
@@ -13509,6 +13515,7 @@ pub const DataServer = struct {
                     .descriptor = desc,
                     .fence = fence.*,
                     .participant = id,
+                    .evidence = evidence,
                     .deadline_ns = deadline,
                     .cancellation = cancellation,
                 });
@@ -13523,7 +13530,7 @@ pub const DataServer = struct {
         };
         const before = try captureFrozenReadProof(self, group);
         if (before.quepaxa != null) return error.ReadUnavailable;
-        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, deadline, cancellation, point);
+        const observed = try owner.observeStatement(group, table, desc, timeline.lineage, id, evidence, deadline, cancellation, point);
         return .{ .before = before, .probe = observed.progress, .participant = observed.participant, .replay_sequence = observed.replay_sequence, .digest = digest, .route_digest = route_digest };
     }
 
@@ -13652,7 +13659,7 @@ pub const DataServer = struct {
         const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
         const owner_point = if (point != null) StatementPoint.bind(owner, table, fence, &desc) else null;
-        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining, .fromAtomic(&self.background_jobs_shutdown), owner_point)).progress;
+        const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, .decision, platform_time.monotonicNs() +| remaining, .fromAtomic(&self.background_jobs_shutdown), owner_point)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
         self.statement_closes.observeProgress(table, probe.progress);
         const through = try goal.through(probe.progress) orelse {
@@ -32149,7 +32156,7 @@ pub const DataServer = struct {
     }
 
     fn readStatementParticipantControlled(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!@import("kernel_owner_abi").StatementParticipantResult {
-        return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation)).participant;
+        return (try readStatementParticipantOwner(ptr, alloc, group_id, table_name, txn_id, fence, deadline_ns, cancellation, .decision)).participant;
     }
 
     const ParticipantOwner = struct {
@@ -32162,7 +32169,7 @@ pub const DataServer = struct {
         }
     };
 
-    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken) anyerror!ParticipantOwner {
+    fn readStatementParticipantOwner(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: antfly.metadata_api.CatalogRouteFence, deadline_ns: u64, cancellation: antfly.db.types.CancellationToken, evidence: StatementEvidence) anyerror!ParticipantOwner {
         try cancellation.check();
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -32186,6 +32193,7 @@ pub const DataServer = struct {
                     .descriptor = desc,
                     .fence = fence,
                     .participant = txn_id,
+                    .evidence = evidence,
                     .cancellation = cancellation,
                     .deadline_ns = deadline_ns,
                 });
@@ -32219,7 +32227,7 @@ pub const DataServer = struct {
         try cancellation.check();
         const sample = try captureStatementProof(self, group_id, deadline_ns);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
-        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, deadline_ns, cancellation, null);
+        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, null);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
         if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();

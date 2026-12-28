@@ -118,6 +118,7 @@ if [[ "$stage" == release ]]; then
         "owner descriptor admission budgets scheduled repairs after the last catalog read"
         "owner descriptor admission reuses a split source and reopens its persisted namespace"
         "owner descriptor admission shares physical definitions while sampling roots at admission"
+        "owner descriptor admission reads journal proof only for a projection barrier"
         "owner descriptor admission refreshes stale point captures once before execution"
         "dense replacement publishes a vector acknowledged after its build snapshot"
         "DB query snapshot activates for public single-dense request envelopes"

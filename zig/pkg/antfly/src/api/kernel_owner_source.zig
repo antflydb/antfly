@@ -11925,6 +11925,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         return .{ .source = self, .group = group, .table = table, .descriptor = descriptor, .deadline = deadline };
     }
 
+    // A decision lookup depends only on primary participant state. Read
+    // and check the journal head in that same transaction only when the
+    // result will also supply a local projection barrier.
+    pub const StatementEvidence = enum {
+        decision,
+        projection,
+
+        fn read(self: @This(), timeline: anytype, lineage: [16]u8, id: [16]u8, sequence: *u64) !abi.StatementParticipantResult {
+            sequence.* = 0;
+            return timeline.participantWithReplay(lineage, id, if (self == .projection) sequence else null);
+        }
+    };
+
     pub const StatementObservation = struct {
         progress: @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe,
         participant: ?abi.StatementParticipantResult = null,
@@ -11961,11 +11974,11 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     /// Admission may join a cold open. Keep one descriptor-matched lease
     /// for both probes, never across peer I/O or proposal serialization.
-    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cancellation: db_types.CancellationToken, point: ?StatementPoint) !StatementObservation {
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, deadline: u64, cancellation: db_types.CancellationToken, point: ?StatementPoint) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation };
         var lease = try self.acquireStatementOwner(group, table, descriptor, controls, point);
         defer lease.deinit();
-        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+        return observeLeasedStatement(&lease, group, table, lineage, id, evidence, controls);
     }
 
     fn acquireStatementOwner(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, controls: ReadControls, point: ?StatementPoint) !Lease {
@@ -12024,19 +12037,19 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     /// A quorum snapshot callback holds the peer mutex. It must never
     /// join an owner open, refresh descriptors or perform peer I/O.
-    pub fn observeResidentStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
+    pub fn observeResidentStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, deadline: u64) !StatementObservation {
         const controls = ReadControls{ .execution_deadline_ns = deadline };
         try controls.check();
         var lease = try self.borrowObservation(group, table, descriptor) orelse return error.StatementOwnerNotResident;
         defer lease.deinit();
-        return observeLeasedStatement(&lease, group, table, lineage, id, controls);
+        return observeLeasedStatement(&lease, group, table, lineage, id, evidence, controls);
     }
 
-    fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, controls: ReadControls) !StatementObservation {
+    fn observeLeasedStatement(lease: *Lease, group: u64, table: []const u8, lineage: [16]u8, id: ?[16]u8, evidence: StatementEvidence, controls: ReadControls) !StatementObservation {
         const timeline = try lease.owner().timelineOwner(table, group);
         const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         var sequence: u64 = 0;
-        const participant = if (id) |key| try timeline.participantWithReplay(lineage, key, &sequence) else null;
+        const participant = if (id) |key| try evidence.read(timeline, lineage, key, &sequence) else null;
         try controls.check();
         return .{ .progress = progress, .participant = participant, .replay_sequence = sequence };
     }
@@ -19564,6 +19577,35 @@ test "owner descriptor admission shares physical definitions while sampling root
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.captures);
     try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+}
+
+test "owner descriptor admission reads journal proof only for a projection barrier" {
+    const Timeline = struct {
+        broken: bool = true,
+        journal_reads: usize = 0,
+
+        pub fn participantWithReplay(self: *@This(), _: [16]u8, _: [16]u8, out: ?*u64) !abi.StatementParticipantResult {
+            if (out) |target| {
+                self.journal_reads += 1;
+                if (self.broken) return error.CorruptReplayMetadata;
+                target.* = 11;
+            }
+            return .{ .phase = .committed, .timestamp = 39, .count = 1 };
+        }
+    };
+    const Evidence = ProvisionedKernelOwnerSource.StatementEvidence;
+    var timeline = Timeline{};
+    var sequence: u64 = 97;
+    const participant = try Evidence.decision.read(&timeline, @splat(1), @splat(2), &sequence);
+    try std.testing.expect(participant.phase == .committed);
+    try std.testing.expectEqual(0, sequence);
+    try std.testing.expectEqual(0, timeline.journal_reads);
+    try std.testing.expectError(error.CorruptReplayMetadata, Evidence.projection.read(&timeline, @splat(1), @splat(2), &sequence));
+    timeline.broken = false;
+    const receipt = try Evidence.projection.read(&timeline, @splat(1), @splat(2), &sequence);
+    try std.testing.expectEqualDeep(participant, receipt);
+    try std.testing.expectEqual(11, sequence);
+    try std.testing.expectEqual(2, timeline.journal_reads);
 }
 
 test "owner descriptor admission refreshes stale point captures once before execution" {

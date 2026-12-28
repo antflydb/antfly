@@ -407,6 +407,7 @@ pub const TableHost = struct {
         descriptor: KernelOwner.LoadedDescriptor,
         fence: metadata.CatalogRouteFence,
         participant: ?[16]u8,
+        evidence: KernelOwner.StatementEvidence = .decision,
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
     };
@@ -2375,7 +2376,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (!m.publicServing() or config.application != try m.binding.applicationId()) return error.WrongTableApplication;
                     const incarnation = config.incarnation orelse return error.ReadUnavailable;
                     if (!config.ordered_membership or !std.meta.eql(incarnation, m.binding.metadata_incarnation)) return error.InvalidTimelineOwner;
-                    const observed = try req.owner.observeResidentStatement(config.group, req.table, req.descriptor, req.fence.statement_timeline.?.lineage, req.participant, req.deadline_ns);
+                    const observed = try req.owner.observeResidentStatement(config.group, req.table, req.descriptor, req.fence.statement_timeline.?.lineage, req.participant, req.evidence, req.deadline_ns);
                     const position = observed.progress.progress.position;
                     const ns = req.fence.route.identity_namespace;
                     if (index == 0 or position.index != index or position.term != config.epoch or
