@@ -343,7 +343,9 @@ def retirement_observations(*groups):
     return rows
 
 
-def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=None):
+def workload_slow_operations(
+    path, start, end, *, pair_commit=False, worker_io=None, projection_samples=None
+):
     def records():
         for line in measured_log_records(path, start, end):
             if worker_io is not None:
@@ -352,7 +354,38 @@ def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=N
 
     if pair_commit:
         return paired_write_summary(records())
-    return slow_operation_summary(records())
+    return slow_operation_summary(records(), projection_samples=projection_samples)
+
+
+def test_scan_projection_counts_cover_logged_interval_not_just_slowest(tmp_path):
+    def entry(wall, reused=7, saturated=1):
+        event = dict(
+            event="slow_operation",
+            operation="temporal_scan",
+            wall_ns=wall,
+            rows_scanned=10,
+            scan=dict(
+                pages=2,
+                projection_reused_rows=reused,
+                projection_saturated_pages=saturated,
+            ),
+        )
+        return (json.dumps(event) + "\n").encode()
+
+    before = entry(200)
+    measured = b"".join(
+        [entry(100), entry(2, 0, 2), entry(5, True), entry(6, 11), entry(7, 0, 3)]
+    )
+    path = tmp_path / "data.log"
+    path.write_bytes(before + measured + entry(300))
+    totals = Counter()
+    slow = workload_slow_operations(
+        path, len(before), len(before) + len(measured), projection_samples=totals
+    )
+    assert slow["temporal_scan"]["wall_ns"] == 100
+    assert totals == dict(
+        events=5, complete=2, rows=20, pages=4, reused_rows=7, saturated_pages=3
+    )
 
 
 def test_write_and_commit_pair_requires_matching_trace():
@@ -5244,6 +5277,7 @@ def test_hourly_comparison(stateful_api):
     recovery_windows(receipts, pauses)
     pause_ns = sum(item["elapsed_ns"] for item in pauses)
     worker_io = Counter()
+    projection_samples = Counter()
     report = dict(
         active_batches_s=batches.total()
         * 1e9
@@ -5355,9 +5389,14 @@ def test_hourly_comparison(stateful_api):
         stopped=stopped,
         admission=admission_evidence(api._server.data_log_path),
         measured_slow_operations=workload_slow_operations(
-            data_path, read_start, read_end, worker_io=worker_io
+            data_path,
+            read_start,
+            read_end,
+            worker_io=worker_io,
+            projection_samples=projection_samples,
         ),
         logged_worker_io=worker_io,
+        logged_scan_projections=projection_samples,
         outcomes=outcomes,
         routes=route_counts,
         failed_windows=[

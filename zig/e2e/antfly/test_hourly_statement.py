@@ -1818,7 +1818,7 @@ def scan_cpu_sample(scan, thread_ns):
     return {k: cpu[k] for k in SCAN_DURATIONS}
 
 
-def slow_operation_summary(stream, *, pair_commit=False):
+def slow_operation_summary(stream, *, pair_commit=False, projection_samples=None):
     # Keep the CPU, wall and wait measurements from the *same* event.
     # Never aggregate across statements to infer critical path attribution.
     worst = {}
@@ -1874,6 +1874,25 @@ def slow_operation_summary(stream, *, pair_commit=False):
         # can be the worst offender when it waited seconds for dispatch.
         if "wall_ns" not in sample:
             continue
+        if projection_samples is not None and op == "temporal_scan":
+            # Count only complete scan events inside the caller's measurement
+            # window. These describe logged work, not all server activity.
+            projection_samples["events"] += 1
+            scan = event.get("scan")
+            if isinstance(scan, dict):
+                values = {
+                    "pages": scan.get("pages"),
+                    "rows": sample.get("rows_scanned"),
+                    "reused_rows": scan.get("projection_reused_rows"),
+                    "saturated_pages": scan.get("projection_saturated_pages"),
+                }
+                if (
+                    all(type(n) is int and 0 <= n < 2**64 for n in values.values())
+                    and values["reused_rows"] <= values["rows"]
+                    and values["saturated_pages"] <= values["pages"]
+                ):
+                    projection_samples["complete"] += 1
+                    projection_samples.update(values)
         prior = worst.get(op, {})
         if sample.get("inclusive_wall_ns", sample["wall_ns"]) > prior.get(
             "inclusive_wall_ns", prior.get("wall_ns", -1)
