@@ -28,6 +28,7 @@ from passage_memory_cycles import (
     cycle_progress,
     effort_sweep,
     exact_matches,
+    glibc_summary,
     history_summary,
     main,
     merge_environment,
@@ -116,6 +117,54 @@ class MemoryCycles(unittest.TestCase):
         self.assertEqual((shared[ordinary_key], shared[leveled_key]), ("1", "0"))
         self.assertEqual(leveled, shared | {ordinary_key: "0", leveled_key: "1"})
         self.assertEqual(both, shared | {leveled_key: "1"})
+
+    def test_glibc_receipt_requires_one_matching_policy(self):
+        marker = "memory_glibc_policy startup"
+        row = dict(
+            phase="idle", cycle=1, anon=123, malloc_used=210, malloc_reserved=340
+        )
+        report = glibc_summary(["running... " + marker], [row], "startup")
+        self.assertEqual(report, {"policy": "startup", "samples": [row]})
+        for lines in ([], [marker, marker], ["memory_glibc_policy off"]):
+            with self.assertRaises(ValueError):
+                glibc_summary(lines, [row], "startup")
+
+    def test_glibc_crossover_uses_fresh_processes_and_preserves_other_settings(self):
+        policies = ["off", "startup", "startup", "off"]
+        args = [
+            "cycles",
+            "bench",
+            "--cycles",
+            "2",
+            "--cases",
+            "collect",
+            "--cache-mib",
+            "64",
+            "--glibc-policy",
+        ]
+        key = "ANTFLY_BENCH_MEMORY_GLIBC_POLICY"
+        samples = [dict(s, malloc_reserved=60) for s in receipt()]
+        output = "\n".join("memory_cycle " + json.dumps(s) for s in samples)
+
+        def run(cmd, *, env, **kwargs):
+            lines = f"memory_glibc_policy {env[key]}\n{output}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=lines)
+
+        with (
+            patch.dict("os.environ", {key: "unrelated"}),
+            patch("sys.argv", args + policies),
+            patch(
+                "shutil.disk_usage",
+                return_value=SimpleNamespace(total=1 << 36, free=1 << 35),
+            ),
+            patch("builtins.print"),
+            patch("subprocess.run", side_effect=run) as invoked,
+        ):
+            main()
+        envs = [call.kwargs["env"].copy() for call in invoked.call_args_list]
+        self.assertEqual([env.pop(key) for env in envs], policies)
+        self.assertEqual(envs[0]["ANTFLY_BENCH_MEMORY_CACHE_MIB"], "64")
+        self.assertTrue(all(env == envs[0] for env in envs))
 
     def test_coverage_probe_arms_only_change_marker_reads(self):
         switch = "ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS"
@@ -413,9 +462,10 @@ class MemoryCycles(unittest.TestCase):
             hbc_ns=100,
         )
 
-        def records(**overrides):
+        def records(primary=None, **overrides):
             return [
-                "memory_filtered " + json.dumps(dict(phase=p, work=work | overrides))
+                "memory_filtered "
+                + json.dumps(dict(phase=p, work=work | overrides, primary=primary))
                 for p in phases
             ]
 
@@ -457,6 +507,15 @@ class MemoryCycles(unittest.TestCase):
         )
         report = transition_summary(lines, 6, False, interleaved_rows=5120)
         self.assertEqual(report["passes"][-1]["ordinal_work"], work)
+        primary = dict(loads=7, bytes=4000, decodes=2, hits=31, misses=4)
+        for sample in (primary, primary | {"loads": -1}, primary | {"hits": False}):
+            run = passes + records(primary=sample) + intervals + lines[-1:]
+            if sample is primary:
+                report = transition_summary(run, 6, False, interleaved_rows=5120)
+                self.assertEqual(report["passes"][-1]["primary"], sample)
+            else:
+                with self.assertRaisesRegex(ValueError, "primary read"):
+                    transition_summary(run, 6, False, interleaved_rows=5120)
         events = [
             "passage_table_output level=0 bytes=5000 advised=0",
             "passage_table_output level=1 bytes=7000 advised=4096",
