@@ -862,16 +862,15 @@ const control_batch = @import("raft_batch.zig");
 pub fn encodeOwnerControl(a: std.mem.Allocator, target: Target, body: []const u8) ![]u8 {
     const digest = Participant.digest(body);
     var control = try parseOwnerControl(a, target.table, target.fence, target.descriptor, digest, body);
-    defer control.deinit(a);
+    defer control.deinit();
     return encodeBody(a, target, try Stamp.encode(target.fence, .{ .owner_control = digest }), body, null);
 }
 
-fn parseOwnerControl(a: std.mem.Allocator, table: []const u8, fence: *const Fence, descriptor: ?Descriptor, digest: [32]u8, body: []const u8) !control_batch.OwnedApplyEntry {
+fn parseOwnerControl(a: std.mem.Allocator, table: []const u8, fence: *const Fence, descriptor: ?Descriptor, digest: [32]u8, body: []const u8) !control_batch.OwnedControl {
     if (body.len > max_bytes or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
     var control = try control_batch.decodeOwnerControl(a, body);
-    errdefer control.deinit(a);
+    errdefer control.deinit();
     switch (control) {
-        .batch, .source_legacy_terminal => return error.UnsupportedTimelineEffect,
         inline else => |owned, tag| {
             const entry = owned.value();
             // The legacy decoder accepts older history records during replay.
@@ -906,7 +905,7 @@ pub fn applyOwnerControl(a: std.mem.Allocator, db: anytype, table: []const u8, f
     const payload = try Stamp.decode(stamp, fence);
     if (payload != .owner_control) return error.UnsupportedTimelineEffect;
     var control = try parseOwnerControl(a, table, fence, null, payload.owner_control, body);
-    defer control.deinit(a);
+    defer control.deinit();
     const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
     // Deterministic rejection is itself an ordered outcome. Callers recover
     // the typed result by receipt after apply, including after a restart.
@@ -920,7 +919,6 @@ pub fn applyOwnerControl(a: std.mem.Allocator, db: anytype, table: []const u8, f
         },
         .source_retirement => |entry| _ = try db.applyOrderedSourceRetirementAt(entry.value().source_retirement, receipt, bypass, timeline.lineage),
         .source_producer_closure => |entry| _ = try db.applyOrderedSourceProducerClosureAt(entry.value().source_owner, receipt, bypass, timeline.lineage),
-        .batch, .source_legacy_terminal => return error.UnsupportedTimelineEffect,
     }
 }
 
@@ -1667,7 +1665,7 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         var expected = target.descriptor;
         expected.indexes_json = cut.indexes_json;
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
-        defer control.deinit(a);
+        defer control.deinit();
         return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
     }
     if (payload == .backup) {
@@ -1988,13 +1986,20 @@ pub fn checkOrderedEnvelope() !void {
         .statement_timeline = timeline,
         .route = .{ .group_id = 2, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
-    var target: Target = .{
+    const target: Target = .{
         .table = "docs",
         .fence = &fence,
         .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
     try checkPreparedSeedVote(a, target);
     try checkOrderedOwnerControl(a, target);
+    try checkOrderedRows(a, target);
+}
+
+fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
+    var target = initial;
+    const fence = initial.fence.*;
+    const timeline = fence.statement_timeline.?;
     {
         var later = fence;
         later.catalog_revision += 1;

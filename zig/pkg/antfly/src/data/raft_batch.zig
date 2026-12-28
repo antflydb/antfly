@@ -314,13 +314,35 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
         if (payload.len > legacy.max_bytes) return error.InvalidReplicatedBatch;
         return .{ .source_legacy_terminal = try legacy.decodeValue(alloc, parsed.value) };
     }
-    if (try decodeOwnerControlValue(alloc, payload.len, parsed.value)) |control| return control;
+    if (try decodeOwnerControlValue(alloc, payload.len, parsed.value)) |control| {
+        return switch (control) {
+            inline else => |owned, tag| @unionInit(OwnedApplyEntry, @tagName(tag), owned),
+        };
+    }
     return .{ .batch = try decodeBatchValue(alloc, parsed.value) };
 }
 
-/// A stamped control is a closed subset of the replication protocol. In
-/// particular a legacy terminal can resolve rows and must not pass as metadata.
-pub fn decodeOwnerControl(alloc: std.mem.Allocator, payload: []const u8) !OwnedApplyEntry {
+/// A control decoder never needs the inline storage for every prepared
+/// row handoff in OwnedBatchRequest. Keep its stack footprint independent
+/// of that much larger type through validation, stamping and replay.
+pub const OwnedControl = union(enum) {
+    history_control: @FieldType(OwnedApplyEntry, "history_control"),
+    source_plan: @FieldType(OwnedApplyEntry, "source_plan"),
+    source_scope_control: @FieldType(OwnedApplyEntry, "source_scope_control"),
+    source_retirement: @FieldType(OwnedApplyEntry, "source_retirement"),
+    source_producer_closure: @FieldType(OwnedApplyEntry, "source_producer_closure"),
+
+    pub fn deinit(self: *OwnedControl) void {
+        switch (self.*) {
+            inline else => |*value| value.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+/// A stamped control is a closed subset of the replication protocol. A
+/// legacy terminal can resolve rows and must not pass as metadata.
+pub fn decodeOwnerControl(alloc: std.mem.Allocator, payload: []const u8) !OwnedControl {
     var options = batch_api.internal_json_options;
     options.duplicate_field_behavior = .@"error";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
@@ -329,7 +351,7 @@ pub fn decodeOwnerControl(alloc: std.mem.Allocator, payload: []const u8) !OwnedA
     return try decodeOwnerControlValue(alloc, payload.len, parsed.value) orelse error.UnsupportedTimelineEffect;
 }
 
-fn decodeOwnerControlValue(alloc: std.mem.Allocator, length: usize, value: std.json.Value) !?OwnedApplyEntry {
+fn decodeOwnerControlValue(alloc: std.mem.Allocator, length: usize, value: std.json.Value) !?OwnedControl {
     if (value.object.contains("source_producer_closure")) {
         const closure = @import("source_producer_closure_entry.zig");
         if (length > closure.max_bytes) return error.InvalidReplicatedBatch;
