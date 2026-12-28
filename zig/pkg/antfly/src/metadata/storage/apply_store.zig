@@ -7086,7 +7086,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             quepaxa.rooted.observation.applied = position.raft;
             quepaxa.rooted.observation.header.?.admitted = position;
             quepaxa.rooted.observation.header.?.updated = position;
-            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            try resignSchemaReceipt(&quepaxa, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null));
 
             var key: [256]u8 = undefined;
@@ -7123,9 +7123,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             reporter.group_statuses = &statuses;
             _ = try store.updateListingStoreTxn(&txn, group, current.store_id, reporter);
             quepaxa.proof.authority = .{ .raft = 1 };
-            quepaxa.proof = try quepaxa.proof.sign(root, try quepaxa.evidenceDigest());
+            // The signer is already activated. Rebind both signatures to
+            // every changed prefix so a bad signature cannot hide a bad cut.
+            try resignSchemaReceipt(&quepaxa, root, &pq);
             _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = quepaxa }, null);
-            const bootstrap = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = position }, proof.identity, proof.reporter_incarnation, quepaxa.proof.authority, proof.root_generation, quepaxa.rooted.completed, root);
+            var bootstrap = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = position }, proof.identity, proof.reporter_incarnation, quepaxa.proof.authority, proof.root_generation, quepaxa.rooted.completed, root);
+            try bootstrap.countersign(root, &pq);
             try store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, bootstrap, null);
 
             var invalid = quepaxa;
@@ -7133,11 +7136,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
             invalid = quepaxa;
             invalid.rooted.completed.?.quepaxa.?.configuration += 1;
-            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try resignSchemaReceipt(&invalid, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
             invalid = quepaxa;
             invalid.rooted.completed = null;
-            invalid.proof = try invalid.proof.sign(root, try invalid.evidenceDigest());
+            try resignSchemaReceipt(&invalid, root, &pq);
             try std.testing.expectError(error.InvalidControlReceiptPosition, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = invalid }, null));
         }
         {

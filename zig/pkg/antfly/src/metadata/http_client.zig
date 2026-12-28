@@ -39,6 +39,15 @@ const max_snapshot_admission_retries: usize = 8;
 const max_transport_retries: usize = 1;
 const max_metadata_not_leader_retries: usize = 2;
 const default_request_timeout_ms: u32 = 5_000;
+
+// The transport clock includes dispatch and response delivery. Give the
+// owner a shorter clock so a preflight timeout can still be returned with
+// its non-admission witness. Preserve positive sub-10ms budgets.
+fn lifecycleOwnerBudget(transport_ms: u32) u32 {
+    return transport_ms - @min(250, transport_ms / 10);
+}
+
+var lifecycle_delivery_diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 // The server's read-index barrier is bounded at five seconds. A full catalog
 // snapshot can still require meaningful clone/serialization time, so keep the
 // transport ceiling larger while the caller's shared budget remains the hard
@@ -1784,9 +1793,19 @@ pub const MetadataHttpClient = struct {
     }
 
     fn executeLifecycleSubmission(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, command: []const u8, grant: []const u8, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation, delivery: *http_common.RequestDeliveryTracker, max_response_bytes: usize, submitted: ?*bool) ![]u8 {
-        const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
+        const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms, default_request_timeout_ms);
         if (budget_ms == 0) return error.Timeout;
+        const start = platform_time.monotonicNs();
+        var transport_error: ?anyerror = null;
+        var status: ?u16 = null;
         var possible_submission = false;
+        errdefer if (possible_submission) {
+            const now = platform_time.monotonicNs();
+            if (lifecycle_delivery_diagnostics.admit(now))
+                std.log.warn("catalog lifecycle reply unresolved route={s} budget_ms={d} elapsed_ms={d} http_status={?d} transport={s}", .{
+                    path, budget_ms, (now -| start) / std.time.ns_per_ms, status, if (transport_error) |cause| @errorName(cause) else "received",
+                });
+        };
         defer if (possible_submission) if (submitted) |observed| {
             observed.* = true;
         };
@@ -1795,7 +1814,7 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(uri);
         var remaining_buf: [10]u8 = undefined;
         const headers = [_]http_common.RequestHeader{
-            .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{budget_ms}) },
+            .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{lifecycleOwnerBudget(budget_ms)}) },
             .{ .name = routes.Routes.raft_mutation_forwards_remaining_header, .value = "0" },
             .{ .name = routes.Routes.raft_mutation_campaign_allowed_header, .value = "false" },
             .{ .name = authority.header_name, .value = grant },
@@ -1808,11 +1827,12 @@ pub const MetadataHttpClient = struct {
             .headers = &headers,
             .body = command,
             .content_type = "application/octet-stream",
-            .timeout_ms = @min(default_request_timeout_ms, budget_ms),
+            .timeout_ms = budget_ms,
             .delivery_tracker = delivery,
             .cancellation = cancellation,
             .max_response_bytes = max_response_bytes,
         }, self.internal_service) catch |err| {
+            transport_error = err;
             if (write_outcome.transportFailure(delivery.load(), err).mayResubmit()) {
                 possible_submission = false;
                 delivery.markNotSent();
@@ -1821,6 +1841,7 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
+        status = response.status;
         const outcome = catalogMutationOutcome(response, &possible_submission) catch |err| {
             if (err == error.RaftMutationRequestNotSent) delivery.markNotSent();
             return err;
@@ -6038,6 +6059,9 @@ test "system catalog index prepare unsupported owner returns after one request" 
 }
 
 test "system catalog schema validation binary submissions bind raw grants exact receipts and single attempt delivery" {
+    try std.testing.expectEqual(1, lifecycleOwnerBudget(1));
+    try std.testing.expectEqual(23, lifecycleOwnerBudget(25));
+    try std.testing.expectEqual(4750, lifecycleOwnerBudget(5000));
     const a = std.testing.allocator;
     const ledger = @import("schema_validation/ledger.zig");
     const barriers = @import("schema_validation/publication.zig");
@@ -6058,6 +6082,9 @@ test "system catalog schema validation binary submissions bind raw grants exact 
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_schema_validation));
+            const owner_ms = try std.fmt.parseInt(u32, req.header(routes.Routes.raft_mutation_remaining_ms_header).?, 10);
+            try std.testing.expectEqual(lifecycleOwnerBudget(req.timeout_ms.?), owner_ms);
+            try std.testing.expect(owner_ms < req.timeout_ms.?);
             try std.testing.expectEqualStrings("application/octet-stream", req.content_type.?);
             try std.testing.expectEqualSlices(u8, self.command, req.body);
             try std.testing.expect(req.header(internal_service_auth.header_name) != null);

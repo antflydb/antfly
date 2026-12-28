@@ -26,6 +26,8 @@ const http_common = @import("antfly_local_sources").common_http_http_common;
 const api_table_catalog = @import("../api/table_catalog.zig");
 const routes = @import("http_routes.zig");
 
+var schema_admission_diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
 pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *httpx.Context, transport: enum { json, schema, retirement, scope, population }) !httpx.Response {
     const raw_population = transport == .population;
     const raw_scope = transport == .scope;
@@ -130,7 +132,15 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     // failure must not preserve a stale not-proposed response header.
     try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
     if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
+    const start_ns = if (raw_schema) @import("antfly_platform").time.monotonicNs() else 0;
     const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
+        if (raw_schema) {
+            const now = @import("antfly_platform").time.monotonicNs();
+            if (schema_admission_diagnostics.admit(now))
+                std.log.warn("schema validation admission deferred submitted={} budget_ms={d} elapsed_ms={d} err={s}", .{
+                    submitted, forwarding.remaining_ms, (now -| start_ns) / std.time.ns_per_ms, @errorName(err),
+                });
+        }
         if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
         if (compare_rejected and (err == error.CatalogGenerationChanged or err == error.ResolverCurationConflict)) {
             try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
