@@ -1431,7 +1431,11 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         // plain value that is different every step, so the guide breaks on
         // every local layer's `pagedRelativeAttention` call once past the
         // window.
-        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
+        // A one-row step reads the history its predecessor wrote, so steps
+        // alternate between two places for it: each parity keeps its own
+        // recording, as the resident decoder keys its graphs by history
+        // side, so a relaunch finds its inputs where the recording had them.
+        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{position & 1}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
         plan.beginStepWithExtra(key, position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features };

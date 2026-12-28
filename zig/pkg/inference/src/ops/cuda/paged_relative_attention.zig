@@ -62,6 +62,8 @@ const page_rows_min_queries = 16;
 const page_rows_min_position = 1024;
 
 pub const Query = @import("../paged_relative_attention.zig").Query;
+pub const Range = @import("../../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const Replayed = struct { query: Query, range: Range };
 
 pub const relative_width = 16;
 pub const wide_query_rows = 128;
@@ -169,6 +171,34 @@ pub const Module = struct {
         self.relative_shared_memory = false;
         self.pipeline_relative_shared_memory = false;
         self.global_relative_shared_memory = false;
+    }
+
+    /// The geometry and range a one-row decode step at `q.start` records
+    /// with when the kernels read its position from the device (`run` and
+    /// `appendReplay` with a `replay_position`): planned from the end of
+    /// the step's last page, as `hybrid_paged_kv.Cache.replayBinding`
+    /// plans from its capture bound, so every step whose cache ends in that
+    /// page launches the same grid, splits and scratch. The page fields
+    /// stay the step's own, which change once a page. Null where `run`
+    /// would refuse a replayed launch.
+    pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range) ?Replayed {
+        if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
+        if (q.window == 0 and range.first_page != 0) return null;
+        const end = std.math.mul(usize, range.first_page + range.page_count, range.page_tokens) catch return null;
+        if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
+        var query = q;
+        query.start = @intCast(end - 1);
+        var replay = range;
+        replay.visible_end = end;
+        if (range.visible_start != 0) {
+            // Past the window only the shared program takes a replayed
+            // position (`run`).
+            const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+            if (!tuned or !sharedDecodePosition(query.start, true) or range.page_tokens != 16 or
+                q.q_heads / q.kv_heads != 3 or (q.window != 0 and q.window != shared_decode_window)) return null;
+        }
+        _ = plan(query, replay.visible_start, replay.visible_end) catch return null;
+        return .{ .query = query, .range = replay };
     }
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {

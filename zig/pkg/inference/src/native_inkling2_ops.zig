@@ -290,6 +290,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (reference) |r| {
                 const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
                 std.debug.print("inkling2-ops: round={d} dspark_matches_greedy={}\n", .{ round, same });
+                if (!same) {
+                    const shorter = @min(r.ids.items.len, speculative.ids.items.len);
+                    const first = for (0..shorter) |at| {
+                        if (r.ids.items[at] != speculative.ids.items[at]) break at;
+                    } else shorter;
+                    std.debug.print("inkling2-ops: first difference at token {d}: greedy={d} dspark={d} (lengths {d} and {d})\n", .{
+                        first,
+                        if (first < r.ids.items.len) r.ids.items[first] else 0,
+                        if (first < speculative.ids.items.len) speculative.ids.items[first] else 0,
+                        r.ids.items.len,
+                        speculative.ids.items.len,
+                    });
+                }
                 if (!same and !allow_mismatch) return error.Inkling2SpeculativeMismatch;
             }
         }

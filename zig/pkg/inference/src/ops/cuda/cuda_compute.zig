@@ -32774,6 +32774,17 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     const q = request.attention;
     const rows: usize = q.rows;
     const channels: usize = @as(usize, q.kv_heads) * 128;
+    // A decode step's row reads its cache row from the step's words and
+    // plans from its last page's end (`replayPlan`), so one recording
+    // serves every step until the page table moves. Any other launch at
+    // the step's position bakes the position in.
+    const replay: ?struct { bank: buffer_mod.DeviceBuffer, plan: relative.Replayed } = if (plan_frame_mod.stepScalars(self, q.start)) |bank|
+        if (self.relative_attention.replayPlan(&self.ctx, q, request.range)) |planned| .{ .bank = bank, .plan = planned } else broken: {
+            plan_frame_mod.breakStepFor(self, "relative attention shape");
+            break :broken null;
+        }
+    else
+        null;
     var staged = [2]OwnedF32Output{ try bf16Output(self, rows, channels, false), undefined };
     defer staged[0].deinit();
     staged[1] = try bf16Output(self, rows, channels, false);
@@ -32813,9 +32824,14 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
         .range = request.range,
     };
     const page_ids = tensorFromCt(request.page_ids).buffer;
-    try self.relative_attention.appendStaged(&self.ctx, view, page_ids, .{ .key = staged[0].buffer, .value = staged[1].buffer }, q.start, channels * 2);
+    const planes: hybrid.Planes = .{ .key = staged[0].buffer, .value = staged[1].buffer };
+    if (replay) |r| {
+        try self.relative_attention.appendReplay(&self.ctx, view, r.bank, page_ids, planes, q.kv_heads, q.window);
+    } else try self.relative_attention.appendStaged(&self.ctx, view, page_ids, planes, q.start, channels * 2);
+    const geometry = if (replay) |r| r.plan.query else q;
+    const run_view: hybrid.StagedView = if (replay) |r| .{ .planes = view.planes, .range = r.plan.range } else view;
     const use_native_prefill = q.rows >= relative.wide_query_rows;
-    const scratch_bytes = @max(1, try self.relative_attention.scratchBytesFor(&self.ctx, q, request.range, use_native_prefill));
+    const scratch_bytes = @max(1, try self.relative_attention.scratchBytesFor(&self.ctx, geometry, run_view.range, use_native_prefill));
     // A narrow call's splits follow its visible keys; a planned forward
     // asks for the most it can take, so its layout holds at every depth.
     var lease = try takeOpScratch(self, .relative_attention, scratch_bytes, relative.narrowScratchBound(q));
@@ -32825,9 +32841,10 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
         // Wide appends take the tensor-core prefill tiles, as the resident
         // decoder's prefill does; the module checks the rest of the shape.
         .use_native_prefill = use_native_prefill,
-        .geometry = q,
-        .kv = view,
+        .geometry = geometry,
+        .kv = run_view,
         .device_page_ids = page_ids,
+        .replay_position = if (replay) |r| r.bank else .{},
         .query = tensorFromCt(request.query).buffer,
         .relative = buffer_of(request.relative),
         .sinks = tensorFromCt(request.sinks).buffer,
@@ -32886,7 +32903,7 @@ fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormReq
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     var output = try bf16Output(self, request.rows, @as(usize, request.heads) * request.dim, false);
     defer output.deinit();
-    try self.head_norm.run(&self.ctx, .{
+    const norm: @import("head_norm_bf16.zig").Request = .{
         .input = tensorFromCt(request.input).buffer,
         .output = output.buffer,
         .gamma = if (request.gamma) |t| tensorFromCt(t).buffer else .{},
@@ -32898,7 +32915,19 @@ fn logScaledHeadNormOp(ctx: *anyopaque, request: *const ops.LogScaledHeadNormReq
         .log_alpha = request.log_alpha,
         .clip = request.clip,
         .eps = request.epsilon,
-    });
+    };
+    // A decode step's row reads its position from the step's words, so one
+    // recording serves every step.
+    // Any other launch at the step's position bakes it in.
+    if (plan_frame_mod.stepScalars(self, request.position)) |bank| {
+        if (request.rows == 1 and try self.head_norm.runAtPosition(&self.ctx, norm, bank)) {
+            const result = output.intoTensor();
+            tensorFromCt(result).dtype = .bf16;
+            return result;
+        }
+        plan_frame_mod.breakStepFor(self, "head norm rows");
+    }
+    try self.head_norm.run(&self.ctx, norm);
     const result = output.intoTensor();
     tensorFromCt(result).dtype = .bf16;
     return result;
@@ -40123,7 +40152,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .cancel = &@import("plan_frame.zig").cancelFrame,
             .relaunch = &@import("plan_frame.zig").relaunchFrame,
             .rehearse = &@import("plan_frame.zig").rehearse,
-            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite", "cacheWrite", "sliceRows2D", "crossAttention" },
+            .step_ops = &.{ "rope", "ropeScaled", "rmsNormHeadsRope", "cacheAppendAttention", "cacheAttention", "kvCacheWrite", "cacheWrite", "sliceRows2D", "crossAttention", "pagedRelativeAttention", "logScaledHeadNorm" },
             .begin_forward = &@import("plan_arena.zig").beginForward,
             .end_forward = &@import("plan_arena.zig").endForward,
             .forget_forward = &@import("plan_arena.zig").forgetForward,
