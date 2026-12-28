@@ -40,6 +40,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/head_norm.zig",
     "../../lib/tile/src/kquant_q8_1_gemv.zig",
     "../../lib/tile/src/layout.zig",
+    "../../lib/tile/src/logit_softcap.zig",
     "../../lib/tile/src/mod.zig",
     "../../lib/tile/src/native_attention.zig",
     "../../lib/tile/src/native_audio.zig",

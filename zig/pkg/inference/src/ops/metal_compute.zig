@@ -8962,6 +8962,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+        // No Metal selector reads logits as BF16 values: the caller rounds.
+        if (request.bf16_logits) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         _ = self.deviceRoutedA4bConfig(request.layer_index, request.total, request.num_experts, request.top_k) orelse
             return self.selectRoutesTensorPlain(request);

@@ -1254,6 +1254,10 @@ pub const MoeSelectRoutesTensorRequest = struct {
     scoring: RouteScoring = .softmax,
     route_bias: ?CT = null,
     route_scale: f32 = 1.0,
+    /// Score each logit as its BF16 value, as a BF16 runtime's router
+    /// publishes its logits. Softmax scoring only; a backend that cannot
+    /// read them rounded declines.
+    bf16_logits: bool = false,
 };
 
 /// The routed experts of `MoeForwardFusedRequest` reading routes chosen by
@@ -1329,6 +1333,16 @@ pub const MoeRoutedExpertsRequest = struct {
 /// span's later keys. Scores are scaled by `score_scale`. Returns token-major
 /// F32 `[rows, heads * dim]`, or null when the backend has no kernel for the
 /// geometry.
+/// The final-logit softcap `cap * tanh(x / cap)` over `[count]` F32 values
+/// into a new F32 tensor. With `bf16_input` each value is first rounded to
+/// BF16, as a BF16 runtime's vocabulary projection stores its logits. A
+/// backend without the form declines.
+pub const LogitSoftcapRequest = struct {
+    input: CT,
+    cap: f32,
+    bf16_input: bool = false,
+};
+
 pub const GroupedAttentionRequest = struct {
     query: CT,
     keys: []const CT,
@@ -4423,6 +4437,7 @@ pub const ComputeBackend = struct {
         moeRoutedExperts: ?*const fn (ctx: *anyopaque, request: *const MoeRoutedExpertsRequest) anyerror!?CT = null,
         /// Segmented grouped-query attention (`GroupedAttentionRequest`).
         groupedAttention: ?*const fn (ctx: *anyopaque, request: *const GroupedAttentionRequest) anyerror!?CT = null,
+        logitSoftcap: ?*const fn (ctx: *anyopaque, request: *const LogitSoftcapRequest) anyerror!?CT = null,
         /// Residual stack depth mix (`ResidualDepthMixRequest`).
         residualDepthMix: ?*const fn (ctx: *anyopaque, request: *const ResidualDepthMixRequest) anyerror!?CT = null,
         /// Causal four-tap convolution with carried history (`CausalTapConvRequest`).
@@ -8937,6 +8952,11 @@ pub const ComputeBackend = struct {
 
     pub fn moeRoutedExperts(self: *const ComputeBackend, request: *const MoeRoutedExpertsRequest) !?CT {
         const op = self.vtable.moeRoutedExperts orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn logitSoftcap(self: *const ComputeBackend, request: *const LogitSoftcapRequest) !?CT {
+        const op = self.vtable.logitSoftcap orelse return null;
         return op(self.ptr, request);
     }
 

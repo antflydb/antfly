@@ -104,6 +104,7 @@ const periodic_workspace = @import("../../execution/periodic_workspace.zig");
 const kernels_mod = @import("kernels.zig");
 const quant_plane_mod = @import("quant_plane.zig");
 const grouped_bf16_mod = @import("grouped_bf16_matmul.zig");
+const bf16_logit_heads_mod = @import("bf16_logit_heads.zig");
 const dense_bf16_tiles_mod = @import("dense_bf16_tiles.zig");
 const dense_q4_0_i8_tiles_mod = @import("dense_q4_0_i8_tiles.zig");
 const cublaslt_mod = @import("cublaslt.zig");
@@ -5175,6 +5176,7 @@ pub const CudaCompute = struct {
     block_scaled_weight_decoder: @import("block_scaled_projection_training.zig").Module = .{},
     quant_plane: quant_plane_mod.Module = .{},
     grouped_bf16: grouped_bf16_mod.Module = .{},
+    bf16_logit_heads: bf16_logit_heads_mod.Module = .{},
     dense_bf16_tiles: dense_bf16_tiles_mod.Module = .{},
     dense_q4_0_i8_tiles: dense_q4_0_i8_tiles_mod.Module = .{},
     /// Gemma 4 runs its multi-row Q4_0 projections on int8 activation tiles
@@ -7610,6 +7612,7 @@ pub const CudaCompute = struct {
         self.block_scaled_weight_decoder.deinit(&self.ctx);
         self.quant_plane.deinit(&self.ctx);
         self.grouped_bf16.deinit(&self.ctx);
+        self.bf16_logit_heads.deinit(&self.ctx);
         self.dense_bf16_tiles.deinit(&self.ctx);
         self.dense_q4_0_i8_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
@@ -31574,6 +31577,7 @@ fn launchKQuantQ8_1Row(self: *CudaCompute, q6: bool, dst: buffer_mod.DeviceBuffe
 /// otherwise `lib/tile` `route_select` (softmax or biased-sigmoid scoring,
 /// the per-expert scale folded into the route weights).
 fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    if (request.bf16_logits) return selectRoutesBf16Logits(ctx, request);
     if (moeTunedSchedulesEnabled()) if (try gemma4_family.a4bScheduleSelectRoutes(ctx, request)) |routes| return routes;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (request.total == 0 or request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or
@@ -31609,6 +31613,47 @@ fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesT
     const ids_ct = try createTensorWithDType(self, ids, ids_shape, routes, .i32);
     errdefer freeTensor(ctx, ids_ct);
     return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
+}
+
+/// Softmax routes over logits read as BF16 values (`bf16_logit_heads`).
+fn selectRoutesBf16Logits(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.scoring != .softmax or request.route_bias != null or request.route_scale != 1.0 or request.total == 0 or
+        request.top_k == 0 or request.top_k > 8 or request.top_k > request.num_experts or !bf16_logit_heads_mod.supportsDevice(&self.ctx.info)) return null;
+    const logits = tensorFromCt(request.router_logits);
+    try ensureF32(logits);
+    try ensureCount(logits, try checkedMul(request.total, request.num_experts));
+    const scale: buffer_mod.DeviceBuffer = if (request.expert_scale) |scale_ct| blk: {
+        const tensor = tensorFromCt(scale_ct);
+        try ensureF32(tensor);
+        if (tensor.elem_count < request.num_experts) return error.InvalidShape;
+        break :blk tensor.buffer;
+    } else .{};
+    const routes = try checkedMul(request.total, request.top_k);
+    var ids = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(u32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &ids);
+    var weights = try allocDeviceBuffer(self, try checkedMul(routes, @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &weights);
+    try self.bf16_logit_heads.select(&self.ctx, ids, weights, logits.buffer, scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
+    const ids_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(ids_shape);
+    const weights_shape = try allocShape2(self.allocator, request.total, request.top_k);
+    errdefer self.allocator.free(weights_shape);
+    const ids_ct = try createTensorWithDType(self, ids, ids_shape, routes, .i32);
+    errdefer freeTensor(ctx, ids_ct);
+    return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
+}
+
+fn logitSoftcapOp(ctx: *anyopaque, request: *const ops.LogitSoftcapRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!request.bf16_input or !bf16_logit_heads_mod.supportsDevice(&self.ctx.info)) return null;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    var output = try OwnedF32Output.alloc(self, input.shape, input.elem_count);
+    defer output.deinit();
+    try self.bf16_logit_heads.softcap(&self.ctx, output.buffer, input.buffer, input.elem_count, request.cap);
+    self.stats.launch_elementwise += 1;
+    return output.intoTensor();
 }
 
 const grouped_routed_min_tokens = 16;
@@ -39993,6 +40038,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
     .moeRoutedExperts = &moeRoutedExpertsOp,
     .groupedAttention = &groupedAttentionOp,
+    .logitSoftcap = &logitSoftcapOp,
     .residualDepthMix = &residualDepthMixOp,
     .residualSum3 = &residualSum3Op,
     .weightedRowsRms = &@import("block_decoder_ops.zig").weightedRowsRmsOp,
@@ -67652,6 +67698,72 @@ test "CUDA grouped attention over token-major key segments agrees with an F64 or
             return err;
         };
     }
+}
+
+test "CUDA route selection and the logit softcap read logits as BF16 values" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    if (!bf16_logit_heads_mod.supportsDevice(&compute.ctx.info)) return error.SkipZigTest;
+    const tile = @import("antfly_tile");
+    const rows: usize = 37;
+    const experts: usize = 128;
+    const top_k: usize = 8;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    const logits = try a.alloc(f32, rows * experts);
+    defer a.free(logits);
+    // Pairs closer than a BF16 step: rounding changes which one wins.
+    for (logits) |*l| l.* = random.floatNorm(f32) + 1e-4 * random.float(f32);
+    const scales = try a.alloc(f32, experts);
+    defer a.free(scales);
+    for (scales, 0..) |*sc, e| sc.* = 0.5 + @as(f32, @floatFromInt(e % 7)) * 0.1;
+    const logits_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(logits, &.{ @intCast(rows), @intCast(experts) }));
+    defer cb.free(logits_ct);
+    const scale_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(scales, &.{@intCast(experts)}));
+    defer cb.free(scale_ct);
+    const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = rows, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct, .bf16_logits = true })) orelse return error.TestUnexpectedResult;
+    defer cb.free(routes.ids);
+    defer cb.free(routes.weights);
+    const got_weights = try cb.toFloat32(routes.weights, a);
+    defer a.free(got_weights);
+    const ids_bytes = try a.alloc(u8, rows * top_k * 4);
+    defer a.free(ids_bytes);
+    try cb.synchronize();
+    try tensorFromCt(routes.ids).buffer.copyToHost(&compute.ctx, ids_bytes);
+    const got_ids = std.mem.bytesAsSlice(u32, ids_bytes);
+    const rounded = try a.alloc(f32, logits.len);
+    defer a.free(rounded);
+    for (logits, rounded) |l, *r| r.* = tile.fexpr.roundBf16Value(l);
+    const bias: [128]f32 = @splat(0);
+    for (0..rows) |row| {
+        var ids: [8]u32 = undefined;
+        var weights: [8]f32 = undefined;
+        tile.route_select.reference(.softmax, rounded[row * experts ..][0..experts], &bias, 1.0, 1.0, top_k, &ids, &weights);
+        for (0..top_k) |slot| {
+            try std.testing.expectEqual(ids[slot], got_ids[row * top_k + slot]);
+            try std.testing.expectApproxEqAbs(weights[slot] * scales[ids[slot]], got_weights[row * top_k + slot], 1e-5);
+        }
+    }
+
+    const vocab_logits = try a.alloc(f32, 4099);
+    defer a.free(vocab_logits);
+    for (vocab_logits) |*v| v.* = random.floatNorm(f32) * 20;
+    const vocab_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(vocab_logits, &.{@intCast(vocab_logits.len)}));
+    defer cb.free(vocab_ct);
+    const capped = (try cb.logitSoftcap(&.{ .input = vocab_ct, .cap = 30.0, .bf16_input = true })) orelse return error.TestUnexpectedResult;
+    defer cb.free(capped);
+    const got = try cb.toFloat32(capped, a);
+    defer a.free(got);
+    const want = try a.alloc(f32, vocab_logits.len);
+    defer a.free(want);
+    tile.logit_softcap.reference(vocab_logits, want, 30.0);
+    for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-4);
 }
 
 test "CUDA routed experts over BF16 banks agree with a host reference" {

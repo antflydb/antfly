@@ -177,6 +177,35 @@ pub fn renderReduce(comptime name: []const u8, comptime lang: Lang) []const u8 {
     };
 }
 
+fn replaceAll(comptime text: []const u8, comptime needle: []const u8, comptime with: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(200000);
+        var out: []const u8 = "";
+        var i: usize = 0;
+        while (i < text.len) {
+            if (i + needle.len <= text.len and std.mem.eql(u8, text[i..][0..needle.len], needle)) {
+                out = out ++ with;
+                i += needle.len;
+            } else {
+                out = out ++ text[i..][0..1];
+                i += 1;
+            }
+        }
+        return out;
+    }
+}
+
+/// CUDA source of one softmax selector that reads each logit rounded to a
+/// BF16 value first, as a BF16 runtime's router publishes its logits. A
+/// standalone source: it renames nothing the family renders.
+pub fn renderCudaBf16LogitsSelect(comptime name: []const u8) []const u8 {
+    comptime {
+        const rounded = replaceAll(body(.cuda), "l[e] * logit_scale", "__bfloat162float(__float2bfloat16_rn(l[e])) * logit_scale");
+        return "#include <cuda_bf16.h>\n#define thread_float float\n#define thread_uint unsigned int\n" ++ rounded ++ "#undef thread_float\n#undef thread_uint\n" ++
+            renderSelect(.{ .name = name, .scoring = .softmax }, .cuda);
+    }
+}
+
 /// The family: helpers, every selector, the reducer.
 pub fn renderFamily(comptime selects: []const Select, comptime reduce_name: []const u8, comptime lang: Lang) []const u8 {
     comptime {
@@ -239,6 +268,12 @@ test "route selection picks distinct top experts and normalizes" {
     sum = 0;
     for (weights) |w| sum += w;
     try std.testing.expectApproxEqAbs(@as(f32, 2.5), sum, 1e-5);
+}
+
+test "the BF16-logit selector rounds each logit it scores" {
+    const source = comptime renderCudaBf16LogitsSelect("antfly_route_select_softmax_bf16_logits");
+    try std.testing.expect(std.mem.indexOf(u8, source, "__bfloat162float(__float2bfloat16_rn(l[e])) * logit_scale") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "void antfly_route_select_softmax_bf16_logits(") != null);
 }
 
 test "route selection renders both dialects" {

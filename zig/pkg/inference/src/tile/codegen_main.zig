@@ -60,6 +60,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },
     .{ .path = "src/ops/cuda/prototypes/quant_plane_f16.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").plane_source },
     .{ .path = "src/ops/cuda/prototypes/grouped_bf16_matmul.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").grouped_bf16_source },
+    .{ .path = "src/ops/cuda/prototypes/bf16_logit_heads.cu", .data = gpu.license_header ++ @import("antfly_tile").route_select.renderCudaBf16LogitsSelect(@import("cuda_standalone.zig").bf16_logit_heads_entries.route_select) ++ @import("antfly_tile").logit_softcap.renderCuda(@import("cuda_standalone.zig").bf16_logit_heads_entries.softcap) },
     .{ .path = "src/ops/cuda/prototypes/dense_bf16_projection_k16.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_projection.cuda_k16_source },
     .{ .path = "src/ops/cuda/prototypes/dense_q4_0_i8_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_q4_0_i8_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/pooled_key_selection.cu", .data = gpu.license_header ++ @import("families/pooled_key_selection.zig").source },

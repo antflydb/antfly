@@ -176,20 +176,6 @@ pub const Planned = struct {
     /// The vision tower's own plan and resident weights (`attachProjector`).
     vision_plan: ?*plan_mod.PlanCompute = null,
     vision_weights: ?*projector_mod.PlannedTowerWeights = null,
-    /// Measurement controls for the BF16 runtimes' rounding (vLLM and
-    /// Transformers keep activations in BF16): `ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND`
-    /// = `stream` rounds each layer's hidden rows, `kv` each layer's keys and
-    /// values, `both` both. Off by default.
-    round_stream: bool = false,
-    round_kv: bool = false,
-    /// `logits`: the vocabulary projection's output, before the softcap
-    /// (the resident forward and vLLM publish BF16 logits); `all` = all three.
-    round_logits: bool = false,
-    /// `ops`: every intermediate the resident forward publishes as BF16
-    /// (norms, projections, attention, router, branches); `full` = all + ops.
-    round_attn: bool = false,
-    round_router: bool = false,
-    round_ffn: bool = false,
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend, text: *const model.TextModel) !*Planned {
         const self = try allocator.create(Planned);
@@ -225,14 +211,7 @@ pub const Planned = struct {
         // Prompt shapes rarely repeat: a key's first forward records the
         // plan and its planned memory together, so the second replays.
         options.assume_optional_answers = true;
-        const round = roundSet(@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND") orelse "");
         self.* = .{
-            .round_stream = round.stream,
-            .round_kv = round.kv,
-            .round_logits = round.logits,
-            .round_attn = round.attn,
-            .round_router = round.router,
-            .round_ffn = round.ffn,
             .streamed = streamed,
             .allocator = allocator,
             .cb = cb,
@@ -537,7 +516,7 @@ pub const Planned = struct {
         const rows = ids.len;
         const embeddings = try embed(f, text, ids);
         defer f.free(embeddings);
-        var hidden = try roundedIf(f, try selfConditioning(f, text, embeddings, soft, rows), self.round_stream);
+        var hidden = try roundBf16(f, try selfConditioning(f, text, embeddings, soft, rows));
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
             if (entry.key == null) return error.InvalidCheckpoint;
@@ -547,11 +526,18 @@ pub const Planned = struct {
         }
         const normed = try f.rmsNorm(hidden, text.final_norm, text.cfg.hidden_size, text.cfg.norm_eps);
         defer f.free(normed);
-        const logits = try roundedIf(f, try f.linearNoBias(normed, text.embedding, rows, text.cfg.hidden_size, text.cfg.vocab_size), self.round_logits);
+        const logits = try f.linearNoBias(normed, text.embedding, rows, text.cfg.hidden_size, text.cfg.vocab_size);
         const cap = text.cfg.final_logit_softcapping;
+        // The logits as a BF16 runtime publishes them, capped in one pass;
+        // a backend without the op rounds, then scales, tanhs and scales.
+        if (try f.logitSoftcap(&.{ .input = logits, .cap = cap, .bf16_input = true })) |capped| {
+            f.free(logits);
+            return capped;
+        }
+        const rounded = try roundBf16(f, logits);
         const down = down: {
-            defer f.free(logits);
-            break :down try scaled(f, logits, 1.0 / cap);
+            defer f.free(rounded);
+            break :down try scaled(f, rounded, 1.0 / cap);
         };
         const capped = capped: {
             defer f.free(down);
@@ -593,25 +579,24 @@ pub const Planned = struct {
         const q_width = att.heads * att.dim;
         const kv_width = att.kv_heads * att.dim;
 
-        const ro = self.round_attn;
-        const normed = try roundedIf(f, try f.rmsNorm(input, layer.input_norm, width, eps), ro);
+        const normed = try f.rmsNorm(input, layer.input_norm, width, eps);
         defer f.free(normed);
-        const q_raw = try roundedIf(f, try f.linearNoBias(normed, att.q, rows, width, q_width), ro);
+        const q_raw = try f.linearNoBias(normed, att.q, rows, width, q_width);
         defer f.free(q_raw);
-        const k_raw = try roundedIf(f, try f.linearNoBias(normed, att.k, rows, width, kv_width), ro);
+        const k_raw = try f.linearNoBias(normed, att.k, rows, width, kv_width);
         defer f.free(k_raw);
-        const v_raw = if (att.v) |w| try roundedIf(f, try f.linearNoBias(normed, w, rows, width, kv_width), ro) else k_raw;
+        const v_raw = if (att.v) |w| try f.linearNoBias(normed, w, rows, width, kv_width) else k_raw;
         defer if (att.v != null) f.free(v_raw);
-        const query = try roundedIf(f, try headNormRope(f, q_raw, att.q_norm, rows, q_width, att, position), ro);
+        const query = try headNormRope(f, q_raw, att.q_norm, rows, q_width, att, position);
         defer f.free(query);
-        const key = try roundedIf(f, try headNormRope(f, k_raw, att.k_norm, rows, kv_width, att, position), self.round_kv or ro);
+        const key = try headNormRope(f, k_raw, att.k_norm, rows, kv_width, att, position);
         var key_owned = true;
         defer if (key_owned) f.free(key);
         const v_lanes = try f.primReshape(v_raw, &.{ @intCast(rows * att.kv_heads), att.dim });
         defer f.free(v_lanes);
         const v_normed = try need(try f.rmsNormBare(v_lanes, att.dim, att.epsilon), "rmsNormBare");
         defer f.free(v_normed);
-        const value = try roundedIf(f, try f.primReshape(v_normed, &.{ @intCast(rows), @intCast(kv_width) }), self.round_kv or ro);
+        const value = try f.primReshape(v_normed, &.{ @intCast(rows), @intCast(kv_width) });
         var value_owned = true;
         defer if (value_owned) f.free(value);
 
@@ -643,21 +628,19 @@ pub const Planned = struct {
             .window = if (encoder) att.sliding_window else 0,
             .spans = if (encoder) shifted else &.{},
         }), "groupedAttention");
-        const mixed_r = try roundedIf(f, mixed, ro);
-        defer f.free(mixed_r);
-        const projected = try roundedIf(f, try f.linearNoBias(mixed_r, att.output, rows, q_width, width), ro);
+        defer f.free(mixed);
+        const projected = try f.linearNoBias(mixed, att.output, rows, q_width, width);
         defer f.free(projected);
-        const residual_raw = (try f.rmsNormAddTensor(projected, ffn.attention_norm, input, width, eps)) orelse fallback: {
+        const residual = (try f.rmsNormAddTensor(projected, ffn.attention_norm, input, width, eps)) orelse fallback: {
             const n = try f.rmsNorm(projected, ffn.attention_norm, width, eps);
             defer f.free(n);
             break :fallback try f.residualAdd(input, n);
         };
-        const residual = try roundedIf(f, residual_raw, ro);
         defer f.free(residual);
 
         // The last encoder layer's output feeds nothing: only its keys and
         // values are kept.
-        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try roundedIf(f, try self.feedForward(f, layer, index, residual, rows, side), self.round_stream);
+        const hidden = if (!need_hidden) try f.primReshape(residual, &.{ @intCast(rows), @intCast(width) }) else try roundBf16(f, try self.feedForward(f, layer, index, residual, rows, side));
         if (side != .encoder) return .{ .hidden = hidden, .key = undefined, .value = undefined, .kept = 0 };
         errdefer f.free(hidden);
         return self.retain(f, att, prefix, rows, real, hidden, key, value, &key_owned, &value_owned);
@@ -670,9 +653,9 @@ pub const Planned = struct {
         const encoder = side == .encoder;
         const routed = try self.routedBranch(f, layer, index, residual, rows);
         defer f.free(routed);
-        const shared = try roundedIf(f, try sharedBranch(f, ffn, residual, rows, self.round_ffn), self.round_ffn);
+        const shared = try sharedBranch(f, ffn, residual, rows);
         defer f.free(shared);
-        const branches = try roundedIf(f, try f.add(shared, routed), self.round_ffn);
+        const branches = try f.add(shared, routed);
         defer f.free(branches);
         const scale = if (encoder) ffn.encoder_scale else ffn.decoder_scale;
         const hidden = (try f.rmsNormAddOutputScaleTensor(branches, ffn.post_norm, residual, scale, width, eps)) orelse fallback: {
@@ -729,26 +712,36 @@ pub const Planned = struct {
         const ffn = layer.ffn;
         const moe = layer.moe;
         const width = ffn.width;
-        const ro = self.round_router;
-        const bare = try roundedIf(f, try need(try f.rmsNormBare(residual, width, ffn.epsilon), "rmsNormBare"), ro);
+        const bare = try need(try f.rmsNormBare(residual, width, ffn.epsilon), "rmsNormBare");
         defer f.free(bare);
-        const product = try roundedIf(f, try f.multiply(bare, ffn.router_scale), ro);
+        const product = try f.multiply(bare, ffn.router_scale);
         defer f.free(product);
-        const router_input = try roundedIf(f, try scaled(f, product, 1.0 / @sqrt(@as(f32, @floatFromInt(width)))), ro);
+        const router_input = try scaled(f, product, 1.0 / @sqrt(@as(f32, @floatFromInt(width))));
         defer f.free(router_input);
-        const logits = try roundedIf(f, try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts), self.round_router);
+        const logits = try f.linearNoBias(router_input, ffn.router_weight, rows, width, ffn.experts);
         defer f.free(logits);
-        const routes = try need(try f.moeSelectRoutesTensor(&.{
+        // Scored as BF16 values, as a BF16 runtime's router publishes its
+        // logits; a backend that cannot read them rounded selects over
+        // rounded logits.
+        var select: ops.MoeSelectRoutesTensorRequest = .{
             .layer_index = index,
             .router_logits = logits,
             .total = rows,
             .num_experts = ffn.experts,
             .top_k = ffn.top_k,
             .expert_scale = self.expert_scales[index],
-        }), "moeSelectRoutesTensor");
+            .bf16_logits = true,
+        };
+        const routes = (try f.moeSelectRoutesTensor(&select)) orelse fallback: {
+            const rounded = try need(try f.tryRoundBf16F32(logits), "roundBf16F32");
+            defer f.free(rounded);
+            select.router_logits = rounded;
+            select.bf16_logits = false;
+            break :fallback try need(try f.moeSelectRoutesTensor(&select), "moeSelectRoutesTensor");
+        };
         defer f.free(routes.ids);
         defer f.free(routes.weights);
-        const normalized = try roundedIf(f, try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon), self.round_ffn);
+        const normalized = try f.rmsNorm(residual, moe.pre_norm, width, moe.epsilon);
         defer f.free(normalized);
         const inner = moe.down.columns;
         // Resident banks (CUDA) read one stacked gate/up bank; streamed
@@ -774,38 +767,13 @@ pub const Planned = struct {
             .packed_gate_up = streamed == null,
         }), "moeRoutedExperts");
         defer f.free(mixed);
-        const mixed_r = try roundedIf(f, try f.primReshape(mixed, &.{ @intCast(rows), @intCast(width) }), self.round_ffn);
-        defer f.free(mixed_r);
-        return roundedIf(f, try f.rmsNorm(mixed_r, moe.post_norm, width, moe.epsilon), self.round_ffn);
+        return f.rmsNorm(mixed, moe.post_norm, width, moe.epsilon);
     }
 };
 
-const RoundSet = struct { stream: bool = false, kv: bool = false, logits: bool = false, attn: bool = false, router: bool = false, ffn: bool = false };
-
-/// A comma-separated list of `stream`, `kv`, `logits`, `attn`, `router`,
-/// `ffn`; `ops` = attn, router and ffn; `all` = stream, kv and logits;
-/// `full` = everything.
-fn roundSet(spec: []const u8) RoundSet {
-    var set: RoundSet = .{};
-    var it = std.mem.tokenizeScalar(u8, spec, ',');
-    while (it.next()) |name| {
-        const full = std.mem.eql(u8, name, "full");
-        const all = full or std.mem.eql(u8, name, "all");
-        const op_groups = full or std.mem.eql(u8, name, "ops");
-        if (all or std.mem.eql(u8, name, "stream") or std.mem.eql(u8, name, "both")) set.stream = true;
-        if (all or std.mem.eql(u8, name, "kv") or std.mem.eql(u8, name, "both")) set.kv = true;
-        if (all or std.mem.eql(u8, name, "logits")) set.logits = true;
-        if (op_groups or std.mem.eql(u8, name, "attn")) set.attn = true;
-        if (op_groups or std.mem.eql(u8, name, "router")) set.router = true;
-        if (op_groups or std.mem.eql(u8, name, "ffn")) set.ffn = true;
-    }
-    return set;
-}
-
-/// `tensor` rounded to BF16 values when `round` (the measurement controls on
-/// `Planned`), else itself. Takes ownership.
-fn roundedIf(f: *const ComputeBackend, tensor: CT, round: bool) !CT {
-    if (!round) return tensor;
+/// `tensor` rounded to BF16 values (takes ownership): the residual stream a
+/// BF16 runtime keeps between layers.
+fn roundBf16(f: *const ComputeBackend, tensor: CT) !CT {
     defer f.free(tensor);
     return need(try f.tryRoundBf16F32(tensor), "roundBf16F32");
 }
@@ -851,15 +819,15 @@ pub fn embed(f: *const ComputeBackend, text: *const model.TextModel, ids: []cons
 
 /// Bias-free gated-GELU (tanh) MLP.
 /// The gate and up projections share one staged input (`linearNoBiasPair`).
-fn gatedGelu(f: *const ComputeBackend, input: CT, gate_w: CT, up_w: CT, down_w: CT, rows: usize, width: usize, inner: usize, round: bool) !CT {
+fn gatedGelu(f: *const ComputeBackend, input: CT, gate_w: CT, up_w: CT, down_w: CT, rows: usize, width: usize, inner: usize) !CT {
     const pair = try f.linearNoBiasPair(input, gate_w, up_w, rows, width, inner);
-    const gate = try roundedIf(f, pair.first, round);
+    const gate = pair.first;
     defer f.free(gate);
-    const up = try roundedIf(f, pair.second, round);
+    const up = pair.second;
     defer f.free(up);
-    const activated = try roundedIf(f, try f.geluNew(gate), round);
+    const activated = try f.geluNew(gate);
     defer f.free(activated);
-    const product = try roundedIf(f, try f.multiply(activated, up), round);
+    const product = try f.multiply(activated, up);
     defer f.free(product);
     return f.linearNoBias(product, down_w, rows, inner, width);
 }
@@ -871,17 +839,17 @@ fn selfConditioning(f: *const ComputeBackend, text: *const model.TextModel, embe
     const signal = soft orelse return need(try f.rmsNormBare(embeddings, c.width, c.epsilon), "rmsNormBare");
     const normalized = try f.rmsNorm(signal, c.pre_norm, c.width, c.epsilon);
     defer f.free(normalized);
-    const projected = try gatedGelu(f, normalized, c.gate, c.up, c.down, rows, c.width, c.intermediate, false);
+    const projected = try gatedGelu(f, normalized, c.gate, c.up, c.down, rows, c.width, c.intermediate);
     defer f.free(projected);
     const combined = try f.add(embeddings, projected);
     defer f.free(combined);
     return need(try f.rmsNormBare(combined, c.width, c.epsilon), "rmsNormBare");
 }
 
-fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize, round: bool) !CT {
-    const normalized = try roundedIf(f, try f.rmsNorm(residual, ffn.pre_norm, ffn.width, ffn.epsilon), round);
+fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize) !CT {
+    const normalized = try f.rmsNorm(residual, ffn.pre_norm, ffn.width, ffn.epsilon);
     defer f.free(normalized);
-    const dense = try roundedIf(f, try gatedGelu(f, normalized, ffn.gate, ffn.up, ffn.down, rows, ffn.width, ffn.intermediate, round), round);
+    const dense = try gatedGelu(f, normalized, ffn.gate, ffn.up, ffn.down, rows, ffn.width, ffn.intermediate);
     defer f.free(dense);
     return f.rmsNorm(dense, ffn.shared_post_norm, ffn.width, ffn.epsilon);
 }
