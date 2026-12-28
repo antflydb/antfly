@@ -2363,6 +2363,20 @@ class HybridProofPolicy(unittest.TestCase):
                     "CheckpointDonor.cleanup(",
                 ),
             ),
+            (
+                runtime,
+                "requirePublishedFloor",
+                (
+                    "publication.floor.observedorelsereturnerror.CheckpointProofDowngrade",
+                    "!std.meta.eql(pin.published,active)",
+                    "tryticket.verifiedCohort(",
+                    ".include_transfer_binding=true",
+                    "trylive.value.requireCurrent(self.alloc,plan,request.reporter,peer);",
+                    "live.value.policy.policy_revisionorelsereturnerror.CheckpointProofDowngrade",
+                    "trypublication.floor.retained.observe(revision);",
+                    "revision!=active.revisionor!std.meta.eql(live.value.policy.cohort,active.cohort)",
+                ),
+            ),
         ):
             flow = function_flow(source, method)
             offset = 0
@@ -3910,6 +3924,61 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             ".hybrid=tryunsigned.signHybrid(root,pq,logical)",
             function_flow(rotation, "signHybrid"),
+        )
+
+    def test_checkpoint_recovery_observes_a_pinned_archive_without_republishing(self):
+        root = ROOT / "antfly/src/metadata"
+        # Only explicit retry may resume an uncertain command. The CLI's
+        # verification action must begin from a terminal, pinned journal.
+        cli = (root.parent / "cmd/managed_checkpoint.zig").read_text()
+        self.assertIn(
+            "if(before.pending_command!=null)returnerror.MetadataMutationOutcomeUnknown;"
+            "if(action==.verify){if(before.phase!=.verify)returnerror.IncompleteCheckpointActivation;"
+            "returnbinding.recoverPublication(source,a,context,store.journal());}",
+            function_flow(cli, "advance"),
+        )
+        plan = (root / "managed_checkpoint_plan.zig").read_text()
+        self.assertIn(
+            ".observed_archive=self.published", function_flow(plan, "publication")
+        )
+        self.assertIn(
+            "constinput=session.state.publication();",
+            function_flow(plan, "recoverPublication"),
+        )
+        store = (root / "storage/apply_store.zig").read_text()
+        enrolled = function_flow(store, "checkpointEnrollmentTxn")
+        self.assertIn(
+            "constfloor=(trycheckpoint_policy.readCohortActivation(scope,trystagingGet(txn,floor_key),"
+            "retained.digest))orelsereturnerror.IncompleteCheckpointActivation;",
+            enrolled,
+        )
+        prepared = function_flow(store, "prepareCheckpointChangeTxn")
+        self.assertLess(
+            prepared.index(
+                "constenrolled=tryself.checkpointEnrollmentTxn(a,txn,group,data);"
+            ),
+            prepared.index("constfloor=enrolled.floor;"),
+        )
+        self.assertIn(
+            "checkpoint_change.publishedProgress(a,txn,.{.metadata_group=group,.published=floor,",
+            prepared,
+        )
+        change = (root / "managed_checkpoint_change.zig").read_text()
+        terminal = function_flow(change, "publishedProgress")
+        self.assertIn(
+            "if(command.publish.observed_archive)|expected|tryexpected.require(terminal.published,verified.checksum);",
+            terminal,
+        )
+        self.assertIn(".observed=true,", terminal)
+        self.assertIn(".published=terminal.published,", terminal)
+        self.assertIn(
+            "if(command.*==.publishandcommand.publish.observed_archive!=null)returnerror.CheckpointActivationChanged;",
+            function_flow(change, "prepare"),
+        )
+        submit = function_flow((root / "catalog_store_root.zig").read_text(), "submit")
+        self.assertLess(
+            submit.index("if(progress.value.observed)returnverified;"),
+            submit.index("Session.commitConditional("),
         )
 
     def test_managed_checkpoint_issuance_requires_both_pins_and_activation(self):

@@ -160,6 +160,9 @@ def replacement_evidence(catalog):
         "alternate": 6,
         "sealed": 33,
         "cold_applied": [57, 60],
+        "previous_revision": 45,
+        "successor_revision": 88,
+        "cold_revisions": [88, 88],
         "revoked": [4, 5, 7],
         "rows": 4,
     }
@@ -2461,6 +2464,18 @@ def test_checkpoint_replacement_requires_each_owner_and_volume(tmp_path, test, c
         {"sealed": 57},
         {"cold_applied": [58, 58]},
         {"cold_applied": [58]},
+        {"previous_revision": 0},
+        {"previous_revision": True},
+        {"previous_revision": 88},
+        {"previous_revision": 89},
+        {"successor_revision": 88.0},
+        {"successor_revision": 2**64, "cold_revisions": [2**64, 2**64]},
+        {"cold_revisions": [88]},
+        {"cold_revisions": [45, 88]},
+        {"cold_revisions": [88, 89]},
+        {"cold_revisions": [88, 88.0]},
+        {"cold_revisions": None},
+        "missing-floor",
         {"rows": 3},
         {"extra": "unrecognized"},
         "missing",
@@ -2483,6 +2498,10 @@ def test_replacement_requires_both_cold_reads_and_exact_successors(tmp_path, cha
         ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
     elif change == "duplicate-field":
         prop.set("value", '{"rows": 3, ' + prop.get("value")[1:])
+    elif change == "missing-floor":
+        row = replacement_evidence("raft")
+        del row["cold_revisions"]
+        prop.set("value", json.dumps(row))
     else:
         prop.set("value", json.dumps(replacement_evidence("raft") | change))
     ET.ElementTree(suite).write(path)

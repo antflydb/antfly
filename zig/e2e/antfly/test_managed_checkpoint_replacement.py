@@ -916,20 +916,69 @@ class _Operator:
                 assert receipt["recipient"] == staged[node]
             assert receipt["evidence_sha256"] == messages[node]["command_sha256"]
 
-    def verify(self):
+    def verify(self, floor):
+        # The authenticated journal supplies the observed archive. Verification
+        # reads the live policy and compares it with that archive. Starting an
+        # activation here could instead create a new floor on a stale catalog.
         archived = json.loads(self.archive_file.read_bytes())
         self.run("preview", "verify")
         progress = self.run("verify", "verify")["confirmed"]
-        _require_archive(progress, archived)
-        return archived
+        _require_archive(progress, archived, floor)
+        return progress["published"]["revision"]
 
 
-def _require_archive(progress, archive):
-    assert progress["observed"]
+def _require_archive(progress, archive, floor):
+    assert progress["observed"] is True
     assert progress["decision"] == archive["decision"]
     assert progress["installed"] == progress["approvals"] == 3
+    assert progress["published"] == floor
+    assert type(progress["published"]["revision"]) is int
     assert progress["published"]["revision"] == archive["archive"]["revision"]
     assert progress["checksum"] == archive["archive"]["checksum"]
+
+
+def test_checkpoint_operator_observes_only_the_pinned_live_policy(tmp_path):
+    floor = {"scope": {"data_group": 42}, "cohort": [3] * 32, "revision": 88}
+    decision = {"predecessor": {"revision": 45}}
+    archive = {"decision": decision, "archive": {"revision": 88, "checksum": [7] * 32}}
+    progress = {
+        "observed": True,
+        "published": floor,
+        "decision": decision,
+        "installed": 3,
+        "approvals": 3,
+        "checksum": archive["archive"]["checksum"],
+    }
+
+    class Observer:
+        archive_file = tmp_path / "archive.json"
+
+        def run(self, action, phase):
+            calls.append((action, phase))
+            return {"confirmed": observed} if action == "verify" else {}
+
+    operator = Observer()
+    write_private_fixture(operator.archive_file, archive)
+    calls = []
+    observed = progress
+    assert _Operator.verify(operator, floor) == 88
+    assert calls == [("preview", "verify"), ("verify", "verify")]
+    for mismatch in (
+        {"published": None},
+        {"published": dict(floor, scope={"data_group": 43})},
+        {"published": dict(floor, cohort=[4] * 32)},
+        {"published": dict(floor, revision=45)},
+        {"published": dict(floor, revision=89)},
+        {"published": dict(floor, revision=88.0)},
+        {"observed": False},
+        {"approvals": 2},
+        {"checksum": [8] * 32},
+    ):
+        calls.clear()
+        observed = progress | mismatch
+        with pytest.raises(AssertionError):
+            _Operator.verify(operator, floor)
+        assert calls == [("preview", "verify"), ("verify", "verify")]
 
 
 class _Change:
@@ -1231,20 +1280,24 @@ class _Change:
         op.confirm(approvals, "approval", self.successors, self.staged)
         published = op.run("publish", "verify")["confirmed"]
         floor = published["published"]
-        assert floor["cohort"] == seal["cut"]["cohort"]
-        assert floor["revision"] > decision["predecessor"]["revision"]
-        assert published["decision"] == decision and published["checksum"]
-        write_private_fixture(
-            op.archive_file,
-            {
-                "decision": decision,
-                "archive": {
-                    "revision": floor["revision"],
-                    "checksum": published["checksum"],
-                },
-            },
+        assert floor["scope"] == decision["predecessor"]["scope"]
+        assert floor["scope"]["data_group"] == self.case.group
+        assert _binary_hex(floor["scope"]["metadata_incarnation"]) == _binary_hex(
+            self.case.cluster.catalog_incarnation
         )
-        archive = op.verify()
+        assert floor["cohort"] == seal["cut"]["cohort"]
+        assert type(floor["revision"]) is int
+        assert 0 < decision["predecessor"]["revision"] < floor["revision"] < 2**64
+        assert published["decision"] == decision and published["checksum"]
+        archive = {
+            "decision": decision,
+            "archive": {
+                "revision": floor["revision"],
+                "checksum": published["checksum"],
+            },
+        }
+        write_private_fixture(op.archive_file, archive)
+        op.verify(floor)
         # Both rosters are authenticated but only the successor names the
         # incoming root. Supplying the predecessor must leave it untouched.
         self.rejected(
@@ -1258,9 +1311,11 @@ class _Change:
             finish = dict(archive, roster=op.current[role])
             progress = self.step(node, "finish", finish)["progress"]
             assert progress["ref"] == self.ref
-            _require_archive(progress, archive)
+            _require_archive(progress, archive, floor)
             # A lost final reply can be recovered after private owner close.
-            _require_archive(self.step(node, "finish", finish)["progress"], archive)
+            _require_archive(
+                self.step(node, "finish", finish)["progress"], archive, floor
+            )
         return floor
 
 
@@ -1373,11 +1428,11 @@ def _reopen_successors(case, change, floor, *, after):
     )
     # Registration can precede replay. Verify the archive against the
     # serving installation after every successor reports the new cut.
-    change.operator.verify()
+    revision = change.operator.verify(floor)
     for node in cluster.data_node_ids:
         root = cluster._data_volume(node) / f"data-{node}-replicas"
         assert not list((root / "managed-checkpoint-staging").iterdir())
-    return leader, applied, route["publication"]["installation"]
+    return leader, applied, route["publication"]["installation"], revision
 
 
 def test_managed_checkpoint_replacement_cold_reopen(
@@ -1398,7 +1453,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     cluster = case.cluster
     cluster.cold_restart_metadata_voters()
 
-    leader, applied, installation = _reopen_successors(
+    leader, applied, installation, first_revision = _reopen_successors(
         case, change, floor, after=case.applied
     )
     # Verify both the transferred prefix and a normal write made through
@@ -1415,7 +1470,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
     case.rows["visit-d"] = new
     for node in change.successors:
         case.check_rows(node)
-    change.operator.verify()
+    change.operator.verify(floor)
     for node in change.successors:
         origin = cluster.data_urls[cluster.data_node_ids.index(node)]
         requests.delete(
@@ -1426,11 +1481,13 @@ def test_managed_checkpoint_replacement_cold_reopen(
         ).raise_for_status()
     for node in change.successors:
         case.check_rows(node, revoked=True)
-    change.operator.verify()
+    change.operator.verify(floor)
 
     # A second cold open must retain the post-transfer write, the same
     # successor installation, and each listener's durable role revocation.
-    _, confirmed, reopened = _reopen_successors(case, change, floor, after=applied)
+    _, confirmed, reopened, second_revision = _reopen_successors(
+        case, change, floor, after=applied
+    )
     assert reopened == installation
     revoked = []
     for node in change.successors:
@@ -1450,6 +1507,9 @@ def test_managed_checkpoint_replacement_cold_reopen(
                 "alternate": alternate,
                 "sealed": int(change.source["seal"]["cut"]["index"]),
                 "cold_applied": [applied, confirmed],
+                "previous_revision": int(case.policy["policy_revision"]),
+                "successor_revision": floor["revision"],
+                "cold_revisions": [first_revision, second_revision],
                 "revoked": revoked,
                 "rows": len(case.rows),
             }

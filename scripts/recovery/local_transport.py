@@ -1840,7 +1840,7 @@ def quepaxa_successors(case, restore, unmatched):
 
 
 def checkpoint_replacement(case, catalog, unmatched):
-    """Reconcile the sealed prefix, the replaced slot and both cold reads."""
+    """Reconcile the sealed prefix, voter slot and live policy on both cold reads."""
     message = f"invalid managed checkpoint replacement evidence for {catalog}"
     props = case.findall(
         "./properties/property[@name='managed_checkpoint_replacement']"
@@ -1851,18 +1851,27 @@ def checkpoint_replacement(case, catalog, unmatched):
         row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError(message) from exc
-    positions = ("group", "source", "alternate", "sealed", "rows")
+    positions = (
+        "group",
+        "source",
+        "alternate",
+        "sealed",
+        "rows",
+        "previous_revision",
+        "successor_revision",
+    )
     rosters = ("previous", "successors", "revoked")
+    observations = ("cold_applied", "cold_revisions")
     if (
         not isinstance(row, dict)
-        or row.keys() != {"catalog", "cold_applied", *positions, *rosters}
+        or row.keys() != {"catalog", *observations, *positions, *rosters}
         or row["catalog"] != catalog
     ):
         raise ValueError(message)
-    for field in (*rosters, "cold_applied"):
+    for field in (*rosters, *observations):
         values = row[field]
         if not isinstance(values, list) or len(values) != (
-            2 if field == "cold_applied" else 3
+            2 if field in observations else 3
         ):
             raise ValueError(message)
         if any(type(n) is not int or not 0 < n < 2**64 for n in values):
@@ -1881,6 +1890,8 @@ def checkpoint_replacement(case, catalog, unmatched):
         or row["alternate"] not in before
         or row["source"] == row["alternate"]
         or not row["sealed"] < first < second
+        or row["previous_revision"] >= row["successor_revision"]
+        or row["cold_revisions"] != [row["successor_revision"]] * 2
         or row["revoked"] != after
         or row["rows"] != 4
     ):
