@@ -7573,6 +7573,199 @@ qualification. The step loop still serves dictionary biasing. On CUDA the
 decode. A same-session CUDA row for the old decode was not taken (the
 GB10 was shared).
 
+### Parakeet's TDT decode in F16, its memory, and batched encoder forwards, 2026-12-27
+
+The section above left three things open. On Metal the 180 s request
+trailed the host decode by 2 to 5%. The footprint had risen from 2,790 to
+3,120 MB. On CUDA the 60 s and concurrent rows trailed PyTorch through the
+encoder. Everything below runs on the plan path: the encoder as planned
+forwards, the decode as the planned device iterations of
+`parakeet.DeviceDecoder`. "Old" is c44225dda1, the host decode (non-plan).
+"Base" is b3545e0d75, the planned F32 decode with the Metal decoder lane.
+
+**Attribution (Metal).** From the server's stage times: the old path's
+encoder took 1,500 ms for a 600 s request, and its host decode overlapped
+the encoder entirely. Base's decode ran beside the next window's encoder
+and slowed it (600 s encoder 1,500 → 1,548 ms), and its last window's
+decode ran alone. A decode iteration moved its F32 weights, about 41 MB:
+the joint head 21 MB, three LSTM matrices 6.5 MB each, the projector
+1.6 MB.
+
+**What changed:**
+
+- **Batched encoder forwards (all backends).** `encodeSequencesClocked`
+  runs the conformer over several sequences of any lengths, stacked as
+  rows. The projections, norms and feed-forward networks run over every
+  row at once, so the weights are read once. The relative attention core
+  and the depthwise convolution run per sequence over its own rows, so no
+  sequence is padded or masked. Each sequence's rows differ from its own
+  forward's by at most 1.1e-6 (Metal) and 2.6e-6 (CUDA) and decode to the
+  same tokens (test). `Model.encodeManyGated` serves it in two ways: a
+  call's windows encode together with the next windows it prepares, and
+  callers waiting for the device share the forward of the caller that
+  takes it. Each caller copies its own rows out.
+  `ANTFLY_PARAKEET_ENCODER_BATCH` sets the most pieces one forward takes:
+  8 on CUDA, 4 on Metal, 1 with the lane. The earlier rejection (1 to 7%
+  slower) measured equal-length concurrent windows beside the lane's
+  decode; the gain here comes from a long request's windows.
+- **No Metal decoder lane by default.** The decode runs on the encoder's
+  backend under the device gate. A long transcription's windows encode in
+  batched forwards and decode in one batch, as on CUDA. The lane is opt-in
+  (`ANTFLY_PARAKEET_TDT_LANE=1`); it measured slower from 60 s up (table
+  below).
+- **Load temporaries from the page allocator.** Footprint categories
+  after the single rows, base against old: MALLOC_LARGE 200 against 36 MB.
+  The difference was load-time temporaries the general allocator kept
+  after they were freed: the label table on the host and each weight's
+  host copies. They now come from `std.heap.page_allocator` and are
+  returned when freed. The table is built 1,024 labels per product.
+  `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0` saves another 155 MB but costs 1.5%
+  at 180 s, so it stays off.
+- **F16 decoder weights, opt-in (`ANTFLY_PARAKEET_TDT_F16=1`).** The LSTM
+  weights, the projector, the joint head and the label table become F16
+  copies; activations, sums and the decode state stay F32. An iteration
+  then moves about 21 MB. The programs sit beside the F32 ones in
+  `lib/tile` `transducer_step`, rendered for the CPU, Metal and CUDA:
+  `antfly_lstm_step_masked_f16w`, `antfly_transducer_joint_input_f16w`,
+  `antfly_transducer_greedy_advance_f16t`, and the joint head
+  `antfly_transducer_joint_head_f16w`, where a workgroup stages up to
+  eight joint rows and each SIMD group computes two outputs for every row.
+  The new entry is `ComputeBackend.transducerJointHead`; for the existing
+  three entries, the weight tensor's dtype picks the program. Metal tensors
+  gained an F16 storage dtype (`MetalTensor.DType.f16`, uploaded through
+  `fromConstantBytes`).
+- **CUDA plan segments uncaptured for Parakeet** (`CudaCompute.plan_frame.graphs`;
+  `ANTFLY_PARAKEET_CUDA_GRAPHS=1` captures them). See "CUDA at depth".
+
+**Why F16 is not the default.** Qualification first ran in PyTorch (CPU,
+float32): the encoder output of each 30 s chunk, then the greedy TDT walk
+with F32 weights and with the weights rounded to F16 or BF16. Over 5 s to
+60 min of LibriSpeech (331 chunks, 39,327 tokens, smallest top-two logit
+margin 1.0e-5), every F16 chunk gave the F32 tokens, frames and durations.
+BF16 changed 10 chunks, and F16 with only the head rounded changed 1. On
+the device, F16 and F32 decode weights gave identical served transcripts
+for 17 recordings (5 s to 30 min, and 1 to 9 speaker mixes). The 18th,
+the 60 min speaker mix, differed in one window: F16 returned "what is
+the case. Proved no easy" where F32, the old host decode and the corpus
+text have "what is the smuggling the house cleaning paraphernalia into
+the cellar window unobserved that afternoon Proved no easy". Isolated on
+the device, the change comes from the F16 weights, not from batching or
+the lane: F32 weights with encoder batching on or off matched the old
+host decode, and F16 with or without batching or the lane did not. F16 is
+1 to 10% faster than F32 on the default layout (table below), most on the
+concurrent rows.
+
+**Metal, M4 Max (wolfspider), ReleaseFast `-Dstrip=true`, warm servers,
+medians in ms over two rounds in one session (load 2.3 to 4.2).** Final
+is the default of this tree (plan path); F16 is the same binary with
+`ANTFLY_PARAKEET_TDT_F16=1`; old is the host decode (non-plan). Base and
+PyTorch MPS (float32, in process) are from an earlier session the same day
+(load 1.1 to 1.8). The 600 s and 60 min PyTorch rows are 30 s chunks,
+because one pass fails past 20 min.
+
+| Request | Old | Final | F16 (opt-in) | Base (earlier session) | PyTorch MPS |
+|---------|-----|-------|--------------|------------------------|-------------|
+| 5 s | 39.1 / 39.4 | 35.0 / 35.2 | 32.6 / 33.2 | 33.2 / 33.4 | 44.1 |
+| 10 s | 53.6 / 54.5 | 48.3 / 48.2 | 45.7 / 44.8 | 46.6 / 46.7 | 69.6 |
+| 30 s | 134.1 / 139.8 | 111.2 / 110.7 | 99.6 / 99.5 | 108.9 / 109.0 | 185.2 |
+| 60 s | 189.4 / 192.3 | 175.1 / 174.5 | 170.2 / 170.3 | 189.2 / 189.4 | 262.5 |
+| 180 s | 479.3 / 484.4 | 429.7 / 428.2 | 428.8 / 429.6 | 497.6 / 498.3 | 1,006.5 |
+| 30 s, four at once | 356.0 / 362.5 | **377.1 / 378.4** | 343.5 / 342.3 | 326.7 / 326.5 | 397.5 (batch of four) |
+| 30 s, eight at once | 643.6 / 665.6 | **657.3 / 684.9** | 638.8 / 634.5 | 639.8 / 638.7 | 664.0 (batch of eight) |
+| 600 s | 1,642 / 1,646 | 1,636 / 1,634 | 1,626 / 1,627 | 1,743 | 3,407 (chunks) |
+| 600 s, mix | 1,641 / 1,642 | 1,601 / 1,604 | 1,619 / 1,611 | | |
+| 60 min | 14,938 | 14,565 / 14,620 | 14,671 / 14,614 | | 21,161 (chunks) |
+| 60 min, mix | 14,730 | 14,571 / 14,658 | 14,655 / 14,737 | | |
+
+Final's transcripts and response signatures equal old's on every timed
+request. On its own, the 60 min old row has one round.
+
+Memory, MB (`footprint` of the server): after the single rows, old 2,797,
+base 3,122, final 3,023 (8% over old), F16 2,962; PyTorch had 5,578 after
+180 s. The peak through 180 s is old 3,091, final 3,911, F16 3,851. The
+peak through 60 min is old 3,271, final 4,207, F16 4,134, against PyTorch's
+4,766 in 30 s chunks and 6,468 for a batch of eight. The higher peaks come
+from the batched windows (next table).
+
+Measured alternatives with F16 weights, two rounds each, one session (the
+lane and batch-1 columns are from another session the same day):
+
+| Request | Lane (base's layout) | No lane, batch 1 | No lane, batch 2 | No lane, batch 4 (default) | No lane, batch 8 |
+|---------|------|------|------|------|------|
+| 60 s | 182.2 / 183.9 | 189.1 / 189.9 | 178.9 / 178.6 | 167.8 / 167.8 | 168.0 / 167.5 |
+| 180 s | 480.0 / 477.9 | 473.0 / 475.2 | 449.5 / 446.5 | 422.8 / 423.4 | 419.8 / 419.5 |
+| 30 s, four | 320.6 / 322.9 | 367.0 / 369.2 | 344.7 / 340.3 | 339.4 / 338.7 | 338.7 / 339.2 |
+| 30 s, eight | 632.2 / 637.0 | 736.9 / 741.2 | 667.6 / 662.4 | 650.5 / 644.4 | 638.1 / 638.3 |
+| 600 s | 1,680 / 1,674 | 1,694 | 1,641 / 1,645 | 1,623 / 1,617 | 1,612 / 1,615 |
+| Footprint after singles | 2,880 / 2,873 | 2,875 / 2,868 | 2,876 / 2,880 | 2,951 / 2,950 | 3,167 / 3,167 |
+
+**CUDA, GB10 (glowworm), ReleaseFast `-Dstrip=true`, warm servers, one
+session, each server run under the GPU timing lock, medians in ms;
+PyTorch 2.14 bfloat16 in process.** The F16 columns predate the F32
+default: the same tree with F16 on.
+
+| Request | Base (F32 decode, graphs) | F16 + batch 8, graphs | F16 + batch 8, graphs off | F16, batch 1, graphs | PyTorch bf16 |
+|---------|------|------|------|------|------|
+| 5 s | 48.6 | 44.0 | 46.6 | 42.7 | 52.4 |
+| 10 s | 58.4 | 52.6 | 55.4 | 51.5 | 77.5 |
+| 30 s | 123.2 | 98.1 | 99.6 | 94.4 | 172.7 |
+| 60 s | 213.5 | 169.1 | 172.7 | 193.1 | 165.1 (26 of 105 words) |
+| 180 s | 515.2 | 456.1 | 462.6 | 497.8 | 853.4 |
+| 30 s, four at once | 464.2 | 342.7 | 348.6 | 347.0 | 239.5 (batch of four) |
+| 30 s, eight at once | 906.8 | 638.4 | 653.4 | 674.3 | 333.5 (batch of eight) |
+| 600 s | 1,863 | 1,767 | 1,810 | 1,793 | 3,037 (chunks) |
+| 60 min | 114,056 (68 to 160 s) | 114,735 | 11,919 | 113,059 | |
+
+The final CUDA default (F32 decode weights, batch 8, graphs off) has not been timed yet as a set (pending on the shared GPU); its decode is base's, and its encoder the batched, uncaptured one of the third column.
+
+The transcripts equal base's on every CUDA row. PyTorch's bfloat16 60 s
+pass returns 26 of the 105 words, and its 180 s text varies between runs.
+Measured against PyTorch's batch of eight, the encoder is the gap: our
+seven batched windows take about 470 ms of F32 encoder, about 67 ms a
+window against 74 alone, while PyTorch's bfloat16 tensor-core batch adds
+about 23 ms a window.
+
+**CUDA at depth (found, worked around).** With planned segments captured
+as graphs, the 60 min request took 68 to 160 s. Over three requests in
+turn, the encoder grew from 11 s to 54 s and then 107 s, and system memory
+grew by 12 to 25 GB, whether the planned arena was on or off. Eager, the
+request took 20.5 s. With `ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=0` it took
+12.9 s, the encoder 10.2 s and 10.0 s, with memory flat. Each window has
+its own length, so each forward has its own shapes. Parakeet's CUDA
+backend therefore runs plan segments uncaptured. Captured graphs are 1 to
+6% faster up to 10 min. Metal grows mildly in the same way: the old host
+decode and the final tree alike went from 9.2 s to 13.7 s of encoder over
+four 60 min requests in turn, while the footprint grew from 2.9 GB to
+3.4 GB.
+
+**Tests.** Debug `-Dstrip=true` with the filters `arakeet`, `transducer`,
+`lstm step`, `f16 weights give`, `first maximum` and `greedy advance`.
+Metal (wolfspider): 33 selected, 32 passed, 1 skipped (the encode-ahead
+test needs the lane). With `ANTFLY_PARAKEET_TDT_LANE=1`, the lane tests
+("encoder forward made during the previous decode", "callers transcribing
+at once", "device TDT decoder"): 3 of 3 passed. CUDA (glowworm): 33
+selected, 31 passed, 2 skipped. These ran with F16 on, before the default
+changed. New tests: "f16 weights give the f32 lowering's results for
+values f16 holds exactly" (lib/tile) and "parakeet batched encoder forward
+gives each piece of any length its own forward's transcript". The device
+decoder's tokens equal the host step loop's on native, Metal and CUDA with
+F16 weights. The other binaries in those runs exit 1 for unmatched filters
+or `max_rss` bounds.
+
+**Not done.**
+
+- On Metal, the default (F32) is 4 to 6% slower than old with four
+  concurrent requests (377 against 356 to 363 ms) and up to 3% slower with
+  eight. The concurrent callers' decodes run on the device gate after the
+  shared encode. F16, or the lane, wins those rows, but F16 changed one
+  window, and the lane loses every long row.
+- CUDA trails PyTorch's batched encode with four and eight requests at once
+  (F32 encoder against bfloat16 tensor cores).
+- The cause of the graph-capture growth inside `plan_frame` is not found:
+  the executable caches are bounded (32 and 64 entries).
+- The lane-only code (the decoder lane, the gather wait, full-batch
+  flushing) is still in the tree, behind the opt-in.
+
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
 One M4 Max (36 GB, stinkbug), ReleaseFast. Ours is the warm server over
