@@ -69110,12 +69110,7 @@ pub const DB = struct {
             var req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
             // Capture validated the named temporal binding. An exact scan
             // reads the pinned primary, never the unpublished index namespace.
-            if (temporal) {
-                // A hit projection cannot restrict the internal aggregation page.
-                // Both the streaming fold and the row fallback consume this request.
-                req.index_name = null;
-                req.fields = &.{};
-            }
+            if (temporal) req.index_name = null;
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
@@ -70008,6 +70003,12 @@ pub const DB = struct {
         const constraints = if (fence != null) try temporal_contract.temporalStatementConstraintsWithRequests(arena.allocator(), req, aggregates) else null;
         const membership = fence != null and temporal_contract.primaryStatementRows(req) and RankedStatement.supportsReductionPage(req);
         if (membership) shape.order_by = &.{};
+        if (constraints != null) {
+            // This capability probe describes hits. A temporal-only statement
+            // delivers buckets and has no per-hit projection to admit.
+            shape.include_stored = false;
+            shape.fields = &.{};
+        }
         if (fence != null and direct == null and req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and temporal_contract.supportsPrimaryRowFilters(req)) {
             shape.filter_text = null;
             shape.exclusion_text = null;
@@ -70076,8 +70077,11 @@ pub const DB = struct {
         var reader = if (primary) blk: {
             // Zero scoring components. Use the same native primary, schema,
             // identity and policy ownership as a ranked statement.
-            if ((constraints == null and !membership and (!req.include_stored or !req.include_all_fields or req.limit == 0 or req.index_name != null)) or
-                (!membership and req.fields.len != 0) or !temporal_contract.supportsPrimaryRowFilters(req) or
+            // A histogram selects no hits. Its fallback owns a full internal
+            // row page regardless of the caller's stored-field projection.
+            const raw_page = constraints == null and !membership;
+            if ((raw_page and (!req.include_stored or !req.include_all_fields or req.fields.len != 0 or req.limit == 0 or req.index_name != null)) or
+                !temporal_contract.supportsPrimaryRowFilters(req) or
                 req.highlight != null or req.primary_text_index_name != null or
                 (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
                 req.index_alias_fences.len != 0 or req.offset != 0 or
@@ -152817,7 +152821,10 @@ test "statement repair declines untrusted temporal progress even at the current 
                 req.include_all_fields = false;
                 req.fields = &.{"other"};
             },
-            .future => {},
+            .future => {
+                req.include_stored = false;
+                req.fields = &.{"other"};
+            },
         }
         var pin = try T.capture(&db, req);
         defer pin.deinit();

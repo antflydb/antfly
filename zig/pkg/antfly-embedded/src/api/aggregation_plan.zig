@@ -115,7 +115,10 @@ pub fn aggregationFullResultRequestAtGeneration(
 /// The public query keeps its original zero limit and count projection.
 pub fn statementScanPage(req: types.SearchRequest) types.SearchRequest {
     var page = aggregationCollectionRequest(req, aggregationFullResultBudget(), req.identity_read_generation);
+    // The worker, wire encoder and coordinator need the full primary row
+    // even when the caller requests a projection that omits the bucket key.
     page.include_all_fields = true;
+    page.fields = &.{};
     page.aggregations_json = "";
     return page;
 }
