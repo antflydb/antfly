@@ -26,6 +26,7 @@ const decoder_prefill = @import("../execution/decoder_prefill.zig");
 const lookup = @import("prompt_lookup.zig");
 const speculative_activation = @import("../execution/speculative_activation.zig");
 const planned_speculation = @import("../execution/planned_speculation.zig");
+const speculative_round = @import("../execution/speculative_round.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const decoder_forward = @import("../execution/decoder_forward.zig");
 const std = @import("std");
@@ -1028,6 +1029,9 @@ pub const SpeculativeDecodeStats = struct {
 
     speculation_policy: SpeculationPolicy = .auto,
     speculation_calibration: SpeculationCalibration = .none,
+    /// Tokens planned rounds left to plain planned greedy steps, where the
+    /// adaptive draft length found drafting slower.
+    planned_plain_tokens: usize = 0,
     speculation_policy_decision: PolicyDecision = .inactive,
     draft_source: []const u8 = "model",
     lookup_attempts: usize = 0,
@@ -4473,17 +4477,73 @@ pub const NativeGenerationPipeline = struct {
                 else
                     0;
                 var mtp_acceptance_gate_checked = false;
+                // Planned rounds choose their draft length from measured
+                // round and plain-step times; a draft length of 0 runs
+                // pipelined planned greedy steps until the next probe.
+                var planned_policy: ?speculative_round.Adaptive = if (planned_mtp != null and speculation_policy == .auto)
+                    speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
+                else
+                    null;
+                // Diagnostic: start from zero acceptance, so the request
+                // alternates plain steps and probe rounds.
+                if (planned_policy) |*policy| if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_PLAIN_FIRST")) {
+                    policy.acceptance = 0;
+                    policy.plain_streak = policy.probe_after;
+                };
                 while (tokens_generated < max_tokens) {
                     if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
                     if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
                     const remaining = max_tokens - tokens_generated;
-                    const step_k = if (use_gemma4_mtp)
+                    const step_k = if (planned_policy) |*policy|
+                        policy.choose(remaining)
+                    else if (use_gemma4_mtp)
                         mtp_adaptive_k.nextK(remaining)
                     else
                         @min(@as(usize, @intCast(config.speculative_k)), remaining);
 
+                    if (planned_policy) |*policy| if (step_k == 0 and planned_mtp.?.activation != null) {
+                        const plain_tokens = @min(remaining, policy.probe_after);
+                        const plain_started_at = mtpProfileTimestamp(true, self.io);
+                        var plain_prefill_logits: ?[]f32 = null;
+                        defer if (plain_prefill_logits) |logits| allocator.free(logits);
+                        var plain_greedy_token: ?usize = null;
+                        const plain = try self.standardDecode(
+                            token_ids,
+                            &seq_len,
+                            decode_state,
+                            &selected_request,
+                            null,
+                            config,
+                            &plain_prefill_logits,
+                            &plain_greedy_token,
+                            &penalty_state,
+                            if (token_table) |*tt| tt else null,
+                            &json_grammar,
+                            if (gbnf_grammar != null) &(gbnf_grammar.?) else null,
+                            tokens_generated,
+                            tokens_generated + plain_tokens,
+                            prompt_token_count,
+                            if (stream_enabled) on_token_fn else null,
+                            if (stream_enabled) on_token_ctx else null,
+                            if (stream_enabled) &streaming_text else null,
+                            native_work_enabled,
+                        );
+                        const stepped = plain.tokens_generated - tokens_generated;
+                        policy.observePlain(stepped, @as(f64, @floatFromInt(mtpProfileElapsedNs(true, self.io, plain_started_at))) / std.time.ns_per_s);
+                        speculative_stats.planned_plain_tokens += stepped;
+                        tokens_generated = plain.tokens_generated;
+                        // The next round seeds itself from the newest token.
+                        self.cb.free(planned_mtp.?.activation.?);
+                        planned_mtp.?.activation = null;
+                        if (std.mem.eql(u8, plain.finish_reason, "stop") or stepped == 0) {
+                            finish_reason = plain.finish_reason;
+                            break;
+                        }
+                        continue;
+                    };
+
                     const round_trace = enableGemma4MtpVerifyTrace();
-                    const round_started_at = mtpProfileTimestamp(round_trace, self.io);
+                    const round_started_at = mtpProfileTimestamp(round_trace or planned_policy != null, self.io);
                     const result = if (planned_mtp) |*planned|
                         try self.speculativeDecodeGemma4MtpPlanned(planned, token_ids, &seq_len, decode_state, config, step_k, remaining, &penalty_state)
                     else if (use_gemma4_mtp)
@@ -4529,6 +4589,9 @@ pub const NativeGenerationPipeline = struct {
                             },
                         );
                     }
+                    if (planned_policy) |*policy| if (result.drafted > 0) {
+                        policy.observe(result.drafted, result.matched_drafts, @as(f64, @floatFromInt(mtpProfileElapsedNs(true, self.io, round_started_at))) / std.time.ns_per_s);
+                    };
                     speculative_stats.rounds += 1;
                     speculative_stats.drafted_tokens += result.drafted;
                     speculative_stats.matched_draft_tokens += result.matched_drafts;
@@ -4580,6 +4643,7 @@ pub const NativeGenerationPipeline = struct {
                     else
                         (speculative_stats.accepted_tokens * 1000) / speculative_stats.rounds;
                     const mtp_cost_gate_should_fallback = use_gemma4_mtp and
+                        planned_policy == null and
                         speculation_policy == .auto and
                         mtp_auto_cost_probe_rounds > 0 and
                         mtp_auto_min_accepted_per_round_milli > 0 and
@@ -4588,6 +4652,7 @@ pub const NativeGenerationPipeline = struct {
                         mtp_accepted_per_round_milli < mtp_auto_min_accepted_per_round_milli;
 
                     const mtp_acceptance_gate_should_fallback = use_gemma4_mtp and
+                        planned_policy == null and
                         speculation_policy == .auto and
                         tokens_generated < max_tokens and
                         if (mtp_adaptive_k.enabled)
@@ -4664,7 +4729,7 @@ pub const NativeGenerationPipeline = struct {
                         break;
                     }
 
-                    if (use_gemma4_mtp and speculation_policy == .auto and mtp_effective_zero_match_fallback_rounds > 0 and mtp_zero_match_rounds >= mtp_effective_zero_match_fallback_rounds and tokens_generated < max_tokens) {
+                    if (use_gemma4_mtp and planned_policy == null and speculation_policy == .auto and mtp_effective_zero_match_fallback_rounds > 0 and mtp_zero_match_rounds >= mtp_effective_zero_match_fallback_rounds and tokens_generated < max_tokens) {
                         speculative_stats.adaptive_fallbacks += 1;
                         speculative_stats.speculation_policy_decision = .disabled_zero_match;
                         try self.flushPendingGemma4MtpMaterialize(
