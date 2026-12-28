@@ -2070,21 +2070,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The read barrier needs only a quorum, so the last route
                 // may still be opening. Retry only the read-only probe,
                 // before submitting any activation or mutation.
-                var delay_ms: u64 = 10;
-                while (true) {
-                    quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, restore_protocol }) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => {
-                            try context.ensureActive();
-                            const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
-                            if (remaining <= delay_ms * std.time.ns_per_ms) return err;
-                            try self.peer.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
-                            delay_ms = @min(100, delay_ms * 2);
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    break;
-                }
+                try quorum.requireRecoveryDecoders(self.peer, restore_protocol, .restore);
                 const activation = try self.binding.activation(a);
                 defer a.free(activation);
                 predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {
@@ -3165,7 +3151,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // first arrive after a voter stops.
                         const sql_drop = if (req.relational_topology) |control| control.sql_drop_control else false;
                         const baseline_control = (req.transaction != null or req.sql_lock != null or sql_drop) and required <= baseline_decoder_version;
-                        const readiness = if (baseline_control)
+                        const backup_begin = if (req.relational_topology) |control|
+                            control.fence.role == .backup_snapshot and control.action == .begin
+                        else
+                            false;
+                        const readiness = if (backup_begin)
+                            quorum.requireRecoveryDecoders(self.peer, required, .backup)
+                        else if (baseline_control)
                             quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
                         else
                             quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
@@ -3174,10 +3166,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 // Backup preparation retries temporary storage refusals
                                 // under the same fence. A missing voter decoder must
                                 // instead unwind the cohort before the first freeze.
-                                if (req.relational_topology) |control| {
-                                    if (control.fence.role == .backup_snapshot and control.action == .begin)
-                                        return error.ApplicationDecoderUnavailable;
-                                }
+                                if (backup_begin) return error.ApplicationDecoderUnavailable;
                                 return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work);
                             },
                             else => return err,
@@ -4453,6 +4442,45 @@ test "QuePaxa resumes committed restore pages after writer contention" {
     try std.testing.expectError(error.RestoreStagingProgressChanged, finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
 }
 
+test "QuePaxa backup decoder admission retries only unavailable observations before freezing" {
+    const Fixture = struct {
+        const Support = enum { unavailable, supported, incompatible };
+        probes: usize = 0,
+        first: Support = .unavailable,
+        subsequent: Support = .supported,
+
+        fn decoderSupport(self: *@This(), required: u16) !Support {
+            try std.testing.expectEqual(@as(u16, 71), required);
+            self.probes += 1;
+            return if (self.probes == 1) self.first else self.subsequent;
+        }
+
+        fn cancel(_: *const anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    var wait: ConsensusWait = .{
+        .io = std.testing.io,
+        .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
+        .cancellation = .{},
+    };
+    var opening: Fixture = .{};
+    try wait.requireRecoveryDecoders(&opening, 71, .backup);
+    try std.testing.expectEqual(@as(usize, 2), opening.probes);
+    var missing: Fixture = .{ .subsequent = .unavailable };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&missing, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 5), missing.probes);
+    inline for (.{ .backup, .restore }) |purpose| {
+        var older: Fixture = .{ .first = .incompatible };
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&older, 71, purpose));
+        try std.testing.expectEqual(@as(usize, 1), older.probes);
+    }
+    var canceled: Fixture = .{};
+    wait.cancellation = .{ .ptr = &canceled, .check_fn = Fixture.cancel };
+    try std.testing.expectError(error.Canceled, wait.requireRecoveryDecoders(&canceled, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 0), canceled.probes);
+}
+
 test "QuePaxa slot admission distinguishes canceled lock waits from uncertain votes and completed decisions" {
     const Fixture = struct {
         released: std.Io.Event = .unset,
@@ -4531,6 +4559,28 @@ const ConsensusWait = struct {
     /// Wait on that budget and join the peer task before releasing its
     /// borrowed command bytes or the structural admission held by routed.
     const Phase = enum { admission, row, slot_bound_row };
+
+    /// A voter route may still be opening after a quorum read succeeds.
+    /// Require fresh evidence from every voter in the same attempt. Only
+    /// the read-only probe can repeat, never the activation or the freeze.
+    fn requireRecoveryDecoders(self: ConsensusWait, peer: anytype, required: u16, purpose: enum { backup, restore }) !void {
+        var delay_ms: u64 = 10;
+        while (true) {
+            _ = try self.nextWait();
+            switch (try self.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required })) {
+                .supported => return,
+                .incompatible => return error.ApplicationDecoderUnavailable,
+                .unavailable => {},
+            }
+            // A backup already holds the repository reservation. Leave time
+            // to release it if the roster really is missing a member.
+            if (purpose == .backup and delay_ms >= 100) return error.ApplicationDecoderUnavailable;
+            if (self.clock.deadline_ns.? -| self.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
+                return error.ApplicationDecoderUnavailable;
+            try self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
+            delay_ms = @min(100, delay_ms * 2);
+        }
+    }
 
     fn Result(comptime call: anytype) type {
         const returned = @typeInfo(@TypeOf(call)).@"fn".return_type.?;
