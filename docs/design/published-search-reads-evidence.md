@@ -9,6 +9,40 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127j
+
+At `295fd7689b`, with upstream `febf5f8972`, use the Debug flags of
+run 2122. The server and 55 data cases passed. The admission component
+run stopped at the ordered envelope case. The stripped executable
+reproduced a stack fault in isolation at the default 8176 KiB limit
+and passed at 49152 KiB. The larger limit was diagnostic only.
+`07eea63c14` separates row and control decodes and test frames.
+Require the same case on the default stack.
+
+The cold three-voter Raft changefeed passed. Authenticated standalone
+terms and primary requests returned 422, including on empty tables.
+The capture profile identified a graph callback on a non-graph read.
+The unauthenticated control succeeded for terms and failed for plain
+pages. Require the same active roster, exact counts, projected IDs and
+current row grants on local and routed owners, including a table with
+a default full-text index. See `4abe2d11a1` and `3a770ec69d`.
+
+After enrolling QuePaxa roots, cold restart reached the same 422,
+backup begin failed with `InvalidBatchRequest`, and a manual split
+failed with an ambiguous metadata outcome. The backup fixes in
+`4f3ec26091` need an end-to-end run. The split driver submitted
+legacy admission on a table protected against legacy range mutations.
+Keep this failure open through successor publication and cold recovery.
+
+The 2125longA skewed profile showed disjoint windows on 582 of 616
+admissions above 20 ms. Forced exact execution alone was 59.65 ms p99
+and materialized execution was 3.98 ms p99. These exclude admission and
+delivery. At `0c8729a7dd` the close worker can take one new turn after
+a same-mount apply when the final dirty owner was still busy. It waits
+at most 5 ms within existing deadlines, after all siblings, then checks
+the placement and prefix again. Measure progress waits, time and extra
+turns against the earlier build. No improvement has been established.
+
 ### Main runs 2127f through 2127i
 
 All three builds include upstream main at `febf5f8972`. The Debug builds

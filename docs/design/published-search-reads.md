@@ -51,8 +51,9 @@ confirmed the Lite text minimum and dense reopen fixes. The
 passed the cancellation checks, 688 component tests and 50 QuePaxa
 metadata tests. [Runs 2127f through 2127i](published-search-reads-evidence.md#main-runs-2127f-through-2127i)
 include the callback checks and a native restart test for ordered controls.
-**Release is blocked** pending end-to-end control replay and full
-qualification on one revision.
+[Run 2127j](published-search-reads-evidence.md#main-run-2127j) exposed
+a stack fault, authenticated 422s and two mounted control failures.
+**Release is blocked** pending the checks below on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
 workload. It missed 258 scheduled slots and overlapped other builds.
@@ -62,7 +63,10 @@ The following checks must pass together on one candidate.
 - [ ] Build the merged server, kernel and clients. Run every mandatory
   component case, including workerless vector replay, graph intent
   recovery and restore without a producer. Require zero failed or leaked
-  tests and no missing executables.
+  tests and no missing executables. Use the default process stack.
+- [ ] Check authenticated counts, empty and ordered pages, key subsets,
+  token continuity and row revocation on local and routed owners.
+  Verify that implicit text indexes never divert these primary reads.
 - [ ] Repeat the fresh-owner Raft and QuePaxa checks from 2122 on the
   release candidate. Require recovery after lost replies, root enrollment,
   successor splits and leadership changes. Replay a three-range changefeed
