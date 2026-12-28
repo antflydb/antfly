@@ -120,6 +120,56 @@ func TestReplaceArtifactModelCustomTransport(t *testing.T) {
 	}
 }
 
+type replacementResponseBody struct {
+	*strings.Reader
+	closes int
+}
+
+func (b *replacementResponseBody) Close() error {
+	b.closes++
+	return nil
+}
+
+type replacementOversizeDoer struct{ body *replacementResponseBody }
+
+func (d replacementOversizeDoer) Do(*http.Request) (*http.Response, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func (d replacementOversizeDoer) DoArtifactModelNoReplay(request *http.Request) (*http.Response, error) {
+	defer request.Body.Close()
+	return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: d.body}, nil
+}
+
+func TestReplaceArtifactModelClosesOversizedStreamOnce(t *testing.T) {
+	body := &replacementResponseBody{Reader: strings.NewReader("{}" + strings.Repeat(" ", 1<<20))}
+	client, err := oapi.NewClientWithResponses("http://localhost", oapi.WithHTTPClient(replacementOversizeDoer{body}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ReplaceArtifactModelWithResponse(t.Context(), "docs", "units", oapi.ArtifactModelReplacement{Model: "next", Provider: "openai"})
+	if err == nil || body.closes != 1 {
+		t.Fatalf("oversized stream: %v, closed %d times", err, body.closes)
+	}
+}
+
+func TestReplaceArtifactModelDefaultTransport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.Header.Get("Authorization") != "Bearer example" {
+			t.Errorf("unexpected request method or authentication")
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	client, err := NewAntflyClientWithToken(server.URL, nil, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job, err := client.ReplaceArtifactModel(t.Context(), "docs", "pages", ArtifactModelReplacement{Model: "next", Provider: "openai"}); err != nil || job != nil {
+		t.Fatalf("replacement with default client: %v, %v", job, err)
+	}
+}
+
 func TestReplaceArtifactModelRejectsInvalidSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -61355,7 +61355,7 @@ func NewClient(server string, opts ...ClientOption) (*Client, error) {
 		client.Server += "/"
 	}
 	// create httpClient, if not already present
-	if client.Client == nil {
+	if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {
 		client.Client = &http.Client{}
 	}
 	return &client, nil

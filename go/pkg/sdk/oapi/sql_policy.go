@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 )
 
 const sqlMaxRequestBytes = 4 << 20
@@ -135,8 +136,17 @@ func boundNoReplayResponse(response *http.Response, maximumResponse int64, proto
 
 type sqlBoundedBody struct {
 	io.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
 	remaining int64
 	protocol  string
+}
+
+// An overflow retires the stream immediately. Parsers and raw callers
+// still own a deferred Close, even when the transport cannot close twice.
+func (body *sqlBoundedBody) Close() error {
+	body.closeOnce.Do(func() { body.closeErr = body.ReadCloser.Close() })
+	return body.closeErr
 }
 
 func (body *sqlBoundedBody) Read(buffer []byte) (int, error) {

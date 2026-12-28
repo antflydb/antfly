@@ -33,6 +33,9 @@ func main() {
 		panic(err)
 	}
 	for _, change := range []struct{ function, from, to string }{
+		// Both the SDK and direct callers can supply a typed nil *http.Client.
+		// Normalize before dispatching to operation-specific transport policy.
+		{`func NewClient\(`, "if client.Client == nil {", "if h, ok := client.Client.(*http.Client); client.Client == nil || (ok && h == nil) {"},
 		{`func \(c \*Client\) ReplaceArtifactModelWithBody\(`, "return c.Client.Do(req)", "return executeArtifactModelRequest(c.Client, req)"},
 		{`func \(c \*Client\) ReplaceArtifactModel\(`, "return c.Client.Do(req)", "return executeArtifactModelRequest(c.Client, req)"},
 		{`func ParseReplaceArtifactModelResponse\(`, "io.ReadAll(rsp.Body)", "readArtifactModelResponseBody(rsp.Body)"},
