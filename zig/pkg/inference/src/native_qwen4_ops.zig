@@ -55,7 +55,12 @@ const Opened = struct {
             store.deinitOwned();
             allocator.destroy(store);
         }
-        if (comptime build_options.enable_metal) if (self.metal_store) |store| compute_factory.closeMetalWeights(allocator, store);
+        if (comptime build_options.enable_metal) {
+            if (self.metal_store) |store| {
+                compute_factory.closeMetalWeights(allocator, store);
+                allocator.destroy(store);
+            }
+        }
         if (self.nvfp4_weights) |weights| {
             weights.deinit();
             allocator.destroy(weights);
