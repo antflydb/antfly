@@ -354,7 +354,7 @@ test "independent maintenance admission wakes its existing registration during a
         defer scheduler.mutex.unlock(io);
         // This is the deterministic assertion: new work must remain notified
         // while the first callback is blocked, before its idle delay is set.
-        try std.testing.expect(registration.notified);
+        try std.testing.expect(registration.notified.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), scheduler.tasks.items.len);
     }
     fixture.release.set(io);
