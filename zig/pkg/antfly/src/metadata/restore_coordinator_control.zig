@@ -26,12 +26,21 @@ pub fn read(store: anytype, alloc: std.mem.Allocator, group: u64, id: staging.Id
 }
 
 pub fn apply(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool) ![]u8 {
-    return applyInner(svc, alloc, command_json, request, compact) catch |err| {
-        if (diagnostics.admit(@import("antfly_platform").time.monotonicNs()))
-            std.log.warn("restore coordinator metadata request failed class={s}", .{@errorName(err)});
+    const clock = @import("antfly_platform").time;
+    const start = clock.monotonicNs();
+    var operation_stage: Stage = .parse;
+    var action: ?staging.Command.Action = null;
+    return applyInner(svc, alloc, command_json, request, compact, &operation_stage, &action) catch |err| {
+        const now = clock.monotonicNs();
+        if (diagnostics.admit(now))
+            std.log.warn("restore coordinator metadata request failed action={s} stage={s} elapsed_ms={d} class={s}", .{
+                if (action) |value| @tagName(value) else "unknown", @tagName(operation_stage), (now -| start) / std.time.ns_per_ms, @errorName(err),
+            });
         return err;
     };
 }
+
+const Stage = enum { parse, admission, decoder, commit, projection, receipt };
 
 const session = @import("catalog_session.zig");
 const CatalogParticipant = @import("../system_catalog/prepared_transactions.zig").CatalogParticipant;
@@ -97,17 +106,23 @@ fn requireCatalogPlan(alloc: std.mem.Allocator, plan: staging.Plan, participant:
 
 var diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 
-fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool) ![]u8 {
+fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool, stage: *Stage, action: *?staging.Command.Action) ![]u8 {
     try request.ensureActive();
     var command = try staging.parseCommand(alloc, command_json);
     defer command.deinit();
+    action.* = command.value.action;
+    if (compact and !staging.Command.isProgressOnly(command.value.action)) return error.InvalidRestoreStaging;
+    stage.* = .admission;
     if (@hasDecl(@TypeOf(svc.*), "prepareRestoreChange")) try svc.prepareRestoreChange(request);
+    stage.* = .decoder;
     try metadata_service.ensureQueryPopulationDecoderWithContext(svc, command_json, request);
     try metadata_service.ensureRestoreStagingDecoderWithContext(svc, command.value.action, command_json, request);
-    if (compact and !staging.Command.isProgressOnly(command.value.action)) return error.InvalidRestoreStaging;
+    stage.* = .commit;
     const receipt = try session.commitConditional(svc, request, .{ .apply_restore_staging = command_json });
+    stage.* = .projection;
     try session.awaitApplied(svc, request, receipt);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    stage.* = .receipt;
     return appliedResponse(store, alloc, svc.metadata_group_id, command.value);
 }
 

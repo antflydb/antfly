@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -66,22 +67,67 @@ pg_cdc_source = _pg_cdc_source
 
 
 def _committed_sql_catalog_receipt(cluster, session, origin, token):
+    observations = Counter()
+    deadline = time.monotonic() + 45
+
     def outcome():
-        response = session.post(
-            origin + "/sql/operations/status",
-            json={"recovery_token": token},
-            timeout=5,
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            response = session.post(
+                origin + "/sql/operations/status",
+                json={"recovery_token": token},
+                timeout=min(5, remaining),
+            )
+        except requests.Timeout:
+            # An interrupted status response permits another lookup of
+            # this exact operation. Never send the SQL statement again.
+            observations["timeout"] += 1
+            return None
         if response.status_code in (404, 503, 504):
+            observations[response.status_code] += 1
             return None
         response.raise_for_status()
         result = response.json()
+        observations[result["state"]] += 1
         assert result["state"] != "rejected", result
         return result if result["state"] == "committed" else None
 
-    result = wait_until(outcome, timeout_s=45)
-    assert result, cluster.debug_logs()
+    result = wait_until(outcome, timeout_s=deadline - time.monotonic())
+    if not result:
+        raise AssertionError(
+            f"catalog receipt observations {dict(observations)}\n{cluster.debug_logs()}"
+        )
     return result
+
+
+def test_catalog_receipt_lookup_keeps_token_and_deadline_after_lost_reply(monkeypatch):
+    now = 0.0
+    lookups = []
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+    class Session:
+        @staticmethod
+        def post(url, *, json, timeout):
+            nonlocal now
+            assert url == "http://observer/sql/operations/status"
+            assert json == {"recovery_token": "original"}
+            lookups.append(timeout)
+            if len(lookups) <= 9:
+                now += 5 if len(lookups) < 9 else 4
+                raise requests.ReadTimeout()
+            response = requests.Response()
+            response.status_code = 200
+            response._content = b'{"state":"committed","name":"retirement_phase"}'
+            return response
+
+    receipt = _committed_sql_catalog_receipt(
+        None, Session(), "http://observer", "original"
+    )
+    assert receipt == {"state": "committed", "name": "retirement_phase"}
+    assert lookups == [5] * 9 + [1]
 
 
 @both_replication_backends
