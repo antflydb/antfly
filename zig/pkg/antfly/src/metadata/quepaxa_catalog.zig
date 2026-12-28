@@ -1192,8 +1192,13 @@ pub fn Group(comptime Peer: type) type {
             // Enrollment consumes a slot without submitting the user's CREATE.
             // Require its caller to rederive authorization at the new cut.
             if (try command.reservesStatementTimeline(self.peer.alloc)) {
-                const cut = try self.cutAt(prefix orelse return error.ApplicationDecoderUnavailable);
-                if (try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
+                const index = prefix orelse return error.ApplicationDecoderUnavailable;
+                const version = topology_protocol.quepaxa_statement_activation_version;
+                // Encoding still checks the current capability and a live quorum.
+                // Only an absent or stale membership needs an enrollment cut.
+                if (try self.decoderCapabilityReady(statement_decoder_key, version)) return;
+                const cut = try self.cutAt(index);
+                if (try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, version))
                     return error.PrefixChanged;
             }
         }
@@ -1624,8 +1629,16 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const nonce = random.int(u64);
+            const prior = if (submitted) |observed| observed.* else false;
             if (submitted) |observed| observed.* = true;
-            const index = try self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds);
+            const index = self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds) catch |err| {
+                // A different value won this slot. Preserve any uncertainty
+                // from a previous attempt, but this one cannot have committed.
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
+                return err;
+            };
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
             return self.captureReceipt(index, null, value);
         }
@@ -1646,12 +1659,13 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             try context.ensureActive();
+            const prior = if (submitted) |observed| observed.* else false;
             if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
                 self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
                     // PrefixChanged proves a different command won this slot.
                     if (err == error.PrefixChanged) if (submitted) |sent| {
-                        sent.* = false;
+                        sent.* = prior;
                     };
                     return err;
                 }

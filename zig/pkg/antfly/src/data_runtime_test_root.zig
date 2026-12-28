@@ -285,9 +285,10 @@ test "QuePaxa graph receipt decoder activation survives a linked catalog restart
 
 test "QuePaxa journaled CREATE enrolls timeline support before submission and reuses it after restart" {
     try checkCatalogDecoderRestart(.reservation);
+    try checkCatalogDecoderRestart(.journaled);
 }
 
-fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation }) !void {
+fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation, journaled }) !void {
     const qp = @import("quepaxa");
     const storage = @import("storage/wal_runtime.zig");
     const metadata = @import("metadata/storage/mod.zig");
@@ -326,7 +327,7 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation }) !v
             .key = @splat(37),
             .max_frame_bytes = 1 << 20,
             .request_timeout_ms = 2000,
-            .decoder_version = if (scenario == .reservation) protocol.quepaxa_statement_activation_version else protocol.graph_request_receipt_version,
+            .decoder_version = if (scenario != .graph) protocol.quepaxa_statement_activation_version else protocol.graph_request_receipt_version,
         });
         defer voter.deinit();
         var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
@@ -335,7 +336,7 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation }) !v
         defer registration.unmount() catch unreachable;
         try voter.catalog.activate();
 
-        if (scenario == .reservation) {
+        if (scenario != .graph) {
             const topology = metadata.raft_apply_store.TableTopologyMutation{ .create = .{
                 .expected_transition_generation = 0,
                 .table = .{ .table_id = 7, .name = "events", .min_ranges = 1, .requires_statement_timeline = true },
@@ -365,11 +366,28 @@ fn checkCatalogDecoderRestart(comptime scenario: enum { graph, reservation }) !v
                 try std.testing.expectEqual(before.index + 1, log.committed);
                 try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
             } else {
-                // The enrollment survives. The other proposal path can now
-                // install the reservation in exactly one additional slot.
-                const created = try voter.catalog.proposeAfter(before, 49, .{ .apply_table_topology = topology });
+                const direct = metadata.TransitionCommand{ .apply_table_topology = topology };
+                const created = if (scenario == .journaled)
+                    try voter.catalog.proposeJournaledAfterObserved(before, nested, &submitted)
+                else
+                    try voter.catalog.proposeAfter(before, 49, direct);
                 _ = try voter.catalog.waitForApplied(created);
                 try std.testing.expectEqual(before.index + 1, created.index);
+                try std.testing.expectEqual(scenario == .journaled, submitted);
+                // A journaled proposal needs a new cut. An identified replay
+                // against the original cut must return its original receipt.
+                submitted = false;
+                try std.testing.expectError(error.PrefixChanged, voter.catalog.proposeJournaledAfterObserved(before, nested, &submitted));
+                try std.testing.expect(!submitted);
+                if (scenario == .reservation) {
+                    try std.testing.expectEqualDeep(created, try voter.catalog.proposeAfter(before, 49, direct));
+                    try std.testing.expectError(error.PrefixChanged, voter.catalog.proposeAfterObserved(null, before, 50, direct, &submitted));
+                    try std.testing.expect(!submitted);
+                    submitted = true;
+                    try std.testing.expectError(error.PrefixChanged, voter.catalog.proposeAfterObserved(null, before, 50, direct, &submitted));
+                    try std.testing.expect(submitted);
+                }
+                try std.testing.expectEqual(created.index, log.committed);
                 try std.testing.expectEqual(@as(?u64, 7), try store.nextFreshStatement(group, &after, .{}));
                 try std.testing.expect(try store.nextFreshStatement(group, &after, .{}) == null);
             }
