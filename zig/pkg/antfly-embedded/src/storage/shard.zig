@@ -426,6 +426,28 @@ pub fn validateStartSplit(split_state: ?SplitState, split_key: []const u8) KeyOw
     if (!std.mem.eql(u8, state.split_key, split_key)) return error.KeyOutOfRange;
 }
 
+// An open-ended document range ends at the next physical namespace. In
+// particular, collecting keys for cleanup must never materialize the replay
+// log, identity directory or ownership records that sort after the last row.
+fn splitRangeEndAlloc(alloc: Allocator, end: []const u8, encoded: bool) !?[]u8 {
+    if (!encoded) return if (end.len == 0) null else try alloc.dupe(u8, end);
+    if (end.len == 0) return internal_keys.documentRangeUpperAlloc(alloc, "");
+    return internal_keys.documentRangeEndAlloc(alloc, end);
+}
+
+test "statement repair split cleanup cuts open document ranges before the replay log" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try splitRangeEndAlloc(alloc, "", false) == null);
+    const bound = (try splitRangeEndAlloc(alloc, "", true)).?;
+    defer alloc.free(bound);
+    try std.testing.expectEqualSlices(u8, &.{internal_keys.user_namespace + 1}, bound);
+    const binary_end = (try splitRangeEndAlloc(alloc, "m\x00", true)).?;
+    defer alloc.free(binary_end);
+    const lower = try internal_keys.documentRangeLowerAlloc(alloc, "m\x00");
+    defer alloc.free(lower);
+    try std.testing.expectEqualSlices(u8, lower, binary_end);
+}
+
 pub fn validateFinalizeSplit(split_state: ?SplitState) KeyOwnershipError!void {
     if (split_state == null) return error.SplitInProgress;
     const state = split_state.?;
@@ -563,7 +585,14 @@ pub const ShardManager = struct {
         return self.byte_range;
     }
 
+    /// After publication a retry owns both endpoints until physical cleanup
+    /// finishes. No other range operation may admit keys for that interval.
+    pub fn requireUnsealedRange(self: *const ShardManager) KeyOwnershipError!void {
+        if (self.split_state) |state| if (state.phase == .finalizing) return error.SplitInProgress;
+    }
+
     pub fn setByteRange(self: *ShardManager, byte_range: ByteRange) !void {
+        try self.requireUnsealedRange();
         const start = try self.alloc.dupe(u8, byte_range.start);
         errdefer self.alloc.free(start);
         const end = try self.alloc.dupe(u8, byte_range.end);
@@ -598,9 +627,10 @@ pub const ShardManager = struct {
     }
 
     pub fn setSplitState(self: *ShardManager, state: ?SplitState) !void {
-        if (self.split_state) |current| {
-            if (current.phase == .finalizing) return error.SplitInProgress;
-        }
+        try self.requireUnsealedRange();
+        // Only sealSplitRange can publish the finalizing state and both
+        // authoritative range bounds in one durable mutation.
+        if (state) |next| if (next.phase == .finalizing) return error.SplitInProgress;
         if (state == null) {
             try self.clearSplitState();
             return;
@@ -728,14 +758,15 @@ pub const ShardManager = struct {
         state.phase = .finalizing;
         try self.persistSplitState();
 
-        const split_key = state.split_key;
-        const physical_split_key = try self.physicalRangeLowerBoundAlloc(split_key);
+        const internal_user_keys = try self.storeUsesInternalUserKeys();
+        const physical_split_key = if (internal_user_keys)
+            try internal_keys.documentRangeLowerAlloc(self.alloc, state.split_key)
+        else
+            try self.alloc.dupe(u8, state.split_key);
         defer self.alloc.free(physical_split_key);
 
-        const orig_end = state.original_range_end;
-        const physical_orig_end = try self.physicalRangeUpperBoundAlloc(orig_end);
+        const physical_orig_end = try splitRangeEndAlloc(self.alloc, state.original_range_end, internal_user_keys);
         defer if (physical_orig_end) |bound| self.alloc.free(bound);
-        const internal_user_keys = try self.storeUsesInternalUserKeys();
 
         const to_delete = try self.storeScanRange(
             self.alloc,
@@ -772,18 +803,6 @@ pub const ShardManager = struct {
         defer backend_scan.freeResults(self.alloc, keys);
         if (keys.len == 0) return false;
         return keys[0].key.len > 0 and keys[0].key[0] == internal_keys.user_namespace;
-    }
-
-    fn physicalRangeLowerBoundAlloc(self: *ShardManager, key: []const u8) ![]u8 {
-        if (!(try self.storeUsesInternalUserKeys())) return try self.alloc.dupe(u8, key);
-        return try internal_keys.documentRangeLowerAlloc(self.alloc, key);
-    }
-
-    fn physicalRangeUpperBoundAlloc(self: *ShardManager, key: []const u8) !?[]u8 {
-        if (key.len == 0) return null;
-        if (!(try self.storeUsesInternalUserKeys())) return try self.alloc.dupe(u8, key);
-        if (key.len == 0) return try self.alloc.dupe(u8, &.{internal_keys.user_namespace + 1});
-        return try internal_keys.documentRangeEndAlloc(self.alloc, key);
     }
 
     /// Rollback: restore original range, clear state + deltas.

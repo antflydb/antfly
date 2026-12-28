@@ -10434,6 +10434,7 @@ pub const DB = struct {
     }
 
     fn finalizeRangeLocked(self: *DB, transition: types.SplitTransitionMutation, identity: ?OrderedApplyReceipt, replication_lsn: ?u64, replication_payload: ?[]const u8, successor: ?*SourceRebase) !void {
+        try self.core.shard_manager.requireUnsealedRange();
         var transaction_manager = try self.core.initTxnManager();
         defer transaction_manager.deinit();
         if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
@@ -28782,6 +28783,7 @@ pub const DB = struct {
         try self.enforceReplicationWriteGate();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
+        try self.core.shard_manager.requireUnsealedRange();
         {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
@@ -28874,6 +28876,7 @@ pub const DB = struct {
         try self.enforceReplicationWriteGate();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
+        try self.core.shard_manager.requireUnsealedRange();
         if (state == null) {
             try recoverInterruptedGraphSplitRetirement(self);
             try self.core.setSplitState(null);
@@ -28936,6 +28939,17 @@ pub const DB = struct {
         try self.core.saveSplitBootstrapMarker(marker);
     }
 
+    // Pair the existing generation reservation with split admission. The
+    // apply lock covers only the phase check. A split cannot publish between
+    // a replacement batch and its in-memory range update.
+    fn lockRangeReplacement(self: *DB) !void {
+        lockAtomicWithBackoff(&self.generation_replace_mutex);
+        errdefer self.generation_replace_mutex.unlock();
+        try self.lockApplySharedForPortableRuntime();
+        defer self.core.unlockApplyShared();
+        try self.core.shard_manager.requireUnsealedRange();
+    }
+
     /// Replaces all primary documents and their range in a
     /// single durable commit. Derived indexes consume the same replacement
     /// batch, so stale documents are removed instead of surviving restore.
@@ -28945,7 +28959,7 @@ pub const DB = struct {
         byte_range: types.ByteRange,
         writes: []const types.BatchWrite,
     ) !void {
-        lockAtomicWithBackoff(&self.generation_replace_mutex);
+        try self.lockRangeReplacement();
         defer self.generation_replace_mutex.unlock();
         if (byte_range.start.len > 0 and byte_range.end.len > 0 and
             std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
@@ -29015,6 +29029,8 @@ pub const DB = struct {
     ) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("appendStagedSnapshotDocuments", .{ self, staged_generation, byte_range, writes });
         try staged_generation.validatePath(self.core.path);
+        try self.lockRangeReplacement();
+        defer self.generation_replace_mutex.unlock();
         if (byte_range.start.len > 0 and byte_range.end.len > 0 and
             std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
         {
@@ -29039,6 +29055,8 @@ pub const DB = struct {
     ) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("finishStagedSnapshotRange", .{ self, staged_generation, byte_range });
         try staged_generation.validatePath(self.core.path);
+        try self.lockRangeReplacement();
+        defer self.generation_replace_mutex.unlock();
         const range_value = try range_state_mod.encodeRangeAlloc(self.alloc, byte_range);
         defer self.alloc.free(range_value);
         const range_write: docstore_mod.KVPair = .{ .key = range_state_mod.range_key, .value = range_value };
@@ -29064,7 +29082,7 @@ pub const DB = struct {
         marker: range_state_mod.SplitBootstrapMarker,
     ) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("replaceSplitBootstrap", .{ self, alloc, byte_range, writes, base_delta_sequence, marker });
-        lockAtomicWithBackoff(&self.generation_replace_mutex);
+        try self.lockRangeReplacement();
         defer self.generation_replace_mutex.unlock();
         try self.requireSupportedRelationalTopology();
 
@@ -29185,7 +29203,7 @@ pub const DB = struct {
         marker: range_state_mod.SplitBootstrapMarker,
     ) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("completeSplitBootstrap", .{ self, alloc, byte_range, base_delta_sequence, marker });
-        lockAtomicWithBackoff(&self.generation_replace_mutex);
+        try self.lockRangeReplacement();
         defer self.generation_replace_mutex.unlock();
 
         if (marker.transition_id == 0 or marker.attempt_epoch == 0 or
@@ -29242,8 +29260,10 @@ pub const DB = struct {
         const start = try self.alloc.dupe(u8, byte_range.start);
         errdefer self.alloc.free(start);
         const end = try self.alloc.dupe(u8, byte_range.end);
+        errdefer self.alloc.free(end);
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
+        try self.core.shard_manager.requireUnsealedRange();
         self.core.replaceRangeInMemoryOwned(start, end);
     }
 
@@ -29432,6 +29452,7 @@ pub const DB = struct {
         refs: []index_manager_mod.ManagedIndexRef = &.{},
         paused: usize = 0,
         apply_locked: bool = false,
+        replacing: bool = false,
 
         /// A stale or failed acquisition releases its paused workers.
         fn lockAt(guard: *@This(), target: u64) !bool {
@@ -29462,11 +29483,16 @@ pub const DB = struct {
                 const needed = try db.probeDerivedReplayTargetSequence(db.alloc, db.core.replaySource(), ref, durable);
                 if (durable < needed) return error.IndexRebuilding;
             }
+            // A bootstrap holds generation_replace_mutex across its durable
+            // batch and range installation. Never wait for it under apply.
+            if (!db.generation_replace_mutex.tryLock()) return error.SplitInProgress;
+            guard.replacing = true;
             return true;
         }
 
         fn deinit(guard: *@This()) void {
             const db = guard.catalog.db;
+            if (guard.replacing) db.generation_replace_mutex.unlock();
             if (guard.apply_locked) db.core.unlockApply();
             for (guard.refs[0..guard.paused]) |ref| db.executor.resumeWorker(ref.name);
             for (guard.refs) |ref| db.alloc.free(@constCast(ref.name));
@@ -85799,7 +85825,8 @@ fn finalizeSplitLocked(self: *DB, new_range: types.ByteRange) !void {
     defer transaction_manager.deinit();
     if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
     const split_state = self.core.splitState() orelse return error.SplitInProgress;
-    if (!std.mem.eql(u8, split_state.split_key, new_range.end)) return error.KeyOutOfRange;
+    if (!std.mem.eql(u8, split_state.split_key, new_range.end) or
+        !std.mem.eql(u8, self.core.byteRange().start, new_range.start)) return error.KeyOutOfRange;
     // A committed user write must never make a split publish an incomplete
     // secondary generation. Drain every post-commit ticket and fail closed if
     // any shadow index needs replay repair.
@@ -173729,6 +173756,27 @@ test "statement repair split preserves the complete replay suffix at parent mani
         try std.testing.expectEqualStrings("doc:m", db.getRange().end);
         try std.testing.expectError(error.SplitInProgress, db.clearSplitState());
         try std.testing.expectError(error.SplitInProgress, db.split(.{ .start = "", .end = "" }, "doc:m", "", child.path(), false));
+        // The sealed bounds survive a stale routing update, an unrelated
+        // replicated split and a bootstrap intended for another generation.
+        const unbounded: types.ByteRange = .{ .start = "", .end = "" };
+        try std.testing.expectError(error.SplitInProgress, db.updateRange(unbounded));
+        try std.testing.expectError(error.SplitInProgress, db.updateRange(.{ .start = "doc:b", .end = "doc:m" }));
+        try std.testing.expectError(error.SplitInProgress, db.applyRangeFinalization(.{
+            .kind = .finalize,
+            .transition_id = 5,
+            .attempt_epoch = 1,
+            .destination_group_id = 7,
+            .split_key = "doc:d",
+        }, null, null, null));
+        try std.testing.expectError(error.SplitInProgress, db.replacePrimaryDocumentsAndRange(a, unbounded, &.{}));
+        try std.testing.expectError(error.KeyOutOfRange, db.batch(.{ .writes = &.{.{ .key = "doc:m", .value = "{}" }} }));
+        try std.testing.expectEqualStrings("", db.getRange().start);
+        try std.testing.expectEqualStrings("doc:m", db.getRange().end);
+        const bounds = try db.core.store.get(a, range_state_mod.range_key);
+        defer a.free(bounds);
+        const expected = try range_state_mod.encodeRangeAlloc(a, db.getRange());
+        defer a.free(expected);
+        try std.testing.expectEqualSlices(u8, expected, bounds);
         {
             var right = try DB.open(a, child.path(), opts);
             defer right.close();
