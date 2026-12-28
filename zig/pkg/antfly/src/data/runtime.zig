@@ -12825,7 +12825,18 @@ pub const DataServer = struct {
         if (!owner.hasDurableTimelineRecovery()) return error.ReadUnavailable;
         const group = fence.route.group_id;
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
-        const observed = readStatementParticipantOwner(ptr, alloc, group, table, id, fence, deadline, cancellation, .decision) catch |err|
+        // A close may advance the applied prefix between the quorum read and
+        // the owner sample. Reacquire the observation only. The request, the
+        // receipt and the recovery enqueue each cross their boundary once.
+        const peers = StatementPeers{
+            .server = self,
+            .alloc = alloc,
+            .table = table,
+            .fence = fence,
+            .deadline = deadline,
+            .cancellation = cancellation,
+        };
+        const observed = peers.readOwner(group, id, .decision) catch |err|
             return Trace.failure(group, started, "observation", err);
         if (self.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const decision = observed.participant;
@@ -12972,13 +12983,7 @@ pub const DataServer = struct {
         pub fn coordinator(self: *@This()) !@import("statement_entry.zig").ParticipantProbe {
             try self.beginOperation();
             self.job.mark(.coordinator);
-            var budget = ObservationBudget{ .deadline = self.peers.deadline };
-            const result = while (true) {
-                break readStatementParticipantOwner(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline, self.peers.cancellation, .decision) catch |err| {
-                    try self.job.server.waitForStatementObservation(&budget, err);
-                    continue;
-                };
-            };
+            const result = try self.peers.readOwner(self.job.decision.groups[0], self.job.id, .decision);
             try self.check();
             self.job.mark(.binding);
             _ = try result.recoveryIncarnation(self.job.lineage, self.job.incarnation);
@@ -13069,14 +13074,18 @@ pub const DataServer = struct {
         confirmed: ?ParticipantOwner = null,
         replay_evidence: StatementEvidence = .decision,
 
+        fn readOwner(self: *const @This(), group: u64, id: [16]u8, evidence: StatementEvidence) !ParticipantOwner {
+            var budget = ObservationBudget{ .deadline = self.deadline };
+            return self.readWithBudget(&budget, ParticipantOwner, readStatementParticipantOwner, .{
+                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation, evidence,
+            });
+        }
+
         pub fn readCurrent(self: *@This(), group: u64, id: [16]u8) !@import("statement_entry.zig").ParticipantProbe {
             const timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer timer.end(.terminal_confirmation_ns);
             self.confirmed = null;
-            var budget = ObservationBudget{ .deadline = self.deadline };
-            const current = try self.readWithBudget(&budget, ParticipantOwner, readStatementParticipantOwner, .{
-                self.server, self.alloc, group, self.table, id, self.fence, self.deadline, self.cancellation, self.replay_evidence,
-            });
+            const current = try self.readOwner(group, id, self.replay_evidence);
             self.confirmed = current;
             return current.participant;
         }
@@ -76586,9 +76595,14 @@ fn consumerTests() type {
                 try std.testing.expectEqual(2, reader.calls);
                 try std.testing.expectEqual(77, confirmed.target.root);
                 try std.testing.expectEqual(deadline, budget.deadline);
-                reader = .{ .failure = error.TopologyChanged };
-                try std.testing.expectError(error.TopologyChanged, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));
-                try std.testing.expectEqual(1, reader.calls);
+                try std.testing.expectEqual(@as(u128, 37), try DataServer.committedDecisionInstant(confirmed.participant, 11, 37, &.{11}));
+                try std.testing.expectEqual(@as([16]u8, @splat(2)), try confirmed.recoveryIncarnation(@splat(1), null));
+                try std.testing.expectError(error.InvalidTimelineDecision, DataServer.committedDecisionInstant(confirmed.participant, 11, 38, &.{11}));
+                for ([_]anyerror{ error.TopologyChanged, error.NotLeader, error.TimelineHintActive, error.ResourceBudgetExceeded }) |terminal| {
+                    reader = .{ .failure = terminal };
+                    try std.testing.expectError(terminal, peers.readWithBudget(&budget, DataServer.ParticipantOwner, Reader.owner, .{&reader}));
+                    try std.testing.expectEqual(1, reader.calls);
+                }
                 var stop = std.atomic.Value(bool).init(false);
                 peers.cancellation = .fromAtomic(&stop);
                 reader = .{ .cancel_on_return = &stop };
