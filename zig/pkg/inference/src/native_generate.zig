@@ -8219,7 +8219,7 @@ fn printSpeculativeStats(result: *const generation.GenerationResult) void {
         print("prompt_lookup attempts={d} hits={d} lookup_ns={d} verification_ns={d} fallback={s}\n", .{ stats.lookup_attempts, stats.lookup_hits, stats.lookup_ns, stats.verification_ns, stats.fallback_reason orelse "none" });
     }
     print(
-        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} planned_plain={d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
+        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} planned_plain={d} planned_pipeline={d}/{d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
         .{
             stats.speculation_policy.name(),
             stats.speculation_calibration.name(),
@@ -8233,6 +8233,8 @@ fn printSpeculativeStats(result: *const generation.GenerationResult) void {
             stats.bonus_tokens,
             stats.adaptive_fallbacks,
             stats.planned_plain_tokens,
+            stats.planned_pipeline_hits,
+            stats.planned_pipeline_hits + stats.planned_pipeline_misses,
             stats.mtp_enabled,
             stats.mtp_graph_replay_status,
             stats.acceptancePermille(),
