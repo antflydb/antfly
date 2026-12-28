@@ -3667,6 +3667,30 @@ def test_target_evidence_replays_strict_nearest_ranks_without_tracing():
     }
 
 
+def test_release_does_not_qualify_a_routing_tail_with_only_a_maximum():
+    runner, runs, _ = comparison_coverage_fixture()
+    run = runs[1]
+    metrics = run["metrics"]
+    metrics["size"] = "release"
+    key = "normal/materialized_temporal"
+    for count in (1, 99, 100):
+        metrics["read_samples_ns"][key] = dict(
+            client=[30_000_000] * count, admission=[10_000_000] * count
+        )
+        metrics["latency_by_route"][key]["count"] = count
+        metrics["reader_streams"][0]["issued"] = count + 1
+        metrics["completed"] = count + 2
+        metrics["outcomes"] = {"ok": count + 2}
+        metrics["writer_window"]["materialized"] = count
+        metrics["p99_observations"] = p99_observations(metrics)
+        measured = metrics["p99_observations"]["materialized"]
+        assert measured["p99_ms"] == 30.0
+        assert measured["samples"] == count
+        assert measured["below_target"] is (True if count == 100 else None)
+        assert ("materialized" in runner["covered_metrics"](run)) == (count == 100)
+        assert ("materialized" in runner["unmet_targets"](metrics)) == (count < 100)
+
+
 def test_target_evidence_rejects_unpaired_samples_and_stale_claims():
     runner, runs, _ = comparison_coverage_fixture()
     verify = runner["covered_metrics"]
@@ -5026,6 +5050,7 @@ def test_hourly_comparison(stateful_api):
         completed=outcomes.total(),
         missed=sum(s["missed"] for s in streams) if period else None,
         workload=workload,
+        size=os.environ["ANTFLY_COMPARISON_SIZE"],
         confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
         writer_seconds=(clock[1] - writer_start) / 1e9,
         reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,

@@ -92,12 +92,18 @@ def p99_observations(report):
         )
         rank = (99 * count + 99) // 100
         value = sorted(durations)[rank - 1] if valid else None
+        # When every request but one takes a fallback path, that single
+        # materialized response is still worth reporting. It cannot qualify
+        # a release p99. Require a rank distinct from the sample maximum.
+        resolved = report.get("size") != "release" or rank < count
         return dict(
             target_below_ms=limit_ms,
             samples=count,
             p99_ns=value,
             p99_ms=value / 1_000_000 if valid else None,
-            below_target=value < limit_ms * 1_000_000 if valid and not failed else None,
+            below_target=value < limit_ms * 1_000_000
+            if valid and resolved and not failed
+            else None,
         )
 
     # All successful scans requested by the forced client count toward
@@ -310,7 +316,7 @@ def covered_metrics(run):
         for key, count in expected.items()
         if count
         and replayed[key]["samples"] == count
-        and replayed[key]["p99_ns"] is not None
+        and replayed[key]["below_target"] is not None
         and replayed[key] == observed.get(key)
     }
 

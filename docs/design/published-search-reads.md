@@ -320,7 +320,13 @@ speedup. Include the release line when backport qualification begins.
 
 Use `--size release --reader-period-ms 100` for the paced latency gate.
 Omit the period for the separate saturation run. Both enforce the p99
-targets. Each balanced run is a control and cannot qualify the original
+targets. Report all measured durations. For a release comparison, each
+population must contain enough replies to distinguish the nearest p99
+rank from the maximum rank (at least 100 per repeat). This establishes rank
+resolution. Statistical confidence requires additional evidence. A busy server
+that routes almost every normal request to exact fallback can otherwise
+appear to meet the materialized target with a single fast reply.
+Each balanced run is a control and cannot qualify the original
 skewed workload. The 5 ms maintenance tick is the comparison reference.
 The 100 ms serving default has its own control label. Other cadences
 are diagnostic. During the concurrent release run require both normal
