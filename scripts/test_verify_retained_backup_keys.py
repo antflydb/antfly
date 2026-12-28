@@ -5875,6 +5875,19 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
     assert not retention.current_generations(sources["reader"])
 
 
+def interrupt_staging_after_rename(patch, dest):
+    from recovery import staging as workspace
+
+    sync = workspace.sync_directory
+
+    def stop_after_rename(path):
+        if (dest / "refs").exists():
+            raise OSError("sync interrupted")
+        sync(path)
+
+    patch.setattr(workspace, "sync_directory", stop_after_rename)
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -5902,6 +5915,7 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "resume_wrong_plan",
         "resume_busy",
         "resume_published",
+        "resume_published_approved",
         "recheck_complete",
         "recheck_final_sync",
         "recheck_detached",
@@ -6051,7 +6065,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             if case == "library_rotated":
                 (tmp_path / "crypto").write_bytes(b"replacement")
         assert timeout > 0
-        if case != "resume_published" and not rechecking:
+        if not rechecking:
             assert not (dest / "refs/daily").exists()
         if command[3] == "verify-manifest":
             assert (
@@ -6503,21 +6517,18 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         assert not list(dest.glob(".antfly-stage-*"))
         return
     if case.startswith("resume_"):
-        from recovery import staging as workspace
 
         def stop(*args):
             raise KeyboardInterrupt
 
         with monkeypatch.context() as patch:
-            if case == "resume_published":
-                sync = workspace.sync_directory
-
-                def stop_after_rename(path):
-                    if (dest / "refs").exists():
-                        raise OSError("sync interrupted")
-                    sync(path)
-
-                patch.setattr(workspace, "sync_directory", stop_after_rename)
+            if case.startswith("resume_published"):
+                if case == "resume_published_approved":
+                    assert staging.main([*arguments, "--dry-run"]) == 0
+                    plan = capsys.readouterr().out.encode()
+                    approval = hashlib.sha256(plan).hexdigest()
+                    arguments.extend(["--expect-plan-sha256", approval])
+                interrupt_staging_after_rename(patch, dest)
                 assert staging.main(arguments) == 2
                 assert (dest / "refs/daily").read_bytes() == original
                 capsys.readouterr()
@@ -6530,7 +6541,22 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         blob = next((dest / "blobs/sha256").iterdir())
         inode = blob.stat().st_ino
         data = blob.read_bytes()
-        if case == "resume_partial":
+        if case.startswith("resume_published"):
+            # The donor payloads can disappear after the atomic refs rename.
+            # Do not recopy, cancel, change an approval or trust local bytes.
+            rechecking = True
+            (root / "blobs").rename(tmp_path / "offline")
+            assert staging.main([*arguments[:-1], "--cancel"]) == 2
+            if case == "resume_published_approved":
+                assert staging.main([*arguments, "--max-expanded-bytes", "1024"]) == 2
+            assert not checked and not capsys.readouterr().out
+            blob.write_bytes(b"x" * len(data))
+            assert staging.main(arguments) == 2
+            assert not capsys.readouterr().out and list(dest.glob(".antfly-stage-*"))
+            assert "verify" in checked
+            checked.clear()
+            blob.write_bytes(data)
+        elif case == "resume_partial":
             blob.write_bytes(data[:2])
             (dest / "refs.pending/daily").write_bytes(original[:8])
         elif case == "resume_corrupt":
@@ -6556,6 +6582,9 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             finally:
                 os.close(fd)
     status = staging.main(arguments)
+    if case.startswith("resume_published"):
+        assert checked == ["verify-manifest", "verify", "verify"]
+        case = "resume_published"
     if case in ("resume_partial", "resume_published", "resume_busy"):
         assert blob.stat().st_ino == inode
         assert blob.read_bytes() == data
@@ -7203,7 +7232,21 @@ def test_stage_native_set_publishes_only_complete_selection(
         monkeypatch.setattr(workspace, "open_pinned", track_open)
         args.extend(["--resume", "--max-copy-bytes", "1"])
         case = "shared"
-    status = staging.main(args)
+    if case == "separate_keys":
+        # A visible refs set is still unconfirmed until a fresh process
+        # rechecks both generations under their own historical keyrings.
+        with monkeypatch.context() as patch:
+            interrupt_staging_after_rename(patch, dest)
+            assert staging.main(args) == 2
+            assert not capsys.readouterr().out
+        assert verified == ["daily", "weekly"] and len(scans) == len(reports) + 1
+        verified.clear()
+        scans.clear()
+        rechecking = True
+        (root / "blobs").rename(tmp_path / "offline")
+        status = staging.main([*args, "--resume"])
+    else:
+        status = staging.main(args)
     output = capsys.readouterr()
     if "--resume" in args:
         assert source_reads == [new_path]
@@ -7236,8 +7279,6 @@ def test_stage_native_set_publishes_only_complete_selection(
     if case == "separate_keys":
         # Shared ciphertext must still be authenticated separately under
         # each historical keyring when recovering a lost batch receipt.
-        rechecking = True
-        (root / "blobs").rename(tmp_path / "offline")
         for fault in (None, "second_signature", "changed_first_ref"):
             verified.clear()
             scans.clear()

@@ -74,7 +74,7 @@ def publication(digest, manifest, read_member):
     return raw, seal, revision
 
 
-def preview(args, copies, observed, selection):
+def preview(args, copies, observed, selection, *, published_root=None):
     """Inventory a selection without writing or authenticating any payload."""
     blobs = {}
     generations = []
@@ -82,7 +82,7 @@ def preview(args, copies, observed, selection):
     for ref in args.ref:
         row = copies[ref]
         backup, _, commitment, revision = copy_generation(
-            args, row, None, observed, blobs
+            args, row, None, observed, blobs, published_root
         )
         if backup in backup_ids:
             raise ValueError("duplicate repository backup ID")
@@ -217,19 +217,25 @@ def stage(args):
         raise ValueError("missing native recovery configuration")
     for path in authorities:
         observed.extend(pin_file(path))
-    if args.dry_run or args.expect_plan_sha256 is not None:
-        if args.dry_run and (
-            not path_absent(destination) or args.max_copy_bytes is not None
-        ):
+    if args.dry_run:
+        if not path_absent(destination) or args.max_copy_bytes is not None:
             raise ValueError("plan a new, unbudgeted destination")
-        proposed = preview(args, copies, observed, selection)
-        if args.dry_run:
-            return proposed
+        return preview(args, copies, observed, selection)
+
+    def check_plan(published_root=None):
+        if args.expect_plan_sha256 is None:
+            return
+        proposed = preview(
+            args, copies, observed, selection, published_root=published_root
+        )
         if (
             hashlib.sha256(receipt_bytes(proposed)).hexdigest()
             != args.expect_plan_sha256
         ):
             raise ValueError("native recovery plan changed")
+
+    if not args.resume:
+        check_plan()
     workspace = NativeStage(
         destination,
         plan,
@@ -238,6 +244,11 @@ def stage(args):
         verify_published=args.verify_published,
     )
     with workspace.locked():
+        if args.resume:
+            # Only the locked workspace can establish that refs already
+            # moved. Compare the same approved plan using the installed
+            # blob lengths in that case. Donor metadata remains mandatory.
+            check_plan(destination if workspace.published else None)
         copied = {}
         prepared = []
         for ref in refs:
@@ -290,7 +301,7 @@ def stage(args):
         return report
 
 
-def copy_generation(args, copy, workspace, observed, copied):
+def copy_generation(args, copy, workspace, observed, copied, published_root=None):
     root = args.inventory.parent / copy["path"]
     digest = copy["sha256"]
     detached = args.published_receipt_sha256 is not None
@@ -343,13 +354,13 @@ def copy_generation(args, copy, workspace, observed, copied):
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
         copied[relative] = size
-        if workspace is not None and workspace.verify_published:
-            # Check the exact published roster without reopening the donor
-            # blobs. verify_generation authenticates the destination bytes.
+        if workspace is not None and workspace.published:
+            # Both a post-rename retry and a final receipt recheck must
+            # authenticate the installed blobs in place, without recopying.
             with workspace.output(relative, size):
                 pass
             continue
-        pins = pin_file(root / relative)
+        pins = pin_file((published_root or root) / relative)
         observed.extend(pins)
         if pins[0][1][2] != size:
             raise ValueError("invalid object length")
