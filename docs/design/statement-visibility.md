@@ -363,6 +363,29 @@ the required effect. A missing route permits a first installation only
 after checking the native owner for an existing timeline and transaction
 debt. Storage errors must propagate.
 
+### Ordered history and source controls
+
+An installed shard orders history consumers, source plans, scope changes,
+retirement and producer closure at the same physical prefix as rows.
+The control keeps its typed inner protocol. Its statement envelope binds
+the exact bytes to the route, table, root and admitted catalog revision.
+The admission point checks the live owner. Followers validate the
+replicated identity and descriptor without consulting a newer catalog.
+A legacy transaction resolver can change rows and cannot enter this path.
+
+Raft installs a one-proposal permit after revalidating the current
+leader, applied prefix and mount. QuePaxa checks the pinned generation,
+membership, prefix and deadline before starting a proposal. A control
+receipt names a chosen slot. A lost acknowledgment cannot supply that
+receipt merely because a worker was dispatched. After selection, resolve
+the existing slot before reporting the typed outcome.
+
+The ordered worker writes the control result, physical receipt and
+timeline predecessor in one storage transaction, even for a durable
+rejection. The assignment clock, document visibility and unresolved
+transactions stay unchanged. This permits asynchronous snapshot work
+without letting a second group wait on the first group's storage.
+
 ### Ordered participant entries
 
 BEGIN and PREPARE use the same fenced log position and owner as a row
@@ -1921,7 +1944,14 @@ a decision is already durable. Check leadership before and after this
 read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
-The stored drain and installation commands retain decoder format 5.
+The current main protocol uses decoder format 6 for drain, installation,
+successor and the persistent route record. A restored voter rechecks the
+format before applying any command. Raft profile 17 and mounted profile
+19 require the typed owner controls described below. Mounted barriers
+130 through 132 supersede the experimental 127 through 129 range. Those
+old barriers are invalid in the new protocol. This is a pre-release
+cutover for distributed tables. It leaves existing Lite roots unchanged.
+
 Peer profile 8 introduced atomic narrowing and bound the daughter
 checkpoint position. Profile 9 also restores the raw source range on
 rollback. Check every applying replica again before any transition.

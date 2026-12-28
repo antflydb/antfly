@@ -49,8 +49,10 @@ passed 72 distributed cases. [Runs 2126 and 2127](published-search-reads-evidenc
 confirmed the Lite text minimum and dense reopen fixes. The
 [2127c rerun](published-search-reads-evidence.md#main-run-2127c)
 passed the cancellation checks, 688 component tests and 50 QuePaxa
-metadata tests. **Release is blocked** pending full qualification on
-one revision, including new callback and admission regressions.
+metadata tests. [Runs 2127f through 2127i](published-search-reads-evidence.md#main-runs-2127f-through-2127i)
+include the callback checks and a native restart test for ordered controls.
+**Release is blocked** pending end-to-end control replay and full
+qualification on one revision.
 The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
 verified 6,438 reads and 1,200 indexed replacements on the full skewed
 workload. It missed 258 scheduled slots and overlapped other builds.
@@ -63,8 +65,10 @@ The following checks must pass together on one candidate.
   tests and no missing executables.
 - [ ] Repeat the fresh-owner Raft and QuePaxa checks from 2122 on the
   release candidate. Require recovery after lost replies, root enrollment,
-  successor splits and leadership changes. Verify unrelated groups still
-  progress when one apply is blocked.
+  successor splits and leadership changes. Replay a three-range changefeed
+  across a cold restart on both protocols. Verify another group can commit
+  and serve a read while ordered row, transaction, control or projection
+  apply is blocked.
 - [ ] Confirm #2164, the ranked and hybrid suites, retained pages, joins,
   permission changes, reclamation, replacement and cold reopen. Require
   the exact histogram and no unpublished reads at each injected barrier.

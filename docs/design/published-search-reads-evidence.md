@@ -9,6 +9,47 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main runs 2127f through 2127i
+
+All three builds include upstream main at `febf5f8972`. The Debug builds
+use the flags from run 2122. These are separate checkpoints. Combining
+their test counts would overstate coverage on any one revision.
+
+* At `90f3b10e05`, the kernel and error ABI targets passed 281 cases,
+  ranked cohort 139, data runtime 55, the component group 554 and
+  maintenance 223. The server and grepaf built. The client run passed
+  all 13 federation checks. The companion Go suite also passed the
+  delivery revocation check. The release-only tests failed to compile an
+  assertion that read the scheduler notification flag as a boolean.
+  The flag is atomic. Read it with acquire ordering in the test.
+* At `c8762822c9`, `statement-admission-test` passed 224 cases without
+  skips or leaks. A real LSM owner applied a history policy, rejected
+  a conflicting replay and a foreign lineage, and recorded the outcome
+  of an invalid namespace. After restart the owner replayed the
+  rejection and accepted the next document write. Neither control
+  consumed a document timestamp.
+* The initial focused HTTP build selected every listener integration
+  test at compilation and lacked the dependencies for that partition.
+  At `e375a34127`, compile-time selection matches runtime selection.
+  The two retained executor tests and the execution-budget target
+  passed together.
+* The 2127f diagnostic workload reported `capacity_unavailable` and
+  some other fixtures refused to start below their 20 GiB disk floor.
+  After reclaiming private test artifacts, the indexed 8,192-row
+  diagnostic and all six decision-floor variants passed. A medium
+  run refused admission again. These runs establish no optimized
+  timing result.
+
+The changefeed failure was a separate local reproduction. On a fresh
+three-range table at `43478ee731`, seed insertion returned 201 but
+enrollment returned 500 three times. The installed group rejected an
+unstamped proposal with `MembershipChangeFenced`. The storage test above
+does not exercise the replicated envelope. Use the ladder's
+`owner-controls`, `owner-controls-raft`, `owner-controls-quepaxa` and
+`isolation-control` cases to verify enrollment, a cold page replay,
+acknowledgment, removal and unrelated group progress. Require the same
+active group roster before and after the restart.
+
 ### Main run 2127c
 
 At `43478ee731`, using the Debug flags from 2122, the policy suite passed
