@@ -456,6 +456,7 @@ for required in \
     "retained read client search cohort attributes only the work of each retried shard" \
     "retained read client search cohort advances past a blocked owner and unwinds holes" \
     "retained read client search cohort recognizes partial advances of a tied frontier" \
+    "retained read client search cohort keeps a fixed cut as unequal upper bounds cross it" \
     "retained read client search cohort preserves idle close wakes across control rounds" \
     "retained read client search cohort preserves idle close slices across lookup timeouts" \
     "retained read client search cohort checks idle close leadership and active ownership" \

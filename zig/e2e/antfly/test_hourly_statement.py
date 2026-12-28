@@ -2500,6 +2500,8 @@ def execution_timings(result):
             "alignment_repins",
             "alignment_rounds",
             "alignment_unchanged",
+            "alignment_yields",
+            "alignment_yield_owners",
             "alignment_parks",
             "alignment_wakes",
             "capture_parks",

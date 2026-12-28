@@ -162,6 +162,8 @@ pub const CaptureQueue = struct {
         alignment_repins: usize = 0,
         alignment_rounds: usize = 0,
         alignment_unchanged: usize = 0,
+        alignment_yields: usize = 0,
+        alignment_yield_owners: usize = 0,
         alignment_parks: usize = 0,
         alignment_wakes: usize = 0,
         capture_parks: usize = 0,
@@ -1762,6 +1764,7 @@ const Alignment = struct {
     upper: u128 = std.math.maxInt(u128),
     max_upper: u128 = 0,
     limiting: usize = 0,
+    blocked: usize = 0,
     slot: usize = 0,
     group: u64 = 0,
     lag: u64 = 0,
@@ -1796,6 +1799,15 @@ const Alignment = struct {
             result.upper = upper;
             result.lag = lag;
         }
+        // since is only final after inspecting every owner. Count the
+        // same set that alignWindows would revisit, including owners at
+        // the exclusive upper boundary. This is a scheduling hint only.
+        if (result.empty != 0 or result.replay != 0 or result.upper <= result.lower) {
+            for (readers) |entry| {
+                if (!entry.proof.coversReaders() or std.mem.readInt(u128, &entry.proof.visibility_window.?.upper, .big) <= result.lower)
+                    result.blocked += 1;
+            }
+        }
         return result;
     }
 
@@ -1820,11 +1832,12 @@ const Alignment = struct {
         if (now.empty != 0) return false;
         if (now.replay != best.replay) return now.replay < best.replay;
         if (now.replay != 0) return now.lag < best.lag;
-        // Idle shards often share one upper bound. As they close in
-        // waves, the minimum only moves on the last wave. Compare with
-        // the best cohort so rotating owners cannot reset pacing.
+        // A slow owner can keep the minimum fixed while other ranges
+        // close in waves. Reward a smaller outstanding set, then fewer
+        // ties at the minimum. Rotation cannot reset the best count.
         if (now.lower > best.lower) return false;
         if (now.upper != best.upper) return now.upper > best.upper;
+        if (now.blocked != best.blocked) return now.blocked < best.blocked;
         return now.limiting < best.limiting;
     }
 };
@@ -1841,7 +1854,11 @@ const AlignmentPace = struct {
     fn yieldCohort(self: *const AlignmentPace, round: Alignment, turn: ?*CaptureQueue.Turn) bool {
         const grace = if (turn) |t| t.alignment_grace_ns else max_grace;
         if (self.idle_ns < grace or round.improved(self.best orelse return false)) return false;
-        if (turn) |t| t.alignment_grace_ns = @min(grace * 2, max_grace);
+        if (turn) |t| {
+            t.alignment_grace_ns = @min(grace * 2, max_grace);
+            t.alignment_yields +|= 1;
+            t.alignment_yield_owners +|= round.blocked;
+        }
         return true;
     }
 
@@ -2533,6 +2550,53 @@ test "retained read client search cohort recognizes partial advances of a tied f
     const higher_floor = Alignment.inspect(&owners, @backingInt(T.tick(9)));
     owners[1].proof.visibility_window = early;
     try std.testing.expect(!higher_floor.improved(Alignment.inspect(&owners, 0)));
+}
+
+test "retained read client search cohort keeps a fixed cut as unequal upper bounds cross it" {
+    const T = visibility_clock.Time;
+    const W = visibility_clock.Window;
+    const hot = W.init(@splat(1), @splat(2), .{ .since = T.tick(100), .upper = T.tick(110) }, 20, 20);
+    var owners: [16]struct { proof: Proof } = undefined;
+    for (&owners, 0..) |*owner, index| {
+        // Discover the lower bound last. The minimum is unique and stays
+        // fixed even as all but one of the lagging ranges become usable.
+        owner.proof = .{
+            .table_id = 7,
+            .group_id = index + 1,
+            .topology_epoch = 8,
+            .read_revision = 1,
+            .target_revision = 1,
+            .identity_generation = 1,
+            .visibility_window = if (index == 15) hot else W.init(@splat(1), @splat(2), .{
+                .since = T.tick(2),
+                .upper = T.tick(@intCast(20 + index)),
+            }, 2, 2),
+        };
+    }
+    var pace: AlignmentPace = .{};
+    var turn: CaptureQueue.Turn = .{};
+    for (1..16) |wave| {
+        const round = Alignment.inspect(&owners, 0);
+        try std.testing.expectEqual(1, round.group);
+        try std.testing.expectEqual(@backingInt(T.tick(20)), round.upper);
+        try std.testing.expectEqual(16 - wave, round.blocked);
+        try std.testing.expect(!pace.yieldCohort(round, &turn));
+        try std.testing.expectEqual(std.time.ns_per_ms, pace.next(round));
+        if (wave < 15) owners[wave].proof.visibility_window = hot;
+    }
+    const stalled = Alignment.inspect(&owners, 0);
+    // A changing target does not imply alignment at the original cut.
+    owners[0].proof.visibility_window = hot;
+    const joined = Alignment.inspect(&owners, 0);
+    try std.testing.expectEqual(0, joined.blocked);
+    try std.testing.expect(joined.upper > joined.lower);
+    try std.testing.expect(!Alignment.inspect(&owners, @backingInt(T.tick(101))).improved(stalled));
+
+    // A permanently stuck owner still forces release under the same budget.
+    for (0..6) |_| _ = pace.next(stalled);
+    try std.testing.expect(pace.yieldCohort(stalled, &turn));
+    try std.testing.expectEqual(1, turn.alignment_yields);
+    try std.testing.expectEqual(1, turn.alignment_yield_owners);
 }
 
 test "retained read client search cohort preserves hot ranges across slower idle closes" {
