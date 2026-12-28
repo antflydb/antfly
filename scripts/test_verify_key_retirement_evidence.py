@@ -3794,9 +3794,8 @@ def describe_managed_table(table, generation):
         )
 
 
-def test_managed_directory_reconciles_reused_retained_field_envelope(
-    inventories, tmp_path
-):
+@pytest.fixture
+def managed_directory_receipt(inventories, tmp_path):
     from recovery import managed
 
     plan, reports, write, now = inventories
@@ -3805,8 +3804,8 @@ def test_managed_directory_reconciles_reused_retained_field_envelope(
     files = directory / "embedded/tables"
     files.mkdir(parents=True)
     version = "11" * 16
-    (files / f"1-{version}.aflite").touch()
-    (files / "1.aflite").touch()
+    (files / f"2-{version}.aflite").touch()
+    (files / "2.aflite").touch()
     active = deepcopy(reports["s3"]["copies"][0]["managed_tables"][0])
     describe_managed_table(active, 1)
     prior = deepcopy(active)
@@ -3827,7 +3826,7 @@ def test_managed_directory_reconciles_reused_retained_field_envelope(
         generation=managed._generation(directory).digest.hex(),
         ordinary_tables=[],
         tables=dict(
-            documents=dict(active=active, retired=[prior], table_id=1, version=version)
+            documents=dict(active=active, retired=[prior], table_id=2, version=version)
         ),
     )
 
@@ -3839,11 +3838,101 @@ def test_managed_directory_reconciles_reused_retained_field_envelope(
                 directory="live",
                 receipt="managed.json",
                 sha256=hashlib.sha256(raw).hexdigest(),
-                tables=dict(documents=active["policy_id"]),
+                tables={
+                    name: row["active"]["policy_id"]
+                    for name, row in receipt["tables"].items()
+                },
             )
         ]
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
+    return files, receipt, reconcile
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["reserved_id", "exhausted_id", "duplicate_id", "active_zero", "retired_zero"],
+)
+def test_managed_directory_requires_native_generation_names(
+    managed_directory_receipt, fault
+):
+    from recovery import managed
+
+    files, receipt, reconcile = managed_directory_receipt
+    table = receipt["tables"]["documents"]
+    predecessor = table["retired"][0]
+    predecessor["file_wrapping_key_id"] = "retained"
+    predecessor["key_dependencies"]["file"]["key_reference"] = "retained"
+    assert reconcile()["status"] == evidence.CLEAR
+    active = files / f"2-{table['version']}.aflite"
+    prior = files / "2.aflite"
+    if fault == "duplicate_id":
+        # Distinct filenames still represent two active owners of the same ID.
+        other = dict(table["active"], table="orders", policy_id="12" * 16)
+        describe_managed_table(other, 2)
+        receipt["tables"]["orders"] = dict(
+            active=other, table_id=2, version="22" * 16, retired=[]
+        )
+        (files / f"2-{'22' * 16}.aflite").touch()
+    elif fault == "active_zero":
+        table["version"] = "00" * 16
+        active.rename(files / f"2-{table['version']}.aflite")
+    elif fault == "retired_zero":
+        table["retired"][0]["version"] = "00" * 16
+        prior.rename(files / f"2-{'00' * 16}.aflite")
+    else:
+        number = table["table_id"] = 1 if fault == "reserved_id" else 2**64 - 1
+        active.rename(files / f"{number}-{table['version']}.aflite")
+        prior.rename(files / f"{number}.aflite")
+    # Even a fresh tree digest and a matching filename census cannot make
+    # an impossible catalog into proof that every retained owner was scanned.
+    receipt["generation"] = managed._generation(files.parent.parent).digest.hex()
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    assert "dependency_manifest" not in result
+
+
+def test_managed_directory_requires_cancelled_file_identity(managed_directory_receipt):
+    _, receipt, reconcile = managed_directory_receipt
+    cancelled = dict(
+        role="cancelled",
+        version="33" * 16,
+        presence="missing",
+        file_id="44" * 16,
+        envelope_sha256=None,
+        reclaim_plan_sha256=None,
+        file_wrapping_key_id="previous",
+        field_wrapping_key_id="previous",
+    )
+    receipt["tables"]["documents"]["retired"].append(cancelled)
+    assert reconcile()["status"] == evidence.DEPENDENCY
+    cancelled["file_id"] = "00" * 16
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+
+
+def test_unpublished_managed_generation_blocks_replay(managed_directory_receipt):
+    files, _, reconcile = managed_directory_receipt
+    assert reconcile()["status"] == evidence.DEPENDENCY
+    stage = files / (".antfly-protected-" + "45" * 16)
+    stage.mkdir()
+    (stage / "table.aflite").write_bytes(b"pending")
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == ["local"]
+    local = next(scope for scope in result["scopes"] if scope["id"] == "local")
+    assert local["reason"] == "managed_generation_staging_incomplete"
+    assert "dependency_manifest" not in result
+
+
+def test_managed_directory_reconciles_reused_retained_field_envelope(
+    managed_directory_receipt,
+):
+    _, receipt, reconcile = managed_directory_receipt
+    prior = receipt["tables"]["documents"]["retired"][0]
+    pair = prior["key_dependencies"]
     # Retiring the old file wrapper is blocked even though the field
     # envelope was preserved unchanged across the cutover.
     assert reconcile()["status"] == evidence.DEPENDENCY
@@ -12072,6 +12161,47 @@ def test_retained_lite_and_cloud_recovery_agree_on_identical_bytes(
     result = verify()
     assert result["status"] == evidence.UNVERIFIED
     assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+    assert "dependency_manifest" not in result
+
+
+def test_cloud_lite_scan_cannot_cover_distinct_archives(pinned_s3_versions, tmp_path):
+    plan, reports, receipts, verify = pinned_s3_versions
+    archive = deepcopy(receipts[0]["archive"])
+    archive["sha256"] = "e1" * 32
+    archive["stream_id"] = archive["key_dependency"]["member"] = "e2" * 16
+    lite = deepcopy(receipts[0]["lite_restore"])
+    entry, audit, source = live_gcs_generation(
+        plan, reports, tmp_path, size=archive["size_bytes"]
+    )
+    pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite)
+    result = verify()
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"gcs", "s3"}
+    assert "dependency_manifest" not in result
+
+    # A fresh download and recovery of the other stream can use the same canary.
+    destination = lite["file_protection"]
+    destination["sha256"] = "e3" * 32
+    destination["file_id"] = destination["key_dependency"]["member"] = "e4" * 16
+    pin_gcs_recovery(tmp_path, entry, audit, source, archive, lite)
+    assert verify()["status"] == evidence.CLEAR
+
+
+def test_local_lite_scan_cannot_cover_distinct_gcs_archive(backup_plan, tmp_path):
+    plan, reports, _, report, _, publish, now = backup_plan
+    entry = next(scope for scope in plan["scopes"] if scope["audit"] == evidence.GCS)
+    audit = reports["gcs"]
+    source = audit["copies"][0]
+    source["size_bytes"] = 512
+    _, receipt = pin_gcs_lite_recovery(tmp_path, entry, audit, source)
+    lite = receipt["lite_restore"]["file_protection"]
+    for row in report["copies"]:
+        row["lite_scan"]["documents"] = lite["documents"]
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    report["copies"][0]["lite_scan"] = deepcopy(lite)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in result
 
 

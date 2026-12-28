@@ -471,6 +471,9 @@ def lite_scan_bindings(lite, archive_digest=None):
         # Repeated restores may use fresh destination keys and check
         # different canaries. The full scan must count the same rows.
         yield ("restored_documents", archive_digest), lite["documents"]
+        # One closed destination cannot attest restores of different
+        # archives. Identical mirrors may share the same observation.
+        yield ("lite_restore_source", lite["sha256"]), archive_digest
     yield from (
         # Reconcile identical Lite bytes with other drills and local
         # inventories. The drill deletes its temporary destination,

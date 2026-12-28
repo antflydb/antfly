@@ -529,8 +529,8 @@ def archive_plan(provider, tmp_path, capsys):
                 "lite_restore": {
                     "file_key_required": True,
                     "file_protection": {
-                        "sha256": "cd" * 32,
-                        "file_id": "12" * 16,
+                        "sha256": f"{0xCD + index:02x}" * 32,
+                        "file_id": f"{0x12 + index:02x}" * 16,
                         "cipher": "aes256-gcm",
                         "wrapping_key_id": "scratch",
                         "envelope_cipher": "aes256-gcm",
@@ -820,13 +820,27 @@ def test_gcs_copies_of_identical_ciphertext_must_agree(archive_plan, change):
     ],
 )
 def test_gcs_identical_lite_destinations_must_agree(archive_plan, change):
-    _, _, reports, publish, now = archive_plan
+    plan, _, reports, publish, now = archive_plan
+    pins = plan["scopes"][0]["archive_recoveries"]
+    pins[1]["archive_sha256"] = pins[0]["archive_sha256"]
+    reports[1]["archive"] = deepcopy(reports[0]["archive"])
+    reports[1]["lite_restore"] = deepcopy(reports[0]["lite_restore"])
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.DEPENDENCY
     reports[1]["lite_restore"]["file_protection"].update(change)
     result = evidence.reconcile(publish(), lambda: now)
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["gcs"]
     assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
     assert any(k["dependencies"] for k in result["fleet"]["keys"])
+
+
+def test_gcs_distinct_generations_cannot_share_one_restored_file(archive_plan):
+    _, _, reports, publish, now = archive_plan
+    assert reports[0]["archive"]["sha256"] != reports[1]["archive"]["sha256"]
+    reports[1]["lite_restore"] = deepcopy(reports[0]["lite_restore"])
+    result = evidence.reconcile(publish(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "conflicting fleet" in result["scopes"][0]["reason"]
 
 
 def test_gcs_identical_archives_restore_same_count_under_fresh_keys(archive_plan):

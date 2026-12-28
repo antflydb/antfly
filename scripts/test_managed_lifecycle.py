@@ -80,9 +80,9 @@ def rewrap_table():
             recovery="cold_reopen_and_read",
         )
     table.key_dependencies.return_value = active
-    table.policy.return_value = dict(policy=dict(table_id=1))
+    table.policy.return_value = dict(policy=dict(table_id=2))
     table.file_inventory.return_value = dict(
-        table_id=1,
+        table_id=2,
         file_generations=[dict(role="active", presence="file", version=None)],
     )
     return table
@@ -420,7 +420,7 @@ def test_file_rewrap_cancellation_after_interruption(tmp_path, rewrap_table):
         step()
     pin = Mock()
     assert step(cancel=True, pin_active=pin)["phase"] == "cancelled"
-    assert pin.call_args_list == [mock_call(1, None)] * 2
+    assert pin.call_args_list == [mock_call(2, None)] * 2
     assert step()["phase"] == "cancelled"
     assert table.rewrap_key.call_count == 2
     assert files[1]["presence"] == "file"
@@ -508,7 +508,7 @@ def test_rewrap_resume_checks_signed_predecessor_before_finishing_fence(
     table.rewrap_key.side_effect = finish
     pin = Mock()
     assert step(pin_active=pin)["phase"] == "complete"
-    assert pin.call_args_list == [mock_call(1, "ee" * 16)] * 2
+    assert pin.call_args_list == [mock_call(2, "ee" * 16)] * 2
     assert step()["phase"] == "complete"
     assert table.rewrap_key.call_count == 2
     complete = path.read_bytes()
@@ -3617,16 +3617,16 @@ def test_cold_active_pin_rejects_in_place_changes(tmp_path, boundary):
 
     tables = tmp_path / "embedded/tables"
     tables.mkdir(parents=True)
-    active = tables / "1.aflite"
+    active = tables / "2.aflite"
     active.write_bytes(b"verified")
     pin = managed.StorePin(tmp_path, None)
-    pin.pin_cold_active(1, None)
-    pin.pin_cold_active(1, None)
+    pin.pin_cold_active(2, None)
+    pin.pin_cold_active(2, None)
     pin.confirm_active_close()
     active.write_bytes(b"changed after native authentication")
     with pytest.raises(ValueError, match="managed active generation changed"):
         if boundary == "repin":
-            pin.pin_cold_active(1, None)
+            pin.pin_cold_active(2, None)
         else:
             pin.confirm_active_close()
 
@@ -6367,9 +6367,9 @@ def test_fleet_rewrap_lost_cancel_reply_pins_candidate(
     (tmp_path / "rotate").write_text(json.dumps(plan))
     tables = tmp_path / "left/embedded/tables"
     tables.mkdir()
-    (tables / "1.aflite").write_bytes(b"active")
+    (tables / "2.aflite").write_bytes(b"active")
     version = "ee" * 16
-    candidate = tables / f"1-{version}.aflite"
+    candidate = tables / f"2-{version}.aflite"
     files = table.file_inventory.return_value["file_generations"]
     policy = table.policy.return_value
     db = Mock()
@@ -6489,12 +6489,12 @@ def test_fleet_rewrap_pins_predecessor_through_cold_reopen(
         table = db.protected_table.return_value = deepcopy(rewrap_table)
         tables = directory / "embedded/tables"
         tables.mkdir()
-        source = tables / ("1.aflite" if version is None else f"1-{version}.aflite")
+        source = tables / ("2.aflite" if version is None else f"2-{version}.aflite")
         source.write_bytes(b"source")
 
         def publish(*args, **kwargs):
             publish_rewrap(table)
-            (tables / f"1-{'ee' * 16}.aflite").write_bytes(b"successor")
+            (tables / f"2-{'ee' * 16}.aflite").write_bytes(b"successor")
             return True
 
         table.rewrap_key.side_effect = publish

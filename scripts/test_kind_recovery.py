@@ -157,6 +157,16 @@ def test_lite_rejects_out_of_scope_retained_evidence(section, field, value):
         qualify_report(report, None)
 
 
+@pytest.mark.parametrize("source", ["archive", "original_archive"])
+def test_kind_lite_scan_cannot_be_an_archive(source):
+    row = lite_report()
+    digest = row[source]["sha256"]
+    row["file_protection"]["sha256"] = digest
+    row["lite_restore"]["file_protection"]["sha256"] = digest
+    with pytest.raises(ValueError, match="inconsistent kind Lite"):
+        qualify_report(row, None)
+
+
 def test_kind_lite_rewrap_does_not_prove_rekey():
     row = lite_report()
     original = row["original_archive"]

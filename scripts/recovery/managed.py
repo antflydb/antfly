@@ -114,14 +114,21 @@ def _generation(directory, visit_file=None):
     )
 
 
+def _valid_generation_id(value):
+    return (
+        isinstance(value, str)
+        and ID.fullmatch(value) is not None
+        and value != "00" * 16
+    )
+
+
 def _filename(table_id, version):
+    # Named tables start at 2 and must precede the catalog's u64 next_id.
+    # Only null denotes the unsuffixed file, even in retired history.
     if (
         type(table_id) is not int
-        or table_id <= 0
-        or (
-            version is not None
-            and (not isinstance(version, str) or not ID.fullmatch(version))
-        )
+        or not 2 <= table_id < 2**64 - 1
+        or (version is not None and not _valid_generation_id(version))
     ):
         raise ValueError("invalid managed generation")
     return str(table_id) + ("-" + version if version else "") + ".aflite"
@@ -519,7 +526,16 @@ def _components(directory, receipt):
     )
     files = set()
     tracked = set()
+    table_ids = set()
     for name, row in tables.items():
+        # The catalog assigns one ID per current name. Its own historical
+        # versions retain that ID, including unsuffixed predecessors.
+        table_id = row["table_id"]
+        if type(table_id) is not int:
+            raise ValueError("invalid managed generation")
+        if table_id in table_ids:
+            raise ValueError("duplicate managed table ID")
+        table_ids.add(table_id)
         _check_reclaims(name, row)
         active = row["active"]
         if any(active[k] != "aes256-gcm" for k in MANAGED_CIPHERS):
@@ -527,7 +543,7 @@ def _components(directory, receipt):
         for item in [active, *row["retired"]]:
             live = item is active
             version = row["version"] if live else item["version"]
-            file = _filename(row["table_id"], version)
+            file = _filename(table_id, version)
             if file in tracked:
                 raise ValueError("duplicate managed file")
             tracked.add(file)
@@ -541,9 +557,10 @@ def _components(directory, receipt):
                         "absent predecessor cannot report authenticated envelopes"
                     )
                 cancelled = item["role"] == "cancelled"
-                if item["role"] not in ("retired", "cancelled") or not ID.fullmatch(
-                    item["file_id"]
-                ):
+                if item["role"] not in (
+                    "retired",
+                    "cancelled",
+                ) or not _valid_generation_id(item["file_id"]):
                     raise ValueError("invalid retired identity")
                 if cancelled:
                     if version is None or item["envelope_sha256"] is not None:

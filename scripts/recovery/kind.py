@@ -471,6 +471,7 @@ def _verify_lite(report):
         or original["payload_format"] != archive["payload_format"]
         or binary_digest(archive["sha256"]) != report["archive_sha256"]
         or not valid_lite_recovery(file)
+        or file["sha256"] in (original["sha256"], archive["sha256"])
         or not valid_lite_restore(
             restore, lite_probe_digest("record", report["document_sha256"])
         )
