@@ -268,7 +268,7 @@ pub const Target = struct {
     /// Document CREATE and restore share the same visibility boundary.
     /// System catalog relation IDs exist for both document and SQL tables.
     pub fn documentTimeline(self: *const Target, schema: *const @import("antfly_local_sources").schema_mod.ParsedTableSchema) !bool {
-        if (self.table.sql_persistence != null or schema.storage_mode != .document or schema.sql_triggers != null) return false;
+        if (!tables.usesDocumentTimeline(self.table, schema)) return false;
         if (!self.table.eligibleForFreshTimeline()) return error.InvalidRestoreMigrationState;
         return true;
     }
@@ -755,10 +755,11 @@ pub const Plan = struct {
             // A relational rewrite can also replace a document dependency.
             // Its preserved schema determines the new table's policy.
             if (target.population != null or target.frozen_population != null or
-                target.native_reset != null or target.empty_generation or target.materialized_view != null) continue;
-            var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, target.table.schema_json);
-            defer schema.deinit(alloc);
-            const required = try target.documentTimeline(&schema);
+                target.native_reset != null or target.schema_only_snapshot != null or target.materialized_view != null) continue;
+            const required = tables.freshDocumentTimeline(alloc, target.table) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidRestoreStaging,
+            };
             if (target.table.statement_timeline != null or required != target.table.requires_statement_timeline)
                 return error.InvalidRestoreStaging;
         }

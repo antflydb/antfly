@@ -111,6 +111,25 @@ pub const PlacementClass = enum {
 
 pub const TableRecord = @import("antfly_local_sources").metadata_local_catalog.TableRecord;
 
+/// Physical eligibility (no migration in progress) is distinct from the
+/// visibility protocol. Classify before checking eligibility so an invalid
+/// document destination cannot silently opt out of the distributed fence.
+const TimelineSchema = @import("antfly_local_sources").schema_mod.ParsedTableSchema;
+
+pub fn usesDocumentTimeline(table: TableRecord, schema: ?*const TimelineSchema) bool {
+    if (table.storage.engine != .local or table.sql_persistence != null or table.sql_materialized_view_id != null) return false;
+    const parsed = schema orelse return true; // implicit document schema
+    return parsed.storage_mode == .document and parsed.sql_triggers == null;
+}
+
+pub fn freshDocumentTimeline(alloc: std.mem.Allocator, table: TableRecord) !bool {
+    var schema: ?TimelineSchema = if (table.schema_json.len == 0) null else try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, table.schema_json);
+    defer if (schema) |*parsed| parsed.deinit(alloc);
+    if (!usesDocumentTimeline(table, if (schema) |*parsed| parsed else null)) return false;
+    if (!table.eligibleForFreshTimeline()) return error.InvalidTableTopologyMutation;
+    return true;
+}
+
 /// Process-local authority captured before selecting a scan. Standalone HA
 /// fences the deployment epoch, while replicated catalogs fence the group.
 pub const PrivacyAuthority = union(enum) {

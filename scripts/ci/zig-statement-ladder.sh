@@ -54,6 +54,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
         "distributed txn rewrite admission closes current and historical dependencies before any pin"
+        "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort"
         "httpx inference gateway native delivery never drops a projection after rejection"
         "metadata http client preserves unrecognized server outcomes for forwarded table mutations"
         "graph expand remote rejects downgrade in one RPC"
@@ -302,6 +303,7 @@ for required in \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
     "table topology mutation rejects obsolete unfenced create and explicit-list drop" \
+    "metadata raft apply store statement frontier classifies document and relational destinations before publication" \
     "metadata raft apply store rejects unmarked document CREATE before topology or catalog publication" \
     "metadata raft apply store statement frontier rejects new split before initial timeline preparation" \
     "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \

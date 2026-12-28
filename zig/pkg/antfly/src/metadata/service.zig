@@ -24724,7 +24724,7 @@ test "table workflow can drive real metadata service topology and split setup" {
 
     const create_summary = try workflow.createTable(&svc, .{
         .table_id = 88,
-        .requires_statement_timeline = true,
+        .schema_json = raft_service.test_transition_table_contract.schema_json,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,

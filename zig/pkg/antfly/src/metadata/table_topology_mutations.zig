@@ -174,7 +174,7 @@ pub fn createWithReceipt(
     normalized_req.indexes_json = expanded_indexes_json;
 
     var table = tables_api.deriveTableRecord(table_name, normalized_req);
-    table.requires_statement_timeline = table.eligibleForFreshTimeline();
+    table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(alloc, table);
     table.schema_reader_requirements = try @import("antfly_local_sources").schema_mod.creationReaderRequirementsForDefinitions(
         alloc,
         table.schema_json,
@@ -260,7 +260,7 @@ pub fn restore(
     if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
         std.log.info("statement destination direct eligible={} read_schema={} backup={} location={}", .{ table.eligibleForFreshTimeline(), table.read_schema_json.len, table.restore_backup_id.len, table.restore_location.len });
     table.statement_timeline = null;
-    table.requires_statement_timeline = table.eligibleForFreshTimeline();
+    table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(alloc, table);
     try table.storage.requireServerPrimaryAvailable();
     if (table.table_id == 0 or table.name.len == 0 or
         ranges.len == 0 or ranges.len > topology_protocol.max_initial_ranges or

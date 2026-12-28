@@ -52,6 +52,13 @@ pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAlloca
         if (captured.dependents.len == 0) return error.CatalogGenerationChanged;
         var topology = (try server.source.linearizableSnapshot(root.context)) orelse return error.MetadataCapabilityUnavailable;
         defer server.source.freeAdminSnapshot(&topology);
+        // SQL stores the raw identity. Restore and rewrite receipts use its
+        // canonical hex encoding, bound to the captured topology.
+        const incarnation = std.fmt.bytesToHex(request.incarnation, .lower);
+        try root.context.checkMetadataIncarnation(incarnation);
+        if (topology.status.metadata_incarnation) |observed| {
+            if (!std.mem.eql(u8, &observed, &incarnation)) return error.MetadataIncarnationMismatch;
+        } else if (!server.cfg.deployment_mode.isStandalone()) return error.MetadataIncarnationMismatch;
         const roots = try a.alloc(admission.SelectionRoot, captured.dependents.len);
         for (captured.dependents, roots) |table, *entry| entry.* = .{ .name = table.name };
         const cohort = try admission.selectMany(a, topology.tables, roots);
@@ -99,11 +106,11 @@ pub fn execute(root: *execution.Adapter, allocators: local.sql_catalog.DdlAlloca
         const id = try stages.idForAttempt(job_id, 1);
         var observer: admission.SourceObserver = .{ .server = server, .context = root.context };
         defer observer.deinit();
-        var plan = try admission.buildReplacements(a, id, cohort, topology.ranges, replacements.items, &observer, null, request.incarnation, server.cfg.deployment_mode);
+        var plan = try admission.buildReplacements(a, id, cohort, topology.ranges, replacements.items, &observer, null, incarnation, server.cfg.deployment_mode);
         plan.type_retirement = .{ .request = request, .before = before };
         try admission.bindSequenceHandoffs(server, a, root.context, &plan);
-        observation.retirement = .{ .group = (try server.source.status()).metadata_group_id, .id = id, .intent_digest = plan.cohort_digest, .incarnation = request.incarnation, .identity = .{ .id = before.identity.id, .generation = before.identity.generation } };
-        const start: jobs.StartRequest = .{ .scope = .cluster, .source_kind = .schema_rewrite, .routine_actor = if (try @import("../triggers/restore.zig").needsActorForPlan(a, plan)) try @import("../triggers/restore.zig").actorForAdmission(server, root.identity.*) else null, .backup_id = &std.fmt.bytesToHex(plan.cohort_digest, .lower), .location = try std.fmt.allocPrint(a, "metadata://schema-rewrite/{s}", .{std.fmt.bytesToHex(id, .lower)}), .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = namespace, .idempotency_key = &key, .destination_authorization_principal = principal, .rewrite_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) };
+        observation.retirement = .{ .group = topology.status.metadata_group_id, .id = id, .intent_digest = plan.cohort_digest, .incarnation = request.incarnation, .identity = .{ .id = before.identity.id, .generation = before.identity.generation } };
+        const start: jobs.StartRequest = .{ .scope = .cluster, .source_kind = .schema_rewrite, .expected_incarnation = plan.expected_incarnation, .routine_actor = if (try @import("../triggers/restore.zig").needsActorForPlan(a, plan)) try @import("../triggers/restore.zig").actorForAdmission(server, root.identity.*) else null, .backup_id = &std.fmt.bytesToHex(plan.cohort_digest, .lower), .location = try std.fmt.allocPrint(a, "metadata://schema-rewrite/{s}", .{std.fmt.bytesToHex(id, .lower)}), .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = namespace, .idempotency_key = &key, .destination_authorization_principal = principal, .rewrite_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) };
         receipt = try recovery.newReceipt(allocators.result, a, observation, cut.revision);
         owns_receipt = true;
         try root.context.ensureActive();

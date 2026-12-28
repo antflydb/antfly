@@ -44276,7 +44276,7 @@ pub const ApplyStore = struct {
         if (command.topology) |topology| {
             if (topology == .create and command.mutation.sql_owner == null and
                 command.mutation.sql_temporary_owner == null and command.mutation.native_service == null and
-                try self.missingCreateTimeline(topology.create.table)) return .{ .rejected = .CatalogGenerationChanged };
+                try self.invalidCreateTimeline(topology.create.table)) return .{ .rejected = .CatalogGenerationChanged };
         }
         validateSqlDropNameMutation(reader, command) catch |err| switch (err) {
             error.TableTransitionActive, error.SqlDatabaseInUse => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
@@ -55797,7 +55797,7 @@ pub const ApplyStore = struct {
                 };
             },
             .apply_table_topology => |mutation| {
-                if (mutation == .create and try self.missingCreateTimeline(mutation.create.table)) return;
+                if (mutation == .create and try self.invalidCreateTimeline(mutation.create.table)) return;
                 try self.applyTableTopologyMutationTxn(txn, group_id, mutation);
             },
             .upsert_schema_progress_batch => |records| {
@@ -56928,7 +56928,7 @@ pub const ApplyStore = struct {
             // Raw upserts and extension lifecycles share this admission.
             // Reconciliation of an existing descriptor keeps its identity.
             if (record.relational_retirement_json.len != 0 or record.lake_index_catalog_json.len != 0 or
-                try self.missingCreateTimeline(record) or
+                try self.invalidCreateTimeline(record) or
                 !try self.sourceDefinitionAllowedTxn(txn, group_id, record, true)) return .rejected;
         }
         if ((try self.loadTableTransitionFenceTxn(txn, group_id, record.table_id)).active()) return .rejected;
@@ -58172,6 +58172,11 @@ pub const ApplyStore = struct {
             } else expected.read_schema_json = "";
             expected.table_id = target.table.table_id;
             expected.min_ranges = @intCast(target.ranges.len);
+            // A rewrite creates a fresh owner even for unchanged dependencies.
+            // Reconstruct the expected marker without trusting the proposal.
+            expected.statement_timeline = null;
+            expected.requires_statement_timeline = self.active_resolver_apply_position.index != 0 and
+                try metadata_table_manager.freshDocumentTimeline(a, expected);
             {
                 // Rebinding a borrowed default never changes its counter.
                 var destination_attributes = try @import("../column_identity_definition.zig").initial(a, expected);
@@ -59783,16 +59788,13 @@ pub const ApplyStore = struct {
     /// Both consensus engines set the log position during projection. Lite
     /// uses the same writer without one. Decoder admission and the command
     /// digest depend on the marker, so replay cannot supply a missing one.
-    fn missingCreateTimeline(self: *ApplyStore, table: metadata.TableRecord) !bool {
-        if (self.active_resolver_apply_position.index == 0 or table.requires_statement_timeline or
-            table.storage.engine == .object or table.sql_persistence != null or table.sql_materialized_view_id != null) return false;
-        if (table.schema_json.len == 0) return true;
-        var schema = @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(self.alloc, table.schema_json) catch |err| switch (err) {
+    fn invalidCreateTimeline(self: *ApplyStore, table: metadata.TableRecord) !bool {
+        if (self.active_resolver_apply_position.index == 0) return false;
+        const required = metadata_table_manager.freshDocumentTimeline(self.alloc, table) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return true,
         };
-        defer schema.deinit(self.alloc);
-        return schema.storage_mode == .document and schema.sql_triggers == null;
+        return required != table.requires_statement_timeline;
     }
 
     fn applyTableTopologyMutationTxn(
@@ -95434,6 +95436,24 @@ fn applySystemCatalogTestCommand(store: *ApplyStore, index: u64, command: System
     const entries = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = encoded }});
     defer alloc.free(entries);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 21, .commit_index = index, .entries_bytes = entries });
+}
+
+test "metadata raft apply store statement frontier classifies document and relational destinations before publication" {
+    const a = std.testing.allocator;
+    var table: metadata.TableRecord = .{ .table_id = 3, .name = "docs" };
+    try std.testing.expect(try metadata_table_manager.freshDocumentTimeline(a, table));
+    table.schema_json = "{}";
+    try std.testing.expect(try metadata_table_manager.freshDocumentTimeline(a, table));
+    table.read_schema_json = "{}";
+    try std.testing.expectError(error.InvalidTableTopologyMutation, metadata_table_manager.freshDocumentTimeline(a, table));
+    table.read_schema_json = "";
+    table.sql_materialized_view_id = 9;
+    try std.testing.expect(!try metadata_table_manager.freshDocumentTimeline(a, table));
+    table.sql_materialized_view_id = null;
+    table.schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    try std.testing.expect(!try metadata_table_manager.freshDocumentTimeline(a, table));
 }
 
 test "metadata raft apply store rejects unmarked document CREATE before topology or catalog publication" {

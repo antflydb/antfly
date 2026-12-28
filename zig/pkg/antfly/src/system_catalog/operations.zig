@@ -1126,7 +1126,7 @@ fn mutateOrPrepare(svc: anytype, alloc: std.mem.Allocator, context: operation.Re
         try managed_embedder.validateEmbeddingProducerOwnershipJson(a, req.indexes_json.?);
         var table = tables_api.deriveTableRecord(storage_name, req);
         table.requires_statement_timeline = request.mutation.sql_owner == null and request.mutation.sql_temporary_owner == null and
-            request.mutation.native_service == null and table.eligibleForFreshTimeline();
+            request.mutation.native_service == null and try table_manager.freshDocumentTimeline(a, table);
         if (creation_readers) |requirements| table.schema_reader_requirements = requirements;
         if (!try store.resolverProjectionValid(a, svc.metadata_group_id, table)) return error.ResolverCurationConflict;
         if (try fk_publication.schemaHasForeignKeys(a, table.schema_json)) return error.ForeignKeyGenerationPublicationRequired;

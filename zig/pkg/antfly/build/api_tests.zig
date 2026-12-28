@@ -2157,7 +2157,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         b.top_level_steps.get(name).?.step.dependOn(&b.top_level_steps.get("aggregation-plan-test").?.step);
     const rewrite_admission_contract_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
-        .filters = &.{ "distributed txn rewrite admission", "relational integrity restore staging rewrite intent" },
+        .filters = &.{ "distributed txn rewrite admission", "relational integrity restore staging rewrite intent", "SQL TRUNCATE derives fresh document timelines" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-rewrite-admission-contract-test", "Verify scoped rewrite admission and durable intent binding")
