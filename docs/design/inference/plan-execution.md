@@ -1708,6 +1708,70 @@ both backends take the same request:
   matches Metal), because the generic path's F32 row GEMV and F16 tiles do
   not reproduce the schedule's q8_1 numerics.
 
+### The shared MoE block, 2026-12-28
+
+Every model's experts are to run through one ComputeBackend pair:
+`moeSelectRoutesTensor` (route selection on the device: softmax or biased
+sigmoid, top-k up to 8, logit scale, route bias and scale, per-expert
+scale) and `moeRoutedExperts` (every weight format behind one request:
+packed Q4_0/Q4_K/Q6_K, BF16 with separate or stacked gate/up, NVFP4/MXFP8
+with interleaved or separate gate/up; decode as routed GEMVs, prompts as
+expert-grouped tiles; gated GELU/SiLU; the weighted combine). Inkling 2,
+DiffusionGemma and A4B's device path already call it; the per-model
+compositions are deleted as each backend serves the pair at parity.
+
+What landed:
+
+- **BF16-valued router logits.** `MoeSelectRoutesTensorRequest.bf16_logits`
+  scores each logit at its BF16 value (round to nearest even) before the
+  logit scale, as a BF16 runtime's router publishes it. `lib/tile`
+  `route_select` renders `antfly_route_select_softmax_bf16_logits` for
+  CUDA and Metal from the family body, replacing DiffusionGemma's
+  standalone copy. The A4B tuned selectors decline the field.
+- **A 128-column NVFP4 expert tile (CUDA, GB10).** Inkling 2's pipelined
+  prompt experts (gate/up with the compact8 SwiGLU, down with band16) read
+  each expert's weights and each route's activation once per 64 output
+  columns. The wide tile gives each warp two 16-column tiles over the same
+  64-route groups, so one staged activation fragment feeds two m16n8k64
+  products, and halves the blocks that reread every expert and route.
+  Each output keeps the same products in the same K order: bit-identical
+  to the 64-column tiles (test "CUDA routed block scaled projection wide
+  expert tile matches the 64-column tile", and a standalone harness over
+  random banks with a skewed router). Kernel time, median of 30, random
+  banks, 128 experts, top-8 (measured, shared GB10, quiet GPU):
+
+  | Projection | Rows (routes) | 64 columns | 128 columns | 128 columns, 128-route groups |
+  |---|---|---|---|---|
+  | gate/up | 2,304 (18,432) | 2.656 ms | **2.244 ms** | 2.504 ms |
+  | down | 2,304 (18,432) | 1.652 ms | **1.481 ms** | 1.594 ms |
+  | gate/up | 1,152 (9,216) | 1.958 ms | **1.856 ms** | 2.003 ms |
+  | down | 1,152 (9,216) | 1.203 ms | **1.169 ms** | 1.214 ms |
+
+  128-route groups lose to 64: an expert averaging 144 routes pads to 256
+  slots instead of 192. Only the pipelined path (at least 8,192 routes)
+  takes the wide tile; below it the 32- and 8-route groups are unchanged.
+  The 64-column entries stay in the image as the frozen originals the
+  test compares against.
+- **The native backend serves the pair**, scoring routes with
+  `route_select`'s reference and projecting through `mulMatId`.
+- **Qwen4 runs as the pair** for the GGUF and NVFP4 checkpoints:
+  `moeHostRouted`, `moeHostRoutedChunk`, `moePerExpert`, the packed
+  `mulMatId`/`moeScatterAdd` composition and the
+  `ANTFLY_QWEN4_OPS_PER_EXPERT`/`ANTFLY_QWEN4_OPS_HOST_ROUTES` switches are
+  deleted. The NVFP4 separate gate/up op now takes a whole chunk.
+
+Still not done:
+
+- gpt.zig's host-routed fallback (about 900 lines: `moe_runtime`,
+  `runMoeWithLocalBatches`, the grouped `moeLinearNoBias`/`moeScatterAdd`
+  composition) stays until the graph (tracing) backend records the pair
+  as ops and each backend is measured at parity. Recording needs a node
+  for each half; the expert scale (applied in Metal's reduction, folded
+  by CUDA) and the four-input node limit decide its shape.
+- `inkling2_moe_metal.zig` serves only the dedicated Metal decoder; the ops
+  forward already calls the pair on Metal, so it goes with that decoder.
+- Inkling 2's MXFP8 layers (20 to 23) keep their 48-column compact8 tile.
+
 ## Prefill kernels
 
 On CUDA, the automatic prefill profile chose a prefill kernel only for
