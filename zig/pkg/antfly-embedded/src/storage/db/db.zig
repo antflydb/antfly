@@ -63660,6 +63660,7 @@ pub const DB = struct {
             // identity must be projected before comparing and selecting a page.
             .project_key = if (chunk_backed_for_filter and member_mode_for_filter) publicArtifactSearchKeyCallback else null,
             .native_artifact_ids = chunk_backed_for_filter and member_mode_for_filter,
+            .count_present_members = if (execution_req.count_only and chunk_backed_for_filter and member_mode_for_filter and ttlDurationNs(self) == 0) countPresentTextMembers else null,
             .filter_candidate_presence = true,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,
@@ -72475,6 +72476,37 @@ test "ordered artifact inventory named extraction member pagination seeks the se
     for (visible, 0..) |kept, i| try std.testing.expectEqual((i % hits.len) % 2 == 0, kept);
     try std.testing.expectEqual(0, reads);
 
+    // Count windows release their keys independently. Keep one producer
+    // selection across the boundary, even with duplicate and stale postings.
+    {
+        var segment = segment_mod.SegmentWriter.init(a);
+        defer segment.deinit();
+        try segment.addStoredDoc(first, "{}");
+        for (1..presence_batch_limit) |_| try segment.addStoredDoc(stale, "{}");
+        try segment.addStoredDoc(second, "{}");
+        try segment.addStoredDoc("missing", "{}");
+        const bytes = try segment.build();
+        defer a.free(bytes);
+        var writer = try index_mod.IndexWriter.init(a);
+        defer writer.deinit();
+        try writer.addSegment(bytes);
+        var docs = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
+        defer docs.deinit();
+        try docs.addRange(0, presence_batch_limit + 2);
+        const Selections = struct {
+            threadlocal var count: usize = 0;
+            fn observe(phase: PresenceProbeTestPhase) void {
+                if (phase == .select_units) count += 1;
+            }
+        };
+        Selections.count = 0;
+        test_presence_probe_hook = Selections.observe;
+        defer test_presence_probe_hook = null;
+        try std.testing.expectEqual(2, try countPresentTextMembers(&db, a, writer.snapshot(), &docs, .{}));
+        try std.testing.expectEqual(1, Selections.count);
+        try std.testing.expectEqual(0, reads);
+    }
+
     // The unit directory and both physical windows belong to one read.
     // Delete the repeated source between windows to expose a new snapshot.
     const Between = struct {
@@ -73478,8 +73510,139 @@ fn loadDocumentTimestampsManyWithIdentityShape(self: *DB, alloc: Allocator, keys
     return timestamps;
 }
 
-const PresenceProbeTestPhase = enum { read, finished };
+const PresenceProbeTestPhase = enum { read, finished, select_units };
 threadlocal var test_presence_probe_hook: ?*const fn (PresenceProbeTestPhase) void = null;
+
+const presence_batch_limit = 256;
+const PresenceControl = @import("../../search/query.zig").ExecutionControl;
+
+// A legacy producer can have a complete physical inventory. Reopening it
+// per count window would repeatedly parse the same list of unit names.
+// Retain only the current producer and its selection key across windows.
+const PresenceRead = struct {
+    txn: docstore_mod.DocStore.Txn,
+    units: @import("artifact_extraction_generation.zig").PublishedUnits = .{},
+    unit_key: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        self.units.deinit();
+        self.unit_key.deinit(alloc);
+        self.txn.abort();
+    }
+
+    fn selectUnits(self: *@This(), alloc: Allocator, key: []const u8, retain: bool) !void {
+        if (self.units.matches(key)) return;
+        if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.select_units);
+        if (!retain) return self.units.select(alloc, &self.txn, key, true);
+        // PublishedUnits borrows the prefix. Streaming count keys belong to
+        // scratch that is reset before the next batch.
+        self.units.deinit();
+        self.unit_key.clearRetainingCapacity();
+        try self.unit_key.appendSlice(alloc, key);
+        try self.units.select(alloc, &self.txn, self.unit_key.items, true);
+    }
+};
+
+const PresenceBatch = struct {
+    pending: []ProbeKey,
+    ordinary: usize = 0,
+    units: usize = 0,
+    pin: bool = false,
+
+    const ProbeKey = struct {
+        key: []const u8,
+        hit_index: usize,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return std.mem.order(u8, lhs.key, rhs.key) == .lt;
+        }
+    };
+
+    fn append(self: *@This(), key: []const u8, index: usize) void {
+        const item = ProbeKey{ .key = key, .hit_index = index };
+        if (!self.pin and internal_keys.isChunkArtifactRecordKey(key)) self.pin = true;
+        if (key.len != 0 and key[key.len - 1] == 0 and internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+            self.pin = true;
+            self.units += 1;
+            self.pending[self.pending.len - self.units] = item;
+            return;
+        }
+        self.pending[self.ordinary] = item;
+        self.ordinary += 1;
+    }
+
+    // A live probe can guarantee one atomic batch. Multiple windows,
+    // generation heads and unit directories all require a pinned snapshot.
+    fn probe(self: @This(), db: *DB, scratch: Allocator, transient: Allocator, control: PresenceControl, pinned: ?*PresenceRead, keep: []bool) !void {
+        try control.check();
+        const pending = self.pending;
+        const ordinary = self.ordinary;
+        const pin = self.pin or pinned != null or keep.len > presence_batch_limit;
+        std.mem.sort(ProbeKey, pending[0..ordinary], {}, ProbeKey.lessThan);
+        try control.check();
+        var local: PresenceRead = undefined;
+        const read = pinned orelse blk: {
+            local = .{ .txn = if (pin) try db.core.store.beginReadTxn() else try db.core.store.beginAtomicBatchRead() };
+            break :blk &local;
+        };
+        defer if (pinned == null) local.deinit(transient);
+        const txn = &read.txn;
+        if (self.units != 0) {
+            const unit_hits = pending[pending.len - self.units ..];
+            std.mem.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
+            try control.check();
+            // Mixed batches must see the same cut for the parent and units.
+            var cursor = try txn.openPhysicalKeyCursorAdapter();
+            defer cursor.close();
+            for (unit_hits, 0..) |item, i| {
+                if (i % presence_batch_limit == 0) try control.check();
+                try read.selectUnits(transient, item.key, pinned != null);
+                keep[item.hit_index] = try read.units.present(item.key, &cursor);
+            }
+            try control.check();
+            if (ordinary == 0) return;
+        }
+        // One sorted inventory, with at most one window of borrowed blocks,
+        // generation lookups and key/value slots. Plain point batches retain
+        // the fast path without cloning the mutable memtable.
+        const batch_size = @min(presence_batch_limit, ordinary);
+        const keys = try scratch.alloc([]const u8, batch_size);
+        const values = try scratch.alloc(?[]const u8, batch_size);
+        var scope: ?@import("../backend_erased.zig").ReadScope = if (pin) try txn.openPhysicalReadScope(transient) else null;
+        defer if (scope) |*window| window.close();
+        var start: usize = 0;
+        while (start < ordinary) {
+            try control.check();
+            const end = start + @min(batch_size, ordinary - start);
+            const items = pending[start..end];
+            const batch_keys = keys[0..items.len];
+            const batch_values = values[0..items.len];
+            for (items, batch_keys) |item, *key| key.* = item.key;
+            if (scope) |*window| {
+                try window.getManySorted(batch_keys, batch_values);
+            } else try txn.getManySortedPhysical(batch_keys, batch_values);
+            if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.read);
+            try control.check();
+            if (scope) |*window| {
+                var members = @import("artifact_chunk_generation.zig").MemberReader.init(transient);
+                defer members.deinit();
+                for (items, batch_values) |item, value| {
+                    keep[item.hit_index] = (try members.override(window, item.key, value)) != null;
+                }
+                if (end < ordinary) window.reset() catch |err| {
+                    if (err != error.ReadScopeResetUnsupported) return err;
+                    const next = try txn.openPhysicalReadScope(transient);
+                    window.close();
+                    window.* = next;
+                };
+            } else {
+                for (items, batch_values) |item, value| keep[item.hit_index] = value != null;
+            }
+            start = end;
+            if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
+        }
+    }
+};
 
 fn filterPresentSearchHitsMany(
     self: *DB,
@@ -73488,8 +73651,7 @@ fn filterPresentSearchHitsMany(
     embedding_presence_name: ?[]const u8,
     stop: ?*const std.atomic.Value(bool),
 ) ![]bool {
-    const control: @import("../../search/query.zig").ExecutionControl = .{ .worker_stop = stop };
-    const batch_limit = 256;
+    const control: PresenceControl = .{ .worker_stop = stop };
     try control.check();
     const keep = try alloc.alloc(bool, hits.len);
     errdefer alloc.free(keep);
@@ -73499,24 +73661,11 @@ fn filterPresentSearchHitsMany(
     var arena = std.heap.ArenaAllocator.init(transient);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const ProbeKey = struct {
-        key: []const u8,
-        hit_index: usize,
-
-        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
-            return std.mem.order(u8, lhs.key, rhs.key) == .lt;
-        }
-    };
-    // A live probe can guarantee one atomic batch, but multiple calls can
-    // see different commits. Chunks also need a generation head lookup.
-    var pin = hits.len > batch_limit;
-    var ordinary: usize = 0;
-    var unit_start = hits.len;
-    const pending = try scratch.alloc(ProbeKey, hits.len);
+    var batch: PresenceBatch = .{ .pending = try scratch.alloc(PresenceBatch.ProbeKey, hits.len), .pin = hits.len > presence_batch_limit };
     // Probe each member's own row. Ancestor hydration may belong to another
     // range; an absent local source/unit is not proof this member is missing.
     for (hits, 0..) |hit, i| {
-        if (i % batch_limit == 0) try control.check();
+        if (i % presence_batch_limit == 0) try control.check();
         // Named vector members resolve their public hit id to the source
         // document/chunk, which may be shared by several embeddings. The
         // artifact reference retains the member's authoritative stored key.
@@ -73526,81 +73675,60 @@ fn filterPresentSearchHitsMany(
             try artifact_ids.internalKeyForArtifactRefAlloc(scratch, artifact_ref)
         else
             try encodeStoreLookupKeyAlloc(self, scratch, hit.id);
-        if (!pin and internal_keys.isChunkArtifactRecordKey(key)) pin = true;
-        // Partition into the same allocation. Units use a pinned
-        // directory. All other hits retain the bulk physical probe.
-        if (key.len != 0 and key[key.len - 1] == 0 and internal_keys.isDocumentUnitArtifactRecordKey(key)) {
-            pin = true;
-            unit_start -= 1;
-            pending[unit_start] = .{ .key = key, .hit_index = i };
-        } else {
-            pending[ordinary] = .{ .key = key, .hit_index = i };
-            ordinary += 1;
-        }
+        batch.append(key, i);
     }
-    try control.check();
-    std.debug.assert(unit_start == ordinary);
-    std.mem.sort(ProbeKey, pending[0..ordinary], {}, ProbeKey.lessThan);
-    try control.check();
-    var txn = if (pin) try self.core.store.beginReadTxn() else try self.core.store.beginAtomicBatchRead();
-    defer txn.abort();
-    if (unit_start < pending.len) {
-        const unit_hits = pending[unit_start..];
-        std.mem.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
-        try control.check();
-        // Mixed batches must see the same cut for the parent and units.
-        var cursor = try txn.openPhysicalKeyCursorAdapter();
-        defer cursor.close();
-        var units: @import("artifact_extraction_generation.zig").PublishedUnits = .{};
-        defer units.deinit();
-        for (unit_hits, 0..) |item, i| {
-            if (i % batch_limit == 0) try control.check();
-            if (!units.matches(item.key)) try units.select(transient, &txn, item.key, true);
-            keep[item.hit_index] = try units.present(item.key, &cursor);
-        }
-        try control.check();
-        if (ordinary == 0) return keep;
-    }
-    // One sorted inventory, with at most one window of borrowed blocks,
-    // generation lookups and key/value slots. Plain point batches retain
-    // the fast path without cloning the mutable memtable.
-    const batch_size = @min(batch_limit, ordinary);
-    const keys = try scratch.alloc([]const u8, batch_size);
-    const values = try scratch.alloc(?[]const u8, batch_size);
-    var scope: ?@import("../backend_erased.zig").ReadScope = if (pin) try txn.openPhysicalReadScope(transient) else null;
-    defer if (scope) |*window| window.close();
-    var start: usize = 0;
-    while (start < ordinary) {
-        try control.check();
-        const end = start + @min(batch_size, ordinary - start);
-        const items = pending[start..end];
-        const batch_keys = keys[0..items.len];
-        const batch_values = values[0..items.len];
-        for (items, batch_keys) |item, *key| key.* = item.key;
-        if (scope) |*window| {
-            try window.getManySorted(batch_keys, batch_values);
-        } else try txn.getManySortedPhysical(batch_keys, batch_values);
-        if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.read);
-        try control.check();
-        if (scope) |*window| {
-            var members = @import("artifact_chunk_generation.zig").MemberReader.init(transient);
-            defer members.deinit();
-            for (items, batch_values) |item, value| {
-                keep[item.hit_index] = (try members.override(window, item.key, value)) != null;
-            }
-            if (end < ordinary) window.reset() catch |err| {
-                if (err != error.ReadScopeResetUnsupported) return err;
-                const next = try txn.openPhysicalReadScope(transient);
-                window.close();
-                window.* = next;
-            };
-        } else {
-            for (items, batch_values) |item, value| keep[item.hit_index] = value != null;
-        }
-        start = end;
-        if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
-    }
+    try batch.probe(self, scratch, transient, control, null, keep);
     return keep;
+}
+
+// Native count queries need distinct physical members from the same view,
+// but no public IDs, payloads, ordinals, scores or result objects. Keep
+// variable-sized identities only through one sorted presence window.
+fn countPresentTextMembers(
+    ctx: ?*anyopaque,
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    docs: *const @import("../../encoding/roaring.zig").RoaringBitmap,
+    control: PresenceControl,
+) !u32 {
+    const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    const identity = @import("query/member_identity.zig");
+    try control.check();
+    const matches = docs.cardinality();
+    if (matches == 0) return 0;
+    var seen = try identity.NativeSet.init(alloc, snapshot, matches);
+    defer seen.deinit(alloc);
+    var pinned: ?PresenceRead = if (matches > presence_batch_limit) .{ .txn = try self.core.store.beginReadTxn() } else null;
+    defer if (pinned) |*active| active.deinit(alloc);
+    var window = segment_mod.SegmentReadScratch.init(alloc, 128 * 1024);
+    defer window.deinit();
+    var items: [presence_batch_limit]PresenceBatch.ProbeKey = undefined;
+    var keep: [presence_batch_limit]bool = undefined;
+    var it = docs.iterator();
+    var total: u32 = 0;
+    var remaining = matches;
+    while (remaining != 0) {
+        try control.check();
+        window.reset();
+        const scratch = window.allocator();
+        const n = @min(remaining, presence_batch_limit);
+        remaining -= n;
+        var batch: PresenceBatch = .{ .pending = items[0..n], .pin = pinned != null };
+        var used: usize = 0;
+        for (0..n) |_| {
+            const doc = it.next().?;
+            const key = try identity.NativeKey.read(scratch, snapshot, doc);
+            if (!try seen.insert(doc, key)) continue;
+            const physical = if (key.member) key.bytes else try encodeStoreLookupKeyAlloc(self, scratch, key.bytes);
+            batch.append(physical, used);
+            used += 1;
+        }
+        if (used == 0) continue;
+        try batch.probe(self, scratch, alloc, control, if (pinned) |*active| active else null, keep[0..used]);
+        total += @intCast(std.mem.count(bool, keep[0..used], &.{true}));
+    }
+    try control.check();
+    return total;
 }
 
 fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.SearchHit, stop: ?*const std.atomic.Value(bool)) ![]bool {
@@ -117765,6 +117893,21 @@ test "db query drops full text hits whose stored document row was deleted direct
     try std.testing.expectEqualStrings("doc:b", all_result.hits[0].id);
 }
 
+const DeleteAfterPresenceWindow = struct {
+    threadlocal var owner: *DB = undefined;
+    threadlocal var key: []const u8 = undefined;
+    threadlocal var windows: usize = 0;
+    threadlocal var failure: ?anyerror = null;
+
+    fn observe(phase: PresenceProbeTestPhase) void {
+        if (phase != .finished) return;
+        windows += 1;
+        if (windows == 1) owner.core.store.delete(key) catch |err| {
+            failure = err;
+        };
+    }
+};
+
 test "db text totals require presence probes to release each window without changing snapshots" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("db");
@@ -117774,26 +117917,12 @@ test "db text totals require presence probes to release each window without chan
     var db = try DB.open(a, std.mem.span(path), .{ .start_index_workers = false });
     defer db.close();
 
-    const Between = struct {
-        threadlocal var owner: *DB = undefined;
-        threadlocal var key: []const u8 = undefined;
-        threadlocal var windows: usize = 0;
-        threadlocal var failure: ?anyerror = null;
-
-        fn observe(phase: PresenceProbeTestPhase) void {
-            if (phase != .finished) return;
-            windows += 1;
-            if (windows == 1) owner.core.store.delete(key) catch |err| {
-                failure = err;
-            };
-        }
-    };
     // The first candidate sorts into the last batch. Deleting its row
     // after the first batch must not change the answer for this query.
     const last = try internal_keys.documentKeyAlloc(a, "z");
     defer a.free(last);
-    Between.owner = &db;
-    Between.key = last;
+    DeleteAfterPresenceWindow.owner = &db;
+    DeleteAfterPresenceWindow.key = last;
     const hits = try a.alloc(types.SearchHit, 769);
     defer a.free(hits);
     hits[0] = .{ .id = @constCast("z") };
@@ -117803,20 +117932,105 @@ test "db text totals require presence probes to release each window without chan
     var stop: std.atomic.Value(bool) = .init(false);
     for ([_]?*const std.atomic.Value(bool){ null, &stop }) |signal| {
         try db.core.store.put(last, "{}");
-        Between.windows = 0;
-        Between.failure = null;
-        test_presence_probe_hook = Between.observe;
+        DeleteAfterPresenceWindow.windows = 0;
+        DeleteAfterPresenceWindow.failure = null;
+        test_presence_probe_hook = DeleteAfterPresenceWindow.observe;
         defer test_presence_probe_hook = null;
         const kept = try filterPresentSearchHitsMany(&db, a, hits, null, signal);
         defer a.free(kept);
-        if (Between.failure) |err| return err;
-        try std.testing.expectEqual(4, Between.windows);
+        if (DeleteAfterPresenceWindow.failure) |err| return err;
+        try std.testing.expectEqual(4, DeleteAfterPresenceWindow.windows);
         try std.testing.expect(kept[0]);
         try std.testing.expect(std.mem.allEqual(bool, kept[1..], false));
         const current = try filterPresentSearchHitsMany(&db, a, hits[0..1], null, signal);
         defer a.free(current);
         try std.testing.expect(!current[0]);
     }
+}
+
+test "db text totals require presence for distinct native members in bounded memory" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("count-members");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const index = db.core.textIndex("text").?;
+    const count = 4096;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const writes = try scratch.alloc(docstore_mod.KVPair, count + 1);
+    var segment = segment_mod.SegmentWriter.init(scratch);
+    defer segment.deinit();
+    for (writes[0..count], 0..) |*row, i| {
+        const id = try internal_keys.chunkArtifactKeyAlloc(scratch, "source", "parts", @intCast(i));
+        try segment.addStoredDoc(id, "{}");
+        row.* = .{ .key = id, .value = "{}" };
+    }
+    try index.indexSegment(try segment.build());
+    // A historical segment still has live duplicates. The colliding literal
+    // is a separate primary, and a posting with no physical row is absent.
+    var tail = segment_mod.SegmentWriter.init(scratch);
+    defer tail.deinit();
+    for (writes[0..32]) |row| try tail.addStoredDoc(row.key, "{}");
+    const literal = try artifact_ids.resolvePublicArtifactIdentityAlloc(scratch, writes[0].key);
+    writes[count] = .{ .key = try internal_keys.documentKeyAlloc(scratch, literal.id), .value = "{}" };
+    try tail.addStoredDoc(literal.id, "{}");
+    try tail.addStoredDoc(writes[count].key, "{}");
+    try tail.addStoredDoc("missing", "{}");
+    try index.indexSegment(try tail.build());
+    try db.core.store.putBatch(writes, &.{});
+    DeleteAfterPresenceWindow.windows = 0;
+    DeleteAfterPresenceWindow.failure = null;
+    DeleteAfterPresenceWindow.owner = &db;
+    DeleteAfterPresenceWindow.key = writes[count - 1].key;
+    test_presence_probe_hook = DeleteAfterPresenceWindow.observe;
+    defer test_presence_probe_hook = null;
+    for ([_]u32{ count + 1, count }) |expected| {
+        var budget = @import("../lite/test_allocator.zig").BudgetAllocator{ .backing = a };
+        var result = try db.searchTextQuery(budget.allocator(), .{
+            .index_name = "text",
+            .return_mode = .member,
+            .count_only = true,
+            .limit = 0,
+        }, .{ .match_all = {} });
+        defer result.deinit();
+        if (DeleteAfterPresenceWindow.failure) |err| return err;
+        try std.testing.expectEqual(0, result.hits.len);
+        try std.testing.expectEqual(expected, result.total_hits);
+        try std.testing.expectEqual(types.TotalHitsRelation.exact, result.total_hits_relation);
+        try std.testing.expect(DeleteAfterPresenceWindow.windows > 1);
+        // The budget rules out a SearchHit array or even one heap
+        // allocation per member. Both allow headroom for backend scratch.
+        try std.testing.expect(budget.peak < 512 * 1024);
+        try std.testing.expect(budget.alloc_calls < count / 4);
+    }
+
+    // The first member occurs in both segments, the literal occurs as
+    // both a raw and encoded primary, and the last posting is missing.
+    test_presence_probe_hook = null;
+    const snapshot = index.acquireSnapshot();
+    defer snapshot.release();
+    var subset = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
+    defer subset.deinit();
+    try subset.addSortedAscending(&.{ 0, count, count + 32, count + 33, count + 34 });
+    const Check = struct {
+        fn run(alloc: Allocator, owner: *DB, snap: *const index_mod.IndexSnapshot, docs: *const @import("../../encoding/roaring.zig").RoaringBitmap) !void {
+            try std.testing.expectEqual(2, try countPresentTextMembers(owner, alloc, snap, docs, .{}));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &db, snapshot, &subset });
+    const Cancel = struct {
+        threadlocal var stopped: std.atomic.Value(bool) = .init(false);
+        fn observe(phase: PresenceProbeTestPhase) void {
+            if (phase == .finished) stopped.store(true, .release);
+        }
+    };
+    Cancel.stopped.store(false, .release);
+    test_presence_probe_hook = Cancel.observe;
+    try std.testing.expectError(error.Cancelled, countPresentTextMembers(&db, a, snapshot, &subset, .{ .worker_stop = &Cancel.stopped }));
 }
 
 test "db text totals require presence proof beyond the requested page" {
@@ -156205,6 +156419,7 @@ test "db hybrid search does not hard-filter dense leg with scoring full_text" {
                 switch (phase) {
                     .read => physical_reads += 1,
                     .finished => signal.store(true, .release),
+                    .select_units => {},
                 }
             }
         };

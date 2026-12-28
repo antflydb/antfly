@@ -1094,12 +1094,14 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         var keys: [member_batch_size][]const u8 = undefined;
         var positions: [member_batch_size]u8 = undefined;
         var count: usize = 0;
+        var keep_all = req.include_stored;
         defer for (keys[0..count]) |key| scratch.free(key);
         for (window, 0..) |*hit, i| {
             const key = try chunkStorageKeyForHitAlloc(scratch, hit.*) orelse {
                 if (hit.stored_data) |payload| try hydrateArtifactRevision(alloc, scratch, hit, payload, loader, &states);
                 continue;
             };
+            if (hit.stored_data != null) keep_all = false;
             keys[count] = key;
             positions[count] = @intCast(i);
             count += 1;
@@ -1113,23 +1115,21 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
             for (infos) |*maybe| if (maybe.*) |*info| info.deinit(scratch);
             scratch.free(infos);
         }
-        // Only a stored body or a directly reused unit can outlive this batch.
-        const body_alloc = if (req.include_stored)
-            result.stored_data_allocator orelse alloc
-        else if (req.hierarchy_include_unit)
-            alloc
-        else
-            scratch;
+        // Load a page of missing bodies directly into their final owner.
+        // Projected and ancestor-only pages discard full chunks, so their
+        // windows must be reclaimable even when the result uses an arena.
+        const stored_alloc = result.stored_data_allocator orelse alloc;
+        const body_alloc = if (keep_all) stored_alloc else scratch;
         const payloads = try loader.read(body_alloc, keys[0..count]);
         defer freeOptionalOwnedBytes(body_alloc, payloads);
         try control.check();
         for (keys[0..count], positions[0..count], payloads, 0..) |key, pos, *stored, i| {
             const hit = &window[pos];
-            defer if (req.include_stored and hit.stored_data == null) {
-                hit.stored_data = stored.*;
-                stored.* = null;
-            };
-            const payload = stored.* orelse hit.stored_data;
+            const full = stored.*;
+            if (req.include_stored and hit.stored_data == null) {
+                if (full) |bytes| hit.stored_data = try retainLoadedBody(body_alloc, stored_alloc, stored, bytes);
+            }
+            const payload = full orelse hit.stored_data;
             if (payload) |bytes| try hydrateArtifactRevision(alloc, scratch, hit, bytes, loader, &states);
             if (!ancestors) continue;
             const info = parseChunkAncestorInfoAlloc(scratch, key, payload) catch |err| switch (err) {
@@ -1142,14 +1142,7 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
             if (!std.mem.eql(u8, key, unit)) continue;
             // A unit member and its ancestor share a key. Reuse the full
             // payload even if the hit already holds a narrower projection.
-            if (stored.*) |full| {
-                if (req.include_stored and (hit.stored_data == null or result.stored_data_allocator != null)) {
-                    hit.ancestor_unit_data = try alloc.dupe(u8, full);
-                } else {
-                    hit.ancestor_unit_data = full;
-                    stored.* = null;
-                }
-            }
+            if (full) |bytes| hit.ancestor_unit_data = try retainLoadedBody(body_alloc, alloc, stored, bytes);
             // This key was already read, including a definitive miss.
             scratch.free(unit);
             infos[i].?.unit_key = null;
@@ -1164,6 +1157,16 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         }
     }
     try control.check();
+}
+
+// A unit can need two independent copies. Transfer the original at most
+// once and only to its own allocator. The batch still owns all other bytes.
+fn retainLoadedBody(from: Allocator, to: Allocator, slot: *?[]u8, bytes: []u8) ![]u8 {
+    if (slot.* != null and from.ptr == to.ptr and from.vtable == to.vtable) {
+        slot.* = null;
+        return bytes;
+    }
+    return to.dupe(u8, bytes);
 }
 
 fn hydrateDirectAncestors(
@@ -4132,6 +4135,58 @@ test "external lake chunk postprocessing owns parent and member hydration failur
         const req: types.SearchRequest = .{ .return_mode = mode, .include_stored = true };
         if (vector) try std.testing.expectError(error.TestStoredLoadFailure, postprocessVectorSearchResult(a, req, raw, true, processor)) else try std.testing.expectError(error.TestStoredLoadFailure, postprocessTextSearchResult(a, req, raw, true, processor));
     };
+}
+
+test "reshapeChunkBackedResult releases discarded member bodies outside the result arena" {
+    const Loader = struct {
+        fn many(_: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            try std.testing.expect(keys.len <= member_batch_size);
+            const values = try a.alloc(?[]u8, keys.len);
+            @memset(values, null);
+            errdefer freeOptionalOwnedBytes(a, values);
+            for (keys, values) |key, *slot| {
+                if (internal_keys.isDocumentUnitArtifactRecordKey(key)) {
+                    slot.* = try a.dupe(u8, "unit");
+                    continue;
+                }
+                const bytes = try a.alloc(u8, 16 * 1024);
+                @memset(bytes, ' ');
+                const json = "{\"_source_artifact_name\":\"units\"}";
+                @memcpy(bytes[0..json.len], json);
+                slot.* = bytes;
+            }
+            return values;
+        }
+    };
+    for ([_]bool{ false, true }) |projected| {
+        var output = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer output.deinit();
+        const a = output.allocator();
+        const hits = try a.alloc(types.SearchHit, member_batch_size + 1);
+        for (hits, 0..) |*hit, i| hit.* = .{
+            .id = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "chunks", "page:000001", @intCast(i)),
+            .stored_data = if (projected and i != 0) try a.dupe(u8, "projection") else null,
+        };
+        const before = output.queryCapacity();
+        var result: types.SearchResult = .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len) };
+        defer result.deinit();
+        try hydrateDirectMemberPage(.{
+            .return_mode = .member,
+            .include_stored = projected,
+            .hierarchy_include_unit = true,
+        }, &result, .{ .ctx = null, .load_stored = null, .load_many_stored = Loader.many });
+        // Only one missing projection can retain a full chunk. More than
+        // 4 MiB cross the loader over two windows but the rest is scratch.
+        try std.testing.expect(output.queryCapacity() - before < 1024 * 1024);
+        for (hits, 0..) |hit, i| {
+            try std.testing.expectEqualStrings("unit", hit.ancestor_unit_data.?);
+            if (!projected) {
+                try std.testing.expect(hit.stored_data == null);
+            } else if (i == 0) {
+                try std.testing.expectEqual(16 * 1024, hit.stored_data.?.len);
+            } else try std.testing.expectEqualStrings("projection", hit.stored_data.?);
+        }
+    }
 }
 
 test "reshapeChunkBackedResult validates direct member and ancestor batches and releases partial results" {
