@@ -48,6 +48,10 @@ Main includes `febf5f8972`. [Runs 2122 and 2123](published-search-reads-evidence
 passed 72 distributed cases on the merged server and recovered the
 QuePaxa, Lite dense and proof checks in the follow-up build. The warm
 Lite text minimum-revision case still needs a rerun. **Release is blocked.**
+The [2125 profile](published-search-reads-evidence.md#main-runs-2124-and-2125)
+verified 6,438 reads and 1,200 indexed replacements on the full skewed
+workload. It missed 258 scheduled slots and overlapped other builds.
+All four optimized latency objectives still need a clean measurement.
 The following checks must pass together on one candidate.
 
 - [ ] Build the merged server, kernel and clients. Run every mandatory

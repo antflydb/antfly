@@ -9,6 +9,55 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main runs 2124 and 2125
+
+Use server `165a2acb1e` with `--release=fast -Dstatement-timeline=fresh
+-Dstatement-terminal-trace=false -Dstrip=true -j1` and the comparison
+client at `c7842316bb`. These are diagnostic samples. All overlapped
+unrelated Zig builds, and the first and last also overlapped other
+active servers. The workload checks and drain passed. The host checks
+correctly excluded all three timings. They cannot establish an improvement
+or regression.
+
+| Run | Rows | Replacements | Correct reads | Missed slots | Acquisition | Materialized | Exact | Indexed commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2125probe | 12,000 | 100 | 500 | 0 | 70.39 | 84.32 | 87.56 | 174.56 |
+| 2125largeA | 120,000 | 100 | 432 | 0 | 52.87 | 69.67 | 94.78 | 153.01 |
+| 2125longA | 120,000 | 1,200 | 6,438 | 258 | 120.73 | 178.58 | 269.28 | 524.31 |
+
+Latencies are per-operation p99 in milliseconds. Run from the client's
+`zig` directory with `ANTFLY_BIN` pointing to the optimized executable.
+Use `medium`, `large` and `release` in order for the three sizes.
+
+```sh
+ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DATA_CONTROL_TICK_MS=5 \
+ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
+ANTFLY_COMPARISON_ARM=fresh ANTFLY_COMPARISON_SIZE=release \
+ANTFLY_COMPARISON_LAYOUT=skewed ANTFLY_COMPARISON_READERS=mixed \
+ANTFLY_READER_PERIOD_MS=100 ANTFLY_COMPARISON_SYNC=full_index \
+ANTFLY_COMPARISON_UNIQUE_DOCUMENTS=0 ANTFLY_HOURLY_ENROLL_LOCAL=1 \
+ANTFLY_COMPARISON_DRAIN=1 ANTFLY_COMPARISON_DEBT=1 \
+ANTFLY_HOURLY_DIAGNOSTICS=1 ANTFLY_SLOW_OPERATION_MS=0 \
+ANTFLY_COMPARISON_REPORT="$PWD/comparison.json" \
+python -m pytest -qs e2e/antfly/test_hourly_comparison.py::test_hourly_comparison
+```
+
+The long run completed 4,841 materialized reads and 1,597 forced scans.
+Of 616 admissions at or above 20 ms, 363 spent at least half their time
+waiting for visibility alignment and 89 spent at least half waiting on
+capture. Across 31,477 attempted closures, owners accepted 17,284. These
+results predate the preserved prefix hint and bounded close retry rounds.
+A histogram of successful readings alone omits the 258 missed slots.
+
+The six consecutive groups of 200 writes contained 1, 0, 1, 5, 4 and
+46 commits over 250 ms. All 57 matched transaction records. Their mean
+wall time was 421 ms with 4.85 ms of coordinator CPU, 200 ms in delivery
+and 87.55 ms in routing (84.71 ms in lookup). The worst delivery spent
+1,166 ms validating the decision. Other outliers came from participant
+apply and index ownership. Aggregate WAL sync time and external CPU
+activity both rose late in the run. These samples cannot establish
+causation or attribute a shared metric delta to an individual request.
+
 ### Main runs 2122 and 2123
 
 These runs include upstream `febf5f8972`. Both used Debug with
