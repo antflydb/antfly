@@ -487,7 +487,7 @@ pub fn reshapeChunkBackedResult(
     var input = raw;
     defer input.deinit();
     const group_by_unit = req.return_mode == .unit or req.return_mode == .unit_with_chunks;
-    const with_children = req.return_mode == .parent_with_chunks or req.return_mode == .unit_with_chunks;
+    const with_children = req.limit != 0 and (req.return_mode == .parent_with_chunks or req.return_mode == .unit_with_chunks);
     const defer_unit = group_by_unit and req.defer_hierarchy_child_hydration;
     const control = @import("../../../search/query.zig").ExecutionControl{
         .cancellation = req.cancellation,
@@ -550,6 +550,12 @@ pub fn reshapeChunkBackedResult(
     const parent_count: u32 = @intCast(groups.count());
     const first = @min(parent_count, req.offset);
     const end = @min(parent_count, first +| req.limit);
+    if (first == end) return .{
+        .alloc = alloc,
+        .hits = &.{},
+        .total_hits = parent_count,
+        .total_hits_relation = relationForRewrittenLocalTotal(raw, raw.hits.len),
+    };
     const order = try groupedPageOrder(scratch, &groups, raw.hits, first, end);
     defer scratch.free(order);
     var parents = try std.ArrayListUnmanaged(types.SearchHit).initCapacity(alloc, end - first);
@@ -2026,7 +2032,14 @@ pub fn postprocessTextSearchResult(
     }
     if (chunk_backed) {
         owns_filtered = false;
-        const reshaped = try reshapeChunkBackedResult(alloc, req, filtered, .{
+        // Visibility and residual filters have already run. A count needs
+        // distinct identities, never projected parents, ancestors or children.
+        var shape_req = req;
+        if (req.count_only) {
+            if (req.return_mode == .member or req.return_mode == .chunk) return stripCountOnlySearchHits(filtered);
+            shape_req.limit = 0;
+        }
+        return reshapeChunkBackedResult(alloc, shape_req, filtered, .{
             .ctx = processor.ctx,
             .resolve_parent_id = processor.resolve_parent_id,
             .worker_stop = processor.worker_stop,
@@ -2038,8 +2051,6 @@ pub fn postprocessTextSearchResult(
             .load_projected_stored = processor.load_projected_stored,
             .load_many_projected_stored = processor.load_many_projected_stored,
         });
-        if (req.count_only) return stripCountOnlySearchHits(reshaped);
-        return reshaped;
     }
     if (req.count_only) return stripCountOnlySearchHits(filtered);
     return filtered;
@@ -3350,6 +3361,22 @@ test "reshapeChunkBackedResult hydrates only the selected page and validates bat
     try std.testing.expectEqualStrings("z#0", parent.chunk_hits[0].id);
     loader.short = true;
     try std.testing.expectError(error.InvalidChunkArtifact, reshapeChunkBackedResult(alloc, req, try groupingCandidates(alloc), shaper));
+
+    // The same loader would fail if counting tried to hydrate the page.
+    var count_req = req;
+    count_req.count_only = true;
+    var count = try postprocessTextSearchResult(alloc, count_req, try groupingCandidates(alloc), true, .{
+        .ctx = &loader,
+        .is_visible = TestPostprocessor.isVisible,
+        .resolve_parent_id = TestChunkParentShaper.resolveParentId,
+        .load_parent_stored = TestChunkParentShaper.loadParentStored,
+        .load_many_parent_stored = Loader.load,
+        .load_stored = TestStoredLoader.loadStored,
+    });
+    defer count.deinit();
+    try std.testing.expectEqual(2, count.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, count.total_hits_relation);
+    try std.testing.expectEqual(0, count.hits.len);
 }
 
 test "reshapeChunkBackedResult bounds unit lookups and checks revisions past the chunk limit" {

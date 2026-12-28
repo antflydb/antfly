@@ -3817,7 +3817,10 @@ fn groupedCandidateBudgetFromRaw(raw: ?[]const u8) u32 {
     return if (parsed == 0) std.math.maxInt(u32) else parsed;
 }
 
+pub threadlocal var test_grouped_candidate_budget: ?u32 = null;
+
 fn groupedCandidateBudget() u32 {
+    if (builtin.is_test) if (test_grouped_candidate_budget) |budget| return budget;
     return groupedCandidateBudgetFromRaw(getenv("ANTFLY_GROUPED_QUERY_CANDIDATE_BUDGET"));
 }
 
@@ -17410,9 +17413,14 @@ fn searchTextQueryScoped(
         predicate: types.NativeKeyPredicate,
         fn allows(ptr: *anyopaque, doc: u32) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer scratch.deinit();
-            const key = (try self.snapshot.storedIdScoped(scratch.allocator(), doc)) orelse return false;
+            var buffer: [512]u8 = undefined;
+            var local = std.heap.FixedBufferAllocator.init(&buffer);
+            var fallback = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer fallback.deinit();
+            const key = (self.snapshot.storedIdScoped(local.allocator(), doc) catch |err| switch (err) {
+                error.OutOfMemory => try self.snapshot.storedIdScoped(fallback.allocator(), doc),
+                else => return err,
+            }) orelse return false;
             return self.predicate.allows(self.predicate.ptr, key);
         }
     };
@@ -17466,6 +17474,13 @@ fn searchTextQueryScoped(
     };
     const requires_field_sort = effective_req.order_by.len > 0;
     const search_query = try textSearchQueryWithNativeDocIdsAlloc(arena_alloc, base_search_query, native_constraints, effective_req.count_only);
+    const search_control: QueryExecutionControl = .{
+        .worker_stop = executor.worker_stop,
+        .cancellation = effective_req.cancellation,
+        .deadline_ns = effective_req.execution_deadline_ns,
+        .pattern_programs = effective_req.text_pattern_programs,
+        .pattern_cache = effective_req.text_pattern_membership,
+    };
     if (executor.native_count_visibility_exact and effective_req.count_only and !unresolved_stored_filters and
         !chunk_backed and !group_chunk_parents and effective_req.return_mode == .parent and effective_req.hierarchy_group_level == .source and
         !effective_req.hierarchy_grouped_matches and effective_req.full_text_queries.len == 0 and
@@ -17477,7 +17492,14 @@ fn searchTextQueryScoped(
         effective_req.graph_queries.len == 0 and effective_req.aggregations_json.len == 0 and executor.is_expired_key == null)
     {
         try checkSearchRequestDeadline(effective_req);
-        const total = try search_mod.countMatchesPreparedWithControl(alloc, snapshot, search_query, effective_req.text_navigation_plan, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs });
+        var counted = try search_mod.executeCountCandidateWindow(alloc, snapshot, search_query, .{
+            .control = search_control,
+            .prepared = effective_req.text_navigation_plan,
+            .predicate = doc_predicate,
+            .materialize = false,
+        });
+        defer counted.deinit();
+        const total = counted.total_hits;
         try checkSearchRequestDeadline(effective_req);
         return .{ .alloc = alloc, .hits = &.{}, .total_hits = total, .total_hits_relation = .exact, .graph_results = &.{} };
     }
@@ -17642,6 +17664,12 @@ fn searchTextQueryScoped(
             effective_req.limit == 0 or
             effective_req.aggregations_json.len != 0 or
             effective_req.graph_queries.len != 0);
+    // The grouping pass sees every candidate and computes the visible
+    // total. In relevance order it can select the component page before
+    // building children and hydrating parents. Ties still need the raw
+    // candidate tail, compared against the end of the now zero-based page.
+    const page_in_shaper = group_chunk_parents and !requires_field_sort and !grouped_requires_full_window;
+    const boundary_page = if (page_in_shaper) ComponentPaging{ .offset = 0, .limit = paging.limit } else paging;
     const candidate_ceiling = if (group_chunk_parents)
         @min(full_candidate_limit, groupedCandidateBudget())
     else
@@ -17682,7 +17710,10 @@ fn searchTextQueryScoped(
             postprocess_req.resolved_doc_filter = effective_req.resolved_doc_filter;
             postprocess_req.resolved_doc_filter_owned = effective_req.resolved_doc_filter_owned;
         }
-        if (collect_window_candidates) {
+        if (page_in_shaper) {
+            postprocess_req.offset = paging.offset;
+            postprocess_req.limit = paging.limit;
+        } else if (collect_window_candidates) {
             postprocess_req.offset = 0;
             postprocess_req.limit = candidate_limit;
         }
@@ -17699,12 +17730,16 @@ fn searchTextQueryScoped(
             defer permit.release();
             try checkSearchRequestDeadline(effective_req);
             break :scan if (effective_req.count_only)
-                try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
+                try search_mod.executeCountCandidateWindow(alloc, snapshot, search_query, .{
+                    .control = search_control,
+                    .predicate = doc_predicate,
+                    .limit = if (group_chunk_parents) candidate_ceiling else std.math.maxInt(u32),
+                })
             else
                 try search_mod.execute(alloc, snapshot, .{
                     .doc_num_predicate = doc_predicate,
                     .query = search_query,
-                    .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
+                    .control = search_control,
                     .k = if (collect_window_candidates) candidate_limit else paging.limit,
                     .offset = if (collect_window_candidates) 0 else paging.offset,
                     .include_stored = load_stored_in_search_engine,
@@ -17722,9 +17757,11 @@ fn searchTextQueryScoped(
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;
 
-        const candidates_exhausted = !collect_window_candidates or
-            candidate_limit >= full_candidate_limit or
-            (result.total_hits_relation == .exact and result.total_hits <= candidate_limit);
+        const candidates_exhausted = if (effective_req.count_only)
+            result.total_hits_relation == .exact
+        else
+            !collect_window_candidates or candidate_limit >= full_candidate_limit or
+                (result.total_hits_relation == .exact and result.total_hits <= candidate_limit);
         const candidate_ceiling_reached = candidate_limit >= candidate_ceiling;
         const candidate_tail_score: ?f32 = if (result.hits.len > 0)
             result.hits[result.hits.len - 1].score
@@ -17805,7 +17842,7 @@ fn searchTextQueryScoped(
 
         owns_hits = false;
         const postprocess_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        const exhaustive_candidate_window = candidate_limit >= full_candidate_limit and
+        const exhaustive_candidate_window = !effective_req.count_only and candidate_limit >= full_candidate_limit and
             result.hits.len == @as(usize, result.total_hits);
         var out = try executor.postprocessResult(alloc, postprocess_req, .{
             .alloc = alloc,
@@ -17824,9 +17861,11 @@ fn searchTextQueryScoped(
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
-        const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
+        // A count or a selected group page can omit visible hits. The
+        // shaper's total includes all groups found in the candidate window.
+        const visible_candidate_count: u32 = if (effective_req.count_only or page_in_shaper) out.total_hits else boundedU32(out.hits.len);
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
-            paging,
+            boundary_page,
             out,
             candidate_tail_score,
             candidates_exhausted,
@@ -17845,7 +17884,7 @@ fn searchTextQueryScoped(
         }
         if (group_chunk_parents and !grouped_requires_full_window) {
             try enforceGroupedPageBoundaryAtCandidateCeiling(
-                paging,
+                boundary_page,
                 out,
                 candidate_tail_score,
                 candidates_exhausted,
@@ -17896,7 +17935,7 @@ fn searchTextQueryScoped(
             } else {
                 try sortAndPageSearchResultInPlace(&out, effective_req, executor.ctx, executor.load_stored, field_sort_plan, null);
             }
-        } else if ((late_visibility_paginate or group_chunk_parents or executor.filter_candidate_presence) and !effective_req.count_only) {
+        } else if (!page_in_shaper and !effective_req.count_only and (late_visibility_paginate or group_chunk_parents or executor.filter_candidate_presence)) {
             try paginateSearchResultInPlace(&out, paging.offset, paging.limit);
         }
         // This is population-exhaustion evidence, independently of corpus
