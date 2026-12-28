@@ -590,6 +590,12 @@ pub const Error = error{
     PlanInterfaceChanged,
 };
 
+/// Values one forward can stage into token slots (`PlanCompute.stageToken`):
+/// a speculative round's choices and drafts.
+pub const max_token_stages = 2 * 17;
+
+const TokenStage = struct { handle: *Handle, slot: usize, staged: bool = false };
+
 pub const PlanCompute = struct {
     allocator: std.mem.Allocator,
     inner: ComputeBackend,
@@ -721,8 +727,11 @@ pub const PlanCompute = struct {
     stream_ahead: ?bool = null,
     /// The one-value result the frame that computes it copies into a mapped
     /// token slot (`stageToken`).
-    token_stage: ?struct { handle: *Handle, slot: usize } = null,
-    token_staged: bool = false,
+    /// One-value results the frames that compute them copy into mapped token
+    /// slots (`stageToken`): a greedy step's token, or a speculative round's
+    /// choices and drafts.
+    token_stages: [max_token_stages]TokenStage = undefined,
+    token_stage_len: usize = 0,
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
@@ -834,8 +843,7 @@ pub const PlanCompute = struct {
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.clearRetainingCapacity();
         self.readback = null;
-        self.token_stage = null;
-        self.token_staged = false;
+        self.token_stage_len = 0;
     }
 
     /// Bind an unbound plan to the backend of a new request. `inner` must
@@ -2112,8 +2120,8 @@ pub const PlanCompute = struct {
     /// A backend that launches a segment without waiting for it (a CUDA
     /// graph) stages the token behind the launch, on the same stream.
     fn stageSubmittedToken(self: *PlanCompute) void {
-        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        for (self.token_stages[0..self.token_stage_len]) |*stage| if (!stage.staged) if (stage.handle.inner) |tensor| {
+            stage.staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
     }
 
@@ -2132,8 +2140,8 @@ pub const PlanCompute = struct {
             return;
         }
         self.endFrameScope();
-        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        for (self.token_stages[0..self.token_stage_len]) |*stage| if (!stage.staged) if (stage.handle.inner) |tensor| {
+            stage.staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
         if (self.pipelined) {
             // The host encoded this frame while its predecessor ran. With
@@ -2164,25 +2172,28 @@ pub const PlanCompute = struct {
     }
 
     /// Have the frame that computes `tensor` copy its first value into token
-    /// slot `slot` (`decoderRuntimeStageToken`). `tokenStaged` says whether
-    /// it did; the value is read once that frame has finished.
+    /// slot `slot` (`decoderRuntimeStageToken`). `takeTokenStaged` says
+    /// whether every frame did; the values are read once that frame has
+    /// finished. Several values can be staged in one forward.
     pub fn stageToken(self: *PlanCompute, tensor: CT, slot: usize) !void {
+        if (self.token_stage_len == max_token_stages) return error.UnsupportedOperation;
         const handle = try handleOf(tensor);
-        self.token_stage = .{ .handle = handle, .slot = slot };
-        self.token_staged = false;
+        var stage: TokenStage = .{ .handle = handle, .slot = slot };
         // Computed already (an unguided forward runs an optional entry at
         // once): a backend that stages outside a frame stages it now.
         if (!handle.pending) if (handle.inner) |inner| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(inner, slot);
+            stage.staged = self.inner.decoderRuntimeStageToken(inner, slot);
         };
+        self.token_stages[self.token_stage_len] = stage;
+        self.token_stage_len += 1;
     }
 
-    /// Whether the frame took the token staged with `stageToken`, and forget
-    /// the request.
+    /// Whether the frames took every value staged with `stageToken`, and
+    /// forget the requests.
     pub fn takeTokenStaged(self: *PlanCompute) bool {
-        const staged = self.token_staged;
-        self.token_stage = null;
-        self.token_staged = false;
+        var staged = self.token_stage_len > 0;
+        for (self.token_stages[0..self.token_stage_len]) |stage| staged = staged and stage.staged;
+        self.token_stage_len = 0;
         return staged;
     }
 

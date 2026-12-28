@@ -815,6 +815,11 @@ pub fn nextPreparationNonce() u64 {
     return nextPreparedValueIdentity();
 }
 
+/// Token slots (`decoderRuntimeStageToken`): two for pipelined greedy
+/// steps, then 34 for each of two speculative rounds in flight
+/// (`planned_speculation.roundSlot`).
+const token_slot_count = 2 + 2 * 34;
+
 pub const MetalCompute = if (build_options.enable_metal) struct {
     const operation_mod = @import("../execution/backend_operation.zig");
     const operation_owner_mod = @import("../execution/operation_owner.zig");
@@ -2056,8 +2061,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// One frame, one read: any frame begin or cancel drops it.
     staged_readback: ?StagedReadback = null,
     /// Mapped one-value landing slots for tokens chosen by pipelined frames.
-    token_slots: [2]?MetalTensor = .{ null, null },
-    token_slot_integer: [2]bool = .{ false, false },
+    /// Mapped one-value slots (`decoderRuntimeStageToken`): two for
+    /// pipelined greedy steps, then two rounds' choices and drafts.
+    token_slots: [token_slot_count]?MetalTensor = @splat(null),
+    token_slot_integer: [token_slot_count]bool = @splat(false),
     /// Device copies of small model norm weights, by the model value's identity.
     model_norm_weight_device_cache: std.AutoHashMapUnmanaged(u64, MetalTensor) = .empty,
     adjusted_norm_weight_device_cache: std.AutoHashMapUnmanaged(AdjustedNormWeightKey, MetalTensor) = .empty,
