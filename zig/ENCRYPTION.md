@@ -7,8 +7,9 @@ The choice depends on who may read the data. Volume encryption protects an offli
 ## Encryption review and qualification
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
-baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) tracks
-the follow-up. See the [qualification record](../docs/plans/encryption-follow-up.md)
+baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) extended
+it. [PR #2289](https://github.com/antflydb/antfly/pull/2289) tracks the
+remaining checks. See the [qualification record](../docs/plans/encryption-follow-up.md)
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.
 
@@ -21,11 +22,31 @@ to a single document does not grant access to the job. The
 its source grants. A reprocessing job checks the requested artifact. A repair
 job checks the table's artifact projections.
 
-Jobs retain the original table ID internally. Dropping a table and reusing
-its name does not transfer the job to the replacement. Authenticated status
-requests return HTTP 404 when the job has no recorded owner, the owner has
-changed or the required grants are missing. The server rechecks ownership
-after resolving live failure information and before returning the report.
+Jobs retain the original table ID internally. A server with a catalog checks
+that ID even when HTTP authentication is disabled. Dropping a table and
+reusing its name does not transfer the job to the replacement. Status,
+advance and cancel return HTTP 404 for a missing or changed owner. Reissue
+an older job that lacks an owner after confirming the intended table.
+Authenticated status requests also return 404 if required grants are
+missing. The server checks ownership again after resolving live failures
+and before returning a report.
+
+Send retries to the gateway that accepted the job. Each gateway persists
+its own queue and counter for each job type. A job ID is an exact JSON
+integer local to that issuer. It does not confer access or establish
+cluster-wide ownership. A fresh distributed queue starts at a randomized
+offset so two gateways no longer systematically issue the same IDs.
+
+The distributed data and metadata gateways use
+`api-artifact-reprocess-jobs` and `metadata-api-artifact-reprocess-jobs`,
+respectively. Repair and reprocessing use separate namespaces within the
+same [journal](pkg/antfly/src/api/workflow_storage.zig). The journal inherits
+the data session or catalog projection's key provider and has its own
+directory key. Include it in stopped-voter rotation and retained inventories
+whenever it exists. A cold restart must authenticate an existing protected
+journal before accepting requests. A new voter can defer creation until
+first use. Losing the issuer's disk can lose its jobs even if the table
+still has a quorum.
 
 ### Local verification
 

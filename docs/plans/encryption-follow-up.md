@@ -13,14 +13,37 @@ behavior.
 
 - [ ] Review [main CI for the merge](https://github.com/antflydb/antfly/commit/ff15a3270c712f2b24c2ea781eaf32771c3ba202/checks).
   Record any jobs that did not run and rerun the affected checks on the follow-up branch.
-- [ ] Verify the final job ownership changes with a stripped Debug build.
+- [x] Verify the final job ownership changes with a stripped Debug build.
   Exercise repair and reprocessing after a table is replaced under the same
   name. Check both the HTTP status response and deferred work on the physical
-  writer. Earlier row-move tests cover a different authorization boundary.
+  writer. See the [writer checks](#maintenance-ownership-on-the-merged-code)
+  and the [cluster restart checks](#gateway-restart-and-table-replacement).
 - [x] Verify that changing a scanned generation or the managed catalog
   blocks key retirement. Repeat with a fresh inventory and confirm that
   every retained copy is accounted for before approving retirement. See
   [retained-file and catalog checks](#retained-file-and-catalog-checks).
+
+### Checks on the merge and follow-up
+
+- [SDK CI on the merge](https://github.com/antflydb/antfly/actions/runs/52370065052/job/161983756018)
+  passed all 28 TypeScript test tasks and then failed the Antfarm directory
+  comparison. The committed entry point referenced `index-CM8WpDPa.js`.
+  Both Linux CI and a local rebuild produced `index-DtRehxcF.js`. The
+  refresh at `fe515cf219` only changes that generated file and its HTML
+  reference.
+- On December 28 UTC, macOS arm64, Node 24.16.0 and pnpm 11.10.0,
+  `bash scripts/ci/check.sh typescript` passed the SDK regeneration check,
+  all 40 lint, type and build tasks, all 28 test tasks and the recursive
+  directory comparison. The JavaScript SHA-256 starts with `d2e717ed6560`.
+  The dependent Antfarm Playwright job had been skipped on the merge.
+  Its Chromium project passed all 223 tests locally in 5.8 minutes with
+  system Chrome, one worker and a loopback Vite preview of the same bundle.
+  The browser tests use mocked API responses.
+- The merge passed the license, CodeQL, AI SDK, LangChain.js and docs
+  workflows. The [interrupted runner job](../../.github/workflows/recover-e2e-runner.yml)
+  only handles a failed main E2E run. The two optional [owner cache
+  matrices](../../.github/workflows/zig-owner-qualification.yml) require
+  a schedule or additional inputs. Those three jobs did not run.
 
 ### Maintenance ownership on the merged code
 
@@ -45,6 +68,66 @@ At `2d9b607941` all 276 [architecture checks](../../scripts/ci/test_zig_scratch_
 passed. They include the coordinator handoff for ordinary repair, durable
 cancellation and reprocessing. A changed physical owner stops a deferred
 page before the caller can record an individual document failure.
+
+Stripped Debug CLI `01bfa7f44958`, built from the merged Zig sources
+with the current OpenAPI files, passed six HTTP and backup checks.
+[Same-name replacement](../../zig/e2e/antfly/test_artifacts.py) returned
+404 on status, advance and cancellation for a model rotation, an ordinary
+reprocessing job and a repair job. No old cursor or job ID appeared.
+The [backup check](../../zig/e2e/antfly/test_backup_inspection.py)
+verified offline repository signatures. On this build the two focused
+native writer runs passed six tests covering hosted repair, shard requests
+and remote repair routing. The SQL relation binding check for native
+restore acceptance also passed. CLI `01bfa7f44958` and SDK `2a7ed385f830`
+passed 49 selected native inspection and retirement tests.
+
+### Gateway restart and table replacement
+
+The [cluster test](../../zig/e2e/antfly/test_distributed_artifact_replay.py)
+first demonstrated a different problem on the same merged CLI. On **both**
+Raft and QuePaxa, two data gateways returned repair job ID 1 for unrelated
+requests on the same table. A request sent to the other gateway could
+address its job. The distributed repair store also lacked the persistent
+journal used by reprocessing.
+
+On December 28 UTC the [recovery runner](../../scripts/recovery/local_transport.py)
+at `6eee4cab41` passed both cases with stripped Debug CLI `35f101e9d318`
+on macOS arm64, Darwin 27.0.0, Python 3.12.11, on disposable encrypted APFS
+volumes. Run the two cases together with the E2E Python environment.
+
+```sh
+case_name=test_distributed_artifact_replay.py::test_distributed_maintenance_jobs_reject_recreated_table_after_issuer_restart
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly \
+  --case "${case_name}[raft]" --case "${case_name}[quepaxa]"
+```
+
+Each case issued repair and reprocessing concurrently on each of two
+gateways. The peer refused all operations on the other gateway's IDs.
+After an abrupt issuer stop the rotation plan named exactly four primary
+key owners, covering the session, table, change journal and job journal.
+The test resumed an interrupted rewrap, verified each envelope with the
+successor alone, rejected the old key and scanned the stopped replica for
+both cursors before and after rotation. After restart the jobs matched
+their complete original responses. Once all three gateways observed a
+new physical table ID under the same name, all three rejected status,
+advance and cancel on every old job. New jobs remained cancellable.
+Twelve additional HTTP, model rotation, manifest and signature cases
+passed on the same CLI.
+
+This CLI includes the shared journal and counter changes in `acee1382c5`
+and predates its additional startup checks for orphaned markers, malformed
+IDs and parser allocation failures. The native job targets with those
+checks passed 87 executions with no skips or leaks. The 277 architecture
+tests and 1,149 local transport tests passed.
+
+The initial QuePaxa row-move check also exposed a transient 503 from an
+in-flight dependency wait. The [HTTP release check](../../zig/pkg/antfly/src/api/httpx_handler.zig)
+at `af2e3db824` checks the original admission and current row before
+responding to an unavailable poll. Four focused tests passed and
+`35f101e9d318` passed the previously failing case on the same machine.
+A row that is confirmed hidden gets 404. An unavailable read alone
+cannot establish that a row moved.
 
 ### Retained-file and catalog checks
 
@@ -72,12 +155,21 @@ a matching reclaim receipt before reporting `verified_clear`. The other
 retained predecessor stayed in the manifest. These cases use synthetic
 fleet inventories and do not authorize retirement in a hosted environment.
 
+With CLI `35f101e9d318` and SDK `2a7ed385f830` on the same host, 1,403
+tests and 327 subtests passed across the [AWS](../../scripts/test_verify_aws_storage_encryption.py),
+[Google Cloud](../../scripts/test_verify_gcs_retirement.py), [kind](../../scripts/test_kind_recovery.py),
+[dependency](../../scripts/test_key_dependency.py) and [transport](../../scripts/test_transport.py)
+suites. The tests used simulated providers and local files. Nine focused
+issuer inventory and stopped-voter tests passed, including a missing
+volume, a fresh issuer and a cold catalog receipt. These runs used no
+hosted recovery identity or deployed endpoint.
+
 ## December 28 UTC local qualification summary
 
 Server IDs below are SHA-256 prefixes of stripped Debug binaries tested
 on disposable macOS arm64 clusters. A pass applies to the named scenario.
 The [recovery runner](../../scripts/recovery/local_transport.py) currently
-selects 69 encrypted replica cases. This record combines focused reruns.
+selects 71 encrypted replica cases. This record combines focused reruns.
 
 | Scenario | Verified behavior | Evidence |
 |---|---|---|
