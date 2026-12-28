@@ -4752,6 +4752,7 @@ def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
         "unlisted_compaction",
         "missing_package",
         "changed_package",
+        "stale_package_digest",
         "wrong_scope",
         "wrong_checkpoint",
         "wrong_member",
@@ -4772,6 +4773,17 @@ def test_history_needs_replay_and_stable_journal(
     pin["compacted"] = compacted
     if fault != "missing_package":
         (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"snapshot")
+    if fault == "stale_package_digest":
+        # The native replay must agree with preflight even if stat is unchanged.
+        pin_file = retention.pin_inventory_file
+
+        def stale_digest(path, generation, cache):
+            prefix, digest = pin_file(path, generation, cache)
+            if path.name == "quepaxa-handoff-archive.v1":
+                digest = hashlib.sha256(b"replaced").hexdigest()
+            return prefix, digest
+
+        monkeypatch.setattr(retention, "pin_inventory_file", stale_digest)
     if fault == "partial_package":
         (wal.parent / "quepaxa-handoff-archive.v1.partial").write_bytes(b"staging")
     if fault == "unlisted_compaction":

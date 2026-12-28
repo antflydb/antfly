@@ -48,6 +48,7 @@ from recovery.archives import (
     repository_member_digest,
 )
 from recovery.authority import (
+    confirm_recovery_digest,
     digest_pinned,
     pin_file,
     load_recovery_profiles,
@@ -55,6 +56,7 @@ from recovery.authority import (
     pin_executable,
 )
 from recovery.evidence import (
+    VerificationError,
     audit_timestamp,
     enrollment_envelopes,
     file_generation,
@@ -1446,6 +1448,13 @@ def verify(copy, args, verified_sources, blob_reports=None):
             elif transfer is not None:
                 raise ValueError("unexpected transfer")
             match_history_pin(copy, {"quepaxa_history": actual})
+            if "snapshot_index" in history:
+                try:
+                    confirm_recovery_digest(
+                        (package, generations[package]), package_digest, deadline
+                    )
+                except VerificationError:
+                    return {"status": "unverified", "reason": "source_changed"}
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if fmt == "raft_snapshot":

@@ -669,6 +669,7 @@ def test_incomplete_archive_identity_stops_before_restore(
         "mounted-keyring",
         "executable",
         "destination",
+        "stale_digest",
         "timeout",
     ],
 )
@@ -718,9 +719,12 @@ def test_no_evidence_if_recovery_changes_after_download(
             binary.write_bytes(b"replacement")
         elif fault == "destination":
             destination.write_bytes(b"replacement")
+        elif fault == "stale_digest":
+            # An inconsistent receipt must fail even if every stat field matches.
+            return {"sha256": hashlib.sha256(b"replacement").hexdigest()}
         else:
             raise subprocess.TimeoutExpired(["antfly", "--key", "secret-canary"], 10)
-        return {}
+        return {"sha256": hashlib.sha256(b"closed-Lite").hexdigest()}
 
     monkeypatch.setattr(drills, "restore_lite_document", restore)
     monkeypatch.setattr(drills, "inspect_destination", inspect)

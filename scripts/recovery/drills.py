@@ -27,6 +27,7 @@ from copy import copy
 from pathlib import Path
 
 from recovery.authority import (
+    confirm_recovery_digest,
     managed_inputs,
     pin_executable,
     pin_file,
@@ -248,6 +249,7 @@ def authenticate_download(args, antfly, archive, archive_keyring, observed):
 
 def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
     """Authenticate, restore and inventory a downloaded version in private scratch."""
+    deadline = recovery_deadline(args)
     antfly = recovery_cli(args, work, observed)
     protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
     archive_report = lite_archive_evidence(protection)
@@ -263,11 +265,12 @@ def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, obs
         args.archive_sha256,
         observed,
     )
+    closed = recovery_generation(destination)
+    proof = inspect_destination(antfly, destination, file_keyring)
+    confirm_recovery_digest(closed, proof["sha256"], deadline)
     return {
         "archive": archive_report,
-        "lite_restore": lite_restore_evidence(
-            inspect_destination(antfly, destination, file_keyring), probe
-        ),
+        "lite_restore": lite_restore_evidence(proof, probe),
     }
 
 
