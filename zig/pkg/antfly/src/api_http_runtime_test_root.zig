@@ -57,6 +57,8 @@ test {
     _ = @import("api/sql/session/connection_record.zig");
     _ = @import("api/sql/session/connections.zig");
     _ = @import("metadata/remote_transaction_sessions.zig");
+    _ = @import("metadata/catalog_sessions.zig");
+    _ = @import("metadata/quepaxa_sessions.zig");
     _ = @import("api/sql/testing/command_producer_test.zig");
     _ = @import("api/native_sql_lock_read.zig");
     _ = @import("api/sql/session/data_locks.zig");

@@ -1203,6 +1203,11 @@ def _assert_retired_resolver(api, *, cluster=None, scoped=False):
     assert migration["changed"]
     assert api._request("POST", path, graph).status_code == 201
     wait_for_graph("company")
+    if cluster is not None:
+        # Reopen every local projection before any explicit reprocessing
+        # can recreate the edges or advance a missing build checkpoint.
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1, 2))
+        wait_for_graph("company")
 
     artifact = f"/tables/{source}/documents/note/artifacts/resolved"
 

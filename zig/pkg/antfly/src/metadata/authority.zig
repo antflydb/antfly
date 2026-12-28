@@ -61,6 +61,20 @@ pub fn isMutationNotAdmittedError(err: anyerror) bool {
     };
 }
 
+/// Only for snapshot, lease and placement checks before the first topology
+/// mutation (including node registration). A lease renewal can itself have
+/// committed, but no command for this transition has been submitted.
+pub fn beforeTopologyIntent(err: anyerror) anyerror {
+    return switch (err) {
+        error.ReconcileLeaseNotHeld,
+        error.MetadataLinearizableReadTimeout,
+        error.MetadataSnapshotHeadMismatch,
+        error.MetadataSnapshotUnavailable,
+        => error.MetadataMutationNotApplied,
+        else => err,
+    };
+}
+
 /// Once an earlier step in a compound metadata operation may have been
 /// admitted, a later pre-admission rejection no longer proves that the whole
 /// HTTP mutation is safe to replay. A later command proven not applied also
@@ -75,6 +89,13 @@ pub fn afterPossibleAdmission(err: anyerror) anyerror {
 }
 
 test "metadata authority retry classification is fail closed" {
+    for ([_]anyerror{ error.ReconcileLeaseNotHeld, error.MetadataLinearizableReadTimeout, error.MetadataSnapshotHeadMismatch, error.MetadataSnapshotUnavailable }) |err| {
+        try std.testing.expectEqual(error.MetadataMutationNotApplied, beforeTopologyIntent(err));
+        try std.testing.expect(!isMutationNotAdmittedError(err));
+        try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, afterPossibleAdmission(beforeTopologyIntent(err)));
+    }
+    for ([_]anyerror{ error.NotLeader, error.MetadataProposalApplyTimeout, error.MetadataMutationOutcomeUnknown, error.Canceled, error.InvalidCatalogRecord }) |err|
+        try std.testing.expectEqual(err, beforeTopologyIntent(err));
     try std.testing.expect(isRetryableError(error.NotLeader));
     try std.testing.expect(isRetryableError(error.ProposalDropped));
     try std.testing.expect(isRetryableError(error.LeaderTransferInProgress));

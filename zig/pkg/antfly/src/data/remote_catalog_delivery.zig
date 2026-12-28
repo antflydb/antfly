@@ -225,8 +225,8 @@ pub fn deliver(
     return result;
 }
 
-// Both data runtime roots import this module. The delivery checks use
-// only the client contract and belong to the consumer test executable.
+// Gateway delivery uses only the catalog contract. The linked storage
+// implementation imports this module too, but owns no delivery tests.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "remote metadata mutation failover preserves ambiguous and deterministic outcomes" {

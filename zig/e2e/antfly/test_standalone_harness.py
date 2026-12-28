@@ -18,7 +18,6 @@
 import json
 import pytest
 import requests
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -1196,6 +1195,67 @@ def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch
     assert backups.ThreeByThreeBackupCluster.fully_replicated_topology(
         cluster, "docs"
     ) == (8, {81, 82, 83})
+
+
+def test_cluster_restore_identity_requires_a_successful_read():
+    cluster = _topology_cluster(
+        data_api_urls=[f"http://data-{i}/db/v1" for i in range(3)],
+        table_ids={"docs": 7},
+    )
+    denied = requests.Response()
+    denied.status_code = 403
+    responses = iter(
+        [
+            requests.ReadTimeout(),
+            SimpleNamespace(status_code=504),
+            SimpleNamespace(status_code=404),
+            requests.exceptions.SSLError(),
+            denied,
+        ]
+    )
+
+    def get(url, *, timeout):
+        assert url.endswith("/tables/docs")
+        assert timeout == (1.0, 5.0)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    refresh = backups.ThreeByThreeBackupCluster.refresh_table_identity
+    session = SimpleNamespace(get=get)
+    assert not refresh(cluster, "docs", session)
+    observations = cluster.last_table_identity_observations
+    assert observations[0]["error"] == "ReadTimeout"
+    assert [item["status"] for item in observations[1:]] == [504, 404]
+    with pytest.raises(requests.exceptions.SSLError):
+        refresh(cluster, "docs", session)
+    with pytest.raises(requests.HTTPError):
+        refresh(cluster, "docs", session)
+    assert cluster.table_ids["docs"] == 7
+
+
+@pytest.mark.parametrize("data_backend", ["raft", "quepaxa"])
+def test_cluster_replication_requires_the_table_even_with_a_cached_id(data_backend):
+    snapshots = [_replicated_cluster_snapshot(groups=(71,)) for _ in range(3)]
+    for snapshot in snapshots:
+        snapshot["tables"][0]["name"] = "table:physical"
+        snapshot["merged_group_statuses"][0].update(
+            leader_known=data_backend == "raft", voter_set_known=True
+        )
+    cluster = _topology_cluster(
+        data_backend=data_backend,
+        repair_placements=True,
+        metadata_snapshots=lambda: snapshots,
+        table_ids={"docs": 7},
+    )
+    topology = backups.ThreeByThreeBackupCluster.fully_replicated_topology
+    assert topology(cluster, "docs", shard_count=1) == (7, {71})
+    # Placement intents, reports and even the ranges can remain visible
+    # independently of the table definition on a divergent catalog voter.
+    for tables in ([], [{"table_id": 8, "name": "docs"}]):
+        snapshots[2]["tables"] = tables
+        assert topology(cluster, "docs", shard_count=1) is None
 
 
 def test_cluster_replication_returns_topology_without_a_second_probe():

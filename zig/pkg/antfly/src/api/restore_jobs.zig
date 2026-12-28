@@ -21,6 +21,20 @@ const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 pub const Control = struct {
     owner: ?WorkToken = null,
     submitted: ?*bool = null,
+    /// Borrowed for synchronous admission only. A queued job must never
+    /// retain credentials or cancellation callbacks from the HTTP request.
+    request: @import("antfly_local_sources").api_operation.RequestContext = .{},
+
+    pub fn fromRequest(request: @import("antfly_local_sources").api_operation.RequestContext) Control {
+        return .{ .owner = request.restore_work, .submitted = request.sql_completion_submission, .request = request };
+    }
+
+    fn checkLocked(self: Control) !void {
+        // The full checkpoint can renew a lease or call the job store.
+        // Only a nonblocking probe is safe while holding its mutex.
+        try self.request.ensureDeadlineActive();
+        if (self.request.cancellation.isCancelled()) return error.Canceled;
+    }
 };
 
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
@@ -269,12 +283,20 @@ pub const ExecutionGuard = struct {
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
 
     const Token = @import("antfly_local_sources").api_operation.GroupWorkToken;
-    const Methods = struct { capture: *const fn (*anyopaque, u64) anyerror!Token };
+    const Request = @import("antfly_local_sources").api_operation.RequestContext;
+    const Methods = struct { capture: *const fn (*anyopaque, u64, Request) anyerror!Token };
     const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(Methods);
 
     pub fn acquire(self: ExecutionGuard, generation: u64) !?Token {
+        return self.acquireControlled(generation, .{});
+    }
+
+    pub fn acquireControlled(self: ExecutionGuard, generation: u64, request: Request) !?Token {
+        try request.ensureActive();
         const capture_fn = self.capture orelse return null;
-        return try Boundary.call("capture", self.boundary_dispatch, capture_fn, .{ self.ptr, generation });
+        const token = try Boundary.call("capture", self.boundary_dispatch, capture_fn, .{ self.ptr, generation, request });
+        try request.ensureActive();
+        return token;
     }
 };
 
@@ -1186,6 +1208,7 @@ pub const Store = struct {
     }
 
     pub fn startControlled(self: *Store, alloc: std.mem.Allocator, request: StartRequest, allow_new: bool, control: Control) !Admission {
+        try control.request.ensureActive();
         var req = request;
         var generated_key_buf: [37]u8 = undefined;
         if (req.idempotency_key == null) {
@@ -1288,6 +1311,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         try self.requireOwnerLocked(control.owner);
+        try control.checkLocked();
         const submitted = control.submitted;
         if (permit) |value| value.consumeLocked();
         const now_for_prune = nowMillis();
@@ -1310,6 +1334,7 @@ pub const Store = struct {
                 const same_request = try matchesFingerprint(alloc, parsed.value, req, fingerprint);
                 const reauthorize = destinationReauthorizationMatches(parsed.value, req);
                 if (!same_request and !reauthorize) return error.IdempotencyConflict;
+                try control.checkLocked();
                 if (submitted) |observed| observed.* = true;
                 if (reauthorize) {
                     if (parsed.value.staging_attempt_id != 0 and !std.mem.eql(u8, parsed.value.destination_authorization_principal, req.destination_authorization_principal)) return error.RestoreStagingPrincipalImmutable;
@@ -1454,6 +1479,9 @@ pub const Store = struct {
             const key = try jobKey(alloc, job_id);
             defer alloc.free(key);
             const prior_uncertain = self.unconfirmed_sizes.contains(job_id);
+            // Packing the immutable inputs can use the remaining request
+            // budget. Check before reserving state or submitting anything.
+            try control.checkLocked();
             try self.reservePersistenceLocked(job_id, footprint);
             var retired_expired = false;
             while (true) {
@@ -1534,9 +1562,10 @@ pub const Store = struct {
             return err;
         };
         defer admitted.deinit();
-        if (self.replicated == null) if (submitted) |observed| {
-            observed.* = true;
-        };
+        if (self.replicated == null) {
+            try control.checkLocked();
+            if (submitted) |observed| observed.* = true;
+        }
         const had_inputs = self.inputs.contains(job_id);
         errdefer if (!had_inputs and !self.jobs.contains(job_id)) self.discardInputLocked(job_id);
         self.cacheAdmissionInputsLocked(alloc, job_id, admitted.value.cluster_binding_sha256, prepared) catch |err| {
@@ -1757,10 +1786,14 @@ pub const Store = struct {
     }
 
     pub fn existingGenerationAdmission(self: *Store, alloc: std.mem.Allocator, req: StartRequest) !?[]u8 {
+        return self.existingGenerationAdmissionAssigned(alloc, req, null);
+    }
+
+    pub fn existingGenerationAdmissionAssigned(self: *Store, alloc: std.mem.Allocator, req: StartRequest, owner: ?WorkToken) !?[]u8 {
         if (!req.source_kind.compoundStaging()) return error.InvalidRestoreJobScope;
         const key = req.idempotency_key orelse return null;
         const id = try jobIdForIdempotency(alloc, req.idempotency_namespace, key);
-        const encoded = (try self.load(alloc, id)) orelse return null;
+        const encoded = (try self.loadAssigned(alloc, id, owner)) orelse return null;
         errdefer alloc.free(encoded);
         const parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{});
         defer parsed.deinit();
@@ -1774,11 +1807,11 @@ pub const Store = struct {
 
     /// A retry with the same public request keeps the original generation.
     /// Resolve its stored binding before consulting the repository's ref.
-    pub fn existingNativeBackupAdmission(self: *Store, alloc: std.mem.Allocator, req: StartRequest, policy_id: [16]u8) !?[]u8 {
+    pub fn existingNativeBackupAdmission(self: *Store, alloc: std.mem.Allocator, req: StartRequest, policy_id: [16]u8, owner: ?WorkToken) !?[]u8 {
         if (req.source_kind != .native_encrypted_table or req.native_backup != null) return error.InvalidRestoreJobScope;
         const key = req.idempotency_key orelse return null;
         const id = try jobIdForIdempotency(alloc, req.idempotency_namespace, key);
-        const encoded = (try self.loadRecord(alloc, id)) orelse return null;
+        const encoded = ((try self.observeRecordAssigned(alloc, id, owner)) orelse return null).record;
         errdefer alloc.free(encoded);
         const parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{});
         defer parsed.deinit();
@@ -1805,9 +1838,14 @@ pub const Store = struct {
     };
 
     pub fn observeRecord(self: *Store, alloc: std.mem.Allocator, job_id: u64) !?Observation {
+        return self.observeRecordAssigned(alloc, job_id, null);
+    }
+
+    fn observeRecordAssigned(self: *Store, alloc: std.mem.Allocator, job_id: u64, owner: ?WorkToken) !?Observation {
         try self.refreshReplicatedJob(alloc, job_id, false);
         self.lock();
         defer self.mutex.unlock();
+        try self.requireOwnerLocked(owner);
         const encoded = self.jobs.get(job_id) orelse return null;
         return .{
             .job_id = job_id,
@@ -2444,10 +2482,12 @@ pub const Store = struct {
     }
 
     pub fn cancelControlled(self: *Store, alloc: std.mem.Allocator, job_id: u64, control: Control) !?[]u8 {
+        try control.request.ensureActive();
         try self.refreshReplicatedJob(alloc, job_id, false);
         self.lock();
         defer self.mutex.unlock();
         try self.requireOwnerLocked(control.owner);
+        try control.checkLocked();
         const current = self.jobs.get(job_id) orelse return null;
         if (control.submitted) |submitted| submitted.* = true;
         return try self.cancelLocked(alloc, current);
@@ -6309,14 +6349,14 @@ test "native encrypted restore jobs retain immutable archive and target policy a
     try std.testing.expectEqual(pin, winner.value.native_backup.?);
     var unbound = request;
     unbound.native_backup = null;
-    const replayed_without_ref = (try store.existingNativeBackupAdmission(a, unbound, pin.destination_policy_id)).?;
+    const replayed_without_ref = (try store.existingNativeBackupAdmission(a, unbound, pin.destination_policy_id, null)).?;
     defer a.free(replayed_without_ref);
     const replayed_job = try std.json.parseFromSlice(JobState, a, replayed_without_ref, .{});
     defer replayed_job.deinit();
     try std.testing.expectEqual(pin, replayed_job.value.native_backup.?);
-    try std.testing.expectError(error.IdempotencyConflict, store.existingNativeBackupAdmission(a, unbound, @splat(21)));
+    try std.testing.expectError(error.IdempotencyConflict, store.existingNativeBackupAdmission(a, unbound, @splat(21), null));
     unbound.location = "file:///different";
-    try std.testing.expectError(error.IdempotencyConflict, store.existingNativeBackupAdmission(a, unbound, pin.destination_policy_id));
+    try std.testing.expectError(error.IdempotencyConflict, store.existingNativeBackupAdmission(a, unbound, pin.destination_policy_id, null));
     request.native_backup.?.source.manifest_sha256[0] ^= 1;
     try std.testing.expectError(error.IdempotencyConflict, store.start(a, request));
     request.native_backup = pin;
@@ -6431,6 +6471,12 @@ test "restore admission fences queued controls after ownership returns to the sa
         const id = try jobIdForIdempotency(a, req.idempotency_namespace, req.idempotency_key.?);
         var submitted = false;
         const paused: Control = .{ .owner = owner, .submitted = &submitted };
+        var expired = paused;
+        expired.request.deadline_ns = 0;
+        try std.testing.expectError(error.DeadlineExceeded, store.startControlled(a, req, true, expired));
+        try std.testing.expectError(error.DeadlineExceeded, expired.checkLocked());
+        try std.testing.expect(!submitted);
+        try std.testing.expectEqual(0, persistence.rows.count());
         owner.node = 2;
         owner.generation = 8;
         try store.prepareReplicatedAssignment(a, 8, owner);
@@ -6448,7 +6494,15 @@ test "restore admission fences queued controls after ownership returns to the sa
         const bytes = try store.start(a, req);
         defer a.free(bytes);
         try std.testing.expectError(error.NotLeader, store.loadAssigned(a, id, paused.owner));
+        var rewrite = req;
+        rewrite.source_kind = .schema_rewrite;
+        try std.testing.expectError(error.NotLeader, store.existingGenerationAdmissionAssigned(a, rewrite, paused.owner));
+        var native = req;
+        native.source_kind = .native_encrypted_table;
+        try std.testing.expectError(error.NotLeader, store.existingNativeBackupAdmission(a, native, @splat(1), paused.owner));
         try std.testing.expectError(error.NotLeader, store.cancelControlled(a, id, paused));
+        expired.owner = owner;
+        try std.testing.expectError(error.DeadlineExceeded, store.cancelControlled(a, id, expired));
         try std.testing.expect(!submitted);
         const record = (try store.loadAssigned(a, id, owner)).?;
         defer a.free(record);

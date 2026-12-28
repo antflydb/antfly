@@ -655,7 +655,8 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
     const key = std.fmt.bytesToHex(operation_digest, .lower);
     const idempotency_namespace = "native-unlogged-recovery";
     const job_id = try jobs.jobIdForIdempotency(backing, idempotency_namespace, &key);
-    if (try server.restore_job_store.load(backing, job_id)) |existing| {
+    const control = try server.restoreAdmissionControl(input);
+    if (try server.restore_job_store.loadAssigned(backing, job_id, control.owner)) |existing| {
         diagnoseNativeResetJob(backing, existing);
         backing.free(existing);
         diagnostic_stage.* = .existing_job;
@@ -790,7 +791,7 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
     // No native image has been opened and no user SQL effect has occurred.
     // The existing metadata job admission rechecks all lost epochs, closure,
     // catalog revision and native capabilities before loss fence publication.
-    const admission = try server.restore_job_store.startRecoverableObserved(a, .{ .scope = .cluster, .source_kind = .empty_generation, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = "", .generation_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) }, true, null);
+    const admission = try server.restore_job_store.startControlled(a, .{ .scope = .cluster, .source_kind = .empty_generation, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = "", .generation_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) }, true, control);
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {
             var outcomes: std.atomic.Value(u8) = .init(0);

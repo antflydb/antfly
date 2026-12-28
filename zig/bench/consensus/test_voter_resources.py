@@ -5,6 +5,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from importlib.util import find_spec
@@ -12,10 +13,67 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from hosted_agent_recovery import server_command
-from voter_resources import VoterSamples, sample_voters
+from voter_resources import (
+    VoterSamples,
+    append_sync_totals,
+    append_sync_windows,
+    sample_voters,
+)
 
 
 class VoterResourceTests(unittest.TestCase):
+    def test_append_sync_keeps_killed_voter_but_excludes_setup_and_partial_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "data.log"
+            metadata = Path(directory) / "metadata.log"
+            data.write_bytes(b"antfly_append_sync ns=999 ok=1\n")
+            metadata.write_bytes(b"old line")
+            groups = {"metadata": {1: object()}, "data": {2: object()}}
+            logs = {"metadata": {1: metadata}, "data": {2: data}}
+            windows = append_sync_windows(groups, logs)
+            groups["data"].pop(2)
+            logs["data"].pop(2)
+            with data.open("ab") as log:
+                log.write(b"antfly_append_sync ns=10 ok=1\nother log\n")
+                log.write(
+                    b"antfly_append_sync ns=7 ok=1\nantfly_append_sync ns=888 ok=1"
+                )
+            with metadata.open("ab") as log:
+                log.write(
+                    b"antfly_append_sync ns=777 ok=1\nantfly_append_sync ns=11 ok=1\n"
+                )
+            self.assertEqual(
+                append_sync_totals(windows),
+                {
+                    "data": {"append_sync_calls": 2, "append_sync_ns": 17},
+                    "metadata": {"append_sync_calls": 1, "append_sync_ns": 11},
+                    "cluster": {"append_sync_calls": 3, "append_sync_ns": 28},
+                },
+            )
+
+    def test_append_sync_rejects_invalid_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "voter.log"
+            path.write_bytes(b"setup\n")
+            logs = {"data": {1: path, 2: path}}
+            with self.assertRaisesRegex(ValueError, "one log per voter"):
+                append_sync_windows({"data": [1, 2]}, logs)
+            windows = append_sync_windows({"data": [1]}, logs)
+            for tail, reason in (
+                (b"antfly_append_sync ns=100 ok=0\n", "Failed"),
+                (b"antfly_append_sync ns=oops ok=1\n", "Invalid"),
+            ):
+                path.write_bytes(b"setup\n" + tail)
+                with self.assertRaisesRegex(ValueError, reason):
+                    append_sync_totals(windows)
+            path.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                append_sync_totals(windows)
+            path.rename(path.with_suffix(".old"))
+            path.write_bytes(b"setup\nantfly_append_sync ns=10 ok=1\n")
+            with self.assertRaisesRegex(ValueError, "replaced"):
+                append_sync_totals(windows)
+
     def test_role_selection(self):
         binary = Path("bin/antfly")
         for role in ("metadata", "data"):

@@ -39,6 +39,7 @@ from .index_controls import (
     IndexPayloads,
     SecondaryWal,
     checkpoint_members,
+    generation_target,
     native_member,
     posting_authority,
     posting_index_name,
@@ -206,6 +207,46 @@ def _payload_files(lane):
         yield path
 
 
+def _empty_locator(store, pointer):
+    # Opening a published index may leave empty WAL/run directories at the
+    # original location. Any other member still requires full store checks.
+    return stat.S_ISDIR(store.lstat().st_mode) and all(
+        path == pointer
+        or (
+            path.name in ("wal", "runs")
+            and stat.S_ISDIR(path.lstat().st_mode)
+            and not any(path.iterdir())
+        )
+        for path in store.iterdir()
+    )
+
+
+def _verify_active_store(verify, primary, pointer, name, subdir, verified):
+    def receipt(path, kind):
+        if not path.is_file() or not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"missing active index control: {path}")
+        report = verify("index-artifact", path, kind, "0", name)
+        _require_fields(
+            report,
+            path,
+            format="directory_index_artifact",
+            kind=kind,
+            artifact_id=0,
+            index_cipher="aes256-gcm",
+            native_v2=False,
+        )
+        return report.get("target_sha256")
+
+    target = receipt(pointer, "active_index_root")
+    for store in verified:
+        root = store.parent if subdir else store
+        if target and generation_target(primary, root, name) == target:
+            if receipt(root / GENERATION, "index_generation") == target:
+                return
+            raise ValueError(f"mismatched active index generation: {root}")
+    raise ValueError(f"missing authenticated active index data: {pointer}")
+
+
 def index_lsm_stores(primary, name, subdir=""):
     """Enumerate the live primary and its repair shadows, excluding frozen roots."""
     return [
@@ -219,12 +260,17 @@ def index_lsm_stores(primary, name, subdir=""):
 
 def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
+    canonical = primary / "indexes" / name
+    pointer = canonical / ROOT_POINTER
+    published = pointer.exists() or pointer.is_symlink()
     stores = index_lsm_stores(primary, name, subdir)
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
     verified = set()
     # A cold follower may have flushed all WAL segments into immutable runs.
     for store in stores:
+        if published and store == canonical / subdir and _empty_locator(store, pointer):
+            continue
         if not (store / "wal.protection").is_file():
             raise ValueError(f"missing WAL protection: {store}")
         # A physical probe can cover only one index. Classify its WAL with
@@ -299,6 +345,8 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
             verified.add(store)
     if not verified:
         raise ValueError(f"no authenticated {scope} index data: {primary}")
+    if published:
+        _verify_active_store(verify, primary, pointer, name, subdir, verified)
     return verified
 
 

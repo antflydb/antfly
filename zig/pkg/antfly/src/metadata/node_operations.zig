@@ -102,7 +102,8 @@ pub const Operations = struct {
         if (!self.source.supports_upsert_node) return error.UnsupportedOperation;
         const upsert_node = self.source.vtable.upsert_node.?;
 
-        var snapshot = try self.source.vtable.snapshot(self.source.ptr);
+        var snapshot = self.source.vtable.snapshot(self.source.ptr) catch |err|
+            return metadata_authority.beforeTopologyIntent(err);
         defer self.source.vtable.free_snapshot(self.source.ptr, &snapshot);
         try preserveLifecycleAndDrainIntent(alloc, snapshot.nodes, snapshot.stores, registration);
 
@@ -412,6 +413,66 @@ test "metadata node lifecycle preserves non-admission proof only before its firs
     try continuous.requestShutdown(std.testing.allocator, .{}, 9);
     try std.testing.expectEqual(@as(usize, 3), source.shutdown_calls);
     try std.testing.expectEqual(@as(usize, 1), source.reallocate_calls);
+}
+
+test "metadata node registration separates its initial snapshot from a partially applied registration" {
+    const SourceFixture = struct {
+        failure: ?anyerror = null,
+        submitted: usize = 0,
+
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.failure) |err| return err;
+            return .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .nodes = &.{},
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+        fn freeSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn node(ptr: *anyopaque, alloc: std.mem.Allocator, record: table_manager.NodeRecord) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.submitted += 1;
+            table_manager.freeNode(alloc, record);
+        }
+        fn store(_: *anyopaque, alloc: std.mem.Allocator, record: table_manager.StoreRecord) !void {
+            table_manager.freeStore(alloc, record);
+            return error.MetadataMutationNotApplied;
+        }
+    };
+    var fixture: SourceFixture = .{};
+    const ops: Operations = .{ .source = .{
+        .ptr = &fixture,
+        .vtable = &.{
+            .snapshot = SourceFixture.snapshot,
+            .free_snapshot = SourceFixture.freeSnapshot,
+            .upsert_node = SourceFixture.node,
+            .upsert_store = SourceFixture.store,
+        },
+        .supports_upsert_node = true,
+        .supports_upsert_store = true,
+    } };
+    var registration: Registration = .{
+        .node = try table_manager.cloneNode(std.testing.allocator, .{ .node_id = 9 }),
+    };
+    defer registration.deinit(std.testing.allocator);
+    registration.store = try table_manager.cloneStore(std.testing.allocator, .{ .store_id = 9, .node_id = 9 });
+    for ([_]anyerror{ error.MetadataLinearizableReadTimeout, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch }) |err| {
+        fixture.failure = err;
+        try std.testing.expectError(error.MetadataMutationNotApplied, ops.register(std.testing.allocator, .{}, &registration));
+        try std.testing.expect(registration.node != null and registration.store != null);
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+    }
+    fixture.failure = error.Forbidden;
+    try std.testing.expectError(error.Forbidden, ops.register(std.testing.allocator, .{}, &registration));
+    fixture.failure = null;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, ops.register(std.testing.allocator, .{}, &registration));
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
 
 test "metadata node operations preserve pending finalization on shutdown retry" {

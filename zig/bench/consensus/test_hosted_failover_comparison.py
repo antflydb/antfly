@@ -20,6 +20,7 @@ from hosted_catalog_recovery import (
     CrashRead,
     UnconfirmedIncrement,
     assert_mixed_document,
+    assert_storage_error_transport,
     catalog_sequence_identities,
     check_counter_history,
     crash_payload,
@@ -46,6 +47,7 @@ from hosted_failover_comparison import (
     trial_medians,
     trial_metrics,
     verify,
+    verify_append_sync,
     verify_voter_counts,
 )
 
@@ -158,6 +160,24 @@ class RecoverySnapshotTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "voter.log"
+            before = b"runtime boundary unclassified error=Earlier\n"
+            log.write_bytes(before + b"apply deferred err=ApplyStorageFull\n")
+            assert_storage_error_transport(log, len(before))
+            for marker in (
+                b"runtime boundary unclassified error=ApplyStorageFull",
+                b"untransportable error method=replicated_work err=RecoveryRequired",
+                b"RuntimeBoundaryFailure",
+            ):
+                with self.subTest(marker=marker), self.assertRaises(AssertionError):
+                    log.write_bytes(before + marker + b"\n" + b"other\n" * 1024)
+                    assert_storage_error_transport(log, len(before))
+            log.write_bytes(b"")
+            with self.assertRaisesRegex(AssertionError, "truncated"):
+                assert_storage_error_transport(log, len(before))
+
     def test_catalog_totals_keep_rare_retries_and_unknowns_separate(self):
         clean = {
             "count": 64,
@@ -291,6 +311,24 @@ class ComparisonTests(unittest.TestCase):
         completions = (t for t in [14_000_000, 1_750_000, 19_000_000, 1_000_000])
         self.assertEqual(longest_ack_gap_ms(completions), 12.25)
 
+    def test_append_sync_requires_each_active_role_and_balanced_totals(self):
+        samples = {
+            "data": {"append_sync_calls": 4, "append_sync_ns": 100},
+            "metadata": {"append_sync_calls": 0, "append_sync_ns": 0},
+            "cluster": {"append_sync_calls": 4, "append_sync_ns": 100},
+        }
+        verify_append_sync(samples, "public_voter_crash")
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            verify_append_sync(samples, "metadata_crash")
+        samples["metadata"].update(append_sync_calls=1, append_sync_ns=10)
+        with self.assertRaisesRegex(ValueError, "cluster"):
+            verify_append_sync(samples, "steady")
+        samples["cluster"].update(append_sync_calls=5, append_sync_ns=110)
+        verify_append_sync(samples, "steady")
+        del samples["data"]["append_sync_ns"]
+        with self.assertRaisesRegex(ValueError, "data"):
+            verify_append_sync(samples, "steady")
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
@@ -302,6 +340,8 @@ class ComparisonTests(unittest.TestCase):
             "metadata": {"sampled_cpu_s": 0.5, "sampled_peak_rss_bytes": 20},
             "cluster": {
                 "sampled_disk_write_bytes": 1024,
+                "append_sync_calls": 6,
+                "append_sync_ns": 160,
                 "sampled_cpu_s": 2,
                 "sampled_peak_rss_bytes": 50,
                 "sampled_peak_threads": 20,
@@ -320,6 +360,8 @@ class ComparisonTests(unittest.TestCase):
         row["updates"]["longest_ack_gap_ms"] = 0
         row["catalog_creates"]["longest_ack_gap_ms"] = 250
         first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["append_sync_calls"], 6)
+        self.assertEqual(first["append_sync_ns"], 160)
         self.assertEqual(first["longest_catalog_ack_gap_ms"], 250)
         self.assertEqual(first["longest_update_ack_gap_ms"], 0)
         self.assertEqual(first["retained_allocated_bytes"], 48)

@@ -76,29 +76,30 @@ def managed_cases(*variants, columns=False):
     return {"test_managed_enrollment": tests}
 
 
-# Exercise both catalog engines with Raft data voters. Preserve the original
-# catch-up IDs for Raft. Replacement adds a fourth, independently enrolled root.
+# Exercise both catalogs and the QuePaxa ordinary shard host. All three
+# profiles still use the protected file cohort's dedicated Raft voters.
+MANAGED_CHECKPOINTS = managed_cases(
+    *(
+        variant + suffix
+        for variant in (
+            "document-strict-pq-compacted-catchup",
+            "document-field-roles-strict-pq-catchup",
+            "relational-strict-pq-compacted-catchup",
+            "relational-aes-strict-pq-compacted-catchup",
+        )
+        for suffix in ("", "-quepaxa", "-quepaxa-host")
+    )
+)
+
 REPLACEMENT_TEST = "test_managed_checkpoint_replacement_cold_reopen"
 REPLACEMENT_CATALOGS = ("raft", "quepaxa")
 REPLACEMENT_CASES = {
     f"test_managed_checkpoint_replacement.py::{REPLACEMENT_TEST}[{catalog}]": catalog
     for catalog in REPLACEMENT_CATALOGS
 }
-MANAGED_CHECKPOINTS = {
-    **managed_cases(
-        *(
-            variant + suffix
-            for variant in (
-                "document-field-roles-strict-pq-catchup",
-                "relational-aes-strict-pq-compacted-catchup",
-            )
-            for suffix in ("", "-quepaxa")
-        )
-    ),
-    "test_managed_checkpoint_replacement": {
-        "test_managed_checkpoint_owner_seals_surviving_voter": REPLACEMENT_CATALOGS,
-        REPLACEMENT_TEST: REPLACEMENT_CATALOGS,
-    },
+MANAGED_CHECKPOINTS["test_managed_checkpoint_replacement"] = {
+    "test_managed_checkpoint_owner_seals_surviving_voter": REPLACEMENT_CATALOGS,
+    REPLACEMENT_TEST: REPLACEMENT_CATALOGS,
 }
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 RESTORE_FOCUS = "encrypted-quepaxa-restore"
@@ -326,7 +327,15 @@ VOLUME_FOCUSES = (
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
     "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_data_raft_rolling_peer_tls": (None,),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
+# Backend and shard count for every remounted cluster. The rolling
+# profiles use the same one-shard workload on both engines.
+PEER_STORAGE = {
+    "test_data_raft_requires_post_quantum_tls": ("raft", 3),
+    "test_data_raft_rolling_peer_tls": ("raft", 1),
+    "test_quepaxa_peers_require_post_quantum_tls": ("quepaxa", 1),
 }
 # Independent expectations for the TLS group, test certificate and outcome.
 ISSUER_PROFILES = {
@@ -580,7 +589,7 @@ FOCUSED = {
     },
     ROTATION_FOCUS: {
         "test_managed_enrollment": {
-            "test_live_replica_rotation_waits_for_quorum": (None,),
+            "test_live_replica_rotation_waits_for_quorum": ("raft", "quepaxa"),
         }
     },
     MANAGED_SQL_FOCUS: {
@@ -640,13 +649,7 @@ FOCUSED = {
     },
     PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     PEER_DISK_FOCUS: {
-        "test_post_quantum_ingress": {
-            test: PEER_CASES[test]
-            for test in (
-                "test_data_raft_requires_post_quantum_tls",
-                "test_quepaxa_peers_require_post_quantum_tls",
-            )
-        },
+        "test_post_quantum_ingress": {test: PEER_CASES[test] for test in PEER_STORAGE},
     },
     SIGNED_NATIVE_FOCUS: SIGNED_NATIVE,
     NATIVE_FOCUS: {
@@ -718,6 +721,8 @@ FOCUSED = {
             "test_encrypted_lost_volume_recovery": (
                 "raft-document",
                 "raft-relational",
+                "quepaxa-restore-document",
+                "quepaxa-restore-relational",
                 "quepaxa-document",
                 "quepaxa-relational",
             ),
@@ -2058,9 +2063,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
             # local auth, session and apply roots plus four directories per shard.
-            backend, shards = (
-                ("raft", 3) if "::test_data_raft_" in name else ("quepaxa", 1)
-            )
+            test = case.get("name").partition("[")[0]
+            backend, shards = PEER_STORAGE[test]
             stores = 3 * (3 + 3 + 4 * shards)
             props = case.findall("./properties/property[@name='peer_recovery']")
             pending["peer_recovery"].difference_update(props)
@@ -2403,6 +2407,7 @@ def qualify_focused(
     if focus == S3_FOCUS:
         env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
+        ROTATION_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
         SECONDARY_FOCUS,

@@ -1359,6 +1359,7 @@ const LocalStandaloneMetadata = struct {
                 .linearizable_routing_snapshot = catalogRoutingSnapshot,
                 .free_routing_snapshot = catalogFreeRoutingSnapshot,
                 .create_table = createTable,
+                .create_table_with_receipt = createTableWithReceipt,
                 .replace_table_definition = replaceTableDefinition,
                 .replication_sources_supported = replicationSourcesSupported,
                 .get_lake_index_lifecycle = if (durable) getLakeIndexLifecycle else null,
@@ -5424,6 +5425,10 @@ const LocalStandaloneMetadata = struct {
     }
 
     pub fn createTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {
+        _ = try createTableWithReceipt(ptr, alloc, table_name, req);
+    }
+
+    fn createTableWithReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !?antfly.metadata.topology_protocol.CreateReceipt {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
@@ -5443,6 +5448,10 @@ const LocalStandaloneMetadata = struct {
         for (ranges) |range| try mutation.upsertRange(self, range);
         self.epoch +|= 1;
         try self.commitCatalogCreate(alloc, &mutation, .{ .table = table, .ranges = ranges });
+        // A direct standalone CREATE can reuse a name-derived ID. Keep the
+        // mutation epoch that committed this reservation under the same lock.
+        if (self.epoch == std.math.maxInt(u64)) return null;
+        return .{ .table_id = table.table_id, .fence = .{ .transition = self.epoch } };
     }
 
     // The caller owns the shared mutation barrier and catalog lock. The WAL
@@ -5770,6 +5779,7 @@ const LocalStandaloneMetadata = struct {
         defer locked.deinit();
         const table = self.findTableByNameLocked(target.name) orelse return if (target.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
         target.check(table.table_id) catch return error.TableDropBindingChanged;
+        try target.checkCreation(self.epoch, self.systemCatalogState().revision);
         if (table.storage_migration != null) return error.VectorMigrationActive;
         const table_id = table.table_id;
         const ranges = try self.manager.listRanges(alloc);
@@ -18301,6 +18311,9 @@ test "standalone native SQL connection enrolls the real durable producer before 
     defer a.free(catalog_path);
     var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", ".", catalog_path, runtime.ptr(), null, .local);
     defer metadata.deinit();
+    // Startup publishes the catalog protocol before opening the SQL listener.
+    var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
+    try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
     const early = metadata.statusSource();
     try std.testing.expect(!early.vtable.supports_sql_command_ownership);
     const session_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/owner-sessions", .{tmp.sub_path});
@@ -18315,9 +18328,12 @@ test "standalone native SQL connection enrolls the real durable producer before 
     // An already borrowed startup view stays conservative; the actual API is
     // constructed only after binding the same store used by its registry.
     try std.testing.expect(!early.vtable.supports_sql_command_ownership);
-    var router = antfly.public_api.table_router.CatalogBackedGroupRouter.init(metadata.catalogSource(), 1);
-    var server = ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr(), .session_store = &sessions, .session_router = router.router(), .session_maintenance_local_only = true, .deployment_mode = .standalone }, metadata.statusSource(), null, null);
+    // Standalone SQL leases use issuer zero, as in the server without a
+    // distributed session router. The physical table still lives on node 1.
+    var server = ApiHttpServer.init(a, .{ .backend_runtime = runtime.ptr(), .session_store = &sessions, .session_maintenance_local_only = true, .deployment_mode = .standalone }, metadata.statusSource(), null, null);
     defer server.deinit();
+    const issuer = server.localSessionNodeId();
+    try std.testing.expectEqual(@as(u64, 0), issuer);
     const HTTP = struct {
         fn open(api: *ApiHttpServer) ![32]u8 {
             var handler: antfly.public_api.httpx_handler.AntflyApiHandler = .{ .api_server = api };
@@ -18329,6 +18345,7 @@ test "standalone native SQL connection enrolls the real durable producer before 
             defer context.deinit();
             var response = try handler.openSQLConnection(&context);
             defer response.deinit();
+            if (response.status.code != 200) std.debug.print("standalone SQL enrollment failed: {s}\n", .{response.body orelse ""});
             try std.testing.expectEqual(@as(u16, 200), response.status.code);
             const Body = struct { connection_id: []const u8 };
             var parsed = try std.json.parseFromSlice(Body, std.testing.allocator, response.body.?, .{ .ignore_unknown_fields = true });
@@ -18346,15 +18363,18 @@ test "standalone native SQL connection enrolls the real durable producer before 
     defer enrolled.deinit();
     try std.testing.expectEqual(producer.Phase.idle, enrolled.value.phase);
     try std.testing.expectEqual(connection, enrolled.value.registration.connection);
+    try std.testing.expect(enrolled.value.registration.standalone);
+    try std.testing.expectEqual(issuer, enrolled.value.registration.lease.node);
     var native: @import("../api/sql/session/command_execution.zig").Native = .{ .server = &server, .context = .{} };
     const controller = try native.controller(connection, null);
     var loan = try controller.take(a, @splat(4));
     errdefer loan.finish(a) catch {};
     const owner = loan.relation_owner orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &enrolled.value.instance, &owner.execution_instance);
-    var other = try @import("../api/sql/session/connections.zig").load(&sessions, a, foreign_connection, "", 1, platform_time.realtimeNs() / std.time.ns_per_ms);
+    try std.testing.expectEqual(issuer, owner.issuer_node_id);
+    var other = try @import("../api/sql/session/connections.zig").load(&sessions, a, foreign_connection, "", issuer, platform_time.realtimeNs() / std.time.ns_per_ms);
     defer other.deinit();
-    const foreign = try @import("../api/sql/catalog/relation_lifetimes.zig").ownerFromConnection(other.value, controller.instance, 1);
+    const foreign = try @import("../api/sql/catalog/relation_lifetimes.zig").ownerFromConnection(other.value, controller.instance, issuer);
     const descriptor = (try @import("../api/sql/catalog/relation_lifetimes.zig").descriptor(.temporary, .preserve_rows, 1, 1, @splat(9), 1, owner)).?;
     try std.testing.expectError(error.SqlTemporaryRelationNotOwned, descriptor.requireConnectionOwner(foreign));
     var substituted = owner;
@@ -18378,21 +18398,21 @@ test "standalone metadata advertises a linearizable owned snapshot" {
     defer alloc.free(catalog_path);
     var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://127.0.0.1:8080", ".", catalog_path, backend_runtime.ptr(), null, .local);
     defer metadata.deinit();
-    try metadata.manager.upsertTable(.{ .table_id = 7, .name = "docs" });
-    try metadata.manager.upsertRange(.{
-        .group_id = 7001,
-        .table_id = 7,
-        .start_key = "",
-    });
-    metadata.epoch = 9;
-
     const source = metadata.statusSource();
+    // A coherent read refreshes the in-memory view from the durable catalog.
+    // Capture the real creation cut and retain it across the later drop.
+    const created = (try source.createTableWithReceipt(alloc, "docs", .{})).?;
+    const epoch = created.fence.transition;
     try std.testing.expect(source.vtable.compare_and_set_backup_cohort != null);
     try std.testing.expect(source.vtable.apply_restore_staging != null);
     var snapshot = (try source.linearizableSnapshot(.{})) orelse return error.TestUnexpectedResult;
     defer source.freeAdminSnapshot(&snapshot);
-    try std.testing.expectEqual(@as(u64, 9), snapshot.status.metadata_epoch);
+    try std.testing.expectEqual(epoch, snapshot.status.metadata_epoch);
     try std.testing.expectEqual(@as(usize, 1), snapshot.tables.len);
+    try std.testing.expectEqual(created.table_id, snapshot.tables[0].table_id);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.ranges.len);
+    const group = snapshot.ranges[0].group_id;
+    try std.testing.expect(group != 0);
     try std.testing.expectEqualStrings("docs", snapshot.tables[0].name);
 
     // Scheduled repair must resolve a complete physical descriptor without
@@ -18402,13 +18422,13 @@ test "standalone metadata advertises a linearizable owned snapshot" {
         alloc,
         catalog,
         "docs",
-        7001,
+        group,
         platform_time.monotonicNs() + std.time.ns_per_s,
     )).?;
     defer descriptor.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 7), descriptor.table_id);
+    try std.testing.expectEqual(created.table_id, descriptor.table_id);
     try std.testing.expectEqualStrings(metadata.manager.findTableByName("docs").?.schema_json, descriptor.schema_json);
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, antfly.public_api.table_catalog.tableGroupDescriptorProjection(alloc, catalog, "docs", 7001, 0));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, antfly.public_api.table_catalog.tableGroupDescriptorProjection(alloc, catalog, "docs", group, 0));
 
     try metadata.setApiUrl("http://127.0.0.1:49152");
     var rebound_snapshot = (try source.linearizableSnapshot(.{})) orelse return error.TestUnexpectedResult;
@@ -18418,9 +18438,11 @@ test "standalone metadata advertises a linearizable owned snapshot" {
 
     var dropped = try source.dropTableExact(alloc, "docs");
     defer dropped.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 7), dropped.table_id);
-    try std.testing.expectEqualSlices(u64, &.{7001}, dropped.group_ids);
+    try std.testing.expectEqual(created.table_id, dropped.table_id);
+    try std.testing.expectEqualSlices(u64, &.{group}, dropped.group_ids);
     try std.testing.expect(metadata.findTableByNameLocked("docs") == null);
+    try std.testing.expectEqualStrings("docs", snapshot.tables[0].name);
+    try std.testing.expectEqual(epoch, snapshot.status.metadata_epoch);
 }
 
 test "standalone schema mutation supports atomic merge patch and version CAS" {
@@ -19173,16 +19195,17 @@ test "system catalog standalone checkpoint preserves bindings and rolls back und
     try std.testing.expectEqual(table.table_id, listing.value.entries[0].table.table_id);
     const exported = try metadata.catalogSource().exportCatalog(alloc);
     defer alloc.free(exported);
-    var seed = try std.json.parseFromSlice(antfly.hot_standby.seed_materialization.LogicalCatalog, alloc, exported, .{});
-    defer seed.deinit();
-    try std.testing.expect(seed.value.system_catalog != null);
+    var logical = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").Export, alloc, exported, .{});
+    defer logical.deinit();
+    const seed = antfly.hot_standby.seed_materialization.LogicalCatalog.fromExport(logical.value);
+    try std.testing.expect(seed.system_catalog != null);
     const destination = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/seeded/catalog.json", .{tmp.sub_path});
     defer alloc.free(destination);
     try fs_paths.createDirPathPortable(std.testing.io, std.fs.path.dirname(destination).?);
     {
         var file = try std.Io.Dir.cwd().createFile(std.testing.io, destination, .{});
         defer file.close(std.testing.io);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, seed.value, .{ .emit_null_optional_fields = false });
+        const encoded = try std.json.Stringify.valueAlloc(alloc, seed, .{ .emit_null_optional_fields = false });
         defer alloc.free(encoded);
         try file.writeStreamingAll(std.testing.io, encoded);
     }
@@ -20472,11 +20495,14 @@ test "standalone table storage defaults persist for object tables across reopen 
     defer backend.deinit();
     var previous_generation: u64 = 0;
     var previous_table_id: u64 = 0;
+    var original: antfly.metadata.topology_protocol.CreateReceipt = undefined;
+    var replacement: antfly.metadata.topology_protocol.CreateReceipt = undefined;
     {
         var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", ".", path, backend.ptr(), null, .local);
         defer metadata.deinit();
-        try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
+        original = (try LocalStandaloneMetadata.createTableWithReceipt(&metadata, a, "objects", .{ .storage = .{ .engine = .object } })).?;
         const table = metadata.manager.findTableByName("objects").?;
+        try std.testing.expectEqual(table.table_id, original.table_id);
         try std.testing.expectEqual(@as(u32, 0), table.min_ranges);
         try std.testing.expectEqual(@as(u16, 0), table.desired_replica_count);
         try std.testing.expectEqual(@as(usize, 0), metadata.manager.ranges.count());
@@ -20491,13 +20517,26 @@ test "standalone table storage defaults persist for object tables across reopen 
         try std.testing.expectEqual(previous_generation, metadata.manager.findTableByName("objects").?.object_storage_generation);
         try std.testing.expectError(error.TableVisibilityTimeout, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "former-name", .demand = .{ .retired_table = previous_table_id } }));
         try std.testing.expectError(error.InvalidTableId, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = 0 } }));
-        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects", .expected_table_id = previous_table_id });
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, original.dropTarget("objects"));
         defer dropped.deinit(a);
         try LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = previous_table_id } });
-        try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
+        replacement = (try LocalStandaloneMetadata.createTableWithReceipt(&metadata, a, "objects", .{ .storage = .{ .engine = .object } })).?;
         const recreated = metadata.manager.findTableByName("objects").?;
         try std.testing.expect(recreated.table_id != previous_table_id or recreated.object_storage_generation != previous_generation);
+        try std.testing.expect(replacement.fence.transition > original.fence.transition);
+        try std.testing.expectError(error.TableDropBindingChanged, LocalStandaloneMetadata.dropTableExact(&metadata, a, original.dropTarget("objects")));
         try std.testing.expectEqual(@as(usize, 0), metadata.manager.ranges.count());
+    }
+    {
+        var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", ".", path, backend.ptr(), null, .local);
+        defer metadata.deinit();
+        // Force the same-ID case even on a store which allocates a fresh ID.
+        var stale = original.dropTarget("objects");
+        stale.expected_table_id = replacement.table_id;
+        try std.testing.expectError(error.TableDropBindingChanged, LocalStandaloneMetadata.dropTableExact(&metadata, a, stale));
+        try std.testing.expectEqual(replacement.table_id, metadata.manager.findTableByName("objects").?.table_id);
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, replacement.dropTarget("objects"));
+        defer dropped.deinit(a);
     }
 }
 
