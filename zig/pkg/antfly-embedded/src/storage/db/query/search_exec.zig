@@ -252,8 +252,8 @@ pub const SearchTextQueryExecutor = struct {
     native_artifact_ids: bool = false,
     /// Embedded direct-member counts still owe distinctness and physical
     /// visibility. This callback consumes native identities without projecting
-    /// an unbounded hit list. Residual filters remain on the postprocess path.
-    count_present_members: ?*const fn (?*anyopaque, Allocator, *const index_mod.IndexSnapshot, *const roaring.RoaringBitmap, QueryExecutionControl) anyerror!u32 = null,
+    /// an unbounded hit list. Carry the remaining parent filters with the scan.
+    count_present_members: ?*const fn (?*anyopaque, Allocator, *const index_mod.IndexSnapshot, *const roaring.RoaringBitmap, QueryExecutionControl, *const types.SearchRequest) anyerror!u32 = null,
     native_key: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8 = null,
     acquire_text_source: ?*const fn (?*anyopaque, ?[]const u8) anyerror!?PinnedTextSource = null,
     /// Primary rows can disappear independently of a derived posting. Keep
@@ -18217,15 +18217,13 @@ fn searchTextQueryScoped(
                     .predicate = doc_predicate,
                     .limit = if (group_chunk_parents) candidate_ceiling else std.math.maxInt(u32),
                 };
-                if (executor.native_artifact_ids and chunk_backed and !group_chunk_parents and !requires_field_sort and
-                    !unresolved_stored_filters and postprocess_req.resolved_doc_filter == null)
-                {
+                if (executor.native_artifact_ids and chunk_backed and !group_chunk_parents and !requires_field_sort) {
                     if (executor.count_present_members) |count_present| {
                         var window = try search_mod.collectCountWindow(query_scratch, snapshot, search_query, options);
                         defer window.deinit();
                         // A physical read may acquire its own storage permit.
                         permit.release();
-                        const total = try count_present(executor.ctx, query_scratch, snapshot, &window.docs, search_control);
+                        const total = try count_present(executor.ctx, query_scratch, snapshot, &window.docs, search_control, &postprocess_req);
                         try search_control.check();
                         return .{ .alloc = alloc, .hits = &.{}, .total_hits = total };
                     }
