@@ -2449,6 +2449,11 @@ test "WS4-for-dense: workerless inline publication preserves a delete gap and co
             defer result.deinit();
             try std.testing.expectEqual(@as(usize, 1), result.hits.len);
             try std.testing.expectEqualStrings(key, result.hits[0].id);
+            // Embedding-only writes have no stored body. Require hydration
+            // from the matching primary view, including after a cold open.
+            const expected_body = try std.fmt.allocPrint(a, "{{\"marker\":\"{s}\"}}", .{key});
+            defer a.free(expected_body);
+            try std.testing.expectEqualStrings(expected_body, result.hits[0].stored_data orelse return error.MissingDensePrimary);
         }
     };
 
@@ -2467,7 +2472,7 @@ test "WS4-for-dense: workerless inline publication preserves a delete gap and co
         });
         try db.batch(.{ .writes = &.{.{
             .key = "old",
-            .value = "{\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}",
+            .value = "{\"marker\":\"old\",\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}",
         }}, .sync_level = .full_index });
         const first = db.core.nextDerivedSequence();
         try Fixture.check(db, first, "old");
@@ -2478,7 +2483,7 @@ test "WS4-for-dense: workerless inline publication preserves a delete gap and co
         try std.testing.expectEqual(first, try db.core.loadAppliedSequence(a, "dv_idx"));
         try db.batch(.{ .writes = &.{.{
             .key = "new",
-            .value = "{\"_embeddings\":{\"dv_idx\":[0.0,1.0]}}",
+            .value = "{\"marker\":\"new\",\"_embeddings\":{\"dv_idx\":[0.0,1.0]}}",
         }}, .sync_level = .full_index });
         const done = db.core.nextDerivedSequence();
         try std.testing.expect(done > gap);
@@ -2501,7 +2506,7 @@ test "WS4-for-dense: workerless inline publication preserves a delete gap and co
     try state.saveProjectionCheckpoint(cold.core.store, "dv_idx", future);
     try std.testing.expectError(error.ArtifactRepairRequired, cold.batch(.{ .writes = &.{.{
         .key = "rejected",
-        .value = "{\"_embeddings\":{\"dv_idx\":[1.0,1.0]}}",
+        .value = "{\"marker\":\"rejected\",\"_embeddings\":{\"dv_idx\":[1.0,1.0]}}",
     }}, .sync_level = .full_index }));
     try std.testing.expectEqualDeep(future, try state.loadProjectionCheckpoint(a, cold.core.store, "dv_idx"));
     try state.saveProjectionCheckpoint(cold.core.store, "dv_idx", trusted);
