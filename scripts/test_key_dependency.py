@@ -403,6 +403,10 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(row))
 
     monkeypatch.setattr(local.subprocess, "run", cli)
+    # Executable identity is pinned before the mocked subprocess is reached.
+    binary = tmp_path / "antfly"
+    binary.touch()
+    monkeypatch.setenv("PATH", "")
     inventory = tmp_path / "inventory"
     (tmp_path / "file.afe").write_bytes(b"archive")
     ring = tmp_path / "ring"
@@ -419,6 +423,8 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
     )
     args = [
         str(inventory),
+        "--antfly",
+        str(binary),
         "--archive-keyring",
         str(ring),
         "--retiring-key",
