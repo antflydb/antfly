@@ -14217,12 +14217,73 @@ fn queryRoutingSession(
     req: db_mod.types.SearchRequest,
     attempt: usize,
 ) !table_catalog.RoutingSession {
-    const deadline = queryRoutingDeadline(catalog, req);
+    var budget = catalog.budget(queryRoutingDeadline(catalog, req));
+    budget.cancellation = req.cancellation orelse .none;
     if (attempt != 0 or requiresAuthoritativeRoutingSession(req))
-        return table_catalog.RoutingSession.init(alloc, catalog, deadline);
+        return table_catalog.RoutingSession.initWithBudget(alloc, catalog, budget);
     if (req.minimum_statement) |floor|
-        return table_catalog.RoutingSession.initForStatement(alloc, catalog, table_name, floor.table_id, floor.lineage, deadline);
-    return table_catalog.RoutingSession.initForRoute(alloc, catalog, table_name, .all_ranges, deadline);
+        return table_catalog.RoutingSession.initForStatementWithBudget(alloc, catalog, table_name, floor.table_id, floor.lineage, budget);
+    return table_catalog.RoutingSession.initForRouteWithBudget(alloc, catalog, table_name, .all_ranges, budget);
+}
+
+test "retained read client search cohort cancels routing on the first lookup, refresh and retry" {
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        stopped: std.atomic.Value(bool) = .init(false),
+        stop_after_lookup: bool = false,
+        lookups: usize = 0,
+        confirmations: usize = 0,
+
+        fn acquire(raw: *anyopaque, budget: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (authoritative) {
+                self.confirmations += 1;
+                // Model the checkpoint while waiting for the refresh owner.
+                self.stopped.store(true, .release);
+                try budget.checkpoint();
+                return error.MissingRoutingCancellation;
+            }
+            self.lookups += 1;
+            // Simulate cancellation racing a successful cache lookup. The
+            // caller must drop the reference before trying another source.
+            if (self.stop_after_lookup) self.stopped.store(true, .release);
+            self.generation.retain();
+            return self.generation;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" }};
+    const generation = try table_catalog.RoutingGeneration.create(a, .{ .tables = &tables, .ranges = &ranges }, .{});
+    defer generation.release();
+    var fixture = Fixture{ .generation = generation, .stop_after_lookup = true };
+    var callbacks = table_catalog.emptyCatalogSource().vtable.*;
+    callbacks.acquire_routing_generation = Fixture.acquire;
+    const catalog = table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &callbacks };
+    var req = db_mod.types.SearchRequest{ .cancellation = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped) };
+
+    try std.testing.expectError(error.Canceled, queryRoutingSession(a, catalog, "absent", req, 0));
+    try std.testing.expectEqual(1, fixture.lookups);
+    try std.testing.expectEqual(0, fixture.confirmations);
+    try std.testing.expectEqual(1, generation.refs.load(.acquire));
+
+    fixture.stop_after_lookup = false;
+    fixture.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, queryRoutingSession(a, catalog, "absent", req, 0));
+    try std.testing.expectEqual(1, fixture.confirmations);
+
+    fixture.stopped.store(false, .release);
+    req.minimum_statement = .{ .table_id = 7, .lineage = @splat(1), .instant = 1 };
+    try std.testing.expectError(error.Canceled, queryRoutingSession(a, catalog, "docs", req, 0));
+    try std.testing.expectEqual(3, fixture.lookups);
+    try std.testing.expectEqual(2, fixture.confirmations);
+
+    fixture.stopped.store(false, .release);
+    try std.testing.expectError(error.Canceled, queryRoutingSession(a, catalog, "docs", req, 1));
+    try std.testing.expectEqual(3, fixture.lookups);
+    try std.testing.expectEqual(3, fixture.confirmations);
+    try std.testing.expectEqual(1, generation.refs.load(.acquire));
 }
 
 fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {

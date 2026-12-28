@@ -445,6 +445,7 @@ for required in \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
     "aggregation completeness over pinned ranked rows requires proof for every clipped group count" \
     "source owner visibility wait bounds descriptor acquisition" \
+    "retained read client search cohort cancels routing on the first lookup, refresh and retry" \
     "retained read client search cohort ordinary status keeps one deadline through admission and owner readback" \
     "statement participant protocol preflight skips busy voters inside one fenced observation" \
     "statement decision protocol preflight reuses votes only across same-owner progress"; do

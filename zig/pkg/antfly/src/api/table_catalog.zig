@@ -1008,13 +1008,22 @@ pub const RoutingSession = struct {
         query: RouteQuery,
         deadline_ns: ?u64,
     ) !RoutingSession {
-        const budget = base.budget(deadline_ns);
+        return initForRouteWithBudget(alloc, base, table_name, query, base.budget(deadline_ns));
+    }
+
+    pub fn initForRouteWithBudget(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        query: RouteQuery,
+        budget: RoutingBudget,
+    ) !RoutingSession {
         try budget.checkpoint();
         var session = if (base.vtable.acquire_routing_generation) |acquire|
             (try acquire(base.ptr, budget, false)).session(alloc, base, false)
         else blk: {
             const routing = try base.routingSource();
-            break :blk try initOwned(alloc, base, try routing.eventualSnapshot(deadline_ns), false, budget);
+            break :blk try initOwned(alloc, base, try routing.eventualSnapshot(budget.deadline_ns), false, budget);
         };
         const found = session.hasRoute(table_name, query, budget) catch |err| {
             session.deinit();
@@ -1022,7 +1031,7 @@ pub const RoutingSession = struct {
         };
         if (found) return session;
         session.deinit();
-        return try init(alloc, base, deadline_ns);
+        return try initWithBudget(alloc, base, budget);
     }
 
     /// Activation can change a table's timeline without changing its ranges.
@@ -1036,11 +1045,22 @@ pub const RoutingSession = struct {
         lineage: [16]u8,
         deadline_ns: ?u64,
     ) !RoutingSession {
+        return initForStatementWithBudget(alloc, base, table_name, table_id, lineage, base.budget(deadline_ns));
+    }
+
+    pub fn initForStatementWithBudget(
+        alloc: std.mem.Allocator,
+        base: CatalogSource,
+        table_name: []const u8,
+        table_id: u64,
+        lineage: [16]u8,
+        budget: RoutingBudget,
+    ) !RoutingSession {
         // An authoritative parent already chose the immutable catalog.
         // Clone it once, even when the requested lineage is foreign.
         if (base.vtable == &vtable and cast(base.ptr).authoritative)
-            return init(alloc, base, deadline_ns);
-        var session = try initForRoute(alloc, base, table_name, .all_ranges, deadline_ns);
+            return initWithBudget(alloc, base, budget);
+        var session = try initForRouteWithBudget(alloc, base, table_name, .all_ranges, budget);
         if (session.authoritative) return session;
         if (session.table_indexes.get(table_name)) |index| {
             const table = session.snapshot.value.tables[index];
@@ -1051,7 +1071,7 @@ pub const RoutingSession = struct {
             }
         }
         session.deinit();
-        return init(alloc, base, deadline_ns);
+        return initWithBudget(alloc, base, budget);
     }
 
     fn initOwned(
