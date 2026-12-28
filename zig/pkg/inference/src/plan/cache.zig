@@ -53,6 +53,8 @@ pub const Cache = struct {
         /// (`compute.Options.keep_persistent`): the cache's owner frees it
         /// before the backend its plans bind to.
         keep_persistent: bool = false,
+        /// `compute.Options.segment_nodes` for the cache's plans.
+        segment_nodes: usize = 0,
 
         /// `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES` and
         /// `ANTFLY_INFERENCE_PLAN_CACHE_MB` override the defaults.
@@ -110,6 +112,7 @@ pub const Cache = struct {
         var made = options;
         made.guides = &self.guides;
         made.keep_persistent = self.limits.keep_persistent;
+        made.segment_nodes = self.limits.segment_nodes;
         return PlanCompute.create(self.allocator, backend, made);
     }
 

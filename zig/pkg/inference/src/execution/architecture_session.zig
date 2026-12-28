@@ -7906,6 +7906,10 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     const cache = try self.allocator.create(plan_mod.Cache);
     var limits = plan_mod.Cache.Limits.fromEnv();
     limits.keep_persistent = true;
+    // GB10, 80 to 4,096 words, two rounds: planned 7.8 / 7.5 ms at 80 words
+    // against 8.2 / 7.6 direct; flushing every 64 nodes 7.0 / 7.0, and no
+    // row slower (docs/design/inference/plan-execution.md, GLiNER2.5).
+    limits.segment_nodes = 64;
     cache.* = .init(self.allocator, limits);
     self.plan_cache = cache;
     return cache;
