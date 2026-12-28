@@ -34,7 +34,7 @@ unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
-targets=(statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(completion-owner-admission-test statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -207,6 +207,7 @@ fi
 # must not silently remove a release gate.
 for required in \
     ${release_checks[@]+"${release_checks[@]}"} \
+    "completion live owner capture uses authoritative catalog and rejects replacement descriptors" \
     "remote routing point reads reuse a generation published while waiting for refresh" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \

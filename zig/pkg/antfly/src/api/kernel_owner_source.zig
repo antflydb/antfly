@@ -5486,8 +5486,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try self.validateRoutedRead(alloc, bounded, fence.route.group_id, table_name);
         var descriptor = try self.loadCompletionDescriptor(alloc, fence.route.group_id, table_name, context);
         defer descriptor.deinit(alloc);
-        const owner = try @import("completion_owner_admission.zig").capture(alloc, self.catalog, table_name, bounded, descriptor.view(), context);
-        if (!std.mem.eql(u8, &owner.table_binding, &expected_table_binding)) return error.TopologyChanged;
+        const owner = try @import("completion_owner_admission.zig").forProbe(alloc, self.catalog, table_name, bounded, descriptor.view(), descriptor.catalog_observation, expected_table_binding, context);
         const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, .{
             .query = .{ .owner = owner },
             .descriptor = descriptor.view(),
@@ -5502,9 +5501,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         const capture = barrier.vtable.capture_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const validate = barrier.vtable.validate_frozen orelse return error.ChangefeedCapabilityUnsupported;
         const group = fence.route.group_id;
-        // Admission has just validated the route and captured a qualified
-        // owner from this descriptor in the same operation. Other callers
-        // supply an expected owner and still need the initial qualification.
+        // Admission has validated the route and bound its probe to this
+        // descriptor. Its result still needs authoritative qualification
+        // after the frozen read, including empty and unsupported owners.
         const request = if (comptime kind == .admission) input.query else input;
         if (comptime kind != .admission) try self.validateRoutedRead(alloc, fence, group, table_name);
         const identity = fence.route.identity_namespace;
