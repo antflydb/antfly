@@ -530,7 +530,7 @@ fn attentionRowByRow() bool {
 /// charges the time since the previous mark to a stage, so stages add up
 /// to the forward (diagnostics only; a plan's forwards are not marked).
 pub const Profile = struct {
-    pub const Stage = enum { inputs, projections, attention, output, convolution, router, experts, stack, head, vision_projections, vision_attention, vision_other };
+    pub const Stage = enum { inputs, controllers, projections, attention, output, convolution, router, experts, stack, head, vision_projections, vision_attention, vision_other };
     pub var ns: [@typeInfo(Stage).@"enum".field_names.len]u64 = @splat(0);
     pub var enabled: ?bool = null;
     var last: u64 = 0;
@@ -746,6 +746,8 @@ const Step = struct {
     fn controller(self: *Step, layer_index: usize, stream: checkpoint.ControllerStream, destination: CT, gamma: CT) !CT {
         const layer = &self.model.layers[layer_index];
         const weights_for = layer.controllers[@backingInt(stream)] orelse return error.InvalidInkling2Layer;
+        Profile.mark(self.cb, .inputs);
+        defer Profile.mark(self.cb, .controllers);
         return self.need(try self.cb.gatedResidual(&.{
             .destination = destination,
             .bank_first = if (self.rows == 1) try self.row(self.seq.bank, 0, self.hidden()) else try self.bankBlock(0),
