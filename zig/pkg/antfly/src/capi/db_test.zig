@@ -34,7 +34,6 @@ const kernel_owner_abi = shared.kernel_owner_abi;
 const kernel_error_identity = server_api.kernel_error_identity;
 const remote_content_services = server_api.kernel_runtime_services;
 const local_query_client = shared.local_query_client;
-const capi_build_options = shared.capi_build_options;
 const kernel_wal_owner = server_api.kernel_wal_owner;
 const storageWalOpen = server_api.storageWalOpen;
 const storageWalClose = server_api.storageWalClose;
@@ -776,8 +775,7 @@ fn liteLocalEmbeddingModelAvailable(alloc: Allocator) bool {
     return false;
 }
 
-// Conditional on the `-Dcapi-inference=true` variant (skips on the default
-// build, where capi_build_options.inference_enabled is false) and on the
+// Requires a build with local inference and the
 // small local embedding model being present under
 // ~/.antfly/inference/models, so this never requires a network call and
 // never fails a machine that has not pulled the model.
@@ -6453,10 +6451,7 @@ test "capi lite local-runtime-configured flag reports local_embedded only when t
     defer freeRawBuffer(status.ptr, status.len);
     const status_json = status.ptr.?[0..status.len];
 
-    // capi_build_options.inference_enabled is only true for the isolated
-    // `-Dcapi-inference=true` storage_kernel unit and for unit tests
-    // themselves; it is never true for the default build.
-    if (capi_build_options.inference_enabled and lite_backend.capabilitiesForProfile(.native).local_inference_runtime) {
+    if (lite_backend.capabilitiesForProfile(.native).local_inference_runtime) {
         try std.testing.expect(std.mem.indexOf(u8, status_json, "\"inference_mode\":\"local_embedded\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, status_json, "\"local_inference_runtime\":true") != null);
         const owned_handle = asHandle(handle).?;
@@ -6515,7 +6510,7 @@ test "capi lite explicit resource budget overrides are reported in status" {
     try std.testing.expect(std.mem.indexOf(u8, status_json, "\"kv_budget_mb\":64") != null);
     try std.testing.expect(std.mem.indexOf(u8, status_json, "\"scratch_budget_mb\":32") != null);
 
-    if (capi_build_options.inference_enabled and lite_backend.capabilitiesForProfile(.native).local_inference_runtime) {
+    if (lite_backend.capabilitiesForProfile(.native).local_inference_runtime) {
         // The node actually started against the explicit override: the
         // resolved envelope is exactly the requested 512 MiB (clamped by
         // `resolveEffectiveDetailed` only when the detected host is
@@ -6551,7 +6546,6 @@ test "capi lite explicit resource budget overrides are reported in status" {
 // (clamped to the host-detected envelope), and logs the resolved values for
 // the machine running this test.
 test "capi lite defaults embedded generation budgets when no override is given" {
-    if (!capi_build_options.inference_enabled) return error.SkipZigTest;
     if (!lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
 
     var test_tmp = try TestDirectory.init("capi");
@@ -6590,7 +6584,6 @@ test "capi lite defaults embedded generation budgets when no override is given" 
 }
 
 test "capi local model drains a Lite embedder through the embedded inference provider" {
-    if (!capi_build_options.inference_enabled) return error.SkipZigTest;
     if (!lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     if (!liteLocalEmbeddingModelAvailable(alloc)) return error.SkipZigTest;
@@ -9370,7 +9363,7 @@ test "capi SQL idle native maintenance avoids runtime construction and resumes w
 
 test "capi lite inference service survives foreground and maintenance snapshots" {
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
-    if (!capi_build_options.inference_enabled or !lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
+    if (!lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("capi-shared-inference");
     defer directory.cleanup();
@@ -9690,7 +9683,7 @@ test "capi SQL visibility waits for physical graph indexes and normalized vector
 }
 
 test "capi lite inference failed open drains the configured generation before releasing its service" {
-    if (!capi_build_options.inference_enabled or !lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
+    if (!lite_backend.capabilitiesForProfile(.native).local_inference_runtime) return error.SkipZigTest;
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("capi-inference-open-unwind");
     defer directory.cleanup();

@@ -1390,6 +1390,7 @@ pub fn create(b: *std.Build) ?Artifacts {
             .optimize = optimize,
         }),
     });
+    lite_cli_smoke.root_module.addImport("antfly_build_capabilities", production_antfly_imports.build_capabilities);
     const run_antfly_lite_cli_smoke = b.addRunArtifact(lite_cli_smoke);
     run_antfly_lite_cli_smoke.addArtifactArg2(antfly_main, .{ .make_absolute = true });
     b.step("cli-smoke-test", "Exercise public Lite and inference commands without model downloads").dependOn(&run_antfly_lite_cli_smoke.step);

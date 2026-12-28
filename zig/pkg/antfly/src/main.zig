@@ -91,6 +91,10 @@ fn mainImpl(init: std.process.Init) !void {
         // was invoked.
         .standby => return runRuntimeUnit(.standby, subcommand, init, &args),
         .inference => {
+            if (!@import("antfly_build_capabilities").local_inference_runtime) {
+                std.debug.print("Local inference is unavailable in this build. Rebuild with -Dlocal-inference=true.\n", .{});
+                return error.UnsupportedOperation;
+            }
             var worker_lifetime = inference_process_supervisor.WorkerLifetime{};
             defer worker_lifetime.deinit(init.io);
             if (!invocation.has_global_prefix and try inference_process_supervisor.runIfNeeded(init, 2, &worker_lifetime)) return;
@@ -266,8 +270,7 @@ fn printUsage(argv0: []const u8) void {
         \\  data
         \\  metadata
         \\  standalone
-        \\  inference
-        \\  serverless
+        \\{s}  serverless
         \\  lite           Embedded Antfly Lite databases (*.aflite)
         \\  ha             Local hot-standby HA administration
         \\
@@ -314,7 +317,7 @@ fn printUsage(argv0: []const u8) void {
         \\  ANTFLY_AGENT_MODE=1|0         Overrides piped agent-environment detection
         \\  Retrieve omitted read data with --output json; reconcile mutation receipts first.
         \\
-    , .{argv0});
+    , .{ argv0, if (@import("antfly_build_capabilities").local_inference_runtime) "  inference\n" else "" });
 }
 
 fn printVersion() void {

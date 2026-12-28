@@ -65,7 +65,7 @@ pub fn add(
             // This suite drives the public API-key document route against a
             // paused storage owner. Reuse the combined API/storage contracts.
             owner_imports.configureStorageBenchmark(b, module);
-            module.addImport("antfly_lite_options", owner_imports.lite_options);
+            module.addImport("antfly_build_capabilities", owner_imports.build_capabilities);
         } else owner_imports.configureStorage(b, module, true);
         owner_imports.storage_boundary.configureProfile(module, true, true, owner_imports.boundary_profile);
         if (comptime index < 3) {

@@ -17,6 +17,8 @@ const std = @import("std");
 
 const max_output_bytes = 256 * 1024;
 
+const local_inference = @import("antfly_build_capabilities").local_inference_runtime;
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -36,8 +38,10 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().createDirPath(io, root);
     defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
 
-    try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "table", "inference", "list", "--models-dir", root }, "MODEL");
-    try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "json", "inference", "list", "--models-dir", root }, "[]");
+    if (local_inference) {
+        try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "table", "inference", "list", "--models-dir", root }, "MODEL");
+        try expectCommandContains(allocator, io, &.{ antfly_path, "--output", "json", "inference", "list", "--models-dir", root }, "[]");
+    }
 
     const db_path = try join(allocator, root, "app.aflite");
     defer allocator.free(db_path);
@@ -128,6 +132,7 @@ pub fn main(init: std.process.Init) !void {
 
     try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "init", db_path }, "\"format\":\"aflite\"");
     try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "status", db_path }, "\"engine\":\"native_single_file\"");
+    try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "status", db_path }, if (local_inference) "\"local_inference_runtime\":true" else "\"local_inference_runtime\":false");
     try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "schema", "set", db_path, "--file", schema_path }, "\"updated\":true");
     try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "schema", "get", db_path }, "\"required\":[\"title\"]");
     try expectCommandContains(allocator, io, &.{ antfly_path, "lite", "enrichment", "create", db_path, "--file", enrichment_path }, "\"created\":true");
@@ -239,8 +244,13 @@ fn expectInferenceCommands(allocator: std.mem.Allocator, io: std.Io, antfly_path
         defer allocator.free(result.stdout);
         defer allocator.free(result.stderr);
         switch (result.term) {
-            .exited => {},
+            .exited => |code| if (!local_inference and code == 0) return error.UnexpectedSuccess,
             else => return error.CommandFailed,
+        }
+        if (!local_inference) {
+            if (std.mem.indexOf(u8, result.stderr, "Local inference is unavailable") == null)
+                return error.UnexpectedOutput;
+            continue;
         }
         if (std.mem.indexOf(u8, result.stderr, "unknown command:") != null or
             std.mem.indexOf(u8, result.stderr, "usage:") == null)

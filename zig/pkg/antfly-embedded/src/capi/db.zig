@@ -835,8 +835,7 @@ pub fn cancellationTokenRequested(ctx: ?*anyopaque) callconv(.c) u8 {
 }
 
 pub fn localInferenceRuntimeAvailable() bool {
-    return capi_build_options.inference_enabled and
-        lite_backend.capabilitiesForProfile(.native).local_inference_runtime;
+    return lite_backend.capabilitiesForProfile(.native).local_inference_runtime;
 }
 
 pub fn publishHandle(handle: *Handle) !*anyopaque {
@@ -3926,13 +3925,12 @@ fn openLiteHandleOnOpenStack(
         handle.lease_snapshot = true;
         handles.closeHandle(handle);
     }
-    // Native builds link local inference. The native profile starts a service
+    // The native profile starts a service
     // only when the caller requests it and the target advertises support;
     // hosted/freestanding surfaces retain caller-supplied inference.
     if (resolved.profile == .native and
         resolved.inference.local_runtime_configured and
-        capi_build_options.inference_enabled and
-        lite_backend.capabilitiesForProfile(.native).local_inference_runtime)
+        localInferenceRuntimeAvailable())
     {
         if (if (inference_source) |source| source.lite_inference else null) |service| {
             service.retain();
@@ -4475,7 +4473,7 @@ pub fn antfly_db_status_json(handle_ptr: ?*anyopaque, out_buf: ?*capi.Buffer) ca
     const a = arena.allocator();
     const status_json = std.json.Stringify.valueAlloc(a, status, .{}) catch |err| return capi.mapError(err);
     var value = std.json.parseFromSliceLeaky(std.json.Value, a, status_json, .{}) catch |err| return capi.mapError(err);
-    if (comptime capi_build_options.inference_enabled) if (handle.lite_inference) |service| {
+    if (comptime localInferenceRuntimeAvailable()) if (handle.lite_inference) |service| {
         const admission = inference_provider.embeddedMemoryAdmissionStats(service.lifetime.handle) catch |err| return capi.mapError(err);
         const bytes = std.json.Stringify.valueAlloc(a, admission, .{}) catch |err| return capi.mapError(err);
         const admission_value = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch |err| return capi.mapError(err);
