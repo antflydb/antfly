@@ -115,7 +115,7 @@ pub const Receipt = struct {
 pub const Command = union(enum) {
     start: Start,
     /// Consult an existing reservation without proposing a new command.
-    inspect: struct { ref: Reference, slot: ?Slot = null },
+    inspect: struct { ref: Reference, slot: ?Slot = null, collected: bool = false },
     install: struct { ref: Reference, candidate: files.Installation },
     collect: struct { ref: Reference, ballot: Ballot },
     approve: struct { ref: Reference, cut: activation.Cut, node: u64, proof: activation.Approval },
@@ -271,6 +271,9 @@ pub const Progress = struct {
     observed: bool = false,
     live: ?Observation = null,
     receipt: ?Receipt = null,
+    /// Recomputed from the stored ballot, independently of command_sha256
+    /// which correlates this response with the inspection request.
+    collected_sha256: ?Digest = null,
     installed: u16 = 0,
     approvals: u16 = 0,
     decision: ?successor.Decision = null,
@@ -445,7 +448,15 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         for (prepared.voters, 0..) |voter, i| live.reporters[i] = voter.reporter;
         try live.validate();
         result.progress.live = live;
-        if (command.inspect.slot) |slot| {
+        if (command.inspect.collected) {
+            if (command.inspect.slot != null) return error.InvalidCheckpointActivation;
+            try @import("managed_checkpoint_pending.zig").inspectCollected(a, reader, .{
+                .group = group,
+                .cluster = current.predecessor.scope.metadata_incarnation,
+                .revision = authority.catalog_revision,
+                .snapshot_index = authority.commit_index,
+            }, ref, &result.progress);
+        } else if (command.inspect.slot) |slot| {
             try slot.validate(prepared.count);
             const address: Address = .{ .data = data, .part = .file, .slot = slot.index };
             const installed = (try readCandidate(a, reader, group, address)) orelse return error.IncompleteCheckpointActivation;
@@ -509,8 +520,12 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         if (try readCandidate(a, reader, group, addr)) |old| {
             if (!std.meta.eql(old.recipient(), candidate.recipient()) or
                 !std.meta.eql(old.offer.plan, candidate.offer.plan)) return error.CheckpointActivationChanged;
-            if (old.placement.reporter_incarnation == candidate.placement.reporter_incarnation)
+            if (old.placement.reporter_incarnation == candidate.placement.reporter_incarnation) {
+                // A no-op acknowledges the submitted command digest. A later
+                // slot inspection must reconstruct that digest from storage.
+                if (!std.meta.eql(old, candidate.*)) return error.CheckpointActivationChanged;
                 return result;
+            }
             // A new reporter must re-establish the exact same file. Votes
             // over the previous reporter set cannot be carried forward.
             if (pending != null) try clearApprovals(a, reader, group, data, prepared.count, &result);
@@ -530,10 +545,11 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         const slot = try slotOf(current.voters, incoming.node);
         const addr: Address = .{ .data = data, .slot = slot, .part = .approval };
         _ = try decision.verifyApproval(current, incoming.node, &incoming.proof);
+        const encoded = incoming.proof.encode();
         if (try addr.read(reader, group)) |existing| {
-            const proof = try activation.Approval.decode(existing);
-            _ = try decision.verifyApproval(current, incoming.node, &proof);
-        } else try result.set(a, group, addr, try a.dupe(u8, &incoming.proof.encode()));
+            // The exact bytes above have already passed both verifiers.
+            if (!std.mem.eql(u8, existing, &encoded)) return error.CheckpointActivationChanged;
+        } else try result.set(a, group, addr, try a.dupe(u8, &encoded));
         return result;
     }
     const candidates = try a.alloc(files.Installation, prepared.count);
@@ -700,6 +716,17 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(file.recipient(), inspected.progress.receipt.?.recipient);
             try t.expectEqual(Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, install, .{})), inspected.progress.receipt.?.evidence_sha256);
             try t.expectEqual(@as(usize, 0), (try txn.propose(auth, install)).changes.items.len);
+            // A changed stored proof still has the same placement, recipient
+            // and plan. It must never yield a receipt for the submitted proof.
+            const address = Address{ .data = ref.data_group, .part = .file, .slot = file.placement.replica_id };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            var other = file.*;
+            other.offer.signature[0] ^= 1;
+            row.* = try std.json.Stringify.valueAlloc(scratch, other, .{});
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, install));
+            row.* = original;
             install.install.candidate.wrapping_sha256[0] ^= 1;
             try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, install));
         }
@@ -723,6 +750,15 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(@as(usize, 0), inspected.changes.items.len);
             try t.expectEqual(Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, approval, .{})), inspected.progress.receipt.?.evidence_sha256);
             try t.expectEqual(@as(usize, 0), (try txn.propose(auth, approval)).changes.items.len);
+            const address = Address{ .data = ref.data_group, .part = .approval, .slot = i + 1 };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            var other = proof.encode();
+            other[other.len - 1] ^= 1;
+            row.* = &other;
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, approval));
+            row.* = original;
         }
         const ready = try txn.propose(auth, publish);
         try t.expectEqual(commit.published, ready.progress.published.?);

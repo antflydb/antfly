@@ -34486,7 +34486,7 @@ pub const ApplyStore = struct {
         };
         var result = CheckpointChangePlan{ .plan = try checkpoint_change.prepare(a, txn, group, current, saved, &command) };
         if (saved == null) try successor_files.requirePending(a, txn, try checkpoint_change.resolve(group, start, current), &.{});
-        if (command == .inspect and command.inspect.slot == null and floor.revision <= applied) {
+        if (command == .inspect and command.inspect.slot == null and !command.inspect.collected and floor.revision <= applied) {
             result.inspection = .{
                 .authority = authority,
                 .start = start,

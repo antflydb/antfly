@@ -515,6 +515,24 @@ pub const Controller = struct {
         return .{ .next = state.preview(), .confirmed = observed };
     }
 
+    /// A caller can lose both replies after the ballot becomes durable. A
+    /// reporter restart can then make the exact replay stale. Inspect the old
+    /// ballot with its original reporters, leaving all new votes and publication
+    /// subject to the live roster. The inspection itself is a different command.
+    fn confirmCollected(session: *Session, source: anytype, a: A, context: Context, input: *const change.Command) !Result {
+        const state = &session.state;
+        const pending = state.preview().pending_command orelse return error.IncompleteCheckpointActivation;
+        try context.ensureActive();
+        try session.check();
+        const observed = try client.submit(source, a, context, &.{ .inspect = .{ .ref = state.ref, .collected = true } });
+        const digest = observed.collected_sha256 orelse return error.InvalidResponse;
+        if (!std.meta.eql(digest, pending)) return error.CheckpointActivationChanged;
+        try input.collect.ballot.decision.requireRetry(observed.decision orelse return error.InvalidResponse);
+        try state.recordReceipt(observed, digest);
+        try session.save();
+        return .{ .next = state.preview(), .confirmed = observed };
+    }
+
     // Live turns and binding-only cold recovery share the same pin,
     // response verification and compare-and-replace boundary.
     fn submit(session: *Session, source: anytype, a: A, context: Context, input: *const change.Command) !Result {
@@ -522,7 +540,17 @@ pub const Controller = struct {
         const previous = state.preview();
         const observed = client.submitPinned(source, a, context, input, .{ .ptr = session, .pin = Session.pin, .dispatched = &session.dispatched }) catch |err| {
             if (!session.pinned) return err;
-            if (previous.pending_command != null) return error.MetadataMutationOutcomeUnknown;
+            if (previous.pending_command != null) {
+                if (session.dispatched and input.* == .collect) switch (err) {
+                    error.CheckpointActivationChanged,
+                    error.StoreRootEnrollmentChanged,
+                    error.MetadataMutationNotApplied,
+                    error.MetadataMutationOutcomeUnknown,
+                    => return confirmCollected(session, source, a, context, input) catch error.MetadataMutationOutcomeUnknown,
+                    else => {},
+                };
+                return error.MetadataMutationOutcomeUnknown;
+            }
             if (!session.dispatched) {
                 state.pending = zero;
                 try session.save();
@@ -609,6 +637,7 @@ pub const testing = if (@import("builtin").is_test) struct {
             publications: usize = 0,
             lose: usize = 0,
             hide_terminal: bool = false,
+            change_collection_receipt: bool = false,
 
             pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
                 if (self.removed) |missing| if (std.mem.eql(u8, missing, key)) return error.NotFound;
@@ -682,7 +711,9 @@ pub const testing = if (@import("builtin").is_test) struct {
                 defer request_arena.deinit();
                 const scratch = request_arena.allocator();
                 const input = try change.decode(scratch, bytes);
-                const progress = try self.apply(scratch, &input);
+                var progress = try self.apply(scratch, &input);
+                if (self.change_collection_receipt and progress.collected_sha256 != null)
+                    progress.collected_sha256.?[0] ^= 1;
                 if (self.lose != 0) {
                     self.lose -= 1;
                     return error.MetadataMutationOutcomeUnknown;
@@ -770,7 +801,31 @@ pub const testing = if (@import("builtin").is_test) struct {
             _ = try controller.advance(&owner, a, context, journal, .{ .install = candidate });
         }
         const ballot: Step = .{ .collect = .{ .decision = commit.decision, .converted_manifest = commit.converted_manifest } };
-        _ = try controller.advance(&owner, a, context, journal, ballot);
+        owner.lose = 2;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, journal, ballot));
+        const lost = try controller.preview(journal);
+        try t.expectEqual(Phase.collect, lost.phase);
+        try t.expect(lost.pending_command != null);
+        const restarted_voters = try scratch.dupe(activation.Voter, commit.current.voters);
+        restarted_voters[0].reporter += 1;
+        owner.current.voters = restarted_voters;
+        // Neither a different receipt nor a missing file can clear the pin.
+        owner.change_collection_receipt = true;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, journal, ballot));
+        owner.change_collection_receipt = false;
+        var missing_buf: [change.max_key_bytes]u8 = undefined;
+        const missing = change.Address{ .data = lost.ref.data_group, .part = .file, .slot = 1 };
+        owner.removed = try missing.key(&missing_buf, commit.current.previous.scope.range.metadata_group_id);
+        try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, journal, ballot));
+        owner.removed = null;
+        try t.expectEqual(lost.pending_command, (try controller.preview(journal)).pending_command);
+        const collected = try controller.advance(&owner, a, context, journal, ballot);
+        try t.expectEqual(lost.pending_command, collected.confirmed.?.collected_sha256);
+        try t.expect(!std.meta.eql(lost.pending_command, collected.confirmed.?.command_sha256));
+        try t.expectEqual(Phase.approve, collected.next.phase);
+        try t.expect(collected.next.pending_command == null);
+        try t.expectError(error.CheckpointActivationChanged, controller.advance(&owner, a, context, journal, .{ .approve = &commit.approvals[0] }));
+        owner.current.voters = commit.current.voters;
         _ = try controller.advance(&owner, a, context, journal, .{ .approve = &commit.approvals[0] });
         const before_refresh = owner.calls;
         const refresh = try controller.advance(&owner, a, context, journal, .refresh);

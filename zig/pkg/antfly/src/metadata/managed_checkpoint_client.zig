@@ -59,7 +59,10 @@ fn expectedReference(a: A, command: *const Command) !change.Reference {
     try ref.validate();
     switch (command.*) {
         .start => unreachable,
-        .inspect => |query| if (query.slot) |slot| try slot.validate(cohort.max_replicas),
+        .inspect => |query| if (query.slot) |slot| {
+            if (query.collected) return error.InvalidCheckpointActivation;
+            try slot.validate(cohort.max_replicas);
+        },
         .install => |*input| {
             const plan = input.candidate.offer.plan;
             const placement = input.candidate.placement;
@@ -92,13 +95,20 @@ fn requireObserved(progress: Progress, ref: change.Reference, command: *const Co
         progress.installed > cohort.max_replicas or progress.approvals > progress.installed) return error.InvalidResponse;
     if (progress.decision) |decision| try requireDecision(ref, decision);
     if ((command.* == .inspect) != (progress.live != null)) return error.InvalidResponse;
+    if ((command.* == .inspect and command.inspect.collected) != (progress.collected_sha256 != null)) return error.InvalidResponse;
     if (command.* != .inspect and progress.receipt != null) return error.InvalidResponse;
     if (command.* != .publish and (progress.published != null or progress.checksum != null or progress.approvals != 0))
         return error.InvalidResponse;
     switch (command.*) {
         .inspect => |query| {
-            if (progress.installed != 0) return error.InvalidResponse;
             try progress.live.?.validate();
+            if (query.collected) {
+                if (query.slot != null or progress.receipt != null or progress.decision == null or
+                    progress.installed != progress.live.?.count or std.mem.allEqual(u8, &progress.collected_sha256.?, 0))
+                    return error.InvalidResponse;
+                return;
+            }
+            if (progress.installed != 0) return error.InvalidResponse;
             if (query.slot) |slot| {
                 try slot.validate(progress.live.?.count);
                 const receipt = progress.receipt orelse return error.InvalidResponse;
@@ -151,7 +161,7 @@ pub fn submit(source: anytype, a: A, context: Context, command: *const Command) 
 
 /// Resolve an ambiguous voter write only through its authenticated catalog
 /// slot. The inspection has its own command digest. Its evidence must name the
-/// original signed bytes, including the exact randomized countersignature.
+/// original signed bytes, including the exact countersignature.
 /// No new owner action, signature, deadline or reporter is admitted here.
 pub fn observeOwnerWrite(
     source: anytype,
@@ -250,6 +260,22 @@ pub fn submitPinned(source: anytype, a: A, context: Context, command: *const Com
         binding.dispatched.* = true;
     }
     const raw = source.systemCatalog(a, context, request) catch |err| switch (err) {
+        error.MetadataMutationNotApplied => retry: {
+            // A superseded proposal can lose its slot while voter reports
+            // catch up. Repeat only this exact owner control, once, under
+            // the original deadline. Reopening the owner action could mint
+            // different installation evidence or a fresh signature.
+            if (intent != null) return err;
+            switch (command.*) {
+                .inspect, .install, .approve => {},
+                // A pinned archive query can only read a terminal record.
+                // A real publication still belongs to the operator journal.
+                .publish => |*input| if (input.observed_archive == null) return err,
+                .start, .collect => return err,
+            }
+            try context.ensureActive();
+            break :retry try source.systemCatalog(a, context, request);
+        },
         error.MetadataMutationOutcomeUnknown => retry: {
             // A later cancellation or rejection cannot resolve an earlier
             // ambiguous write. Never refresh the deadline or widen the grant.
@@ -359,6 +385,21 @@ pub const testing = if (@import("builtin").is_test) struct {
         mock.first_error = error.CheckpointActivationChanged;
         try t.expectError(error.CheckpointActivationChanged, source.changeManagedCheckpoint(a, context, &publish));
         try t.expectEqual(1, mock.calls);
+        mock.calls = 0;
+        mock.first_error = error.MetadataMutationNotApplied;
+        try t.expectError(error.MetadataMutationNotApplied, submitOperator(source, a, context, expected, &dispatched));
+        try t.expect(dispatched);
+        try t.expectEqual(1, mock.calls);
+        mock.calls = 0;
+        try t.expectError(error.MetadataMutationNotApplied, submit(&mock, a, context, &publish));
+        try t.expectEqual(1, mock.calls);
+        var lookup = publish;
+        lookup.publish.observed_archive = .{ .revision = good.published.?.revision, .checksum = good.checksum.? };
+        const pinned = try std.json.Stringify.valueAlloc(a, lookup, .{});
+        defer a.free(pinned);
+        mock = .{ .expected = pinned, .progress = good, .first_error = error.MetadataMutationNotApplied };
+        try t.expectEqual(good.bindObserved(pinned), try submit(&mock, a, context, &lookup));
+        try t.expectEqual(2, mock.calls);
 
         var cancel = std.atomic.Value(bool).init(false);
         var bounded = context;
@@ -442,6 +483,31 @@ pub const testing = if (@import("builtin").is_test) struct {
                 try t.expect(!dispatched);
                 try t.expectEqual(0, mock.calls);
 
+                var superseded: Mock = .{ .expected = expected, .progress = progress, .first_error = error.MetadataMutationNotApplied };
+                try t.expectEqual(progress.bindObserved(expected), try submit(&superseded, a, context, command));
+                try t.expectEqual(2, superseded.calls);
+                for ([_]anyerror{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.CheckpointActivationChanged }) |failure| {
+                    superseded.calls = 0;
+                    superseded.second_error = failure;
+                    try t.expectError(failure, submit(&superseded, a, context, command));
+                    try t.expectEqual(2, superseded.calls);
+                }
+                // A second, definitely rejected attempt cannot disprove
+                // application of an uncertain first attempt.
+                superseded.calls = 0;
+                superseded.first_error = error.MetadataMutationOutcomeUnknown;
+                superseded.second_error = error.MetadataMutationNotApplied;
+                try t.expectError(error.MetadataMutationOutcomeUnknown, submit(&superseded, a, context, command));
+                try t.expectEqual(2, superseded.calls);
+                var cancel = std.atomic.Value(bool).init(false);
+                var bounded = context;
+                bounded.cancellation = .fromAtomic(&cancel);
+                superseded.calls = 0;
+                superseded.first_error = error.MetadataMutationNotApplied;
+                superseded.cancel = &cancel;
+                try t.expectError(error.Canceled, submit(&superseded, a, bounded, command));
+                try t.expectEqual(1, superseded.calls);
+
                 // A post-commit disconnect is resolved by an inspection,
                 // never by generating another proof. Only the original
                 // receipt can advance the operator's durable cursor.
@@ -463,6 +529,11 @@ pub const testing = if (@import("builtin").is_test) struct {
                     .receipt = .{ .slot = slot, .recipient = recipients[0], .evidence_sha256 = Progress.commandDigest(expected) },
                     .decision = progress.decision,
                 } };
+                inspection.first_error = error.MetadataMutationNotApplied;
+                try t.expectEqual(progress.bindObserved(expected), try observeOwnerWrite(&inspection, a, context, command, live, recipients));
+                try t.expectEqual(2, inspection.calls);
+                inspection.calls = 0;
+                inspection.first_error = null;
                 try t.expectEqual(progress.bindObserved(expected), try observeOwnerWrite(&inspection, a, context, command, live, recipients));
                 try t.expectEqual(1, inspection.calls);
                 inspection.progress.receipt.?.evidence_sha256 = Progress.commandDigest(query);
