@@ -608,7 +608,7 @@ pub const StorageOwnerTransactionRecovery = struct {
 
     // A queue hint never acknowledges delivery. Keep the scan eligible
     // until the ordered owner observes full retirement and performs GC.
-    fn enqueueTimeline(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !bool {
+    fn enqueueTimeline(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (!std.meta.eql(owner, decision.owner) or decision.participants.len == 0 or decision.participants.len > 64 or
             decision.finalized_at != decision.resolutionTimestamp() or (decision.status == .committed) != (decision.logical != null))
@@ -626,7 +626,6 @@ pub const StorageOwnerTransactionRecovery = struct {
         };
         if (decision.logical) |value| std.mem.writeInt(u128, &result.logical, @backingInt(value), .big);
         try self.submitTimeline(owner, decision.id, decision.participants, result, retry_cut);
-        return false;
     }
 
     fn enqueuePending(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, id: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
@@ -675,6 +674,7 @@ pub const StorageOwnerTransactionRecovery = struct {
     }
 
     fn serverConfig(self: *StorageOwnerTransactionRecovery) @import("../storage/server_transaction_recovery.zig").Config {
+        const notify = self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0;
         return .{
             .enabled = true,
             .lease_owned = self.config.lease_owned != 0,
@@ -683,9 +683,8 @@ pub const StorageOwnerTransactionRecovery = struct {
             .cutoff_ns = self.config.cutoff_ns,
             .resolver_ctx = self,
             .resolve_participant_fn = resolveParticipant,
-            .timeline_enqueue_only = self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0,
-            .recover_pending_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueuePending else null,
-            .recover_timeline_fn = if (self.config.enqueue_timeline_fn != null and self.config.replicated_metadata != 0) enqueueTimeline else null,
+            .enqueue_pending_fn = if (notify) enqueuePending else null,
+            .enqueue_timeline_fn = if (notify) enqueueTimeline else null,
             .resolve_external_participant_fn = if (self.config.resolve_external_participant_fn != null) resolveExternalParticipant else null,
             .replicated_metadata = self.config.replicated_metadata != 0,
             .owns_recovery_fn = if (self.config.replicated_metadata != 0) ownsRecovery else null,

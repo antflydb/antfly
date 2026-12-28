@@ -398,7 +398,7 @@ pub fn Driver(comptime Policy: type) type {
         pub fn notifyDelivery(runtime: *Self, id: transactions_mod.TxnId) void {
             if (isShutdown(runtime)) return;
             if (comptime @hasDecl(Policy, "deliver")) {
-                if (!runtime.config.enabled or !runtime.config.timeline_enqueue_only) return;
+                if (!runtime.config.enabled or !runtime.config.canEnqueueTimeline()) return;
                 if (!runtime.delivery_schedule.offerAt(id, runtime.awakeMs())) return;
                 // Registration is stable while this lock is held. During
                 // pause or stop the next start scans durable decisions.
@@ -459,7 +459,7 @@ pub fn Driver(comptime Policy: type) type {
             if (isShutdown(runtime)) return null;
             const now_ns = runtime.config.clock.nowRealtimeNs();
             if (comptime @hasDecl(Policy, "deliver")) {
-                if (runtime.config.timeline_enqueue_only) return runtime.workDelivery(now_ns);
+                if (runtime.config.canEnqueueTimeline()) return runtime.workDelivery(now_ns);
             }
             if (ensureLease(runtime, now_ns)) {
                 const summary = runRecovery(runtime, now_ns) catch {
