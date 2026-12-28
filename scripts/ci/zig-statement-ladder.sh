@@ -328,6 +328,8 @@ for required in \
     "retained read owner owns controls across capture release and cursor expiry" \
     "retained read client search cohort ranked captures share exclusion until the last release" \
     "retained read client search cohort ranked captures bound each group and validate debt on join" \
+    "retained read client search cohort attributes only unambiguous worker conflicts" \
+    "retained read client search cohort reuses local admission only before pinning" \
     "retained read client search cohort attributes each lane visit to its current owner" \
     "retained read client search cohort measures route lookups and descriptors inside retries" \
     "retained read client search cohort distinguishes duplicate retirement from capacity at admission" \
@@ -581,6 +583,7 @@ run_profile() {
 run_case test_coordinator_stage_clocks_are_disjoint_in_compact_and_explicit_logs disjoint-clocks
 run_case test_delivery_trace_keeps_observed_coordinator_stages_only coordinator-stages
 run_case test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation coordinator-clocks test_hourly_comparison
+run_case test_capture_wait_partition_excludes_parallel_work_and_legacy_gaps capture-waits test_hourly_comparison
 run_case test_delivery_replay_pairs_unrounded_clocks_without_native_profiles delivery-samples test_hourly_comparison
 run_case test_delivery_coverage_requires_verified_matching_routes_on_every_repeat delivery-coverage test_hourly_comparison
 run_case test_logged_execution_separates_delivery_and_reports_missing_clocks logged-execution test_hourly_comparison

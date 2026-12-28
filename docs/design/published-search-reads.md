@@ -192,7 +192,11 @@ requests over budget, inspect `native_phases_by_route` and its
 `client_misses` counters. They compare admission and execution on the
 same request against its full client budget. Either phase, both or
 neither can individually exceed that budget. Critical worker CPU counts
-only when every wave reports its last finisher. A slow request
+only when every wave reports its last finisher. The capture backoff breakdown
+counts actual time parked after a single observed registry, storage, replay
+or pin conflict on that worker. Sum those components only within one
+request. The residual includes remote and ambiguous pauses. Older profiles
+without these observations contribute no breakdown. A slow request
 that finishes during drain still counts if it started during the run.
 Require both quiet routes to agree on the ending revision of every shard.
 Every seeded shard must advance. Empty shards can remain at zero.

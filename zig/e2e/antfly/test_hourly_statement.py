@@ -2262,6 +2262,12 @@ def check_operation_logs(path, table_name, shards):
                     check_execution_clocks(record)
                 admission = execution["admission"]
                 assert admission["attempts"] > 0
+                waits = [
+                    admission[k + "_backoff_ns"]
+                    for k in ("registry", "primary", "replay", "pin")
+                ]
+                assert all(type(n) is int and n >= 0 for n in waits)
+                assert sum(waits) <= admission["capture_backoff_ns"]
                 wave = admission["slowest_wave_ns"]
                 if wave:
                     assert admission["slowest_wave_shard"] > 0
@@ -2486,6 +2492,10 @@ def execution_timings(result):
             "visibility_ns",
             "replay_ns",
             "capture_backoff_ns",
+            "registry_backoff_ns",
+            "primary_backoff_ns",
+            "replay_backoff_ns",
+            "pin_backoff_ns",
             "alignment_backoff_ns",
             "alignment_repins",
             "alignment_rounds",

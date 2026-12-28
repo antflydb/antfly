@@ -44,6 +44,30 @@ pub fn revisionDomain(group: u64, incarnation: ?[32]u8, table: u64, epoch: u64) 
     return digest;
 }
 
+const CaptureConflict = @import("antfly_local_sources").api_query_contract.operation_trace.CaptureConflict;
+const CaptureBackoff = struct {
+    registry: u64 = 0,
+    primary: u64 = 0,
+    replay: u64 = 0,
+    pin: u64 = 0,
+
+    fn note(self: *@This(), observed: ?CaptureConflict, duration: u64) void {
+        switch (observed orelse return) {
+            .owner_registry => self.registry +|= duration,
+            .primary_mutation, .primary_capture, .primary_other => self.primary +|= duration,
+            .replay_mutation, .replay_capture, .replay_other => self.replay +|= duration,
+            .pin_native, .pin_prefix => self.pin +|= duration,
+            else => {},
+        }
+    }
+
+    fn add(self: *@This(), other: @This()) void {
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            @field(self, name) +|= @field(other, name);
+        }
+    }
+};
+
 /// Per storage runtime, partitioned by table. Routing snapshots can retire
 /// while a reader is waiting. Keep scheduling independent of their lifetime.
 /// A turn conveys no visibility evidence. The caller owns the intrusive node
@@ -174,6 +198,7 @@ pub const CaptureQueue = struct {
         // service time nor proof validation. Preserve the last phase
         // for re-admission and error classification across a sleep.
         capture_wait_ns: u64 = 0,
+        capture_backoff: CaptureBackoff = .{},
         // A newer hot reader moves the target on every full attempt.
         alignment_grace_ns: u64 = AlignmentPace.initial_grace,
         alignment_wait_ns: u64 = 0,
@@ -790,6 +815,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         }
         for (&turn.phase_ns, last.turn.phase_ns) |*ns, value| ns.* +|= value;
         turn.capture_wait_ns +|= last.turn.capture_wait_ns;
+        turn.capture_backoff.add(last.turn.capture_backoff);
         turn.alignment_wait_ns +|= last.turn.alignment_wait_ns;
     }
     if (join_error) |err| return err;
@@ -1577,6 +1603,23 @@ fn retryRemaining(stride: u64, start: u64, now: u64) u64 {
     return stride -| (now -| start);
 }
 
+test "retained read client search cohort attributes only unambiguous worker conflicts" {
+    const cursor = CaptureConflict.cursor();
+    var pauses = CaptureBackoff{};
+    pauses.note(CaptureConflict.observedSince(cursor), 37);
+    CaptureConflict.record(.replay_mutation);
+    pauses.note(CaptureConflict.observedSince(cursor), 11);
+    CaptureConflict.record(.primary_capture);
+    pauses.note(CaptureConflict.observedSince(cursor), 43);
+    var other: CaptureBackoff = .{};
+    other.note(.owner_registry, 2);
+    other.note(.primary_mutation, 3);
+    other.note(.pin_prefix, 5);
+    other.note(.transaction, 17);
+    pauses.add(other);
+    try std.testing.expectEqualDeep(CaptureBackoff{ .registry = 2, .primary = 3, .pin = 5, .replay = 11 }, pauses);
+}
+
 test "retained read client search cohort counts work against retry cadence" {
     const us = std.time.ns_per_us;
     const stride = 2 * std.time.ns_per_ms;
@@ -1594,6 +1637,7 @@ const WindowRetry = struct {
     readmit: bool = false,
     resume_ns: u64 = 0,
     pin_position: u64 = 0,
+    conflict: ?CaptureConflict = null,
 
     // A null result defers this owner only. The caller can make progress
     // on other owners before the next attempt. Never retain a fence, pin
@@ -1613,6 +1657,8 @@ const WindowRetry = struct {
                     .position = self.pin_position,
                     .wait = part.wait_position.?,
                 } else null;
+                const before = turn.capture_wait_ns;
+                defer turn.capture_backoff.note(self.conflict, turn.capture_wait_ns -| before);
                 _ = try opts.sleep(budget, left, .capture, progress);
                 try opts.check();
                 try budget.checkpoint();
@@ -1621,7 +1667,9 @@ const WindowRetry = struct {
         }
         const start = budget.nowNs();
         const admit = if (self.retries == 0) initial_admission else self.readmit;
+        const cursor = if (turn.phase_start != null) CaptureConflict.cursor() else null;
         return captureAttempt(Pin, alloc, part, opts, defer_proof, admit) catch |err| {
+            self.conflict = if (cursor) |prior| CaptureConflict.observedSince(prior) else null;
             turn.capture_failures[@backingInt(turn.phase)] +|= 1;
             // Keep the same split as the overlapping fence path. Empty or
             // busy captures count as misses. ReadUnavailable is the subset
@@ -2184,6 +2232,7 @@ const Fixture = struct {
             }
             if (state.unavailable_fence and state.validated == 1) {
                 state.unavailable_fence = false;
+                CaptureConflict.record(.owner_registry);
                 if (state.remount) {
                     state.displaced += 1;
                     return error.StorageReadTemporarilyUnavailable;
@@ -2231,6 +2280,7 @@ const Fixture = struct {
             const reacquiring = !state.interval_check and state.validated >= state.width;
             try std.testing.expectEqual(@as(usize, if (reacquiring or state.independent) 1 else state.width), state.held);
             if (state.busy_pin and state.pinned == 1 and state.displaced == 0) {
+                CaptureConflict.record(.pin_native);
                 state.displaced += 1;
                 return error.Backpressured;
             }
@@ -2359,7 +2409,7 @@ test "retained read client search cohort reuses local admission only before pinn
         var opts = Fixture.options;
         opts.required_lineage = @splat(1);
         opts.replay_budget = .init(null);
-        var turn: CaptureQueue.Turn = .{};
+        var turn: CaptureQueue.Turn = .{ .phase_start = time.monotonicNs() };
         opts.capture_turn = &turn;
         {
             var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
@@ -2368,6 +2418,9 @@ test "retained read client search cohort reuses local admission only before pinn
             try std.testing.expectEqual(2, state.pinned);
             try std.testing.expectEqual(0, state.held);
         }
+        turn.stopPhase();
+        const expected: CaptureBackoff = if (busy_pin) .{ .pin = turn.capture_wait_ns } else .{ .registry = turn.capture_wait_ns };
+        try std.testing.expectEqualDeep(expected, turn.capture_backoff);
         try std.testing.expectEqual(1, turn.window_retries);
         try std.testing.expectEqual(0, turn.alignment_repins);
         try std.testing.expectEqual(1, turn.capture_failures[@backingInt(if (busy_pin) CaptureQueue.Turn.Phase.pin else CaptureQueue.Turn.Phase.fence)]);

@@ -2907,6 +2907,7 @@ CLIENT_TARGET_MS = {"normal": 50, "forced": 200}
 ADMISSION_TARGET_NS = 20_000_000
 # These clocks may overlap. Count each against its own request's admission
 # time, without adding clocks or assuming an absent observation was zero.
+CAPTURE_WAITS = ("registry", "primary", "replay", "pin")
 PAIRED_ADMISSION_PHASES = (
     "route_lookup",
     "route_descriptors",
@@ -2916,6 +2917,8 @@ PAIRED_ADMISSION_PHASES = (
     "retry_sleep",
     "alignment_backoff",
     "capture_backoff",
+    *(kind + "_backoff" for kind in CAPTURE_WAITS),
+    "unattributed_backoff",
 )
 
 
@@ -2978,6 +2981,15 @@ class NativePhases:
                 route_valid = False
             else:
                 row["admission_descriptor_other_ns"] = descriptors - policy
+        waits = [row.get(f"admission_{kind}_backoff_ns") for kind in CAPTURE_WAITS]
+        if any(ns is not None for ns in waits):
+            # These are subsets of the last finishing lane's parked time,
+            # not independent service times and not a sum across workers.
+            total = row.get("admission_capture_backoff_ns")
+            if total is None or None in waits or sum(waits) > total:
+                route_valid = False
+            else:
+                row["admission_unattributed_backoff_ns"] = total - sum(waits)
         complete = (
             route_valid
             and row.get("shards") == shards
@@ -3089,6 +3101,8 @@ class NativePhases:
             "admission_slowest_wave_lock_ns",
             "admission_slowest_wave_backoff_ns",
             "admission_capture_backoff_ns",
+            *(f"admission_{kind}_backoff_ns" for kind in CAPTURE_WAITS),
+            "admission_unattributed_backoff_ns",
             "before_execution_ns",
             "preparation_ingress_policy_ns",
             "preparation_routing_session_ns",
@@ -3471,6 +3485,29 @@ def test_client_misses_pair_admission_target_and_route_shares_by_intent():
     assert exact["route_lookup_measured"] == exact["route_descriptors_measured"] == 1
     assert exact["route_lookup_at_least_half"] == 0
     assert exact["route_descriptors_at_least_half"] == 1
+
+
+def test_capture_wait_partition_excludes_parallel_work_and_legacy_gaps():
+    phases = NativePhases()
+    admission = dict(elapsed_ns=30_000_000, capture_backoff_ns=25_000_000)
+    stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
+    result = {"profile": {"execution_stats": stats}}
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    admission["registry_backoff_ns"] = 19_000_000
+    assert phases.observe(result, 31_000_000, 2) is None
+    admission.update(
+        primary_backoff_ns=0, pin_backoff_ns=0, replay_backoff_ns=6_000_001
+    )
+    assert phases.observe(result, 31_000_000, 2) is None
+    admission["replay_backoff_ns"] = 5_000_000
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    report = phases.report()
+    clocks = report["milliseconds"]
+    assert clocks["admission_capture_backoff"]["samples"] == 2
+    assert clocks["admission_registry_backoff"]["samples"] == 1
+    assert clocks["admission_primary_backoff"]["samples"] == 1
+    assert clocks["admission_unattributed_backoff"]["p99_ms"] == 1
+    assert report["slow_admission"]["registry_backoff_at_least_half"] == 1
 
 
 def test_descriptor_policy_is_nested_in_each_admission_even_on_reuse():

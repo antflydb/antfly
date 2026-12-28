@@ -117,10 +117,28 @@ pub const CaptureConflict = enum {
         return @field(CaptureConflict, prefix ++ "_other");
     }
 
+    // Capture runs synchronously on one worker, including through the
+    // kernel boundary. Only a single observed conflict can label the
+    // subsequent pause. Multiple observations stay unattributed.
+    pub fn cursor() u64 {
+        return WorkerCapture.get().sequence;
+    }
+
+    pub fn observedSince(sequence: u64) ?CaptureConflict {
+        const recent = WorkerCapture.get();
+        return if (recent.sequence == sequence +% 1) recent.reason else null;
+    }
+
     pub fn record(reason: CaptureConflict) void {
+        const recent = WorkerCapture.get();
+        recent.* = .{ .sequence = recent.sequence +% 1, .reason = reason };
         _ = CaptureCounters.get()[@backingInt(reason)].fetchAdd(1, .monotonic);
     }
 };
+const WorkerCapture = @import("operation_state.zig").shared("antfly_worker_capture_v1", struct {
+    sequence: u64 = 0,
+    reason: CaptureConflict = .owner_registry,
+}, .{}, true);
 const conflict_names = @typeInfo(CaptureConflict).@"enum".field_names;
 const CaptureCounters = @import("operation_state.zig").shared("antfly_capture_conflicts_v2", [conflict_names.len]Counter, @splat(.init(0)), false);
 
@@ -242,5 +260,5 @@ test "operation metrics bound series and export cumulative durations including f
 }
 
 pub fn provideState() void {
-    inline for (.{ Operations, Scanned, RouteCounts, Repins, AlignmentRepins, HttpFailures, CaptureCounters }) |State| State.provide();
+    inline for (.{ Operations, Scanned, RouteCounts, Repins, AlignmentRepins, HttpFailures, CaptureCounters, WorkerCapture }) |State| State.provide();
 }

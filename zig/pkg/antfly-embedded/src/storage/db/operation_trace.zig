@@ -156,6 +156,13 @@ pub const Admission = struct {
     visibility_ns: u64 = 0,
     replay_ns: u64 = 0,
     capture_backoff_ns: u64 = 0,
+    // Non-overlapping subsets of capture_backoff_ns on critical lanes.
+    // Each counts time parked after a specific observed conflict, never
+    // an estimate of the lock holder's execution time.
+    registry_backoff_ns: u64 = 0,
+    primary_backoff_ns: u64 = 0,
+    replay_backoff_ns: u64 = 0,
+    pin_backoff_ns: u64 = 0,
     alignment_backoff_ns: u64 = 0,
     alignment_repins: usize = 0,
     alignment_rounds: usize = 0,
