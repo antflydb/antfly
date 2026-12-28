@@ -56,6 +56,58 @@ pub const Config = struct {
 pub const Executor = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    // In workerless mode the caller drives the journal. Use the same
+    // single-consumer discipline from cursor selection through persistence
+    // that a worker provides. This never guards primary writes or readers.
+    caller_replay: @import("../apply_rw_lock.zig").ApplyRwLock = .{},
+
+    pub const ReplayLease = struct {
+        executor: ?*Executor = null,
+
+        pub fn release(self: *@This()) void {
+            const executor = self.executor orelse return;
+            self.executor = null;
+            executor.caller_replay.unlockExclusive();
+        }
+    };
+
+    pub fn claimCallerReplay(self: *Executor, wait: VisibilityWait, restore: ?types.RepairCancelCheck) !ReplayLease {
+        if (self.hasWorkers()) return .{};
+        const Control = struct {
+            wait: VisibilityWait,
+            restore: ?types.RepairCancelCheck,
+
+            fn check(this: @This()) !void {
+                if (this.restore) |check_restore| if (check_restore.requested()) return error.Canceled;
+                try this.wait.check();
+            }
+
+            pub fn isCancelled(this: @This()) bool {
+                this.check() catch return true;
+                return false;
+            }
+        };
+        const control = Control{ .wait = wait, .restore = restore };
+        try control.check();
+        if (!self.caller_replay.tryLockExclusive()) {
+            if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) return error.ResourceTemporarilyUnavailable;
+            try self.acquireContendedCallerReplay(control);
+        }
+        errdefer self.caller_replay.unlockExclusive();
+        try control.check();
+        return .{ .executor = self };
+    }
+
+    fn acquireContendedCallerReplay(self: *Executor, control: anytype) !void {
+        const io = self.caller_replay.io orelse std.Io.Threaded.global_single_threaded.io();
+        self.caller_replay.lockExclusiveIo(io, @as(?@TypeOf(control), control)) catch |err| switch (err) {
+            error.Cancelled => {
+                try control.check();
+                return error.Canceled;
+            },
+            else => return err,
+        };
+    }
 
     const VTable = struct {
         begin_shutdown: *const fn (ptr: *anyopaque) void,

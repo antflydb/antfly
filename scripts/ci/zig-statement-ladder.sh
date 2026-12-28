@@ -225,6 +225,15 @@ for required in \
     "statement repair split rejects missing and stale registrations at an unchanged source tip" \
     "statement repair split cleanup cuts open document ranges before the replay log" \
     "statement repair split leaves an empty encoded parent at the committed tip after an abandoned reservation" \
+    "catchUpIndex rechecks cancellation after scan progress and window admission before applying" \
+    "catchUpIndex refuses to open an apply window after its deadline" \
+    "statement repair no worker context deletes preserve earlier text insertions" \
+    "statement repair no worker child range publication preserves earlier text insertions" \
+    "statement repair no worker direct graph TTL cannot skip another edge" \
+    "statement repair no worker graph source TTL passes a certified irrelevant suffix" \
+    "statement repair no worker overlapping context and DB drains cannot replay an old graph delete last" \
+    "statement repair no worker postcommit visibility cannot replay an old graph delete last" \
+    "statement repair no worker full index projects each inline hour once and drains a write gap" \
     "statement repair no worker full index cannot jump over a pending text insertion" \
     "statement repair split preserves the complete replay suffix at parent manifest publication" \
     "statement repair split cannot seal a failed standalone copy even after reopening" \

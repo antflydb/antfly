@@ -8753,6 +8753,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "published text query pins multiple chunks and parent scope",
             "published text query pins standalone multiple vector lists",
             "statement repair ",
+            "catchUpIndex rechecks cancellation ",
+            "catchUpIndex refuses to open an apply window after its deadline",
             "algebraic storage accounting reuses transaction reads for updates",
             "execution separates queue and disjoint page costs across repair yields",
             "worker IO counters measure span deltas across wrap",

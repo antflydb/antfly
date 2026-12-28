@@ -154,8 +154,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const appendUniqueReplayRecordHint = S.appendUniqueReplayRecordHint;
         const appendUniqueReplayRecordKeyWithSet = S.appendUniqueReplayRecordKeyWithSet;
         const applyDerivedBacklogPressureContext = S.applyDerivedBacklogPressureContext;
-        const applyDerivedBatchProfiled = S.applyDerivedBatchProfiled;
-        const applyDerivedBatchTargetsProfiled = S.applyDerivedBatchTargetsProfiled;
         const applyDerivedBatchToIndexContext = S.applyDerivedBatchToIndexContext;
         const InlineTextPublication = S.InlineTextPublication;
         const prepareInlineTextPublication = S.prepareInlineTextPublication;
@@ -260,6 +258,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .replication_async_metadata_mirror = S.ownerField(self, "local_execution").*.replication_async_metadata_mirror,
                 .replication_write_gate = S.ownerField(self, "local_execution").*.replication_write_gate,
             };
+        }
+
+        /// Inline publication and the no-worker post-commit apply both install
+        /// only this mutation but advance progress through the whole prefix.
+        /// Leave the entire batch on the journal if any synchronous consumer
+        /// still owes earlier work. Probe only under apply; never replay here.
+        fn needsSynchronousReplay(self: *S.PreparedBatchOwner, names: []const []const u8, sequence: u64) !bool {
+            if (names.len == 0 or sequence <= 1) return false;
+            const core = S.ownerField(self, "core").*;
+            const through = sequence - 1;
+            // An older reservation may still be in group commit. An empty
+            // hint lane cannot certify an entry that has not landed yet.
+            var cut = try core.store.beginReadTxn();
+            defer cut.abort();
+            if (try core.store.lastReplaySequenceFromTxn(&cut, 0) < through) return true;
+            for (names) |name| {
+                const applied = try core.loadAppliedSequenceAtCut(&cut, name);
+                if (applied >= through) continue;
+                const cfg = core.index_manager.get(name) orelse return true;
+                const hint = @import("derived/derived_worker.zig").targetHintForManagedIndex(.{ .name = name, .kind = cfg.kind });
+                if (try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, hint, applied, through) orelse true) return true;
+            }
+            return false;
         }
 
         pub fn batchInternalPrepared(
@@ -4082,19 +4103,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 write_buffers.store_writes.items,
             );
             defer authored_acceptance.deinit();
-            // WS4 phase 2: for a synchronous full_text write with no
-            // background executor workers (today's inline-apply case,
-            // below at `applyDerivedBatchTargetsProfiled`), try to
-            // prepare each target index's inline publication now, before
-            // the primary write is staged, so it can be attached as a
-            // commit_participant and land in the SAME native transaction
-            // -- instead of the existing post-commit path's own several
-            // commits (indexSegmentOwned/publishProjectionSeal/progress).
-            // An index whose write does not fit the fast path (a
-            // multi-chunk plan, a projection change mid-build, a
-            // non-`.native_catalog` index, ...) simply fails to prepare
-            // here and falls through to that existing path unchanged,
-            // further down this function.
+            // Publish eligible text segments and their seals with the primary
+            // write. Other targets remain in the ordered replay journal.
             // Sized independently of `commit_participant.List.max_participants`:
             // that constant bounds the TOTAL number of contributors one write's
             // commit may carry (authored_acceptance + inline text + inline
@@ -4110,11 +4120,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // attempts inline, with no review of whether that's still safe.
             const max_inline_text_publications = 4;
             var inline_text_publications: [max_inline_text_publications]?*InlineTextPublication = @splat(null);
-            // Captured once at prepare time, never nulled: `install` below
-            // nulls `inline_text_publications` slots so its own cleanup
-            // `defer` knows what still needs `abort`, but the filter at
-            // `applyDerivedBatchTargetsProfiled` (further down) must still
-            // know which index names were handled inline regardless.
+            // install() clears preparation slots. Retain the handled names
+            // independently to suppress only targets published inline.
             // Each entry is this function's OWN duplicate of the index name
             // (see the capture site below), never an alias into
             // `sync_targets.full_text_indexes`: the "filter
@@ -4152,6 +4159,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // call, which takes the same per-index guard
             // (mutation_materialization.zig's `applyDerivedBatchToIndexContextProfiled`).
             const inline_executor_has_workers = S.ownerField(self, "executor").*.hasWorkers();
+            const replay_synchronous_prefix = append_derived_replay and !inline_executor_has_workers and
+                syncLevelRequiresDerivedVisibility(effective_req.sync_level) and try needsSynchronousReplay(
+                self,
+                if (effective_req.sync_level == .full_text) sync_targets.full_text_indexes else sync_targets.all_indexes,
+                sequence,
+            );
             // `opts.transaction_resolution != null` means this commit routes
             // through `resolveTransactionIntentsWithExtraBatch` below, whose
             // own `commit_participant` is `authored_acceptance.participant()`
@@ -4182,7 +4195,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // `full_text_indexes`) is what then keeps the `.full_index`
             // no-worker fallback from re-applying an index this inline
             // publication already made durable.
-            if (append_derived_replay and
+            if (append_derived_replay and !replay_synchronous_prefix and
                 (effective_req.sync_level == .full_text or effective_req.sync_level == .full_index) and
                 opts.transaction_resolution == null and materialized_derived_batch != null)
             {
@@ -4275,10 +4288,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // worker's `target_sequence` and either make the ack wait on a
             // worker that has nothing left to do, or -- worse -- invite it to
             // redo the same apply the inline path already made durable.
-            // Rewrite `sync_targets.full_text_indexes` once, here, before any
-            // consumer (the notify call below, the visibility wait, and the
-            // `applyDerivedBatchTargetsProfiled` fallback for the no-worker
-            // case) sees it. `sync_targets.deinit()` (this function's own
+            // Remove installed names before notification and visibility
+            // waits. `sync_targets.deinit()` (this function's own
             // `defer`, above) frees whatever this field holds when the
             // function returns, so the old backing array and every excluded
             // name are freed right here instead of leaking, and the new array
@@ -4316,10 +4327,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     filter_alloc.free(@constCast(sync_targets.full_text_indexes));
                     sync_targets.full_text_indexes = filtered;
                 }
-                // `.full_index` writes drive their no-worker fallback and
-                // worker-catchup bookkeeping off `sync_targets.all_indexes`,
-                // not `full_text_indexes` -- see the `.full_index` branch
-                // of the `applyDerivedBatchTargetsProfiled` dispatch below.
+                // Full-index barriers use the all-index target set.
                 // Every name in `full_text_indexes` is also in
                 // `all_indexes` (`collectManagedSyncTargets*` adds a
                 // `.full_text` candidate's name to both arrays), so the
@@ -4387,7 +4395,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // artifact effects needing the slow path's own ordering.
             // These callers publish effects outside the native transaction
             // while holding the DB apply lock. Keep them on the ordinary path.
-            const allow_queued_index_publication = opts.committed_batch_effects_observer == null and
+            const allow_queued_index_publication = !replay_synchronous_prefix and opts.committed_batch_effects_observer == null and
                 review_plan == null and next_table_catalog == null and persisted_range == null and
                 !shouldAppendSplitDelta(self) and
                 S.ownerField(self, "local_execution").*.replication_async_batch_mirror == null and
@@ -4710,14 +4718,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     inline_dense_publication = null;
                 }
             }
-            // Algebraic workstream: single-commit write path for algebraic
-            // indexes. Unlike full_text, algebraic facts already live in the
-            // primary DocStore (no separate storage backend to migrate), so
-            // the gate here only needs to match the sync level that actually
-            // forces synchronous algebraic visibility: `syncLevelRequiresDerivedVisibility`
-            // below is false for `.enrichments`, so only `.full_index` ever
-            // reaches the untargeted `applyDerivedBatchProfiled` fallback
-            // this is short-circuiting (see that call site further down).
+            // A full_index batch can publish its algebraic facts and
+            // progress together with its primary DocStore mutation.
             // Prepared only up to whatever room is left in `commit_participants`
             // after `authored_acceptance`/text above -- a publication that
             // cannot get a slot is aborted immediately (not left prepared)
@@ -4755,9 +4757,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Never charge a caught-up worker's next aggregation to that
             // row's primary transaction. Keep the journal hint and the
             // full_index target, just as for a worker with pending replay.
-            // Without workers the normal inline path is still required.
             const replay_ordered_aggregates = opts.timeline_clock != null and !opts.wait_for_sync_level and inline_executor_has_workers;
-            if (!replay_ordered_aggregates and append_derived_replay and effective_req.sync_level == .full_index and
+            if (!replay_ordered_aggregates and !replay_synchronous_prefix and append_derived_replay and effective_req.sync_level == .full_index and
                 opts.transaction_resolution == null and materialized_derived_batch != null)
             {
                 for (sync_targets.all_indexes) |target_name| {
@@ -5344,10 +5345,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             install_span.end();
             // `install()` above may have just flipped `compaction_pending`
             // on (see `IndexManager.noteInlineTextPublicationSegments`).
-            // Wake the merge worker the same way
-            // `applyDerivedBatchTargetsProfiled` already does for the
-            // non-inline path, instead of leaving it to find the work on
-            // its own next idle poll.
+            // Wake the merge worker without waiting for its idle poll.
             if (inline_text_publication_count != 0) {
                 if (S.ownerField(self, "text_merge_runtime").*) |runtime| runtime.notify();
             }
@@ -5420,7 +5418,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         deferred_replication_gates.gate_count != 0 or
                         (!opts.bypass_replication_write_gate and S.ownerField(self, "local_execution").*.replication_write_gate != null),
                     .caller_visibility_completion = opts.visibility_completion != null,
-                    .materialized_apply = append_derived_replay and !S.ownerField(self, "executor").*.hasWorkers(),
+                    .caller_replay = append_derived_replay and !S.ownerField(self, "executor").*.hasWorkers(),
                     .leann_coverage = opts.wait_for_sync_level and S.ownerField(self, "core").*.index_manager.waitOwesLeannCoverage(effective_req.sync_level),
                 };
                 const replacement_continuation: execution_resources.ReplacementContinuation = .{
@@ -5529,98 +5527,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.backlog_pressure_ns, backlog_pressure_start_ns);
             }
             const wait_sync_start_ns = monotonicTimeNs();
-            if (append_derived_replay and S.ownerField(self, "executor").*.hasWorkers()) {
-                if (opts.wait_for_sync_level) {
-                    const sync_wait_start_ns = monotonicTimeNs();
-                    if (opts.visibility_completion) |completion| {
-                        std.debug.assert(completion.sequence == null);
-                        completion.sequence = sequence;
-                        completion.sync_level = effective_req.sync_level;
-                        completion.enrichment_fully_precomputed = enrichment_fully_precomputed;
-                        completion.targets = sync_targets;
-                        sync_targets = .{};
-                    } else {
-                        const sync_span = write_stage_profile.begin(.wait_sync_level);
-                        defer sync_span.end();
-                        try self.waitForSyncLevelWithCancellation(effective_req.sync_level, sequence, sync_targets, opts.visibility_cancellation, enrichment_fully_precomputed);
-                    }
-                    if (profile) |active_profile| recordProfileNs(profile, &active_profile.sync_wait_ns, sync_wait_start_ns);
+            // Only an inline participant can publish with this primary write.
+            // The visibility barrier drives every remaining consumer through
+            // the ordered journal. A later waiter may already have published
+            // our sequence, so never dispatch a captured batch after commit.
+            if (append_derived_replay and opts.wait_for_sync_level) {
+                const sync_wait_start_ns = monotonicTimeNs();
+                if (opts.visibility_completion) |completion| {
+                    std.debug.assert(completion.sequence == null);
+                    completion.sequence = sequence;
+                    completion.sync_level = effective_req.sync_level;
+                    completion.enrichment_fully_precomputed = enrichment_fully_precomputed;
+                    completion.targets = sync_targets;
+                    sync_targets = .{};
+                } else {
+                    const sync_span = write_stage_profile.begin(.wait_sync_level);
+                    defer sync_span.end();
+                    try self.waitForSyncLevelWithCancellation(effective_req.sync_level, sequence, sync_targets, opts.visibility_cancellation, enrichment_fully_precomputed);
                 }
-            } else if (append_derived_replay) {
-                if (opts.wait_for_sync_level and syncLevelRequiresDerivedVisibility(effective_req.sync_level)) {
-                    const derived_apply_start_ns = monotonicTimeNs();
-                    if (effective_req.sync_level == .full_text) {
-                        // WS4 phase 2: every index this write already
-                        // published inline (same native transaction as
-                        // the primary commit, already installed above)
-                        // must not also run through this post-commit
-                        // path -- that would re-index it a second time.
-                        // `sync_targets.full_text_indexes` already excludes
-                        // every inline-handled name (filtered once, above,
-                        // before this no-worker fallback and the
-                        // has-workers notify/wait path both run), so no
-                        // separate "remaining targets" computation is
-                        // needed here any more.
-                        if (sync_targets.full_text_indexes.len != 0) {
-                            try applyDerivedBatchTargetsProfiled(self, materialized_derived_batch.?, sync_targets.full_text_indexes, profile);
-                        }
-                    } else if (effective_req.sync_level == .full_index) {
-                        // Mirrors the `.full_text` branch above for the
-                        // text and graph inline fast paths:
-                        // `sync_targets.all_indexes` already excludes every
-                        // inline-handled text index name and the
-                        // inline-handled graph index name (each filtered
-                        // once, above, before this no-workers fallback and
-                        // the has-workers notify/wait path both run).
-                        // Applying only to what is left is equivalent to
-                        // the original unfiltered `applyDerivedBatchProfiled`
-                        // call when nothing was handled inline (every
-                        // managed index not actually relevant to this batch
-                        // is already a no-op there via
-                        // `batchAdvancesManagedIndexApplyState`), and
-                        // correctly skips re-applying an index this commit
-                        // already published inline when something was.
-                        if (sync_targets.all_indexes.len != 0) {
-                            try applyDerivedBatchTargetsProfiled(self, materialized_derived_batch.?, sync_targets.all_indexes, profile);
-                        }
-                    } else if (inline_algebraic_publication_count == 0) {
-                        try applyDerivedBatchProfiled(self, materialized_derived_batch.?, profile);
-                    } else {
-                        // Algebraic workstream: every index already published
-                        // inline above (same native transaction as the primary
-                        // commit, already installed above) must not also run
-                        // through this post-commit path -- that would re-apply
-                        // it a second time, same as the full_text case above.
-                        var remaining_targets = std.ArrayListUnmanaged([]const u8).empty;
-                        defer remaining_targets.deinit(S.ownerField(self, "alloc").*);
-                        remaining: for (sync_targets.all_indexes) |target_name| {
-                            for (inline_algebraic_handled_names[0..inline_algebraic_publication_count]) |handled_name| {
-                                if (std.mem.eql(u8, handled_name, target_name)) continue :remaining;
-                            }
-                            try remaining_targets.append(S.ownerField(self, "alloc").*, target_name);
-                        }
-                        if (remaining_targets.items.len != 0) {
-                            try applyDerivedBatchTargetsProfiled(self, materialized_derived_batch.?, remaining_targets.items, profile);
-                        }
-                    }
-                    if (profile) |active_profile| recordProfileNs(profile, &active_profile.derived_apply_ns, derived_apply_start_ns);
-                }
-                if (opts.wait_for_sync_level) {
-                    const sync_wait_start_ns = monotonicTimeNs();
-                    if (opts.visibility_completion) |completion| {
-                        std.debug.assert(completion.sequence == null);
-                        completion.sequence = sequence;
-                        completion.sync_level = effective_req.sync_level;
-                        completion.enrichment_fully_precomputed = enrichment_fully_precomputed;
-                        completion.targets = sync_targets;
-                        sync_targets = .{};
-                    } else {
-                        const sync_span = write_stage_profile.begin(.wait_sync_level);
-                        defer sync_span.end();
-                        try self.waitForSyncLevelWithCancellation(effective_req.sync_level, sequence, sync_targets, opts.visibility_cancellation, enrichment_fully_precomputed);
-                    }
-                    if (profile) |active_profile| recordProfileNs(profile, &active_profile.sync_wait_ns, sync_wait_start_ns);
-                }
+                if (profile) |active_profile| recordProfileNs(profile, &active_profile.sync_wait_ns, sync_wait_start_ns);
             }
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.wait_sync_ns, wait_sync_start_ns);
             if (append_derived_replay) {

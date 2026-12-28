@@ -1155,9 +1155,9 @@ pub const ReplacementShape = struct {
     replication: bool = false,
     /// A visibility completion the caller waits on itself.
     caller_visibility_completion: bool = false,
-    /// A derived replay with no workers: the wait applies the materialized
-    /// batch, which only the write's own runtime holds.
-    materialized_apply: bool = false,
+    /// A caller-driven visibility barrier owns the runtime's replay lane.
+    /// A replacement runtime cannot join that in-process queue.
+    caller_replay: bool = false,
     /// Replicated LEANN coverage. Its write positions are in-memory counters
     /// that a reopened graph renumbers, and the write's own LEANN work is
     /// numbered only during derived replay, so no position this write could

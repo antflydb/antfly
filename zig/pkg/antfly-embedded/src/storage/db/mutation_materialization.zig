@@ -3201,15 +3201,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.replay_journal_truncate_ns, truncate_start_ns);
         }
 
-        pub fn applyDerivedBatchTargetsProfiled(self: anytype, batch: derived_types.DerivedBatch, index_names: []const []const u8, profile: ?*BatchProfile) !void {
-            var ctx = self.batchContext();
-            try applyDerivedBatchTargetsContextProfiled(&ctx, batch, index_names, profile);
-            if (S.ownerField(self, "text_merge_runtime").*) |runtime| {
-                runtime.notify();
-            }
-            if (S.ownerField(self, "sparse_compaction_runtime").*) |runtime| runtime.notify();
-        }
-
         /// WS4 phase 2: a prepared full_text inline publication, built by
         /// `prepareInlineTextPublication` and attached as a
         /// `commit_participant.Participant` so its segment, seal and

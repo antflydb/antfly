@@ -6499,6 +6499,7 @@ pub const DB = struct {
             self.backend_runtime,
             persistAppliedSequencesBatchAsync,
         );
+        self.executor.caller_replay.io = self.backend_runtime.io();
     }
 
     pub fn setQueryVisibilityHook(self: *DB, hook: ?QueryVisibilityHook) void {
@@ -14301,19 +14302,9 @@ pub const DB = struct {
         var pressure_ctx = self.batchContext();
         try self.markPrecomputedEnrichmentAppliedForSync(child_batch.sync_level, sequence);
         try applyDerivedBacklogPressureContext(&pressure_ctx, sequence, child_batch.sync_level, sync_targets);
-        if (self.executor.hasWorkers()) {
+        if (self.executor.hasWorkers())
             notifyExecutorForSyncLevelWithDenseBulkDeferral(self.async_context, self.executor, child_batch.sync_level, sequence, sync_targets);
-            try self.waitForSyncLevel(child_batch.sync_level, sequence, sync_targets);
-        } else {
-            if (syncLevelRequiresDerivedVisibility(child_batch.sync_level)) {
-                if (child_batch.sync_level == .full_text) {
-                    try applyDerivedBatchTargetsProfiled(self, derived_batch, sync_targets.full_text_indexes, null);
-                } else {
-                    try applyDerivedBatchProfiled(self, derived_batch, null);
-                }
-            }
-            try self.waitForSyncLevel(child_batch.sync_level, sequence, sync_targets);
-        }
+        try self.waitForSyncLevel(child_batch.sync_level, sequence, sync_targets);
         if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
         self.notifyResolverReplayRuntimes(sequence);
         return sequence;
@@ -48170,6 +48161,8 @@ pub const DB = struct {
         truncate_replay: bool = true,
         /// Empty selects all indexes; foreground curation selects its graph.
         index_names: []const []const u8 = &.{},
+        /// Do not follow later commits while satisfying a synchronous writer.
+        visibility_cut: ?struct { through: u64, wait: derived_executor_mod.VisibilityWait } = null,
         wait_for_enrichment_retries: bool = false,
         // Observe restore cancellation between foreground passes without
         // imposing a request deadline or changing provider requirements.
@@ -48298,7 +48291,7 @@ pub const DB = struct {
         if (sequence == 0) return;
         if (!self.executor.hasWorkers()) {
             try wait.check();
-            try replayPendingDerivedBatches(self, null, null, .{});
+            try replayPendingDerivedBatches(self, null, null, .{ .visibility_cut = .{ .through = sequence, .wait = wait } });
             self.elideLocalLeannVectorsAfterReplay();
             try wait.check();
             return;
@@ -48333,10 +48326,7 @@ pub const DB = struct {
 
     pub fn runDerivedUntilTargets(self: *DB, sequence: u64, index_names: []const []const u8) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("runDerivedUntilTargets", .{ self, sequence, index_names });
-        if (sequence == 0 or index_names.len == 0) return;
-        if (!self.executor.hasWorkers()) return;
-        self.executor.requestIndexes(sequence, index_names);
-        try self.executor.waitForIndexes(sequence, index_names);
+        return self.runDerivedUntilTargetsWithVisibilityWait(sequence, index_names, .{});
     }
 
     fn runDerivedUntilTargetsWithVisibilityWait(
@@ -48347,7 +48337,21 @@ pub const DB = struct {
     ) !void {
         if (sequence == 0 or index_names.len == 0) return;
         try wait.check();
-        if (!self.executor.hasWorkers()) return;
+        if (!self.executor.hasWorkers()) {
+            // The fast path has already persisted its cursor. A gap was
+            // deliberately left to ordered replay. Only these targets owe
+            // visibility; full_text must not wait on unrelated producers.
+            for (index_names) |name| {
+                if (try self.core.loadAppliedSequence(self.alloc, name) >= sequence) continue;
+                try replayPendingDerivedBatches(self, null, null, .{
+                    .index_names = index_names,
+                    .visibility_cut = .{ .through = sequence, .wait = wait },
+                });
+                break;
+            }
+            try wait.check();
+            return;
+        }
         self.executor.requestIndexes(sequence, index_names);
         try self.executor.waitForIndexesWithVisibilityWait(sequence, index_names, wait);
     }
@@ -78292,21 +78296,9 @@ fn executeDeleteBatchContext(ctx: *const BatchExecutionContext, candidate_keys: 
     try primary_replication.clear(ctx);
     try markPrecomputedEnrichmentAppliedForSyncContext(ctx, sync_level, sequence);
     try applyDerivedBacklogPressureContext(ctx, sequence, sync_level, sync_targets);
-    if (ctx.executor.hasWorkers()) {
+    if (ctx.executor.hasWorkers())
         notifyExecutorForSyncLevelWithDenseBulkDeferral(ctx.async_context, ctx.executor, sync_level, sequence, sync_targets);
-        try waitForSyncLevelContext(ctx, sync_level, sequence, sync_targets);
-    } else {
-        if (syncLevelRequiresDerivedVisibility(sync_level)) {
-            try lockApplyForPortableRuntimeContext(ctx);
-            defer ctx.apply_mutex.unlockExclusive();
-            if (sync_level == .full_text) {
-                try applyDerivedBatchTargetsContext(ctx, derived_batch, sync_targets.full_text_indexes);
-            } else {
-                try applyDerivedBatchContext(ctx, derived_batch);
-            }
-        }
-        try waitForSyncLevelContext(ctx, sync_level, sequence, sync_targets);
-    }
+    try waitForSyncLevelContext(ctx, sync_level, sequence, sync_targets);
     if (ctx.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
     notifyResolverReplayRuntimesForCatalog(ctx.index_manager, ctx.resolution_runtime, ctx.promotion_runtime, sequence);
     return @intCast(keys.len);
@@ -78691,9 +78683,9 @@ fn expireDirectGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: 
         notifyExecutorForSyncLevelWithDenseBulkDeferral(ctx.async_context, ctx.executor, .full_index, sequence, sync_targets);
         try waitForSyncLevelContext(ctx, .full_index, sequence, sync_targets);
     } else {
-        try lockApplyForPortableRuntimeContext(ctx);
-        defer ctx.apply_mutex.unlockExclusive();
-        try applyDerivedBatchContext(ctx, derived_batch);
+        // Replay only the committed suffix. This call may itself take
+        // snapshot admission and the primary gate while retiring vectors.
+        try runDerivedUntilContext(ctx, sequence);
     }
     return true;
 }
@@ -78702,6 +78694,18 @@ fn expireDirectGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: 
 /// tombstone, lifetime and replay record commit together. A changed candidate
 /// or winner input is retried by the worker instead of deleting a newer source.
 fn expireGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: GraphTtlCandidate) !bool {
+    var pending: u64 = 0;
+    if (try attemptGraphTtlExpiry(ttl_ctx, candidate, &pending)) return true;
+    if (pending == 0) return false;
+
+    // A workerless owner must make its own progress. Release the mutation,
+    // graph and apply leases first, then recheck the entire candidate once.
+    // Any further concurrent source changes defer expiry to the next sweep.
+    try runDerivedUntilTargetsContext(&ttl_ctx.batch, pending, &.{candidate.index_name});
+    return attemptGraphTtlExpiry(ttl_ctx, candidate, &pending);
+}
+
+fn attemptGraphTtlExpiry(ttl_ctx: *TtlCleanupContext, candidate: GraphTtlCandidate, pending: *u64) !bool {
     const ctx = &ttl_ctx.batch;
     if (!internal_keys.isGraphEdgeArtifactKey(candidate.edge_key) or
         !internal_keys.matchesGraphEdgeIndexName(candidate.edge_key, candidate.index_name) or
@@ -78735,17 +78739,28 @@ fn expireGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: GraphT
     // incarnation has reconciled it. Do not wait for workers while holding locks.
     // Sequence allocation can run ahead of committed replay after a failed
     // mutation. Only durable replay metadata creates reconciliation debt.
-    const source_tip = blk: {
-        var replay_snapshot = try ctx.store.beginReadTxn();
-        defer replay_snapshot.abort();
-        break :blk try ctx.store.lastReplaySequenceFromTxn(&replay_snapshot, 0);
+    const source_debt = blk: {
+        var cut = try ctx.store.beginReadTxn();
+        defer cut.abort();
+        const tip = try ctx.store.lastReplaySequenceFromTxn(&cut, 0);
+        if (tip == 0) break :blk @as(u64, 0);
+        const progress = (apply_state.loadProgressTxn(&cut, candidate.index_name) catch |err| switch (err) {
+            error.InvalidDerivedApplyState => null,
+            else => return err,
+        }) orelse break :blk tip;
+        if (progress.applied_sequence >= tip) break :blk 0;
+        // Unrelated consumers can advance the journal without advancing
+        // this graph. Only accept a sealed cursor and a certified negative
+        // hint at the same cut. Missing or incomplete evidence is debt.
+        if (progress.status == .clean and
+            progress.config_hash == types.indexConfigHash(graph_entry.config) and
+            ctx.index_manager.indexLoadComplete(candidate.index_name) and
+            try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, .graph, progress.applied_sequence, tip) == false)
+            break :blk 0;
+        break :blk tip;
     };
-    const source_applied = loadManagedAppliedSequenceContext(ctx.alloc, ctx.index_manager, ctx.store, .{ .name = candidate.index_name, .kind = .graph }) catch |err| switch (err) {
-        error.InvalidDerivedApplyState => 0,
-        else => return err,
-    };
-    if (source_applied < source_tip) {
-        ctx.executor.notifySequence(source_tip);
+    if (source_debt != 0) {
+        if (ctx.executor.hasWorkers()) ctx.executor.notifySequence(source_debt) else pending.* = source_debt;
         ctx.apply_mutex.unlockExclusive();
         return false;
     }
@@ -78920,9 +78935,9 @@ fn expireGraphTtlCandidateContext(ttl_ctx: *TtlCleanupContext, candidate: GraphT
         notifyExecutorForSyncLevelWithDenseBulkDeferral(ctx.async_context, ctx.executor, .full_index, sequence, sync_targets);
         try waitForSyncLevelContext(ctx, .full_index, sequence, sync_targets);
     } else {
-        try lockApplyForPortableRuntimeContext(ctx);
-        defer ctx.apply_mutex.unlockExclusive();
-        try applyDerivedBatchContext(ctx, derived_batch);
+        // Replay only the committed suffix. This call may itself take
+        // snapshot admission and the primary gate while retiring vectors.
+        try runDerivedUntilContext(ctx, sequence);
     }
     return true;
 }
@@ -79551,7 +79566,7 @@ const shouldDeferBacklogPressureForExternalDenseBulk = local_mutation.shouldDefe
 fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !void {
     if (sequence == 0) return;
     if (!ctx.executor.hasWorkers()) {
-        try replayPendingDerivedBatchesContext(ctx);
+        try replayPendingDerivedBatchesContext(ctx, sequence, &.{});
         return;
     }
     ctx.executor.notifySequence(sequence);
@@ -79560,7 +79575,7 @@ fn runDerivedUntilContext(ctx: *const BatchExecutionContext, sequence: u64) !voi
 
 fn runDerivedUntilTargetsContext(ctx: *const BatchExecutionContext, sequence: u64, index_names: []const []const u8) !void {
     if (sequence == 0 or index_names.len == 0) return;
-    if (!ctx.executor.hasWorkers()) return;
+    if (!ctx.executor.hasWorkers()) return replayPendingDerivedBatchesContext(ctx, sequence, index_names);
     ctx.executor.notifyIndexes(sequence, index_names);
     try ctx.executor.waitForIndexes(sequence, index_names);
 }
@@ -79588,6 +79603,10 @@ fn noPendingEnrichmentReplayThroughContext(ctx: *const BatchExecutionContext, ap
 }
 
 fn runMaintenanceUntilContext(ctx: *const BatchExecutionContext, sequence: u64, sync_targets: ManagedSyncTargets) !void {
+    // With no producer, a later primary write cannot add a dependency
+    // to this synchronous cut.
+    if (!ctx.executor.hasWorkers() and ctx.enrichment_runtime == null)
+        return runDerivedUntilContext(ctx, sequence);
     var stable_target = sequence;
     while (true) {
         try runDerivedUntilContext(ctx, stable_target);
@@ -79635,8 +79654,6 @@ fn waitForSyncLevelContext(ctx: *const BatchExecutionContext, sync_level: types.
         .full_index => try runMaintenanceUntilContext(ctx, sequence, sync_targets),
     }
 }
-
-const syncLevelRequiresDerivedVisibility = local_mutation.syncLevelRequiresDerivedVisibility;
 
 const denseCatchUpFinishOptions = local_mutation.denseCatchUpFinishOptions;
 
@@ -81794,7 +81811,47 @@ fn appendGeneratedBatchFromEnrichment(
     return .{ .sequence = sequence, .promoted_artifact_bytes = promoted_artifact_bytes };
 }
 
-fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
+/// A newer matching commit does not create a dependency at an earlier
+/// cut. In particular, a later vector write must not force a text-only
+/// barrier to certify an unrelated dense generation.
+fn synchronousReplayTarget(source: replay_source_mod.Source, alloc: Allocator, ref: index_manager_mod.ManagedIndexRef, applied: u64, through: u64) !u64 {
+    if (applied >= through) return applied;
+    const hint = managedIndexReplayHint(ref.kind);
+    const latest = try source.latestMatchingSequence(alloc, applied, hint);
+    if (latest <= through) return latest;
+    if (try source.noMatchingRecordThrough(alloc, applied, hint, through)) return applied;
+    return through;
+}
+
+/// A synchronous waiter must account for every matching record through
+/// its cut, including a metadata-only suffix. A scan cursor by itself
+/// cannot certify index readiness. Bounded maintenance may publish just
+/// the prefix it finished and continue on a later visit.
+fn replayPublicationSequence(
+    owner: anytype,
+    ref: index_manager_mod.ManagedIndexRef,
+    applied: u64,
+    target: u64,
+    stats: derived_worker.CatchUpStats,
+    synchronous: bool,
+) !?u64 {
+    const advance = stats.appliedSequenceAdvance(applied);
+    if ((advance orelse applied) >= target) return advance;
+    if (!synchronous and !stats.shouldTryTargetAdvance(applied, target)) return advance;
+    const through = stats.targetAdvanceFromSequence(applied, target);
+    const complete = stats.partial_yields == 0 and if (comptime @TypeOf(owner) == *DB)
+        try canAdvanceDerivedToTargetAfterReplayAsync(owner.async_context, ref, applied, target, through)
+    else
+        try canAdvanceDerivedReplayTargetContext(owner, ref, applied, target, through);
+    if (complete) return target;
+    if (synchronous) return error.EnrichmentRetryInProgress;
+    return advance;
+}
+
+fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8) !void {
+    try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
+    var lease = try ctx.executor.claimCallerReplay(.{}, null);
+    defer lease.release();
     const managed_indexes = try ctx.index_manager.managedIndexes(ctx.alloc);
     defer {
         for (managed_indexes) |index_ref| ctx.alloc.free(@constCast(index_ref.name));
@@ -81810,17 +81867,15 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
         .dense_bulk_session_scope = .external,
     };
     for (managed_indexes) |index_ref| {
+        if (names.len != 0 and !containsName(names, index_ref.name)) continue;
         const applied = try loadManagedAppliedSequenceContext(
             ctx.alloc,
             ctx.index_manager,
             ctx.store,
             index_ref,
         );
-        const target_sequence = try ctx.replay_source.latestMatchingSequence(
-            ctx.alloc,
-            applied,
-            managedIndexReplayHint(index_ref.kind),
-        );
+        const target_sequence = try synchronousReplayTarget(ctx.replay_source, ctx.alloc, index_ref, applied, through);
+        if (target_sequence <= applied) continue;
         const use_dense_maintenance = index_ref.kind == .dense_vector;
         const stats = try derived_worker.catchUpIndexWithOptions(
             ctx.alloc,
@@ -81842,26 +81897,22 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
             _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
         }
         saw_entries = saw_entries or stats.scanned_entries > 0;
-        if (stats.appliedSequenceAdvance(applied)) |sequence| {
+        const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, true) catch |err| {
+            try abortReplayCaptureContext(&replay_ctx, index_ref);
+            return err;
+        };
+        if (publication) |sequence| {
             try ctx.index_manager.checkpointLsmWalForManagedIndex(index_ref);
             try finishReplayCaptureContext(&replay_ctx, index_ref, sequence);
             try updates.append(ctx.alloc, .{
                 .index_name = index_ref.name,
                 .sequence = sequence,
             });
-        } else if (stats.shouldTryTargetAdvance(applied, target_sequence) and
-            try canAdvanceDerivedReplayTargetContext(ctx, index_ref, applied, target_sequence, stats.targetAdvanceFromSequence(applied, target_sequence)))
-        {
-            try ctx.index_manager.checkpointLsmWalForManagedIndex(index_ref);
-            try finishReplayCaptureContext(&replay_ctx, index_ref, target_sequence);
-            try updates.append(ctx.alloc, .{
-                .index_name = index_ref.name,
-                .sequence = target_sequence,
-            });
         } else try abortReplayCaptureContext(&replay_ctx, index_ref);
     }
-    // Background replay catch-up (apply_state.contributeProgressDeferred).
-    try saveAppliedSequencesBatchContext(ctx, updates.items, true);
+    // There is no worker to flush deferred progress after this wait.
+    try saveAppliedSequencesBatchContext(ctx, updates.items, false);
+    lease.release();
     try truncateReplayJournalIfSafeContext(ctx);
     // Replay persisted LEANN graphs at each window; stub what they cover.
     if (saw_entries) elideLocalLeannVectorsContext(ctx);
@@ -81964,8 +82015,6 @@ fn applyDerivedBatch(self: *DB, batch: derived_types.DerivedBatch) !void {
 
 const applyDerivedBatchProfiled = local_mutation.applyDerivedBatchProfiled;
 
-const applyDerivedBatchTargetsProfiled = local_mutation.applyDerivedBatchTargetsProfiled;
-
 fn applyDerivedBatchInlineAssumeApply(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch) !void {
     var owned = ctx.*;
     owned.apply_exclusive_held = true;
@@ -81976,13 +82025,7 @@ fn applyDerivedBatchContext(ctx: *const BatchExecutionContext, batch: derived_ty
     try applyDerivedBatchContextProfiled(ctx, batch, null);
 }
 
-fn applyDerivedBatchTargetsContext(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, index_names: []const []const u8) !void {
-    try applyDerivedBatchTargetsContextProfiled(ctx, batch, index_names, null);
-}
-
 const applyDerivedBatchContextProfiled = local_mutation.applyDerivedBatchContextProfiled;
-
-const applyDerivedBatchTargetsContextProfiled = local_mutation.applyDerivedBatchTargetsContextProfiled;
 
 const indexNameInSlice = local_mutation.indexNameInSlice;
 
@@ -82234,6 +82277,12 @@ fn replayPendingDerivedBatches(
 ) !void {
     if (!self.core.hasManagedIndexes()) return;
 
+    const wait: derived_executor_mod.VisibilityWait = if (options.visibility_cut) |cut| cut.wait else .{
+        .cancellation = options.cancellation,
+        .deadline_ns = options.deadline_ns,
+    };
+    var lease = try self.executor.claimCallerReplay(wait, options.restore_cancel);
+    defer lease.release();
     const previous_activity = types.write_stall_trace.enterActivity("derived_replay");
     defer _ = types.write_stall_trace.enterActivity(previous_activity);
     const dense_catch_up_watchdog_interval_ns = 5 * std.time.ns_per_s;
@@ -82440,12 +82489,12 @@ fn replayPendingDerivedBatches(
         const applied = try self.core.loadAppliedSequence(self.alloc, index_ref.name);
         const use_dense_catch_up = index_ref.kind == .dense_vector;
         const resources = self.core.batchExecutionResources();
-        const target_sequence = try self.probeDerivedReplayTargetSequence(
-            self.alloc,
-            resources.replay_source,
-            index_ref,
-            applied,
-        );
+        const target_sequence = if (options.visibility_cut) |cut| blk: {
+            try cut.wait.check();
+            const target = try synchronousReplayTarget(resources.replay_source, self.alloc, index_ref, applied, cut.through);
+            if (target <= applied) continue;
+            break :blk target;
+        } else try self.probeDerivedReplayTargetSequence(self.alloc, resources.replay_source, index_ref, applied);
         persist_progress_ctx.target_sequence = target_sequence;
         persist_progress_ctx.scanned_entries = 0;
         persist_progress_ctx.applied_entries = 0;
@@ -82489,7 +82538,7 @@ fn replayPendingDerivedBatches(
         var replay_completed = false;
         defer if (options.bounded_replay and !replay_completed)
             replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, 0, true);
-        const stats = try derived_worker.catchUpIndexWithOptions(
+        const stats = derived_worker.catchUpIndexWithOptions(
             self.alloc,
             resources.replay_source,
             index_ref,
@@ -82514,7 +82563,10 @@ fn replayPendingDerivedBatches(
                     if (options.bounded_replay) adaptive_budget.bytes else std.math.maxInt(u64),
                 ),
                 .max_windows_per_call = options.max_windows_per_index,
-                .deadline_ns = options.deadline_ns,
+                .target_sequence = if (options.visibility_cut != null) target_sequence else 0,
+                .deadline_ns = wait.deadline_ns,
+                .clock = wait.clock,
+                .cancellation = wait.cancellation,
                 // Bounded full-text replay splits a large record into small
                 // subchunks and may stop between them, resuming next turn, so
                 // one record cannot hold the writer for its whole apply.
@@ -82524,7 +82576,10 @@ fn replayPendingDerivedBatches(
                 .load_partial_fn = if (bounded_full_text) PartialReplayProgress.load else null,
                 .save_partial_fn = if (bounded_full_text) PartialReplayProgress.save else null,
             },
-        );
+        ) catch |err| {
+            if (options.visibility_cut != null and err == error.CatchUpDeadlineExceeded) return error.EnrichmentWaitTimeout;
+            return err;
+        };
         if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
         if (use_dense_catch_up) {
             _ = try resources.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
@@ -82542,21 +82597,20 @@ fn replayPendingDerivedBatches(
             }
         }
         saw_entries = saw_entries or stats.scanned_entries > 0;
-        if (stats.appliedSequenceAdvance(applied)) |sequence| {
+        const publication = replayPublicationSequence(self, index_ref, applied, target_sequence, stats, options.visibility_cut != null) catch |err| {
+            try abortReplayCapture(&replay_ctx, index_ref);
+            return err;
+        };
+        if (publication) |sequence| {
             try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
             try finishReplayCapture(&replay_ctx, index_ref, sequence);
             try self.core.saveAppliedSequence(index_ref.name, sequence);
-        } else if (stats.shouldTryTargetAdvance(applied, target_sequence) and
-            try canAdvanceDerivedToTargetAfterReplayAsync(self.async_context, index_ref, applied, target_sequence, stats.targetAdvanceFromSequence(applied, target_sequence)))
-        {
-            try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
-            try finishReplayCapture(&replay_ctx, index_ref, target_sequence);
-            try self.core.saveAppliedSequence(index_ref.name, target_sequence);
         } else try abortReplayCapture(&replay_ctx, index_ref);
         if (options.bounded_replay)
             replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, stats.scanned_entries, false);
         replay_completed = true;
     }
+    lease.release();
     if (options.truncate_replay) try truncateReplayJournalIfSafe(self);
 }
 
@@ -173983,7 +174037,369 @@ fn expectStatementRepairText(db: *DB, alloc: Allocator, split: bool) !void {
     }
 }
 
+test "statement repair no worker context deletes preserve earlier text insertions" {
+    try expectNativeNoWorkerTextPrefix(.full_text, false);
+    try expectNativeNoWorkerTextPrefix(.full_index, false);
+}
+
+test "statement repair no worker child range publication preserves earlier text insertions" {
+    try expectNativeNoWorkerTextPrefix(.full_text, true);
+    try expectNativeNoWorkerTextPrefix(.full_index, true);
+}
+
+fn expectNativeNoWorkerTextPrefix(level: types.SyncLevel, child: bool) !void {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("native-text-prefix");
+    defer directory.cleanup();
+    const opts: OpenOptions = .{
+        .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const beta = "{\"title\":\"beta\"}";
+    {
+        var db = try DB.open(a, directory.path(), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+        try db.batch(.{ .writes = &.{
+            .{ .key = "doc:b", .value = beta },
+            .{ .key = "doc:m", .value = "{\"title\":\"zeta\"}" },
+        }, .sync_level = .full_index });
+        try std.testing.expect(!db.executor.hasWorkers());
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }}, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        const applied = try db.core.loadAppliedSequence(a, "text");
+        try std.testing.expect(applied < gap);
+        try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "text", .full_text, applied));
+        if (child) {
+            // A child dispatch publishes projections without rewriting the
+            // source. The existing beta row lets replay recover the same body.
+            _ = try db.applyDocumentArtifactChildRangeBatch(.{
+                .documents = &.{.{
+                    .key = "doc:b",
+                    .cleaned_value = beta,
+                    .targets = &.{.{ .kind = .full_text, .index_name = "text" }},
+                }},
+                .sync_level = level,
+            });
+        } else {
+            const ctx = db.batchContext();
+            try std.testing.expectEqual(@as(u32, 1), try executeDeleteBatchContext(&ctx, &.{"doc:m"}, level, null));
+        }
+        // Check the acknowledged prefix before a search or close can drive
+        // maintenance and mask a skipped publication.
+        try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > gap);
+        try expectStatementRepairText(&db, a, !child);
+    }
+    var reopened = try DB.open(a, directory.path(), opts);
+    defer reopened.close();
+    try expectStatementRepairText(&reopened, a, !child);
+}
+
+test "statement repair no worker direct graph TTL cannot skip another edge" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("direct-graph-ttl-prefix");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "direct_graph", .kind = .graph, .config_json = "{\"ttl\":{\"duration\":\"1h\"}}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value =
+        \\{"title":"keep","_edges":{"direct_graph":{"links":[{"target":"doc:b","weight":2}]}}}
+    }}, .sync_level = .full_index });
+    const rows = try db.core.store.scanPrefix(a, &internal_keys.graph_edge_expiration_index_prefix);
+    defer docstore_mod.DocStore.freeResults(a, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const due = (try graph_edge_ttl_expiration.decodeDue(rows[0].value)).direct;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:c", .value =
+        \\{"title":"second","_edges":{"direct_graph":{"links":[{"target":"doc:d","weight":3}]}}}
+    }}, .sync_level = .write });
+    const gap = db.core.nextDerivedSequence();
+    const applied = try db.core.loadAppliedSequence(a, "direct_graph");
+    try std.testing.expect(!db.executor.hasWorkers());
+    try std.testing.expect(applied < gap);
+    try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "direct_graph", .graph, applied));
+
+    // Only expire a. The second edge's timestamp does not determine this test.
+    var manual_clock = platform_clock.ManualClock{};
+    manual_clock.setRealtimeNs(due.deadline_ns + 1);
+    var ttl = TtlCleanupContext{ .batch = db.batchContext(), .grace_period_ns = 0, .clock = manual_clock.clock() };
+    try std.testing.expect(try expireDirectGraphTtlCandidateContext(&ttl, due));
+    try std.testing.expect(try db.core.loadAppliedSequence(a, "direct_graph") > gap);
+    // Examine the underlying adjacency, so neither an API read fence nor an
+    // expiration filter can hide an incorrectly advanced cursor.
+    const graph = &(db.core.index_manager.graphIndex("direct_graph") orelse return error.IndexNotFound).index;
+    const removed = try graph.getEdges(a, "doc:a", "links", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, removed);
+    try std.testing.expectEqual(@as(usize, 0), removed.len);
+    const retained = try graph.getEdges(a, "doc:c", "links", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, retained);
+    try std.testing.expectEqual(@as(usize, 1), retained.len);
+    try std.testing.expectEqual(@as(f64, 3), retained[0].weight);
+}
+
+test "statement repair no worker graph source TTL passes a certified irrelevant suffix" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("source-graph-ttl-prefix");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "relations_v1", .kind = .asset, .field = "relations", .content_type = "application/json" });
+    try db.addIndex(.{ .name = "relations_graph", .kind = .graph, .config_json =
+        \\{"ttl":{"duration":"1h"},"sources":[{"artifact":"relations_v1"}]}
+    });
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value =
+        \\{"relations":{"type":"mentions","target":{"document_id":"doc:b"},"weight":2}}
+    }}, .sync_level = .enrichments });
+    try db.runUntilIdle();
+    const rows = try db.core.store.scanPrefix(a, &internal_keys.graph_edge_expiration_index_prefix);
+    defer docstore_mod.DocStore.freeResults(a, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const due = (try graph_edge_ttl_expiration.decodeDue(rows[0].value)).source;
+    const prior = try db.core.loadAppliedSequence(a, "relations_graph");
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), prior);
+    try std.testing.expect(!db.executor.hasWorkers());
+    const tip = prior + 1;
+    const payload = try change_journal_mod.encodeRecord(a, .{ .sequence = tip, .changed_doc_keys = &.{"doc:other"}, .target_hints = &.{.full_text} });
+    defer a.free(payload);
+    try db.core.store.appendReplayOpaque(a, tip, payload);
+    {
+        var cut = try db.core.store.beginReadTxn();
+        defer cut.abort();
+        try std.testing.expectEqual(tip, try db.core.store.lastReplaySequenceFromTxn(&cut, 0));
+        try std.testing.expectEqual(@as(?bool, false), try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, .graph, prior, tip));
+    }
+    var manual_clock = platform_clock.ManualClock{};
+    manual_clock.setRealtimeNs(due.deadline_ns + 1);
+    var ttl = TtlCleanupContext{ .batch = db.batchContext(), .grace_period_ns = 0, .clock = manual_clock.clock() };
+    try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, due));
+    const key = try internal_keys.graphEdgeTtlTombstoneKeyAlloc(a, due.edge_key, due.index_name, due.generation, due.state_key);
+    defer a.free(key);
+    const raw = try db.core.store.get(a, key);
+    defer a.free(raw);
+    try std.testing.expectEqual(due.deadline_ns, (try graph_edge_ttl_tombstone.Tombstone.decode(raw)).deadline_ns);
+}
+
+test "statement repair no worker overlapping context and DB drains cannot replay an old graph delete last" {
+    try expectOrderedNoWorkerGraphDrain(false);
+}
+
+test "statement repair no worker postcommit visibility cannot replay an old graph delete last" {
+    try expectOrderedNoWorkerGraphDrain(true);
+}
+
+fn expectOrderedNoWorkerGraphDrain(direct: bool) !void {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("overlapping-graph-drains");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value = "{}" },
+        .{ .key = "doc:b", .value = "{}" },
+    }, .sync_level = .full_index });
+    // A deletes a document with no edges. Its journal therefore has no
+    // artifact keys that would restore the new edge after a stale deletion.
+    if (!direct) try db.batch(.{ .deletes = &.{"doc:a"}, .sync_level = .write });
+    try std.testing.expect(!db.executor.hasWorkers());
+    const prior = try db.core.loadAppliedSequence(a, "g");
+
+    const Pending = struct {
+        db: *DB,
+        postcommit: bool,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        finished: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+        watchdog: bool = false,
+
+        fn beforeGraph(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.entered.swap(true, .acq_rel)) return;
+            const stop = monotonicTimeNs() +| 5 * std.time.ns_per_s;
+            while (!self.release.load(.acquire)) {
+                if (monotonicTimeNs() >= stop) {
+                    self.watchdog = true;
+                    return;
+                }
+                @import("antfly_platform").time.yieldNow();
+            }
+        }
+        fn run(self: *@This()) void {
+            defer self.finished.store(true, .release);
+            if (self.postcommit) {
+                self.db.batch(.{ .deletes = &.{"doc:a"}, .sync_level = .full_index }) catch |err| {
+                    self.failure = err;
+                };
+                return;
+            }
+            const ctx = self.db.batchContext();
+            runDerivedUntilContext(&ctx, self.db.core.nextDerivedSequence()) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var pending = Pending{ .db = &db, .postcommit = direct };
+    test_before_graph_replay_apply = .{ .ctx = &pending, .call = Pending.beforeGraph };
+    defer test_before_graph_replay_apply = null;
+    const thread = try std.Thread.spawn(.{}, Pending.run, .{&pending});
+    var joined = false;
+    defer if (!joined) {
+        pending.release.store(true, .release);
+        thread.join();
+    };
+    const stop = monotonicTimeNs() +| 5 * std.time.ns_per_s;
+    while (!pending.entered.load(.acquire)) {
+        if (pending.finished.load(.acquire) or monotonicTimeNs() >= stop) return error.ReplayDidNotReachGraphApply;
+        @import("antfly_platform").time.yieldNow();
+    }
+
+    // A has now committed and selected its delete. A direct .write must not
+    // require replay ownership while the older projection is stalled.
+    const removal = db.core.nextDerivedSequence();
+    try std.testing.expect(prior < removal);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value =
+        \\{"_edges":{"g":{"links":[{"target":"doc:b","weight":7}]}}}
+    }}, .sync_level = .write });
+    const replacement = db.core.nextDerivedSequence();
+    try std.testing.expect(removal < replacement);
+    try std.testing.expectEqual(replacement, try db.managedIndexReplayTargetSequence(a, "g", .graph, prior));
+
+    // An ordered owner can delay this waiter. Concurrent implementations
+    // must instead invalidate the older callback before it can delete B.
+    var blocked = false;
+    db.runDerivedUntilWithVisibilityWait(replacement, .{
+        .deadline_ns = monotonicTimeNs() +| 250 * std.time.ns_per_ms,
+    }) catch |err| switch (err) {
+        error.EnrichmentWaitTimeout => blocked = true,
+        else => return err,
+    };
+    pending.release.store(true, .release);
+    thread.join();
+    joined = true;
+    try std.testing.expect(!pending.watchdog);
+    if (pending.failure) |err| return err;
+    if (blocked) try db.runDerivedUntilWithVisibilityWait(replacement, .{});
+    try std.testing.expectEqual(replacement, try db.core.loadAppliedSequence(a, "g"));
+
+    // Avoid a new API read that might trigger recovery before observation.
+    const graph = &(db.core.index_manager.graphIndex("g") orelse return error.IndexNotFound).index;
+    const edges = try graph.getEdges(a, "doc:a", "links", .out);
+    defer graph_mod.GraphIndex.freeEdges(a, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("doc:b", edges[0].target);
+    try std.testing.expectEqual(@as(f64, 7), edges[0].weight);
+}
+
+test "statement repair no worker full index projects each inline hour once and drains a write gap" {
+    const T = StatementTemporalCoverageTest;
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn apply(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+        }
+        fn maintenance(_: *anyopaque) void {}
+
+        fn expectHours(pin: *DB.RankedStatement, early: i64, late: i64) !void {
+            try std.testing.expect(pin.temporal != null and pin.temporal.?.delta_after == null);
+            var arena = std.heap.ArenaAllocator.init(T.a);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const shard = try std.json.parseFromSliceLeaky(T.wire.TemporalShard, a, try pin.temporalReduce(a, null), .{});
+            const shards = try std.json.Stringify.valueAlloc(a, &[_]T.wire.TemporalShard{shard}, .{});
+            const output = try pin.temporalReduce(a, shards);
+            const result = try std.json.parseFromSliceLeaky([]aggregations_mod.SearchAggregationResult, a, output, .{});
+            try std.testing.expectEqual(1, result.len);
+            var counts = [_]i64{ 0, 0 };
+            for (result[0].buckets) |bucket| {
+                const slot: usize = if (std.mem.eql(u8, bucket.key_json, "\"2026-11-06T12:00:00Z\""))
+                    0
+                else if (std.mem.eql(u8, bucket.key_json, "\"" ++ T.late_hour ++ "\""))
+                    1
+                else
+                    return error.UnexpectedHour;
+                try std.testing.expect(counts[slot] == 0 and bucket.count > 0);
+                counts[slot] = bucket.count;
+            }
+            try std.testing.expectEqualSlices(i64, &.{ early, late }, &counts);
+        }
+    };
+    var tmp = try TestDirectory.init("no-worker-inline-hours");
+    defer tmp.cleanup();
+    const opts: OpenOptions = .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    {
+        var db = try DB.open(T.a, tmp.path(), opts);
+        defer db.close();
+        try db.addIndex(T.cfg);
+        try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
+        try std.testing.expect(!db.executor.hasWorkers());
+
+        // Equal postimages coalesce. Count entry to both projection paths
+        // using the index's per-instance lock hook, independent of row counts.
+        const index = (db.core.index_manager.algebraicIndex(T.cfg.name) orelse return error.MissingHoursIndex).index;
+        var probe: Probe = .{};
+        index.test_hll_hooks = .{ .context = &probe, .foreground_lock = Probe.apply, .maintenance_locked = Probe.maintenance };
+        defer index.test_hll_hooks = null;
+        try db.batch(.{ .writes = &.{
+            .{ .key = "move", .value = T.early },
+            .{ .key = "sparse", .value = "{}" },
+        }, .sync_level = .full_index });
+        try std.testing.expectEqual(1, probe.calls);
+        var inserted = try T.capture(&db, T.request);
+        defer inserted.deinit();
+        var completion: execution_resources.BatchVisibilityCompletion = .{};
+        defer completion.deinit(T.a);
+        try db.batchInternal(.{ .writes = &.{.{ .key = "move", .value = T.late }}, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
+        try std.testing.expect(completion.targets.served_inline);
+        const sequence = completion.sequence orelse return error.MissingVisibilityTarget;
+        try db.waitForSyncLevelWithCancellation(completion.sync_level, sequence, completion.targets, .{}, completion.enrichment_fully_precomputed);
+        try std.testing.expectEqual(2, probe.calls);
+        var moved = try T.capture(&db, T.request);
+        defer moved.deinit();
+
+        try db.batch(.{ .writes = &.{.{ .key = "new", .value = T.late }}, .sync_level = .write });
+        const gap = db.core.nextDerivedSequence();
+        try std.testing.expect(try db.core.loadAppliedSequence(T.a, T.cfg.name) < gap);
+        try std.testing.expectEqual(2, probe.calls);
+        try db.batch(.{ .deletes = &.{"drop"}, .sync_level = .full_index });
+        try std.testing.expect(try db.core.loadAppliedSequence(T.a, T.cfg.name) > gap);
+        try std.testing.expect(probe.calls > 2);
+        try Probe.expectHours(&inserted, 2, 0);
+        try Probe.expectHours(&moved, 1, 1);
+        var current = try T.capture(&db, T.request);
+        defer current.deinit();
+        try std.testing.expect(current.temporal != null and current.temporal.?.delta_after == null);
+        try T.expectMaterialized(&current);
+        try T.expectExact(&current);
+    }
+    var reopened = try DB.open(T.a, tmp.path(), opts);
+    defer reopened.close();
+    var persisted = try T.capture(&reopened, T.request);
+    defer persisted.deinit();
+    try std.testing.expect(persisted.temporal != null and persisted.temporal.?.delta_after == null);
+    try T.expectMaterialized(&persisted);
+    try T.expectExact(&persisted);
+}
+
 test "statement repair no worker full index cannot jump over a pending text insertion" {
+    try expectNoWorkerTextPrefix(.full_index);
+    try expectNoWorkerTextPrefix(.full_text);
+}
+
+fn expectNoWorkerTextPrefix(level: types.SyncLevel) !void {
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("synchronous-text-prefix");
     defer directory.cleanup();
@@ -174005,13 +174421,42 @@ test "statement repair no worker full index cannot jump over a pending text inse
         const durable = try db.core.loadAppliedSequence(a, "text");
         try std.testing.expect(durable < gap);
         try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "text", .full_text, durable));
-        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .full_index });
+        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = level });
         try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > gap);
         try expectStatementRepairText(&db, a, false);
     }
     var reopened = try DB.open(a, directory.path(), opts);
     defer reopened.close();
     try expectStatementRepairText(&reopened, a, false);
+
+    // Commit a later batch before the first waiter runs. Its journal work
+    // must remain outstanding until a waiter chooses that later revision.
+    const prior = try reopened.core.loadAppliedSequence(a, "text");
+    try reopened.batch(.{ .writes = &.{.{ .key = "doc:c", .value = "{\"title\":\"gamma\"}" }}, .sync_level = .write });
+    const cut = reopened.core.nextDerivedSequence();
+    try reopened.batch(.{ .writes = &.{.{ .key = "doc:d", .value = "{\"title\":\"delta\"}" }}, .sync_level = .write });
+    const later = reopened.core.nextDerivedSequence();
+    try std.testing.expect(prior < cut and cut < later);
+    var cancelled = std.atomic.Value(bool).init(true);
+    const wait: derived_executor_mod.VisibilityWait = .{ .cancellation = .fromAtomic(&cancelled) };
+    try std.testing.expectError(error.EnrichmentWaitCanceled, reopened.runDerivedUntilTargetsWithVisibilityWait(cut, &.{"text"}, wait));
+    try std.testing.expectEqual(prior, try reopened.core.loadAppliedSequence(a, "text"));
+    cancelled.store(false, .release);
+    if (level == .full_text) {
+        try reopened.runDerivedUntilTargetsWithVisibilityWait(cut, &.{"text"}, wait);
+    } else {
+        try reopened.runDerivedUntilWithVisibilityWait(cut, wait);
+    }
+    try std.testing.expectEqual(cut, try reopened.core.loadAppliedSequence(a, "text"));
+    try std.testing.expectEqual(later, try reopened.managedIndexReplayTargetSequence(a, "text", .full_text, cut));
+    try reopened.waitForCurrentSyncLevel(level);
+    try std.testing.expectEqual(later, try reopened.core.loadAppliedSequence(a, "text"));
+    for ([_][]const u8{ "gamma", "delta" }, [_][]const u8{ "doc:c", "doc:d" }) |term, id| {
+        var result = try reopened.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = term } } });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings(id, result.hits[0].id);
+    }
 }
 
 test "statement repair split preserves the complete replay suffix at parent manifest publication" {

@@ -1151,7 +1151,7 @@ pub const DBCore = struct {
         return try self.index_manager.managedIndexes(alloc);
     }
 
-    pub fn loadAppliedSequence(self: *DBCore, alloc: Allocator, index_name: []const u8) !u64 {
+    fn denseAppliedSequence(self: *DBCore, index_name: []const u8) !?u64 {
         // A WAL-authoritative dense index carries replay durability in its
         // posting generation even when an upgraded legacy projection has not
         // yet acquired config-hash readiness metadata. Do not conflate that
@@ -1165,6 +1165,23 @@ pub const DBCore = struct {
         if (self.index_manager.denseProjectionCheckpointMetadata(index_name)) |dense_checkpoint| {
             if (dense_checkpoint.config_hash != 0) return dense_checkpoint.applied_sequence;
         }
+        return null;
+    }
+
+    /// During ordered admission, use the same primary transaction for all
+    /// durable consumer cursors and journal hints. A native dense generation
+    /// still owns its own progress under the caller's apply guard.
+    pub fn loadAppliedSequenceAtCut(self: *DBCore, txn: *docstore_mod.DocStore.Txn, index_name: []const u8) !u64 {
+        if (try self.denseAppliedSequence(index_name)) |sequence| return sequence;
+        const record = apply_state.loadProgressTxn(txn, index_name) catch |err| switch (err) {
+            error.InvalidDerivedApplyState => return 0,
+            else => return err,
+        };
+        return if (record) |progress| progress.applied_sequence else 0;
+    }
+
+    pub fn loadAppliedSequence(self: *DBCore, alloc: Allocator, index_name: []const u8) !u64 {
+        if (try self.denseAppliedSequence(index_name)) |sequence| return sequence;
         return apply_state.loadAppliedSequence(
             alloc,
             self.store,

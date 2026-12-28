@@ -393,7 +393,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const applyDerivedBatchContextProfiled = materialization.applyDerivedBatchContextProfiled;
         pub const applyDerivedBatchProfiled = materialization.applyDerivedBatchProfiled;
         pub const applyDerivedBatchTargetsContextProfiled = materialization.applyDerivedBatchTargetsContextProfiled;
-        pub const applyDerivedBatchTargetsProfiled = materialization.applyDerivedBatchTargetsProfiled;
         pub const applyDerivedBatchToIndexContext = materialization.applyDerivedBatchToIndexContext;
         pub const applyDerivedBatchToIndexContextProfiled = materialization.applyDerivedBatchToIndexContextProfiled;
         pub const InlineTextPublication = materialization.InlineTextPublication;
