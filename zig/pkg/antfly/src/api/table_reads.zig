@@ -4073,7 +4073,7 @@ pub const ProvisionedTableReadSource = struct {
         }
     }
 
-    fn acquireOwnerRankedCohort(self: *ProvisionedTableReadSource, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
+    fn acquireOwnerRankedCohort(self: *ProvisionedTableReadSource, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, ranges: []const *const metadata_table_manager.RangeRecord, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
         const sc = @import("search_cohort.zig");
         const count = prepared.group_ids.len;
         if (!prepared.full_ranked_span or count == 0 or count != prepared.routes.len) return error.CatalogGenerationChanged;
@@ -4112,6 +4112,8 @@ pub const ProvisionedTableReadSource = struct {
                 group.deinit();
             }
         }
+        const check_opening_ranges = prepared.statement_timeline != null and self.join_statement == null;
+        if (check_opening_ranges and ranges.len != count) return error.CatalogGenerationChanged;
         const participants = try a.alloc(sc.Participant(RoutedRankedPin), count);
         defer a.free(participants);
         // Resolve a Raft fanout against one peer generation. Native
@@ -4161,6 +4163,11 @@ pub const ProvisionedTableReadSource = struct {
                 state.encoded = encoded.?;
             }
             participant.* = state.participant();
+            if (check_opening_ranges) {
+                const range = ranges[i];
+                if (range.group_id != participant.group_id or range.table_id != prepared.table_id) return error.CatalogGenerationChanged;
+                participant.opening_range_digest = RoutedRankedPin.Native.rangeDigest(range.start_key, range.end_key orelse "");
+            }
         }
         // One applied point lookup for all local Raft shards. The owner
         // still validates every route, proof and descriptor on each pin.
@@ -6631,7 +6638,7 @@ pub const ProvisionedTableReadSource = struct {
         var candidate = if (local)
             try self.acquireLocalRankedCohort(a, table, prepared, req)
         else
-            try self.acquireOwnerRankedCohort(a, table, prepared, req, consistency);
+            try self.acquireOwnerRankedCohort(a, table, prepared, ranges, req, consistency);
         errdefer {
             candidate.deinit();
             if (!local) {
@@ -37243,7 +37250,7 @@ fn implementationTests() type {
                         return source.acquireStatement(false, &.{ &left, &right }, a, "docs", &span, shard, &.{}, null, .stale);
                     }
                     span.replay_budget = budget;
-                    return source.acquireOwnerRankedCohort(a, "docs", &span, shard, .stale);
+                    return source.acquireOwnerRankedCohort(a, "docs", &span, &.{}, shard, .stale);
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);

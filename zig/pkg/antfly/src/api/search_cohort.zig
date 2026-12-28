@@ -644,7 +644,8 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
 
         fn capture(retry: *WindowRetry, part: Participant(Pin), dest: *Reader(Pin), refresh: bool, config: Options, a: std.mem.Allocator) !bool {
             try config.check();
-            const reader = (try retry.step(Pin, a, part, config, !refresh and config.required_lineage == null, !refresh or !part.recapturable)) orelse return false;
+            const owner = if (refresh) part.forRefresh() else part;
+            const reader = (try retry.step(Pin, a, owner, config, !refresh and config.required_lineage == null, !refresh or !part.recapturable)) orelse return false;
             if (refresh) try installReplacement(Pin, dest, reader) else dest.* = reader;
             return true;
         }
@@ -909,6 +910,9 @@ pub fn Participant(comptime Pin: type) type {
         group_id: u64,
         start_key: []const u8 = "",
         end_key: ?[]const u8 = null,
+        // A published split can precede installation of the new bounds
+        // on its owner. Only the first pin may wait for those bounds.
+        opening_range_digest: ?[32]u8 = null,
         ctx: *anyopaque,
         admit: *const fn (*anyopaque) anyerror!void,
         // Only local owners that check routing on capture and prove the
@@ -924,6 +928,14 @@ pub fn Participant(comptime Pin: type) type {
         validate_interval: ?*const fn (*Pin, u64) anyerror!void = null,
         capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
         pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
+
+        fn forRefresh(self: @This()) @This() {
+            // Once admitted, changed bounds invalidate the entire cut.
+            // validateReplacement compares against the original proof.
+            var part = self;
+            part.opening_range_digest = null;
+            return part;
+        }
     };
 }
 
@@ -1438,7 +1450,22 @@ fn captureAttempt(comptime Pin: type, alloc: std.mem.Allocator, part: Participan
         try part.admit(part.ctx);
         try opts.check();
     }
-    return repin(Pin, alloc, part, opts, defer_proof);
+    // Validate owner and prefix first. A displaced leader must return
+    // to route discovery even if its local bounds have also changed.
+    var reader = try repin(Pin, alloc, part, opts, defer_proof);
+    if (part.opening_range_digest) |expected| {
+        var cleanup = Cleanup{ .remaining = 1, .deadline_ns = opts.deadline_ns };
+        errdefer releaseReader(Pin, &reader, &cleanup);
+        const actual = reader.proof.range_digest orelse return error.CatalogGenerationChanged;
+        if (!std.mem.eql(u8, &actual, &expected)) {
+            if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
+            // A stale range must not mask a malformed close proof.
+            // Only a complete cohort may use the selected instant.
+            _ = try commonInstant(alloc, &[_]Reader(Pin){reader}, opts);
+            return error.ReadUnavailable;
+        }
+    }
+    return reader;
 }
 
 // Pace attempts from start to start. Work spent acquiring owners, pinning
@@ -1531,7 +1558,7 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
 }
 
 fn replaceReader(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), entry: *Reader(Pin), opts: Options, defer_proof: bool) !void {
-    const replacement = try captureWindow(Pin, alloc, part, opts, defer_proof, !defer_proof and !part.recapturable);
+    const replacement = try captureWindow(Pin, alloc, part.forRefresh(), opts, defer_proof, !defer_proof and !part.recapturable);
     try installReplacement(Pin, entry, replacement);
 }
 
@@ -2631,6 +2658,94 @@ test "retained read client search cohort isolates transient owner admission from
                 try std.testing.expectEqual(if (trial == 7) @as(usize, 11) else 0, turn.window_retries);
             }
             for (&states) |*state| try std.testing.expectEqual(0, state.pinned + state.held);
+        }
+    }
+}
+
+test "retained read client search cohort isolates installing bounds and rediscovers displaced owners" {
+    const Test = struct {
+        fn installing(raw: *anyopaque) !void {
+            // This fence is valid but the physical owner still covers its
+            // pre-split range. The next admission must own a new pin.
+            Fixture.Owner.get(raw).state.displaced += 1;
+        }
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const state = Fixture.Owner.get(raw).state;
+            if (state.total_pins != 0) {
+                try std.testing.expectEqual(0, state.held + state.pinned);
+                if (state.remount) return error.PublishedOwnerDisplaced;
+            }
+            var fence = (try Fixture.Owner.capture(raw, a)).?;
+            if (state.total_pins == 0) fence.validate_fn = installing;
+            return fence;
+        }
+
+        fn pin(raw: *anyopaque, a: std.mem.Allocator, fence: Fence) !Reader(Fixture.Pin) {
+            var reader = try Fixture.Owner.pin(raw, a, fence);
+            if (Fixture.Owner.get(raw).state.total_pins == 1) reader.proof.range_digest = @splat(99);
+            return reader;
+        }
+
+        fn published(raw: *anyopaque) !?Reader(Fixture.Pin) {
+            const fence = (try capture(raw, std.testing.allocator)).?;
+            defer fence.release_fn(fence.ptr);
+            var reader = try pin(raw, std.testing.allocator, fence);
+            reader.remote = true;
+            try fence.validate_fn(fence.ptr);
+            return reader;
+        }
+    };
+    const a = std.testing.allocator;
+    const pool = try ParallelCapture.create(a, std.testing.io, 4);
+    defer pool.destroy();
+    const ids = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const split = 12;
+    for ([_]?*ParallelCapture{ null, pool }) |parallel| {
+        for (0..6) |trial| {
+            const displaced = trial == 2 or trial == 3;
+            const malformed = trial >= 4;
+            var states: [ids.len]Fixture = undefined;
+            var owners: [ids.len]Fixture.Owner = undefined;
+            var parts: [ids.len]Participant(Fixture.Pin) = undefined;
+            for (ids, 0..) |id, i| {
+                const win = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(9) }, 7, 7);
+                states[i] = .{ .independent = true, .width = 1, .windows = .{ win, win } };
+                owners[i] = .{ .state = &states[i], .id = id };
+                parts[i] = owners[i].participant("", null);
+                parts[i].opening_range_digest = @splat(@intCast(id));
+            }
+            states[split].remount = displaced;
+            if (malformed) states[split].windows.?[0].close_position = 8;
+            parts[split].capture = Test.capture;
+            parts[split].pin = Test.pin;
+            if (trial % 2 == 1) parts[split].pin_published = Test.published;
+            var turn: CaptureQueue.Turn = .{};
+            var opts = Fixture.options;
+            opts.required_lineage = @splat(1);
+            opts.replay_budget = .init(null);
+            opts.parallel = parallel;
+            opts.capture_turn = &turn;
+            const result = acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
+            if (malformed) {
+                try std.testing.expectError(error.CatalogGenerationChanged, result);
+                try std.testing.expectEqual(1, states[split].total_pins);
+            } else if (displaced) {
+                try std.testing.expectError(error.ReadUnavailable, result);
+                try std.testing.expectEqual(1, states[split].total_pins);
+            } else {
+                var cohort = try result;
+                defer cohort.deinit();
+                try std.testing.expect(cohort.read_time != null);
+                for (&states, cohort.readers, 0..) |*state, reader, i| {
+                    try std.testing.expectEqual(if (i == split) @as(usize, 2) else 1, state.total_pins);
+                    try std.testing.expectEqual(1, state.pinned);
+                    try std.testing.expectEqual(parts[i].opening_range_digest, reader.proof.range_digest);
+                }
+            }
+            try std.testing.expectEqual(if (malformed) @as(usize, 1) else 2, states[split].admitted);
+            try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), turn.window_retries);
+            for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
         }
     }
 }

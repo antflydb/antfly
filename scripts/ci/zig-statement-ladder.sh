@@ -339,6 +339,7 @@ for required in \
     "managed raft progress driver coalesces request wakes without accelerating ticks" \
     "aligns sparse logical windows in bounded waves" \
     "retained read client search cohort counts work against retry cadence" \
+    "retained read client search cohort isolates installing bounds and rediscovers displaced owners" \
     "retained read client search cohort keeps one pin when its completed prefix advances" \
     "retained read client search cohort bounds completed prefix refresh to one Raft mount" \
     "worker IO counters measure span deltas across wrap" \
