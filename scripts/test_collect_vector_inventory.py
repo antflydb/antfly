@@ -1100,6 +1100,36 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
             ]
         )
 
+    # The old generation still needs its own inventory row and authenticated
+    # control even when the selected graph and every graph digest match.
+    retained = stale / indexes.GENERATION
+    retained.write_bytes(b"prior generation")
+    prior = dict(
+        copies[1], path=str(retained), sha256=collector.file_sha256(retained).hex()
+    )
+    reports[retained] = dict(
+        reports[manifest],
+        **prior,
+        target_sha256=hashlib.sha256(
+            str(stale.relative_to(primary)).encode()
+        ).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="missing authenticated LEANN control"):
+        inventory(copies)
+    inventory([*copies, prior])
+    probed.clear()
+    indexes.verify_leann_files(*args, replicated=replicated)
+    assert retained in probed
+    reports[retained]["target_sha256"] = target
+    with pytest.raises(ValueError, match="target_sha256"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    with pytest.raises(ValueError, match="target_sha256"):
+        inventory([*copies, prior])
+    staged_manifest = retained.rename(retained.with_name(retained.name + ".tmp-9"))
+    with pytest.raises(ValueError, match="unfinished"):
+        inventory(copies)
+    staged_manifest.unlink()
+
     # A retained canonical file must never mask a missing published graph.
     (canonical / filename).touch()
     graph.unlink()

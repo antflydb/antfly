@@ -714,15 +714,28 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
 
 
 def _leann_generations(primaries, name):
+    owners = set(primaries)
+    files = {}
     for primary in primaries:
         if any(p in primaries for p in primary.parents):
             continue
-        for path in primary.rglob("indexes/*/leann.*"):
-            if path.parent.name != name:
+        for index in primary.rglob("indexes/*"):
+            if index.name != name:
                 continue
-            if path.name not in LEANN_FILES or not stat.S_ISREG(path.lstat().st_mode):
-                raise ValueError(f"unexpected LEANN graph file: {path}")
-            yield _index_owner(path, primaries), path
+            if not stat.S_ISDIR(index.lstat().st_mode):
+                raise ValueError(f"unexpected LEANN index directory: {index}")
+            for path in index.iterdir():
+                if not path.name.startswith(("leann.", ROOT_POINTER, GENERATION)):
+                    continue
+                if not stat.S_ISREG(path.lstat().st_mode) or (
+                    path.name.startswith("leann.") and path.name not in LEANN_FILES
+                ):
+                    raise ValueError(f"unexpected LEANN graph file: {path}")
+                owners.add(_index_owner(path, primaries))
+                files[path] = recovery_generation(path)[1]
+    # The collector owns the placement rules for pointers and generation
+    # manifests, including unfinished publications in retained shadows.
+    yield from secondary_members(files, owners)
 
 
 def _leann_probe(binary, primary, owner, ring, name, path, kind, role=0):
@@ -741,6 +754,9 @@ def _leann_probe(binary, primary, owner, ring, name, path, kind, role=0):
     _require_fields(
         report, path, kind=kind, artifact_id=role, index_cipher="aes256-gcm"
     )
+    if kind == "index_generation":
+        target = path.parent.relative_to(primary).as_posix().encode()
+        _require_fields(report, path, target_sha256=hashlib.sha256(target).hexdigest())
     return report
 
 
@@ -818,11 +834,15 @@ def verify_leann_inventory(
         raise ValueError("no LEANN primary supplied")
     expected = {}
     owners = set(primaries)
-    for owner, path in _leann_generations(primaries, name):
-        if path.name != filename:
-            raise ValueError(f"unexpected LEANN writer role: {path}")
-        expected[path] = owner / "directory.key"
+    expected_controls = {}
+    for owner, path, identity in _leann_generations(primaries, name):
         owners.add(owner)
+        if identity["kind"] != "leann_graph":
+            expected_controls[path] = (owner / "directory.key", identity["kind"])
+        elif path.name != filename:
+            raise ValueError(f"unexpected LEANN writer role: {path}")
+        else:
+            expected[path] = owner / "directory.key"
     controls = {}
     graphs = set(expected)
     for verify, row in _index_inventory(owners, copies, "LEANN"):
@@ -837,7 +857,7 @@ def verify_leann_inventory(
             if expected.pop(path, None) != envelope:
                 raise ValueError(f"unexpected LEANN graph or envelope: {path}")
         else:
-            if path in controls or envelope.parent != _index_owner(path, owners):
+            if expected_controls.pop(path, None) != (envelope, kind):
                 raise ValueError(f"unexpected LEANN control or envelope: {path}")
             controls[path] = row
         verify(
@@ -847,8 +867,13 @@ def verify_leann_inventory(
             artifact_id=LEANN_FILES[filename] if kind == "leann_graph" else 0,
         )
 
+    if expected_controls:
+        raise ValueError(
+            f"missing authenticated LEANN control: {next(iter(expected_controls))}"
+        )
+
     def control(path, kind):
-        row = controls.get(path)
+        row = controls.pop(path, None)
         if row is None or row["kind"] != kind or binary is None or not keyring_profiles:
             raise ValueError(f"missing authenticated LEANN control: {path}")
         root = Path(row["envelope"]).parent
@@ -865,6 +890,10 @@ def verify_leann_inventory(
             raise ValueError(f"missing live LEANN graph: {primary}")
     if expected:
         raise ValueError(f"missing LEANN graph in inventory: {next(iter(expected))}")
+    if binary is not None or keyring_profiles is not None:
+        # The live selection consumed only the serving generation's controls.
+        for path, row in list(controls.items()):
+            control(path, row["kind"])
 
 
 @_stable_index_scan
@@ -876,8 +905,15 @@ def verify_leann_files(binary, primary, owner, ring, name, *, replicated):
     )
     if active is None:
         raise ValueError(f"missing live LEANN graph: {primary}")
-    for root, path in _leann_generations({primary}, name):
+    for root, path, identity in _leann_generations({primary}, name):
         if root != primary or path == active:
+            continue
+        if identity["kind"] != "leann_graph":
+            # The live probe already authenticated the selected controls.
+            if path.name == GENERATION and path.parent != active.parent:
+                _leann_probe(
+                    binary, primary, owner, ring, name, path, "index_generation"
+                )
             continue
         if path.name != filename:
             raise ValueError(f"unexpected LEANN writer role: {path}")
