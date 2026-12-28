@@ -8813,7 +8813,7 @@ pub const AntflyApiHandler = struct {
                 };
             },
             error.PreDecisionDeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded before commit"),
-            error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
+            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
                 _ = ctx.status(500);
                 return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
             },
@@ -8823,7 +8823,7 @@ pub const AntflyApiHandler = struct {
             error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
             error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
             error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Transaction admission or preparation unavailable.", .retryable = true }),
-            error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
+            error.TransactionBeginFailed => {
                 _ = ctx.status(503);
                 return ctx.text("transaction coordinator is temporarily unavailable");
             },
@@ -9820,11 +9820,11 @@ pub const AntflyApiHandler = struct {
                     _ = ctx.status(503);
                     return ctx.text("transaction committed; participant recovery is pending");
                 },
-                error.CommitDecisionUnknown => {
+                error.CommitDecisionUnknown, error.AbortDecisionNotDurable => {
                     _ = ctx.status(503);
                     return ctx.text("transaction outcome is unknown; retry this transaction id");
                 },
-                error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
+                error.TransactionBeginFailed => {
                     _ = ctx.status(503);
                     return ctx.text("transaction coordinator is temporarily unavailable");
                 },
@@ -18571,7 +18571,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
         budgeted_transaction_calls: usize = 0,
         cancellation_batch_calls: usize = 0,
         fail_batch_commit: bool = false,
-        unknown_batch_commit: bool = false,
+        unknown_batch_commit: ?anyerror = null,
         defer_batch_commit: bool = false,
         defer_transaction_commit: bool = false,
         cancel_batch_visibility_wait: bool = false,
@@ -18659,7 +18659,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.batch_commit_calls += 1;
             if (self.fail_batch_commit) return error.CommitPropagationIncomplete;
-            if (self.unknown_batch_commit) return error.CommitDecisionUnknown;
+            if (self.unknown_batch_commit) |err| return err;
             if (self.defer_batch_commit) return .{ .committed = .{
                 .participant_count = 2,
                 .propagation_pending = true,
@@ -18804,25 +18804,30 @@ test "httpx multi batch route uses the batch commit hook and public response con
     try std.testing.expectEqual(@as(usize, 3), writes.batch_commit_calls);
 
     writes.fail_batch_commit = false;
-    writes.unknown_batch_commit = true;
-    var unknown = try requestWithRetry(
-        &client,
-        client_io.io(),
-        .POST,
-        batch_url,
-        "{\"tables\":{\"users\":{\"inserts\":{\"user:2\":{\"name\":\"Bob\"}}},\"orders\":{\"deletes\":[\"order:old\"]}},\"sync_level\":\"write\"}",
-        &headers,
-        20,
-    );
-    defer unknown.deinit();
-    try std.testing.expectEqual(@as(u16, 500), unknown.status.code);
-    try std.testing.expectEqualStrings(
-        "transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits",
-        unknown.body.?,
-    );
-    try std.testing.expectEqual(@as(usize, 4), writes.batch_commit_calls);
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable }) |err| {
+        const before = writes.batch_commit_calls;
+        writes.unknown_batch_commit = err;
+        var unknown = try requestWithRetry(
+            &client,
+            client_io.io(),
+            .POST,
+            batch_url,
+            "{\"tables\":{\"users\":{\"inserts\":{\"user:2\":{\"name\":\"Bob\"}}},\"orders\":{\"deletes\":[\"order:old\"]}},\"sync_level\":\"write\"}",
+            &headers,
+            20,
+        );
+        defer unknown.deinit();
+        try std.testing.expectEqual(@as(u16, 500), unknown.status.code);
+        try std.testing.expectEqualStrings(
+            "transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits",
+            unknown.body.?,
+        );
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
+        try std.testing.expectEqual(before + 1, writes.cancellation_batch_calls);
+    }
 
-    writes.unknown_batch_commit = false;
+    writes.unknown_batch_commit = null;
+    const before_cancel = writes.batch_commit_calls;
     writes.cancel_batch_visibility_wait = true;
     var canceled_batch_wait = try requestWithRetry(
         &client,
@@ -18838,7 +18843,8 @@ test "httpx multi batch route uses the batch commit hook and public response con
     var canceled_batch_parsed = try std.json.parseFromSlice(transactions_api.MultiBatchResponse, alloc, canceled_batch_wait.body.?, .{});
     defer canceled_batch_parsed.deinit();
     try std.testing.expectEqualStrings("committed_visibility_pending", canceled_batch_parsed.value.status);
-    try std.testing.expectEqual(@as(usize, 5), writes.cancellation_batch_calls);
+    try std.testing.expectEqual(before_cancel, writes.batch_commit_calls);
+    try std.testing.expectEqual(before_cancel + 1, writes.cancellation_batch_calls);
 
     writes.cancel_transaction_visibility_wait = true;
     var canceled_transaction_wait = try requestWithRetry(

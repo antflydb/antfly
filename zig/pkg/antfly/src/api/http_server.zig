@@ -17488,7 +17488,6 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch rejected phase=preparation table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.Conflict;
             },
-            error.AbortDecisionNotDurable,
             error.TransactionBeginFailed,
             error.PortableImportPublicationInProgress,
             error.PortableImportRecoveryRequired,
@@ -17521,7 +17520,7 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch unavailable table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.WriteUnavailable;
             },
-            error.CommitDecisionUnknown => return error.OutcomeUnknown,
+            error.CommitDecisionUnknown, error.AbortDecisionNotDurable => return error.OutcomeUnknown,
             // The dual-role FK source fence rejects an old-generation batch
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
@@ -51508,6 +51507,7 @@ test "api http server routes table batches through the batch commit hook" {
         batch_calls: usize = 0,
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
+        expiring_hook_calls: usize = 0,
         expire_during_commit: ?anyerror = null,
         commit_error: ?anyerror = null,
         repair_outcome: bool = false,
@@ -51558,6 +51558,7 @@ test "api http server routes table batches through the batch commit hook" {
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.expire_during_commit) |outcome| {
+                self.expiring_hook_calls += 1;
                 try cancellation.check();
                 try std.testing.io.sleep(.fromMilliseconds(120), .awake);
                 try std.testing.expect(cancellation.isCancelled());
@@ -51663,6 +51664,7 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expectEqual(@as(u16, 504), expired.status);
         try std.testing.expectEqualStrings("request deadline exceeded", expired.body);
         try std.testing.expect(expired.header("Retry-After") == null);
+        try std.testing.expectEqual(@as(usize, 2), writes.batch_commit_calls);
     }
     const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
@@ -51681,6 +51683,24 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
 
+    for ([_]anyerror{ error.AbortDecisionNotDurable, error.CommitDecisionUnknown }) |err| {
+        writes.commit_error = err;
+        const before = writes.batch_commit_calls;
+        var response = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .body = batch_body,
+        });
+        defer response.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u16, 409), response.status);
+        const uncertainty = try std.json.parseFromSlice(struct { code: []const u8, retryable: bool }, std.testing.allocator, response.body, .{ .ignore_unknown_fields = true });
+        defer uncertainty.deinit();
+        try std.testing.expectEqualStrings("transaction_outcome_unknown", uncertainty.value.code);
+        try std.testing.expect(!uncertainty.value.retryable);
+        try std.testing.expect(response.header("Retry-After") == null);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
+    }
     writes.commit_error = error.HASyncCommitWouldBlock;
     const before_pending = writes.batch_commit_calls;
     var pending_ack = try executeHttpxTestRequest(&server, .{
@@ -51696,6 +51716,8 @@ test "api http server routes table batches through the batch commit hook" {
     writes.commit_error = null;
 
     for ([_]anyerror{ error.DeadlineExceeded, error.EnrichmentWaitTimeout }, [_]u16{ 409, 202 }) |failure, expected_status| {
+        const before = writes.batch_commit_calls;
+        const hooks_before = writes.expiring_hook_calls;
         writes.expire_during_commit = failure;
         var expired = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -51706,11 +51728,14 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer expired.deinit(std.testing.allocator);
         try std.testing.expectEqual(expected_status, expired.status);
+        try std.testing.expectEqual(hooks_before + 1, writes.expiring_hook_calls);
+        try std.testing.expectEqual(before, writes.batch_commit_calls);
     }
     writes.expire_during_commit = null;
 
     const abort_causes = [_]anyerror{ error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedRowPolicyDenied };
     for (abort_causes, [_]u16{ 503, 403 }) |failure, expected_status| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = failure;
         var aborted = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -51720,6 +51745,7 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer aborted.deinit(std.testing.allocator);
         try std.testing.expectEqual(expected_status, aborted.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         const result = try std.json.parseFromSlice(struct { status: []const u8, code: []const u8, retryable: bool }, std.testing.allocator, aborted.body, .{ .ignore_unknown_fields = true });
         defer result.deinit();
         try std.testing.expectEqualStrings("aborted", result.value.status);
@@ -51728,6 +51754,7 @@ test "api http server routes table batches through the batch commit hook" {
     }
 
     for ([_]anyerror{ error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress }) |wait_err| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = wait_err;
         var pending_resp = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -51737,10 +51764,12 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer pending_resp.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 202), pending_resp.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         try std.testing.expect(std.mem.indexOf(u8, pending_resp.body, "\"status\":\"committed_pending\"") != null);
     }
     const admission_pressures = [_]anyerror{ error.RetainedEffectsFull, error.LiteRetirementBacklogExceeded };
     for (admission_pressures) |pressure| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = pressure;
         var pressured = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -51750,6 +51779,7 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer pressured.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 429), pressured.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         try std.testing.expectEqualStrings("1", pressured.header("Retry-After").?);
         try std.testing.expect(std.mem.indexOf(u8, pressured.body, "table_backpressured") != null);
     }
@@ -51770,6 +51800,7 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(std.mem.indexOf(u8, descriptor_pressure.body, "RLIMIT_NOFILE") != null);
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
+    const before_repair = writes.batch_commit_calls;
     writes.commit_error = error.EnrichmentWorkerFailed;
     var repair_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
@@ -51779,6 +51810,7 @@ test "api http server routes table batches through the batch commit hook" {
     });
     defer repair_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), repair_resp.status);
+    try std.testing.expectEqual(before_repair + 1, writes.batch_commit_calls);
     try std.testing.expect(std.mem.indexOf(u8, repair_resp.body, "\"status\":\"committed_repair_required\"") != null);
     writes.commit_error = null;
     writes.repair_outcome = true;
@@ -51790,6 +51822,7 @@ test "api http server routes table batches through the batch commit hook" {
     });
     defer repair_outcome_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), repair_outcome_resp.status);
+    try std.testing.expectEqual(before_repair + 2, writes.batch_commit_calls);
     try std.testing.expect(std.mem.indexOf(u8, repair_outcome_resp.body, "\"status\":\"committed_repair_required\"") != null);
     writes.repair_outcome = false;
     writes.legacy_visibility_pending_outcome = true;
@@ -51802,7 +51835,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 8) + unknown_causes.len + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(before_repair + 3, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;
