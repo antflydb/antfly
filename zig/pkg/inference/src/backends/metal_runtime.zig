@@ -20467,6 +20467,7 @@ pub extern fn antfly_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_create_for_quant_formats(formats: u16) ?*RawMetalDecodeRuntime;
 pub extern fn antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_set_parallel_row_kernels(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_set_row_invariant_kernels(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_set_gqa_shared_rows_heads(runtime: ?*RawMetalDecodeRuntime, heads: u32) u32;
 pub extern fn antfly_metal_decode_runtime_gqa_shared_rows_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
 pub extern fn antfly_metal_decode_runtime_stream_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
@@ -39245,6 +39246,93 @@ test "metal native decoderRuntimeApplyLinear q4_0 single row uses reduce dispatc
         if (!std.math.approxEqAbs(f32, exp, got, 5e-3)) {
             std.debug.print("q4_0 linear reduce mismatch idx={d} expected={d} got={d}\n", .{ i, exp, got });
             return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "metal native q4_0 linear rows 1 to 8 equal single rows bit for bit with row-invariant kernels" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // An A4B-like projection: a speculative verify's rows (2 to 8) must
+    // give each row what the one-row step gives.
+    const max_rows: usize = 8;
+    const in_dim: usize = 2816;
+    const out_dim: usize = 704;
+    const values_per_block: usize = 32;
+    const bytes_per_block: usize = 18;
+    const row_bytes: usize = (in_dim / values_per_block) * bytes_per_block;
+    const weight_raw = try std.testing.allocator.alloc(u8, out_dim * row_bytes);
+    defer std.testing.allocator.free(weight_raw);
+    var seed_dense: [in_dim]f32 = undefined;
+    for (0..out_dim) |row| {
+        for (&seed_dense, 0..) |*value, col| {
+            const signed = @as(i32, @intCast((row * 31 + col * 13 + 7) % 139)) - 69;
+            value.* = @as(f32, @floatFromInt(signed)) / 97.0;
+        }
+        for (0..(in_dim / values_per_block)) |block| {
+            quant_codec.quantizeQ4_0Block(
+                seed_dense[block * values_per_block ..][0..values_per_block],
+                weight_raw[row * row_bytes + block * bytes_per_block ..][0..bytes_per_block],
+            );
+        }
+    }
+    const shape = [_]i64{ @intCast(out_dim), @intCast(in_dim) };
+    const storage = QuantizedStorage{
+        .tensor_type = .{ .known = .Q4_0 },
+        .raw_bytes = weight_raw,
+        .shape = &shape,
+        .raw_owned = false,
+        .allocator = std.testing.allocator,
+    };
+    const bias_data = @as([out_dim]f32, @splat(0.0));
+    var bias = try MetalTensor.ownedCloneFrom(&bias_data, &[_]i32{@intCast(out_dim)});
+    defer bias.deinit();
+    var dummy_weight_value = [_]f32{0.0};
+    const dummy_weight = MetalTensor.borrowed(dummy_weight_value[0..].ptr, 1, &[_]i32{0});
+    var stats: ops.NativeQuantTimingStats = .{};
+    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+        .weight = dummy_weight,
+        .bias = bias,
+        .quantized_storage = @as(?*const QuantizedStorage, &storage),
+        .slot = 24,
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .retain_dense_fallback = false,
+    }, &stats));
+
+    var input_data: [max_rows * in_dim]f32 = undefined;
+    for (&input_data, 0..) |*value, i| {
+        const signed = @as(i32, @intCast((i * 23 + 3) % 151)) - 75;
+        value.* = @as(f32, @floatFromInt(signed)) / 113.0;
+    }
+    // Each row alone.
+    var single: [max_rows * out_dim]f32 = undefined;
+    for (0..max_rows) |row| {
+        var input = try testDeviceTensorFromSlice(runtime, input_data[row * in_dim ..][0..in_dim], &[_]i32{ 1, @intCast(in_dim) });
+        defer input.deinit();
+        var output = (try decoderRuntimeApplyLinear(&provider, .{ .slot = 24, .input = input, .in_dim = in_dim, .out_dim = out_dim })) orelse return error.UnexpectedNull;
+        defer output.deinit();
+        @memcpy(single[row * out_dim ..][0..out_dim], try tensorHostSlice(&output));
+    }
+    antfly_metal_decode_runtime_set_row_invariant_kernels(runtime, 1);
+    defer antfly_metal_decode_runtime_set_row_invariant_kernels(runtime, 0);
+    for (2..max_rows + 1) |rows| {
+        var input = try testDeviceTensorFromSlice(runtime, input_data[0 .. rows * in_dim], &[_]i32{ @intCast(rows), @intCast(in_dim) });
+        defer input.deinit();
+        var output = (try decoderRuntimeApplyLinear(&provider, .{ .slot = 24, .input = input, .in_dim = in_dim, .out_dim = out_dim })) orelse return error.UnexpectedNull;
+        defer output.deinit();
+        const actual = try tensorHostSlice(&output);
+        for (0..rows * out_dim) |i| {
+            if (@as(u32, @bitCast(actual[i])) != @as(u32, @bitCast(single[i]))) {
+                std.debug.print("q4_0 rows={d} row={d} col={d}: batched {d} single {d}\n", .{ rows, i / out_dim, i % out_dim, actual[i], single[i] });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }

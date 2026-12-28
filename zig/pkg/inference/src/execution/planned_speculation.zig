@@ -53,12 +53,10 @@ const CT = ops.CT;
 /// Most rows a verify takes: the newest token and up to 16 drafts.
 pub const max_rows = 17;
 
-/// Most drafts a round verifies for `target`. A mixture-of-experts target's
-/// verify over five or more rows did not give the one-row step's tokens on
-/// Metal (26B-A4B, k = 4: the ids left greedy's), while four rows did; its
-/// rounds stop at three drafts until its wide expert rows are row-exact.
+/// Most drafts a round verifies for `target`.
 pub fn maxDrafts(target: gpt_mod.Config) usize {
-    return if (target.usesMoe()) 3 else max_rows - 1;
+    _ = target;
+    return max_rows - 1;
 }
 
 /// Roles of a round's inputs, which are new tensors every round.
@@ -152,6 +150,11 @@ pub fn round(
     defer target.free(uploaded);
     var backend = plan.backend();
     const fold = !newestRowFirst();
+    // The verify's few-row products compute each row as the one-row step
+    // does (Metal Q4_0 over five or more rows otherwise takes a wider
+    // schedule whose sums differ: 26B-A4B, k = 4, left greedy's ids).
+    target.decoderRuntimeSetRowInvariantKernels(true);
+    defer target.decoderRuntimeSetRowInvariantKernels(false);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         plan.beginDynamic(plan_mod.key("speculative-round", &.{ k, @intFromBool(assistant.screened), @intFromBool(fold) }), positions[0 .. k + 1]);

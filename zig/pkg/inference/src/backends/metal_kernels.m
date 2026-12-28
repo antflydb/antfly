@@ -2708,6 +2708,10 @@ typedef struct antfly_metal_decode_runtime {
     // Set for frames whose model has no ordered-sum history to keep (plan
     // frames): single rows reduce across a SIMD group instead of one lane.
     bool parallel_row_kernels;
+    // Row-invariant Q4_0 products for 2 to 8 rows: each row runs the
+    // row-one operation family, so a speculative verify's rows equal the
+    // one-row steps' (set by `set_row_invariant_kernels`).
+    bool row_invariant_kernels;
     bool parallel_row_kernels_forced;
     // Small uploads outside a frame are committed without a wait
     // (`antfly_metal_decode_runtime_set_unwaited_uploads`). Their command
@@ -32624,11 +32628,13 @@ static antfly_metal_q4_0_mmv_workload antfly_metal_q4_0_mmv_workload_for_region(
     }
 }
 
-// Research policy: repeat the row-one operation family over grid.y, keeping
-// each row's reduction tree unchanged. This does not qualify an entire decoder.
-static bool antfly_metal_q4_0_batch_invariant_enabled(size_t rows) {
+// Repeat the row-one operation family over grid.y, keeping each row's
+// reduction tree unchanged: for a runtime asked for row-invariant kernels
+// (a speculative verify), or everywhere with ANTFLY_METAL_Q4_0_BATCH_INVARIANT.
+static bool antfly_metal_q4_0_batch_invariant_enabled(const antfly_metal_decode_runtime *runtime, size_t rows) {
     return rows >= 2u && rows <= 8u &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_Q4_0_BATCH_INVARIANT"));
+        ((runtime != NULL && runtime->row_invariant_kernels) ||
+         antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_Q4_0_BATCH_INVARIANT")));
 }
 
 static antfly_metal_q4_0_mmv_selection antfly_metal_select_q4_0_mmv(
@@ -33709,7 +33715,7 @@ static int antfly_metal_encode_quant_matmul_q4_0_pair_activation_mul_on_encoder(
     // exact-F32 route unless the corresponding runtime policy is enabled.
     const BOOL batch_invariant = f32_activation_buffers &&
         runtime->q4_0_pair_activation_fusion_enabled &&
-        antfly_metal_q4_0_batch_invariant_enabled(descriptor->rows);
+        antfly_metal_q4_0_batch_invariant_enabled(runtime, descriptor->rows);
     const BOOL use_small_batch = !batch_invariant && f32_activation_buffers &&
         descriptor->rows >= 2u && descriptor->rows <= 8u &&
         antfly_metal_q4_0_pair_activation_small_batch_enabled() &&
@@ -34092,7 +34098,7 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
             pipeline = pipeline != nil ? pipeline : runtime->i2_s_pair_pipeline;
             break;
         case ANTFLY_METAL_QUANT_FORMAT_Q4_0:
-            if ((descriptor->rows == 1 || antfly_metal_q4_0_batch_invariant_enabled(descriptor->rows)) && runtime->q4_0_pair_reduce_pipeline != nil) {
+            if ((descriptor->rows == 1 || antfly_metal_q4_0_batch_invariant_enabled(runtime, descriptor->rows)) && runtime->q4_0_pair_reduce_pipeline != nil) {
                 pipeline = runtime->q4_0_pair_reduce_pipeline;
                 use_reduce = YES;
                 reduce_shmem_floats = 128u;
@@ -35918,7 +35924,7 @@ static int antfly_metal_encode_quant_matmul_generic_none_on_encoder(
         descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
         descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
         descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        !use_sumsq && antfly_metal_q4_0_batch_invariant_enabled(descriptor->rows);
+        !use_sumsq && antfly_metal_q4_0_batch_invariant_enabled(runtime, descriptor->rows);
     antfly_metal_quant_matmul_descriptor singleton_descriptor = *descriptor;
     if (batch_invariant) singleton_descriptor.rows = 1u;
     const antfly_metal_q4_0_mmv_selection q4_0_mmv_selection =
@@ -40457,7 +40463,7 @@ static int antfly_metal_encode_q4_0_linear_rms_add_rows(
     id<MTLBuffer> output, size_t output_offset, float eps,
     size_t source, size_t region
 ) {
-    if (!antfly_metal_q4_0_batch_invariant_enabled(rows) ||
+    if (!antfly_metal_q4_0_batch_invariant_enabled(runtime, rows) ||
         !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS")) ||
         antfly_metal_q4_0_linear_rms_add_f16_project_enabled() ||
         runtime->active_frame_cb != command_buffer ||
@@ -42658,6 +42664,11 @@ uint64_t antfly_metal_decode_runtime_gqa_shared_rows_calls(const antfly_metal_de
 void antfly_metal_decode_runtime_set_parallel_row_kernels(antfly_metal_decode_runtime *runtime, int enabled) {
     if (runtime == NULL) return;
     runtime->parallel_row_kernels = enabled != 0;
+}
+
+void antfly_metal_decode_runtime_set_row_invariant_kernels(antfly_metal_decode_runtime *runtime, int enabled) {
+    if (runtime == NULL) return;
+    runtime->row_invariant_kernels = enabled != 0;
 }
 
 static bool antfly_metal_parallel_rms_norm_rows(antfly_metal_decode_runtime *runtime, size_t rows, size_t hidden_size) {
@@ -78962,7 +78973,7 @@ static int antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_devic
             ((rows >= 2 && rows <= 8 &&
                 runtime->q4_0_pair_activation_small_batch_pipeline != nil &&
                 antfly_metal_q4_0_pair_activation_small_batch_enabled()) ||
-             ((rows == 1 || antfly_metal_q4_0_batch_invariant_enabled(rows)) && enable_q4_0_pair_activation_fusion) ||
+             ((rows == 1 || antfly_metal_q4_0_batch_invariant_enabled(runtime, rows)) && enable_q4_0_pair_activation_fusion) ||
              (rows >= 9 && antfly_metal_q4_0_pair_activation_mm_enabled_for_shape(runtime, hidden_size, intermediate_size, rows))) &&
             runtime->q4_0_pair_activation_reduce_pipeline != nil) {
             antfly_metal_quant_matmul_descriptor descriptor = {
@@ -79298,7 +79309,7 @@ static int antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_devic
         }
 
         if (!down_projection_done && block_q4_0 && down_q4_0 &&
-            antfly_metal_q4_0_batch_invariant_enabled(rows) &&
+            antfly_metal_q4_0_batch_invariant_enabled(runtime, rows) &&
             post_down_rms_norm_slot != SIZE_MAX &&
             runtime->active_frame_cb == command_buffer && !gated_buffer_f16) {
             // Preserve the singleton down+sumsq+norm family. A plain batched

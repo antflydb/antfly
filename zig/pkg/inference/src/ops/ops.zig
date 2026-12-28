@@ -3596,6 +3596,7 @@ pub const ComputeBackend = struct {
         beginPlannedComputeScope: ?*const fn (ctx: *anyopaque) anyerror!bool = null,
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
+        setRowInvariantKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
         setPrefillVisibleSpans: ?*const fn (ctx: *anyopaque, spans: []const [2]u32) bool = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
         streamFrameAhead: ?*const fn (ctx: *anyopaque) void = null,
@@ -8606,6 +8607,14 @@ pub const ComputeBackend = struct {
     /// on.
     pub fn decoderRuntimeSetParallelRowKernels(self: *const ComputeBackend, enabled: bool) void {
         if (self.vtable.regions.decoder.setParallelRowKernels) |op| op(self.ptr, enabled);
+    }
+
+    /// Products over a few rows (2 to 8) compute each row as a one-row step
+    /// does, so a speculative verify's rows choose the planned greedy step's
+    /// tokens. Encoding-time state: set it before the forward whose calls
+    /// encode those products, and clear it after.
+    pub fn decoderRuntimeSetRowInvariantKernels(self: *const ComputeBackend, enabled: bool) void {
+        if (self.vtable.regions.decoder.setRowInvariantKernels) |op| op(self.ptr, enabled);
     }
 
     /// Let the queries inside each span `[first, end)` of absolute prompt
