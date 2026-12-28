@@ -1262,6 +1262,31 @@ test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {
     _ = try first.readBarrier();
     try std.testing.expectEqualStrings(value, (try first_store.getJobState(tmp, group, key)).?);
     try std.testing.expectEqualStrings(value, (try second_store.getJobState(tmp, group, key)).?);
+
+    // Returning authority to the same node must not revive an old token
+    // even if the caller pairs it with a fresh, otherwise valid read cut.
+    const returned = try first.claimWork(successor.generation);
+    first.peer.config.batch_read_probes = true;
+    const current = try first.readWorkCut(returned);
+    const rounds = first.peer.read_probes.rounds;
+    var submitted = false;
+    var next = command;
+    const next_key = "documents/agents:research:rsj_0123456789abcdef0123456789abcdee";
+    next.compare_and_set_job_state.key = next_key;
+    try std.testing.expectError(error.NotLeader, first.proposeAfterObserved(owner, current, 81, next, &submitted));
+    var forged = current;
+    forged.prefix[0] ^= 1;
+    try std.testing.expectError(error.WrongCatalogCut, first.proposeAfterObserved(returned, forged, 81, next, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(null, try first_store.getJobState(tmp, group, next_key));
+    const receipt = try first.proposeAfterObserved(returned, current, 81, next, &submitted);
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(current.index + 1, receipt.index);
+    // The conditional successor still requires a write quorum. No second
+    // read quorum is needed between the original work read and submission.
+    try std.testing.expectEqual(rounds, first.peer.read_probes.rounds);
+    _ = try first.waitForApplied(receipt);
+    try std.testing.expectEqualStrings(value, (try first_store.getJobState(tmp, group, next_key)).?);
 }
 
 test "QuePaxa HTTP fences abandoned temporary namespace retirement after a catalog owner handoff" {

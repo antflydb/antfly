@@ -904,8 +904,9 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
-            if (owner) |token| try self.requireWorkAfter(token, cut);
-            try self.requireReadCut(cut, .historical);
+            if (owner) |token| {
+                try self.requireWorkAfter(token, cut);
+            } else try self.requireReadCut(cut, .historical);
             if (command == .apply_transaction_sessions and owner == null) {
                 // Remote compares must match the exact observed projection.
                 // Plain proposals and maintenance work cannot use this path.
@@ -1119,10 +1120,30 @@ pub fn Group(comptime Peer: type) type {
             try self.applyObservedAfterInContext(cut, command, request);
         }
 
+        /// A conditional write can only decide the immediate successor of
+        /// its observed prefix. Check the durable owner at that exact prefix
+        /// under the apply mutex. An intervening assignment (including a
+        /// return to the same node) wins the slot or advances the prefix, so
+        /// submitAfter cannot publish this write. This grants no read lease.
+        fn appliedWorkPredecessor(self: *Self, index: u64) !?Ownership {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            const log = self.peer.log;
+            if (log.sealed != null or log.raftReturnCut() != null) return error.ConfigurationSealed;
+            // Use the quorum repair path for an unsettled slot, an advanced
+            // cut or an incomplete apply. Never mix the owner and prefix.
+            if (index == 0 or index != log.committed or try log.readUpperBound() != index) return null;
+            if (try self.appliedIndex(log.config.group) != index) return null;
+            var observed: Ownership = .{ .group = self };
+            try observed.open(index);
+            return observed;
+        }
+
         fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
-            const observed = try observeOwnership(self, null);
+            const observed = (try self.appliedWorkPredecessor(cut.index)) orelse try observeOwnership(self, null);
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             if (cut.index != observed.index) return error.PrefixChanged;
+            if (!std.meta.eql(cut, observed.cut())) return error.WrongCatalogCut;
         }
 
         /// Sessions serialize through the work owner. Bind the proposal to
