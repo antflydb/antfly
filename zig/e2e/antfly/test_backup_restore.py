@@ -3409,20 +3409,27 @@ class ThreeByThreeBackupCluster:
         if any(snapshot is None for snapshot in snapshots):
             return None
 
+        expected_table = self.table_ids.get(table_name)
         topology = None
         placements = None
         for snapshot in snapshots:
             assert snapshot is not None
-            table_id = self.table_ids.get(table_name) or next(
+            # A cached ID selects the incarnation. Every catalog replica
+            # must still contain it in the same view as its ranges.
+            table_id = next(
                 (
                     int(table.get("table_id", 0))
                     for table in snapshot.get("tables", [])
                     if isinstance(table, dict)
-                    and table.get("logical_name", table.get("name")) == table_name
+                    and (
+                        int(table.get("table_id", 0)) == expected_table
+                        if expected_table is not None
+                        else table.get("logical_name", table.get("name")) == table_name
+                    )
                 ),
                 None,
             )
-            if table_id is None:
+            if not table_id:
                 return None
             group_ids = {
                 int(record.get("group_id", 0))
@@ -3696,6 +3703,14 @@ class ThreeByThreeBackupCluster:
                 f"[metadata-{index}-restore-state]\n"
                 + json.dumps(
                     {
+                        "reported_status": _metadata_status_observations(
+                            [snapshot.get("status")]
+                        )[0],
+                        "table_ids": [
+                            table.get("table_id")
+                            for table in snapshot.get("tables", [])
+                        ],
+                        "placement_count": len(snapshot.get("placement_intents", [])),
                         "ranges": snapshot.get("ranges", []),
                         "split_transitions": snapshot.get("split_transitions", []),
                         "restore_progresses": snapshot.get("restore_progresses", []),
