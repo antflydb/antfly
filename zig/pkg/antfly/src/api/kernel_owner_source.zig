@@ -5488,7 +5488,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         try self.validateRoutedRead(alloc, bounded, fence.route.group_id, table_name);
         var descriptor = try self.loadCompletionDescriptor(alloc, fence.route.group_id, table_name, context);
         defer descriptor.deinit(alloc);
-        const owner = try @import("completion_owner_admission.zig").forProbe(alloc, self.catalog, table_name, bounded, descriptor.view(), descriptor.catalog_observation, expected_table_binding, context);
+        // Missing frozen-read support exits before post-read validation.
+        // In that case always qualify the owner authoritatively here. An
+        // unsupported result is an input to the coordinator's grant policy.
+        const proof = self.read_safety_barrier.vtable;
+        const observation_token = if (self.online_source_authority == .raft and proof.capture_frozen != null and proof.validate_frozen != null)
+            descriptor.catalog_observation
+        else
+            null;
+        const owner = try @import("completion_owner_admission.zig").forProbe(alloc, self.catalog, table_name, bounded, descriptor.view(), observation_token, expected_table_binding, context);
         qualification.finish();
         const observation = try self.historyReadRouted(alloc, bounded, table_name, .admission, .{
             .query = .{ .owner = owner },
