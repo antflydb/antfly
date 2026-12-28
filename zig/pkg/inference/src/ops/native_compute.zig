@@ -8152,6 +8152,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .moeLinearNoBiasPair = null,
     .moeScatterAdd = null,
     .moeSelectRoutes = null,
+    .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
+    .moeRoutedExperts = &moeRoutedExpertsOp,
     .layerNorm = &layerNormOp,
     .layerNormConsumeInput = &layerNormConsumeInputOp,
     .layerNormBackward = &layerNormBackwardOp,
@@ -12831,6 +12833,110 @@ fn mulMatIdOp(ctx: *anyopaque, request: *const ops.MulMatIdRequest) anyerror!?CT
         }
     }
     return try self.makeBuf(out, true);
+}
+
+/// Routes of each logits row (`lib/tile` `route_select`, the selection the
+/// Metal and CUDA selectors render), the per-expert scale folded into the
+/// weights as on CUDA.
+fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const k = request.top_k;
+    if (request.total == 0 or k == 0 or k > 8 or k > request.num_experts or
+        (request.scoring == .biased_sigmoid and request.route_bias == null) or
+        (request.bf16_logits and request.scoring != .softmax)) return null;
+    const logits = try getDataChecked(request.router_logits);
+    if (logits.len < request.total * request.num_experts) return error.InvalidShape;
+    const bias: []const f32 = if (request.route_bias) |b| try getDataChecked(b) else &.{};
+    if (request.route_bias != null and bias.len < request.num_experts) return error.InvalidShape;
+    const scale: ?[]const f32 = if (request.expert_scale) |sc| try getDataChecked(sc) else null;
+    if (scale) |values| if (values.len < request.num_experts) return error.InvalidShape;
+    const routes = request.total * k;
+    const ids = try self.allocator.alloc(i32, routes);
+    defer self.allocator.free(ids);
+    const weights = try self.allocator.alloc(f32, routes);
+    errdefer self.allocator.free(weights);
+    const scoring: @import("antfly_tile").route_select.Scoring = switch (request.scoring) {
+        .softmax => .softmax,
+        .biased_sigmoid => .biased_sigmoid,
+    };
+    for (0..request.total) |row| {
+        var row_ids: [8]u32 = undefined;
+        var row_weights: [8]f32 = undefined;
+        @import("antfly_tile").route_select.referenceLogits(scoring, request.bf16_logits, logits[row * request.num_experts ..][0..request.num_experts], bias, request.router_logit_scale, request.route_scale, k, row_ids[0..k], row_weights[0..k]);
+        for (0..k) |slot| {
+            const expert = row_ids[slot];
+            ids[row * k + slot] = @intCast(expert);
+            weights[row * k + slot] = row_weights[slot] * (if (scale) |values| values[expert] else 1.0);
+        }
+    }
+    const ids_ct = (try fromInt32ShapeOp(ctx, ids, &.{ @intCast(request.total), @intCast(k) })) orelse return error.InvalidShape;
+    errdefer freeTensor(ctx, ids_ct);
+    return .{ .ids = ids_ct, .weights = try self.makeOwnedBuf(weights) };
+}
+
+/// Routed experts over packed expert banks: each route's input row through
+/// gate and up (`mulMatId`, the expert projections the host-routed MoE
+/// uses), the gated activation, down per route, then each token's sum over
+/// its routes in route order. Route weights already carry any per-expert
+/// scale.
+fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (request.block_scaled_format != null or request.packed_gate_up) return null;
+    const activate: *const fn (*anyopaque, CT) anyerror!CT = switch (request.activation) {
+        .silu => &siluOp,
+        .gelu => &geluOp,
+        .gelu_new => &geluNewOp,
+        else => return null,
+    };
+    const k = request.top_k;
+    const routes = request.total * k;
+    if (routes == 0 or k > 8) return null;
+    const route_ids = try getDataChecked(request.route_ids);
+    const route_weights = try getDataChecked(request.route_weights);
+    const input = try getDataChecked(request.input);
+    if (route_ids.len != routes or route_weights.len != routes or input.len < request.total * request.hidden_size) return error.InvalidShape;
+    const expert_ids = try self.allocator.alloc(u32, routes);
+    defer self.allocator.free(expert_ids);
+    for (expert_ids, route_ids) |*id, value| {
+        if (!(value >= 0) or value >= @as(f32, @floatFromInt(request.num_experts))) return error.InvalidPackedExpertTensor;
+        id.* = @intFromFloat(value);
+    }
+    const repeated = try self.allocator.alloc(f32, routes * request.hidden_size);
+    var repeated_live = true;
+    errdefer if (repeated_live) self.allocator.free(repeated);
+    for (0..routes) |route| @memcpy(repeated[route * request.hidden_size ..][0..request.hidden_size], input[(route / k) * request.hidden_size ..][0..request.hidden_size]);
+    repeated_live = false;
+    const rows = try self.makeOwnedBuf(repeated);
+    defer freeTensor(ctx, rows);
+    const project = struct {
+        fn run(c: *anyopaque, x: CT, ids: []const u32, weight: CT, n: usize, in_dim: usize, out_dim: usize) !CT {
+            return (try mulMatIdOp(c, &.{ .input = x, .expert_ids = ids, .weight = weight, .rows = n, .in_dim = in_dim, .out_dim = out_dim })) orelse error.UnsupportedOperation;
+        }
+    }.run;
+    const gate = try project(ctx, rows, expert_ids, request.w1, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, gate);
+    const up = try project(ctx, rows, expert_ids, request.w3, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, up);
+    const activated = try activate(ctx, gate);
+    defer freeTensor(ctx, activated);
+    const gated = try multiplyOp(ctx, activated, up);
+    defer freeTensor(ctx, gated);
+    const down = try project(ctx, gated, expert_ids, request.w2, routes, request.inter_size, request.hidden_size);
+    defer freeTensor(ctx, down);
+    const down_values = try getDataChecked(down);
+    if (down_values.len < routes * request.hidden_size) return error.UnexpectedOutputShape;
+    const out = try self.allocator.alloc(f32, request.total * request.hidden_size);
+    errdefer self.allocator.free(out);
+    for (0..request.total) |row| {
+        const dst = out[row * request.hidden_size ..][0..request.hidden_size];
+        @memset(dst, 0);
+        for (0..k) |slot| {
+            const route = row * k + slot;
+            const weight = route_weights[route];
+            for (dst, down_values[route * request.hidden_size ..][0..request.hidden_size]) |*value, projected| value.* += projected * weight;
+        }
+    }
+    return try self.makeOwnedBuf(out);
 }
 
 fn linearPairOp(
@@ -45393,6 +45499,90 @@ test "native grouped Q4 projection preserves expert IDs and fused row offset" {
         })).?;
         defer cb.free(output);
         try std.testing.expectEqualSlices(f32, &.{ 128, 128, 64, 128 }, getData(output));
+    }
+}
+
+test "native routes and routed experts match a host reference" {
+    const allocator = std.testing.allocator;
+    var weight_store = WeightStore{
+        .allocator = allocator,
+        .resident_weights = .{},
+        .lazy_weights = .{},
+    };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const experts = 4;
+    const hidden = 8;
+    const inter = 6;
+    const total = 3;
+    const top_k = 2;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var x: [total * hidden]f32 = undefined;
+    var logits: [total * experts]f32 = undefined;
+    var gate_w: [experts * inter * hidden]f32 = undefined;
+    var up_w: [experts * inter * hidden]f32 = undefined;
+    var down_w: [experts * hidden * inter]f32 = undefined;
+    const scale = [experts]f32{ 0.5, 1.5, 1.0, 2.0 };
+    for ([_][]f32{ &x, &logits, &gate_w, &up_w, &down_w }) |values| for (values) |*v| {
+        v.* = random.floatNorm(f32) * 0.5;
+    };
+    const input_ct = try fromFloat32ShapeOp(&compute, &x, &.{ total, hidden });
+    defer freeTensor(&compute, input_ct);
+    const logits_ct = try fromFloat32ShapeOp(&compute, &logits, &.{ total, experts });
+    defer freeTensor(&compute, logits_ct);
+    const scale_ct = try fromFloat32ShapeOp(&compute, &scale, &.{experts});
+    defer freeTensor(&compute, scale_ct);
+    const gate_ct = try fromFloat32ShapeOp(&compute, &gate_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, gate_ct);
+    const up_ct = try fromFloat32ShapeOp(&compute, &up_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, up_ct);
+    const down_ct = try fromFloat32ShapeOp(&compute, &down_w, &.{ experts * hidden, inter });
+    defer freeTensor(&compute, down_ct);
+    const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = total, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })).?;
+    defer cb.free(routes.ids);
+    defer cb.free(routes.weights);
+    const out_ct = (try cb.moeRoutedExperts(&.{
+        .layer_index = 0,
+        .input = input_ct,
+        .route_ids = routes.ids,
+        .route_weights = routes.weights,
+        .w1 = gate_ct,
+        .w3 = up_ct,
+        .w2 = down_ct,
+        .expert_scale = scale_ct,
+        .total = total,
+        .hidden_size = hidden,
+        .inter_size = inter,
+        .num_experts = experts,
+        .top_k = top_k,
+        .activation = .silu,
+    })).?;
+    defer cb.free(out_ct);
+    const out = getData(out_ct);
+    const route_select = @import("antfly_tile").route_select;
+    for (0..total) |row| {
+        var ids: [top_k]u32 = undefined;
+        var weights: [top_k]f32 = undefined;
+        route_select.reference(.softmax, logits[row * experts ..][0..experts], &.{}, 1.0, 1.0, top_k, &ids, &weights);
+        for (0..hidden) |col| {
+            var want: f64 = 0;
+            for (ids, weights) |e, w| {
+                var sum: f64 = 0;
+                for (0..inter) |j| {
+                    var g: f64 = 0;
+                    var u: f64 = 0;
+                    for (0..hidden) |i| {
+                        g += @as(f64, gate_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                        u += @as(f64, up_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                    }
+                    sum += @as(f64, down_w[(e * hidden + col) * inter + j]) * (g / (1 + @exp(-g))) * u;
+                }
+                want += sum * w * scale[e];
+            }
+            try std.testing.expectApproxEqAbs(want, out[row * hidden + col], 1e-4);
+        }
     }
 }
 
