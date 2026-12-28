@@ -39843,11 +39843,11 @@ pub const DataServer = struct {
         );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
         try self.annotateLocalPlacementStatus(
-            group_statuses,
-            snapshot.placement_intents,
-            snapshot.ranges,
+            &group_statuses,
+            &snapshot,
             registration.node_id,
             registration.store_id,
+            self.quepaxa_shards,
         );
         if (self.snapshot_key_registry.directory != null) {
             if (self.managed_raft_ranges) |ranges|
@@ -42074,42 +42074,81 @@ pub const DataServer = struct {
 
     fn annotateLocalPlacementStatus(
         self: *DataServer,
-        statuses: []antfly.metadata.table_manager.GroupStatusReport,
-        intents: []const antfly.raft.PlacementIntent,
-        public_ranges: []const antfly.metadata.table_manager.RangeRecord,
+        statuses: *[]antfly.metadata.table_manager.GroupStatusReport,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
         local_node_id: u64,
         local_store_id: u64,
+        shards: anytype,
     ) !void {
         const Evidence = struct {
             relocation_generation: u64 = 0,
             quepaxa_version: ?u64 = null,
-            public: bool = false,
+            serving: bool = false,
+            reported: bool = false,
+            voters: ?@import("quepaxa_shards.zig").Host.VoterSet = null,
         };
         var generations: std.AutoHashMapUnmanaged(u64, Evidence) = .empty;
         defer generations.deinit(self.alloc);
-        for (intents) |intent| {
+        for (snapshot.placement_intents) |intent| {
             if (intent.record.local_node_id != local_node_id and intent.store_id != local_store_id) continue;
             const entry = try generations.getOrPut(self.alloc, intent.record.group_id);
             if (!entry.found_existing) entry.value_ptr.* = .{ .relocation_generation = intent.relocation_generation };
             if (intent.record.local_node_id == local_node_id and intent.store_id == local_store_id and
                 intent.record.bootstrap_mode == .quepaxa_genesis)
             {
-                entry.value_ptr.* = .{ .relocation_generation = intent.relocation_generation, .quepaxa_version = intent.record.metadata_version };
+                entry.value_ptr.* = .{
+                    .relocation_generation = intent.relocation_generation,
+                    .quepaxa_version = intent.record.metadata_version,
+                    .serving = intent.serving_state == .serving and intent.learner_node_ids.len == 0,
+                };
             }
         }
-        if (self.quepaxa_shards != null) {
-            for (public_ranges) |range| {
-                if (generations.getPtr(range.group_id)) |entry| entry.public = true;
+        if (shards) |host| {
+            for (statuses.*) |status| {
+                if (generations.getPtr(status.group_id)) |entry| entry.reported = true;
+            }
+            // A cold or invalidated storage cache schedules a refresh and can
+            // return no DB statistics while the shard is busy. Membership is
+            // independently observable from the admitted mount. Never infer
+            // it from the desired placement or carry it over from a prior cut.
+            var missing: std.ArrayListUnmanaged(antfly.metadata.table_manager.GroupStatusReport) = .empty;
+            defer missing.deinit(self.alloc);
+            for (snapshot.ranges) |range| {
+                const entry = generations.getPtr(range.group_id) orelse continue;
+                const version = entry.quepaxa_version orelse continue;
+                if (entry.voters != null) continue;
+                const voters = host.publicVoters(range.group_id, version) orelse continue;
+                if (!containsU64(voters.nodes(), local_node_id)) continue;
+                entry.voters = voters;
+                if (entry.reported or !entry.serving) continue;
+                var report = collectLocalGroupStatusWithoutDb(
+                    range.group_id,
+                    null,
+                    null,
+                    snapshot.stores,
+                    snapshot.merged_group_statuses,
+                    snapshot.split_transitions,
+                    snapshot.merge_transitions,
+                    snapshot.split_observations,
+                    snapshot.merge_observations,
+                );
+                // A voter observation carries no evidence of an empty shard,
+                // a measured disk size or a completed reallocation barrier.
+                report.empty = false;
+                try missing.append(self.alloc, report);
+            }
+            if (missing.items.len != 0) {
+                self.normalizeGroupStatusClockDomain(missing.items);
+                const offset = statuses.*.len;
+                statuses.* = try self.alloc.realloc(statuses.*, offset + missing.items.len);
+                @memcpy(statuses.*[offset..], missing.items);
             }
         }
-        for (statuses) |*status| {
+        for (statuses.*) |*status| {
             const placement = generations.get(status.group_id) orelse Evidence{};
             status.relocation_generation = placement.relocation_generation;
-            if (placement.quepaxa_version) |version| {
-                const voters = if (placement.public)
-                    self.quepaxa_shards.?.publicVoters(status.group_id, version)
-                else
-                    null;
+            if (placement.quepaxa_version != null) {
+                const voters = placement.voters;
                 status.local_leader = false;
                 status.raft_term = 0;
                 status.raft_applied_index = 0;
@@ -59015,7 +59054,7 @@ fn consumerTests() type {
             };
             intents[2 * count] = intents[count];
             intents[2 * count].relocation_generation = 123456;
-            const statuses = try a.alloc(antfly.metadata.GroupStatusReport, count + 1);
+            var statuses = try a.alloc(antfly.metadata.GroupStatusReport, count + 1);
             defer a.free(statuses);
             for (statuses, 0..) |*status, i| status.* = .{ .group_id = i + 100, .raft_applied_index = 999 };
             const reference = try a.dupe(antfly.metadata.GroupStatusReport, statuses);
@@ -59046,7 +59085,15 @@ fn consumerTests() type {
                     status.raft_applied_index = 0;
                 }
                 const middle = platform_time.monotonicNs();
-                try server.annotateLocalPlacementStatus(statuses, intents, &.{}, 30, 20);
+                try server.annotateLocalPlacementStatus(&statuses, &.{
+                    .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                    .tables = &.{},
+                    .ranges = &.{},
+                    .stores = &.{},
+                    .placement_intents = intents,
+                    .split_transitions = &.{},
+                    .merge_transitions = &.{},
+                }, 30, 20, server.quepaxa_shards);
                 const end = platform_time.monotonicNs();
                 try std.testing.expectEqualDeep(reference, statuses);
                 if (benchmark and sample > 0) {
@@ -59057,6 +59104,81 @@ fn consumerTests() type {
             for (statuses[0..count], 0..) |status, i| try std.testing.expectEqual(i + 1, status.relocation_generation);
             try std.testing.expectEqual(@as(u64, 0), statuses[count].relocation_generation);
             if (benchmark) std.debug.print("CATALOG_PLACEMENT_BENCH groups={d} intents={d} nested_ns={any} indexed_ns={any}\n", .{ count, intents.len, old_ns, indexed_ns });
+        }
+
+        test "system catalog placement annotation keeps admitted QuePaxa voters visible during storage refresh" {
+            const a = std.testing.allocator;
+            const Mounted = struct {
+                online: bool = true,
+                fn publicVoters(self: *@This(), group: u64, version: u64) ?@import("quepaxa_shards.zig").Host.VoterSet {
+                    if (!self.online or version != 7) return null;
+                    if (group == 83) return .{ .members = .{ 4, 5, 6, 0, 0 }, .count = 3 };
+                    return .{ .members = .{ 4, 5, 7, 0, 0 }, .count = 3 };
+                }
+            };
+            var host: Mounted = .{};
+            var server: DataServer = .{
+                .alloc = a,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(a),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init("/unused", antfly.public_api.table_catalog.emptyCatalogSource(), antfly.raft.read_gate.alreadyReadSafeBarrier()),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init("/unused", antfly.public_api.table_catalog.emptyCatalogSource()),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .nothing,
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            var intents: [8]antfly.raft.PlacementIntent = undefined;
+            var ranges: [8]antfly.metadata.table_manager.RangeRecord = undefined;
+            for (&intents, &ranges, 80..) |*intent, *range, group| {
+                intent.* = .{
+                    .record = .{ .group_id = group, .replica_id = 7, .local_node_id = 7, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 7 },
+                    .store_id = 7,
+                    .relocation_generation = 23,
+                    .peer_node_ids = &.{ 4, 5, 7 },
+                };
+                range.* = .{ .table_id = group, .group_id = group, .start_key = "", .end_key = null };
+            }
+            intents[2].record.metadata_version = 6;
+            // The local node is absent from group 83's actual configuration.
+            intents[4].serving_state = .replaying;
+            intents[5].learner_node_ids = &.{8};
+            intents[6].store_id = 9;
+            ranges[7] = ranges[1]; // group 87 is hidden, 81 is listed twice
+            const snapshot: antfly.metadata_api.AdminSnapshot = .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &ranges,
+                .stores = &.{},
+                .placement_intents = &intents,
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+            var statuses = try a.dupe(antfly.metadata.GroupStatusReport, &.{.{
+                .group_id = 80,
+                .doc_count = 42,
+                .disk_bytes_known = true,
+                .disk_bytes = 64,
+                .raft_term = 4,
+            }});
+            defer a.free(statuses);
+            try server.annotateLocalPlacementStatus(&statuses, &snapshot, 7, 7, @as(?*Mounted, &host));
+            try std.testing.expectEqual(@as(usize, 2), statuses.len);
+            try std.testing.expectEqual(@as(u64, 42), statuses[0].doc_count);
+            try std.testing.expect(statuses[0].disk_bytes_known);
+            try std.testing.expectEqual(@as(u64, 81), statuses[1].group_id);
+            try std.testing.expect(!statuses[1].empty and !statuses[1].disk_bytes_known);
+            try std.testing.expectEqual(@as(u128, 0), statuses[1].observed_reallocation_request_id);
+            for (statuses) |row| {
+                try std.testing.expectEqual(@as(u64, 23), row.relocation_generation);
+                try std.testing.expect(row.local_voter and row.voter_set_known and !row.local_leader);
+                try std.testing.expectEqual(@as(u64, 0), row.raft_term);
+                try std.testing.expectEqual(@as(u16, 3), row.voter_count);
+                try std.testing.expectEqual(antfly.metadata.table_manager.voterSetFingerprint(&.{ 4, 5, 7 }, null), row.voter_set_fingerprint);
+            }
+            host.online = false;
+            try server.annotateLocalPlacementStatus(&statuses, &snapshot, 7, 7, @as(?*Mounted, &host));
+            for (statuses) |row| try std.testing.expect(!row.local_voter and !row.voter_set_known and !row.disk_bytes_known);
         }
 
         test "system catalog baseline and heartbeat worker keeps control scheduling live and cancels transport on shutdown" {
