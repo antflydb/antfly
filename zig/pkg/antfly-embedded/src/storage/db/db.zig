@@ -48951,7 +48951,11 @@ pub const DB = struct {
         /// Empty selects all indexes; foreground curation selects its graph.
         index_names: []const []const u8 = &.{},
         /// Do not follow later commits while satisfying a synchronous writer.
-        visibility_cut: ?struct { through: u64, wait: derived_executor_mod.VisibilityWait } = null,
+        visibility_cut: ?struct {
+            through: u64,
+            wait: derived_executor_mod.VisibilityWait,
+            hidden_restore: bool = false,
+        } = null,
         wait_for_enrichment_retries: bool = false,
         // Observe restore cancellation between foreground passes without
         // imposing a request deadline or changing provider requirements.
@@ -49077,13 +49081,17 @@ pub const DB = struct {
     threadlocal var test_publication_wait: ?*PublicationWaitProbe = null;
 
     fn runDerivedUntilWithVisibilityWait(self: *DB, sequence: u64, wait: derived_executor_mod.VisibilityWait) !void {
+        return self.runDerivedUntilWithVisibilityScope(sequence, wait, false);
+    }
+
+    fn runDerivedUntilWithVisibilityScope(self: *DB, sequence: u64, wait: derived_executor_mod.VisibilityWait, hidden_restore: bool) !void {
         if (builtin.is_test) if (test_publication_wait) |probe| {
             probe.last_target = sequence;
         };
         if (sequence == 0) return;
         if (!self.executor.hasWorkers()) {
             try wait.check();
-            try replayPendingDerivedBatches(self, null, null, .{ .visibility_cut = .{ .through = sequence, .wait = wait } });
+            try replayPendingDerivedBatches(self, null, null, .{ .visibility_cut = .{ .through = sequence, .wait = wait, .hidden_restore = hidden_restore } });
             self.elideLocalLeannVectorsAfterReplay();
             try wait.check();
             return;
@@ -49367,7 +49375,9 @@ pub const DB = struct {
                 // derived indexes still catch up to this exact primary cut.
                 try runtime.requireHealthyForQueryCapture(completion != .published_requests);
             }
-            try self.runDerivedUntilWithVisibilityWait(stable_target, wait);
+            // Hidden import pages commit before all generated artifacts exist.
+            // Only the restore seal can certify their final vector coverage.
+            try self.runDerivedUntilWithVisibilityScope(stable_target, wait, sync_targets.restore_staging and self.enrichment_runtime == null);
 
             const next_target = self.core.nextDerivedSequence();
             if (completion == .published_cut or next_target <= stable_target) {
@@ -82957,6 +82967,8 @@ fn synchronousReplayTarget(source: replay_source_mod.Source, alloc: Allocator, r
     return through;
 }
 
+const ReplayPublicationPolicy = enum { maintenance, visibility, hidden_restore };
+
 /// A synchronous waiter must account for every matching record through
 /// its cut, including a metadata-only suffix. A scan cursor by itself
 /// cannot certify index readiness. Bounded maintenance may publish just
@@ -82967,18 +82979,25 @@ fn replayPublicationSequence(
     applied: u64,
     target: u64,
     stats: derived_worker.CatchUpStats,
-    synchronous: bool,
+    boundary: ReplayPublicationPolicy,
 ) !?u64 {
     const advance = stats.appliedSequenceAdvance(applied);
     if ((advance orelse applied) >= target) return advance;
-    if (!synchronous and !stats.shouldTryTargetAdvance(applied, target)) return advance;
+    if (boundary == .maintenance and !stats.shouldTryTargetAdvance(applied, target)) return advance;
     const through = stats.targetAdvanceFromSequence(applied, target);
-    const complete = stats.partial_yields == 0 and if (comptime @TypeOf(owner) == *DB)
-        try canAdvanceDerivedToTargetAfterReplayAsync(owner.async_context, ref, applied, target, through)
+    const coverage: ReplayCoverage = if (stats.partial_yields != 0)
+        .blocked
+    else if (comptime @TypeOf(owner) == *DB)
+        try replayTargetCoverage(owner.async_context, ref, applied, target, through)
+    else if (try canAdvanceDerivedReplayTargetContext(owner, ref, applied, target, through))
+        .ready
     else
-        try canAdvanceDerivedReplayTargetContext(owner, ref, applied, target, through);
-    if (complete) return target;
-    if (synchronous) return error.EnrichmentRetryInProgress;
+        .blocked;
+    if (coverage == .ready) return target;
+    // Leave the missing proof as replay debt. Neither the page receipt nor
+    // a metadata-only scan can advance the index past its actual mutations.
+    if (boundary == .hidden_restore and coverage == .missing_materialization) return advance;
+    if (boundary != .maintenance) return error.EnrichmentRetryInProgress;
     return advance;
 }
 
@@ -83046,7 +83065,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
                 _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
             }
             saw_entries = saw_entries or stats.scanned_entries > 0;
-            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, true) catch |err| {
+            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, .visibility) catch |err| {
                 try abortReplayCaptureContext(&replay_ctx, index_ref);
                 return err;
             };
@@ -83108,7 +83127,7 @@ fn canAdvanceDerivedReplayTargetContext(
     defer async_ctx.deinit(ctx.alloc);
     // A private replay context has no authority to borrow the serving
     // generation's fast path through its name-scoped applied checkpoint.
-    return canAdvanceFromReplayCoverage(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
+    return (try replayCoverage(&async_ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence)) == .ready;
 }
 
 fn applyDerivedBatchToIndexReplayContext(
@@ -83788,7 +83807,11 @@ fn replayPendingDerivedBatches(
                 }
             }
             saw_entries = saw_entries or stats.scanned_entries > 0;
-            const publication = replayPublicationSequence(self, index_ref, applied, target_sequence, stats, options.visibility_cut != null) catch |err| {
+            const policy: ReplayPublicationPolicy = if (options.visibility_cut) |cut|
+                if (cut.hidden_restore) .hidden_restore else .visibility
+            else
+                .maintenance;
+            const publication = replayPublicationSequence(self, index_ref, applied, target_sequence, stats, policy) catch |err| {
                 try abortReplayCapture(&replay_ctx, index_ref);
                 return err;
             };
@@ -88282,6 +88305,12 @@ fn canAdvanceDerivedToTargetAsync(ctx_ptr: *anyopaque, index_ref: index_manager_
 
 fn canAdvanceDerivedToTargetAfterReplayAsync(ctx_ptr: *anyopaque, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !bool {
     const ctx: *AsyncContext = @ptrCast(@alignCast(ctx_ptr));
+    return (try replayTargetCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence)) == .ready;
+}
+
+const ReplayCoverage = enum { ready, blocked, missing_materialization };
+
+fn replayTargetCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !ReplayCoverage {
     const persisted_applied = try loadManagedAppliedSequenceContext(
         ctx.alloc,
         ctx.index_manager,
@@ -88290,39 +88319,39 @@ fn canAdvanceDerivedToTargetAfterReplayAsync(ctx_ptr: *anyopaque, index_ref: ind
     );
     if (persisted_applied >= target_sequence) {
         if (index_ref.kind == .dense_vector) clearTargetAdvanceStuck(ctx, index_ref.name);
-        return true;
+        return .ready;
     }
 
-    return canAdvanceFromReplayCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
+    return replayCoverage(ctx, index_ref, from_sequence, target_sequence, replayed_through_sequence);
 }
 
-fn canAdvanceFromReplayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !bool {
+fn replayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod.ManagedIndexRef, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !ReplayCoverage {
     // A visited metadata-only window is not an applied native generation.
     // Skip only its applicability rescan; all completeness/cardinality checks
     // below still run against the real persisted checkpoint and source state.
     const scan_from = @max(from_sequence, @min(replayed_through_sequence, target_sequence));
-    if (try replayRangeHasManagedIndexApplicableRecord(ctx, index_ref, scan_from, target_sequence)) return false;
-    if (!ctx.index_manager.indexLoadComplete(index_ref.name)) return false;
-    if (index_ref.kind != .dense_vector) return true;
+    if (try replayRangeHasManagedIndexApplicableRecord(ctx, index_ref, scan_from, target_sequence)) return .blocked;
+    if (!ctx.index_manager.indexLoadComplete(index_ref.name)) return .blocked;
+    if (index_ref.kind != .dense_vector) return .ready;
 
     try lockApplyForPortableRuntimeAsync(ctx);
     defer ctx.apply_mutex.unlockExclusive();
 
-    const entry = ctx.index_manager.denseIndex(index_ref.name) orelse return true;
-    if (!denseIndexIsArtifactBacked(entry)) return true;
-    if (asyncContextHasActiveExternalDenseBulkWork(ctx)) return false;
+    const entry = ctx.index_manager.denseIndex(index_ref.name) orelse return .ready;
+    if (!denseIndexIsArtifactBacked(entry)) return .ready;
+    if (asyncContextHasActiveExternalDenseBulkWork(ctx)) return .blocked;
 
     const expected_doc_count = (try denseTargetCountForIndexContextWithCoverage(ctx, index_ref.name, .materialized)) orelse {
         std.log.warn(
             "dense replay target advance deferred by unavailable materialized coverage index={s}",
             .{index_ref.name},
         );
-        return false;
+        return .missing_materialization;
     };
     const active_count = entry.index.stats().active_count;
     if (denseCoverageMatchesTarget(active_count, expected_doc_count)) {
         clearTargetAdvanceStuck(ctx, index_ref.name);
-        return true;
+        return .ready;
     }
 
     // The derived executor has no stable DB pointer: DB.open returns its
@@ -88360,7 +88389,7 @@ fn canAdvanceFromReplayCoverage(ctx: *AsyncContext, index_ref: index_manager_mod
     // A surplus is unsafe reset-class debt, owned by the durable shadow-
     // generation repair planner. Both owners publish progress and retain the
     // exact generation fences; neither belongs in target validation.
-    return false;
+    return .blocked;
 }
 
 const denseIndexIsArtifactBacked = local_mutation.denseIndexIsArtifactBacked;

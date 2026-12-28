@@ -2592,6 +2592,14 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
         const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "whole_vector");
         defer alloc.free(key);
         try std.testing.expectError(error.NotFound, target.core.store.get(alloc, key));
+        // The hidden pages and duplicate receipts can finish, but an ordinary
+        // caller still cannot claim indexed visibility for this same cut.
+        try std.testing.expectError(error.EnrichmentRetryInProgress, target.runDerivedUntil(target.core.nextDerivedSequence()));
+        try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+        var progress = (try target.restoreStagingStatus(alloc)).?;
+        defer progress.deinit();
+        try std.testing.expect(progress.value.phase == .imported);
+        try std.testing.expectEqual(source_calls, counting.calls);
         return;
     }
     if (replace_generated) {
