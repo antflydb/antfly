@@ -403,11 +403,20 @@ class Replacement:
         finally:
             path.unlink(missing_ok=True)
         if result.returncode:
-            failure = (
-                json.loads(result.stdout)["failure"]
+            report = (
+                json.loads(result.stdout)
                 if action != "owner" and result.stdout
                 else None
             )
+            failure = report["failure"] if report else None
+            if failure == "MetadataMutationOutcomeUnknown" and action in (
+                "start",
+                "collect",
+                "publish",
+            ):
+                # The operator may resume the exact command pinned in its
+                # authenticated journal. Never resubmit the original body.
+                return report
             operation = action
             if action == "owner":
                 name = next(iter(body["step"]["action"] if "step" in body else body))
@@ -711,6 +720,88 @@ def test_ballot_waits_for_successor_reports_at_the_measured_term(monkeypatch):
         _ready(Reports(), group + 1, voters, after=41, ballot=ballot)
 
 
+def _resume_pending_checkpoint(invoke, action, previous, report):
+    """Recover one lost metadata reply using only the independent binding."""
+    assert action in ("start", "collect", "publish")
+    assert report["failure"] == "MetadataMutationOutcomeUnknown"
+    assert report.get("confirmed") is None
+    before = previous["next"]
+    assert before["phase"] == action and not before["paused"]
+    assert before.get("pending_command") is None
+    assert previous["generation"] == before["generation"]
+    generation = previous["generation"] + 1
+    pending = report["next"]["pending_command"]
+    assert isinstance(pending, (list, str))
+    digest = _binary_hex(pending)
+    assert len(digest) == 64 and digest != "00" * 32
+    expected = {
+        **previous,
+        "generation": generation,
+        "next": {**before, "generation": generation, "pending_command": pending},
+    }
+    assert {k: report[k] for k in expected} == expected
+    # Reopen the journal in a separate CLI process first. Bind retry to the
+    # same command, cohort, key envelope and high-water mark.
+    pin = {"binding": previous["binding"], "generation": generation}
+    observed = invoke("preview", pin)
+    assert observed.get("failure") is None and observed.get("confirmed") is None
+    assert {k: observed[k] for k in expected} == expected
+    result = invoke("retry", pin)
+    assert result["generation"] > generation
+    return result
+
+
+@pytest.mark.parametrize("phase", ["start", "collect", "publish"])
+def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
+    before = {
+        "binding": {"ref": {"data_group": 42}},
+        "journal": {"sha256": "7b" * 32},
+        "generation": 8,
+        "next": {
+            "generation": 8,
+            "phase": phase,
+            "paused": False,
+            "pending_command": None,
+            "receipts_sha256": [9] * 32,
+        },
+    }
+    after = {
+        **before,
+        "generation": 9,
+        "next": {**before["next"], "generation": 9, "pending_command": [5] * 32},
+    }
+    lost = {**after, "failure": "MetadataMutationOutcomeUnknown"}
+    calls = []
+
+    def invoke(action, body):
+        assert body == {"binding": before["binding"], "generation": 9}
+        calls.append(action)
+        return observed if action == "preview" else {"generation": 11}
+
+    for changed in (
+        {"binding": {"ref": {"data_group": 43}}},
+        {"generation": 10},
+        {"journal": {"sha256": "72" * 32}},
+        {"next": {**after["next"], "pending_command": [6] * 32}},
+        {"next": {**after["next"], "receipts_sha256": [1] * 32}},
+        {"next": {**after["next"], "paused": True}},
+    ):
+        calls.clear()
+        observed = {**after, **changed}
+        with pytest.raises(AssertionError):
+            _resume_pending_checkpoint(invoke, phase, before, lost)
+        assert calls == ["preview"]
+    calls.clear()
+    observed = after
+    for pending in (None, [], [5] * 31, [0] * 32):
+        invalid = {**lost, "next": {**after["next"], "pending_command": pending}}
+        with pytest.raises(AssertionError):
+            _resume_pending_checkpoint(invoke, phase, before, invalid)
+    assert not calls
+    assert _resume_pending_checkpoint(invoke, phase, before, lost)["generation"] == 11
+    assert calls == ["preview", "retry"]
+
+
 @dataclass
 class _Operator:
     """Pin the binding, high water mark and envelope outside the CLI's journal."""
@@ -740,27 +831,33 @@ class _Operator:
         )
         if previous:
             body["generation"] = previous["generation"]
-        listener = None
-        if action not in ("enroll", "refresh", "preview"):
-            worker = cluster.current_metadata_worker_id()
-            listener = (
-                worker,
-                cluster.metadata_admin_urls[worker - 1],
-                cluster.meta_control_urls[worker - 1],
+
+        def invoke(command, request):
+            listener = None
+            if command not in ("enroll", "refresh", "preview"):
+                worker = cluster.current_metadata_worker_id()
+                listener = (
+                    worker,
+                    cluster.metadata_admin_urls[worker - 1],
+                    cluster.meta_control_urls[worker - 1],
+                )
+            return self.case._cli(
+                command,
+                request,
+                listener=listener,
+                arguments=(
+                    "--journal",
+                    str(self.journal),
+                    "--keyring",
+                    str(self.keyring),
+                    "--owner",
+                    self.owner,
+                ),
             )
-        result = self.case._cli(
-            action,
-            body,
-            listener=listener,
-            arguments=(
-                "--journal",
-                str(self.journal),
-                "--keyring",
-                str(self.keyring),
-                "--owner",
-                self.owner,
-            ),
-        )
+
+        result = invoke(action, body)
+        if result.get("failure") == "MetadataMutationOutcomeUnknown":
+            result = _resume_pending_checkpoint(invoke, action, previous, result)
         binding, cursor = result["binding"], result["next"]
         assert result.get("failure") is None
         assert (
@@ -791,7 +888,7 @@ class _Operator:
                     (self.journal / "directory.key").read_bytes()
                 ).hexdigest()
             )
-        if listener is not None:
+        if action not in ("enroll", "refresh", "preview"):
             assert result["confirmed"]["ref"] == binding["ref"]
         write_private_fixture(
             self.pin,
