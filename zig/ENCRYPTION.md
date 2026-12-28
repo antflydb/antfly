@@ -4,6 +4,105 @@
 
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
+## Encryption review and qualification
+
+[PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
+baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) tracks
+the follow-up. See the [qualification record](../docs/plans/encryption-follow-up.md)
+for the revision, build and environment behind each result. Local runs cover
+specific fixtures. Hosted recovery and deployed TLS require separate evidence.
+
+### Who can read maintenance jobs
+
+Repair and artifact reprocessing reports can include document keys, failure
+details and cursors from multiple shards. On an authenticated server, access
+to a single document does not grant access to the job. The
+[job handlers](pkg/antfly/src/api/http_server.zig) check the destination and
+its source grants. A reprocessing job checks the requested artifact. A repair
+job checks the table's artifact projections.
+
+Jobs retain the original table ID internally. Dropping a table and reusing
+its name does not transfer the job to the replacement. Authenticated status
+requests return HTTP 404 when the job has no recorded owner, the owner has
+changed or the required grants are missing. The server rechecks ownership
+after resolving live failure information and before returning the report.
+
+### Local verification
+
+On December 28, the stripped Debug CLI `160a45cb71dd` passed all 16
+[pgcrypto wire tests](e2e/antfly/test_pgcrypto.py), including LATIN9
+conversion. The [row-move tests](e2e/antfly/test_context_sources_auth.py)
+also passed on Raft and mounted storage. These runs predate the shared job
+status handler. See the [SQL reference](../docs/reference/sql-cryptography.md)
+for the supported PostgreSQL functions and encodings.
+
+### Implemented behavior and known limits
+
+| Area | What the branch enforces | Limit of the evidence |
+| --- | --- | --- |
+| Storage | [Architecture tests](../scripts/ci/test_zig_scratch_policy.py) check mounted index inheritance, scratch adapters and authenticated spools. The [Raft apply store](pkg/antfly/src/data/storage/shard_state_store.zig) accepts negotiated snapshot barriers in mixed batches while keeping ordinary batch requirements bounded. | The barrier fix in `e9f060c9c5` does not establish why the replacement drill reported an unknown SQL commit outcome. A passing graph restart exercises a different path. |
+| Authorization | [Source grant tests](e2e/antfly/test_context_sources_auth.py) require unfiltered access to each ranked corpus before exposing a ranked descendant. A visible hit cannot prove membership of the whole corpus. | A row-filtered reader can be denied a derived artifact even when all returned hits are visible. Serving more cases requires evidence for every contributing input, including generated ranking indexes and intermediate graph nodes. Preserve denial when evidence is incomplete. |
+| Key retirement | The [fleet verifier](../scripts/verify_key_retirement_evidence.py) reconciles independently pinned scopes. Rolling checkpoints and final manifests include the same voter key index. QuePaxa snapshot keys and pinned Raft snapshot scopes survive WAL rewrap. | A local voter drill establishes recovery for the listed disks. The operator must also account for detached disks, backup versions, snapshots and standby archives. |
+| Durable proofs | The [proof registry](pkg/antfly/src/metadata/store_root_attestation.zig) binds store-root families to activation policies. [CI](../scripts/ci/proof_domains.json) pins signing domains. Released classical verification is separate from permission to sign new records. | This review identified no specific new durable writer that signs only with Ed25519. A direct signature reference alone cannot distinguish a new writer from historical verification. |
+| Transport | The [transport verifier](../scripts/recovery/transport.py) checks per-hop policy, session evidence and issuer transitions against an approved route inventory. | Offline validation cannot discover omitted hops or establish what a deployed client negotiated. |
+
+### Regression scenarios
+
+These are reproducible checks for the branch. Record the build, backend,
+fixture and outcome for each. Where a test already exists, rerun it or
+extend its assertions before adding another fixture.
+
+1. **Reproduce Raft replacement.** Run
+   `test_raft_encrypted_frozen_checkpoint_installs_on_replacement` in the
+   [cluster suite](e2e/antfly/test_backup_restore.py) on the merged CLI.
+   If COMMIT returns an unknown outcome, resolve the original transaction
+   ID against a durable receipt without replaying the write. Require the
+   new voter to install the checkpoint and serve the expected rows after
+   cold reopen. Record any unresolved receipt separately from install errors.
+2. **Check retained files and staging.** Exercise a rebuild with the prior
+   generation retained for text, vector and graph indexes. Compare the
+   stopped file inventory with the [index verifiers](../scripts/recovery/encrypted_indexes.py).
+   Interrupt native restore before publication and reopen the destination.
+   Check that incomplete output stays unpublished, account for every
+   staging file and scan for known plaintext markers. Include a released
+   plaintext source. Intermediate encrypted PR formats are excluded.
+3. **Test derivative revocation.** Extend
+   `test_generated_graph_and_ranked_index_recheck_source_grants` with a
+   generated ranking input and a traversal through a separately protected
+   intermediate node. Revoke each source independently while the destination
+   stays readable. Check the artifact, alias search, highlights and dependency
+   report before and after standby promotion. Public destination fields
+   must remain readable. Keep the existing top-k denial regression.
+4. **Test a complete retirement decision.** Combine a voter handoff with a
+   frozen copy, a selected snapshot, a retained backup and a standby pair in
+   one version 9 plan. Omit one audited copy at a time, change a snapshot
+   pin and remove the last voter's required transfer key before the first
+   restart. Each case must block clearance. Restore the evidence and verify
+   the final voter key index against the original rolling checkpoint.
+5. **Check proof issuance and recovery separately.** Trace each signing
+   entry point to its activation policy. For new protected records, test
+   rejection without the enrolled ML-DSA-87 signature. For released records,
+   restore original signed entries with their original enrollment, rotate
+   the live signer and verify both historical reads and successor writes.
+   Reject a substituted enrollment. The [release vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
+   exercise individual signatures, not a complete archive restore.
+6. **Check both sides of a TLS proxy.** Use a local cluster and a terminating
+   proxy. Record separate client-to-proxy and proxy-to-server sessions.
+   Require rejection of classical-only key exchange on each PQ-required hop.
+   Test rejection of ML-KEM-768 or a classical certificate only where the
+   selected policy excludes it. Remove one leg from the evidence and require
+   the [route checks](../scripts/test_transport.py) to reject the report.
+
+### Deployment evidence
+
+Colony supplies the approved hosted route and retained-copy inventories.
+For GCP, capture the actual client, proxy, peer, GCS and Cloud KMS connections
+and restore a retained backup with the recovery identity. Verify cold reads
+with successor keys before approving retirement. Keep AWS S3, EBS and KMS
+verification tooling in this PR. AWS deployment in Colony is deferred.
+A local or kind run cannot establish provider identity, cloud inventory
+completeness or hosted recovery.
+
 ## Format and release policy
 
 New protected storage and portable backups use AES-256-GCM. An explicit
@@ -6617,7 +6716,8 @@ so that identical rendered bytes cannot carry forward a stronger grant.
 The verifier rejects repeated keys, changed limits and historical ordered
 manifests that lack this evidence. Truncated results still require
 unfiltered source access. This rule applies to ordered primary fields.
-Full-text and vector rankings still need corpus-wide authorization.
+Ranked descendants require unfiltered access to every contributing corpus.
+The visible top-k rows alone cannot establish that access.
 
 Stripped Debug CLI `d5628810e226` passed ten local cases. A two-row
 ordered filter propagated grants to its descendant across restart in a
@@ -17992,7 +18092,10 @@ envelopes for live voters and retained directories across local scopes,
 including directory bindings present only in artifact inventories.
 A matching envelope blocks clearance even if the destination path differs.
 
-### Remaining Antfly work
+### Engine qualification results and limitations
+
+See the [encryption review](#encryption-review-and-qualification) for specific
+follow-up checks. The results below apply to the builds named in each run.
 
 The combined Raft and QuePaxa branch has packaged evidence for encrypted
 portable recovery in both directions and a cold reopen of all five QuePaxa
@@ -18001,9 +18104,9 @@ replacement voters, an online split, and a data-key replacement using a
 native backup. The stripped ReleaseFast package `8f292bb2cca3` passed
 encrypted relational split and merge, indexed document and relational
 cold reopen, restore after voter failure, data-key replacement for both
-table types, and cold reopen after an index change. The remaining engine
-qualification covers the full set of secondary indexes, derived artifacts,
-checkpoint staging, and membership changes on the combined build. Use
+table types, and cold reopen after an index change. Those runs did not exercise every index
+implementation, retained generation or interruption point during staging
+and membership changes. Use
 portable restore to move tables between the two consensus backends. The
 same ReleaseFast package passed six document and relational recovery cases
 covering encrypted archives in both consensus directions and migration
@@ -18164,8 +18267,10 @@ deadline without changing the snapshot fence, pin or checkpoint revision.
 The [cohort driver test](pkg/antfly/src/api/backup_cohort_driver.zig)
 also checks that an unrelated repository error still stops preparation.
 
-Antfly also owns general SQL over protected values and verification of
-inherited authorization across the remaining query and derivative paths.
+Managed SQL already supports protected joins and mixed-storage reads.
+The exact-ID write tests do not establish arbitrary protected expressions
+or multi-row transactional writes. The [authorization checks](#regression-scenarios)
+describe how to test derived reads independently.
 Engine acceptance also requires release-build measurements for large backups and
 indexes, released SDK and filesystem qualification, and rolling compatibility
 tests. The stripped ReleaseFast package `8f292bb2cca3` passed the
@@ -18174,9 +18279,10 @@ QuePaxa restores across engine-encrypted and volume-only clusters. Each
 restore verified all 2,304 replica reads after cold restart. Repeat
 qualification in other deployment environments remains open.
 [Clustered backup benchmark](BACKUPS.md#clustered-portable-archive-benchmark)
-Antfly owns the remaining Ed25519 proof migrations and must verify that
-retained archives still recover under their enrolled historical verification
-policy.
+
+A proof migration finding should identify the writer, record type and
+activation policy that permits a new classical-only signature. Historical
+verification requires separate evidence from retained archives.
 
 The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
 70 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
