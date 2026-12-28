@@ -100,6 +100,8 @@ pub const Planner = struct {
     clock: u64 = 0,
     /// Why the last `place` returned null, for diagnostics.
     last_miss: Miss = .none,
+    /// The sizes the replay asked for most recently, by cursor modulo 8.
+    requested: [8]usize = @splat(0),
 
     pub const Miss = enum { none, not_replaying, past_recording, other_size, unplanned, overlaps_live };
 
@@ -221,6 +223,16 @@ pub const Planner = struct {
         self.slots = &.{};
     }
 
+    /// For diagnostics: the replay's last eight requests and the recording's
+    /// eight slots up to the cursor, oldest first.
+    pub fn recentSizes(self: *const Planner, requested: *[8]usize, recorded: *[8]usize) void {
+        for (0..8) |back| {
+            const position = self.cursor -| (8 - back);
+            requested[back] = if (position + 8 >= self.cursor and position < self.cursor) self.requested[position % 8] else 0;
+            recorded[back] = if (position < self.slots.len and position < self.cursor) self.slots[position].bytes else 0;
+        }
+    }
+
     /// Forget the layout of `key`.
     pub fn forget(self: *Planner, key: u64) void {
         if (self.mode == .replaying and self.key == key) {
@@ -274,6 +286,7 @@ pub const Planner = struct {
         }
         const index = self.cursor;
         self.cursor += 1;
+        self.requested[index % 8] = len;
         const slot = if (index < self.slots.len) self.slots[index] else {
             self.mismatches += 1;
             self.stats.misses += 1;

@@ -157,6 +157,8 @@ pub fn active(self: *CudaCompute) bool {
 
 /// A place for an allocation of a replayed forward, or null to allocate it
 /// as usual.
+var miss_sizes_logged: u8 = 0;
+
 pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return null;
@@ -165,6 +167,13 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
     defer state.lock.unlock();
     const address = planner.place(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse {
         plan_frame.notePlaceMissed(self, len, planner.last_miss);
+        if (planner.last_miss == .other_size and miss_sizes_logged < 8) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+            miss_sizes_logged += 1;
+            var requested: [8]usize = undefined;
+            var recorded: [8]usize = undefined;
+            planner.recentSizes(&requested, &recorded);
+            std.log.info("cuda plan arena: allocation {d} asked {any}, recorded {any}", .{ planner.cursor -| 1, requested, recorded });
+        };
         return null;
     };
     plan_frame.notePlace(self, len, address);
