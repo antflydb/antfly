@@ -848,6 +848,15 @@ pub fn selectTemporalAlgebraicIndex(
     manager: *index_manager_mod.IndexManager,
     preferred_name: ?[]const u8,
 ) TemporalSelection {
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    return selectTemporalAlgebraicIndexAssumeCatalog(manager, preferred_name);
+}
+
+pub fn selectTemporalAlgebraicIndexAssumeCatalog(
+    manager: *index_manager_mod.IndexManager,
+    preferred_name: ?[]const u8,
+) TemporalSelection {
     const missing: TemporalSelection = .{ .decline = .scan_missing_temporal_index };
     const entry = manager.algebraicIndex(preferred_name) orelse blk: {
         // A captured retrieval name is not an aggregate-index hint. Reuse a
@@ -857,7 +866,7 @@ pub fn selectTemporalAlgebraicIndex(
         if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return missing;
         break :blk manager.algebraicIndex(null) orelse return missing;
     };
-    if (manager.repairUnavailable(entry.config.name)) return .{ .decline = .scan_temporal_index_not_ready };
+    if (manager.repairUnavailableAssumeCatalog(entry.config.name)) return .{ .decline = .scan_temporal_index_not_ready };
     return .{ .ready = entry };
 }
 

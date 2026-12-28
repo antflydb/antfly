@@ -2870,7 +2870,9 @@ pub const Index = struct {
     /// for `parsed`. Restored only from that generation's completion marker
     /// with a matching config hash and reset by every config reload.
     projection_config_ready: bool = false,
-    parse_error_count: u64 = 0,
+    // A statement samples health under shared catalog ownership while the
+    // replay worker may be writing facts in its own storage transaction.
+    parse_error_count: AtomicU64 = .init(0),
     last_error_doc_key: ?[]u8 = null,
     last_error_reason: ?[]u8 = null,
     join_facts_scanned: u64 = 0,
@@ -3714,6 +3716,18 @@ pub const Index = struct {
     // HLL updates. Identity summaries advance for creates/deletes but not for
     // ordinary in-place updates, so this watermark is required to reject a
     // pinned HLL read whose snapshot already contains a newer overwrite.
+    pub fn effectsWithinCut(self: *Index, txn: anytype, target: u64) !bool {
+        const key = try self.appliedGenerationKeyAlloc();
+        defer self.alloc.free(key);
+        const raw = txn.get(key) catch |err| switch (err) {
+            // The progress record certifies the prefix. A namespace need
+            // not have received any materializing mutations in that prefix.
+            error.NotFound => return true,
+            else => return err,
+        };
+        return raw.len == @sizeOf(u64) and std.mem.readInt(u64, raw[0..8], .big) <= target;
+    }
+
     fn recordAppliedGenerationTxn(self: *Index, txn: anytype, generation: u64) !void {
         if (generation == 0) return;
         const key = try self.appliedGenerationKeyAlloc();
@@ -13193,13 +13207,13 @@ pub const Index = struct {
     }
 
     pub fn hasErrors(self: *const Index) bool {
-        return self.parse_error_count > 0;
+        return self.parse_error_count.load(.acquire) > 0;
     }
 
     pub fn status(self: *const Index) Status {
         const hll_observations = self.hllObservationStatus();
         return .{
-            .parse_error_count = self.parse_error_count,
+            .parse_error_count = self.parse_error_count.load(.acquire),
             .last_error_doc_key = self.last_error_doc_key,
             .last_error_reason = self.last_error_reason,
             .join_facts_scanned = self.join_facts_scanned,
@@ -20845,7 +20859,7 @@ pub const Index = struct {
     }
 
     fn recordError(self: *Index, doc_key: []const u8, reason: []const u8) !void {
-        self.parse_error_count += 1;
+        _ = self.parse_error_count.fetchAdd(1, .release);
         if (self.last_error_doc_key) |value| self.alloc.free(value);
         if (self.last_error_reason) |value| self.alloc.free(value);
         self.last_error_doc_key = null;

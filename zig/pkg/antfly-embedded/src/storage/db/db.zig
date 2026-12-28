@@ -68692,7 +68692,12 @@ pub const DB = struct {
             else
                 true;
             const seq = try self.statementFenceSequence(fence.?);
-            const entry = if (constraints != null) switch (aggregations_mod.selectTemporalAlgebraicIndex(self.core.index_manager, req.index_name)) {
+            // Structural publication needs the catalog exclusively. A worker
+            // updating cells under shared ownership can run while we pin.
+            const catalog = &self.core.index_manager.catalog_mutex;
+            if (constraints != null) catalog.lockShared();
+            defer if (constraints != null) catalog.unlockShared();
+            const entry = if (constraints != null) switch (aggregations_mod.selectTemporalAlgebraicIndexAssumeCatalog(self.core.index_manager, req.index_name)) {
                 .ready => |ready| ready,
                 .decline => |reason| unaccelerated: {
                     decline = reason;
@@ -68708,38 +68713,24 @@ pub const DB = struct {
                     if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return error.UnsupportedQueryRequest;
                 }
             }
-            // The accelerator is optional. Keep its lock through primary
-            // capture when available, never wait for replay under a fence.
-            const locked = if (entry) |idx| idx.apply_mutex.tryLock() else false;
-            defer if (locked) entry.?.apply_mutex.unlock();
-            if (entry) |idx| {
-                if (!locked or idx.index.hasErrors() or !idx.index.plannerLifecycleReady()) {
-                    decline = .scan_temporal_index_not_ready;
-                } else if (self.core.nextDerivedSequence() != seq or
-                    !try @import("../query.zig").algebraicIndexFreshEnoughForName(arena.allocator(), idx.config.name, self))
-                {
-                    decline = .scan_stale_temporal_index;
-                } else {
-                    projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
-                }
-            }
+            // Read live progress before pinning. Replay can publish a newer
+            // root without invalidating this one.
+            const live = if (entry) |idx| self.executor.appliedSequence(idx.config.name) else null;
             var txn = try self.core.store.beginReadTxn();
             errdefer txn.abort();
             if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
-            // Only a contiguous durable checkpoint from this transaction
-            // can bound the missing work. Never infer it from a worker cursor.
-            // Prove pinned live coverage and check deleted afterimages at
-            // reduction time, outside the capture fence.
-            if (locked and decline == .scan_stale_temporal_index) {
-                const idx = entry.?;
-                if (try apply_state.loadProgressTxn(&txn, idx.config.name)) |progress| {
-                    if (progress.status == .clean and progress.config_hash == types.indexConfigHash(idx.config) and
-                        progress.applied_sequence < seq and seq - progress.applied_sequence <= @import("temporal_delta.zig").max_records)
-                    {
-                        projection = try @import("../query.zig").TemporalProjection.capture(arena.allocator(), idx.index);
-                        projection.?.delta_after = progress.applied_sequence;
-                    }
-                }
+            // Only the pinned durable prefix can bound a correction.
+            // Validate its changed rows after releasing the capture fence.
+            if (entry) |idx| {
+                const query = @import("../query.zig");
+                if (idx.index.hasErrors() or !idx.index.plannerLifecycleReady()) {
+                    decline = .scan_temporal_index_not_ready;
+                } else if (try query.algebraicCoverageAtCut(&txn, idx, live, seq)) |covered| {
+                    if (seq - covered <= @import("temporal_delta.zig").max_records) {
+                        projection = try query.TemporalProjection.capture(arena.allocator(), idx.index);
+                        if (covered < seq) projection.?.delta_after = covered;
+                    } else decline = .scan_stale_temporal_index;
+                } else decline = .scan_stale_temporal_index;
             }
             break :blk TextStatement{
                 .db = self,
@@ -148404,6 +148395,15 @@ const StatementTemporalCoverageTest = struct {
         return db.captureRankedStatementAtFence(a, req, &fence);
     }
 
+    fn captureWhileApplying(db: *DB) !DB.RankedStatement {
+        // Simulate a replay worker between atomic storage commits. No
+        // queries need exclusive access to it to select an immutable root.
+        const entry = db.core.index_manager.algebraicIndex(cfg.name).?;
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        return capture(db, request);
+    }
+
     fn expectMaterialized(pin: *DB.RankedStatement) !void {
         const encoded = try pin.temporalReduce(a, null);
         defer a.free(encoded);
@@ -148469,7 +148469,7 @@ test "statement repair corrects paused temporal deletes and replacements on the 
             .{ .key = "move", .value = T.late },
             .{ .key = "new", .value = T.late },
         }, .deletes = &.{"drop"}, .sync_level = .write });
-        break :blk try T.capture(&db, T.request);
+        break :blk try T.captureWhileApplying(&db);
     };
     defer before_replay.deinit();
     try std.testing.expect(before_replay.reader.needs_visibility);
@@ -148501,6 +148501,126 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     try T.expectMaterialized(&before_replay);
     try T.expectExact(&before_replay);
     try T.expectMaterialized(&after_replay);
+}
+
+test "statement repair declines untrusted temporal progress even at the current row count" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("temporal-untrusted-progress");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(T.cfg);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "move", .value = T.early },
+        .{ .key = "new", .value = T.late },
+        .{ .key = "sparse", .value = "{}" },
+    }, .sync_level = .full_index });
+    const trusted = try apply_state.loadProjectionCheckpoint(T.a, db.core.store, T.cfg.name);
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), trusted.applied_sequence);
+    try std.testing.expect(trusted.status == .clean and trusted.config_hash != 0);
+
+    // The live primary count and histogram total are unchanged. The old
+    // materialization still has a row in the 12:00 bucket.
+    try db.batch(.{ .writes = &.{.{ .key = "move", .value = T.late }}, .sync_level = .write });
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(target > trusted.applied_sequence);
+    try std.testing.expectEqual(trusted.applied_sequence, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+    for ([_]enum { rebuilding, wrong_config, future }{ .rebuilding, .wrong_config, .future }) |reason| {
+        var damaged = trusted;
+        damaged.applied_sequence = target;
+        switch (reason) {
+            .rebuilding => damaged.status = .rebuilding,
+            .wrong_config => damaged.config_hash ^= 1,
+            .future => damaged.applied_sequence += 1,
+        }
+        try apply_state.saveProjectionCheckpoint(db.core.store, T.cfg.name, damaged);
+        try std.testing.expect(!try @import("../query.zig").algebraicIndexFreshEnoughForName(T.a, T.cfg.name, &db));
+        var pin = try T.capture(&db, T.request);
+        defer pin.deinit();
+        try std.testing.expectEqual(target, pin.reader.revision);
+        const encoded = try pin.temporalReduce(T.a, null);
+        defer T.a.free(encoded);
+        const declined = try std.json.parseFromSlice(T.wire.TemporalDecline, T.a, encoded, .{});
+        defer declined.deinit();
+        try std.testing.expectEqual(T.wire.TemporalDecline.scan_stale_temporal_index, declined.value);
+        try T.expectExact(&pin);
+    }
+    // A valid older prefix plus its pinned delta remains usable.
+    try apply_state.saveProjectionCheckpoint(db.core.store, T.cfg.name, trusted);
+    var corrected = try T.capture(&db, T.request);
+    defer corrected.deinit();
+    try T.expectMaterialized(&corrected);
+}
+
+test "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut" {
+    const T = StatementTemporalCoverageTest;
+    const ref: index_manager_mod.ManagedIndexRef = .{ .name = T.cfg.name, .kind = .algebraic };
+    var tmp = try TestDirectory.init("statement-temporal-uncheckpointed");
+    defer tmp.cleanup();
+    var db = try DB.open(T.a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(T.cfg);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "drop", .value = T.early },
+        .{ .key = "move", .value = T.early },
+        .{ .key = "sparse", .value = "{}" },
+    }, .sync_level = .full_index });
+    const checkpoint = db.core.nextDerivedSequence();
+
+    // Drive the real effect callback without its separate progress callback.
+    // The inserted and moved rows are already in the cells and fact records.
+    try db.batch(.{ .writes = &.{
+        .{ .key = "move", .value = T.late },
+        .{ .key = "new", .value = T.late },
+    }, .sync_level = .write });
+    const first = db.core.nextDerivedSequence();
+    try applyDerivedBatchToIndex(&db, .{
+        .sequence = first,
+        .overwritten_doc_keys = &.{"move"},
+        .documents = &.{ .{ .key = "move" }, .{ .key = "new" } },
+    }, ref);
+    try db.batch(.{ .deletes = &.{"drop"}, .sync_level = .write });
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(checkpoint < first and first < target);
+    var between = try T.captureWhileApplying(&db);
+    defer between.deinit();
+    try std.testing.expectEqual(checkpoint, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+
+    // Apply the second window too, as if cancelled before persisting the
+    // cursor. The deletion's before-image is now gone, so the conservative
+    // correction must decline rather than subtracting the key twice.
+    try applyDerivedBatchToIndex(&db, .{ .sequence = target, .deleted_keys = &.{"drop"} }, ref);
+    var after = try T.capture(&db, T.request);
+    defer after.deinit();
+    try std.testing.expectEqual(checkpoint, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+    try std.testing.expectEqual(target, between.reader.revision);
+    try std.testing.expectEqual(target, after.reader.revision);
+
+    // Recovery may replay either window. Neither pin may reopen the store.
+    try db.runDerivedUntilTargets(target, &.{T.cfg.name});
+    try std.testing.expectEqual(target, try db.core.loadAppliedSequence(T.a, T.cfg.name));
+    try T.expectMaterialized(&between);
+    try T.expectExact(&between);
+    const reply = try after.temporalReduce(T.a, null);
+    defer T.a.free(reply);
+    const reason = try std.json.parseFromSlice(T.wire.TemporalDecline, T.a, reply, .{});
+    defer reason.deinit();
+    try std.testing.expectEqual(T.wire.TemporalDecline.scan_stale_temporal_index, reason.value);
+    try T.expectExact(&after);
+    var recovered = try T.captureWhileApplying(&db);
+    defer recovered.deinit();
+    try std.testing.expect(recovered.temporal.?.delta_after == null);
+    try T.expectMaterialized(&recovered);
 }
 
 test "statement repair pins a grouped hourly count before clipping and through pending changes" {

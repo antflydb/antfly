@@ -10018,6 +10018,10 @@ pub const IndexManager = struct {
     pub fn repairUnavailable(self: *IndexManager, name: []const u8) bool {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
+        return self.repairUnavailableAssumeCatalog(name);
+    }
+
+    pub fn repairUnavailableAssumeCatalog(self: *IndexManager, name: []const u8) bool {
         const slot = self.repair_unavailable_indexes.get(name) orelse return false;
         return slot.blocked();
     }

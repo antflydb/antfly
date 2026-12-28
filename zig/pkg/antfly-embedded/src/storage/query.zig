@@ -281,6 +281,27 @@ pub fn currentIdentityReadGenerationForDb(requested: ?u64, db: *db_mod.DB) !u64 
     return try db.currentIdentityReadGenerationForRequest(requested);
 }
 
+/// The checkpoint, physical cells and any correcting facts must share one
+/// storage root. Sample the live worker *before* pinning that root. A worker
+/// may finish a whole window ahead of its checkpoint, but its maximum effect
+/// sequence alone cannot certify a contiguous prefix (e.g. shadow backfill).
+pub fn algebraicCoverageAtCut(txn: anytype, entry: anytype, live: ?u64, target: u64) !?u64 {
+    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return null;
+    if ((live orelse 0) > target or !try entry.index.effectsWithinCut(txn, target)) return null;
+    const state = @import("db/derived/apply_state.zig");
+    const progress = state.loadProgressTxn(txn, entry.config.name) catch |err| switch (err) {
+        error.InvalidDerivedApplyState => return null,
+        else => return err,
+    };
+    const record = progress orelse return if (target == 0) 0 else null;
+    if (record.status != .clean or record.applied_sequence > target) return null;
+    if (record.config_hash != @import("db/types.zig").indexConfigHash(entry.config) and
+        (record.config_hash != 0 or target != 0)) return null;
+    // Partial windows are corrected from the durable checkpoint, with
+    // before-images and replay records borrowed from this same transaction.
+    return if (live == target) target else record.applied_sequence;
+}
+
 pub fn algebraicIndexFreshEnoughForName(
     alloc: std.mem.Allocator,
     index_name_opt: ?[]const u8,
@@ -288,13 +309,12 @@ pub fn algebraicIndexFreshEnoughForName(
 ) !bool {
     if (comptime storage_engine.enabled) return storage_engine.call("queryAlgebraicIndexFreshEnoughForName", .{ alloc, index_name_opt, db });
     const entry = db.core.index_manager.servingAlgebraicIndex(index_name_opt) orelse return false;
-    if (entry.index.hasErrors()) return false;
-    const target_sequence = db.core.nextDerivedSequence();
-    var applied_sequence = try db.core.loadAppliedSequence(alloc, entry.config.name);
-    if (db.executor.appliedSequence(entry.config.name)) |live_applied| {
-        applied_sequence = @max(applied_sequence, live_applied);
-    }
-    return applied_sequence >= target_sequence;
+    const live = db.executor.appliedSequence(entry.config.name);
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    const target = db.core.nextDerivedSequence();
+    if (try db.core.store.lastReplaySequenceFromTxn(&txn, 0) != target) return false;
+    return try algebraicCoverageAtCut(&txn, entry, live, target) == target;
 }
 
 pub fn collectTextStatsFromDbForRequest(
@@ -534,24 +554,20 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     var capturing = true;
     defer if (capturing) lease.release();
     _ = try db.currentIdentityReadGenerationForRequest(req.identity_read_generation);
-    const entry = switch (db_mod.aggregations.selectTemporalAlgebraicIndex(db.core.index_manager, req.index_name)) {
-        .ready => |ready| ready,
-        .decline => |reason| return std.json.Stringify.valueAlloc(alloc, reason, .{}),
-    };
-    const mutex = entry.apply_mutex;
-    if (!mutex.tryLock()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
-    defer if (capturing) mutex.unlock();
-    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady()) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_index_not_ready, .{});
-    if (!(try algebraicIndexFreshEnoughForName(a, entry.config.name, db))) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
     var schema = db.core.acquireSchemaView();
     defer if (schema) |*view| view.release();
     const time = @import("antfly_platform").time;
     if (schema) |view| if (!contract.temporalRangeVisibleThroughDeadline(req, constraints, view.tableSchema().ttl_field, view.visibilityTtlDurationNs(), time.realtimeNs(), time.monotonicNs())) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_ttl_visibility, .{});
-    // Pin primary rows and the exact physical namespace together. Only
-    // the small immutable planner metadata survives catalog replacement.
-    const projection = try TemporalProjection.capture(a, entry.index);
     var policy = try lease.retainPolicy();
     defer policy.release();
+    const catalog = &db.core.index_manager.catalog_mutex;
+    catalog.lockShared();
+    defer if (capturing) catalog.unlockShared();
+    const entry = switch (db_mod.aggregations.selectTemporalAlgebraicIndexAssumeCatalog(db.core.index_manager, req.index_name)) {
+        .ready => |ready| ready,
+        .decline => |reason| return std.json.Stringify.valueAlloc(alloc, reason, .{}),
+    };
+    const live = db.executor.appliedSequence(entry.config.name);
     const store = db.core.store;
     var txn = try store.beginReadTxn();
     defer txn.abort();
@@ -560,8 +576,13 @@ pub fn executeTemporalQuery(alloc: std.mem.Allocator, db: *db_mod.DB, body: []co
     const target = db.core.nextDerivedSequence();
     if (try store.lastReplaySequenceFromTxn(&txn, 0) != target)
         return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    if (entry.index.hasErrors() or !entry.index.plannerLifecycleReady())
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_index_not_ready, .{});
+    if (try algebraicCoverageAtCut(&txn, entry, live, target) != target)
+        return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
+    const projection = try TemporalProjection.capture(a, entry.index);
     capturing = false;
-    mutex.unlock();
+    catalog.unlockShared();
     lease.release();
 
     try execution.check();
