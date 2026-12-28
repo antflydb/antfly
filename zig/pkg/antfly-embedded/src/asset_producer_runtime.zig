@@ -11158,13 +11158,13 @@ test "index document checkpoint producer keeps reader timeout phases across sign
     , null));
 }
 fn documentRemoteStatus(status: i32) anyerror {
+    if (readers.document_failure.isRequestTimeoutStatus(status)) return error.ReadRequestTimeout;
     return switch (status) {
         401, 403 => error.InferenceEndpointAccessDenied,
         404 => error.ModelNotFound,
         405, 501 => error.DocumentStorageNotConfigured,
         400, 415, 422 => error.InvalidDocumentSource,
         413 => error.ResourceLimitExceeded,
-        408, 504, 524 => error.ReadRequestTimeout,
         429 => error.InferenceUpstreamRateLimited,
         else => error.InferenceTransportUnavailable,
     };

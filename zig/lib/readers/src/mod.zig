@@ -37,7 +37,8 @@ fn responseCapabilityStale(response: httpx.Response) bool {
 fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
     if (status == 429) return error.InferenceUpstreamRateLimited;
     if (status == 409 and capability_stale) return error.InferenceCapabilitiesStale;
-    return if (status == 408 or status == 409 or status == 425 or status >= 500)
+    if (document_failure.isRequestTimeoutStatus(status)) return error.ReadRequestTimeout;
+    return if (status == 409 or status == 425 or status >= 500)
         error.ReadTransientFailure
     else
         error.ReadRequestFailed;
@@ -1392,7 +1393,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             defer if (minted_auth) |value| alloc.free(value);
             try self.appendAuthHeaders(alloc, &headers, &minted_auth, control);
             if (self.gateway_id) |id| try headers.append(alloc, .{ "cf-aig-gateway-id", id });
-            var resp = try self.http.post(url, .{
+            var resp = self.http.post(url, .{
                 .json = body,
                 .headers = headers.items,
                 .max_response_size = req.max_response_bytes,
@@ -1401,7 +1402,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .max_retries = 0,
                 .follow_redirects = false,
                 .cookies_enabled = false,
-            });
+            }) catch |err| return readTransportError(err);
             defer resp.deinit();
             if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
@@ -1443,7 +1444,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             var minted_auth: ?[]u8 = null;
             defer if (minted_auth) |value| alloc.free(value);
             try self.appendAuthHeaders(alloc, &headers, &minted_auth, control);
-            var resp = try self.http.post(url, .{
+            var resp = self.http.post(url, .{
                 .json = body,
                 .headers = headers.items,
                 .max_response_size = req.max_response_bytes,
@@ -1452,7 +1453,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .max_retries = 0,
                 .follow_redirects = false,
                 .cookies_enabled = false,
-            });
+            }) catch |err| return readTransportError(err);
             defer resp.deinit();
             if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
             const response_body = resp.body orelse return error.EmptyResponse;
@@ -2437,7 +2438,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
         }
     };
     for ([_]Provider{ .cloudflare, .openai, .vertex }) |provider| {
-        for (0..5) |mode| {
+        for ([_]u16{ 200, 200, 200, 200, 429, 524, 504, 408 }, 0..) |status, mode| {
             const body: []const u8 = if (provider == .vertex) switch (mode) {
                 0 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Receipt \"},{\"text\":\"12.50\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2,\"totalTokenCount\":9}}",
                 1 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"MAX_TOKENS\"}]}",
@@ -2454,7 +2455,7 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 .method = .POST,
                 .path = path,
                 .assert_request = if (provider == .openai) ImageOnly.inspect else null,
-                .respond = .{ .status = if (mode == 4) 429 else 200, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
+                .respond = .{ .status = status, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
             }});
             defer server.deinit();
             var group = std.Io.Group.init;
@@ -2481,10 +2482,14 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 // Hitting max_tokens alone never establishes truncation.
                 try std.testing.expectEqual(@as(usize, 2), result.items[0].completion_tokens.?);
                 try std.testing.expectEqual(@as(i64, 9), result.usage.?.total_tokens);
-            } else if (mode == 4) {
+            } else if (status == 429) {
                 var delay: ?u64 = null;
                 try std.testing.expectError(error.InferenceUpstreamRateLimited, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
                 try std.testing.expectEqual(@as(?u64, 12_000), delay);
+            } else if (status != 200) {
+                var delay: ?u64 = null;
+                try std.testing.expectError(error.ReadRequestTimeout, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
+                try std.testing.expectEqual(@as(?u64, null), delay);
             } else {
                 const reader = try initReader(a, &client, cfg);
                 defer reader.deinit();
