@@ -155,6 +155,8 @@ def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_ar
     }
     with pytest.raises(ValueError, match="incomplete vector checkpoint"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense", "absent")
+    with pytest.raises(ValueError, match="missing dense data at canonical"):
+        encrypted_indexes.verify_dense_postings(*probe_args, "dense", "other")
     (stores["other"] / "CURRENT").unlink()
     with pytest.raises(ValueError, match="incomplete vector checkpoint"):
         encrypted_indexes.verify_dense_postings(*probe_args, "dense", "other")
@@ -223,6 +225,108 @@ def test_text_audit_covers_direct_and_repaired_generations(
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
     encrypted_indexes.verify_text_segments(*probe_args)
     assert sorted(segments) == seen
+
+
+@pytest.mark.parametrize("index", ["text", "dense"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_selected_payload",
+        "stale_pointer",
+        "missing_manifest",
+        "wrong_format",
+        "wrong_generation",
+        "retained_only",
+    ],
+)
+def test_serving_payload_is_selected_by_the_authenticated_generation(
+    tmp_path, monkeypatch, probe_args, index, fault
+):
+    canonical = tmp_path / "indexes" / index
+    canonical.mkdir(parents=True)
+    pointer = canonical / encrypted_indexes.ROOT_POINTER
+    shadow = tmp_path / ".repair-shadow-5" / "indexes" / index
+    shadow.mkdir(parents=True)
+    manifest = shadow / encrypted_indexes.GENERATION
+    if fault != "retained_only":
+        pointer.touch()
+    if fault != "missing_manifest":
+        manifest.touch()
+    digest = hashlib.sha256(
+        shadow.relative_to(tmp_path).as_posix().encode()
+    ).hexdigest()
+    dense = index == "dense"
+    if dense:
+        lane = shadow / "posting-segments"
+        lane.mkdir()
+        (lane / "CURRENT").touch()
+        (lane / "segment-1.afps").touch()
+        (lane / "AUTHORITY").write_bytes(bytes(32))
+    else:
+        lane = shadow / "segments"
+        lane.mkdir()
+        (lane / "1.seg").touch()
+    if fault != "retained_only":
+        shutil.copytree(lane, canonical / lane.name)
+    if fault == "missing_selected_payload":
+        shutil.rmtree(lane)
+
+    seen = set()
+
+    def verify(binary, primary, owner, ring, name, command, path, *args):
+        assert name == index
+        seen.add(path)
+        if path == pointer or path == manifest:
+            kind = "active_index_root" if path == pointer else "index_generation"
+            assert command == "index-artifact" and args == (kind, "0", name)
+            wrong = fault == (
+                "stale_pointer" if path == pointer else "wrong_generation"
+            )
+            return dict(
+                format="directory_index_artifact",
+                kind=kind,
+                artifact_id=0,
+                native_v2=not dense if fault == "wrong_format" else dense,
+                index_cipher="aes256-gcm",
+                target_sha256="f" * 64 if wrong else digest,
+            )
+        if command == "index-control":
+            return dict(
+                kind="hbc_posting",
+                control_cipher="aes256-gcm",
+                authority_sha256=hashlib.sha256(bytes(32)).hexdigest(),
+                segments=[dict(generation=1, admission_checksum=7)],
+                sealed_extents=[],
+                active_extent=dict(generation=2, committed_bytes=0),
+            )
+        return dict(
+            kind="hbc_posting_segment" if dense else "text_segment",
+            artifact_id=1,
+            index_cipher="aes256-gcm",
+            admission_checksum=7,
+        )
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    probe = (
+        encrypted_indexes.verify_dense_postings
+        if dense
+        else encrypted_indexes.verify_text_segments
+    )
+    if fault is not None:
+        with pytest.raises(ValueError):
+            probe(*probe_args, index)
+        return
+    probe(*probe_args, index)
+    member = "segment-1.afps" if dense else "1.seg"
+    assert {pointer, manifest, canonical / lane.name / member, lane / member} <= seen
+    if dense:
+        (lane / "AUTHORITY").write_bytes(b"x" * 32)
+        with pytest.raises(ValueError, match="posting authority differs"):
+            probe(*probe_args, index)
+        (lane / "AUTHORITY").unlink()
+        with pytest.raises(ValueError, match="missing posting authority"):
+            probe(*probe_args, index)
 
 
 def _inventory_keys(rows):

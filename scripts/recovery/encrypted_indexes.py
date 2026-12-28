@@ -221,7 +221,15 @@ def _empty_locator(store, pointer):
     )
 
 
-def _verify_active_store(verify, primary, pointer, name, subdir, verified):
+def _serving_index_root(verify, primary, name, scope, roots, *, native_v2=False):
+    """Select from verified payloads, never from retained generation age."""
+    canonical = primary / "indexes" / name
+    pointer = canonical / ROOT_POINTER
+    if path_absent(pointer):
+        if canonical not in roots:
+            raise ValueError(f"missing {scope} data at canonical index: {canonical}")
+        return canonical
+
     def receipt(path, kind):
         if not path.is_file() or not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError(f"missing active index control: {path}")
@@ -233,13 +241,12 @@ def _verify_active_store(verify, primary, pointer, name, subdir, verified):
             kind=kind,
             artifact_id=0,
             index_cipher="aes256-gcm",
-            native_v2=False,
+            native_v2=native_v2,
         )
         return report.get("target_sha256")
 
     target = receipt(pointer, "active_index_root")
-    for store in verified:
-        root = store.parent if subdir else store
+    for root in roots:
         if target and generation_target(primary, root, name) == target:
             if receipt(root / GENERATION, "index_generation") == target:
                 return root
@@ -262,7 +269,7 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     canonical = primary / "indexes" / name
     pointer = canonical / ROOT_POINTER
-    published = pointer.exists() or pointer.is_symlink()
+    published = not path_absent(pointer)
     stores = index_lsm_stores(primary, name, subdir)
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
@@ -345,13 +352,8 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
             verified.add(store)
     if not verified:
         raise ValueError(f"no authenticated {scope} index data: {primary}")
-    if published:
-        return _verify_active_store(verify, primary, pointer, name, subdir, verified)
-    # A retained generation remains a key dependency, but cannot prove the
-    # index is usable without an authenticated locator selecting it.
-    if canonical / subdir not in verified:
-        raise ValueError(f"missing {scope} data at canonical index: {canonical}")
-    return canonical
+    roots = {store.parent if subdir else store for store in verified}
+    return _serving_index_root(verify, primary, name, scope, roots)
 
 
 def _require_fields(report, path, **expected):
@@ -536,7 +538,7 @@ def verify_dense_postings(
     active = set()
     controls = {}
     descriptors = {}
-    postings = set()
+    postings = {}
     for path, identity in files.items():
         if identity["format"] != "directory_index_control":
             continue
@@ -559,13 +561,29 @@ def verify_dense_postings(
             else:
                 descriptors[member] = descriptor
         if index:
-            postings.add(index)
+            authority = path.with_name("AUTHORITY")
+            if path_absent(authority):
+                if "authority_sha256" in control:
+                    raise ValueError(f"missing posting authority: {path}")
+            elif control.get("authority_sha256") != digest_pinned(pin_file(authority)):
+                raise ValueError(f"posting authority differs from control: {path}")
+            postings.setdefault(index, set()).add(path.parent.parent)
     if (
-        not {name, *additional} <= postings
+        not {name, *additional} <= postings.keys()
         or not descriptors.keys() <= files.keys()
         or not committed.keys() <= files.keys()
     ):
         raise ValueError("incomplete vector checkpoint membership")
+
+    for index in sorted({name, *additional}):
+        verify = partial(_verify_index_file, binary, primary, owner, ring, index)
+        selected = _serving_index_root(
+            verify, primary, index, "dense", postings[index], native_v2=True
+        )
+        if selected != primary / "indexes" / index and path_absent(
+            selected / "posting-segments" / "AUTHORITY"
+        ):
+            raise ValueError(f"missing published posting authority: {selected}")
 
     for path, identity in files.items():
         if identity["format"] == "directory_source_control":
@@ -991,20 +1009,10 @@ def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"
     segments = text_segments(primary, name)
     if not segments:
         raise ValueError(f"missing text segments: {primary}")
+    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     for path in segments:
         segment_id = int(path.stem)
-        report = _verify_index_file(
-            binary,
-            primary,
-            owner,
-            ring,
-            name,
-            "index-artifact",
-            path,
-            "text_segment",
-            str(segment_id),
-            name,
-        )
+        report = verify("index-artifact", path, "text_segment", str(segment_id), name)
         _require_fields(
             report,
             path,
@@ -1012,3 +1020,6 @@ def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"
             artifact_id=segment_id,
             index_cipher="aes256-gcm",
         )
+    _serving_index_root(
+        verify, primary, name, "text", {path.parent.parent for path in segments}
+    )
