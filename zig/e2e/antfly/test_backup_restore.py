@@ -10003,6 +10003,11 @@ def _membership_observation(snapshots, group, voters):
         "voter_count",
         "joint_consensus",
         "transition_pending",
+        "replay_required",
+        "replay_caught_up",
+        "doc_count",
+        "empty",
+        "updated_at_millis",
         "relocation_generation",
         "local_leader",
         "raft_term",
@@ -10030,6 +10035,86 @@ def _membership_observation(snapshots, group, voters):
                     )
         observations.append(reports)
     return observations
+
+
+def _relocation_observation(snapshot, group, incoming):
+    """Report admission gates even if the learner's group report is absent."""
+    if not snapshot:
+        return "unavailable"
+
+    def counters(row, *names):
+        return {k: row[k] for k in names if type(row.get(k)) in (int, bool)}
+
+    placements = []
+    for intent in snapshot.get("placement_intents", []):
+        record = intent["record"]
+        if record.get("group_id") != group or record.get("local_node_id") != incoming:
+            continue
+        target = counters(
+            intent,
+            "store_id",
+            "relocation_generation",
+            "relocation_source_store_id",
+            "relocation_doc_count_watermark",
+            "relocation_target_sequence",
+        )
+        state = intent.get("serving_state")
+        if state in (
+            "planned",
+            "bootstrapping",
+            "replaying",
+            "cutover_ready",
+            "serving",
+        ):
+            target["state"] = state
+        placements.append(target)
+    stores = []
+    for store in snapshot.get("stores", []):
+        if store.get("store_id") != incoming:
+            continue
+        runtime = []
+        for row in store.get("runtime_statuses", []):
+            if row.get("group_id") != group:
+                continue
+            facts = counters(
+                row, "doc_count", "status_generation", "target_observation_complete"
+            )
+            facts["live_writer"] = row.get("source") == "live_writer_publish"
+            facts["fresh"] = row.get("freshness") == "fresh"
+            runtime.append(facts)
+        facts = counters(store, "live", "status_generation")
+        facts["healthy"] = store.get("health_class") == "healthy"
+        stores.append(dict(facts, runtime=runtime))
+    return dict(placements=placements, stores=stores)
+
+
+def test_relocation_observation_excludes_other_groups_and_private_fields():
+    intent = dict(
+        record=dict(group_id=17, local_node_id=5),
+        serving_state="replaying",
+        relocation_target_sequence=23,
+        relocation_doc_count_watermark=2,
+        payload="private",
+    )
+    cached = dict(group_id=17, source="cached_snapshot", freshness="fresh", doc_count=0)
+    store = dict(
+        store_id=5,
+        live=True,
+        health_class="healthy",
+        runtime_statuses=[dict(cached, group_id=18), dict(cached, payload="private")],
+    )
+    snapshot = dict(placement_intents=[intent], stores=[store])
+    assert _relocation_observation(None, 17, 5) == "unavailable"
+    result = _relocation_observation(snapshot, 17, 5)
+    assert result["placements"] == [
+        dict(
+            state="replaying",
+            relocation_target_sequence=23,
+            relocation_doc_count_watermark=2,
+        )
+    ]
+    runtime = [dict(doc_count=0, live_writer=False, fresh=True)]
+    assert result["stores"] == [dict(live=True, healthy=True, runtime=runtime)]
 
 
 def test_membership_observation_keeps_endpoint_and_voter_gaps_separate():
@@ -10701,9 +10786,11 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         status = requests.get(url, headers=internal_service_headers(), timeout=5)
         snapshots = cluster.last_metadata_snapshots
         observed = [roster(s) if s else None for s in snapshots]
-        reports = _membership_observation(snapshots, group, successors)
+        reports = _membership_observation(snapshots, group, original | successors)
+        target = [_relocation_observation(s, group, incoming) for s in snapshots]
         pytest.fail(
-            f"expected {successors}, observed {observed}, reports={reports}, shutdown={status.text[:600]}\n"
+            f"expected {successors}, observed {observed}, reports={reports}, "
+            f"incoming={incoming}, target={target}, shutdown={status.text[:600]}\n"
             f"{cluster.debug_logs()}"
         )
     activation = None
