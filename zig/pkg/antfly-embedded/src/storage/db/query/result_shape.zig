@@ -2110,6 +2110,9 @@ pub fn resolveChunkParentId(
     }
 
     if (try artifact_ids.memberDocumentIdAlloc(alloc, hit.id)) |id| return id;
+    // Native text members carry a typed reference or a physical member key.
+    // User fields on a primary document cannot change its identity.
+    if (hit.native_text_doc_id != null) return alloc.dupe(u8, hit.id);
 
     const stored = if (hit.stored_data) |stored_data|
         stored_data
@@ -2123,6 +2126,22 @@ pub fn resolveChunkParentId(
     const parent = parsed.value.object.get("_parent_doc_key") orelse parsed.value.object.get("parent_doc_key") orelse return try alloc.dupe(u8, hit.id);
     if (parent != .string) return error.InvalidChunkArtifact;
     return try alloc.dupe(u8, parent.string);
+}
+
+test "source grouping resolves native text primaries without loading or parsing their values" {
+    const loader = struct {
+        fn load(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!?[]u8 {
+            return error.UnexpectedDocumentRead;
+        }
+    };
+    const a = std.testing.allocator;
+    var hit: types.SearchHit = .{ .id = @constCast("primary"), .native_text_doc_id = 0 };
+    for ([_]?[]u8{ null, @constCast("{\"parent_doc_key\":\"other\"}"), @constCast("{\"_parent_doc_key\":12}") }) |payload| {
+        hit.stored_data = payload;
+        const parent = try resolveChunkParentId(a, hit, .{ .ctx = null, .load_stored = loader.load });
+        defer a.free(parent);
+        try std.testing.expectEqualStrings("primary", parent);
+    }
 }
 
 test "source grouping trusts a whole document embedding in a mixed page index" {
