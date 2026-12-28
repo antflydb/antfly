@@ -2144,27 +2144,44 @@ test "statement repair native graph publication cannot acknowledge a paused work
     defer handle.close();
     const db = &handle.db;
     try db.addIndex(.{ .name = "gr_idx", .kind = .graph, .config_json = "{}" });
-    try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{}" }}, .sync_level = .full_index });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "seed", .value = "{}" },
+        .{ .key = "older", .value = "{}" },
+        .{ .key = "newer", .value = "{}" },
+        .{ .key = "one", .value = "{}" },
+        .{ .key = "two", .value = "{}" },
+    }, .sync_level = .full_index });
     try db.runUntilIdle();
+    try db.runDerivedUntilTargets(db.core.nextDerivedSequence(), &.{"gr_idx"});
     const entry = db.core.graphIndex("gr_idx") orelse return error.CrashConsistencyMissingGraphIndex;
     try std.testing.expect(entry.index.forwardCatalogScope() != null and entry.index.reverseCatalogScope() != null);
     try std.testing.expect(db.executor.hasWorkers());
     {
         try std.testing.expect(try db.executor.pauseWorker("gr_idx"));
         defer db.executor.resumeWorker("gr_idx");
-        const prior = try db.core.loadAppliedSequence(a, "gr_idx");
-        try db.batch(.{ .writes = &.{
-            .{ .key = "older", .value = "{\"_edges\":{\"gr_idx\":{\"links\":[{\"target\":\"one\"}]}}}" },
-            .{ .key = "one", .value = "{}" },
+        // An _edges document also clears the source's previous edges and
+        // therefore always bypasses inline publication. Use the same direct
+        // single-edge shape for both the caught-up control and the later gap.
+        const seed = db.core.nextDerivedSequence();
+        try std.testing.expectEqual(@as(?u64, seed), db.executor.appliedSequence("gr_idx"));
+        try db.batchInternal(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "seed", .target = "one", .edge_type = "links" },
+        }, .sync_level = .full_index }, null, .{ .wait_for_sync_level = false });
+        const prior = db.core.nextDerivedSequence();
+        try std.testing.expect(prior > seed);
+        // With the worker paused only inline publication could advance both.
+        try std.testing.expectEqual(prior, try db.core.loadAppliedSequence(a, "gr_idx"));
+        try std.testing.expectEqual(@as(?u64, prior), db.executor.appliedSequence("gr_idx"));
+        try db.batch(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "older", .target = "one", .edge_type = "links" },
         }, .sync_level = .write });
         const gap = db.core.nextDerivedSequence();
         try std.testing.expect(gap > prior);
         try std.testing.expectEqual(gap, try db.managedIndexReplayTargetSequence(a, "gr_idx", .graph, prior));
         // Separate post-commit visibility from the primary commit so the test
         // can inspect the checkpoint before resuming the paused consumer.
-        try db.batchInternal(.{ .writes = &.{
-            .{ .key = "newer", .value = "{\"_edges\":{\"gr_idx\":{\"links\":[{\"target\":\"two\"}]}}}" },
-            .{ .key = "two", .value = "{}" },
+        try db.batchInternal(.{ .graph_writes = &.{
+            .{ .index_name = "gr_idx", .source = "newer", .target = "two", .edge_type = "links" },
         }, .sync_level = .full_index }, null, .{ .wait_for_sync_level = false });
         const next = db.core.nextDerivedSequence();
         try std.testing.expect(next > gap);
