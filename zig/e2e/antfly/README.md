@@ -202,6 +202,12 @@ fenced promotion. A separate force-promotion case verifies that the applied
 prefix survives while a locally committed write awaiting remote
 acknowledgement stays absent.
 
+The catalog agent job cases also restart a majority without the admitting
+worker. Set `shared_bootstrap_admin=True` when a scenario requires the same
+admin account across nodes. The fixture provisions one fresh account
+identifier for that cluster. With separate bootstrap accounts, even the
+same username and password cannot read, cancel or advance the original job.
+
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
 must land on the default branch before they affect PR runs; changes to the test

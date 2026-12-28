@@ -2693,6 +2693,10 @@ class ThreeByThreeBackupCluster:
         self.process_env = dict(os.environ)
         if shared_bootstrap_admin:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = secrets.token_hex(16)
+        else:
+            # A caller's own cluster settings must not silently turn distinct
+            # bootstrap accounts into one shared principal in the fixture.
+            self.process_env.pop("ANTFLY_BOOTSTRAP_ADMIN_INSTANCE", None)
         self.repair_failed_stores = repair_failed_stores
         self.voter_primary_keyrings: dict[int, Path] = {}
         self.voter_consensus_keyrings: dict[int, dict[str, str]] = {}

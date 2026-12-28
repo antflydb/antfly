@@ -343,9 +343,19 @@ def test_extension_lifecycle_survives_cold_catalog_quorum(
     cluster.assert_processes_alive()
 
 
-@backups._replication_backends(auth_enabled=True)
+@backups._replication_backends(auth_enabled=True, shared_bootstrap_admin=True)
 def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cluster):
-    cluster = three_by_three_backup_cluster
+    _agent_job_handoff(three_by_three_backup_cluster, same_principal=True)
+
+
+@backups._replication_backends(auth_enabled=True, shared_bootstrap_admin=False)
+def test_catalog_agent_job_rejects_distinct_admin_after_handoff(
+    three_by_three_backup_cluster,
+):
+    _agent_job_handoff(three_by_three_backup_cluster, same_principal=False)
+
+
+def _agent_job_handoff(cluster, *, same_principal):
     jobs = "/db/v1/agents/research/jobs"
     missing = f"{jobs}/rsj_0123456789abcdef0123456789abcdef"
 
@@ -397,12 +407,22 @@ def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cl
         original = accepted.json()
         location = accepted.headers["Location"]
         assert location == f"{jobs}/{original['job_id']}"
+        assert ready_owner(location, 200) == first
 
         survivors = tuple(voter for voter in range(3) if voter != first)
         cluster.restart_cold_majority(metadata=True, voters=survivors)
-        second = ready_owner(location, 200)
+        second = ready_owner(location, 200 if same_principal else 404)
         assert second in survivors
         origin = cluster.metadata_admin_urls[second]
+        if not same_principal:
+            # The new worker has the job, but an independently created admin
+            # with the same name and password cannot read or mutate it.
+            for action, payload in (("cancel", None), ("advance", {"max_phases": 1})):
+                denied = session.post(
+                    f"{origin}{location}/{action}", json=payload, timeout=15
+                )
+                assert denied.status_code == 404, denied.text
+            return
         recovered = session.get(origin + location, timeout=10)
         assert recovered.status_code == 200, recovered.text
         recovered_row = recovered.json()
