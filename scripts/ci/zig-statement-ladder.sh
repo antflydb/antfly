@@ -360,6 +360,7 @@ for required in \
     "retained read owner cancellation and expiry during capture or fork release unfinished resources" \
     "statement recovery starts only on a marked eligible CREATE" \
     "statement recovery follows the durable queue without catalog discovery" \
+    "metadata read batches close before submission and retain the first applied proof for every survivor" \
     "metadata http service linearizable reads leave elections to the cadence driver" \
     "statement recovery rehydrates repeated split attempts without an empty projection round" \
     "metadata split admission rejects a duplicate after rollback is latched" \

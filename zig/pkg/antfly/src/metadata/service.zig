@@ -6283,6 +6283,20 @@ const LinearizableMetadataReadTracker = struct {
         return @intCast(@max(0, std.Io.Clock.now(.awake, self.io).nanoseconds));
     }
 
+    fn poll(self: *@This(), token: AppliedReadTracker.Token, request: api_operation.RequestContext) !AppliedReadTracker.Pending {
+        // Cancellation may inspect leadership. Never invoke this callback
+        // while holding the Raft runtime or tracker mutex.
+        try request.ensureActive();
+        return self.barriers.pending(token, self.nowNs());
+    }
+
+    fn claimLocked(self: *@This(), token: AppliedReadTracker.Token, deadline_ns: u64, request: api_operation.RequestContext) !bool {
+        try request.ensureDeadlineActive();
+        const now = self.nowNs();
+        if (now >= deadline_ns) return false;
+        return self.barriers.claimPending(token, now, linearizable_metadata_read_retry_ns, linearizable_metadata_read_max_retry_ns);
+    }
+
     fn deadline(self: *@This(), request: api_operation.RequestContext) !u64 {
         // Yield on the same clock as the Raft transport. A blocking native
         // sleep can prevent a cooperative owner from delivering the proof.
@@ -8101,38 +8115,26 @@ pub const MetadataService = struct {
         const deadline_ns = try tracker.deadline(request);
         var request_ctx_buf: [96]u8 = undefined;
         const barriers = &tracker.barriers;
-        const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
+        const registration = try barriers.registerPending(self.metadata_group_id, &request_ctx_buf);
         defer barriers.cancel(registration.token);
-        const request_ctx = registration.request_ctx;
-
-        var retry_ns: u64 = linearizable_metadata_read_retry_ns;
-        var next_request_ns: u64 = 0;
         while (tracker.nowNs() < deadline_ns) {
-            try request.ensureActive();
-            if (try barriers.takeActiveCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
-            const now_ns = tracker.nowNs();
-            if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
-                self.lockRuntime();
-                {
-                    defer self.unlockRuntime();
-                    self.raft.requestReadIndex(self.metadata_group_id, request_ctx) catch |err| switch (err) {
+            const progress = try tracker.poll(registration.token, request);
+            if (progress.index != null) return requireCatalogReadAssignment(self, request);
+            try lockProposalRuntime(self, request);
+            {
+                defer self.unlockRuntime();
+                if (progress.due and try tracker.claimLocked(registration.token, deadline_ns, request)) {
+                    self.raft.requestReadIndex(self.metadata_group_id, registration.request_ctx) catch |err| switch (err) {
                         error.NotLeader => {},
                         else => return err,
                     };
                 }
-                next_request_ns = now_ns + retry_ns;
-                retry_ns = @min(retry_ns * 2, linearizable_metadata_read_max_retry_ns);
-            }
-            self.lockRuntime();
-            {
-                defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (try barriers.takeActiveCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
-            try request.ensureActive();
+            if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request);
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        try request.ensureActive();
+        if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request);
         return error.MetadataLinearizableReadTimeout;
     }
 
@@ -15507,6 +15509,10 @@ pub const MetadataHttpService = struct {
         return try self.raft.syncPendingRaftProgressOnly();
     }
 
+    pub fn readAdmissionCounts(self: *MetadataHttpService) AppliedReadTracker.ReadCounts {
+        return self.linearizable_read_tracker.barriers.readCounts();
+    }
+
     pub fn metrics(self: *MetadataHttpService) raft_service.ManagedServiceMetrics {
         // Runtime counters and transition counters have independent writers.
         // Copy each domain under its short publication lock so a slow
@@ -15724,45 +15730,32 @@ pub const MetadataHttpService = struct {
         const deadline_ns = try tracker.deadline(request);
         var request_ctx_buf: [96]u8 = undefined;
         const barriers = &tracker.barriers;
-        const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
+        const registration = try barriers.registerPending(self.metadata_group_id, &request_ctx_buf);
         defer barriers.cancel(registration.token);
-        const request_ctx = registration.request_ctx;
-
-        var retry_ns: u64 = linearizable_metadata_read_retry_ns;
-        var next_request_ns: u64 = 0;
         var request_attempts: usize = 0;
         var not_leader_count: usize = 0;
         var raft_rounds: usize = 0;
         var slowest_round: raft_engine.runtime.multi_raft.HostRound = .{};
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (tracker.nowNs() < deadline_ns) {
-            try request.ensureActive();
-            if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
+            const progress = try tracker.poll(registration.token, request);
+            if (progress.index) |index| {
                 try requireCatalogReadAssignment(self, request);
                 return index;
             }
-            const now_ns = tracker.nowNs();
-            if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
+            if (progress.due) {
                 try self.lockRuntimeForRequest(request);
-                {
-                    defer self.unlockRuntime();
+                defer self.unlockRuntime();
+                if (try tracker.claimLocked(registration.token, deadline_ns, request)) {
                     request_attempts += 1;
-                    self.raft.requestReadIndex(self.metadata_group_id, request_ctx) catch |err| switch (err) {
-                        // A follower may not know the leader yet during elections,
-                        // restarts, or after endpoint-level load balancing. Keep
-                        // driving raft below and retry the same read context until
-                        // the barrier completes or the caller's timeout expires.
-                        error.NotLeader => {
-                            not_leader_count += 1;
-                        },
+                    self.raft.requestReadIndex(self.metadata_group_id, registration.request_ctx) catch |err| switch (err) {
+                        // A surviving caller can retransmit this same closed
+                        // registration after election or leader discovery.
+                        error.NotLeader => not_leader_count += 1,
                         else => return err,
                     };
-                    // Keep the last submission in timeout diagnostics even
-                    // when all later polls only notify the managed owner.
                     latest_raft_diagnostics_snapshot = self.raftDiagnosticsSnapshotLocked();
                 }
-                next_request_ns = now_ns + retry_ns;
-                retry_ns = @min(retry_ns * 2, linearizable_metadata_read_max_retry_ns);
             }
             if (try self.progressReadBarrier(request, passive)) |raft_diagnostics_snapshot| {
                 latest_raft_diagnostics_snapshot = raft_diagnostics_snapshot;
@@ -15772,18 +15765,16 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
+            if ((try tracker.poll(registration.token, request)).index) |index| {
                 try requireCatalogReadAssignment(self, request);
                 return index;
             }
-            try request.ensureActive();
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
+        if ((try tracker.poll(registration.token, request)).index) |index| {
             try requireCatalogReadAssignment(self, request);
             return index;
         }
-        try request.ensureActive();
         self.logLinearizableReadTimeout(registration.token.request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
     }
@@ -27710,6 +27701,60 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectError(error.ServiceClosing, svc.ensureLifecycleListenerRegistered());
 }
 
+test "metadata read batches close before submission and retain the first applied proof for every survivor" {
+    var tracker = AppliedReadTracker.init(std.testing.allocator, 7744);
+    defer tracker.deinit();
+    var contexts: [5][96]u8 = undefined;
+    const first = try tracker.registerPending(42, &contexts[0]);
+    const survivor = try tracker.registerPending(42, &contexts[1]);
+    try std.testing.expectEqualDeep(first.token, survivor.token);
+    try std.testing.expectEqualStrings(first.request_ctx, survivor.request_ctx);
+    try std.testing.expect(first.request_ctx.ptr != survivor.request_ctx.ptr);
+    tracker.cancel(first.token);
+    @memset(&contexts[0], 0);
+    try std.testing.expect((try tracker.pending(survivor.token, 100)).due);
+    try std.testing.expect(try tracker.claimPending(survivor.token, 100, 50, 400));
+
+    // A new registration during an outstanding proof must not join it.
+    const next = try tracker.registerPending(42, &contexts[2]);
+    try std.testing.expect(next.token.request_id != survivor.token.request_id);
+    const peer = try tracker.registerPending(42, &contexts[3]);
+    try std.testing.expectEqualDeep(next.token, peer.token);
+    try std.testing.expect(try tracker.claimPending(peer.token, 101, 50, 400));
+    try std.testing.expect(!try tracker.claimPending(next.token, 101, 50, 400));
+    try std.testing.expect(!try tracker.claimPending(survivor.token, 149, 50, 400));
+    try std.testing.expect(try tracker.claimPending(survivor.token, 150, 50, 400));
+    try std.testing.expect(!try tracker.claimPending(survivor.token, 249, 50, 400));
+    tracker.observeReadStates(42, &.{.{ .index = 9, .request_ctx = @constCast(survivor.request_ctx) }});
+    try std.testing.expect(!try tracker.claimPending(survivor.token, 250, 50, 400));
+    try std.testing.expect((try tracker.pending(survivor.token, 250)).index == null);
+    try tracker.noteApplied(42, 9);
+    try std.testing.expectEqual(@as(?u64, 9), (try tracker.pending(survivor.token, 250)).index);
+    try std.testing.expect((try tracker.pending(next.token, 250)).index == null);
+    tracker.cancel(survivor.token);
+    tracker.observeReadStates(42, &.{.{ .index = 11, .request_ctx = @constCast(next.request_ctx) }});
+    tracker.observeReadStates(42, &.{.{ .index = 12, .request_ctx = @constCast(peer.request_ctx) }});
+    try tracker.noteApplied(42, 11);
+    try std.testing.expectEqual(@as(?u64, 11), (try tracker.pending(next.token, 260)).index);
+    tracker.cancel(next.token);
+    try std.testing.expectEqual(@as(?u64, 11), (try tracker.pending(peer.token, 260)).index);
+    tracker.cancel(peer.token);
+    try std.testing.expectEqual(0, tracker.pendingCount());
+    try std.testing.expectEqualDeep(AppliedReadTracker.ReadCounts{ .registrations = 4, .joins = 2, .submissions = 3, .retries = 1 }, tracker.readCounts());
+
+    const stopped = try tracker.registerPending(42, &contexts[0]);
+    const other = try tracker.registerPending(42, &contexts[1]);
+    tracker.setAccepting(false);
+    tracker.setAccepting(true);
+    const replacement = try tracker.registerPending(42, &contexts[4]);
+    tracker.cancel(stopped.token);
+    try std.testing.expectError(error.Canceled, tracker.pending(other.token, 300));
+    try std.testing.expect(try tracker.claimPending(replacement.token, 300, 50, 400));
+    tracker.retireGroup(42);
+    try std.testing.expectError(error.Canceled, tracker.pending(replacement.token, 300));
+    try std.testing.expectEqual(0, tracker.pendingCount());
+}
+
 test "metadata http service linearizable reads leave elections to the cadence driver" {
     const Factory = struct {
         alloc: std.mem.Allocator,
@@ -27842,6 +27887,61 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     _ = try svc.ensureMetadataIncarnation();
     try svc.runRaftProgressOnly();
     try std.testing.expect(try svc.metadataIncarnation() != null);
+
+    // Enter the second read at the first registered waiter's cancellable
+    // checkpoint. The second caller drives the single-voter quorum while
+    // the original waiter is paused. A third read starts after that proof
+    // but before the original waiter has observed it.
+    const JoinProbe = struct {
+        service: *MetadataHttpService,
+        cancel_after: bool,
+        joined: bool = false,
+        first_delivery: usize = 0,
+        next_delivery: usize = 0,
+
+        fn checkpoint(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.joined) return;
+            if (self.service.linearizable_read_tracker.barriers.pendingCount() == 0) return;
+            try self.service.ensureLinearizableRead();
+            self.first_delivery = self.service.metrics().read_index_requests;
+            try self.service.ensureLinearizableRead();
+            self.next_delivery = self.service.metrics().read_index_requests;
+            self.joined = true;
+            if (self.cancel_after) return error.Canceled;
+        }
+    };
+    const admitted = (try captureCatalogAssignment(&svc)).?;
+    var superseded = admitted;
+    superseded.generation +|= 1;
+    const Outcome = enum { valid, reassigned, canceled };
+    for ([_]Outcome{ .valid, .reassigned, .canceled }) |outcome| {
+        try std.testing.expectEqual(0, svc.linearizable_read_tracker.barriers.pendingCount());
+        const before = svc.metrics().read_index_requests;
+        const counters = svc.readAdmissionCounts();
+        var probe = JoinProbe{ .service = &svc, .cancel_after = outcome == .canceled };
+        const result = svc.ensureLinearizableReadWithContext(.{
+            .metadata_work = if (outcome == .reassigned) superseded else admitted,
+            .cancellation = .{ .ptr = &probe, .check_fn = JoinProbe.checkpoint },
+        });
+        switch (outcome) {
+            .valid => try result,
+            .reassigned => try std.testing.expectError(error.NotLeader, result),
+            .canceled => try std.testing.expectError(error.Canceled, result),
+        }
+        try std.testing.expect(probe.joined);
+        try std.testing.expectEqual(before + 1, probe.first_delivery);
+        try std.testing.expectEqual(before + 2, probe.next_delivery);
+        try std.testing.expectEqual(before + 2, svc.metrics().read_index_requests);
+        const after = svc.readAdmissionCounts();
+        try std.testing.expectEqual(counters.registrations + 3, after.registrations);
+        try std.testing.expectEqual(counters.joins + 1, after.joins);
+        try std.testing.expectEqual(counters.submissions + 2, after.submissions);
+        try std.testing.expectEqual(counters.retries, after.retries);
+        try std.testing.expectEqual(0, svc.linearizable_read_tracker.barriers.pendingCount());
+        try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
+    }
+
     try svc.removeTable(99);
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
     try advanceCdcLeaseRaft(&svc);

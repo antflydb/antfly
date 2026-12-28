@@ -420,6 +420,11 @@ pub const HealthSource = struct {
         try append(writer, "antfly_service_applied_updates_total", "counter", "Total applied metadata updates", @intCast(svc_metrics.applied_updates));
         try append(writer, "antfly_service_sync_rounds_total", "counter", "Total metadata sync rounds", @intCast(svc_metrics.sync_rounds));
         try append(writer, "antfly_service_read_index_requests_total", "counter", "Total Raft ReadIndex requests", @intCast(svc_metrics.read_index_requests));
+        const reads = svc.readAdmissionCounts();
+        try append(writer, "antfly_metadata_read_registrations_total", "counter", "Logical metadata read registrations", reads.registrations);
+        try append(writer, "antfly_metadata_read_joins_total", "counter", "Reads joined before quorum submission", reads.joins);
+        try append(writer, "antfly_metadata_read_submissions_total", "counter", "Metadata quorum submission attempts including retries", reads.submissions);
+        try append(writer, "antfly_metadata_read_retries_total", "counter", "Retransmissions of closed metadata read batches", reads.retries);
         try append(writer, "antfly_service_split_transitions_queued", "gauge", "Queued split transitions", @intCast(svc_metrics.queued_split_transitions));
         try append(writer, "antfly_service_split_transitions_completed_total", "counter", "Completed split transitions", @intCast(svc_metrics.completed_split_transitions));
         try append(writer, "antfly_service_merge_transitions_queued", "gauge", "Queued merge transitions", @intCast(svc_metrics.queued_merge_transitions));

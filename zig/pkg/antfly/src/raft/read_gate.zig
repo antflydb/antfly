@@ -38,6 +38,10 @@ pub const AppliedReadTracker = struct {
     const Waiter = struct {
         target_index: ?u64 = null,
         complete: bool = false,
+        // A zero reference count is an ordinary, single-consumer gate.
+        shared_refs: usize = 0,
+        next_attempt_ns: u64 = 0,
+        retry_ns: u64 = 0,
     };
 
     const Applied = struct {
@@ -55,6 +59,14 @@ pub const AppliedReadTracker = struct {
         }
     };
 
+    pub const ReadCounts = struct {
+        registrations: u64 = 0,
+        joins: u64 = 0,
+        submissions: u64 = 0,
+        retries: u64 = 0,
+    };
+
+    counts: ReadCounts = .{},
     allocator: std.mem.Allocator,
     incarnation: u128,
     mutex: std.atomic.Mutex = .unlocked,
@@ -76,47 +88,97 @@ pub const AppliedReadTracker = struct {
         self.* = undefined;
     }
 
-    pub fn register(
-        self: *AppliedReadTracker,
-        group_id: u64,
-        context_buffer: []u8,
-    ) !Registration {
-        lock(&self.mutex);
-        if (!self.accepting) {
-            self.mutex.unlock();
-            return error.Canceled;
-        }
-        if (self.next_request_id == 0) {
-            self.mutex.unlock();
-            return error.AppliedReadIdentityExhausted;
-        }
-        const request_id = self.next_request_id;
-        self.next_request_id +%= 1;
-        const token = Token{ .group_id = group_id, .request_id = request_id };
-        const result = self.waiters.getOrPut(self.allocator, token) catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        if (result.found_existing) {
-            self.mutex.unlock();
-            return error.DuplicateAppliedReadToken;
-        }
-        result.value_ptr.* = .{};
-        self.mutex.unlock();
-        errdefer self.cancel(token);
+    pub fn register(self: *AppliedReadTracker, group_id: u64, buffer: []u8) !Registration {
+        return self.registerRead(group_id, buffer, false);
+    }
 
-        const request_ctx = std.fmt.bufPrint(
-            context_buffer,
-            context_prefix ++ "{x:0>32}:{x}",
-            .{ self.incarnation, request_id },
-        ) catch return error.ReadIndexContextTooLong;
-        return .{ .token = token, .request_ctx = request_ctx };
+    /// Metadata has a single group per tracker. A caller may join the newest
+    /// registration only until the first submission has been claimed. No
+    /// completed or in-flight quorum proof can admit a later caller.
+    pub fn registerPending(self: *AppliedReadTracker, group_id: u64, buffer: []u8) !Registration {
+        return self.registerRead(group_id, buffer, true);
+    }
+
+    fn registerRead(self: *AppliedReadTracker, group_id: u64, buffer: []u8, comptime shared: bool) !Registration {
+        const token = try self.reserve(group_id, shared);
+        errdefer self.cancel(token);
+        // Each submitter owns its own bytes. Canceling the first caller
+        // cannot invalidate the context of a surviving caller.
+        const ctx = std.fmt.bufPrint(buffer, context_prefix ++ "{x:0>32}:{x}", .{ self.incarnation, token.request_id }) catch
+            return error.ReadIndexContextTooLong;
+        return .{ .token = token, .request_ctx = ctx };
+    }
+
+    fn reserve(self: *AppliedReadTracker, group_id: u64, comptime shared: bool) !Token {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        if (!self.accepting) return error.Canceled;
+        if (shared) {
+            const prior: Token = .{ .group_id = group_id, .request_id = self.next_request_id -% 1 };
+            if (self.waiters.getPtr(prior)) |waiter| {
+                if (waiter.shared_refs != 0 and waiter.retry_ns == 0 and waiter.target_index == null) {
+                    waiter.shared_refs = try std.math.add(usize, waiter.shared_refs, 1);
+                    self.counts.registrations +|= 1;
+                    self.counts.joins +|= 1;
+                    return prior;
+                }
+            }
+        }
+        if (self.next_request_id == 0) return error.AppliedReadIdentityExhausted;
+        const token: Token = .{ .group_id = group_id, .request_id = self.next_request_id };
+        self.next_request_id +%= 1;
+        const result = try self.waiters.getOrPut(self.allocator, token);
+        if (result.found_existing) return error.DuplicateAppliedReadToken;
+        result.value_ptr.* = .{ .shared_refs = @intFromBool(shared) };
+        if (shared) self.counts.registrations +|= 1;
+        return token;
     }
 
     pub fn cancel(self: *AppliedReadTracker, token: Token) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
+        const waiter = self.waiters.getPtr(token) orelse return;
+        if (waiter.shared_refs > 1) {
+            waiter.shared_refs -= 1;
+            return;
+        }
         _ = self.waiters.remove(token);
+    }
+
+    pub fn readCounts(self: *AppliedReadTracker) ReadCounts {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        return self.counts;
+    }
+
+    pub const Pending = struct { index: ?u64, due: bool };
+
+    /// Non-consuming. Each waiter releases its reference on every exit.
+    pub fn pending(self: *AppliedReadTracker, token: Token, now_ns: u64) error{Canceled}!Pending {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const waiter = self.waiters.get(token) orelse return error.Canceled;
+        std.debug.assert(waiter.shared_refs != 0);
+        return .{
+            .index = if (waiter.complete) waiter.target_index else null,
+            .due = waiter.target_index == null and now_ns >= waiter.next_attempt_ns,
+        };
+    }
+
+    /// Called with runtime ownership immediately before requestReadIndex.
+    /// Close registration before releasing this lock. The runtime may
+    /// deliver a ReadState synchronously. Never lock it from the tracker.
+    pub fn claimPending(self: *AppliedReadTracker, token: Token, now_ns: u64, initial_ns: u64, cap_ns: u64) error{Canceled}!bool {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const waiter = self.waiters.getPtr(token) orelse return error.Canceled;
+        std.debug.assert(waiter.shared_refs != 0 and initial_ns > 0 and cap_ns >= initial_ns);
+        if (waiter.target_index != null or now_ns < waiter.next_attempt_ns) return false;
+        if (waiter.retry_ns != 0) self.counts.retries +|= 1;
+        self.counts.submissions +|= 1;
+        waiter.retry_ns = if (waiter.retry_ns == 0) initial_ns else @min(waiter.retry_ns *| 2, cap_ns);
+        waiter.next_attempt_ns = now_ns +| waiter.retry_ns;
+        return true;
     }
 
     pub fn takeCompleted(self: *AppliedReadTracker, token: Token) bool {
