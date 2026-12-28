@@ -16243,6 +16243,40 @@ pub const DB = struct {
         return .{ .payload = try alloc.dupe(u8, raw), .manifest = manifest };
     }
 
+    fn statementArtifactInputs(self: *DB, a: Allocator, request: @import("context_host_wire.zig").ReadRequest, opts: types.LookupOptions) !@import("context_host_wire.zig").StatementArtifactInputs {
+        const sources = @import("enrichment/context_sources.zig");
+        if (request.fields.len != 0 or !request.include_all_fields or request.artifact_view != .descriptive or
+            request.key.len == 0 or request.key.len > context_dependency_store.max_inherited_row_key_bytes or
+            !std.unicode.utf8ValidateSlice(request.key) or internal_keys.isInternalUserKey(request.key) or
+            !sources.validStatementArtifactNames(request.names)) return error.InvalidArgument;
+        const owner = context_dependency_store.parseServerTableIdentity(request.own_table_id) orelse return error.InvalidArgument;
+        if (owner != self.core.identity_namespace.table_id) return error.TopologyChanged;
+        const expected = request.source_digest orelse return error.InvalidArgument;
+
+        // Verify the same visible primary the issuer authorized, including
+        // privacy and TTL. An intervening change cannot pair another row's
+        // publication with an earlier image even if that image later returns.
+        var owner_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer owner_txn.abort();
+        var row = (try self.lookupPrimarySnapshot(a, request.key, .{
+            .execution_deadline_ns = opts.execution_deadline_ns,
+            .execution_io = opts.execution_io,
+            .cancellation = opts.cancellation,
+            .privacy_policy_version = opts.privacy_policy_version,
+        }, &owner_txn)) orelse return error.StoredDestinationAuthorizationRevoked;
+        defer row.deinit(a);
+        // The .lookup hydration path hashes query_contract's serialized
+        // _source, which omits storage-only fields and JSON whitespace.
+        var logical = try std.json.parseFromSliceLeaky(std.json.Value, a, row.json, .{});
+        if (logical != .object) return error.InvalidDependencyState;
+        hierarchy_navigation.stripPublicInternalFieldsValue(a, &logical);
+        const visible = try std.json.Stringify.valueAlloc(a, logical, .{});
+        if (!std.crypto.timing_safe.eql([32]u8, expected, context_dependency_store.sourceRowDigest(visible)))
+            return error.StoredDestinationAuthorizationRevoked;
+        try checkLookupOptionsActive(opts);
+        return context_dependency_db.captureStatementArtifactInputs(a, &owner_txn, self.core.index_manager, request.key, request.names, owner);
+    }
+
     fn writeArtifactProjectionEvidence(self: *DB, alloc: Allocator, request: @import("context_host_wire.zig").ReadRequest, writer: anytype) !void {
         const wire = @import("context_host_wire.zig");
         if (request.key.len == 0 or request.names.len == 0 or request.names.len > wire.max_artifact_projection_evidence)
@@ -39871,7 +39905,7 @@ pub const DB = struct {
                         try stream.writer.writeAll(values);
                         stream.endWriteRaw();
                     },
-                    .artifact_inputs, .artifact_input_row_evidence => {
+                    .artifact_inputs, .artifact_input_row_evidence, .statement_artifact_inputs => {
                         const wire = @import("context_host_wire.zig");
                         if (read.key.len == 0 or read.names.len == 0 or read.names.len > wire.max_artifact_publication_audience_names)
                             return error.InvalidArgument;
@@ -39881,19 +39915,26 @@ pub const DB = struct {
                         if (!context_dependency_store.inRange(read.key, range.start, range.end)) return error.TopologyChanged;
                         var arena = std.heap.ArenaAllocator.init(alloc);
                         defer arena.deinit();
-                        const capture = try @import("context_dependency_db.zig").captureArtifactInputs(
-                            arena.allocator(),
-                            self.core.store,
-                            self.core.index_manager,
-                            read.key,
-                            read.names,
-                            self.core.identity_namespace.table_id,
-                            read.op == .artifact_input_row_evidence,
-                        );
-                        if (read.op == .artifact_input_row_evidence)
-                            try stream.write(capture)
-                        else
-                            try stream.write(capture.capture);
+                        const owner = self.core.identity_namespace.table_id;
+                        if (read.op == .statement_artifact_inputs) {
+                            try stream.write(try self.statementArtifactInputs(arena.allocator(), read, opts));
+                            if (output.written().len > @import("enrichment/context_sources.zig").max_max_bytes)
+                                return error.ContextBudgetExceeded;
+                        } else {
+                            const capture = try context_dependency_db.captureArtifactInputs(
+                                arena.allocator(),
+                                self.core.store,
+                                self.core.index_manager,
+                                read.key,
+                                read.names,
+                                owner,
+                                read.op == .artifact_input_row_evidence,
+                            );
+                            if (read.op == .artifact_input_row_evidence)
+                                try stream.write(capture)
+                            else
+                                try stream.write(capture.capture);
+                        }
                     },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
                     .artifact_publication_audience, .all_artifact_publication_audiences => {
@@ -195390,6 +195431,120 @@ test "db context sources opened with producers survive adoption by a resident ow
     defer state.deinit(alloc);
     try std.testing.expectEqual(context_dependency_store.Freshness.current, state.freshness);
     try std.testing.expectEqual(@as(u64, 1), state.published_version);
+}
+
+test "db statement artifact inputs bind private values and manifests to the same owner publication" {
+    const a = std.testing.allocator;
+    const wire = @import("context_host_wire.zig");
+    var tmp = try TestDirectory.init("statement-artifact-inputs");
+    defer tmp.cleanup();
+    var producer = GateAssetProducer{};
+    producer.allowAll();
+    var db = try DB.open(a, tmp.path(), .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .identity_namespace = .{ .table_id = 71, .shard_id = 1, .range_id = 1 },
+    });
+    defer db.close();
+    try db.setContextDependencyHost("srv:71", &.{}, null, null);
+    const declaration = try contextSourcesTestDeclarationAlloc(a,
+        \\{"organization":{"document":{"key_from":"/org"},"fields":["voice"]}}
+    );
+    defer a.free(declaration);
+    try db.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    var config: enrichment_runtime_mod.Config = .{ .asset_producer = producer.interface() };
+    try db.initOptionalEnrichmentRuntime(&config);
+    _ = try db.advanceContextShadowBackfill(64);
+    try db.batch(.{ .writes = &.{
+        .{ .key = "org", .value = "{\"voice\":\"warm\"}" },
+        .{ .key = "doc", .value = "{\"body\":\"hello\",\"org\":\"org\"}" },
+    }, .sync_level = .write });
+    try contextSourcesTestCatchUp(&db);
+    const Read = struct {
+        fn encode(alloc: Allocator, id: []const u8, image: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .mode = "context_read", .context = .{
+                .op = "statement_artifact_inputs",
+                .own_table_id = "srv:71",
+                .key = id,
+                .names = &[_][]const u8{"summary"},
+                .source_digest = context_dependency_store.sourceRowDigest(image),
+            } }, .{});
+        }
+    };
+    try std.testing.expectError(error.InvalidArgument, db.lookupRelationalTopology(a,
+        \\{"mode":"context_read","context":{"op":"statement_artifact_inputs","own_table_id":"srv:71","key":"doc","names":["summary"]}}
+    , .{}));
+    const control = try Read.encode(a, "doc", "{\"body\":\"hello\",\"org\":\"org\"}");
+    defer a.free(control);
+    try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(a, control));
+    const publication = (try db.readContextArtifactPublication(a, "doc", "summary")).?;
+    defer publication.deinit(a);
+    var reply = (try db.lookupRelationalTopology(a, control, .{})).?;
+    defer reply.deinit(a);
+    var parsed = try std.json.parseFromSlice(wire.StatementArtifactInputs, a, reply.json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.manifests.len);
+    try std.testing.expectEqualStrings(publication.manifest, parsed.value.manifests[0].?);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const projected = try parsed.value.capture.statementValues(arena.allocator(), &.{"summary"});
+    try std.testing.expect(projected.object.get("summary").? != .null);
+    const evidence = try parsed.value.capture.resolved(arena.allocator());
+    try std.testing.expectEqualStrings("srv:71", evidence.inherited_source_table_ids[0]);
+    try std.testing.expectError(error.TopologyChanged, db.lookupRelationalTopology(a,
+        \\{"mode":"context_read","context":{"op":"statement_artifact_inputs","own_table_id":"srv:72","key":"doc","names":["summary"]}}
+    , .{}));
+    try std.testing.expectError(error.InvalidArgument, db.lookupRelationalTopology(a,
+        \\{"mode":"context_read","context":{"op":"statement_artifact_inputs","own_table_id":"srv:71","key":"doc","names":["summary","summary"]}}
+    , .{}));
+    // Leave the retained publication in place across an intervening policy
+    // change and deletion. Neither view belongs to the admitted primary.
+    const primary = try internal_keys.documentKeyAlloc(a, "doc");
+    defer a.free(primary);
+    for ([_]?[]const u8{ "{\"body\":\"hello\",\"org\":\"other\"}", null }) |replacement| {
+        {
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            if (replacement) |value| try txn.put(primary, value) else try txn.delete(primary);
+            try txn.commit();
+        }
+        try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, db.lookupRelationalTopology(a, control, .{}));
+    }
+    {
+        const pending = try internal_keys.documentKeyAlloc(a, "pending");
+        defer a.free(pending);
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(primary, "{\"body\": \"hello\", \"_resolution_work\": true, \"org\": \"org\"}");
+        try txn.put(pending, "{}");
+        try txn.commit();
+    }
+    // The issuer checks the visible image, so storage-only fields and
+    // formatting do not invalidate an otherwise identical publication.
+    var restored = (try db.lookupRelationalTopology(a, control, .{})).?;
+    defer restored.deinit(a);
+    try std.testing.expectEqualStrings(reply.json, restored.json);
+    const absent_control = try Read.encode(a, "pending", "{}");
+    defer a.free(absent_control);
+    var absent = (try db.lookupRelationalTopology(a, absent_control, .{})).?;
+    defer absent.deinit(a);
+    var pending = try std.json.parseFromSlice(wire.StatementArtifactInputs, a, absent.json, .{});
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pending.value.manifests.len);
+    try std.testing.expect(pending.value.manifests[0] == null);
+    try std.testing.expectEqualStrings("{\"summary\":null}", pending.value.capture.capture.values_json);
+    try std.testing.expect(pending.value.capture.rows == null);
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "summary");
+    defer a.free(key);
+    for ([_]bool{ false, true }) |remove| {
+        {
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            if (remove) try txn.delete(key) else try txn.put(key, "changed without a matching publication");
+            try txn.commit();
+        }
+        try std.testing.expectError(error.ArtifactLineageUnavailable, db.lookupRelationalTopology(a, control, .{}));
+    }
 }
 
 test "db context sources invalidate and rebuild dependents on consumed input changes only" {

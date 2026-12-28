@@ -290,6 +290,54 @@ pub const ProposalOptions = struct {
     owner_cancellation: db_types.CancellationToken = .none,
 };
 
+/// Resolve the worker and its source in the same routing generation. An
+/// omitted identity means the worker's own table, possibly another shard.
+pub const GroupRead = struct {
+    owner_group_id: u64,
+    owner_table: []const u8,
+    source_table_id: ?u64,
+    key: []const u8,
+    read_json: []const u8,
+    cancellation: db_types.CancellationToken,
+};
+
+pub const SourceRequest = struct {
+    owner_group_id: u64,
+    owner_table: []const u8,
+    source_table_id: ?u64,
+    query_definition: enum { none, indexes, filtered } = .none,
+    cancellation: db_types.CancellationToken,
+};
+
+/// One captured routing generation for selection, statement membership and
+/// every batch of document hydration. The worker releases no rows until the
+/// originating group and source identity have both been checked again.
+pub const SourceRead = struct {
+    ptr: *anyopaque,
+    owner_table_id: u64,
+    table: TableInfo,
+    reads: table_reads.TableReadSource,
+    // Search and scan use the native monotonic clock.
+    budget: local.api_routing_budget.RoutingBudget,
+    validate_fn: *const fn (*anyopaque) anyerror!void,
+    close_fn: *const fn (*anyopaque) void,
+
+    fn release(self: SourceRead, alloc: Allocator, bytes: []u8) ![]u8 {
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        try self.budget.checkpoint();
+        try self.validate_fn(self.ptr);
+        try self.budget.checkpoint();
+        return bytes;
+    }
+
+    fn close(self: SourceRead) void {
+        self.close_fn(self.ptr);
+    }
+};
+
 /// Server primitives the host is built on.
 pub const Primitives = struct {
     ptr: *anyopaque,
@@ -304,18 +352,16 @@ pub const Primitives = struct {
     propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command, db_types.CancellationToken) anyerror!void = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
-    /// The group owning `key` in `table_name`.
-    group_for_key_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, key: []const u8) anyerror!u64,
+    /// Synchronous captured-group read. The request is borrowed until return.
+    group_read_fn: *const fn (ptr: *anyopaque, alloc: Allocator, request: GroupRead) anyerror![]u8,
     /// The catalog (allocated in `a`).
     tables_fn: *const fn (ptr: *anyopaque, a: Allocator) anyerror![]const TableInfo,
-    reads_fn: *const fn (ptr: *anyopaque) table_reads.TableReadSource,
+    open_read_fn: *const fn (*anyopaque, Allocator, SourceRequest) anyerror!SourceRead,
     collect: CollectEnrichments,
-    /// Resolve the physical table and optional filter index in one catalog snapshot.
-    query_table_fn: ?*const fn (*anyopaque, Allocator, u64, bool) anyerror!TableInfo = null,
     /// Parses a public QueryRequest body for routed execution.
     parse_query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!db_types.SearchRequest,
-    /// Resolve only membership keys, at the authority that sealed the read.
-    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror![]const []const u8 = null,
+    /// Resolve membership keys and row digests at the issuing authority.
+    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror![]const @import("context_statement_transport.zig").Member = null,
 };
 
 pub const max_scan_rows: u32 = 100_000;
@@ -480,7 +526,8 @@ pub const Host = struct {
 
     pub fn callWithCancellation(self: *Host, alloc: Allocator, op_raw: u32, group_id: u64, table_name: []const u8, request: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
         const op = std.enums.fromInt(host_json.Op, op_raw) orelse return error.InvalidArgument;
-        var arena = std.heap.ArenaAllocator.init(alloc);
+        var protected = @import("managed_point_operations.zig").sensitiveScratch(alloc);
+        var arena = std.heap.ArenaAllocator.init(protected.allocator());
         defer arena.deinit();
         const a = arena.allocator();
         const p = self.primitives;
@@ -536,94 +583,101 @@ pub const Host = struct {
             },
             .lookup => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8 }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
-                var response = (try p.reads_fn(p.ptr).lookup(alloc, name, body.key, .{}, .read_index)) orelse
-                    return std.json.Stringify.valueAlloc(alloc, .{ .value = @as(?[]const u8, null) }, .{});
-                defer response.deinit(alloc);
-                return std.json.Stringify.valueAlloc(alloc, .{ .value = @as(?[]const u8, response.json) }, .{});
+                const read = try self.openRead(a, group_id, table_name, body.table, .none, cancellation);
+                defer read.close();
+                var response = try read.reads.lookup(alloc, read.table.name, body.key, .{
+                    .execution_deadline_ns = read.budget.deadline_ns,
+                    .cancellation = read.budget.cancellation,
+                }, .read_index);
+                defer if (response) |*value| value.deinit(alloc);
+                const value: ?[]const u8 = if (response) |row| row.json else null;
+                return read.release(alloc, try std.json.Stringify.valueAlloc(alloc, .{ .value = value }, .{}));
             },
             .query => {
                 // Offset continuation without a cursor (rare: resolution pages
                 // sequentially and the storage reader resumes by key).
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, offset: u32, limit: u32 }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
                 // Past the scan bound the page cannot be proven complete:
                 // fail explicitly rather than report a truncated membership.
                 const want = @as(u64, body.offset) + body.limit + 1;
                 if (want > max_scan_rows) return error.ContextBudgetExceeded;
-                const keys = try scanKeys(p, alloc, a, name, try scanFilter(a, body.envelope), "", @intCast(want));
+                const read = try self.openRead(a, group_id, table_name, body.table, .none, cancellation);
+                defer read.close();
+                const keys = try scanKeys(read, alloc, a, try scanFilter(a, body.envelope), "", @intCast(want));
                 const start = @min(keys.len, body.offset);
                 const end = @min(keys.len, @as(usize, body.offset) + body.limit);
-                const rows = try hydrateRows(p, alloc, a, name, keys[start..end]);
-                return host_json.encodePageAlloc(alloc, rows, keys.len <= end);
+                const rows = try hydrateRows(read, alloc, a, keys[start..end]);
+                return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, keys.len <= end));
             },
             .scan => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, after: []const u8, limit: u32 }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
+                const read = try self.openRead(a, group_id, table_name, body.table, .none, cancellation);
+                defer read.close();
                 const limit = @min(body.limit, max_scan_rows);
-                const keys = try scanKeys(p, alloc, a, name, try scanFilter(a, body.envelope), body.after, limit + 1);
+                const keys = try scanKeys(read, alloc, a, try scanFilter(a, body.envelope), body.after, limit + 1);
                 const page = keys[0..@min(keys.len, limit)];
-                const rows = try hydrateRows(p, alloc, a, name, page);
-                return host_json.encodePageAlloc(alloc, rows, keys.len <= limit);
+                const rows = try hydrateRows(read, alloc, a, page);
+                return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, keys.len <= limit));
             },
             .edges => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, graph_index: []const u8, node: []const u8, edge_types: []const []const u8 = &.{}, direction: []const u8 = "out", limit: u32 = 0, include_generated: bool = false }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
                 const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "edges", .key = body.node, .graph_index = body.graph_index, .edge_types = body.edge_types, .direction = body.direction, .limit = body.limit, .include_generated = body.include_generated } }, .{});
-                return self.groupRead(alloc, a, name, body.node, read);
+                return self.groupRead(alloc, group_id, table_name, body.table, body.node, read, cancellation);
             },
             .artifacts, .artifact_inputs, .artifact_input_row_evidence => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
                 const read = try std.json.Stringify.valueAlloc(a, .{
                     .mode = "context_read",
                     .context = .{ .op = @tagName(op), .key = body.key, .names = body.names },
                 }, .{});
-                return self.groupRead(alloc, a, name, body.key, read);
+                return self.groupRead(alloc, group_id, table_name, body.table, body.key, read, cancellation);
             },
             .request => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, request: []const u8, k: u32 }, a, request, .{ .allocate = .alloc_always });
+                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, request: []const u8, k: u32, statement_evidence: bool = false }, a, request, .{ .allocate = .alloc_always });
                 const shape = try std.json.parseFromSliceLeaky(std.json.Value, a, body.request, .{});
                 if (shape != .object) return error.InvalidQueryRequest;
                 const filtered = shape.object.contains("full_text_index") and shape.object.contains("filter_query");
-                const source: ?TableInfo = if (body.table.len == 0) null else if (p.query_table_fn) |lookup|
-                    try lookup(p.ptr, a, parseIdentity(body.table) orelse return error.ContextSourceTableUnavailable, filtered)
-                else
-                    findByIdentity(try p.tables_fn(p.ptr, a), body.table) orelse return error.ContextSourceTableUnavailable;
-                const name = if (source) |table| table.name else table_name;
+                const statement = ctx.cypherRequestValue(shape.object) or ctx.sqlRequestValue(shape.object);
+                const read = try self.openRead(a, group_id, table_name, body.table, if (body.table.len == 0 or statement) .none else if (filtered) .filtered else .indexes, cancellation);
+                defer read.close();
+                const name = read.table.name;
                 // A Cypher source's members are the source table's nodes the
                 // statement returns; a SQL source's are the rows its `_id`
                 // column names. Both hydrate like graph results.
-                const cypher = ctx.cypherRequestValue(shape.object);
-                if (cypher or ctx.sqlRequestValue(shape.object)) {
+                if (statement) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
-                    const owner = findByName(try p.tables_fn(p.ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
-                    try cancellation.check();
-                    const keys = try statement_fn(p.ptr, a, .{
-                        .owner_table_id = owner.table_id,
+                    try read.budget.checkpoint();
+                    const members = try statement_fn(p.ptr, a, .{
+                        .owner_table_id = read.owner_table_id,
+                        .source_table_id = read.table.table_id,
                         .source_table = name,
                         .limit = body.k,
                         .statement = body.request,
-                    }, cancellation);
-                    try cancellation.check();
-                    const rows = try hydrateRows(p, alloc, a, name, keys);
-                    return host_json.encodePageAlloc(alloc, rows, true);
+                    }, read.budget.cancellation);
+                    try read.budget.checkpoint();
+                    if (members.len > body.k) return error.ContextBudgetExceeded;
+                    const rows = try hydrateMembers(read, alloc, a, members, body.statement_evidence);
+                    return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, true));
                 }
+                if (body.statement_evidence) return error.InvalidQueryRequest;
                 var req = try p.parse_query_fn(p.ptr, a, name, body.request);
                 req.include_stored = true;
                 req.include_all_fields = true;
-                const proof: RankedEvidence = if (source) |table| (try bindRankedText(a, table, shape, &req, p.collect)) orelse .{} else .{};
+                const proof: RankedEvidence = if (body.table.len != 0) (try bindRankedText(a, read.table, shape, &req, p.collect)) orelse .{} else .{};
                 if (req.limit == 0 or req.limit > body.k) req.limit = body.k;
-                const response = (try p.reads_fn(p.ptr).query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
-                defer alloc.free(response.json);
+                req.execution_deadline_ns = read.budget.deadline_ns;
+                req.cancellation = read.budget.cancellation;
+                var response = (try read.reads.query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
+                defer response.deinit(alloc);
+                try read.budget.checkpoint();
                 // A graph-only request's members are its graph results' nodes,
                 // hydrated through the routed read fence in exact-ID batches.
                 if (ctx.graphOnlyRequestValue(shape.object)) {
                     const keys = try graphResultKeysAlloc(a, response.json, body.k);
-                    const rows = try hydrateRows(p, alloc, a, name, keys);
-                    return host_json.encodePageAlloc(alloc, rows, true);
+                    const rows = try hydrateRows(read, alloc, a, keys);
+                    return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, true));
                 }
-                return hitsPageAlloc(alloc, a, response.json, proof);
+                return read.release(alloc, try hitsPageAlloc(alloc, a, response.json, proof));
             },
             .topology => {
                 const tables = try p.tables_fn(p.ptr, a);
@@ -637,20 +691,40 @@ pub const Host = struct {
         }
     }
 
-    /// A group-local context read on the group owning `key`.
-    fn groupRead(self: *Host, alloc: Allocator, a: Allocator, table: []const u8, key: []const u8, read_json: []const u8) ![]u8 {
+    fn groupRead(self: *Host, alloc: Allocator, group_id: u64, table_name: []const u8, identity: []const u8, key: []const u8, read_json: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
+        try cancellation.check();
+        const source_id: ?u64 = if (identity.len == 0) null else parseIdentity(identity) orelse return error.ContextSourceTableUnavailable;
+        if (source_id == 0) return error.ContextSourceTableUnavailable;
         const p = self.primitives;
-        const group = try p.group_for_key_fn(p.ptr, a, table, key);
-        var response = (try p.reads_fn(p.ptr).lookupGroupLocal(alloc, group, table, "", .{ .relational_topology_json = read_json }, .read_index)) orelse return error.ContextSourceTableUnavailable;
-        defer response.deinit(alloc);
-        return alloc.dupe(u8, response.json);
+        const result = try p.group_read_fn(p.ptr, alloc, .{
+            .owner_group_id = group_id,
+            .owner_table = table_name,
+            .source_table_id = source_id,
+            .key = key,
+            .read_json = read_json,
+            .cancellation = cancellation,
+        });
+        errdefer alloc.free(result);
+        try cancellation.check();
+        return result;
     }
 
-    fn tableName(self: *Host, a: Allocator, identity: []const u8, own: []const u8) ![]const u8 {
-        if (identity.len == 0) return own;
+    fn openRead(self: *Host, a: Allocator, group_id: u64, own: []const u8, identity: []const u8, definition: @FieldType(SourceRequest, "query_definition"), cancellation: db_types.CancellationToken) !SourceRead {
+        try cancellation.check();
+        const source_id: ?u64 = if (identity.len == 0) null else parseIdentity(identity) orelse return error.ContextSourceTableUnavailable;
+        if (source_id == 0) return error.ContextSourceTableUnavailable;
         const p = self.primitives;
-        const tables = try p.tables_fn(p.ptr, a);
-        return (findByIdentity(tables, identity) orelse return error.ContextSourceTableUnavailable).name;
+        const read = try p.open_read_fn(p.ptr, a, .{
+            .owner_group_id = group_id,
+            .owner_table = own,
+            .source_table_id = source_id,
+            .query_definition = definition,
+            .cancellation = cancellation,
+        });
+        errdefer read.close();
+        if (read.owner_table_id == 0 or read.table.table_id != (source_id orelse read.owner_table_id)) return error.TopologyChanged;
+        try read.budget.checkpoint();
+        return read;
     }
 };
 
@@ -660,9 +734,17 @@ fn scanFilter(a: Allocator, envelope_json: []const u8) ![]const u8 {
 
 /// Keys of the rows matching the storage filter (evaluated by every group),
 /// in key order, after `after` (exclusive; "" from the start).
-fn scanKeys(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8, filter: []const u8, after: []const u8, limit: u32) ![]const []const u8 {
-    var response = (try p.reads_fn(p.ptr).scan(alloc, table, after, "", .{ .include_documents = false, .inclusive_from = after.len == 0, .filter_query_json = filter, .limit = limit }, .read_index)) orelse return error.ContextSourceTableUnavailable;
+fn scanKeys(read: SourceRead, alloc: Allocator, a: Allocator, filter: []const u8, after: []const u8, limit: u32) ![]const []const u8 {
+    var response = (try read.reads.scan(alloc, read.table.name, after, "", .{
+        .include_documents = false,
+        .inclusive_from = after.len == 0,
+        .filter_query_json = filter,
+        .limit = limit,
+        .execution_deadline_ns = read.budget.deadline_ns,
+        .cancellation = read.budget.cancellation,
+    }, .read_index)) orelse return error.ContextSourceTableUnavailable;
     defer response.deinit(alloc);
+    try read.budget.checkpoint();
     var keys = std.ArrayListUnmanaged([]const u8).empty;
     var lines = std.mem.splitScalar(u8, response.ndjson, '\n');
     while (lines.next()) |line| {
@@ -674,15 +756,40 @@ fn scanKeys(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8, fi
     return keys.items;
 }
 
+fn hydrateMembers(read: SourceRead, alloc: Allocator, a: Allocator, members: []const @import("context_statement_transport.zig").Member, statement_evidence: bool) ![]local.storage_db_enrichment_context_resolution.Row {
+    const keys = try a.alloc([]const u8, members.len);
+    for (keys, members) |*key, member| {
+        // Both sides must support the checked capture. An older resolver
+        // would ignore the evidence and issue an independent artifact read.
+        if (statement_evidence != (member.statement_artifact_inputs_json != null)) return error.StoredDestinationAuthorizationRevoked;
+        key.* = member.key;
+    }
+    const rows = try hydrateRows(read, alloc, a, keys);
+    // A producer's grant covers the authorized images only. Once a row
+    // disappears or changes, the entire membership must be recomputed.
+    if (rows.len != members.len) return error.StoredDestinationAuthorizationRevoked;
+    for (rows, members, 0..) |*row, member, i| {
+        try read.budget.checkpointIndex(i);
+        const digest = local.storage_db_enrichment_context_dependency_store.sourceRowDigest(row.value);
+        if (!std.mem.eql(u8, row.key, member.key) or !std.mem.eql(u8, &digest, &member.source_digest))
+            return error.StoredDestinationAuthorizationRevoked;
+        row.statement_artifact_inputs_json = member.statement_artifact_inputs_json;
+    }
+    return rows;
+}
+
 /// Logical documents for `keys`, hydrated in bounded exact-ID batches
 /// through the routed read fence (one round trip per 64 keys, not per key).
-fn hydrateRows(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8, keys: []const []const u8) ![]local.storage_db_enrichment_context_resolution.Row {
+fn hydrateRows(read: SourceRead, alloc: Allocator, a: Allocator, keys: []const []const u8) ![]local.storage_db_enrichment_context_resolution.Row {
     var rows = std.ArrayListUnmanaged(local.storage_db_enrichment_context_resolution.Row).empty;
     var start: usize = 0;
     while (start < keys.len) {
         const batch = keys[start..@min(keys.len, start + 64)];
         start += batch.len;
-        var hydrated = (try p.reads_fn(p.ptr).hydrateDocuments(alloc, table, .{
+        try read.budget.checkpoint();
+        var hydrated = (try read.reads.hydrateDocuments(alloc, read.table.name, .{
+            .execution_deadline_ns = read.budget.deadline_ns,
+            .cancellation = read.budget.cancellation,
             .document_authority_mode = .lookup,
             .query = .match_all,
             .filter_doc_ids_positive = true,
@@ -1097,6 +1204,166 @@ test "context host cancels scoped planning and submission on owner close" {
     try std.testing.expect(closing.load(.acquire));
 }
 
+fn unexpectedGroupRead(_: *anyopaque, _: Allocator, _: GroupRead) ![]u8 {
+    return error.UnexpectedGroupRead;
+}
+
+test "context host preserves physical source identity and cancellation for captured group reads" {
+    const Capture = struct {
+        closing: std.atomic.Value(bool) = .init(false),
+        count: usize = 0,
+        close_during_read: bool = false,
+
+        fn read(ptr: *anyopaque, alloc: Allocator, request: GroupRead) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(71, request.owner_group_id);
+            try std.testing.expectEqualStrings("docs", request.owner_table);
+            try std.testing.expectEqualStrings("target", request.key);
+            try std.testing.expect(std.mem.startsWith(u8, request.read_json, "{\"mode\":\"context_read\",\"context\":{"));
+            const own = std.mem.indexOf(u8, request.read_json, "\"op\":\"edges\"") != null;
+            try std.testing.expectEqual(@as(?u64, if (own) null else 9), request.source_table_id);
+            self.count += 1;
+            if (self.close_during_read) {
+                self.closing.store(true, .release);
+                try std.testing.expect(request.cancellation.isCancelled());
+            }
+            return alloc.dupe(u8, "{}");
+        }
+    };
+    const alloc = std.testing.allocator;
+    var capture = Capture{};
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &capture;
+    host.primitives.group_read_fn = Capture.read;
+    const token = db_types.CancellationToken.fromAtomic(&capture.closing);
+    const edges =
+        \\{"table":"","graph_index":"links","node":"target"}
+    ;
+    const artifacts =
+        \\{"table":"srv:9","key":"target","names":["tag"]}
+    ;
+    for ([_]host_json.Op{ .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence }) |op| {
+        const result = try host.callWithCancellation(alloc, @backingInt(op), 71, "docs", if (op == .edges) edges else artifacts, token);
+        defer alloc.free(result);
+        try std.testing.expectEqualStrings("{}", result);
+    }
+    for ([_][]const u8{ "docs", "srv:0", "srv:unknown" }) |invalid| {
+        const body = try std.json.Stringify.valueAlloc(alloc, .{ .table = invalid, .key = "target", .names = .{"tag"} }, .{});
+        defer alloc.free(body);
+        try std.testing.expectError(error.ContextSourceTableUnavailable, host.call(alloc, @backingInt(host_json.Op.artifacts), 71, "docs", body));
+    }
+    capture.close_during_read = true;
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.artifacts), 71, "docs", artifacts, token));
+    try std.testing.expectError(error.Canceled, host.callWithCancellation(alloc, @backingInt(host_json.Op.edges), 71, "docs", edges, token));
+    try std.testing.expectEqual(5, capture.count);
+}
+
+test "context host withholds changed statement images and rechecks empty results and misses" {
+    const transport = @import("context_statement_transport.zig");
+    const Probe = struct {
+        opens: usize = 0,
+        closes: usize = 0,
+        verified: usize = 0,
+        invalid: bool = false,
+        changed: bool = false,
+        empty: bool = false,
+        artifacts: bool = false,
+        const row = "{\"visible\":true}";
+        const consistency_type = local.storage_read_consistency.ReadConsistency;
+
+        fn open(ptr: *anyopaque, _: Allocator, request: SourceRequest) !SourceRead {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(71, request.owner_group_id);
+            try std.testing.expectEqualStrings("docs", request.owner_table);
+            try std.testing.expectEqual(@as(?u64, 9), request.source_table_id);
+            self.opens += 1;
+            return .{
+                .ptr = ptr,
+                .table = .{ .table_id = 9, .name = "people", .indexes_json = "{}" },
+                .owner_table_id = 7,
+                .reads = .{ .ptr = ptr, .vtable = &.{ .lookup = lookup, .query = query, .scan = undefined } },
+                .budget = .{ .cancellation = request.cancellation },
+                .validate_fn = verify,
+                .close_fn = close,
+            };
+        }
+        fn verify(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.verified += 1;
+            if (self.invalid) return error.TopologyChanged;
+        }
+        fn close(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.closes += 1;
+        }
+        fn lookup(_: *anyopaque, _: Allocator, name: []const u8, _: []const u8, opts: db_types.LookupOptions, consistency: consistency_type) !?table_reads.LookupResponse {
+            try std.testing.expectEqualStrings("people", name);
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expect(opts.cancellation != null);
+            return null;
+        }
+        fn query(ptr: *anyopaque, a: Allocator, name: []const u8, req: db_types.SearchRequest, consistency: consistency_type) !?local.api_query_response.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(!self.empty);
+            try std.testing.expectEqualStrings("people", name);
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expectEqualStrings("a", req.filter_doc_ids[0]);
+            try std.testing.expect(req.cancellation != null);
+            return .{ .json = try a.dupe(u8, if (self.changed)
+                \\{"responses":[{"hits":{"hits":[{"_id":"a","_source":{"visible":false}}]}}]}
+            else
+                \\{"responses":[{"hits":{"hits":[{"_id":"a","_source":{"visible":true}}]}}]}
+            ) };
+        }
+        fn members(ptr: *anyopaque, a: Allocator, request: transport.Request, _: db_types.CancellationToken) ![]const transport.Member {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, request.owner_table_id);
+            try std.testing.expectEqual(9, request.source_table_id);
+            try std.testing.expectEqualStrings("people", request.source_table);
+            if (self.empty) return &.{};
+            return a.dupe(transport.Member, &.{.{
+                .key = "a",
+                .source_digest = local.storage_db_enrichment_context_dependency_store.sourceRowDigest(row),
+                .statement_artifact_inputs_json = if (self.artifacts) "{\"approved\":true}" else null,
+            }});
+        }
+    };
+    const a = std.testing.allocator;
+    var probe: Probe = .{};
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &probe;
+    host.primitives.open_read_fn = Probe.open;
+    host.primitives.statement_fn = Probe.members;
+    const statement =
+        \\{"table":"srv:9","request":"{\"sql\":{}}","k":1}
+    ;
+    const op = @backingInt(host_json.Op.request);
+    const first = try host.call(a, op, 71, "docs", statement);
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "visible") != null);
+    const evidence =
+        \\{"table":"srv:9","request":"{\"sql\":{}}","k":1,"statement_evidence":true}
+    ;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, host.call(a, op, 71, "docs", evidence));
+    probe.artifacts = true;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, host.call(a, op, 71, "docs", statement));
+    const checked = try host.call(a, op, 71, "docs", evidence);
+    defer a.free(checked);
+    try std.testing.expect(std.mem.indexOf(u8, checked, "approved") != null);
+    probe.artifacts = false;
+    probe.changed = true;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, host.call(a, op, 71, "docs", statement));
+    probe.empty = true;
+    probe.invalid = true;
+    try std.testing.expectError(error.TopologyChanged, host.call(a, op, 71, "docs", statement));
+    try std.testing.expectError(error.TopologyChanged, host.call(a, @backingInt(host_json.Op.lookup), 71, "docs",
+        \\{"table":"srv:9","key":"missing"}
+    ));
+    try std.testing.expectEqual(7, probe.opens);
+    try std.testing.expectEqual(probe.opens, probe.closes);
+    try std.testing.expectEqual(4, probe.verified);
+}
+
 test "context host delivers notices to every group of the dependent table" {
     const alloc = std.testing.allocator;
     const Fake = struct {
@@ -1116,16 +1383,13 @@ test "context host delivers notices to every group of the dependent table" {
             for (out, 0..) |*g, i| g.* = 10 + i;
             return out;
         }
-        fn groupForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!u64 {
-            return 10;
-        }
         fn tables(_: *anyopaque, a: Allocator) anyerror![]const TableInfo {
             const out = try a.alloc(TableInfo, 2);
             out[0] = .{ .table_id = 7, .name = "orgs", .indexes_json = "{}" };
             out[1] = .{ .table_id = 9, .name = "docs", .indexes_json = "{}" };
             return out;
         }
-        fn reads(_: *anyopaque) table_reads.TableReadSource {
+        fn reads(_: *anyopaque, _: Allocator, _: SourceRequest) !SourceRead {
             unreachable;
         }
         fn parseQuery(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!db_types.SearchRequest {
@@ -1134,7 +1398,7 @@ test "context host delivers notices to every group of the dependent table" {
     };
     var fake = Fake{};
     defer fake.proposals.deinit(alloc);
-    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_for_key_fn = Fake.groupForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = testCollect }, .parse_query_fn = Fake.parseQuery } };
+    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_read_fn = unexpectedGroupRead, .tables_fn = Fake.tables, .open_read_fn = Fake.reads, .collect = .{ .collect_fn = testCollect }, .parse_query_fn = Fake.parseQuery } };
     const out = try host.call(alloc, @backingInt(host_json.Op.deliver), 10, "orgs", "{\"dependent\":\"srv:9\",\"notice\":\"n\"}");
     alloc.free(out);
     try std.testing.expectEqual(@as(usize, 3), fake.proposals.items.len);
@@ -1266,10 +1530,7 @@ test "context host caches catalog declarations until the catalog changes" {
         fn groups(_: *anyopaque, a: Allocator, _: []const u8) anyerror![]const u64 {
             return a.dupe(u64, &.{1});
         }
-        fn groupForKey(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!u64 {
-            return 1;
-        }
-        fn reads(_: *anyopaque) table_reads.TableReadSource {
+        fn reads(_: *anyopaque, _: Allocator, _: SourceRequest) !SourceRead {
             unreachable;
         }
         fn parseQuery(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!db_types.SearchRequest {
@@ -1277,7 +1538,7 @@ test "context host caches catalog declarations until the catalog changes" {
         }
     };
     var fake = Fake{};
-    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_for_key_fn = Fake.groupForKey, .tables_fn = Fake.tables, .reads_fn = Fake.reads, .collect = .{ .collect_fn = countingTestCollect }, .parse_query_fn = Fake.parseQuery } };
+    var host = Host{ .primitives = .{ .ptr = &fake, .propose_fn = Fake.propose, .is_leader_fn = Fake.isLeader, .groups_fn = Fake.groups, .group_read_fn = unexpectedGroupRead, .tables_fn = Fake.tables, .open_read_fn = Fake.reads, .collect = .{ .collect_fn = countingTestCollect }, .parse_query_fn = Fake.parseQuery } };
     defer host.deinit();
     test_collect_calls = 0;
     // No context sources anywhere: idle maintenance can skip the sweep.

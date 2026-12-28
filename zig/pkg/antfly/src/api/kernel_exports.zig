@@ -368,7 +368,7 @@ pub fn generatedDagPublication(context: *const CallContext) callconv(.c) abi.Sta
 pub fn contextStatement(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(abi.ContextStatementInput, abi.ContextStatementOutput, context)) |failure| return failure;
     const in = input(abi.ContextStatementInput, context);
-    output(abi.ContextStatementOutput, context).result = serverState(context).server.executeContextStatement(in.allocator, in.owner_table_id, in.request) catch |err| return fail(err);
+    output(abi.ContextStatementOutput, context).result = serverState(context).server.executeContextStatement(in.allocator, in.owner_table_id, in.source_table_id, in.source_table, in.limit, in.request) catch |err| return fail(err);
     return .ok;
 }
 

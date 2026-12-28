@@ -148,21 +148,25 @@ pub const Host = struct {
         const self: *Host = @ptrCast(@alignCast(ptr));
         const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .envelope = envelope, .offset = offset, .limit = limit }, .{});
         defer alloc.free(encoded);
-        return pageFrom(alloc, try self.call.call(alloc, .query, encoded));
+        return pageFrom(alloc, try self.call.call(alloc, .query, encoded), false);
     }
 
     fn request(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!resolution.Page {
         const self: *Host = @ptrCast(@alignCast(ptr));
-        const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .request = request_json, .k = k }, .{});
+        const evidence = try @import("enrichment/context_sources.zig").requiresStatementEvidence(alloc, request_json, null);
+        const encoded = if (evidence)
+            try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .request = request_json, .k = k, .statement_evidence = true }, .{})
+        else
+            try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .request = request_json, .k = k }, .{});
         defer alloc.free(encoded);
-        return pageFrom(alloc, try self.call.call(alloc, .request, encoded));
+        return pageFrom(alloc, try self.call.call(alloc, .request, encoded), evidence);
     }
 
     fn scan(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, envelope: []const u8, after: []const u8, limit: u32) anyerror!resolution.Page {
         const self: *Host = @ptrCast(@alignCast(ptr));
         const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .envelope = envelope, .after = after, .limit = limit }, .{});
         defer alloc.free(encoded);
-        return pageFrom(alloc, try self.call.call(alloc, .scan, encoded));
+        return pageFrom(alloc, try self.call.call(alloc, .scan, encoded), false);
     }
 
     fn edges(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: @import("enrichment/context_sources.zig").GraphSpec.Direction, options: resolution.EdgeOptions) anyerror![]resolution.Edge {
@@ -230,23 +234,36 @@ pub const Topology = struct {
     }
 };
 
-fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
+fn pageFrom(alloc: Allocator, owned: []u8, statement_evidence: bool) !resolution.Page {
     defer alloc.free(owned);
     const parsed = try std.json.parseFromSlice(WirePage, alloc, owned, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    const sources = @import("enrichment/context_sources.zig");
+    if (statement_evidence and (!parsed.value.exhausted or parsed.value.rows.len > sources.max_search_k or
+        parsed.value.ranked_primary_table_id != null or parsed.value.ranked_producer_audience != null)) return error.InvalidDependencyState;
     const rows = try alloc.alloc(resolution.Row, parsed.value.rows.len);
     var filled: usize = 0;
     errdefer {
         for (rows[0..filled]) |row| {
             alloc.free(row.key);
             alloc.free(row.value);
+            if (row.statement_artifact_inputs_json) |capture| alloc.free(capture);
         }
         alloc.free(rows);
     }
+    var evidence_bytes: usize = 0;
     for (parsed.value.rows, rows) |src, *dst| {
+        try wire.checkStatementRow(src, statement_evidence, &evidence_bytes);
         const key = try alloc.dupe(u8, src.key);
         errdefer alloc.free(key);
-        dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value), .primary_image = src.primary_image };
+        const value = try alloc.dupe(u8, src.value);
+        errdefer alloc.free(value);
+        dst.* = .{
+            .key = key,
+            .value = value,
+            .primary_image = src.primary_image,
+            .statement_artifact_inputs_json = if (src.statement_artifact_inputs_json) |capture| try alloc.dupe(u8, capture) else null,
+        };
         filled += 1;
     }
     return .{
@@ -258,6 +275,124 @@ fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
             .sources = try alloc.dupe(u64, proof.sources),
         } else null,
     };
+}
+
+test "statement artifact inputs follow SQL and Cypher members without a second artifact lookup" {
+    const a = std.testing.allocator;
+    const ctx = @import("enrichment/context_sources.zig");
+    const dependencies = @import("enrichment/context_dependency_store.zig");
+    const Fixture = struct {
+        sidecar: ?[]const u8,
+        supported: bool = true,
+        expects_evidence: bool = true,
+        reads: usize = 0,
+
+        fn call(ptr: *anyopaque, alloc: Allocator, op: Op, req: []const u8) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (op) {
+                .artifact_inputs_ready => return alloc.dupe(u8, if (self.supported) "1" else "0"),
+                .row_evidence_ready, .inherited_rows_ready => return alloc.dupe(u8, "1"),
+                .request => {
+                    self.reads += 1;
+                    if (self.expects_evidence) {
+                        try std.testing.expect(std.mem.indexOf(u8, req, "\"statement_evidence\":true") != null);
+                    } else try std.testing.expect(std.mem.indexOf(u8, req, "\"statement_evidence\"") == null);
+                    return encodePageAlloc(alloc, &.{.{
+                        .key = @constCast("member"),
+                        .value = @constCast("{\"title\":\"primary\"}"),
+                        .primary_image = true,
+                        .statement_artifact_inputs_json = self.sidecar,
+                    }}, true);
+                },
+                else => return error.UnexpectedContextRead,
+            }
+        }
+    };
+    const capture: wire.CapturedArtifactRowEvidence = .{
+        .capture = .{
+            .values_json = "{\"summary\":{\"label\":\"approved\"}}",
+            .inherited_source_table_ids = &.{"srv:83"},
+            .complete = true,
+        },
+        .rows = &.{wire.CapturedArtifactRowEvidence.Row.fromBound(.{ .table_id = "srv:83", .key = "source", .row_digest = @splat(0x42) })},
+    };
+    const original: wire.StatementArtifactInputs = .{ .capture = capture, .manifests = &.{"{\"version\":1}"} };
+    const approved = try std.json.Stringify.valueAlloc(a, try original.approved(capture.capture.values_json), .{});
+    defer a.free(approved);
+    const replacement: wire.StatementArtifactInputs = .{ .capture = capture, .manifests = &.{"{\"version\":2}"} };
+    const changed = try std.json.Stringify.valueAlloc(a, try replacement.approved(capture.capture.values_json), .{});
+    defer a.free(changed);
+    const wrong_name = try std.json.Stringify.valueAlloc(a, try original.approved("{\"other\":\"unapproved\"}"), .{});
+    defer a.free(wrong_name);
+    var fixture: Fixture = .{ .sidecar = approved };
+    var host: Host = .{ .call = .{ .ptr = &fixture, .call_fn = Fixture.call } };
+    var remote: reader_mod.RemoteReader = .{ .source = host.readSource(), .own_table_id = "srv:71" };
+    const reader = remote.reader();
+    const grant =
+        \\"_antfly_execution_grant_v1":{"principal":"basic:one","signature":"test","artifact_source":"srv:71","artifact_names":["summary"],"artifact_fields":["_artifacts.summary.label","title"]}
+    ;
+    const tail =
+        \\},"limit":1},"fields":["title","_artifacts.summary.label"]}}
+    ;
+    for ([_][]const u8{
+        "{\"s\":{\"query\":{\"sql\":{\"statement\":\"SELECT _id FROM docs\"," ++ grant ++ tail,
+        "{\"s\":{\"query\":{\"cypher\":{\"graph\":\"refs\",\"query\":\"MATCH (n) RETURN n\"," ++ grant ++ tail,
+    }) |json| {
+        var config = try ctx.parsePublicJson(a, json, "");
+        defer config.deinit();
+        var bindings = try ctx.bindAlloc(a, &config, .{ .object = .empty });
+        defer bindings.deinit();
+        fixture.sidecar = approved;
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, result.rendered.json, "approved") != null);
+        try std.testing.expectEqualStrings("srv:83", result.inherited_source_table_ids[0]);
+        // Exact artifact rows cannot prove the membership of an arbitrary
+        // statement. Retain the conservative marker with the producer IDs.
+        try std.testing.expect(!result.inherited_audience_complete);
+        try std.testing.expectEqualStrings(dependencies.incomplete_inherited_audience, result.inherited_source_table_ids[1]);
+        try std.testing.expectEqual(dependencies.sourceRowDigest("{\"title\":\"primary\"}"), result.inputs[0].row_digest.?);
+        fixture.sidecar = changed;
+        var next = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer next.deinit(a);
+        try std.testing.expectEqualStrings(result.rendered.json, next.rendered.json);
+        try std.testing.expect(!std.mem.eql(u8, &result.rendered.fingerprint, &next.rendered.fingerprint));
+        fixture.sidecar = null;
+        try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, resolution.resolveAlloc(a, reader, &bindings, .{}));
+        fixture.sidecar = wrong_name;
+        try std.testing.expectError(error.InvalidDependencyState, resolution.resolveAlloc(a, reader, &bindings, .{}));
+        fixture.supported = false;
+        try std.testing.expectError(error.ContextArtifactsUnavailable, resolution.resolveAlloc(a, reader, &bindings, .{}));
+        fixture.supported = true;
+    }
+    try std.testing.expectEqual(@as(usize, 8), fixture.reads);
+    fixture.expects_evidence = false;
+    fixture.sidecar = null;
+    const primary =
+        \\{"sql":{"statement":"SELECT _id FROM docs","_antfly_execution_grant_v1":{"principal":"basic:one","signature":"test"}},"limit":1}
+    ;
+    var page = try reader.request_fn.?(reader.ptr, a, "", primary, 1);
+    defer page.deinit(a);
+    try std.testing.expect(page.rows[0].statement_artifact_inputs_json == null);
+    fixture.sidecar = approved;
+    try std.testing.expectError(error.StoredDestinationAuthorizationInvalid, reader.request_fn.?(reader.ptr, a, "", primary, 1));
+}
+
+test "statement artifact inputs page owns all evidence across allocation failures" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            const row: resolution.Row = .{
+                .key = @constCast("member"),
+                .value = @constCast("{}"),
+                .primary_image = true,
+                .statement_artifact_inputs_json = "{\"approved\":\"captured\"}",
+            };
+            var page = try pageFrom(a, try encodePageAlloc(a, &.{ row, row }, true), true);
+            defer page.deinit(a);
+            try std.testing.expectEqualStrings(row.statement_artifact_inputs_json.?, page.rows[1].statement_artifact_inputs_json.?);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "json host adapter round trips pages and lookups" {

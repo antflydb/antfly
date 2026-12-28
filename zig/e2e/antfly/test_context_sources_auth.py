@@ -3652,11 +3652,75 @@ def _statement_on_listeners(listeners, key, language, expected, denied):
     return ready, pending
 
 
+def _check_statement_artifact_withdrawal(
+    api, issuer, key, worker, recipient, generator
+):
+    # The graph and its primary rows remain readable. Only the producer of
+    # the requested generated field loses visibility of its consumed row.
+    issuer.put(
+        "/auth/v1/users/writer/row-filters/memberships", {"term": {"active": False}}
+    )
+    bearer = {"Authorization": f"Bearer {key['encoded']}"}
+    path = "/documents/org:alpha:silver"
+    primary = issuer.request_raw(
+        "GET", f"/tables/orgs{path}?fields=title", headers=bearer
+    )
+    assert primary.status_code == 200 and primary.json()["title"] == "Alpha Silver"
+    denied = issuer.request_raw("GET", f"/tables/memberships{path}", headers=bearer)
+    assert denied.status_code == 404
+    if isinstance(api, _QuePaxaArtifactApi):
+        log = api._server.data_log_paths[worker]
+        reason = (
+            "Forbidden"
+            if issuer.url == api._server.data_api_urls[worker]
+            else "StoredDestinationAuthorizationRevoked"
+        )
+    else:
+        log = api._server._server.data_log_path
+        reason = "Forbidden"
+    offset = log.stat().st_size
+    required = {
+        (
+            f"context source capture deferred artifact=org_{language}_generated "
+            f"doc_key_bytes={len(recipient.encode())}: {reason}"
+        ).encode()
+        for language in ("sql", "cypher")
+    }
+    api.batch_write(
+        "people",
+        {"inserts": {recipient: {"body": recipient}}, "sync_level": "write"},
+    )
+
+    def refused():
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream:
+                for expected in tuple(required):
+                    if line.rstrip().endswith(expected):
+                        required.remove(expected)
+        return not required
+
+    assert _wait_until(refused, timeout=30), required
+    row = api.get(
+        f"/tables/people/documents/{recipient}"
+        "?fields=body,_artifacts.org_sql_generated,_artifacts.org_cypher_generated"
+        "&consistency=read_index"
+    )
+    assert row["body"] == recipient
+    assert not row.get("_artifacts")
+    assert not any(
+        "Captured" in prompt
+        for prompt in generator.inputs
+        if prompt.partition("\n")[0] == recipient
+    )
+    assert not generator.errors
+
+
 def _check_statement_key_withdrawal(
-    api, issuer, key, worker, recipient, generator, listeners
+    api, issuer, key, worker, recipient, generator, listeners, statements
 ):
     # The same source remains readable as the writer. Only the credential
-    # sealed into both statements is revoked.
+    # sealed into the statements is revoked.
     source = "/tables/orgs/documents/org:alpha:silver"
     bearer = {"Authorization": f"Bearer {key['encoded']}"}
     allowed = issuer.request_raw("GET", source, headers=bearer, timeout=10)
@@ -3682,7 +3746,7 @@ def _check_statement_key_withdrawal(
             f"context source capture deferred artifact=org_{language} "
             f"doc_key_bytes={len(recipient.encode())}: StoredDestinationAuthorizationRevoked"
         ).encode()
-        for language in ("sql", "cypher")
+        for language in statements
     }
     api.batch_write(
         "people",
@@ -3691,7 +3755,7 @@ def _check_statement_key_withdrawal(
 
     observed = set()
 
-    def both_refused():
+    def all_refused():
         api._server.assert_processes_alive()
         assert not generator.errors
         assert generator.calls_for(recipient) == 0
@@ -3703,7 +3767,7 @@ def _check_statement_key_withdrawal(
                         observed.add(refusal)
         return observed == required
 
-    assert _wait_until(both_refused, timeout=15), required - observed
+    assert _wait_until(all_refused, timeout=15), required - observed
     for voter, listener in enumerate(listeners):
         response = listener.request_raw(
             "GET",
@@ -3731,21 +3795,51 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     for table in ("orgs", "people"):
         _ProjectionTable(api, table, shards, populated=False)
+    _ProjectionTable(api, "memberships", 1, populated=False)
+    orgs = {
+        f"org:{org}:{tier}": {
+            "org": org,
+            "tier": tier,
+            "title": f"{org.title()} {tier.title()}",
+            "body": f"summary {org} {tier}",
+            "membership": f"org:{org}:{tier}",
+        }
+        for org in ("alpha", "beta")
+        for tier in ("gold", "silver")
+    }
+    # The membership relation has no row restrictions. Its keys alone
+    # cannot authorize the corresponding primary rows of orgs.
     api.batch_write(
-        "orgs",
+        "memberships",
         {
             "inserts": {
-                f"org:{org}:{tier}": {
-                    "org": org,
-                    "tier": tier,
-                    "title": f"{org.title()} {tier.title()}",
-                }
-                for org in ("alpha", "beta")
-                for tier in ("gold", "silver")
+                name: {"active": True, "title": f"Captured {org['title']}"}
+                for name, org in orgs.items()
             },
             "sync_level": "full_index",
         },
     )
+    api.put(
+        "/tables/orgs/artifacts/summary/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "member": {
+                    "document": {"table": "memberships", "key_from": "/membership"},
+                    "fields": ["title"],
+                    "required": True,
+                }
+            },
+        ),
+    )
+    api.batch_write("orgs", {"inserts": orgs, "sync_level": "enrichments"})
+    for org_id, org in orgs.items():
+        assert _wait_until(
+            _statement_containing(
+                api, "orgs", org_id, "summary", f"Captured {org['title']}"
+            ),
+            timeout=30,
+        )
     api.post(
         "/graphs/org_graph",
         {"labels": [{"name": "Org", "table": "orgs"}], "relationships": []},
@@ -3766,7 +3860,12 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     _create_user(
         issuer,
         "writer",
-        [("people", "admin"), ("orgs", "read"), ("org_graph", "read", "graph")],
+        [
+            ("people", "admin"),
+            ("orgs", "read"),
+            ("memberships", "read"),
+            ("org_graph", "read", "graph"),
+        ],
     )
     policy = "/auth/v1/users/writer/row-filters/orgs"
     issuer.put(policy, {"term": {"tier": "gold"}})
@@ -3779,13 +3878,26 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     )
     issuer.s.headers["Authorization"] = f"Bearer {key['encoded']}"
     statements = {
-        "sql": {"statement": "SELECT _id FROM orgs ORDER BY _id"},
-        "cypher": {"graph": "org_graph", "query": "MATCH (o:Org) RETURN o"},
+        "sql": {"sql": {"statement": "SELECT _id FROM orgs ORDER BY _id"}},
+        "cypher": {"cypher": {"graph": "org_graph", "query": "MATCH (o:Org) RETURN o"}},
+        "sql_membership": {
+            "sql": {"statement": "SELECT _id FROM memberships ORDER BY _id"},
+            # When only silver is visible, the first membership key is hidden.
+            "limit": 1,
+        },
     }
-    for language, statement in statements.items():
-        source = {"query": {"table": "orgs", language: statement}, "fields": ["title"]}
+    for language in ("sql", "cypher"):
+        statements[f"{language}_generated"] = statements[language]
+    for name, statement in statements.items():
+        language = "sql" if "sql" in statement else "cypher"
+        fields = (
+            ["_artifacts.summary.statement"]
+            if name.endswith("_generated")
+            else ["title"]
+        )
+        source = {"query": {"table": "orgs", **statement}, "fields": fields}
         registered = issuer.put(
-            f"/tables/people/artifacts/org_{language}/enrichment",
+            f"/tables/people/artifacts/org_{name}/enrichment",
             _enrichment(echo_generator, {"orgs": source}),
         )
         assert registered["context_sources"]["orgs"]["reason"] == language
@@ -3814,13 +3926,16 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             {"inserts": {key: {"body": key}}, "sync_level": "enrichments"},
         )
         for language in statements:
+            required = (
+                f"Captured {expected}" if language.endswith("_generated") else expected
+            )
             if isinstance(api, _QuePaxaArtifactApi):
                 ready, pending = _statement_on_listeners(
-                    listeners, key, language, expected, denied
+                    listeners, key, language, required, denied
                 )
             else:
                 ready = _statement_containing(
-                    api, "people", key, f"org_{language}", expected
+                    api, "people", key, f"org_{language}", required
                 )
                 pending = {0: api}
             if _wait_until(ready, timeout=60):
@@ -3870,10 +3985,25 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
     if isinstance(api, _QuePaxaArtifactApi):
         worker, prefix, worker_generation = _statement_recipient(cluster, issuer_index)
     check(prefix + "2", "Alpha Silver", "Alpha Gold")
+    _check_statement_artifact_withdrawal(
+        api,
+        issuer,
+        key,
+        worker if isinstance(api, _QuePaxaArtifactApi) else None,
+        prefix + "projection",
+        echo_generator,
+    )
     if isinstance(api, _QuePaxaArtifactApi):
         generation = worker_generation()
         _check_statement_key_withdrawal(
-            api, issuer, key, worker, prefix + "withdrawn", echo_generator, listeners
+            api,
+            issuer,
+            key,
+            worker,
+            prefix + "withdrawn",
+            echo_generator,
+            listeners,
+            statements,
         )
         assert worker_generation() == generation
         request.node.user_properties.append(

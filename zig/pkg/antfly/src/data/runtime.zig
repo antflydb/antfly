@@ -14817,14 +14817,103 @@ pub const DataServer = struct {
         return a.dupe(u64, routes.group_ids);
     }
 
-    fn contextGroupForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!u64 {
+    const ContextReadIdentity = struct {
+        owner_id: u64,
+        owner_epoch: u64,
+        table_id: u64,
+        table_epoch: u64,
+        table: []const u8,
+        metadata_group_id: u64,
+        incarnation: ?antfly.metadata_api.MetadataClusterIncarnation,
+
+        fn resolve(session: *const antfly.public_api.table_catalog.RoutingSession, request: anytype) !ContextReadIdentity {
+            const owner = (try session.groupFence(request.owner_group_id)) orelse return error.TopologyChanged;
+            const owner_index = session.table_indexes.get(request.owner_table) orelse return error.TopologyChanged;
+            const snapshot = session.snapshot.value;
+            if (snapshot.tables[owner_index].table_id != owner.table_id) return error.TopologyChanged;
+            const table_id = request.source_table_id orelse owner.table_id;
+            const index = session.table_id_indexes.get(table_id) orelse return error.ContextSourceTableUnavailable;
+            return .{
+                .owner_id = owner.table_id,
+                .owner_epoch = owner.topology_epoch,
+                .table_id = table_id,
+                .table_epoch = session.topology_epochs.get(table_id) orelse return error.TopologyChanged,
+                .table = snapshot.tables[index].name,
+                .metadata_group_id = snapshot.metadata_group_id,
+                .incarnation = snapshot.metadata_incarnation,
+            };
+        }
+
+        fn confirm(self: ContextReadIdentity, alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, request: anytype, budget: antfly.public_api.table_catalog.RoutingBudget) !void {
+            var current = try antfly.public_api.table_catalog.RoutingSession.initWithBudget(alloc, source, budget);
+            defer current.deinit();
+            const next = try resolve(&current, request);
+            // Unrelated catalog work can advance the global revision. Only
+            // the participating tables and their physical routes are pinned.
+            if (self.owner_id != next.owner_id or self.owner_epoch != next.owner_epoch or
+                self.table_id != next.table_id or self.table_epoch != next.table_epoch or
+                self.metadata_group_id != next.metadata_group_id or !std.meta.eql(self.incarnation, next.incarnation) or
+                !std.mem.eql(u8, self.table, next.table)) return error.TopologyChanged;
+            try budget.checkpoint();
+        }
+    };
+
+    fn contextGroupRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.context_host.GroupRead) anyerror![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const signal: antfly.raft.transport.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = request.cancellation,
+        };
+        const source = self.read_source.catalog;
+        var budget = source.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = signal.token();
+        try budget.checkpoint();
+        // Cluster startup installs the same coordinator for Raft and
+        // QuePaxa. Only a standalone worker may rely on local admission.
+        if ((self.data_raft != null or self.quepaxa_shards != null) and self.read_source.distributed_router == null)
+            return error.StorageReadTemporarilyUnavailable;
+        return readContextGroup(alloc, source, self.read_source.source(), request, budget);
+    }
+
+    fn readContextGroup(
+        alloc: std.mem.Allocator,
+        source: antfly.public_api.table_catalog.CatalogSource,
+        reads: antfly.public_api.TableReadSource,
+        request: antfly.public_api.context_host.GroupRead,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+    ) ![]u8 {
         const catalog = antfly.public_api.table_catalog;
-        const source = self.write_source.catalog;
-        const deadline = source.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-        const route = try catalog.routedGroupSnapshotUntil(a, source, table_name, key, deadline);
-        const selected = route.route orelse return error.TopologyChanged;
-        return selected.group_id;
+        var session = try catalog.RoutingSession.initWithBudget(alloc, source, budget);
+        defer session.deinit();
+        // Bind the worker and source by physical ID on one cut. The outer
+        // lookup key is empty, so only the captured route identifies the
+        // shard selected by the key inside the context control.
+        const identity = try ContextReadIdentity.resolve(&session, request);
+        const table_id = identity.table_id;
+        const table = identity.table;
+        const group = catalog.resolveGroupForKeyFromRanges(session.tableRanges(table_id), request.key) orelse return error.TopologyChanged;
+        var fence = (try session.groupFence(group)) orelse return error.TopologyChanged;
+        if (fence.table_id != table_id) return error.TopologyChanged;
+        fence.admission_deadline_ns = budget.deadline_ns;
+        fence.admission_deadline_io = budget.io;
+        fence.admission_cancellation = budget.cancellation;
+        var scoped = reads;
+        scoped.route_fence = fence;
+        try budget.checkpoint();
+        var response = (try scoped.lookupGroupLocal(alloc, group, table, "", .{
+            .route_captured_group = true,
+            .relational_topology_json = request.read_json,
+            .execution_deadline_ns = budget.deadline_ns,
+            .execution_io = budget.io,
+            .cancellation = budget.cancellation,
+        }, .read_index)) orelse return error.ContextSourceTableUnavailable;
+        defer response.deinit(alloc);
+        try budget.checkpoint();
+        try identity.confirm(alloc, source, request, budget);
+        const json = response.json;
+        response.json = &.{};
+        return json;
     }
 
     const ContextTableRead = struct {
@@ -14866,16 +14955,19 @@ pub const DataServer = struct {
         return self.context_host.?.anyContextSourcesFrom(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s, source, ContextTableRead.read) catch true;
     }
 
-    fn contextQueryTable(ptr: *anyopaque, a: std.mem.Allocator, id: u64, filtered: bool) !antfly.public_api.context_host.TableInfo {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var snapshot = try self.write_source.catalog.adminSnapshot();
-        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
-        for (snapshot.tables) |t| {
-            if (t.table_id != id) continue;
+    fn contextQueryTable(source: antfly.public_api.table_catalog.CatalogSource, budget: antfly.public_api.table_catalog.RoutingBudget, a: std.mem.Allocator, identity: ContextReadIdentity, filtered: bool) !antfly.public_api.context_host.TableInfo {
+        var snapshot = try source.adminSnapshotWithBudget(budget);
+        defer source.freeAdminSnapshot(&snapshot);
+        if (snapshot.status.metadata_group_id != identity.metadata_group_id or
+            !std.meta.eql(snapshot.status.metadata_incarnation, identity.incarnation)) return error.TopologyChanged;
+        for (snapshot.tables, 0..) |t, index| {
+            try budget.checkpointIndex(index);
+            if (t.table_id != identity.table_id) continue;
+            if (!std.mem.eql(u8, identity.table, t.name)) return error.TopologyChanged;
             const indexes = @import("antfly_local_sources").api_full_text_indexes;
             return .{
-                .table_id = id,
-                .name = try a.dupe(u8, t.name),
+                .table_id = identity.table_id,
+                .name = identity.table,
                 .indexes_json = try a.dupe(u8, t.indexes_json),
                 .primary_text_index = if (filtered) try indexes.selectPublishedFullTextIndexNameAlloc(a, t.schema_json, t.read_schema_json, t.indexes_json, t.full_text_read_index) else null,
             };
@@ -14883,9 +14975,68 @@ pub const DataServer = struct {
         return error.ContextSourceTableUnavailable;
     }
 
-    fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
+    const ContextReadLease = struct {
+        alloc: std.mem.Allocator,
+        source: antfly.public_api.table_catalog.CatalogSource,
+        request: antfly.public_api.context_host.SourceRequest,
+        signal: antfly.raft.transport.http_common.RequestCancellation,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        session: antfly.public_api.table_catalog.RoutingSession,
+        routed: antfly.public_api.ProvisionedTableReadSource,
+        identity: ContextReadIdentity,
+        table: antfly.public_api.context_host.TableInfo,
+
+        fn validate(raw: *anyopaque) !void {
+            const lease: *@This() = @ptrCast(@alignCast(raw));
+            if (lease.request.query_definition != .none) {
+                const current = try contextQueryTable(lease.source, lease.budget, lease.alloc, lease.identity, lease.request.query_definition == .filtered);
+                if (!std.mem.eql(u8, current.indexes_json, lease.table.indexes_json) or
+                    !std.mem.eql(u8, current.primary_text_index orelse "", lease.table.primary_text_index orelse "")) return error.TopologyChanged;
+            }
+            try lease.identity.confirm(lease.alloc, lease.source, lease.request, lease.budget);
+        }
+
+        fn close(raw: *anyopaque) void {
+            const lease: *@This() = @ptrCast(@alignCast(raw));
+            lease.session.deinit();
+            lease.alloc.destroy(lease);
+        }
+    };
+
+    fn openContextRead(ptr: *anyopaque, a: std.mem.Allocator, request: antfly.public_api.context_host.SourceRequest) !antfly.public_api.context_host.SourceRead {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.read_source.source();
+        if ((self.data_raft != null or self.quepaxa_shards != null) and self.read_source.distributed_router == null)
+            return error.StorageReadTemporarilyUnavailable;
+        const lease = try a.create(ContextReadLease);
+        errdefer a.destroy(lease);
+        lease.alloc = a;
+        lease.source = self.read_source.catalog;
+        lease.request = request;
+        lease.signal = .{ .borrowed = &self.background_jobs_shutdown, .borrowed_token = request.cancellation };
+        const native: antfly.public_api.table_catalog.RoutingBudget = .{
+            .deadline_ns = platform_time.monotonicNs() +| 30 * std.time.ns_per_s,
+            .cancellation = lease.signal.token(),
+        };
+        lease.budget = lease.source.budget(lease.source.deadlineFrom(native));
+        lease.budget.cancellation = native.cancellation;
+        lease.session = try antfly.public_api.table_catalog.RoutingSession.initWithBudget(a, lease.source, lease.budget);
+        errdefer lease.session.deinit();
+        lease.identity = try ContextReadIdentity.resolve(&lease.session, request);
+        lease.routed = self.read_source;
+        lease.routed.catalog = lease.session.catalog();
+        lease.table = switch (request.query_definition) {
+            .none => .{ .table_id = lease.identity.table_id, .name = lease.identity.table, .indexes_json = "{}" },
+            .indexes, .filtered => try contextQueryTable(lease.source, lease.budget, a, lease.identity, request.query_definition == .filtered),
+        };
+        return .{
+            .ptr = lease,
+            .owner_table_id = lease.identity.owner_id,
+            .table = lease.table,
+            .reads = lease.routed.source(),
+            .budget = native,
+            .validate_fn = ContextReadLease.validate,
+            .close_fn = ContextReadLease.close,
+        };
     }
 
     fn contextCollect(a: std.mem.Allocator, indexes_json: []const u8) anyerror![]const antfly.db.types.EnrichmentConfig {
@@ -14897,7 +15048,7 @@ pub const DataServer = struct {
         a: std.mem.Allocator,
         request: @import("../api/context_statement_transport.zig").Request,
         cancellation: antfly.db.types.CancellationToken,
-    ) anyerror![]const []const u8 {
+    ) anyerror![]const @import("../api/context_statement_transport.zig").Member {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const transport = @import("../api/context_statement_transport.zig");
         if (try request.destination(a)) |authority| {
@@ -18240,10 +18391,9 @@ pub const DataServer = struct {
             .begin_work_fn = beginContextWork,
             .propose_work_fn = proposeContextWork,
             .groups_fn = contextGroups,
-            .group_for_key_fn = contextGroupForKey,
+            .group_read_fn = contextGroupRead,
             .tables_fn = contextTables,
-            .query_table_fn = contextQueryTable,
-            .reads_fn = contextReads,
+            .open_read_fn = openContextRead,
             .collect = .{ .collect_fn = contextCollect },
             .parse_query_fn = contextParseQuery,
             .statement_fn = contextStatement,
@@ -64138,6 +64288,121 @@ fn consumerTests() type {
             var topology = try PlacementTopologyIndex.init(std.testing.allocator, &partial);
             defer topology.deinit();
             try std.testing.expect(topology.initialVoters(704) == null);
+        }
+
+        test "context group reads bind source identity and split boundary through owner admission" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog;
+            const Probe = struct {
+                tables: [2]antfly.metadata.table_manager.TableRecord = .{
+                    .{ .table_id = 7, .name = "docs" },
+                    .{ .table_id = 9, .name = "profiles" },
+                },
+                ranges: [3]antfly.metadata.table_manager.RangeRecord = .{
+                    .{ .table_id = 7, .group_id = 71, .range_id = 701, .start_key = "", .end_key = "m" },
+                    .{ .table_id = 7, .group_id = 72, .range_id = 702, .start_key = "m" },
+                    .{ .table_id = 9, .group_id = 91, .range_id = 901, .start_key = "" },
+                },
+                captures: usize = 0,
+                dispatches: usize = 0,
+                deadline: ?u64 = null,
+                closing: std.atomic.Value(bool) = .init(false),
+                moved: bool = false,
+                replace_on_reply: bool = false,
+                replaced: bool = false,
+                close_on_reply: bool = false,
+
+                fn snapshot(raw: *anyopaque, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.captures += 1;
+                    self.deadline = deadline_ns;
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = @splat(if (self.replaced) '2' else '1'), .catalog_revision = 11, .tables = &self.tables, .ranges = &self.ranges };
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.CatalogRoutingSnapshot) void {}
+                fn lookup(raw: *anyopaque, allocator: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, group: u64, table: []const u8, key: []const u8, opts: antfly.db.types.LookupOptions, consistency: antfly.raft.ReadConsistency) !?antfly.public_api.table_reads.LookupResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.dispatches += 1;
+                    const own = self.dispatches == 1;
+                    try std.testing.expectEqualStrings(if (own) "docs" else "profiles", table);
+                    try std.testing.expectEqual(@as(u64, if (own) 7 else 9), fence.table_id);
+                    try std.testing.expectEqual(@as(u64, if (own) 72 else 91), group);
+                    try std.testing.expectEqual(group, fence.route.group_id);
+                    try std.testing.expectEqual(@as(u64, if (own) 702 else 901), fence.route.range_id);
+                    try std.testing.expectEqual(11, fence.catalog_revision);
+                    try std.testing.expect(fence.topology_epoch != 0);
+                    try std.testing.expectEqual(.read_index, consistency);
+                    try std.testing.expect(@import("antfly_local_sources").api_table_read_source.PrivateLookup.isCapturedGroupRead(key, opts));
+                    try std.testing.expect(self.deadline != null);
+                    try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns);
+                    try std.testing.expectEqual(self.deadline, fence.admission_deadline_ns);
+                    if (self.moved) return error.TopologyChanged;
+                    if (self.replace_on_reply) self.replaced = true;
+                    if (self.close_on_reply) {
+                        self.closing.store(true, .release);
+                        try std.testing.expect(opts.cancellation.?.isCancelled());
+                        try std.testing.expect(fence.admission_cancellation.isCancelled());
+                    }
+                    return .{ .version = 1, .json = try allocator.dupe(u8, "{}") };
+                }
+            };
+            var probe = Probe{};
+            const source: catalog.CatalogSource = .{ .ptr = &probe, .vtable = &.{
+                .admin_snapshot = undefined,
+                .free_admin_snapshot = undefined,
+                .routing_snapshot = Probe.snapshot,
+                .linearizable_routing_snapshot = Probe.snapshot,
+                .free_routing_snapshot = Probe.release,
+            } };
+            const reads: antfly.public_api.TableReadSource = .{ .ptr = &probe, .vtable = &.{
+                .lookup = undefined,
+                .scan = undefined,
+                .query = undefined,
+                .lookup_group_local_routed = Probe.lookup,
+            } };
+            var budget = source.budget(null);
+            budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+            budget.cancellation = .fromAtomic(&probe.closing);
+            var request: antfly.public_api.context_host.GroupRead = .{
+                .owner_group_id = 71,
+                .owner_table = "docs",
+                .source_table_id = null,
+                .key = "m",
+                .read_json = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifacts\",\"key\":\"m\",\"names\":[\"tag\"]}}",
+                .cancellation = budget.cancellation,
+            };
+            for ([_]?u64{ null, 9 }) |source_id| {
+                request.source_table_id = source_id;
+                const result = try DataServer.readContextGroup(alloc, source, reads, request, budget);
+                defer alloc.free(result);
+                try std.testing.expectEqualStrings("{}", result);
+            }
+            try std.testing.expectEqual(4, probe.captures);
+            try std.testing.expectEqual(2, probe.dispatches);
+            // A dropped source and a reassigned worker must both fail
+            // before dispatch, even when their table names still exist.
+            probe.tables[1].table_id = 10;
+            probe.ranges[2].table_id = 10;
+            try std.testing.expectError(error.ContextSourceTableUnavailable, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.tables[1].table_id = 9;
+            probe.ranges[2].table_id = 9;
+            request.owner_group_id = 91;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            request.owner_group_id = 71;
+            try std.testing.expectEqual(2, probe.dispatches);
+            // A moved destination is never retried as an unfenced lookup.
+            probe.moved = true;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.moved = false;
+            // Matching numeric table and range IDs do not authorize a
+            // completed result after the catalog has been replaced.
+            probe.replace_on_reply = true;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.replace_on_reply = false;
+            probe.close_on_reply = true;
+            try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            try std.testing.expectEqual(10, probe.captures);
+            try std.testing.expectEqual(5, probe.dispatches);
         }
 
         test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {

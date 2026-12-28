@@ -6503,6 +6503,88 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("reader.route_fence=fence", lookup)
         self.assertIn(".admission_cancellation=context.cancellation", lookup)
         self.assertIn(".admission_deadline_ns=context.deadline_ns", lookup)
+        self.assertIn("fence.admission_sql_relation_owner=", lookup)
+        self.assertIn("fence.admission_relation_minter=", lookup)
+
+    def test_context_worker_reads_bind_source_and_worker_before_dispatch(self):
+        src = ROOT / "antfly/src"
+        host = (src / "api/context_host.zig").read_text()
+        group = function_flow(host, "groupRead")
+        self.assertNotIn("group_for_key_fn", host)
+        self.assertIn(".source_table_id=source_id", group)
+        self.assertIn(".owner_group_id=group_id", group)
+        self.assertIn(".cancellation=cancellation", group)
+        call = group.index("p.group_read_fn(")
+        self.assertIn("cancellation.check()", group[:call])
+        self.assertIn("cancellation.check()", group[call:])
+        runtime = (src / "data/runtime.zig").read_text()
+        identity = runtime.split("const ContextReadIdentity = struct", 1)[1]
+        resolve = function_flow(identity, "resolve")
+        for value in (
+            "session.groupFence(request.owner_group_id)",
+            "session.table_indexes.get(request.owner_table)",
+            "session.table_id_indexes.get(table_id)",
+            "session.topology_epochs.get(table_id)",
+        ):
+            self.assertIn(value, resolve)
+        confirm = function_flow(identity, "confirm")
+        self.assertIn("resolve(&current,request)", confirm)
+        for value in ("table_id", "owner_id", "table_epoch", "owner_epoch"):
+            self.assertIn(f"self.{value}!=next.{value}", confirm)
+        read = function_flow(runtime, "readContextGroup")
+        before, after = read.split("scoped.lookupGroupLocal(", 1)
+        for step in (
+            "RoutingSession.initWithBudget(",
+            "ContextReadIdentity.resolve(&session,request)",
+            "session.tableRanges(table_id),request.key",
+            "session.groupFence(group)",
+            "scoped.route_fence=fence",
+        ):
+            self.assertIn(step, before)
+        for option in (
+            ".route_captured_group=true",
+            ".execution_deadline_ns=budget.deadline_ns",
+            ".cancellation=budget.cancellation",
+            ".read_index",
+        ):
+            self.assertIn(option, after)
+        self.assertLess(after.index("budget.checkpoint()"), after.index("returnjson"))
+        self.assertLess(after.index("identity.confirm("), after.index("returnjson"))
+
+    def test_context_selection_and_hydration_share_the_authorized_source(self):
+        src = ROOT / "antfly/src"
+        host = (src / "api/context_host.zig").read_text()
+        runtime = (src / "data/runtime.zig").read_text()
+        self.assertNotIn("reads_fn", host)
+        dispatch = function_flow(host, "callWithCancellation")
+        for op, following in (
+            ("lookup", "query"),
+            ("query", "scan"),
+            ("scan", "edges"),
+            ("request", "topology"),
+        ):
+            branch = dispatch.split(f".{op}=>", 1)[1].split(f".{following}=>", 1)[0]
+            self.assertIn("self.openRead(", branch)
+            self.assertIn("deferread.close()", branch)
+            self.assertIn("returnread.release(", branch)
+            self.assertNotIn("returnhost_json.encodePageAlloc(", branch)
+        self.assertIn(".source_table_id=read.table.table_id", dispatch)
+        self.assertIn("hydrateMembers(read,", dispatch)
+        member = function_flow(host, "hydrateMembers")
+        self.assertIn("rows.len!=members.len", member)
+        self.assertIn("sourceRowDigest(row.value)", member)
+        self.assertIn("&member.source_digest", member)
+        lease = function_flow(runtime, "openContextRead")
+        self.assertIn("RoutingSession.initWithBudget(", lease)
+        self.assertIn("ContextReadIdentity.resolve(&lease.session,request)", lease)
+        self.assertIn("lease.routed.catalog=lease.session.catalog()", lease)
+        self.assertIn(".reads=lease.routed.source()", lease)
+        delivery = function_flow(
+            host.split("pub const SourceRead = struct", 1)[1], "release"
+        )
+        self.assertLess(
+            delivery.index("self.validate_fn("), delivery.index("returnbytes")
+        )
 
     def test_dependency_reports_confirm_row_visibility_after_polling(self):
         server = (ROOT / "antfly/src/api/http_server.zig").read_text()
@@ -6898,13 +6980,36 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         revision = flow.index("authorization_revision.load(.acquire)")
         grant = flow.index("tryauthorizer.verifySignature(", revision)
         admit = flow.index("tryProducerRead.init(self.alloc,manager,revision,", grant)
-        dispatch = flow.index("switch(kind)", admit)
-        release = flow.index("tryread.confirm();", dispatch)
+        capture = flow.index("trysource.capture(a,self,context)", admit)
+        rights = flow.index(
+            "tryself.authorizedReadFilter(a,context,admitted.logical)", capture
+        )
+        enrolled = flow.index("trysource.requireDeclaration(", rights)
+        dispatch = flow.index("switch(kind)", enrolled)
+        hydrate = flow.index("trysource.authorizeMembers(", dispatch)
+        generated = flow.index("trysource.authorizeArtifacts(", hydrate)
+        current = flow.index(
+            "tryadmitted.confirm(trysource.capture(a,self,context))", generated
+        )
+        release = flow.index("tryread.confirm();", current)
         self.assertIn("&read.identity,context,", flow[dispatch:release])
-        self.assertIn("executeContextSqlRead(self,alloc,&read,", flow[dispatch:release])
+        self.assertIn(
+            "executeContextSqlRead(self,scratch,&read,", flow[dispatch:release]
+        )
         self.assertIn("std.crypto.secureZero(u8,result);", flow[dispatch:release])
-        self.assertEqual(flow.count("returnresult;"), 1)
-        self.assertIn("returnresult;", flow[release:])
+        self.assertIn("trysources.sqlResultKeysAlloc", flow[dispatch:hydrate])
+        self.assertIn("trysources.cypherResultKeysAlloc", flow[dispatch:hydrate])
+        self.assertNotIn("returnresult;", flow)
+        self.assertEqual(flow.count("StatementSource.copyMembers("), 1)
+        self.assertIn(
+            "returntryStatementSource.copyMembers(alloc,members);", flow[release:]
+        )
+
+        membership = function_flow(server, "authorizeMembers")
+        load = membership.index("trysource.hydrateDocuments(")
+        check = membership.index("!trypredicate.matchesStored(scratch,key,image)", load)
+        membership.index(".source_digest=@import(", check)
+        membership.index("sourceRowDigest(image)", check)
 
         start = server.index("const ProducerRead = struct")
         end = server.index("\n    };", start)
@@ -6921,6 +7026,49 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         sql = "".join(t.value for t in tokens(handler[start:end]))
         self.assertIn("constcontext=read.context();", sql)
         self.assertIn(".identity=identity,.context=context,", sql)
+
+    def test_statement_issuer_releases_only_approved_generated_inputs(self):
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        seal = function_flow(server, "sealContextStatements")
+        binding = seal.index("parts.projection.?.source=tryhost.identityAlloc(")
+        sign = seal.index("parts.payloadAlloc(", binding)
+        seal.index("tryprojection.attach(a,&grant)", sign)
+        enrollment = function_flow(server, "requireDeclaration")
+        self.assertIn(
+            "projection.matches(self.table_id,source.fields,source.artifact_names)",
+            enrollment,
+        )
+        self.assertIn(
+            "authenticatedandsource.artifact_names.len!=0)returnerror.Forbidden",
+            enrollment,
+        )
+        capture = function_flow(server, "authorizeArtifacts")
+        route = capture.index("table_catalog.routedGroupSnapshotUntil(")
+        owner = capture.index("fence.table_id!=self.table_id", route)
+        send = capture.index("tryserver.contextGroupRead(", owner)
+        approve = capture.index("tryself.approvedInputs(", send)
+        self.assertIn('.op="statement_artifact_inputs"', capture[send:approve])
+        self.assertIn(".own_table_id=projection.source", capture[send:approve])
+        self.assertIn(".key=member.key", capture[send:approve])
+        self.assertIn(".source_digest=member.source_digest", capture[send:approve])
+        budget = capture.index("size>transport.max_reply_bytes", approve)
+        capture.index(
+            "member.statement_artifact_inputs_json=trya.dupe(u8,approved)", budget
+        )
+        checks = function_flow(server, "approvedInputs")
+        validated = checks.index("tryevidence.capture.resolved(a)")
+        matched = checks.index("tryevidence.capture.statementValues(", validated)
+        producer = checks.index("tryserver.canReadArtifactManifest(", matched)
+        missing = checks.index(
+            "if(value!=.null)returnerror.InvalidDependencyState;", producer
+        )
+        historical = checks.index("server.requireDerivedProjectionReads(", missing)
+        audience = checks.index("tryaudience.confirm(inputs)", historical)
+        issue = checks.index(
+            "tryevidence.approved(tryprojection.projectValues(a,values))", audience
+        )
+        self.assertIn("Stringify.valueAlloc(a,sidecar,", checks[issue:])
+        self.assertNotIn("Stringify.valueAlloc(a,evidence,", checks)
 
     def test_clustered_statements_route_only_to_the_bound_issuer(self):
         api = ROOT / "antfly/src/api"
@@ -6955,8 +7103,42 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         serve.index("tryreq.members(", check)
         self.assertNotIn("fetch(", serve)
         fetch = function_flow(transport, "fetch")
-        verified = fetch.index("!authentic(response.body,config.secret,bytes[")
-        fetch.index("parseFromSliceLeaky(", verified)
+        self.assertIn("openMembers(a,config.secret,bytes[", fetch)
+        frame = function_flow(transport, "openMembers")
+        verified = frame.index("!authentic(bytes,secret,parent)")
+        allocated = frame.index("a.alloc(Member,count)")
+        self.assertIn("count>limit", frame[verified:allocated])
+        self.assertIn("count>in.len/member_overhead", frame[verified:allocated])
+        self.assertIn(".source_digest=", frame[allocated:])
+        self.assertIn("in.len!=0", frame[allocated:])
+
+    def test_statement_inputs_use_the_authorized_capture_without_a_second_lookup(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        host = (ROOT / "antfly/src/api/context_host.zig").read_text()
+        body = function_flow(host, "hydrateMembers")
+        mode = body.index("statement_evidence!=(member.statement_artifact_inputs_json")
+        checked = body.index("sourceRowDigest(row.value)", mode)
+        body.index("row.statement_artifact_inputs_json=", checked)
+        wire = (db / "context_host_wire.zig").read_text()
+        self.assertIn(
+            '"statement_artifact_inputs"',
+            function_flow(wire, "isPrivateArtifactEvidenceRead"),
+        )
+        limited = function_flow(wire, "checkStatementRow")
+        self.assertIn("required!=(row.statement_artifact_inputs_json", limited)
+        self.assertIn("!row.primary_image", limited)
+        self.assertIn("sources.max_max_bytes", limited)
+        resolution = (db / "enrichment/context_resolution.zig").read_text()
+        page = function_flow(resolution, "resolveSearch")
+        require = page.index("requiresStatementEvidence(")
+        valid = page.index("checkStatementRow(", require)
+        page.index("logicalRow(", valid)
+        project = function_flow(resolution, "logicalRow")
+        approved = project.index("wire.ApprovedStatementInputs")
+        bound = project.index("audience.includeStatement(", approved)
+        done = project.index("returnrow", bound)
+        for reader in ("reader.artifact_inputs_fn", "reader.artifacts_fn"):
+            self.assertLess(done, project.index(reader))
 
     def test_buffered_queries_revalidate_before_batch_delivery(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()

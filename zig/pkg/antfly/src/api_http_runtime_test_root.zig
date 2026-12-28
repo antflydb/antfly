@@ -26,6 +26,8 @@ test {
     _ = @import("api/relational_expression_contract.zig");
     _ = @import("api/row_policy_publication_coordinator.zig");
     _ = @import("api/retained_read_rpc.zig");
+    _ = @import("api/context_host.zig");
+    _ = @import("api/context_statement_transport.zig");
     _ = @import("api/replication_subscription_apply.zig");
     _ = @import("antfly_local_sources").api_batch;
 }

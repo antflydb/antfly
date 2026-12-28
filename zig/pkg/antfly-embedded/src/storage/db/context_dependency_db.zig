@@ -273,15 +273,31 @@ pub fn artifactValuesJsonAlloc(alloc: Allocator, primary: *docstore_mod.DocStore
 /// Both point reads and prefix scans run on the same storage transaction.
 /// The caller owns the arena used for the response and its source identities.
 pub fn captureArtifactInputs(a: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64, include_rows: bool) !@import("context_host_wire.zig").CapturedArtifactRowEvidence {
-    const artifacts = try a.alloc(Artifact, names.len);
     manager.catalog_mutex.lockShared();
     defer manager.catalog_mutex.unlockShared();
-    classifyArtifacts(manager, names, artifacts);
     var snapshot = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
     defer snapshot.abort();
-    var reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    return captureArtifactInputsLocked(a, &snapshot, manager, doc_key, names, own_table_id, include_rows, null);
+}
+
+/// Borrow the transaction that reproduced the policy-checked primary image.
+/// Keep the matching publications in the caller's arena for issuer approval.
+pub fn captureStatementArtifactInputs(a: Allocator, snapshot: *docstore_mod.DocStore.Txn, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64) !@import("context_host_wire.zig").StatementArtifactInputs {
+    const manifests = try a.alloc(?[]const u8, names.len);
+    @memset(manifests, null);
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    const capture = try captureArtifactInputsLocked(a, snapshot, manager, doc_key, names, own_table_id, true, manifests);
+    if (!capture.capture.complete) return error.ArtifactLineageUnavailable;
+    return .{ .capture = capture, .manifests = manifests };
+}
+
+fn captureArtifactInputsLocked(a: Allocator, snapshot: *docstore_mod.DocStore.Txn, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64, include_rows: bool, manifests: ?[]?[]const u8) !@import("context_host_wire.zig").CapturedArtifactRowEvidence {
+    const artifacts = try a.alloc(Artifact, names.len);
+    classifyArtifacts(manager, names, artifacts);
+    var reader: store.TxnReader(docstore_mod.DocStore.Txn) = .{ .txn = snapshot };
     var audience: InputAudience = .{ .own_table_id = own_table_id, .rows_complete = include_rows };
-    const values = try artifactValuesFromReaderAlloc(a, reader.reader(), doc_key, names, artifacts, .{ .manager = manager, .audience = &audience });
+    const values = try artifactValuesFromReaderAlloc(a, reader.reader(), doc_key, names, artifacts, .{ .manager = manager, .audience = &audience, .manifests = manifests });
     std.mem.sort([]const u8, audience.identities.keys(), {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
@@ -361,11 +377,16 @@ const InputAudience = struct {
     }
 
     fn captureAsset(self: *InputAudience, a: Allocator, reader: store.Reader, doc_key: []const u8, cfg: anytype, payload: []const u8) !void {
+        return self.captureAssetManifest(a, reader, doc_key, cfg, payload, null);
+    }
+
+    fn captureAssetManifest(self: *InputAudience, a: Allocator, reader: store.Reader, doc_key: []const u8, cfg: anytype, payload: []const u8, manifest_out: ?*?[]const u8) !void {
         const encoded = (try store.loadBoundManifest(a, reader, doc_key, cfg.name, payload)) orelse {
             self.complete = false;
             return;
         };
-        defer a.free(encoded);
+        defer if (manifest_out == null) a.free(encoded);
+        if (manifest_out) |slot| slot.* = encoded;
         var manifest = try store.decodeManifestAlloc(a, encoded);
         defer manifest.deinit();
         const fields = manifest.value().object;
@@ -560,9 +581,11 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '{');
-    for (names, artifacts) |name, artifact| {
+    var manifest_bytes: usize = 0;
+    for (names, artifacts, 0..) |name, artifact, i| {
         const kind = artifact.kind;
         if (comptime @TypeOf(capture) != @TypeOf(null)) {
+            if (capture.manifests != null and kind != .asset) return error.ArtifactLineageUnavailable;
             if (kind != .asset) capture.audience.complete = false;
         }
         if (artifact.fields.len != 0 and kind != .asset) continue;
@@ -579,8 +602,23 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
                 // Manifest reads invalidate borrowed values from this transaction.
                 if (try reader.get(alloc, key)) |raw| {
                     defer alloc.free(raw);
-                    try capture.audience.captureAsset(alloc, reader, doc_key, cfg, raw);
+                    if (capture.manifests) |manifests| {
+                        if (raw.len +| manifest_bytes +| out.items.len > ctx.max_max_bytes) return error.ContextBudgetExceeded;
+                        try capture.audience.captureAssetManifest(alloc, reader, doc_key, cfg, raw, &manifests[i]);
+                        const manifest = manifests[i] orelse return error.ArtifactLineageUnavailable;
+                        manifest_bytes +|= manifest.len;
+                        if (raw.len +| manifest_bytes +| out.items.len > ctx.max_max_bytes) return error.ContextBudgetExceeded;
+                    } else try capture.audience.captureAsset(alloc, reader, doc_key, cfg, raw);
                     try appendPayloadValue(alloc, &out, raw, artifact.fields);
+                } else if (capture.manifests != null) {
+                    // A missing payload for a published version is an
+                    // inconsistent cut, never an authorized null value.
+                    if (try store.loadState(alloc, reader, null, doc_key, name)) |loaded| {
+                        var state = loaded;
+                        defer state.deinit(alloc);
+                        if (state.published_version != 0) return error.ArtifactLineageUnavailable;
+                    }
+                    capture.audience.rows_complete = false;
                 } else capture.audience.complete = false;
             } else if (try reader.view(key)) |raw| {
                 try appendPayloadValue(alloc, &out, raw, artifact.fields);
@@ -628,6 +666,9 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key
         }
         if (out.items.len == start) {
             if (artifact.fields.len == 0) try out.appendSlice(alloc, "null") else out.shrinkRetainingCapacity(before);
+        }
+        if (comptime @TypeOf(capture) != @TypeOf(null)) {
+            if (capture.manifests != null and out.items.len +| manifest_bytes >= ctx.max_max_bytes) return error.ContextBudgetExceeded;
         }
     }
     try out.append(alloc, '}');

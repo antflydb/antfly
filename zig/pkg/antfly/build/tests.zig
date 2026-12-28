@@ -291,6 +291,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "source vector payloads writable startup reclaims abandoned temporary outputs",
             "enrolled source vector payloads reopen encrypted",
             "db context sources evaluate antfly filter trees with storage row filters",
+            "statement artifact inputs",
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -3841,6 +3842,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "document artifact routes declare",
         "artifact operations apply source document",
         "API catalog adapter preserves compact routing for artifact reads",
+        "context statement issuer",
+        "context host preserves physical source identity",
+        "context host withholds changed statement images",
     };
     const artifact_http_tests = b.addTest(.{
         .name = "artifact-http-tests",

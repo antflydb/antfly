@@ -41,6 +41,8 @@ pub const Row = struct {
     value: []u8,
     /// The trusted reader obtained this entire value from primary storage.
     primary_image: bool = false,
+    /// Owned by the page. Only a statement issuer can supply these inputs.
+    statement_artifact_inputs_json: ?[]const u8 = null,
 
     fn lineageDigest(self: Row, enabled: bool) ?store.Digest {
         return if (enabled and self.primary_image) store.sourceRowDigest(self.value) else null;
@@ -70,6 +72,7 @@ pub const Page = struct {
         for (self.rows) |row| {
             alloc.free(row.key);
             alloc.free(row.value);
+            if (row.statement_artifact_inputs_json) |capture| alloc.free(capture);
         }
         alloc.free(self.rows);
         self.* = undefined;
@@ -506,7 +509,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                     try absent.append(a, .{ .source = source_name, .table_id = table_identity, .key = key, .revision = @splat(0) });
                     continue;
                 };
-                const parsed = try logicalRow(&work, row, reader, source, key, raw);
+                const parsed = try logicalRow(&work, row, reader, source, key, raw, null);
                 const member = ctx.ConsumedInput{ .key = key, .projection = try ctx.projectAlloc(scratch, parsed, source.fields) };
                 if (member.projection.len > source.max_bytes) return error.ContextBudgetExceeded;
                 const members = try scratch.alloc(ctx.ConsumedInput, 1);
@@ -558,9 +561,9 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     // downstream producer. Preserve the legacy absence of evidence instead.
     // When generated values were captured, retain their identities and
     // the explicit incomplete marker, including for a failed corpus proof.
-    if (attest_ranked and !audience.complete and reader.artifact_inputs_fn == null)
+    if (attest_ranked and !audience.complete and reader.artifact_inputs_fn == null and audience.statement_inputs == null)
         audience.identities.clearRetainingCapacity();
-    const record_audience = reader.artifact_inputs_fn != null or (attest_ranked and audience.complete);
+    const record_audience = audience.statement_inputs != null or reader.artifact_inputs_fn != null or (attest_ranked and audience.complete);
     var rendered = try ctx.renderAlloc(alloc, resolved);
     errdefer {
         var r = rendered;
@@ -597,6 +600,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             hash.update(identity);
             hash.update(&.{0});
         }
+        if (audience.statement_inputs) |*statement| hash.update(&statement.finalResult());
         rendered.fingerprint = hash.finalResult();
     }
     if (capture_row_images) {
@@ -668,11 +672,31 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
 }
 
 const InputAudience = struct {
+    statement_inputs: ?std.crypto.hash.sha2.Sha256 = null,
     identities: std.StringArrayHashMapUnmanaged(void) = .empty,
     complete: bool = true,
     rows_complete: bool = true,
     rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
     row_key_bytes: usize = 0,
+
+    fn beginStatement(self: *InputAudience, query_identity: store.Digest) void {
+        if (self.statement_inputs == null) {
+            self.statement_inputs = std.crypto.hash.sha2.Sha256.init(.{});
+            self.statement_inputs.?.update("antfly-context-statement-evidence-v1\x00");
+        }
+        self.statement_inputs.?.update(&.{0});
+        self.statement_inputs.?.update(&query_identity);
+    }
+
+    fn includeStatement(self: *InputAudience, key: []const u8, encoded: []const u8) void {
+        self.statement_inputs.?.update(&.{1});
+        for ([_][]const u8{ key, encoded }) |part| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, part.len, .little);
+            self.statement_inputs.?.update(&length);
+            self.statement_inputs.?.update(part);
+        }
+    }
 
     fn includeCorpus(self: *InputAudience, a: Allocator, identity: []const u8) !void {
         self.rows_complete = false;
@@ -716,9 +740,19 @@ const InputAudience = struct {
 
 /// Parse a row and, when the source reads generated artifacts, attach them
 /// under `_artifacts` so projections and predicates see one logical row.
-fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8) !std.json.Value {
+fn logicalRow(work: *Workspace, a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8, statement_inputs: ?[]const u8) !std.json.Value {
     const audience = work.audience;
     var row = try ctx.readRow(a, source, raw);
+    if (statement_inputs) |encoded| {
+        if (row != .object) return error.InvalidDependencyState;
+        const wire = @import("../context_host_wire.zig");
+        const approved = try std.json.parseFromSliceLeaky(wire.ApprovedStatementInputs, a, encoded, .{});
+        const values = try approved.capture.statementValues(a, source.artifact_names);
+        try audience.include(work.keep, try approved.capture.resolved(a));
+        audience.includeStatement(key, encoded);
+        try row.object.put(a, "_artifacts", values);
+        return row;
+    }
     if (source.artifact_names.len == 0 or row != .object) return row;
     const values = if (reader.artifact_inputs_fn) |capture_fn| captured: {
         const capture = try capture_fn(reader.ptr, a, source.table_id, key, source.artifact_names);
@@ -916,7 +950,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                     previous = row.key;
                 } else if (seen.contains(row.key)) continue;
                 const tmp = work.nextRow();
-                const parsed = try logicalRow(work, tmp, reader, source, row.key, row.value);
+                const parsed = try logicalRow(work, tmp, reader, source, row.key, row.value, null);
                 if (!try ctx.rowMatchesKeyed(tmp, bound, row.key, parsed, reader.row_filter)) continue;
                 const key = if (key_ordered and source.order_by != null) row.key else try a.dupe(u8, row.key);
                 if (!key_ordered) try seen.put(a, key, {});
@@ -1018,7 +1052,7 @@ fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuple
         if (source.isLive()) try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = ctx.documentTuple(bound.spec, v.key) });
         const row_alloc = work.nextRow();
         const raw = try reader.lookup_fn(reader.ptr, row_alloc, source.table_id, v.key);
-        const row: ?std.json.Value = if (raw) |doc| try logicalRow(work, row_alloc, reader, source, v.key, doc) else null;
+        const row: ?std.json.Value = if (raw) |doc| try logicalRow(work, row_alloc, reader, source, v.key, doc, null) else null;
         if (filtered) {
             const candidate = row orelse continue;
             if (!try ctx.filterMatches(row_alloc, bound, v.key, candidate, reader.row_filter)) continue;
@@ -1051,6 +1085,17 @@ fn resolveSearch(work: *Workspace, reader: Reader, bound: *const ctx.Bound, atte
         return &.{};
     }
     const s = source.search;
+    const identity = reader.identity(source.table_id);
+    const statement_inputs = try ctx.requiresStatementEvidence(alloc, bound.search_request, .{
+        .names = source.artifact_names,
+        .fields = source.fields,
+        .table_id = identity,
+    });
+    if (statement_inputs) {
+        if (store.parseServerTableIdentity(identity) == null or
+            (reader.artifact_inputs_ready_fn != null and reader.artifact_inputs_fn == null)) return error.ContextArtifactsUnavailable;
+        audience.beginStatement(bound.query_identity);
+    }
     var page = if (s.request.len != 0) blk: {
         const request_fn = reader.request_fn orelse return error.ContextSearchUnavailable;
         break :blk try request_fn(reader.ptr, alloc, source.table_id, bound.search_request, s.k);
@@ -1059,7 +1104,8 @@ fn resolveSearch(work: *Workspace, reader: Reader, bound: *const ctx.Bound, atte
         break :blk try search_fn(reader.ptr, alloc, source.table_id, .{ .text = bound.search_text, .text_field = s.text_field, .vector = bound.query_vector, .vector_index = s.vector_index, .k = s.k });
     };
     defer page.deinit(alloc);
-    const identity = reader.identity(source.table_id);
+    if (statement_inputs and (page.rows.len > s.k or !page.exhausted or page.ranked_producer_audience != null or page.ranked_primary_table_id != null))
+        return error.InvalidDependencyState;
     if (attest and page.ranked_producer_audience != null) {
         const proof = page.ranked_producer_audience.?;
         if (page.ranked_primary_table_id != null or proof.corpus == 0 or proof.sources.len == 0 or
@@ -1079,10 +1125,12 @@ fn resolveSearch(work: *Workspace, reader: Reader, bound: *const ctx.Bound, atte
     } else {
         audience.complete = false;
     }
+    var evidence_bytes: usize = 0;
+    for (page.rows) |row| try @import("../context_host_wire.zig").checkStatementRow(row, statement_inputs, &evidence_bytes);
     var bytes: u64 = 0;
     const members = try a.alloc(ctx.ConsumedInput, @min(page.rows.len, s.k));
     for (page.rows[0..members.len], members, 0..) |row, *member, rank| {
-        const parsed = try logicalRow(work, work.nextRow(), reader, source, row.key, row.value);
+        const parsed = try logicalRow(work, work.nextRow(), reader, source, row.key, row.value, row.statement_artifact_inputs_json);
         member.* = .{ .row_digest = row.lineageDigest(work.capture_row_images), .key = try a.dupe(u8, row.key), .projection = try ctx.projectAlloc(a, parsed, source.fields), .extra = try std.fmt.allocPrint(a, "\"rank\":{d}", .{rank + 1}) };
         try accountMember(&bytes, source.max_bytes, member.*);
     }

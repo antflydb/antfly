@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! A stored statement runs where its credential was issued. Only the
-//! bounded membership keys cross back to the shard hydrating the source.
+//! bounded membership keys, authorized row digests and any approved
+//! artifact values and lineage return to the shard. Manifests stay local.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const sources = local.storage_db_enrichment_context_sources;
@@ -24,9 +25,10 @@ const ops = @import("managed_point_operations.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Coordinator = ops.Coordinator;
+pub const Member = @import("kernel_abi.zig").ContextStatementMember;
 pub const path = @import("../internal/routes.zig").context_statement;
 pub const max_request_bytes = 2 * 1024 * 1024;
-const max_reply_bytes = sources.max_max_bytes;
+pub const max_reply_bytes = sources.max_max_bytes;
 const tag_bytes = 64;
 
 pub fn issuer(a: Allocator, grant: std.json.ObjectMap) !?Coordinator {
@@ -38,6 +40,7 @@ pub fn issuer(a: Allocator, grant: std.json.ObjectMap) !?Coordinator {
 
 pub const Request = struct {
     owner_table_id: u64,
+    source_table_id: u64,
     source_table: []const u8,
     limit: u32,
     statement: []const u8,
@@ -52,31 +55,26 @@ pub const Request = struct {
     // This is a routing hint only. The issuer checks the signed statement,
     // its table binding and the current credential before executing anything.
     pub fn destination(self: Request, a: Allocator) !?Coordinator {
-        const root = try self.spec(a);
+        var protected = ops.sensitiveScratch(a);
+        var arena = std.heap.ArenaAllocator.init(protected.allocator());
+        defer arena.deinit();
+        const root = try self.spec(arena.allocator());
         const query = root.get("sql") orelse root.get("cypher").?;
         if (query != .object) return error.InvalidContextSourcesConfig;
         const grant = query.object.get(sources.statement_grant_field) orelse return error.StoredDestinationAuthorizationMissing;
         if (grant != .object) return error.StoredDestinationAuthorizationInvalid;
-        return issuer(a, grant.object);
+        return issuer(arena.allocator(), grant.object);
     }
 
     /// Use the public server operation on both the source and linked paths.
     /// It checks the same policy revision again before releasing the result.
-    pub fn members(self: Request, a: Allocator, server: anytype) ![]const []const u8 {
-        var protected = ops.sensitiveScratch(a);
-        var arena = std.heap.ArenaAllocator.init(protected.allocator());
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        const cypher = sources.cypherRequestValue(try self.spec(scratch));
-        const result = try server.executeContextStatement(scratch, self.owner_table_id, self.statement);
-        // Only the key slices outlive the erased result and decoded values.
-        const borrowed = if (cypher)
-            try sources.cypherResultKeysAlloc(scratch, result, self.source_table, self.limit)
-        else
-            try sources.sqlResultKeysAlloc(scratch, result, self.limit);
-        const keys = try a.alloc([]const u8, borrowed.len);
-        for (keys, borrowed) |*key, item| key.* = try a.dupe(u8, item);
-        return keys;
+    pub fn members(self: Request, a: Allocator, server: anytype) ![]const Member {
+        if (self.source_table_id == 0 or self.owner_table_id == 0 or self.source_table.len == 0 or self.limit == 0 or self.limit > sources.max_search_k)
+            return error.InvalidContextSourcesConfig;
+        const result = try server.executeContextStatement(a, self.owner_table_id, self.source_table_id, self.source_table, self.limit, self.statement);
+        errdefer freeMembers(a, result);
+        if (result.len > self.limit) return error.ContextBudgetExceeded;
+        return result;
     }
 };
 
@@ -87,9 +85,9 @@ const Query = struct { nonce: [32]u8, request: Request };
 fn tag(secret: []const u8, request_tag: ?[tag_bytes]u8, payload: []const u8) [tag_bytes]u8 {
     var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
     if (request_tag) |parent| {
-        mac.update("antfly/context-statement/response/v1");
+        mac.update("antfly/context-statement/response/v2");
         mac.update(&parent);
-    } else mac.update("antfly/context-statement/request/v1");
+    } else mac.update("antfly/context-statement/request/v2");
     mac.update(payload);
     var result: [32]u8 = undefined;
     mac.final(&result);
@@ -112,6 +110,76 @@ fn authentic(bytes: []const u8, secret: []const u8, parent: ?[tag_bytes]u8) bool
         std.crypto.timing_safe.eql([tag_bytes]u8, bytes[0..tag_bytes].*, tag(secret, parent, bytes[tag_bytes..]));
 }
 
+// The MAC covers the member count, both lengths, row digest, key and any
+// authorized inputs. A zero input length denotes a primary-only member.
+pub const frame_overhead = tag_bytes + @sizeOf(u32);
+pub const member_overhead = 2 * @sizeOf(u32) + @sizeOf(sources.Digest);
+
+pub fn freeMember(a: Allocator, member: Member) void {
+    a.free(member.key);
+    if (member.statement_artifact_inputs_json) |inputs| {
+        std.crypto.secureZero(u8, @constCast(inputs));
+        a.free(inputs);
+    }
+}
+
+fn freeMembers(a: Allocator, members: []const Member) void {
+    for (members) |member| freeMember(a, member);
+    a.free(members);
+}
+
+fn sealMembers(a: Allocator, secret: []const u8, parent: [tag_bytes]u8, members: []const Member) ![]u8 {
+    if (members.len > sources.max_search_k) return error.ContextBudgetExceeded;
+    var size: usize = frame_overhead;
+    for (members) |member| {
+        size +|= member_overhead +| member.key.len;
+        if (member.statement_artifact_inputs_json) |inputs| {
+            if (inputs.len == 0) return error.InvalidQueryRequest;
+            size +|= inputs.len;
+        }
+        if (size > max_reply_bytes) return error.ContextBudgetExceeded;
+    }
+    const bytes = try a.alloc(u8, size);
+    std.mem.writeInt(u32, bytes[tag_bytes..][0..4], @intCast(members.len), .big);
+    var out = bytes[frame_overhead..];
+    for (members) |member| {
+        const inputs = member.statement_artifact_inputs_json orelse "";
+        std.mem.writeInt(u32, out[0..4], @intCast(member.key.len), .big);
+        std.mem.writeInt(u32, out[4..8], @intCast(inputs.len), .big);
+        out[8..member_overhead].* = member.source_digest;
+        @memcpy(out[member_overhead..][0..member.key.len], member.key);
+        @memcpy(out[member_overhead + member.key.len ..][0..inputs.len], inputs);
+        out = out[member_overhead + member.key.len + inputs.len ..];
+    }
+    bytes[0..tag_bytes].* = tag(secret, parent, bytes[tag_bytes..]);
+    return bytes;
+}
+
+fn openMembers(a: Allocator, secret: []const u8, parent: [tag_bytes]u8, bytes: []const u8, limit: u32) ![]const Member {
+    if (bytes.len < frame_overhead or bytes.len > max_reply_bytes or !authentic(bytes, secret, parent)) return error.Forbidden;
+    const count = std.mem.readInt(u32, bytes[tag_bytes..][0..4], .big);
+    var in = bytes[frame_overhead..];
+    if (count > limit or count > sources.max_search_k or count > in.len / member_overhead) return error.InvalidQueryRequest;
+    const members = try a.alloc(Member, count);
+    errdefer a.free(members);
+    var initialized: usize = 0;
+    errdefer for (members[0..initialized]) |member| freeMember(a, member);
+    for (members) |*member| {
+        if (in.len < member_overhead) return error.InvalidQueryRequest;
+        const len = std.mem.readInt(u32, in[0..4], .big);
+        if (len > in.len - member_overhead) return error.InvalidQueryRequest;
+        const input_len = std.mem.readInt(u32, in[4..8], .big);
+        if (input_len > in.len - member_overhead - len) return error.InvalidQueryRequest;
+        member.* = .{ .key = try a.dupe(u8, in[member_overhead..][0..len]), .source_digest = in[8..member_overhead].* };
+        initialized += 1;
+        in = in[member_overhead + len ..];
+        if (input_len != 0) member.statement_artifact_inputs_json = try a.dupe(u8, in[0..input_len]);
+        in = in[input_len..];
+    }
+    if (in.len != 0) return error.InvalidQueryRequest;
+    return members;
+}
+
 /// No forwarding from this endpoint. A different node, including a new
 /// store on the same node, cannot replace the authority named in the grant.
 pub fn serve(a: Allocator, server: anytype, bytes: []const u8) ![]u8 {
@@ -130,12 +198,10 @@ pub fn serve(a: Allocator, server: anytype, bytes: []const u8) ![]u8 {
     const scratch = arena.allocator();
     const query = try std.json.parseFromSliceLeaky(Query, scratch, bytes[tag_bytes..], .{});
     const req = query.request;
-    if (req.owner_table_id == 0 or req.source_table.len == 0 or req.limit > sources.max_max_candidates + 1)
-        return error.InvalidContextSourcesConfig;
     const destination = try req.destination(scratch) orelse return error.Forbidden;
     if (!std.meta.eql(here, destination)) return error.Forbidden;
-    const keys = try req.members(scratch, server);
-    return seal(a, secret, bytes[0..tag_bytes].*, keys, max_reply_bytes);
+    const members = try req.members(scratch, server);
+    return sealMembers(a, secret, bytes[0..tag_bytes].*, members);
 }
 
 pub fn fetch(
@@ -146,13 +212,17 @@ pub fn fetch(
     nonce: [32]u8,
     request: Request,
     context: local.api_operation.RequestContext,
-) ![]const []const u8 {
+) ![]const Member {
     try context.ensureActive();
     if (!@import("managed_point_client.zig").validDataUrl(base) or config.secret.len < auth.minimum_secret_bytes or config.issuer.len == 0)
         return error.ContextSearchUnavailable;
     const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), path });
+    defer a.free(uri);
     const bytes = try seal(a, config.secret, null, Query{ .nonce = nonce, .request = request }, max_request_bytes);
-    defer std.crypto.secureZero(u8, bytes);
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        a.free(bytes);
+    }
     const cancellation = http.RequestCancellation.fromToken(context.cancellation);
     var response = try auth.executeRequest(a, executor, .{
         .method = .POST,
@@ -170,10 +240,7 @@ pub fn fetch(
     try context.ensureActive();
     if (response.status == 401 or response.status == 403) return error.StoredDestinationAuthorizationRevoked;
     if (response.status != 200 or response.body.len > max_reply_bytes) return error.ContextSearchUnavailable;
-    if (!authentic(response.body, config.secret, bytes[0..tag_bytes].*)) return error.Forbidden;
-    const keys = try std.json.parseFromSliceLeaky([]const []const u8, a, response.body[tag_bytes..], .{ .allocate = .alloc_always });
-    if (keys.len > request.limit) return error.InvalidQueryRequest;
-    return keys;
+    return openMembers(a, config.secret, bytes[0..tag_bytes].*, response.body, request.limit);
 }
 
 test "context statement issuer limits replies to current source keys and one request" {
@@ -192,15 +259,11 @@ test "context statement issuer limits replies to current source keys and one req
         calls: u32 = 0,
         revoked: bool = false,
 
-        fn executeContextStatement(self: *@This(), alloc: Allocator, owner: u64, statement: []const u8) ![]u8 {
+        fn executeContextStatement(self: *@This(), _: Allocator, owner: u64, source: u64, name: []const u8, limit: u32, _: []const u8) ![]const Member {
             self.calls += 1;
-            if (owner != 7 or self.revoked) return error.StoredDestinationAuthorizationRevoked;
-            if (std.mem.indexOf(u8, statement, "cypher") != null) return alloc.dupe(u8,
-                \\{"rows":[[{"type":"node","value":{"identity":{"table":"elsewhere","key":"foreign"}}}],[{"type":"node","value":{"identity":{"table":"people","key":"retained"}}}]]}
-            );
-            return alloc.dupe(u8,
-                \\{"columns":["_id","secret"],"rows":[["retained","private"],["outside-limit","other"]]}
-            );
+            if (owner != 7 or source != 9 or !std.mem.eql(u8, name, "people") or limit != 1 or self.revoked)
+                return error.StoredDestinationAuthorizationRevoked;
+            return &.{.{ .key = "retained", .source_digest = @splat(7) }};
         }
     };
     var server: Fake = .{};
@@ -212,7 +275,7 @@ test "context statement issuer limits replies to current source keys and one req
     };
     for (statements) |statement| {
         server = .{};
-        var query: Query = .{ .nonce = @splat(17), .request = .{ .owner_table_id = 7, .source_table = "people", .limit = 1, .statement = statement } };
+        var query: Query = .{ .nonce = @splat(17), .request = .{ .owner_table_id = 7, .source_table_id = 9, .source_table = "people", .limit = 1, .statement = statement } };
         const bytes = try seal(a, key, null, query, max_request_bytes);
         server.cfg.managed_coordinator.?.store_id += 1;
         try t.expectError(error.Forbidden, serve(a, &server, bytes));
@@ -221,9 +284,20 @@ test "context statement issuer limits replies to current source keys and one req
         try t.expectError(error.Forbidden, serve(a, &server, bytes));
         bytes[tag_bytes] ^= 1;
         try t.expectEqual(0, server.calls);
+        var incomplete = query;
+        incomplete.request.source_table_id = 0;
+        try t.expectError(error.InvalidContextSourcesConfig, serve(a, &server, try seal(a, key, null, incomplete, max_request_bytes)));
+        try t.expectEqual(0, server.calls);
         const reply = try serve(a, &server, bytes);
         try t.expect(authentic(reply, key, bytes[0..tag_bytes].*));
-        try t.expectEqualStrings("[\"retained\"]", reply[tag_bytes..]);
+        const members = try openMembers(a, key, bytes[0..tag_bytes].*, reply, 1);
+        try t.expectEqual(1, members.len);
+        try t.expectEqualStrings("retained", members[0].key);
+        try t.expectEqual(@as([32]u8, @splat(7)), members[0].source_digest);
+        try t.expectError(error.InvalidQueryRequest, openMembers(a, key, bytes[0..tag_bytes].*, reply, 0));
+        reply[tag_bytes + 8] ^= 1;
+        try t.expectError(error.Forbidden, openMembers(a, key, bytes[0..tag_bytes].*, reply, 1));
+        reply[tag_bytes + 8] ^= 1;
         query.nonce[0] += 1;
         const next = try seal(a, key, null, query, max_request_bytes);
         try t.expect(!authentic(reply, key, next[0..tag_bytes].*));
@@ -236,4 +310,93 @@ test "context statement issuer limits replies to current source keys and one req
         server.cfg.internal_service_verification_secret = key;
         try t.expect(authentic(try serve(a, &server, next), key, next[0..tag_bytes].*));
     }
+}
+
+test "context statement issuer releases temporary allocations on success and refusal without an arena" {
+    const a = std.testing.allocator;
+    const secret = "0123456789abcdef0123456789abcdef";
+    const approved: Member = .{ .key = "one", .source_digest = @splat(9), .statement_artifact_inputs_json = "{\"approved\":true}" };
+    const Fake = struct {
+        mode: enum { ok, revoked, malformed } = .ok,
+
+        fn execute(ptr: *anyopaque, alloc: Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.header(auth.header_name) != null);
+            try std.testing.expect(authentic(request.body, secret, null));
+            if (self.mode == .revoked) return .{ .status = 403, .body = try alloc.dupe(u8, "revoked") };
+            const body = try sealMembers(alloc, secret, request.body[0..tag_bytes].*, &.{approved});
+            if (self.mode == .malformed) body[0] ^= 1;
+            return .{ .status = 200, .body = body };
+        }
+
+        fn executeContextStatement(_: *@This(), alloc: Allocator, _: u64, _: u64, _: []const u8, _: u32, _: []const u8) ![]const Member {
+            // Model a linked owner returning more caller-owned items than requested.
+            const parent: [tag_bytes]u8 = @splat(0);
+            const reply = try sealMembers(alloc, secret, parent, &.{ approved, approved });
+            defer alloc.free(reply);
+            return openMembers(alloc, secret, parent, reply, 2);
+        }
+    };
+    var fake: Fake = .{};
+    const request: Request = .{
+        .owner_table_id = 7,
+        .source_table_id = 9,
+        .source_table = "people",
+        .limit = 1,
+        .statement =
+        \\{"sql":{"_antfly_execution_grant_v1":{"issuer":{"node_id":4,"store_id":99}}}}
+        ,
+    };
+    try std.testing.expectEqual(@as(u64, 99), (try request.destination(a)).?.store_id);
+    try std.testing.expectError(error.ContextBudgetExceeded, request.members(a, &fake));
+    const executor: http.RequestExecutor = .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } };
+    const config: auth.Config = .{ .secret = secret, .issuer = "statement-tests" };
+    const base = "https://issuer.invalid/";
+    const context: local.api_operation.RequestContext = .{
+        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s,
+    };
+    const result = try fetch(a, executor, config, base, @splat(1), request, context);
+    defer freeMembers(a, result);
+    try std.testing.expectEqual(1, result.len);
+    try std.testing.expectEqualDeep(approved, result[0]);
+    fake.mode = .revoked;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, fetch(a, executor, config, base, @splat(2), request, context));
+    fake.mode = .malformed;
+    try std.testing.expectError(error.Forbidden, fetch(a, executor, config, base, @splat(3), request, context));
+}
+
+test "context statement issuer frames reject inconsistent counts lengths and trailing bytes" {
+    const a = std.testing.allocator;
+    const secret = "0123456789abcdef0123456789abcdef";
+    const parent: [tag_bytes]u8 = @splat(11);
+    const expected = [_]Member{
+        .{ .key = "one\x00two", .source_digest = @splat(0x14) },
+        .{ .key = "three", .source_digest = @splat(0xff), .statement_artifact_inputs_json = "{\"values\":[]}" },
+    };
+    const frame = try sealMembers(a, secret, parent, &expected);
+    defer a.free(frame);
+    const decoded = try openMembers(a, secret, parent, frame, 2);
+    defer freeMembers(a, decoded);
+    try std.testing.expectEqualDeep(@as([]const Member, &expected), decoded);
+    for ([_]u32{ 1, 3, std.math.maxInt(u32) }) |count| {
+        std.mem.writeInt(u32, frame[tag_bytes..][0..4], count, .big);
+        frame[0..tag_bytes].* = tag(secret, parent, frame[tag_bytes..]);
+        try std.testing.expectError(error.InvalidQueryRequest, openMembers(a, secret, parent, frame, 3));
+    }
+    std.mem.writeInt(u32, frame[tag_bytes..][0..4], 2, .big);
+    const second = frame_overhead + member_overhead + expected[0].key.len;
+    frame[frame.len - 1] ^= 1;
+    try std.testing.expectError(error.Forbidden, openMembers(a, secret, parent, frame, 2));
+    frame[frame.len - 1] ^= 1;
+    std.mem.writeInt(u32, frame[second..][4..8], std.math.maxInt(u32), .big);
+    frame[0..tag_bytes].* = tag(secret, parent, frame[tag_bytes..]);
+    try std.testing.expectError(error.InvalidQueryRequest, openMembers(a, secret, parent, frame, 2));
+    std.mem.writeInt(u32, frame[second..][0..4], std.math.maxInt(u32), .big);
+    frame[0..tag_bytes].* = tag(secret, parent, frame[tag_bytes..]);
+    try std.testing.expectError(error.InvalidQueryRequest, openMembers(a, secret, parent, frame, 2));
+    const empty = try sealMembers(a, secret, parent, &.{});
+    defer a.free(empty);
+    const none = try openMembers(a, secret, parent, empty, 1);
+    defer a.free(none);
+    try std.testing.expectEqual(0, none.len);
 }
