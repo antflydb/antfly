@@ -197,9 +197,8 @@ class StorePin:
         """Hold the verified successor through peer checks and publication."""
         path = self.directory / "embedded/tables" / _filename(table_id, version)
         generation = self._generation(path)
-        # Opening the active Lite writer for reclaim can checkpoint it in
-        # place after an earlier cold verification. The physical file must
-        # survive and its authenticated dependencies must still match.
+        # A pending rotation can checkpoint its candidate in place. The
+        # candidate must retain its inode across the page and cutover.
         if generation is None or (
             self.active is not None
             and (
@@ -213,22 +212,18 @@ class StorePin:
 
     def pin_cold_active(self, table_id, version):
         """Cold dependency reads never own a writer, including on SDK close."""
-        self.active_read_only = True
+        # A rotation page may have written the candidate since its
+        # preflight pin. Confirm the inode, then freeze its authenticated cut.
         self.pin_active(table_id, version)
+        self.active_read_only = True
 
     def confirm_active_close(self):
-        # Lite can also checkpoint in place on close. Freeze the final
-        # generation before checking any other member or publishing progress.
+        # The SDK may still own a source writer. The file pinned for
+        # publication has already been closed by the native operation.
         if self.active is not None:
             path, before = self.active
-            after = self._generation(path)
-            if (
-                after is None
-                or after[:2] != before[:2]
-                or (self.active_read_only and after != before)
-            ):
+            if self._generation(path) != before:
                 raise ValueError("managed active generation changed during close")
-            self.active = path, after
 
     def pin_predecessor(self, table_id, version, presence, *, removed=False):
         """Keep a read-only predecessor, or its absence, through the fleet cut."""

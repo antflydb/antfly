@@ -828,8 +828,8 @@ def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
         pin_active(inventory["table_id"], active[0]["version"])
     confirm_inventory(table, secret, keys, inventory, policy)
     if pin_active is not None:
-        # The offline rewrap and recovery paths use a cold file and require
-        # the exact same generation across both reads and publication.
+        # Offline inventory closes the active writer before authentication.
+        # Keep that cut through both reads, publication and database close.
         pin_active(inventory["table_id"], active[0]["version"])
     return keys, files, policy
 
@@ -1180,7 +1180,7 @@ def _unacknowledged_successor(table, plan):
 
 
 def _require_rotation_file(
-    table, plan, state, secret, *, cancel, pin_active=None, resuming=False
+    table, plan, state, secret, *, cancel, pin_candidate=None, resuming=False
 ):
     """Bind the candidate and return its published identity after a lost reply."""
     if cancel and "rows" not in state:
@@ -1207,7 +1207,7 @@ def _require_rotation_file(
                 )
                 return _rotation_file(policy, plan, rows=rows), rows
         return
-    if not cancel and pin_active is not None:
+    if not cancel and pin_candidate is not None:
         # The offline executor knows the physical mount. Pin the writable
         # candidate directly instead of scanning every table on each page.
         policy = table.policy()
@@ -1217,7 +1217,7 @@ def _require_rotation_file(
                 _rotation_file(policy, plan) == state["file_id"],
                 "rotation successor changed",
             )
-            pin_active(policy["policy"]["table_id"], state["file_id"])
+            pin_candidate(policy["policy"]["table_id"], state["file_id"])
             return
     files = table.file_inventory(operator_secret=secret)["file_generations"]
     observed = [
@@ -1314,8 +1314,8 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
         policy = table.policy()
         candidate = _rotation_file(policy, plan)
         if pin_active is not None:
-            # The page may have modified the candidate in place. Preserve
-            # its inode through close and the fleet receipt publication.
+            # field_rekey.advance closes the candidate before returning.
+            # Freeze the resulting page even while the source writer is open.
             pin_active(policy["policy"]["table_id"], candidate)
         return dict(state, phase="copying", rows=rows, file_id=candidate)
     return _complete_rotation(table, plan, state, secret, pin_active, file_id, rows)
@@ -1796,13 +1796,8 @@ def advance_offline(
             pin_predecessor=store_pin.pin_predecessor
             if store_pin is not None
             else None,
-            pin_active=(
-                store_pin.pin_cold_active
-                if plan["operation"] in ("rewrap", "recover")
-                else store_pin.pin_active
-            )
-            if store_pin is not None
-            else None,
+            pin_active=store_pin.pin_cold_active if store_pin is not None else None,
+            pin_candidate=store_pin.pin_active if store_pin is not None else None,
         )
 
 
@@ -1823,6 +1818,7 @@ def advance(
     checkpoint_pin=None,
     pin_predecessor=None,
     pin_active=None,
+    pin_candidate=None,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -2090,13 +2086,17 @@ def advance(
                 # Resume under the original intent, even if cleanup ran and
                 # the caller lost its response before publishing cancellation.
                 confirm_checkpoint(state, "cancellation intent changed")
+            # The candidate is writable only during the native page call.
+            # A caller with a single pin still observes every generation.
+            if pin_candidate is None:
+                pin_candidate = pin_active
             published = _require_rotation_file(
                 table,
                 plan,
                 state,
                 operator_secret,
                 cancel=cancel,
-                pin_active=pin_active,
+                pin_candidate=pin_candidate,
                 resuming=resuming,
             )
             check()

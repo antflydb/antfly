@@ -692,7 +692,7 @@ def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_pag
     table.rekey_field.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["missing", "page", "close", "none"])
+@pytest.mark.parametrize("fault", ["missing", "page", "close", "changed_close", "none"])
 def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fault):
     from contextlib import contextmanager
     from recovery import lifecycle, managed
@@ -719,6 +719,8 @@ def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fa
         yield db
         if fault == "close" and table.rekey_field.call_count == 2:
             replace()
+        if fault == "changed_close" and table.rekey_field.call_count == 2:
+            candidate.write_bytes(b"changed after page")
 
     def page(**kwargs):
         rows = table.rekey_field.call_count * 2
@@ -757,10 +759,94 @@ def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fa
     else:
         with pytest.raises(ValueError, match="managed active generation changed"):
             step()
-    expected = 4 if fault in ("close", "none") else 2
+    expected = 4 if fault in ("close", "changed_close", "none") else 2
     assert json.loads(path.read_bytes())["rows"] == expected
     assert table.rekey_field.call_count == (1 if fault == "missing" else 2)
     table.file_inventory.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["inventory", "close"])
+def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
+    tmp_path, monkeypatch, fault
+):
+    from contextlib import contextmanager
+    from recovery import lifecycle, managed
+
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    table = db.protected_table.return_value
+    plan = rotation()
+    pending_rotation(table, root)
+    version = "ab" * 16
+    candidate = tables / f"4-{version}.aflite"
+    path = tmp_path / "receipt"
+    secret = secrets.token_bytes(32)
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield db
+        if table.rekey_field.call_count == 1:
+            # The source writer can still checkpoint. Native code has
+            # already closed the page's candidate before returning.
+            (tables / "4.aflite").write_bytes(b"source checkpoint")
+        elif fault == "close":
+            candidate.write_bytes(b"changed after verification")
+
+    def page(**kwargs):
+        if table.rekey_field.call_count == 1:
+            candidate.write_bytes(b"first page synced")
+            return dict(
+                file_id=plan["expected_file_id"],
+                rows_copied=2,
+                cancelled=False,
+                complete=False,
+            )
+        candidate.write_bytes(b"published")
+        table.policy.return_value["field_rekey"] = rotation_job(plan, rows=3)
+        table.file_inventory.return_value = dict(
+            table_id=4,
+            file_generations=[dict(role="active", version=version, presence="file")],
+        )
+        return dict(file_id=version, rows_copied=3, cancelled=False, complete=True)
+
+    def dependencies(**kwargs):
+        if fault == "inventory" and table.key_dependencies.call_count == 2:
+            candidate.write_bytes(b"changed during verification")
+        return dict(
+            file_id=version, file_wrapping_key_id="new", field_wrapping_key_id="new"
+        )
+
+    def step():
+        pin = managed.StorePin(root, None)
+        return lifecycle.advance_offline(
+            root,
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=pin.identity,
+            store_pin=pin,
+            check_current=pin.check,
+        )
+
+    af.open.side_effect = opened
+    table.rekey_field.side_effect = page
+    table.key_dependencies.side_effect = dependencies
+    assert step()["rows"] == 2
+    with pytest.raises(ValueError, match="managed active generation changed"):
+        step()
+    # A lost close reply can leave the member ahead of the caller. Either
+    # checkpoint must recover the signed cutover without running another page.
+    phase = "copying" if fault == "inventory" else "complete"
+    assert json.loads(path.read_bytes())["phase"] == phase
+    fault = None
+    candidate.write_bytes(b"published")
+    assert step()["phase"] == "complete"
+    assert table.rekey_field.call_count == 2
 
 
 @pytest.mark.parametrize("fault", ["rotate", "cancel", "reappear"])
@@ -3235,6 +3321,61 @@ def test_fleet_staging_reply_matches_durable_member(tmp_path, monkeypatch, fault
     assert preview["targets"][0]["progress"] == stage
 
 
+def test_fleet_migration_rechecks_a_lost_publication_before_advancing(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    call, state, source = mock_migration_fleet(tmp_path)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    active = tmp_path / "left/embedded/tables/4.aflite"
+    active.parent.mkdir()
+    receipt = dict(
+        file_id="bc" * 16,
+        rows=3,
+        source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    db.pending_plaintext_migrations.return_value = [
+        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    ]
+    db.list_tables.return_value = []
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
+    table.policy.return_value = dict(policy=dict(table_id=4))
+    table.file_inventory.return_value = dict(
+        table_id=4,
+        file_generations=[dict(role="active", presence="file", version=None)],
+    )
+
+    def migrate(*args, stage_only, **kwargs):
+        if not stage_only:
+            active.write_bytes(b"published")
+            db.list_tables.return_value = ["docs"]
+        return receipt
+
+    @contextmanager
+    def opened(directory, **kwargs):
+        assert directory == tmp_path / "left"
+        yield db
+        if active.exists():
+            active.write_bytes(b"changed after authentication")
+
+    db.migrate_plaintext_table.side_effect = migrate
+    af.open.side_effect = opened
+    assert call()["pending"]
+    before = (state / "fleet.json").read_bytes()
+    with pytest.raises(ValueError, match="managed active generation changed"):
+        call()
+    assert (state / "fleet.json").read_bytes() == before
+    assert call("--dry-run")["targets"][0]["progress"]["phase"] == "complete"
+    af.open.side_effect = None
+    af.open.return_value = nullcontext(db)
+    active.write_bytes(b"published")
+    assert call()["cursor"] == 1
+    assert db.migrate_plaintext_table.call_count == 2
+
+
 def test_fleet_stop_before_first_migration_intent(tmp_path, monkeypatch):
     import managed_fleet
 
@@ -4494,6 +4635,49 @@ def test_invalid_predecessor_cannot_strand_earlier_members(tmp_path, monkeypatch
     assert call()["phase"] == "verifying"
     assert call()["phase"] == ("verified" if kind == "retire" else "complete")
     assert not removals and all(path.is_file() for path in files)
+
+
+@pytest.mark.parametrize("action", ["publish", "verify", "cancel", "reclaim"])
+def test_fleet_retirement_rejects_active_write_on_cold_close(
+    tmp_path, monkeypatch, action
+):
+    from contextlib import contextmanager
+
+    call, _, state, files, removals, left, _ = mock_history_fleet(tmp_path, monkeypatch)
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    if action != "publish":
+        assert call()["phase"] == "verified"
+    options = {
+        "publish": (),
+        "verify": ("--verify-phase", "verified"),
+        "cancel": ("--cancel",),
+        "reclaim": ("--reclaim",),
+    }[action]
+    control = state / "fleet.json"
+    before = control.read_bytes()
+    active = files[0].with_name(f"5-{'ab' * 16}.aflite")
+    af = sys.modules["antfly_embedded"]
+    original = af.open.side_effect
+
+    @contextmanager
+    def opened(directory, **kwargs):
+        with original(directory, **kwargs) as db:
+            yield db
+        if directory == tmp_path / "left":
+            active.write_bytes(b"changed after authentication")
+
+    af.open.side_effect = opened
+    with pytest.raises(ValueError, match="managed active generation changed"):
+        call(*options)
+    assert control.read_bytes() == before
+    left.reclaim_retired_file.assert_not_called()
+    assert not removals
+    af.open.side_effect = original
+    active.write_bytes(b"active")
+    if action == "publish":
+        assert call()["phase"] == "verified"
+    assert call("--verify-phase", "verified")["verified_members"] == 2
 
 
 @pytest.mark.parametrize(
