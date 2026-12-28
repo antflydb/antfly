@@ -156,6 +156,14 @@ def results(path, names, *, volume=False):
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if name in local.SECONDARY_CASES:
+            backend, voters, profile = local.SECONDARY_CASES[name]
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="secondary_index_recovery",
+                value=f"{backend}:{voters}:{profile}",
+            )
         if name in local.MIXED_INDEX_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -528,6 +536,93 @@ def test_mixed_inventory_matches_pytest_collection(module):
     }
 
 
+def test_secondary_inventory_matches_pytest_collection():
+    matrix = local.FOCUSED[local.SECONDARY_FOCUS]
+    cases = collected_cases(
+        "test_backup_restore.py", "-k", " or ".join(matrix["test_backup_restore"])
+    )
+    assert (
+        cases == sorted(local.expected_cases(matrix)) == sorted(local.SECONDARY_CASES)
+    )
+    assert not set(cases).intersection(
+        local.expected_cases(local.FOCUSED[local.REPLICA_FOCUS])
+    )
+    assert set(cases) <= local.VOLUME_ONLY_CASES
+
+
+def test_shared_checkpoint_inventory_is_the_only_dual_volume_mode():
+    shared = {
+        (mounted, ordinary)
+        for mounted in local.VOLUME_FOCUSES
+        for ordinary, matrix in local.FOCUSED.items()
+        if ordinary not in local.VOLUME_FOCUSES and matrix == local.FOCUSED[mounted]
+    }
+    assert shared == {("managed-encrypted-checkpoints", "managed-checkpoints")}
+    assert not local.VOLUME_ONLY_CASES.intersection(local.expected_cases(local.SERVER))
+
+
+@pytest.mark.parametrize("focus", [local.SECONDARY_FOCUS, local.REPLICA_FOCUS])
+def test_partial_inventory_inherits_owner_volume_evidence(tmp_path, focus):
+    case = min(local.expected_cases(local.FOCUSED[focus]) & local.VOLUME_ONLY_CASES)
+    module, node = case.split(".py::")
+    matrix = {module: {node: (None,)}}
+    path = tmp_path / "results.xml"
+    results(path, [case])
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "absent",
+        "duplicate",
+        "moved",
+        "suite",
+        "wrong backend",
+        "wrong roster",
+        "wrong policy",
+    ),
+)
+def test_secondary_case_requires_exact_owner_and_protection(tmp_path, change):
+    matrix = local.FOCUSED[local.SECONDARY_FOCUS]
+    prefix = "test_backup_restore.py::test_encrypted_"
+    cases = [
+        prefix + "volume_raft_relational_index_cold_majorities[volume-merge]",
+        prefix + "quepaxa_relational_merge_recovers_index[quepaxa-five]",
+    ]
+    path = tmp_path / "results.xml"
+    suite = results(path, cases, volume=True)
+    selector = "./properties/property[@name='secondary_index_recovery']"
+    prop = suite[0].find(selector)
+    assert prop.get("value") == "raft:3:volume"
+    assert suite[1].find(selector).get("value") == "quepaxa:5:replica"
+    if change == "absent":
+        suite[0].find("properties").remove(prop)
+    elif change in ("duplicate", "suite"):
+        target = (
+            suite[0].find("properties")
+            if change == "duplicate"
+            else ET.SubElement(suite, "properties")
+        )
+        ET.SubElement(target, "property", prop.attrib)
+    elif change == "moved":
+        prop.set("value", suite[1].find(selector).get("value"))
+        suite[1].find(selector).set("value", "raft:3:volume")
+    else:
+        prop.set(
+            "value",
+            {
+                "wrong backend": "quepaxa:3:volume",
+                "wrong roster": "raft:5:volume",
+                "wrong policy": "raft:3:transfer",
+            }[change],
+        )
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="secondary index evidence"):
+        local.verify_results(path, matrix, selection=cases)
+
+
 def test_checkpoint_replacement_inventory_matches_pytest_collection():
     module = "test_managed_checkpoint_replacement"
     cases = [
@@ -707,6 +802,7 @@ def tools(tmp_path, monkeypatch):
         local.STANDBY_FOCUS,
         local.MANAGED_SQL_FOCUS,
         local.REPLICA_FOCUS,
+        local.SECONDARY_FOCUS,
         local.TENANT_VOLUME_FOCUS,
         "managed-encrypted-checkpoints",
         *local.DERIVED_BACKENDS,
@@ -750,6 +846,8 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
     elif focus == local.REPLICA_FOCUS:
         assert set(report["mixed_index_recovery"]) == set(selection)
+    elif focus == local.SECONDARY_FOCUS:
+        assert set(report["secondary_index_recovery"]) == set(selection)
     elif focus == local.MANAGED_SQL_FOCUS:
         assert set(report["managed_sql_grants"]) == set(selection)
 
@@ -952,6 +1050,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-derived-grants", 27, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("encrypted-replica-recovery", 68, {"antfly"}),
+        ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -1059,6 +1158,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 in (
                     local.VERIFIER_FOCUS,
                     local.REPLICA_FOCUS,
+                    local.SECONDARY_FOCUS,
                     local.PEER_FOCUS,
                     local.PEER_DISK_FOCUS,
                     local.TENANT_FOCUS,
@@ -1085,6 +1185,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
+            local.SECONDARY_FOCUS,
             local.SESSION_FOCUS,
             local.CONTINUITY_FOCUS,
             local.NATIVE_FOCUS,
@@ -1097,6 +1198,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             if focus
             in (
                 local.REPLICA_FOCUS,
+                local.SECONDARY_FOCUS,
                 local.SESSION_FOCUS,
                 local.CONTINUITY_FOCUS,
                 local.NATIVE_FOCUS,
@@ -1581,6 +1683,7 @@ def volume_evidence(case):
         local.PEER_DISK_FOCUS,
         local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
+        local.SECONDARY_FOCUS,
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
         local.MANAGED_SQL_FOCUS,

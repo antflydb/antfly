@@ -56,6 +56,7 @@ from conftest import (
     E2E_BACKUP_CONNECTION,
     REPO_ROOT,
     _e2e_backup_connections,
+    _isolate_owner_workspace,
     _read_log_tail,
     annotate_metadata_table_names,
     antfly_public_api_url,
@@ -4385,6 +4386,72 @@ def _owner_paths(cluster):
     )
 
 
+def _secondary_index_profile(mount, cluster):
+    backend = cluster.data_backend
+    assert backend == cluster.backend
+    roles = {"PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL", "METADATA"}
+    rings = {
+        role: ring
+        for role in roles
+        if (ring := cluster.process_env.get(f"ANTFLY_{backend.upper()}_{role}_KEYRING"))
+    }
+    if backend == "raft" and rings.keys() <= {"PRIMARY"}:
+        # These two relational cases deliberately omit transfer and WAL rings.
+        profile = "directory" if rings else "volume"
+        _assert_archive_device(
+            mount, cluster.root, *cluster.data_volumes, *rings.values()
+        )
+    else:
+        assert rings.keys() == roles
+        _assert_owner_device(mount, cluster)
+        profile = {"raft": "transfer", "quepaxa": "replica"}[backend]
+    _assert_workspace_paths(
+        mount,
+        cluster.process_env["TMPDIR"],
+        *cluster.voter_primary_keyrings.values(),
+        *(
+            path
+            for voter in cluster.voter_consensus_keyrings.values()
+            for path in voter.values()
+        ),
+    )
+    return f"{backend}:{len(cluster.data_node_ids)}:{profile}"
+
+
+@pytest.fixture
+def secondary_index_recovery(request, record_property):
+    @contextmanager
+    def verify(cluster, mount=None):
+        # Indirect clusters already record their volume in fixture teardown.
+        indirect = mount is None
+        if indirect:
+            if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1":
+                yield
+                return
+            mount = request.getfixturevalue("encrypted_owner_workspace")
+        profile = _secondary_index_profile(mount, cluster)
+        original = tuple(cluster.data_procs)
+        assert len(original) == len(cluster.data_node_ids)
+        yield
+        # Split and merge can rotate through overlapping quorums. Every
+        # original voter must have been cold-reopened, even if now offline.
+        for before, after in zip(original, cluster.data_procs, strict=True):
+            assert before.poll() is not None and before is not after
+        assert _secondary_index_profile(mount, cluster) == profile
+        _assert_workspace_paths(
+            mount,
+            *(
+                cluster._data_volume(node) / f"data-{node}-replicas"
+                for node in cluster.data_node_ids
+            ),
+        )
+        if not indirect:
+            record_volume_evidence(request)
+        record_property("secondary_index_recovery", profile)
+
+    return verify
+
+
 def _assert_archive_cluster_device(mount, cluster):
     assert cluster.backend == "quepaxa"
     _assert_owner_device(mount, cluster)
@@ -6318,21 +6385,24 @@ def _assert_quepaxa_table_protection(
     indirect=True,
 )
 @pytest.mark.parametrize("backfill", [False, True])
-def test_encrypted_quepaxa_graph_cold_restart(three_by_three_backup_cluster, backfill):
-    _exercise_graph_cold_restart(three_by_three_backup_cluster, backfill=backfill)
+def test_encrypted_quepaxa_graph_cold_restart(
+    three_by_three_backup_cluster, backfill, secondary_index_recovery
+):
+    with secondary_index_recovery(three_by_three_backup_cluster):
+        _exercise_graph_cold_restart(three_by_three_backup_cluster, backfill=backfill)
 
 
 @pytest.mark.parametrize("backfill", [False, True])
-def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
+def test_encrypted_raft_graph_cold_restart(
+    monkeypatch, backfill, secondary_index_recovery
+):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-graph") as work:
         if not backfill:
             monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
-        for role in ("PRIMARY", "DATA", "WAL", "METADATA", "DATA_SNAPSHOT"):
-            monkeypatch.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
-        monkeypatch.setenv("TMPDIR", str(work))
+        _isolate_owner_workspace(monkeypatch, work)
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend="raft",
@@ -6343,7 +6413,8 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
             protect_raft_wal=True,
         )
         try:
-            _exercise_graph_cold_restart(cluster, backfill=backfill)
+            with secondary_index_recovery(cluster, work):
+                _exercise_graph_cold_restart(cluster, backfill=backfill)
         finally:
             cluster.stop()
 
@@ -7312,23 +7383,17 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
     "admission", ["resident", "backfill", "immediate", "generated", "chunked", "leann"]
 )
 def test_encrypted_vector_indexes_cold_restart(
-    request, monkeypatch, backend, admission
+    request, monkeypatch, backend, admission, secondary_index_recovery
 ):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"{backend}-vectors") as work:
-        monkeypatch.setenv("TMPDIR", str(work))
-        # Only rotate keys generated for this disposable cluster.
+        _isolate_owner_workspace(monkeypatch, work)
         if admission in ("generated", "chunked"):
             provider = request.getfixturevalue("rate_limited_openai_embedder")
             provider.allow_all_requests()
             monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
-        if admission in ("backfill", "generated", "chunked", "leann"):
-            for role in ("PRIMARY", "DATA", "WAL", "METADATA"):
-                monkeypatch.delenv(
-                    f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False
-                )
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend=backend,
@@ -7339,7 +7404,7 @@ def test_encrypted_vector_indexes_cold_restart(
             protect_quepaxa_replica=backend == "quepaxa",
         )
         try:
-            with requests.Session() as session:
+            with secondary_index_recovery(cluster, work), requests.Session() as session:
                 if admission in ("generated", "chunked"):
                     _exercise_generated_vectors(
                         cluster, session, provider, chunked=admission == "chunked"
@@ -8317,11 +8382,14 @@ def test_three_by_three_automatically_admits_online_document_merge(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(data_voters=5, protect_quepaxa_replica=True)],
+    [_quepaxa_backend(data_voters=5, protect_quepaxa_replica=True, owner_volume=True)],
     indirect=True,
 )
-def test_encrypted_five_voter_merge_recovers_full_text(three_by_three_backup_cluster):
-    _exercise_encrypted_document_merge(three_by_three_backup_cluster)
+def test_encrypted_five_voter_merge_recovers_full_text(
+    three_by_three_backup_cluster, secondary_index_recovery
+):
+    with secondary_index_recovery(three_by_three_backup_cluster):
+        _exercise_encrypted_document_merge(three_by_three_backup_cluster)
 
 
 def _document_term_matches(session, api_url, table, term, expected, observations):
@@ -9004,20 +9072,22 @@ def test_five_voter_split_recovers_and_accepts_cross_shard_write(
             automatic_split_bytes=32 * 1024,
             data_voters=5,
             protect_quepaxa_replica=True,
+            owner_volume=True,
         )
     ],
     indirect=True,
 )
 def test_encrypted_five_voter_split_recovers_on_cold_majorities(
-    three_by_three_backup_cluster,
+    three_by_three_backup_cluster, secondary_index_recovery
 ):
-    _exercise_cold_split_writes(
-        three_by_three_backup_cluster,
-        write_before_restart=False,
-        cold_catalog=True,
-        verify_protection=True,
-        rotate_quorum=True,
-    )
+    with secondary_index_recovery(three_by_three_backup_cluster):
+        _exercise_cold_split_writes(
+            three_by_three_backup_cluster,
+            write_before_restart=False,
+            cold_catalog=True,
+            verify_protection=True,
+            rotate_quorum=True,
+        )
 
 
 def _create_full_roster_table(
@@ -15912,12 +15982,14 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("transition", ["split", "merge"])
-def test_encrypted_raft_document_cold_majorities(monkeypatch, transition):
+def test_encrypted_raft_document_cold_majorities(
+    monkeypatch, transition, secondary_index_recovery
+):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"raft-doc-{transition}") as work:
-        monkeypatch.setenv("TMPDIR", str(work))
+        _isolate_owner_workspace(monkeypatch, work)
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend="raft",
@@ -15929,16 +16001,17 @@ def test_encrypted_raft_document_cold_majorities(monkeypatch, transition):
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
         try:
-            if transition == "split":
-                _exercise_cold_split_writes(
-                    cluster,
-                    write_before_restart=False,
-                    cold_catalog=True,
-                    verify_protection=True,
-                    rotate_quorum=True,
-                )
-            else:
-                _exercise_encrypted_document_merge(cluster)
+            with secondary_index_recovery(cluster, work):
+                if transition == "split":
+                    _exercise_cold_split_writes(
+                        cluster,
+                        write_before_restart=False,
+                        cold_catalog=True,
+                        verify_protection=True,
+                        rotate_quorum=True,
+                    )
+                else:
+                    _exercise_encrypted_document_merge(cluster)
         finally:
             cluster.stop()
 
@@ -15955,13 +16028,13 @@ def test_encrypted_raft_document_cold_majorities(monkeypatch, transition):
     ],
 )
 def test_encrypted_volume_raft_relational_index_cold_majorities(
-    monkeypatch, transition, protection, data_voters
+    monkeypatch, transition, protection, data_voters, secondary_index_recovery
 ):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image(f"raft-{transition}") as work:
-        monkeypatch.setenv("TMPDIR", str(work))
+        _isolate_owner_workspace(monkeypatch, work)
         cluster = ThreeByThreeBackupCluster(
             binary,
             backend="raft",
@@ -15973,10 +16046,11 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
             automatic_split_bytes=32 * 1024 if transition == "split" else None,
         )
         try:
-            if transition == "split":
-                _exercise_relational_split(cluster)
-            else:
-                _exercise_relational_merge(cluster)
+            with secondary_index_recovery(cluster, work):
+                if transition == "split":
+                    _exercise_relational_split(cluster)
+                else:
+                    _exercise_relational_merge(cluster)
         finally:
             cluster.stop()
 
@@ -15987,6 +16061,7 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
         _quepaxa_backend(
             automatic_split_bytes=32 * 1024,
             protect_quepaxa_replica=True,
+            owner_volume=True,
             data_voters=n,
             test_id="quepaxa" if n == 3 else "quepaxa-five",
         )
@@ -15995,9 +16070,10 @@ def test_encrypted_volume_raft_relational_index_cold_majorities(
     indirect=True,
 )
 def test_encrypted_quepaxa_relational_split_recovers_index(
-    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster, secondary_index_recovery
 ) -> None:
-    _exercise_relational_split(three_by_three_backup_cluster)
+    with secondary_index_recovery(three_by_three_backup_cluster):
+        _exercise_relational_split(three_by_three_backup_cluster)
 
 
 def _exercise_relational_split(cluster):
@@ -16054,6 +16130,7 @@ def _exercise_relational_split(cluster):
     [
         _quepaxa_backend(
             protect_quepaxa_replica=True,
+            owner_volume=True,
             data_voters=n,
             test_id="quepaxa" if n == 3 else "quepaxa-five",
         )
@@ -16062,9 +16139,10 @@ def _exercise_relational_split(cluster):
     indirect=True,
 )
 def test_encrypted_quepaxa_relational_merge_recovers_index(
-    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster, secondary_index_recovery
 ) -> None:
-    _exercise_relational_merge(three_by_three_backup_cluster)
+    with secondary_index_recovery(three_by_three_backup_cluster):
+        _exercise_relational_merge(three_by_three_backup_cluster)
 
 
 def _exercise_relational_merge(cluster):

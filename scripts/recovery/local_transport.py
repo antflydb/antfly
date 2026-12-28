@@ -124,6 +124,58 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+SECONDARY_FOCUS = "encrypted-secondary-index-recovery"
+# A mounted Raft volume, a protected directory and a protected transfer
+# exercise different boundaries. Bind each case to its actual owner roster.
+SECONDARY_PROFILES = {
+    "raft_document_cold_majorities": {
+        operation: ("raft", 5, "transfer") for operation in ("split", "merge")
+    },
+    "five_voter_merge_recovers_full_text": {"quepaxa": ("quepaxa", 5, "replica")},
+    "five_voter_split_recovers_on_cold_majorities": {
+        "quepaxa": ("quepaxa", 5, "replica")
+    },
+    "volume_raft_relational_index_cold_majorities": {
+        f"{policy}-{operation}": ("raft", voters, policy.removesuffix("-five"))
+        for policy, voters in (
+            ("volume", 3),
+            ("directory", 3),
+            ("transfer", 3),
+            ("transfer-five", 5),
+        )
+        for operation in ("split", "merge")
+    },
+    **{
+        f"quepaxa_relational_{operation}_recovers_index": {
+            "quepaxa": ("quepaxa", 3, "replica"),
+            "quepaxa-five": ("quepaxa", 5, "replica"),
+        }
+        for operation in ("split", "merge")
+    },
+    "raft_graph_cold_restart": {
+        mode: ("raft", 3, "transfer") for mode in ("False", "True")
+    },
+    "quepaxa_graph_cold_restart": {
+        f"{mode}-quepaxa": ("quepaxa", 3, "replica") for mode in ("False", "True")
+    },
+    "vector_indexes_cold_restart": {
+        f"{kind}-{backend}": (backend, 3, protection)
+        for kind in (
+            "resident",
+            "backfill",
+            "immediate",
+            "generated",
+            "chunked",
+            "leann",
+        )
+        for backend, protection in (("raft", "transfer"), ("quepaxa", "replica"))
+    },
+}
+SECONDARY_CASES = {
+    f"test_backup_restore.py::test_encrypted_{case}[{parameter}]": profile
+    for case, variants in SECONDARY_PROFILES.items()
+    for parameter, profile in variants.items()
+}
 MIXED_SPLIT = "test_encrypted_mixed_split.py::test_encrypted_mixed_split_cold_restart"
 MIXED_MERGE = "test_encrypted_mixed_merge.py::test_encrypted_mixed_merge_rejoin"
 MIXED_REJOIN = "test_encrypted_mixed_rejoin.py::test_encrypted_mixed_index_rejoin"
@@ -212,6 +264,7 @@ VOLUME_FOCUSES = (
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    SECONDARY_FOCUS,
     SESSION_FOCUS,
     CONTINUITY_FOCUS,
     NATIVE_FOCUS,
@@ -544,6 +597,12 @@ FOCUSED = {
             ),
         },
     },
+    SECONDARY_FOCUS: {
+        "test_backup_restore": {
+            f"test_encrypted_{case}": tuple(variants)
+            for case, variants in SECONDARY_PROFILES.items()
+        },
+    },
     REPLICA_FOCUS: {
         "test_encrypted_direct_merge": {
             "test_encrypted_direct_merge_cold_restart": ("raft", "quepaxa"),
@@ -792,6 +851,18 @@ TENANT_FLEET_COLD = {
     ).items()
 }
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
+# A standalone subset must still carry the same mount evidence. Some IDs
+# also belong to a regular, unmounted focus. Those use the runner's mode.
+VOLUME_ONLY_CASES = frozenset(
+    case for focus in VOLUME_FOCUSES for case in expected_cases(FOCUSED[focus])
+).difference(
+    expected_cases(SERVER),
+    *(
+        expected_cases(matrix)
+        for focus, matrix in FOCUSED.items()
+        if focus not in VOLUME_FOCUSES
+    ),
+)
 ARCHIVE_REMOUNT_CASES = expected_cases(FOCUSED[NATIVE_FOCUS])
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
@@ -1517,19 +1588,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
     checkpoint_marker = "encrypted_checkpoint_volume"
     standby_marker = "encrypted_standby_verifier_remount"
     metadata_marker = "encrypted_standby_metadata_key_remount"
-    mounted = require_volume or matrix in (
-        FOCUSED[RAFT_UPGRADE_FOCUS],
-        FOCUSED[INDEX_UPGRADE_FOCUS],
-        FOCUSED[DERIVED_FOCUS],
-        FOCUSED[ROTATION_FOCUS],
-        FOCUSED[MANAGED_SQL_FOCUS],
-        FOCUSED[REPLICA_FOCUS],
-        FOCUSED[SESSION_FOCUS],
-        FOCUSED[CONTINUITY_FOCUS],
-        FOCUSED[TENANT_FOCUS],
-        FOCUSED[TENANT_VOLUME_FOCUS],
-        FOCUSED[OWNER_FOCUS],
-        FOCUSED[PEER_DISK_FOCUS],
+    # Only the checkpoint suite intentionally shares an identical matrix
+    # between two modes. All other mounted focuses inherit this requirement.
+    mounted = require_volume or (
+        matrix != MANAGED_CHECKPOINTS
+        and any(matrix == FOCUSED[focus] for focus in VOLUME_FOCUSES)
     )
     seen = set()
     timings = {}
@@ -1550,6 +1613,11 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         prop
         for prop in report.iter("property")
         if prop.get("name", "").startswith("managed_checkpoint_replacement")
+    }
+    unmatched_indexes = {
+        prop
+        for prop in report.iter("property")
+        if prop.get("name", "").startswith("secondary_index_recovery")
     }
     for case in report.iter("testcase"):
         name = f"{case.get('classname')}.py::{case.get('name')}"
@@ -1573,7 +1641,9 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         # The remounted owner is a property of the case. A focused rerun
         # must exercise the same storage path as a complete matrix.
-        expected_marker = checkpoint_marker if mounted else None
+        expected_marker = (
+            checkpoint_marker if mounted or name in VOLUME_ONLY_CASES else None
+        )
         if name in ARCHIVE_REMOUNT_CASES:
             expected_marker = archive_marker
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
@@ -1591,6 +1661,19 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
+        if name in SECONDARY_CASES:
+            backend, voters, profile = SECONDARY_CASES[name]
+            facts = case.findall(
+                "./properties/property[@name='secondary_index_recovery']"
+            )
+            if [p.get("value") for p in facts] != [f"{backend}:{voters}:{profile}"]:
+                raise ValueError(f"missing or invalid secondary index evidence: {name}")
+            unmatched_indexes.remove(facts[0])
+            timings.setdefault("secondary_index_recovery", {})[name] = {
+                "backend": backend,
+                "data_voters": voters,
+                "protection": profile,
+            }
         if matrix == FOCUSED[PEER_DISK_FOCUS]:
             # The same stopped cut covers all three metadata and data voters.
             # Each catalog has a WAL, projection and auth store. Data has a
@@ -1720,6 +1803,8 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         raise ValueError("misplaced mixed index recovery evidence")
     if unmatched_replacements:
         raise ValueError("misplaced managed checkpoint replacement evidence")
+    if unmatched_indexes:
+        raise ValueError("misplaced secondary index evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
     return sorted(seen), timings
@@ -1904,6 +1989,7 @@ def qualify_focused(
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         REPLICA_FOCUS,
+        SECONDARY_FOCUS,
         SESSION_FOCUS,
         CONTINUITY_FOCUS,
         NATIVE_FOCUS,
