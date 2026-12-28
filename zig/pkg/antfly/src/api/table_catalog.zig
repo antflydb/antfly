@@ -3901,7 +3901,9 @@ pub fn validateCatalogRouteFenceUntil(
         return error.TopologyChanged;
 }
 
-fn routeMatchesFence(observed: metadata_api.CatalogRouteFence, fence: metadata_api.CatalogRouteFence) bool {
+/// Compare placement and visibility authority. The caller separately
+/// decides whether an older catalog observation needs confirmation.
+pub fn routeMatchesFence(observed: metadata_api.CatalogRouteFence, fence: metadata_api.CatalogRouteFence) bool {
     return observed.metadata_group_id == fence.metadata_group_id and
         std.meta.eql(observed.metadata_incarnation, fence.metadata_incarnation) and
         observed.table_id == fence.table_id and

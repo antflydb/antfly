@@ -145,6 +145,9 @@ pub const CatalogRouteFence = struct {
     /// Synchronous return slot. Like the deadline and cancellation above
     /// this never enters a replicated entry, cached route or wire fence.
     admission_decision: ?*?DecisionReceipt = null,
+    /// Process-local eligibility for a second, projection-only pass.
+    /// Never taken from the wire. Does not replace local ownership checks.
+    admission_delivered_projection: bool = false,
 
     /// Evidence returned by the coordinator AFTER successful application.
     /// Bind the logical instant to the same ordered participant set as the
@@ -347,6 +350,7 @@ test "native local catalog route binds exact owner while ordinary wire and local
     fence.admission_relation_grant = "private-owner-grant";
     fence.admission_body_digest = @splat(11);
     fence.admission_command_digest = @splat(12);
+    fence.admission_delivered_projection = true;
     const native = try std.json.Stringify.valueAlloc(a, fence, .{});
     defer a.free(native);
     try std.testing.expect(std.mem.indexOf(u8, native, "private-owner-grant") == null);
@@ -357,6 +361,7 @@ test "native local catalog route binds exact owner while ordinary wire and local
     try std.testing.expect(std.meta.eql(fence.route, decoded.value.route));
     try std.testing.expect(decoded.value.admission_sql_relation_owner == null);
     try std.testing.expect(decoded.value.admission_relation_minter == null);
+    try std.testing.expect(!decoded.value.admission_delivered_projection);
     var replaced = decoded.value.route;
     replaced.execution.native_local.data_generation += 1;
     try std.testing.expect(!std.meta.eql(fence.route, replaced));

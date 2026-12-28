@@ -6324,6 +6324,22 @@ pub const ReplicatedBatcher = struct {
         return BoundaryAbi.call("batch_group_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, cancellation });
     }
 
+    // A local projection can reuse an applied commit, never a preflight
+    // decision hint. Carry only eligibility through normal routed admission.
+    fn deliveredProjectionMatches(
+        delivered: *const metadata_api.CatalogRouteFence,
+        fence: metadata_api.CatalogRouteFence,
+        req: db_mod.types.BatchRequest,
+    ) bool {
+        const transaction = req.transaction orelse return false;
+        return transaction == .resolve and transaction.resolve.status == .committed and
+            transaction.resolve.external_decision_owner == null and
+            (req.sync_level == .full_index or req.sync_level == .full_text or req.sync_level == .enrichments) and
+            fence.statement_timeline != null and fence.route.execution == .replicated and
+            delivered.catalog_revision <= fence.catalog_revision and
+            table_catalog.routeMatchesFence(fence, delivered.*);
+    }
+
     pub fn batchGroupRoutedWithCancellation(
         self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
@@ -25195,6 +25211,10 @@ pub const ProvisionedTableWriteSource = struct {
                 fence.admission_deadline_io = budget.io;
                 fence.admission_decision = request.decision_receipt;
                 fence.admission_cancellation = cancellation;
+                fence.admission_delivered_projection = if (request.delivered_route) |delivered|
+                    ReplicatedBatcher.deliveredProjectionMatches(delivered, fence, req)
+                else
+                    false;
                 try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation);
             } else {
                 try self.beginDecisionOperation(table_name, group_id, cancellation);
@@ -35592,6 +35612,41 @@ test "retained read client search cohort ordinary status keeps one deadline thro
     try std.testing.expectEqual(db_mod.types.TxnStatus.committed, (try source.source().txnStatusGroupAuthoritativeLocalUntil(a, 7, "docs", id, next)).?);
     try std.testing.expectEqual(next, owner.deadline);
     try std.testing.expectEqual(2, owner.calls);
+}
+
+test "distributed txn acknowledgement windows restrict local projection waits to matching deliveries" {
+    const delivered: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .catalog_revision = 2,
+        .table_id = 7,
+        .topology_epoch = 3,
+        .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+        .requires_statement_timeline = true,
+        .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+    };
+    const req: db_mod.types.BatchRequest = .{
+        .sync_level = .full_index,
+        .transaction = .{ .resolve = .{ .txn_id = @splat(2), .status = .committed, .commit_version = 99 } },
+    };
+    var route = delivered;
+    route.catalog_revision += 1;
+    try std.testing.expect(ReplicatedBatcher.deliveredProjectionMatches(&delivered, route, req));
+    for (0..7) |case| {
+        var moved = route;
+        var changed = req;
+        switch (case) {
+            0 => moved.topology_epoch += 1,
+            1 => moved.route.identity_namespace.shard_id += 1,
+            2 => moved.catalog_revision = 1,
+            3 => moved.statement_timeline = null,
+            4 => moved.statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 2),
+            5 => changed.sync_level = .write,
+            6 => changed.transaction.?.resolve.status = .aborted,
+            else => unreachable,
+        }
+        try std.testing.expect(!ReplicatedBatcher.deliveredProjectionMatches(&delivered, moved, changed));
+    }
 }
 
 test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {

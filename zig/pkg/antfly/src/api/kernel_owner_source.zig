@@ -11919,15 +11919,10 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     /// Admission may join a cold open. Keep one descriptor-matched lease
     /// for both probes, never across peer I/O or proposal serialization.
-    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64) !StatementObservation {
-        return self.observeStatementAtCut(group, table, descriptor, lineage, id, deadline, null);
-    }
-
-    /// A close pass already holds an authoritative table cut. Share its first
-    /// descriptor lookup with owner admission, including the ordinary refresh
-    /// on a stale watermark. Nothing here certifies the eventual proposal.
-    pub fn observeStatementAtCut(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cut: ?*const table_catalog.AuthoritativeTableRoutingSnapshot) !StatementObservation {
-        const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join };
+    /// A close pass can additionally share its authoritative table cut on
+    /// the first descriptor lookup, with ordinary stale-watermark refresh.
+    pub fn observeStatement(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, lineage: [16]u8, id: ?[16]u8, deadline: u64, cancellation: db_types.CancellationToken, cut: ?*const table_catalog.AuthoritativeTableRoutingSnapshot) !StatementObservation {
+        const controls = ReadControls{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation };
         var lease = try self.acquireStatementOwner(group, table, descriptor, controls, if (cut) |snap| snap.authoritativePoint(self.catalog) else null);
         defer lease.deinit();
         return observeLeasedStatement(&lease, group, table, lineage, id, controls);
@@ -14485,24 +14480,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             batch.alloc.destroy(batch);
         }
 
-        fn matches(batch: *const @This(), route: metadata_api.CatalogRouteFence, group: u64, table: []const u8) bool {
+        fn matchingRange(batch: *const @This(), route: metadata_api.CatalogRouteFence, group: u64, table: []const u8) ?*const Metadata.RangeRecord {
             const cut = &batch.cut;
-            const snap = cut.snapshot.value;
-            if (route.route.execution != .replicated or cut.execution != .replicated or
-                route.metadata_group_id != snap.metadata_group_id or !std.meta.eql(route.metadata_incarnation, snap.metadata_incarnation) or
-                route.table_id != cut.table_id or route.topology_epoch != cut.topology_epoch or
-                route.requires_statement_timeline != cut.requires_statement_timeline or
-                route.catalog_revision > snap.catalog_revision or !std.meta.eql(route.statement_timeline, cut.statement_timeline)) return false;
-            if (!std.mem.eql(u8, table, batch.definition.name)) return false;
-            const range = batch.groups.get(group) orelse return false;
-            return std.meta.eql(route.route, cut.routeForRange(range));
+            if (cut.execution != .replicated or route.catalog_revision > cut.snapshot.value.catalog_revision or
+                !std.mem.eql(u8, table, batch.definition.name)) return null;
+            const range = batch.groups.get(group) orelse return null;
+            const observed = cut.fenceForRoute(cut.routeForRange(range));
+            return if (table_catalog.routeMatchesFence(observed, route)) range else null;
         }
 
         fn borrow(batch: *const @This(), route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, buffer: []u8) !?ReadPoint {
-            if (!batch.matches(route, group, table)) return null;
+            const range = batch.matchingRange(route, group, table) orelse return null;
             const definition = batch.definition;
             if (definition.storage) |settings| try settings.requireServerPrimaryAvailable();
-            const range = batch.groups.get(group).?;
             const ns = route.route.identity_namespace;
             const snap = &batch.cut.snapshot.value;
             const path = std.fmt.bufPrint(buffer, "{s}/group-{d}/table-db", .{ batch.source.replica_root_dir, group }) catch return error.NameTooLong;
@@ -19599,15 +19589,15 @@ test "owner descriptor admission refreshes stale point captures once before exec
             defer shared.release(shared.ptr);
             const batch: *const Source.DescriptorBatch = @ptrCast(@alignCast(shared.ptr));
             const route = batch.cut.fenceForRoute(batch.cut.routeForRange(batch.cut.ranges[0]));
-            try std.testing.expect(batch.matches(route, 2, "docs"));
-            try std.testing.expect(!batch.matches(route, 3, "docs"));
-            try std.testing.expect(!batch.matches(route, 2, "other"));
+            try std.testing.expect(batch.matchingRange(route, 2, "docs") != null);
+            try std.testing.expect(batch.matchingRange(route, 3, "docs") == null);
+            try std.testing.expect(batch.matchingRange(route, 2, "other") == null);
             var newer = route;
             newer.catalog_revision += 1;
-            try std.testing.expect(!batch.matches(newer, 2, "docs"));
+            try std.testing.expect(batch.matchingRange(newer, 2, "docs") == null);
             var moved = route;
             moved.topology_epoch +%= 1;
-            try std.testing.expect(!batch.matches(moved, 2, "docs"));
+            try std.testing.expect(batch.matchingRange(moved, 2, "docs") == null);
             // The batch is stale relative to the resident descriptor. Refresh
             // only this owner once before returning a lease.
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;

@@ -84,6 +84,9 @@ pub const DagOwnerPrepare = struct {
 pub const DecisionReceipt = @import("../metadata/catalog_route_contract.zig").CatalogRouteFence.DecisionReceipt;
 
 pub const TxnResolveRequest = struct {
+    /// Borrowed only while a joined, successful delivery waits for indexes.
+    /// The RPC encoder deliberately omits this process-local observation.
+    delivered_route: ?*const @import("../metadata/catalog_route_contract.zig").CatalogRouteFence = null,
     /// Optional in-process output, never supplied by request JSON. Only a
     /// confirmed coordinator commit can populate the response.
     decision_receipt: ?*?DecisionReceipt = null,

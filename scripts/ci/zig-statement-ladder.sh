@@ -238,6 +238,7 @@ for required in \
     "issue1015 visibility truncation timeouts release claims and retain cleanup credit" \
     "io threaded dense completion yields a durable prefix without breaking source capture" \
     "db dense checkpoint persistence serializes with index apply" \
+    "data runtime indexed acknowledgement binds delivered projections to committed participants" \
     "data runtime indexed acknowledgement schedules a full report without structural refresh" \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
@@ -271,6 +272,7 @@ for required in \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
     "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" \
     "decision dispatch uses an epoch-bound candidate only before authoritative admission" \
+    "distributed txn acknowledgement windows restrict local projection waits to matching deliveries" \
     "distributed txn acknowledgement windows drain followers before projection and sealing" \
     "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \

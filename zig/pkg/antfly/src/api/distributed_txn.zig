@@ -5636,6 +5636,7 @@ fn runTerminalFanout(
     std.debug.assert(slots.len == participants.len);
     const Work = struct {
         pass: TerminalPass,
+        delivered: bool,
         worker: ParticipantWorker,
         participants: []const ParticipantTxn,
         slots: []ParticipantFanoutSlot,
@@ -5670,15 +5671,24 @@ fn runTerminalFanout(
                     .project => {
                         slot.delivery = null;
                         if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) continue;
-                        const req = owner.commitRequest(self.txn_id, self.version, self.level, false);
+                        var req = owner.commitRequest(self.txn_id, self.version, self.level, false);
+                        if (self.delivered) if (owner.route_fence) |*fence| {
+                            req.delivered_route = fence;
+                        };
                         awaitParticipantProjection(self.worker, owner, req, self.options, slot);
                     },
                 }
             }
         }
     };
+    // Only fully acknowledged delivery can use the local visibility
+    // path. A partial roster must retain ordinary decision recovery.
+    const delivered = pass == .project and for (slots, 0..) |slot, i| {
+        if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) break false;
+    } else true;
     var work: Work = .{
         .pass = pass,
+        .delivered = delivered,
         .worker = worker,
         .participants = participants,
         .slots = slots,
@@ -8895,6 +8905,8 @@ fn implementationTests() type {
                         var expected = follower.* orelse return error.EnrichmentWaitTimeout;
                         expected.sync_level = level;
                         expected.admission_deadline_ns = req.admission_deadline_ns;
+                        if (req.delivered_route) |bound| try std.testing.expectEqual(group, bound.route.group_id);
+                        expected.delivered_route = req.delivered_route;
                         try std.testing.expectEqualDeep(expected, req);
                         self.follower_waited[@intCast(group - 7002)] += 1;
                         // The first follower already has its .write receipt.
@@ -8919,6 +8931,8 @@ fn implementationTests() type {
                     var expected = self.decision.?;
                     expected.sync_level = level;
                     expected.admission_deadline_ns = req.admission_deadline_ns;
+                    if (req.delivered_route) |bound| try std.testing.expectEqual(group, bound.route.group_id);
+                    expected.delivered_route = req.delivered_route;
                     try std.testing.expectEqualDeep(expected, req);
                     self.waited += 1;
                     if (self.barrier_failure) |failure| {
@@ -9130,6 +9144,8 @@ fn implementationTests() type {
                     _ = self.peak.fetchMax(active, .monotonic);
                     try std.testing.expect(req.status == .committed and req.commit_version == 100);
                     if (req.sync_level == .full_index) {
+                        try std.testing.expectEqual(self.mode != .ambiguous, req.delivered_route != null);
+                        if (req.delivered_route) |bound| try std.testing.expectEqual(group, bound.route.group_id);
                         try std.testing.expectEqual(4, self.finished.load(.acquire));
                         _ = self.projections[group - 1].fetchAdd(1, .release);
                         return;
@@ -9191,6 +9207,16 @@ fn implementationTests() type {
                     .route = .{ .group_id = gid, .range_id = gid, .identity_namespace = .{ .table_id = 3, .shard_id = gid, .range_id = gid } },
                 },
             };
+            // A projection hint cannot cross a peer or survive recovery.
+            const alloc = std.testing.allocator;
+            var local = members[0].commitRequest(@splat(1), 100, .full_index, false);
+            const plain = try encodeTxnResolveRequest(alloc, local);
+            defer alloc.free(plain);
+            local.delivered_route = &members[0].route_fence.?;
+            const transport = try encodeTxnResolveRequest(alloc, local);
+            defer alloc.free(transport);
+            try std.testing.expectEqualStrings(plain, transport);
+            try std.testing.expect((try parseTxnResolveRequest(alloc, transport)).delivered_route == null);
             for ([_]Mode{ .parallel, .refused, .serial, .ambiguous }) |mode| {
                 var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = if (mode == .refused) .nothing else .limited(1) });
                 defer threaded.deinit();
