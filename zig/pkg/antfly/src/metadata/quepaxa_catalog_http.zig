@@ -870,14 +870,7 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.quepaxa_index_delivery_version and
                     required_version != topology_protocol.fenced_initial_create_version and
                     required_version != topology_protocol.fenced_fk_generation_version and
-                    required_version != topology_protocol.native_schema_migration_version and
-                    required_version != topology_protocol.native_fk_loss_version and
-                    required_version != topology_protocol.native_initial_fk_receipt_version and
-                    required_version != topology_protocol.native_initial_fk_cancel_version and
-                    required_version != topology_protocol.native_initial_fk_adoption_version and
-                    required_version != topology_protocol.native_initial_fk_provision_recovery_version and
-                    required_version != topology_protocol.native_initial_fk_forward_recovery_version and
-                    required_version != topology_protocol.native_initial_fk_image_replacement_version and
+                    !Catalog.isNativeRelationDecoder(required_version) and
                     required_version != topology_protocol.store_root_replacement_version and
                     required_version != topology_protocol.sql_collation_catalog_version and
                     required_version != topology_protocol.sql_security_labels_version and

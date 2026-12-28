@@ -109,8 +109,28 @@ pub const lifecycle_activation: @import("catalog_lifecycle.zig").ActivationPolic
     .managed_publication = topology_protocol.managed_document_confirmation_version,
 };
 
+/// Native relation operations activate their own decoder before reserving a
+/// layout or recording a prepared participant. HTTP admission and voting must
+/// recognize exactly the same floors, including terminal layout retirement.
+pub fn isNativeRelationDecoder(version: u16) bool {
+    return switch (version) {
+        topology_protocol.native_schema_migration_version,
+        topology_protocol.native_fk_loss_version,
+        topology_protocol.native_initial_fk_receipt_version,
+        topology_protocol.native_initial_fk_cancel_version,
+        topology_protocol.native_initial_fk_adoption_version,
+        topology_protocol.native_initial_fk_provision_recovery_version,
+        topology_protocol.native_initial_fk_forward_recovery_version,
+        topology_protocol.native_initial_fk_image_replacement_version,
+        topology_protocol.native_fk_finalization_version,
+        topology_protocol.relational_activation_commit_version,
+        => true,
+        else => false,
+    };
+}
+
 pub fn topologyActivationDecoder(version: u16) ?u16 {
-    if (@import("catalog_lifecycle.zig").supportsDecoder(version)) return version;
+    if (@import("catalog_lifecycle.zig").supportsDecoder(version) or isNativeRelationDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
     else if (version == topology_protocol.transaction_sessions_version)
@@ -120,7 +140,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else switch (version) {
         topology_protocol.graph_publication_journal_version, topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
-        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
         else => null,
     };
 }
@@ -168,6 +188,16 @@ pub fn catalogDecoderVersion(version: u16) ?u16 {
     if (isProofDecoder(version)) return version;
     if (topologyActivationDecoder(version)) |decoder| return decoder;
     return restoreTopologyDecoderVersion(version);
+}
+
+test "QuePaxa native relation decoder activation covers finalization and prepared commits" {
+    for ([_]u16{ topology_protocol.native_fk_finalization_version, topology_protocol.relational_activation_commit_version }) |version| {
+        try std.testing.expect(isNativeRelationDecoder(version));
+        try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
+        try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
+    }
+    try std.testing.expect(!isNativeRelationDecoder(topology_protocol.initial_fk_retirement_pq_version));
+    try std.testing.expect(!isNativeRelationDecoder(topology_protocol.native_reporter_pq_version));
 }
 
 test "QuePaxa restore topology admits audience bindings with an explicit voter decoder" {

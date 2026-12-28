@@ -905,6 +905,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "initial child physical attestation",
             "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",
+            "QuePaxa native relation decoder activation",
             "QuePaxa proof decoder advertisement",
             "SELinux approvals and authority updates require the ML-DSA-87 decoder",
             "SELinux snapshot installation preserves the authority epoch after withdrawal",
