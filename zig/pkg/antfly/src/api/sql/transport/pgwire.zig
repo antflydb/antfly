@@ -3457,6 +3457,8 @@ const RetainedMutation = struct {
 };
 
 const StreamJob = struct {
+    var stream_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
     mutation: ?*RetainedMutation = null,
     buffered: ?*RetainedRead = null,
     materialized: bool = false,
@@ -3486,13 +3488,41 @@ const StreamJob = struct {
         defer self.done.set(self.request.io);
         self.runInner() catch |err| {
             self.failure = err;
+            const safe = execution.diagnostic(err);
+            if (std.mem.eql(u8, safe.code, "XX000") and
+                stream_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                std.log.warn("pgwire stream validation failed buffered={} mutation={} err={s}", .{ self.buffered != null, self.mutation != null, @errorName(err) });
             if (self.request.diagnostics) |diagnostic| {
-                const safe = execution.diagnostic(err);
                 var message: [256]u8 = undefined;
                 diagnostic.set(safe.code, execution.diagnosticMessage(err, &message), null, safe.retryable);
             }
         };
     }
+
+    // The rows already belong to this portal. Repeat only the authorization
+    // read, with the original policy cut, incarnation and statement deadline.
+    // RETURNING uses RetainedMutation and never enters this path.
+    fn recheckBuffered(self: *StreamJob, buffered: *RetainedRead) !void {
+        const pause_ns = 10 * std.time.ns_per_ms;
+        var retries: u8 = 0;
+        while (true) {
+            try self.request.check();
+            const failure = check: {
+                var admission = try self.adapter.server.acquireSqlExecution(false);
+                defer admission.release();
+                buffered.check(self.alloc, self.credential, self.request, self.materialized) catch |err| break :check err;
+                return;
+            };
+            const mapped = @import("antfly_local_sources").sql_errors.catalogReadError(failure);
+            if (mapped != error.SqlStatementReadUnavailable or retries == 2) return mapped;
+            try self.request.check();
+            const deadline = self.request.deadline;
+            if (deadline.raw.nanoseconds -| deadline.clock.now(self.request.io).nanoseconds <= pause_ns) return mapped;
+            retries += 1;
+            try self.request.io.sleep(.fromNanoseconds(pause_ns), .awake);
+        }
+    }
+
     fn runInner(self: *StreamJob) !void {
         if (self.namespace_only) {
             const server = self.adapter.server;
@@ -3515,11 +3545,7 @@ const StreamJob = struct {
             return;
         }
         if (self.mutation) |mutation| return mutation.check(self);
-        if (self.buffered) |buffered| {
-            var admission = try self.adapter.server.acquireSqlExecution(false);
-            defer admission.release();
-            return buffered.check(self.alloc, self.credential, self.request, self.materialized);
-        }
+        if (self.buffered) |buffered| return self.recheckBuffered(buffered);
         if (self.validate_only) return self.owner.?.validateCursor(self.alloc, self.request);
         if (self.owner) |owner| self.page = try owner.pull(self.alloc, self.request, self.limit) else self.opened = try OwnedRead.open(self.adapter, self.alloc, self.credential, self.request);
     }
@@ -7627,10 +7653,16 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
         compact: bool = false,
         calls: usize = 0,
         binding_lookups: usize = 0,
+        failures: usize = 0,
+        failure: anyerror = error.MetadataSnapshotUnavailable,
         fn call(raw: *anyopaque, a: std.mem.Allocator, ctx: operation.RequestContext, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             try std.testing.expect(ctx.row_policy_install_authority);
+            if (self.failures != 0) {
+                self.failures -= 1;
+                return self.failure;
+            }
             const stamp: Stamp = .{ .table_id = 7, .schema_version = 1, .catalog_epoch = self.generation, .generation = self.generation, .phase = .active };
             return switch (input) {
                 .policy_publication_status => std.json.Stringify.valueAlloc(a, stamp, .{}),
@@ -7695,6 +7727,30 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
     const session_id = std.fmt.bytesToHex(session.txn_id, .lower);
     var attached = req;
     attached.session_id = &session_id;
+    // A buffered SELECT may have fetched the row just before the catalog
+    // owner changed. Reauthorize that same row, preserving the portal cut.
+    var job: StreamJob = .{ .adapter = &adapter, .alloc = a, .credential = credential, .request = req, .buffered = &retained, .materialized = true };
+    fake.failures = 1;
+    try job.runInner();
+    try std.testing.expectEqual(@as(usize, 0), fake.failures);
+    try std.testing.expectEqualDeep(original, retained.cut);
+    var diagnostic: wire.Diagnostic = .{};
+    job.request.diagnostics = &diagnostic;
+    fake.failure = error.QuorumUnavailable;
+    fake.failures = 4;
+    job.run();
+    try std.testing.expectEqual(error.SqlStatementReadUnavailable, job.failure.?);
+    try std.testing.expectEqualStrings("53300", &diagnostic.code.?);
+    try std.testing.expect(diagnostic.retryable.?);
+    try std.testing.expectEqual(@as(usize, 1), fake.failures);
+    fake.failure = error.CatalogGenerationChanged;
+    try std.testing.expectError(error.CatalogGenerationChanged, job.runInner());
+    fake.failures = 1;
+    fake.failure = error.MetadataMutationOutcomeUnknown;
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, job.runInner());
+    cancel.store(true, .release);
+    try std.testing.expectError(error.QueryCanceled, job.runInner());
+    cancel.store(false, .release);
     try retained.check(a, credential, attached, true);
     try std.testing.expect(api.txn_sessions.remove(a, session.txn_id));
     try std.testing.expectError(error.SqlTransactionNotActive, retained.check(a, credential, attached, false));

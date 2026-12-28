@@ -834,6 +834,13 @@ retains its original fence. A lost compare reply requires reconciliation
 against the same journal entry. A managed write client can use the original
 ticket and parameters to observe its receipt on the same socket.
 
+Before sending buffered SELECT rows, pgwire rechecks the portal's policy
+and catalog binding. A transient loss of the catalog read can trigger
+two further checks under the original deadline. Each attempt releases
+query admission before waiting. A changed binding, denied grant or lost
+session stops delivery. These checks do not execute the statement again
+or authorize replay of a mutation with RETURNING.
+
 Each issuer runs bounded local recovery. On restart, recovery scans only
 references allocated by earlier store instances. Recovery discards unpublished
 subscriptions without claiming the transaction or DDL completed. Published
