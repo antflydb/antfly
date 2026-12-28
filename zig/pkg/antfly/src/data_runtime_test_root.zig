@@ -5553,12 +5553,14 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
         try voters[1].expectRow(io, "{\"count\":2}");
 
-        try std.testing.expect(replacement.equals(try successor.acquireContextWork(group, .none)));
         const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
-        // Each mount negotiates context support independently, even if
-        // another voter already published the decoder floor.
+        // The committed decoder floor survives the handoff, but the new
+        // mount must observe it before accepting a context command.
+        const pre_context = try voters[1].replica.appliedIndex();
         try std.testing.expectError(error.UnsupportedTableCommand, successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement));
+        try std.testing.expectEqual(pre_context, try voters[1].replica.appliedIndex());
         try std.testing.expectEqualDeep(replacement, try successor.acquireContextWork(group, .none));
+        try std.testing.expectEqual(pre_context, try voters[1].replica.appliedIndex());
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
