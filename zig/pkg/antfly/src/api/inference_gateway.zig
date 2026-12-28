@@ -85,6 +85,56 @@ const ExecutionOptions = struct {
     source_port: ?source_media.Port = null,
     authorization: ?[]const u8 = null,
     attempt_observer: ?httpx.AttemptObserver = null,
+
+    fn sourceControl(self: ExecutionOptions) generating.ChainControl {
+        return if (self.source_port) |port| port.authorization else .{};
+    }
+
+    // Recheck even a provider error before returning its body or publishing
+    // a buffered batch assembled from earlier successful items.
+    fn release(self: ExecutionOptions, result: anyerror!httpx.Response) !httpx.Response {
+        var response = result catch |err| {
+            if (err != error.InferenceResponseCommitted) try self.sourceControl().check();
+            return err;
+        };
+        errdefer response.deinit();
+        try self.sourceControl().check();
+        return response;
+    }
+};
+
+// Fence each public stream callback, before even the fallback guard can
+// commit the headers. A stream already in progress stops at the next write.
+const SourceStream = struct {
+    const abi = @import("antfly_runtime_abi").http_abi;
+    authorization: generating.ChainControl,
+    downstream: abi.StreamSink,
+
+    fn sink(self: *@This()) abi.StreamSink {
+        if (self.authorization.check_fn == null) return self.downstream;
+        return .{ .context = self, .start = start, .write = write, .close = close };
+    }
+
+    fn checked(raw: ?*anyopaque) ?abi.StreamSink {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return null));
+        self.authorization.check() catch return null;
+        return self.downstream;
+    }
+
+    fn start(raw: ?*anyopaque, status: u16, mime: abi.Bytes, headers: abi.HeaderList) callconv(.c) abi.CallbackStatus {
+        const out = checked(raw) orelse return .failed;
+        return (out.start orelse return .failed)(out.context, status, mime, headers);
+    }
+
+    fn write(raw: ?*anyopaque, bytes: abi.Bytes) callconv(.c) abi.CallbackStatus {
+        const out = checked(raw) orelse return .failed;
+        return (out.write orelse return .failed)(out.context, bytes);
+    }
+
+    fn close(raw: ?*anyopaque) callconv(.c) abi.CallbackStatus {
+        const out = checked(raw) orelse return .failed;
+        return (out.close orelse return .failed)(out.context);
+    }
 };
 
 pub fn session(server: anytype, ctx: *httpx.Context, principal: []const u8, method: @import("antfly_runtime_abi").http_abi.HttpMethod, action: []const u8) !httpx.Response {
@@ -462,7 +512,8 @@ fn executeBounded(server: anytype, ctx: *httpx.Context, task: gateway.Task, back
         if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
         return err;
     };
-    return executePrepared(server, ctx, task, a, request, execution) catch |err| {
+    try execution.sourceControl().check();
+    return execution.release(executePrepared(server, ctx, task, a, request, execution)) catch |err| {
         if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
         return err;
     };
@@ -666,6 +717,8 @@ fn executeVendorConstrained(server: anytype, ctx: *httpx.Context, task: gateway.
 }
 
 fn executeResolved(server: anytype, ctx: *httpx.Context, task: gateway.Task, a: std.mem.Allocator, request: Json, named: gateway.View, target: gateway.Target, generator_override: ?generating.GeneratorConfig, fallback: bool, attempt: u8, options: ExecutionOptions) anyerror!httpx.Response {
+    // A later link may follow a provider timeout and backoff.
+    try options.sourceControl().check();
     const requested = try string(request.object.get("model") orelse return error.ModelRequired);
     const id = try target.idAlloc(a);
     // Response construction transfers header ownership. Keep telemetry on the
@@ -956,7 +1009,8 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                 const streaming = if (request.object.get("stream")) |v| v.bool else false;
                 const observed = observation.stream(transport.stream());
                 var guard = tasks.FallbackSink{ .downstream = observed };
-                var response = executor.chat(a, name, messages, options, request, if (std.mem.eql(u8, execution_options.operation orelse "generate", "generate")) .generate else .chat_completions, if (streaming) (if (fallback) guard.sink() else observed) else .{}) catch |err| {
+                var delivery = SourceStream{ .authorization = execution_options.sourceControl(), .downstream = if (fallback) guard.sink() else observed };
+                var response = executor.chat(a, name, messages, options, request, if (std.mem.eql(u8, execution_options.operation orelse "generate", "generate")) .generate else .chat_completions, if (streaming) delivery.sink() else .{}) catch |err| {
                     if (transport.started or guard.committed) return error.InferenceResponseCommitted;
                     return guard.failure orelse err;
                 };
@@ -1855,6 +1909,60 @@ test "httpx inference gateway rejects oversized Apple generation overrides befor
     }
 }
 
+test "httpx inference gateway checks inherited table authorization before every publication" {
+    const abi = @import("antfly_runtime_abi").http_abi;
+    const Fixture = struct {
+        allowed: bool = true,
+        sent: usize = 0,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (!self.allowed) return error.Forbidden;
+        }
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: source_media.Reference) ![]const u8 {
+            return error.UnexpectedLookup;
+        }
+        fn start(raw: ?*anyopaque, _: u16, _: abi.Bytes, _: abi.HeaderList) callconv(.c) abi.CallbackStatus {
+            return sentOne(raw);
+        }
+        fn write(raw: ?*anyopaque, _: abi.Bytes) callconv(.c) abi.CallbackStatus {
+            return sentOne(raw);
+        }
+        fn sentOne(raw: ?*anyopaque) callconv(.c) abi.CallbackStatus {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.sent += 1;
+            return .ok;
+        }
+    };
+    var fixture: Fixture = .{};
+    const options: ExecutionOptions = .{ .source_port = .{
+        .ptr = &fixture,
+        .lookup = Fixture.lookup,
+        .authorization = .{ .context = &fixture, .check_fn = Fixture.check },
+    } };
+    var fallback = tasks.FallbackSink{ .downstream = .{ .context = &fixture, .start = Fixture.start, .write = Fixture.write, .close = Fixture.sentOne } };
+    var delivery = SourceStream{ .authorization = options.sourceControl(), .downstream = fallback.sink() };
+    const sink = delivery.sink();
+    fixture.allowed = false;
+    try std.testing.expectEqual(abi.CallbackStatus.failed, sink.start.?(sink.context, 200, .init("text/event-stream"), .{}));
+    try std.testing.expect(!fallback.committed and fixture.sent == 0);
+    fixture.allowed = true;
+    try std.testing.expectEqual(abi.CallbackStatus.ok, sink.start.?(sink.context, 200, .init("text/event-stream"), .{}));
+    try std.testing.expectEqual(abi.CallbackStatus.ok, sink.write.?(sink.context, .init("visible")));
+    fixture.allowed = false;
+    try std.testing.expectEqual(abi.CallbackStatus.failed, sink.write.?(sink.context, .init("private")));
+    try std.testing.expectEqual(abi.CallbackStatus.failed, sink.close.?(sink.context));
+    try std.testing.expectEqual(2, fixture.sent);
+    try std.testing.expectError(error.Forbidden, options.release(error.Timeout));
+    try std.testing.expectError(error.InferenceResponseCommitted, options.release(error.InferenceResponseCommitted));
+    for ([_]u16{ 200, 503 }) |status| {
+        var builder = httpx.ResponseBuilder.init(std.testing.allocator);
+        defer builder.deinit();
+        _ = builder.status(status).body("private");
+        try std.testing.expectError(error.Forbidden, options.release(builder.build()));
+    }
+}
+
 test "httpx inference gateway image admission is independent of streaming and model names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1990,6 +2098,7 @@ pub fn batchWithSources(server: anytype, ctx: *httpx.Context, port: ?source_medi
     const deadline = @import("../request_deadline.zig").platformDeadline(ctx) orelse @import("connections.zig").inferenceInvocationDeadlineNs();
     const options = ExecutionOptions{ .response_delivery = .buffered, .attempt_limit = try attemptBudget(ctx), .source_port = port };
     for (items.array.items, results, 0..) |item, *result, index| {
+        try options.sourceControl().check();
         result.* = .{ .custom_id = item.object.get("custom_id").?.string, .index = index };
         if (ctx.isCancellationRequested()) return error.Canceled;
         if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.Timeout;
@@ -2029,7 +2138,7 @@ pub fn batchWithSources(server: anytype, ctx: *httpx.Context, port: ?source_medi
             succeeded += 1;
         } else result.@"error" = .{ .code = "upstream_error", .message = "Inference request failed", .retryable = gateway.transientStatus(response.status.code) != null };
     }
-    return ctx.json(.{ .object = "generate.batch", .data = results, .summary = .{ .total = results.len, .succeeded = succeeded, .failed = results.len - succeeded }, .execution = .{ .requested_items = results.len, .serial_items = results.len } });
+    return options.release(ctx.json(.{ .object = "generate.batch", .data = results, .summary = .{ .total = results.len, .succeeded = succeeded, .failed = results.len - succeeded }, .execution = .{ .requested_items = results.len, .serial_items = results.len } }));
 }
 
 fn parseBatchItemResponse(a: std.mem.Allocator, body: ?[]const u8) !Json {
@@ -2389,6 +2498,7 @@ fn forward(server: anytype, ctx: *httpx.Context, connection: []const u8, operati
     var transport = bridge.Outbound{ .context = ctx };
     const observed = observation.stream(transport.stream());
     var guard = tasks.FallbackSink{ .downstream = observed };
+    var delivery = SourceStream{ .authorization = options.sourceControl(), .downstream = if (fallback) guard.sink() else observed };
     var media_budget = source_media.allocationBudget(ctx.allocator);
     const encoded = payloads.encodeMetadata(media_budget.allocator(), body, options.attachments) catch |err| {
         if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
@@ -2403,7 +2513,7 @@ fn forward(server: anytype, ctx: *httpx.Context, connection: []const u8, operati
         owned_client = httpx.Client.initWithConfig(ctx.allocator, server.inferenceIo(), try providerRequestConfig());
         break :blk &owned_client.?;
     };
-    var result = connections.invokeInferenceConnectionWithRequest(ctx.allocator, client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, encoded, cancellation, ctx.application_deadline_ns orelse connections.inferenceInvocationDeadlineNs(), if (options.response_delivery == .buffered) .{} else if (fallback) guard.sink() else observed, .post, .{ .attribution_principal = attributionPrincipal(ctx), .attribution_scope = attributionScope(ctx), .request_id = observation.request_id, .shared_attempt_sequence = providerAttemptSequence(ctx), .backend_model = observation.backend_model, .stream_observation = if (options.response_delivery == .buffered) null else observation, .content_type = if (options.attachments != null) httpx.attachment_envelope.content_type else "application/json", .attempt_observer = observeAttempt(ctx, options.attempt_observer) }) catch |err| {
+    var result = connections.invokeInferenceConnectionWithRequest(ctx.allocator, client, server.cfg.node_config, server.cfg.local_inference_connection_target, server.cfg.secret_store, connection, operation, encoded, cancellation, ctx.application_deadline_ns orelse connections.inferenceInvocationDeadlineNs(), if (options.response_delivery == .buffered) .{} else delivery.sink(), .post, .{ .attribution_principal = attributionPrincipal(ctx), .attribution_scope = attributionScope(ctx), .request_id = observation.request_id, .shared_attempt_sequence = providerAttemptSequence(ctx), .backend_model = observation.backend_model, .stream_observation = if (options.response_delivery == .buffered) null else observation, .content_type = if (options.attachments != null) httpx.attachment_envelope.content_type else "application/json", .attempt_observer = observeAttempt(ctx, options.attempt_observer) }) catch |err| {
         if (transport.started or guard.committed) return error.InferenceResponseCommitted;
         return guard.failure orelse err;
     };
@@ -2472,7 +2582,8 @@ fn forwardEndpoint(server: anytype, ctx: *httpx.Context, endpoint: []const u8, a
     if (streaming) {
         var transport = @import("antfly_runtime_abi").http_bridge.Outbound{ .context = ctx };
         var guard = tasks.FallbackSink{ .downstream = observation.stream(transport.stream()) };
-        var writer = tasks.StreamWriter{ .sink = if (fallback) guard.sink() else guard.downstream };
+        var delivery = SourceStream{ .authorization = execution_options.sourceControl(), .downstream = if (fallback) guard.sink() else guard.downstream };
+        var writer = tasks.StreamWriter{ .sink = delivery.sink() };
         var response = client.requestToWriter(.POST, url, options, &writer, null, null) catch |err| {
             if (transport.started or guard.committed) return error.InferenceResponseCommitted;
             return guard.failure orelse err;

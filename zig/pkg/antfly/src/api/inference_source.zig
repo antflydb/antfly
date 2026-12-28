@@ -33,6 +33,9 @@ pub const Port = struct {
     lookup_many: ?*const fn (*anyopaque, A, []const Reference) anyerror![]const []const u8 = null,
     /// Returns exactly resource.length bytes of the pinned version.
     fetch: ?*const fn (*anyopaque, A, Resource) anyerror![]const u8 = null,
+    /// Borrowed for the entire request. A table lookup can add a grant
+    /// that must remain current through provider attempts and delivery.
+    authorization: @import("antfly_local_sources").generating_mod.ChainControl = .{},
     /// Releases fetched bytes after one invocation, including a failed batch item.
     reset: ?*const fn (*anyopaque) void = null,
 };

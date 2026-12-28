@@ -8012,6 +8012,18 @@ pub const AntflyApiHandler = struct {
         ctx: *httpx.Context,
         identity: ?AuthenticatedIdentity,
         fetch_memory: inference_gateway.source_media.FetchScope = .{},
+        // Keep the first table admission across all batch items, even when
+        // their fetched media have been released. URL-only inputs need none.
+        admission: ?ApiHttpServer.ManagedReadFence = null,
+
+        fn admitTable(self: *@This()) !void {
+            if (self.admission == null) self.admission = ApiHttpServer.ManagedReadFence.agent(self.identity);
+            try checkTable(self);
+        }
+        fn checkTable(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.admission) |live| try live.checkAgent();
+        }
         fn release(self: *@This()) void {
             self.fetch_memory.deinit();
         }
@@ -8020,7 +8032,7 @@ pub const AntflyApiHandler = struct {
             self.release();
         }
         fn port(self: *@This()) inference_gateway.source_media.Port {
-            return .{ .ptr = self, .lookup = lookup, .lookup_many = lookupMany, .fetch = fetch, .reset = reset };
+            return .{ .ptr = self, .lookup = lookup, .lookup_many = lookupMany, .fetch = fetch, .reset = reset, .authorization = .{ .context = self, .check_fn = checkTable } };
         }
         fn fetch(raw: *anyopaque, a: std.mem.Allocator, resource: inference_gateway.source_media.Resource) ![]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -8055,6 +8067,7 @@ pub const AntflyApiHandler = struct {
         }
         fn lookupMany(raw: *anyopaque, a: std.mem.Allocator, references: []const inference_gateway.source_media.Reference) ![]const []const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.admitTable();
             const now = @import("antfly_platform").time.monotonicNs();
             // One shared deadline for the whole materialization, not per image.
             const deadline = self.ctx.application_deadline_ns orelse (now + 120 * std.time.ns_per_s);
@@ -28201,12 +28214,20 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
         .user_instance_id = user.instance_id,
         .live_user_manager = &auth.manager,
     };
+    var sources: AntflyApiHandler.GatewaySources = .{ .server = undefined, .ctx = undefined, .identity = identity };
+    const port = sources.port();
+    try sources.admitTable();
+    try port.authorization.check();
+    port.reset.?(port.ptr);
     const stale = ApiHttpServer.ManagedReadFence.agent(identity).?;
     try stale.checkAgent();
     try auth.manager.setRowFilter("viewer", "docs", "{}");
     try auth.manager.removeRowFilter("viewer", "docs");
     const fresh = ApiHttpServer.ManagedReadFence.agent(identity).?;
     try fresh.checkAgent();
+    // Restoring the same row policy cannot release a previous item's answer.
+    try std.testing.expectError(error.Forbidden, port.authorization.check());
+    try std.testing.expectError(error.Forbidden, sources.admitTable());
     const private = "{\"hits\":[{\"_highlights\":\"private-snippet\"}],\"generation\":\"private-answer\"}";
     for ([_]bool{ true, false }) |withdrawn| {
         const admission = if (withdrawn) stale else fresh;
@@ -29651,6 +29672,44 @@ test "httpx inference gateway batches buffer in-process targets without a socket
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
     try std.testing.expectEqual(@as(usize, 2), target.calls);
     try std.testing.expect(!target.saw_stream);
+    try std.testing.expectEqual(@as(usize, 0), api_server.inferenceAdmissionStats().in_flight);
+
+    // Withdrawal after the last item has completed must also withhold
+    // the aggregate response. The provider actually receives the image.
+    const Image = struct {
+        loaded: bool = false,
+        withdrawn: bool = false,
+
+        fn lookup(raw: *anyopaque, a: std.mem.Allocator, _: inference_gateway.source_media.Reference) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.loaded = true;
+            return a.dupe(u8, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7S8AAAAASUVORK5CYII=");
+        }
+        fn reset(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.withdrawn = self.loaded;
+        }
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.withdrawn) return error.Forbidden;
+        }
+    };
+    var image: Image = .{};
+    var next = try httpx.Request.init(alloc, .POST, "http://localhost/ai/v1/generate/batch");
+    defer next.deinit();
+    next.body =
+        \\{"requests":[{"custom_id":"image","body":{"model":"local/backend","messages":[{"role":"user","content":[{"type":"source","source":{"table":"docs","document_id":"a","field":"assets.preview","revision_field":"revision","revision":"r1","sha256":"dea884ad8de840cab494dc165734f6e03916a57d36a2eeff6f3e625cfe0f534a","mime_type":"image/png","byte_length":68,"max_pixels":16}}]}]}}]}
+    ;
+    var denied = httpx.Context.init(alloc, std.testing.io, &next);
+    defer denied.deinit();
+    try std.testing.expectError(error.Forbidden, inference_gateway.batchWithSources(&api_server, &denied, .{
+        .ptr = &image,
+        .lookup = Image.lookup,
+        .reset = Image.reset,
+        .authorization = .{ .context = &image, .check_fn = Image.check },
+    }));
+    try std.testing.expect(image.withdrawn);
+    try std.testing.expectEqual(@as(usize, 3), target.calls);
     try std.testing.expectEqual(@as(usize, 0), api_server.inferenceAdmissionStats().in_flight);
 }
 
