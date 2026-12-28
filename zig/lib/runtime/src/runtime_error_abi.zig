@@ -1124,6 +1124,7 @@ pub const Detail = enum(c_int) {
     read_request_timeout = 1240,
     read_execution_timeout = 1241,
     read_model_load_timeout = 1242,
+    enrichment_in_use = 1331,
 };
 
 pub const Status = extern struct {
@@ -1144,6 +1145,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
+        error.EnrichmentInUse => status(.conflict, .enrichment_in_use),
         error.IndexAliasGraphConflict => status(.conflict, .index_alias_graph_conflict),
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
@@ -2371,6 +2373,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_precondition_required => "IndexAliasPreconditionRequired",
         .index_alias_precondition_failed => "IndexAliasPreconditionFailed",
         .index_referenced_by_alias => "IndexReferencedByAlias",
+        .enrichment_in_use => "EnrichmentInUse",
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
@@ -3879,6 +3882,17 @@ test "positional IO errors preserve identity without becoming retryable pressure
     const value = statusFromError(error.InputOutput);
     try std.testing.expectEqual(@backingInt(Code.internal), value.code);
     try std.testing.expectEqual(error.InputOutput, errorFromStatus(value));
+}
+
+test "a producer in use remains a definite conflict across runtime callbacks" {
+    const result = statusFromError(error.EnrichmentInUse);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1331), result.detail);
+    try std.testing.expectEqual(error.EnrichmentInUse, errorFromStatus(result));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = result.detail,
+    }));
 }
 
 test "index dependency conflicts preserve identity across owner callbacks" {
