@@ -8933,6 +8933,7 @@ fn consumerTests() type {
                 range_prepares: usize = 0,
                 bound_prepares: usize = 0,
                 includes_audit: bool = false,
+                audit_only_peer: bool = false,
                 coordinator_group: u64 = 7001,
                 resolves: std.ArrayListUnmanaged(struct {
                     group_id: u64,
@@ -9042,8 +9043,8 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expectEqual(self.coordinator_group, group_id);
                     const other_docs = if (group_id == 7001) "table2:00000004:docs:7002" else "table2:00000004:docs:7001";
-                    try std.testing.expect(std.mem.eql(u8, req.participant, other_docs) or
-                        (self.includes_audit and std.mem.eql(u8, req.participant, "table2:00000005:audit:8001")));
+                    try std.testing.expect((!self.audit_only_peer and std.mem.eql(u8, req.participant, other_docs)) or
+                        ((self.includes_audit or self.audit_only_peer) and std.mem.eql(u8, req.participant, "table2:00000005:audit:8001")));
                     try self.acknowledgements.append(std.testing.allocator, group_id);
                 }
             };
@@ -9341,7 +9342,7 @@ fn consumerTests() type {
                     }
                 };
                 var owner_writer: Owner = .{};
-                var owned_worker = Recorder{};
+                var owned_worker = Recorder{ .audit_only_peer = true };
                 defer owned_worker.deinit(std.testing.allocator);
                 var worker = owned_worker.worker();
                 var scope: OwnedPrepare = .{ .group = 7001, .table_id = 7, .key = "doc:a", .writer = .{ .ptr = &owner_writer, .write_fn = Owner.prepare }, .context = .{} };
@@ -9357,7 +9358,9 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 0), owned_worker.begins.items.len);
                 scope.group = 7001;
                 compact.checks = 0;
-                try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(36), 10, 11, &expiry, .write, null, .{}));
+                // The owner failed during prepare. The coordinator has since
+                // durably aborted, so a caller may start a fresh transaction.
+                try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(36), 10, 11, &expiry, .write, null, .{}));
                 try std.testing.expectEqual(@as(usize, 1), owner_writer.calls);
                 try std.testing.expectEqual(@as(usize, 2), owned_worker.resolves.items.len);
                 for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
@@ -9387,8 +9390,10 @@ fn consumerTests() type {
                     .{ .table_name = "docs", .predicates = &.{.{ .key = "doc:a", .expected_version = 1 }} },
                     .{ .table_name = "audit", .deletes = &.{"child"} },
                 };
-                try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(38), 10, 11, &fenced, .write, null, .{}));
+                try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(38), 10, 11, &fenced, .write, null, .{}));
                 try std.testing.expectEqual(@as(usize, 2), owner_writer.calls);
+                try std.testing.expectEqual(@as(usize, 4), owned_worker.resolves.items.len);
+                try std.testing.expectEqual(@as(usize, 2), owned_worker.acknowledgements.items.len);
                 for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
             }
             compact.supports_batch = false;
