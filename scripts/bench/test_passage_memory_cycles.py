@@ -117,6 +117,15 @@ class MemoryCycles(unittest.TestCase):
         self.assertEqual(leveled, shared | {ordinary_key: "0", leveled_key: "1"})
         self.assertEqual(both, shared | {leveled_key: "1"})
 
+    def test_coverage_probe_arms_only_change_marker_reads(self):
+        switch = "ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS"
+        for name in ("keep_with_directory", "keep_with_reserve"):
+            baseline = posting_environment({switch: "1"}, name)
+            self.assertEqual(baseline[switch], "0")
+            self.assertEqual(
+                posting_environment({}, name + "_batched"), baseline | {switch: "1"}
+            )
+
     def test_posting_activity_counts_reads_separately_from_clean_page_advice(self):
         self.assertFalse(any(posting_activity([]).values()))
         result = posting_activity(

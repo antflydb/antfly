@@ -939,7 +939,6 @@ apply a batch. The `dense_batch` timers subdivide each call. The
 calls. Use interval device counters for totals. Adding the nested stage
 counters would double count work, and short stages are omitted.
 
-
 Use a dedicated Linux guest and a fresh disposable Docker volume. The
 sampler needs access to tracefs and the volume's backing filesystem.
 Run `passage_cycle_reads.py capture VOLUME --seconds 60` inside the guest
@@ -974,6 +973,19 @@ reverse the arm order. To isolate the leveled table reserve, hold directory
 retention on and compare `ANTFLY_EXPERIMENT_RETAIN_LEVELED_PAGES=0` and
 `1` with both values of `ANTFLY_EXPERIMENT_RETAIN_TABLE_PAGES`. Keep
 explicit sync and collection enabled for the comparison.
+
+For the coverage marker comparison, use 133,120 rows and
+`ANTFLY_BENCH_CATCHUP_IO=1`. Hold directory retention on. Compare
+`ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS=0` with `1` in alternating order
+using the same binary and a fresh database each time. The Python case
+pairs are `keep_with_directory` and `keep_with_directory_batched`, and
+`keep_with_reserve` and `keep_with_reserve_batched`. The experimental
+path sorts at most 512 unique keys per probe and applies coverage
+transitions in their original order. Compare `bookkeeping.markers` CPU
+time, the full-index barrier, and the number of table flushes. Repeat
+without file tracing to test sensitivity to scheduling. The sampler
+labels early catch-up intervals it could not cover as
+`capture_started_late`. Their cgroup counters remain in the fixture log.
 
 For a diagnostic that omits explicit sync, collection
 and reclamation, set the final three switches above to zero in both arms.

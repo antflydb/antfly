@@ -125,6 +125,15 @@ class TestFileAttribution(unittest.TestCase):
             },
         }
         report = summarize(data, phases)
+        with_update = summarize(
+            data,
+            {
+                "update": dict(phases["search"], start_unix_ns=1, end_unix_ns=9),
+                **phases,
+            },
+        )
+        self.assertEqual(with_update.pop("update"), {"status": "capture_started_late"})
+        self.assertEqual(with_update, report)
         self.assertEqual(report["search"]["read_4k"], {"postings/vector_directory": 1})
         self.assertEqual(report["search"]["request_delta"], -1)
         self.assertEqual(report["search"]["byte_delta"], -4096)

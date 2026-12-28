@@ -14659,34 +14659,57 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const ranges = @import("range_state.zig");
                 const owned = try ranges.loadRangeTxn(alloc, &marker_probe);
                 defer ranges.freeRange(alloc, owned);
-                for (outcomes) |transition| {
-                    if (!owned.contains(transition.doc_key)) continue;
-                    if (seen.contains(transition.doc_key)) continue;
-                    try seen.put(alloc, transition.doc_key, {});
-                    const target_index = @backingInt(transition.outcome);
-                    const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, transition.doc_key);
-                    owned_marker_keys.append(alloc, marker_key) catch |err| {
-                        alloc.free(marker_key);
-                        return err;
-                    };
-                    const existing = marker_probe.get(marker_key) catch |err| switch (err) {
-                        error.NotFound => null,
-                        else => return err,
-                    };
-                    const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
-                        std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
-                    else
-                        null;
-                    if (existing_outcome == null or existing_outcome.? != transition.outcome) {
-                        if (existing_outcome) |previous| {
-                            const previous_index = @backingInt(previous);
-                            if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
-                            counter_counts[previous_index] -= 1;
-                        }
-                        counter_counts[target_index] +|= 1;
-                        try writes.append(alloc, .{ .key = marker_key, .value = @tagName(transition.outcome) });
-                        changed = true;
+                const coverage_reads = @import("coverage_marker_reads.zig");
+                const use_pages = outcomes.len > 1 and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COVERAGE_BATCH_READS");
+                const page = if (use_pages) try alloc.create(coverage_reads.Page) else null;
+                defer if (page) |p| alloc.destroy(p);
+
+                // Deduplicate across pages before sorting. Replaying duplicate
+                // keys must retain the first outcome, including at a boundary.
+                var remaining = outcomes;
+                while (remaining.len != 0) {
+                    const start = owned_marker_keys.items.len;
+                    var targets: [coverage_reads.capacity]DerivedCoverageOutcome = undefined;
+                    const limit: usize = if (page != null) targets.len else 1;
+                    while (remaining.len != 0 and owned_marker_keys.items.len - start < limit) {
+                        const transition = remaining[0];
+                        remaining = remaining[1..];
+                        if (!owned.contains(transition.doc_key)) continue;
+                        if (seen.contains(transition.doc_key)) continue;
+                        try seen.put(alloc, transition.doc_key, {});
+                        const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(alloc, index_name, generation, transition.doc_key);
+                        targets[owned_marker_keys.items.len - start] = transition.outcome;
+                        owned_marker_keys.append(alloc, marker_key) catch |err| {
+                            alloc.free(marker_key);
+                            return err;
+                        };
                     }
+                    const keys = owned_marker_keys.items[start..];
+                    if (keys.len == 0) break;
+                    if (page) |p| try p.load(&marker_probe, keys);
+                    for (keys, 0..) |marker_key, i| {
+                        const target = targets[i];
+                        const target_index = @backingInt(target);
+                        const existing = if (page) |p| p.value(i) else marker_probe.get(marker_key) catch |err| switch (err) {
+                            error.NotFound => null,
+                            else => return err,
+                        };
+                        const existing_outcome: ?DerivedCoverageOutcome = if (existing) |value|
+                            std.meta.stringToEnum(DerivedCoverageOutcome, value) orelse return error.InvalidDerivedCoverageOutcome
+                        else
+                            null;
+                        if (existing_outcome == null or existing_outcome.? != target) {
+                            if (existing_outcome) |previous| {
+                                const previous_index = @backingInt(previous);
+                                if (counter_counts[previous_index] == 0) return error.InvalidDerivedCoverageCounter;
+                                counter_counts[previous_index] -= 1;
+                            }
+                            counter_counts[target_index] +|= 1;
+                            try writes.append(alloc, .{ .key = marker_key, .value = @tagName(target) });
+                            changed = true;
+                        }
+                    }
+                    if (page != null) _ = try marker_probe.releasePhysicalProbeResults();
                 }
             }
             if (!changed) return;

@@ -275,7 +275,7 @@ def summarize(data, intervals):
     if not intervals or data["samples"] < 2 or abs(data["drift_ns"]) > 2_000_000:
         raise ValueError("missing intervals or unstable clock")
     result = {}
-    previous = data["start_ns"]
+    previous = 0
     first = next(iter(intervals.values()))["start_unix_ns"]
     for phase, span in intervals.items():
         start, end = span["start_unix_ns"], span["end_unix_ns"]
@@ -284,6 +284,13 @@ def summarize(data, intervals):
         previous = end
         if not span.get("device"):
             raise ValueError("missing cgroup I/O counters")
+        if start < data["start_ns"]:
+            # The optional catch-up timeline can start before the sampler
+            # attaches. Never compare a partial trace to a full interval.
+            if phase not in ("update", "ack_sample", "full_index"):
+                raise ValueError("incomplete or overlapping trace window")
+            result[phase] = {"status": "capture_started_late"}
+            continue
         counts = collections.Counter()
         sizes = collections.Counter()
         pages = collections.Counter()
