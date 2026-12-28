@@ -4094,7 +4094,14 @@ def test_managed_retirement_requires_fresh_generation_inventory(
     inventory(result, expected)
 
 
-def test_nested_managed_copy_requires_independent_evidence(managed_directory_receipt):
+@pytest.mark.parametrize(
+    "relative",
+    ["embedded/tables/retained", "embedded/retained", "retained", "."],
+)
+def test_nested_managed_copy_requires_independent_evidence(
+    managed_directory_receipt, relative
+):
+    from recovery import managed
     from recovery.generations import root_generation
 
     files, receipt, reconcile = managed_directory_receipt
@@ -4104,10 +4111,14 @@ def test_nested_managed_copy_requires_independent_evidence(managed_directory_rec
     assert reconcile()["status"] == evidence.CLEAR
     # A retained copy sharing the active or retired basename is outside
     # the flat catalog census. Even a fresh tree digest cannot attest its keys.
-    archive = files / "retained"
-    archive.mkdir()
+    directory = files.parent.parent
+    archive = directory / relative
+    archive.mkdir(exist_ok=True)
     (archive / "2.aflite").write_bytes(b"retained generation")
-    generation = root_generation(files.parent.parent, 4096, independent=True)
+    with pytest.raises(ValueError, match="untracked_managed_generation"):
+        managed._generation(directory)
+    # Replaying a previously collected inventory must enforce the same rule.
+    generation = root_generation(directory, 4096, independent=True)
     receipt["generation"] = generation.digest.hex()
     result = reconcile()
     assert result["status"] == evidence.UNVERIFIED
