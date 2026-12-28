@@ -19,6 +19,7 @@
     .version = "0.4.0",
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .cache_records = .{ .path = "../../build_support" },
         .antfly_video = .{ .path = "../../lib/video" },
         .antfly_media = .{ .path = "../../lib/media" },
         .product_licenses = .{ .path = "../../lib/product_licenses" },

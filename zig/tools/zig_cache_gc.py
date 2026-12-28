@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import re
@@ -26,9 +27,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -132,20 +135,6 @@ def idle(root: Path) -> bool:
         capture_output=True,
     )
     return probe.returncode == 1 and not probe.stderr
-
-
-def compiler_files(path: Path) -> tuple[str, ...]:
-    """Only consider flat compiler artifacts, never redirected or generated trees."""
-    if path.is_symlink() or not path.is_dir():
-        return ()
-    files = list(path.iterdir())
-    if any(f.is_symlink() or not f.is_file() for f in files):
-        return ()
-    if not any(
-        f.suffix in {".o", ".obj", ".a", ".lib"} or os.access(f, os.X_OK) for f in files
-    ):
-        return ()
-    return tuple(sorted(f.name for f in files))
 
 
 def validate(*digests: str) -> None:
@@ -269,6 +258,102 @@ def confirmed_missing(path: Path) -> bool:
     return False
 
 
+# A soft limit on unmanaged compiler output, independent of active profiles.
+# Limit metadata retained for cold candidates and unlink work per sweep.
+UNMANAGED_LIMIT = "ANTFLY_ZIG_UNMANAGED_MIB"
+MAX_EVICTIONS = 256
+GRACE_NS = 30 * 60 * 10**9
+
+
+class Artifact(NamedTuple):
+    changed: int
+    marker: bool
+    inode: int
+    size: int
+
+
+def artifact(path: Path) -> Artifact | None:
+    """Identify flat compiler outputs without following links or reading binaries."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    size = 0
+    changed = max(st.st_mtime_ns, st.st_ctime_ns)
+    compiler = False
+    shared = False
+    marker = False
+    bootstrap = False
+    with os.scandir(path) as files:
+        for f in files:
+            info = f.stat(follow_symlinks=False)
+            shared |= info.st_nlink != 1
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            changed = max(changed, info.st_mtime_ns, info.st_ctime_ns)
+            if info.st_nlink == 1:
+                size += info.st_blocks * 512
+            # Require a compiler-specific marker. Executable permissions alone
+            # also match build runners, scripts and generated tools.
+            bootstrap |= f.name in ("maker", "configurer")
+            marker |= f.name.endswith(("_zcu.o", "_zcu.obj"))
+            compiler |= f.name.endswith((".o", ".obj", ".a", ".lib")) or bool(
+                info.st_mode & 0o111
+            )
+    return (
+        Artifact(changed, marker and not shared and not bootstrap, st.st_ino, size)
+        if compiler
+        else None
+    )
+
+
+def inventory(
+    objects: Path, managed: set[str], protected: set[str], entries: dict[str, Entry]
+) -> tuple[int, int, dict[str, Artifact]]:
+    """Stream the object inventory. Keep at most MAX_EVICTIONS cold leaves."""
+    limit = int(os.environ.get(UNMANAGED_LIMIT, "8192")) * 1024**2
+    if limit < 0:
+        raise ValueError(f"negative {UNMANAGED_LIMIT}")
+    cutoff = time.time_ns() - GRACE_NS
+    manifest_times = {e.output: max(e.stamp[-2:]) for e in entries.values()}
+    managed_size = unmanaged_size = 0
+    cold = []
+    with os.scandir(objects) as dirs:
+        for d in dirs:
+            if not DIGEST.fullmatch(d.name) or not d.is_dir(follow_symlinks=False):
+                continue
+            info = artifact(Path(d.path))
+            if info is None:
+                continue
+            if d.name in managed:
+                managed_size += info.size
+                continue
+            unmanaged_size += info.size
+            age_key = max(info.changed, manifest_times.get(d.name, 0))
+            if (
+                not info.marker
+                or age_key >= cutoff
+                or d.name in protected
+                or not info.size
+            ):
+                continue
+            item = (-age_key, d.name, info)
+            if len(cold) < MAX_EVICTIONS:
+                heapq.heappush(cold, item)
+            else:
+                heapq.heappushpop(cold, item)
+    victims = {}
+    excess = unmanaged_size - limit
+    for _, digest, info in sorted(cold, reverse=True):
+        if excess <= 0:
+            break
+        victims[digest] = info
+        excess -= info.size
+    return managed_size, unmanaged_size, victims
+
+
 def retirement_order(
     candidates: set[str], pending: Outputs, entries: dict[str, Entry]
 ) -> list[str]:
@@ -342,7 +427,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
 
     objects = cache / "o"
     for target, versions in current.items():
-        if not versions or not all(compiler_files(objects / d) for d in versions):
+        if not versions or not all(artifact(objects / d) for d in versions):
             continue
         for digest, inputs in targets.get(target, {}).items():
             if digest not in versions:
@@ -358,7 +443,7 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     dependencies = combined_inputs(pending)
     # Partial cache cleanup can remove a consumer without rebuilding it.
     # Forget only absent versions with neither a manifest nor a current record.
-    protected = set(entries) | owners.keys()
+    protected = set(entries)
     protected.update(d for versions in current.values() for d in versions)
     for entry in entries.values():
         protected.update(entry.inputs)
@@ -369,7 +454,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         known.update(versions)
         for inputs in versions.values():
             protected.update(inputs)
-    missing = {d for d in known - protected if confirmed_missing(objects / d)}
+    missing = {
+        d for d in known - protected - owners.keys() if confirmed_missing(objects / d)
+    }
     if missing:
         for target, versions in list(targets.items()):
             for digest in versions.keys() & missing:
@@ -380,10 +467,19 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             pending.pop(digest, None)
             dependencies.pop(digest, None)
 
-    # Only the graph may nominate an output. Manifests are a veto for other
-    # consumers, including uninstrumented steps and builds outside the wrapper.
+    # Graph retirement takes precedence. Under pressure, only cold compiler
+    # leaves without any graph or manifest consumers may also retire.
+    protected.update(d for d, count in owners.items() if count > 1)
+    managed, unmanaged, victims = inventory(objects, known, protected, entries)
+
+    def report(amount: int, status: str) -> None:
+        print(
+            f"Zig cache: managed={managed} unmanaged={unmanaged} {status}={amount} bytes",
+            file=sys.stderr,
+        )
+
     roots = set(entries)
-    # Never invalidate unrelated or multiply-owned manifests.
+    # Normal profile retirement requires unique, graph-confirmed ownership.
     for entry in entries.values():
         if not entry.tracked or owners[entry.output] > 1:
             roots.add(entry.output)
@@ -391,13 +487,15 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         for output, inputs in versions.items():
             roots.add(output)
             roots.update(inputs)
-    candidates = {d for d in pending.keys() - roots if compiler_files(objects / d)}
+    candidates = {d for d in pending.keys() - roots if artifact(objects / d)}
     order = retirement_order(candidates, dependencies, entries)
+    order.extend(victims)
     candidates = set(order)
     if candidates:
         if not idle(cache.parent) or (
             cache.parent != Path.cwd() and not idle(Path.cwd())
         ):
+            report(0, "busy, retired")
             return
     if cache.is_symlink() or manifests(cache) != stamps:
         return
@@ -405,9 +503,14 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     if any(not confirmed_missing(objects / d) for d in missing):
         return
     # If a pending consumer is no longer removable, its inputs must stay too.
-    if any(not compiler_files(objects / d) for d in candidates):
-        return
+    planned = 0
+    for digest in order:
+        info = artifact(objects / digest)
+        if not info or (digest in victims and info != victims[digest]):
+            return
+        planned += info.size
     if preview:
+        report(planned, "would retire")
         for digest in order:
             print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
         return
@@ -418,7 +521,9 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         if entry.output in candidates:
             links[entry.output] = key
             if entry.inputs:
-                merge_inputs(pending[entry.output], UNOWNED, entry.inputs)
+                merge_inputs(
+                    pending.setdefault(entry.output, {}), UNOWNED, entry.inputs
+                )
     if links:
         write_index(index, state)
         if cache.is_symlink() or manifests(cache) != stamps:
@@ -426,7 +531,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
 
     for digest in order:
         path = objects / digest
-        if not compiler_files(path):
+        info = artifact(path)
+        if not info or (digest in victims and info != victims[digest]):
             return
         # Invalidate only this output's manifest, immediately before removal.
         if digest in links:
@@ -435,35 +541,62 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             del entries[key]
         shutil.rmtree(path)
         print(f"Zig cache: retired {path}", file=sys.stderr)
-        del pending[digest]
+        pending.pop(digest, None)
+    report(planned, "retired")
     write_index(index, state)
     for journal in backlog:
         journal.unlink()
 
 
-def cache_for(arguments: list[str]) -> Path | None:
-    """Accept only a private local cache in the current Git worktree."""
+@contextmanager
+def build_cache(command: list[str]) -> Iterator[Path | None]:
+    """Scope the Zig 0.17 global cache to this invocation, including bootstrap."""
     cwd = Path.cwd()
     local = os.environ.get("ZIG_LOCAL_CACHE_DIR", ".zig-cache")
-    global_dir = os.environ.get("ZIG_GLOBAL_CACHE_DIR")
-    args = iter(arguments)
-    for arg in args:
+    original = global_dir = os.environ.get("ZIG_GLOBAL_CACHE_DIR")
+    override = None
+    args = iter(enumerate(command))
+    for i, arg in args:
         if arg == "--":
             break
         flag, sep, value = arg.partition("=")
         if flag in ("--cache-dir", "--global-cache-dir"):
-            value = value if sep else next(args, "")
+            value = value if sep else next(args, (0, ""))[1]
             if not value:
-                return None
+                yield None
+                return
             if flag == "--cache-dir":
                 local = value
             else:
+                if override is not None:
+                    yield None
+                    return
                 global_dir = value
+                override = slice(i, i + (1 if sep else 2))
     try:
-        return private_cache(cwd, local, global_dir)
-    except (OSError, RuntimeError):
-        # Unresolvable paths must not prevent Zig reporting its own error.
-        return None
+        if global_dir and cwd / local == cwd / global_dir:
+            global_dir = str(cwd / local / "global")
+            if Path(global_dir).resolve() != Path(global_dir):
+                raise ValueError("redirected global cache")
+        cache = private_cache(cwd, local, global_dir)
+    except (OSError, RuntimeError, ValueError):
+        cache = None
+    if cache is None or global_dir is None:
+        yield cache
+        return
+
+    # Zig build accepts --cache-dir, but the maker itself is compiled
+    # before argument parsing and only honors ZIG_GLOBAL_CACHE_DIR.
+    if override is not None:
+        del command[override]
+    os.environ["ZIG_GLOBAL_CACHE_DIR"] = global_dir
+    try:
+        yield cache
+    finally:
+        if original is None:
+            os.environ.pop("ZIG_GLOBAL_CACHE_DIR", None)
+        else:
+            os.environ["ZIG_GLOBAL_CACHE_DIR"] = original
 
 
 def private_cache(cwd: Path, local: str, global_dir: str | None) -> Path | None:

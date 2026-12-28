@@ -13,7 +13,11 @@ enable [compiler output records](build_support/antfly/cache_records.zig).
 The first successful build establishes a baseline for each target in
 `.zig-cache/antfly-outputs-v9.json`. Older indexes and journals are ignored.
 A cache hit can bring an existing output under management when its manifest
-is unique. Other untracked files stay in place.
+is unique. The standalone inference graph uses the same recorder when
+launched from `zig/pkg/inference/` with
+`python3 ../../tools/run_bounded_zig_build.py -- build <step>`.
+The recorder identifies symbolic paths by their Zig base and subpath,
+so an SDK include path no longer excludes the target or its dependents.
 
 Each compiler step has its own retention profile. It includes target and
 linker settings, test filters on that step, the modules it imports, and
@@ -86,12 +90,33 @@ alternate build files skip collection.
 The wrapper also accepts a private cache inside this worktree selected with
 `--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. It keeps the index in that cache.
 It skips redirected paths, other worktrees and disposable `zig-local`
-caches. It leaves `zig-out` and the global cache alone.
+caches. If the selected global directory exactly matches the private local
+directory, the launcher puts global entries under its `global/` child.
+It leaves separate global caches and `zig-out` alone.
+
+**Unmanaged compiler outputs**
+
+After an uncontested successful build with records, the launcher reports
+managed and unmanaged allocated bytes before cleanup and the bytes retired.
+These counts cover flat object directories with compiler artifacts and
+exclude multiply linked files. Filesystem compression or shared blocks can
+make the change in free space smaller.
+
+The default unmanaged budget is 8192 MiB per local cache. Override it with
+`ANTFLY_ZIG_UNMANAGED_MIB`. Zero requests all eligible historical outputs.
+This is a soft limit. Current profiles, pending graph dependencies, manifest
+inputs, multiply owned outputs and recently modified files stay protected.
+A sweep selects up to 256 of the oldest unreferenced directories containing
+a Zig `_zcu.o` or `_zcu.obj` marker. The directory, files and any owning
+manifest must have been unchanged for 30 minutes. The launcher rechecks
+the selected files and invalidates their manifests before removal.
+It skips symlinks, shared files and nested directories. A large cache can
+take several builds to drain, and unrelated files can keep it above budget.
 
 After establishing a baseline, preview a rebuild with
 `ANTFLY_ZIG_CACHE_GC=dry-run make -C zig build`. Preview leaves the index
-unchanged. Use `ANTFLY_ZIG_CACHE_GC=0` to disable collection. For older
-or untracked outputs, preview the broader cleanup from the repository
+unchanged. Use `ANTFLY_ZIG_CACHE_GC=0` to disable collection. For other
+artifacts, preview the broader cleanup from the repository
 root with `make gc DRY_RUN=1`.
 
 ## Evented enrichment executor
