@@ -178,7 +178,11 @@ pub const Model = struct {
     allocator: std.mem.Allocator,
     text: checkpoint.TextConfig,
     schedule: [visit_count]checkpoint.Visit,
-    embed: CT,
+    /// The BF16 token embedding table `[vocab_size, hidden]` on the host,
+    /// as llama.cpp keeps `token_embd`: a step uploads its tokens' rows
+    /// (`tokenRows`), about 4.6 KB a token, instead of holding 883 MiB on
+    /// the device.
+    embed_host: []align(16) u8,
     embed_norm: CT,
     unembed: CT,
     final_norm: CT,
@@ -209,8 +213,11 @@ pub const Model = struct {
         self.text = text;
         self.schedule = source.schedule;
         self.loaded = 0;
-        self.embed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed.weight"), text.vocab_size, hidden);
-        errdefer cb.free(self.embed);
+        const embed_bytes = try reader.rawTensorBytes("model.llm.embed.weight");
+        if (embed_bytes.len != @as(usize, text.vocab_size) * hidden * 2) return error.InvalidInkling2Weight;
+        self.embed_host = try allocator.alignedAlloc(u8, .@"16", embed_bytes.len);
+        errdefer allocator.free(self.embed_host);
+        @memcpy(self.embed_host, embed_bytes);
         self.unembed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.unembed.weight"), text.vocab_size, hidden);
         errdefer cb.free(self.unembed);
         self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
@@ -232,7 +239,24 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model, cb: *const ComputeBackend) void {
         for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, self.allocator);
-        for ([_]CT{ self.embed, self.embed_norm, self.unembed, self.final_norm, self.output_query, self.cross_queries, self.cross_kv_queries }) |t| cb.free(t);
+        for ([_]CT{ self.embed_norm, self.unembed, self.final_norm, self.output_query, self.cross_queries, self.cross_kv_queries }) |t| cb.free(t);
+        self.allocator.free(self.embed_host);
+    }
+
+    /// The embedding rows of `tokens`, uploaded from the host table: BF16
+    /// `[tokens.len, hidden]` on `cb` (without the embedding norm). The
+    /// caller frees it.
+    pub fn tokenRows(self: *const Model, cb: *const ComputeBackend, tokens: []const u32) !CT {
+        const row_bytes = @as(usize, self.text.hidden_size) * 2;
+        // 16-byte aligned like the mapped checkpoint the device table came
+        // from: the upload reads the bytes as BF16 words.
+        const rows = try self.allocator.alignedAlloc(u8, .@"16", tokens.len * row_bytes);
+        defer self.allocator.free(rows);
+        for (tokens, 0..) |token, index| {
+            if (token >= self.text.unpadded_vocab_size) return error.InvalidInkling2Token;
+            @memcpy(rows[index * row_bytes ..][0..row_bytes], self.embed_host[token * row_bytes ..][0..row_bytes]);
+        }
+        return uploadBf16(cb, rows, tokens.len, self.text.hidden_size);
     }
 };
 
@@ -403,6 +427,10 @@ pub const Sequence = struct {
     /// synchronizes the stream on CUDA).
     page_tables: [2]?CT = .{ null, null },
     page_ids: [2]std.ArrayList(i32) = .{ .empty, .empty },
+    /// The current step's token embedding rows, uploaded from the host
+    /// table before the forward (`Step.tokenEmbeddings`) and kept until the
+    /// next step replaces them, so a recorded forward can read them.
+    token_rows: ?CT = null,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
         return initRows(cb, allocator, model, max_tokens, 1);
@@ -502,6 +530,7 @@ pub const Sequence = struct {
         for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
         for (self.windows) |side| for (side) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
         if (self.attention_rows) |t| cb.free(t);
+        if (self.token_rows) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -626,6 +655,23 @@ const Step = struct {
 
     fn need(self: *Step, tensor: ?CT) !CT {
         return self.keep(tensor orelse return error.UnsupportedOperation);
+    }
+
+    /// Each token's embedding row with its norm, BF16 `[tokens.len,
+    /// hidden]`: the rows are gathered on the host and uploaded on the raw
+    /// backend (they outlive the forward), adopted by role under a plan so
+    /// one recording reads each step's rows, and normalized on `self.cb`.
+    fn tokenEmbeddings(self: *Step, tokens: []const u32) !CT {
+        const model = self.model;
+        const text = model.text;
+        const fresh = try model.tokenRows(self.raw_cb, tokens);
+        if (self.seq.token_rows) |old| self.raw_cb.free(old);
+        self.seq.token_rows = fresh;
+        const source = if (plan_mod.PlanCompute.fromBackend(self.cb)) |plan| try self.keep(try plan.adoptAs(fresh, plan_mod.key("inkling2-token-rows", &.{}))) else fresh;
+        const ids = try self.allocator.alloc(u32, tokens.len);
+        defer self.allocator.free(ids);
+        for (ids, 0..) |*id, index| id.* = @intCast(index);
+        return self.needAt(@src(), try self.cb.indexedRowRms(&.{ .table = source, .gamma = model.embed_norm, .ids = ids, .table_rows = @intCast(tokens.len), .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     }
 
     /// Host storage for `rows` stack row ids, valid until the step ends.
@@ -1346,7 +1392,7 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     // the device starts each visit while the host encodes the next.
     const framed = try cb.decoderRuntimeBeginFrame();
     errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-    const embedded = try state.needAt(@src(), try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    const embedded = try state.tokenEmbeddings(tokens);
     try state.copyRows(seq.stack, 0, embedded, 0, rows);
     for (model.schedule, 0..) |visit, ordinal| {
         // One compute encoder per visit rather than one per kernel.
@@ -1459,11 +1505,10 @@ pub fn stepPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, alloc
 /// there only some steps make would move the plan arena's places. Returns
 /// the page tables for the forward's `Step`.
 fn embedPlanned(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, pending: *kv.Append, tokens: []const u32) ![2]?CT {
-    const text = model.text;
     var pre: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = pending, .position = @intCast(seq.position()), .rows = @intCast(tokens.len) };
     defer pre.deinit();
     try pre.uploadPageIds();
-    const embedded = try pre.needAt(@src(), try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+    const embedded = try pre.tokenEmbeddings(tokens);
     try pre.copyRows(seq.stack, 0, embedded, 0, tokens.len);
     return pre.page_ids;
 }
@@ -1558,7 +1603,12 @@ pub const Input = union(enum) {
 pub fn embedTokens(cb: *const ComputeBackend, model: *const Model, tokens: []const u32) !CT {
     const text = model.text;
     for (tokens) |id| if (id >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
-    return (try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = tokens, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps })) orelse error.UnsupportedOperation;
+    const rows = try model.tokenRows(cb, tokens);
+    defer cb.free(rows);
+    const ids = try model.allocator.alloc(u32, tokens.len);
+    defer model.allocator.free(ids);
+    for (ids, 0..) |*id, index| id.* = @intCast(index);
+    return (try cb.indexedRowRms(&.{ .table = rows, .gamma = model.embed_norm, .ids = ids, .table_rows = @intCast(tokens.len), .width = text.hidden_size, .epsilon = text.rms_norm_eps })) orelse error.UnsupportedOperation;
 }
 
 /// One BF16 `[rows, hidden]` tensor of `parts` in order (decoder input rows
@@ -1593,12 +1643,10 @@ fn validateInput(model: *const Model, seq: *const Sequence, input: Input) !u32 {
 /// its norm, or the given rows (adopted by role under a plan, so one
 /// recording reads whichever tensor holds them).
 fn stageInput(state: *Step, forward: *const ComputeBackend, input: Input) !void {
-    const model = state.model;
-    const text = model.text;
     const rows = state.rows;
     switch (input) {
         .tokens => |ids| {
-            const embedded = try state.need(try forward.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = ids, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+            const embedded = try state.tokenEmbeddings(ids);
             try state.copyRows(state.seq.stack, 0, embedded, 0, rows);
         },
         .rows => |r| {

@@ -642,7 +642,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                     p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{ at -| d.window, pending_token });
                     var forward = p.backend();
                     const failure: anyerror = blk: {
-                        d.propose(&forward, pending_token, count) catch |err| break :blk err;
+                        d.propose(&forward, cb, pending_token, count) catch |err| break :blk err;
                         p.end() catch |err| break :blk err;
                         break;
                     };
@@ -653,7 +653,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             } else {
                 const framed = try cb.decoderRuntimeBeginFrame();
                 errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-                try d.propose(cb, pending_token, count);
+                try d.propose(cb, cb, pending_token, count);
                 if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
             }
             const drafted = if (prepared != 0) prepared else count;
@@ -722,7 +722,7 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             const next: u32 = if (next_remaining > 1) @intCast(@min(adapt.choose(), next_remaining - 1)) else 0;
             if (next > 0) {
                 prepared = next;
-                try d.propose(cb, pending_token, prepared);
+                try d.propose(cb, cb, pending_token, prepared);
             }
             if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
             result.draft_s += @as(f64, @floatFromInt(now() - staged)) / 1e9;

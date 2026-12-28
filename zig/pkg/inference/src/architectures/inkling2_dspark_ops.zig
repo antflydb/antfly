@@ -41,6 +41,7 @@ const ops = @import("../ops/ops.zig");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const safetensors = @import("../models/safetensors.zig");
 const target = @import("inkling2_ops.zig");
+const plan_mod = @import("../plan/root.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -122,11 +123,15 @@ pub const Draft = struct {
     padded_vocab: u32,
     logit_cap: f32,
     mix_weights: [4][4]f32,
-    /// Borrowed from the target model.
-    embed: CT,
+    /// Borrowed from the target model, whose host embedding table gives the
+    /// anchor row (`target.Model.tokenRows`).
+    model: *const target.Model,
     embed_norm: CT,
     unembed: CT,
     layers: [num_layers][@typeInfo(LayerWeight).@"enum".field_names.len]CT,
+    /// The anchor's embedding row on the raw backend, kept until the next
+    /// proposal so a recorded block can read it.
+    anchor_row: ?CT,
     final_norm: CT,
     context_norm: CT,
     rnn: CT,
@@ -190,7 +195,8 @@ pub const Draft = struct {
         self.vocab = text.unpadded_vocab_size;
         self.padded_vocab = text.vocab_size;
         self.logit_cap = text.final_logit_softcapping;
-        self.embed = model.embed;
+        self.model = model;
+        self.anchor_row = null;
         self.embed_norm = model.embed_norm;
         self.unembed = model.unembed;
         self.loaded = 0;
@@ -271,6 +277,7 @@ pub const Draft = struct {
 
     pub fn deinit(self: *Draft, cb: *const ComputeBackend) void {
         self.endRequest(cb);
+        if (self.anchor_row) |t| cb.free(t);
         for (self.layers) |layer| for (layer) |t| cb.free(t);
         for ([_]CT{ self.final_norm, self.context_norm, self.rnn, self.rnn_bias, self.previous, self.folded, self.fold_bias, self.block, self.zero_state }) |t| cb.free(t);
     }
@@ -397,14 +404,20 @@ pub const Draft = struct {
     /// Draft `count` (at most seven) tokens after `anchor`, the target's
     /// token at the draft's position. Device work only; `readProposal`
     /// returns the tokens once the backend has run it.
-    pub fn propose(self: *Draft, cb: *const ComputeBackend, anchor: u32, count: u32) !void {
+    /// `raw_cb` is the unplanned backend `cb` wraps (or `cb` itself): the
+    /// anchor's embedding row is uploaded there, outside any recording.
+    pub fn propose(self: *Draft, cb: *const ComputeBackend, raw_cb: *const ComputeBackend, anchor: u32, count: u32) !void {
         if (anchor >= self.vocab or self.position == 0 or self.position >= self.capacity or count > proposal_rows or count == 0)
             return error.InvalidInkling2DraftContext;
         var temps: Temps = .{ .cb = cb, .allocator = self.allocator };
         defer temps.deinit();
         const position = self.position;
         // The block: the anchor's normalized embedding, then the masks.
-        const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = self.embed, .gamma = self.embed_norm, .ids = &.{anchor}, .table_rows = self.padded_vocab, .width = width, .epsilon = self.eps }));
+        const fresh = try self.model.tokenRows(raw_cb, &.{anchor});
+        if (self.anchor_row) |old| raw_cb.free(old);
+        self.anchor_row = fresh;
+        const source = if (plan_mod.PlanCompute.fromBackend(cb)) |plan| try temps.need(try plan.adoptAs(fresh, plan_mod.key("inkling2-dspark-anchor-row", &.{}))) else fresh;
+        const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = source, .gamma = self.embed_norm, .ids = &.{0}, .table_rows = 1, .width = width, .epsilon = self.eps }));
         try temps.copy(self.block, 0, anchor_row, 0, width);
         var residual = self.block;
         var normed = try temps.needAt(@src(), try cb.weightedRowsRms(&.{ .plane0 = residual, .plane1 = residual, .plane2 = residual, .plane3 = residual, .weights = .{ 1, 0, 0, 0 }, .gamma = self.layerWeight(0, .input_norm), .rows = block_rows, .width = width, .epsilon = self.eps }));
