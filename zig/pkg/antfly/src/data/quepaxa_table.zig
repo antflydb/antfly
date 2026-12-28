@@ -573,15 +573,11 @@ pub const TableHost = struct {
     }
 
     pub fn acquireContextWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
-        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
-        defer self.release(entry);
-        return entry.work.acquire(entry.work.ptr, cancellation, .context);
+        return self.acquireWorkToken(group, cancellation, .context, null);
     }
 
     pub fn acquireWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
-        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
-        defer self.release(entry);
-        return entry.work.acquire(entry.work.ptr, cancellation, .current);
+        return self.acquireWorkToken(group, cancellation, .current, null);
     }
 
     /// Obtain authority before starting producer work, allowing a new
@@ -604,6 +600,10 @@ pub const TableHost = struct {
     }
 
     pub fn acquireAvailableWorkAt(self: *TableHost, group: u64, cancellation: types.CancellationToken, scheduled: ?DeferredWork) !WorkToken {
+        return self.acquireWorkToken(group, cancellation, .recover, scheduled);
+    }
+
+    fn acquireWorkToken(self: *TableHost, group: u64, cancellation: types.CancellationToken, mode: WorkMode, scheduled: ?DeferredWork) !WorkToken {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
         // Check the very entry pinned through acquisition. A lookup before
@@ -611,7 +611,10 @@ pub const TableHost = struct {
         if (scheduled) |work| {
             if (work.group != group or work.generation != entry.generation) return error.ShardWorkChanged;
         }
-        return entry.work.acquire(entry.work.ptr, cancellation, .recover);
+        // All three modes must prove the applied assignment before granting
+        // work. A voter awaiting WAL recovery cannot supply that proof.
+        // Keep the peer's recovery latch intact and decline this admission.
+        return entry.work.acquire(entry.work.ptr, cancellation, mode) catch |err| return replicaStorageAvailabilityError(err);
     }
 
     /// An applied assignment is a routing hint. The destination still
@@ -1010,7 +1013,7 @@ pub const TableHost = struct {
 /// crosses a runtime boundary. Dispatched proposals use unknownWriteOutcome.
 fn replicaStorageAvailabilityError(err: anyerror) anyerror {
     return switch (err) {
-        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota => error.StorageReadTemporarilyUnavailable,
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull => error.StorageReadTemporarilyUnavailable,
         else => err,
     };
 }

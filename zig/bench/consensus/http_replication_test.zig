@@ -1203,7 +1203,7 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
         }
 
         pub fn isApplyRetryable(self: *@This(), err: anyerror) bool {
-            return self.retryable and (err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending);
+            return self.retryable and (err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStorageFull);
         }
 
         pub fn applyEntry(self: *@This(), entry: anytype) !void {
@@ -1261,6 +1261,18 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     try std.testing.expectError(error.RaftApplyWriterUnavailable, follower.readBarrier(&busy, rng.random(), 1, 0));
     try std.testing.expectEqual(3, busy.attempts);
     try std.testing.expectEqual(0, busy.index);
+
+    // A full projection can resume in the follower, but a strong read
+    // must fail without spending its writer-contention budget on ENOSPC.
+    var full: Sink = .{ .failure = error.ApplyStorageFull };
+    try std.testing.expectError(error.ApplyStorageFull, follower.readBarrier(&full, rng.random(), 64, 0));
+    try std.testing.expectEqual(1, full.attempts);
+    try std.testing.expectEqual(0, full.index);
+    try std.testing.expectEqual(Group.FollowStatus.unavailable, try follower.followOnce(2, &full, 8));
+    try std.testing.expectEqual(0, full.index);
+    full.failure = null;
+    try std.testing.expectEqual(2, try follower.readBarrier(&full, rng.random(), 64, 0));
+    try std.testing.expectEqual(4, full.attempts);
 }
 
 test "QuePaxa HTTP follower batches cold catch-up within the response budget and rejects invalid range requests" {

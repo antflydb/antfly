@@ -1841,6 +1841,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 defer unavailable.deinit(a);
                 try std.testing.expectEqual(@as(u16, 503), unavailable.status);
             }
+            // Simulate an uncertain WAL append. None of the work admission
+            // paths may grant the last applied owner or clear the latch.
+            // Reopen below must still replay the pending committed row.
+            log.store.poisoned = true;
+            mount.max_entries = 8;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireWork(cfg.group, .none));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireContextWork(cfg.group, .none));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireAvailableWorkAt(cfg.group, .none, reopened));
+            try std.testing.expect(log.store.poisoned);
+            try std.testing.expectEqual(after_claim, try sink.appliedIndex(cfg.group));
         } else {
             var recovered = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/pending?consistency=read_index" });
             defer recovered.deinit(a);

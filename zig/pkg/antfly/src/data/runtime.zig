@@ -20,6 +20,7 @@ const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.
 const std = @import("std");
 const session_directory = @import("../storage/session_directory.zig");
 const snapshot_retention = @import("../replication/snapshot_retention.zig");
+const isRetryableDataApply = @import("../replication/application.zig").isRetryableDataApply;
 const store_report_update = @import("../metadata/store_report_update.zig");
 const store_report_baseline = @import("../metadata/store_report_baseline.zig");
 const report_collection = @import("../metadata/report_collection.zig");
@@ -2919,7 +2920,8 @@ pub const RaftTableApplyStateMachine = struct {
 
         fn normalizeProjectionRetry(err: anyerror) anyerror {
             return switch (err) {
-                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
+                error.NoSpaceLeft, error.DiskQuota => error.ApplyStorageFull,
+                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
                 else => err,
             };
         }
@@ -2943,7 +2945,7 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        return isRetryableDataApply(err);
     }
 
     fn applyReady(
@@ -3222,6 +3224,9 @@ pub const RaftTableApplyStateMachine = struct {
                                     @errorName(err),
                                 });
                             }
+                            // A reader can yield to a busy writer. Repeating
+                            // this same atomic write cannot free disk space.
+                            if (err == error.NoSpaceLeft or err == error.DiskQuota) return error.ApplyStorageFull;
                             return error.RaftApplyWriterUnavailable;
                         } else {
                             std.log.err("data raft document apply failed group_id={} index={} table={s} transaction_phase={s} err={}", .{
@@ -16450,6 +16455,9 @@ pub const DataServer = struct {
     fn availableShardWorkAt(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64, scheduled: ?DeferredWork) !@import("quepaxa_table.zig").WorkToken {
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
         return mounted.acquireAvailableWorkAt(group, cancellation.token(), scheduled) catch |err| switch (err) {
+            // A mounted voter without an applied ownership proof is
+            // unavailable. Never fall back to unfenced local maintenance.
+            error.StorageReadTemporarilyUnavailable,
             error.ShardWorkChanged,
             error.TableNotMounted,
             error.QuorumUnavailable,
@@ -19933,10 +19941,7 @@ pub const DataServer = struct {
     }
 
     fn handleRaftProgressError(err: anyerror) !void {
-        switch (err) {
-            error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
-            else => return err,
-        }
+        if (!isRetryableDataApply(err)) return err;
     }
 
     /// Runs data-node control and maintenance work without advancing Raft.
@@ -25590,6 +25595,7 @@ pub const DataServer = struct {
                 error.ProposalBudgetExhausted,
                 error.PayloadUnavailable,
                 error.RaftApplyWriterUnavailable,
+                error.ApplyStorageFull,
                 error.TableNotMounted,
                 => return error.RestoreValidationPending,
                 else => return err,
@@ -33721,7 +33727,7 @@ pub const DataServer = struct {
         if (self.replicated_transition_action_shutdown.load(.acquire)) return error.BackgroundOwnerClosing;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         return self.availableShardWork(mount, group) catch |err| switch (err) {
-            error.NotLeader, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => error.GroupLeaderUnavailable,
+            error.NotLeader, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStorageFull => error.GroupLeaderUnavailable,
             else => err,
         };
     }
@@ -34307,7 +34313,7 @@ pub const DataServer = struct {
             defer a.free(bytes);
             return std.json.parseFromSlice(T, a, bytes, .{ .allocate = .alloc_always });
         } else |err| switch (err) {
-            error.GroupLeaderUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.RaftApplyWriterUnavailable => if (endpoints.len == 0) return err,
+            error.GroupLeaderUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.RaftApplyWriterUnavailable, error.ApplyStorageFull => if (endpoints.len == 0) return err,
             else => return err,
         }
         var lane = try self.acquireDataRaftForwardLane();
@@ -40604,9 +40610,7 @@ pub const DataServer = struct {
                 else => error.WrongReplicaPlacement,
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
-                error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                    // The shared projection maps resource pressure to
-                    // RaftApplyWriterUnavailable during application.
+                error.ResourceBudgetExceeded, error.NoSpaceLeft, error.DiskQuota, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStorageFull => {
                     // The selected snapshot can be durable before its local
                     // indexes fit. Leave this route unmounted and revalidate
                     // placement on the next attempt. A capacity retry alone
@@ -40687,7 +40691,7 @@ pub const DataServer = struct {
         // Control-only builds compile the mount down to a single unavailable
         // error. Keep the linked-storage retry cases valid in both builds.
         replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
-            error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
+            error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStorageFull => return,
             else => return err,
         };
         self.markStoreStatusDirtyImmediate();
@@ -80089,17 +80093,24 @@ fn implementationTests() type {
             );
             try std.testing.expectEqual(@as(u64, 3), apply_sm.writer_unavailable_retries_total.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 2), apply_sm.writer_unavailable_logs_suppressed_total.load(.monotonic));
-            for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.WriterLocked, error.StorageOwnerAdmissionPending }) |admission_error| {
+            for ([_]anyerror{ error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.WriterLocked, error.StorageOwnerAdmissionPending, error.NoSpaceLeft, error.DiskQuota }) |admission_error| {
+                const deferred = switch (admission_error) {
+                    error.NoSpaceLeft, error.DiskQuota => error.ApplyStorageFull,
+                    else => error.RaftApplyWriterUnavailable,
+                };
                 apply_sm.test_faults.storage_admission_once = .{ .index = 2, .err = admission_error };
                 try std.testing.expectError(
-                    error.RaftApplyWriterUnavailable,
+                    deferred,
                     RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &entries, &.{}),
                 );
                 try std.testing.expectEqual(@as(u64, 0), apply_sm.appliedIndex(group_id));
                 try std.testing.expectEqual(@as(u64, 1), apply_sm.retry_apply_checkpoints.get(group_id).?.completed_index);
                 try std.testing.expectEqual(.pending, apply_sm.apply_outcomes.get(.{ .group_id = group_id, .index = 2 }).?.outcome);
-                try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.RaftApplyWriterUnavailable));
+                try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, deferred));
+                try DataServer.handleRaftProgressError(deferred);
             }
+            try std.testing.expect(!apply_sm.stateMachine().isApplyRetryable(group_id, error.NoSpaceLeft));
+            try std.testing.expectError(error.DiskQuota, DataServer.handleRaftProgressError(error.DiskQuota));
             try std.testing.expect(apply_sm.stateMachine().isApplyRetryable(group_id, error.StorageOwnerAdmissionPending));
             try DataServer.handleRaftProgressError(error.RaftApplyWriterUnavailable);
             try DataServer.handleRaftProgressError(error.StorageOwnerAdmissionPending);
@@ -80108,7 +80119,7 @@ fn implementationTests() type {
             try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &extended_entries, &.{});
             try std.testing.expectEqual(@as(u64, 3), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 0), apply_sm.retry_apply_checkpoints.count());
-            try std.testing.expectEqual(@as(usize, 10), apply_sm.test_faults.document_apply_attempts);
+            try std.testing.expectEqual(@as(usize, 12), apply_sm.test_faults.document_apply_attempts);
             try std.testing.expectEqual(@as(usize, 3), apply_sm.test_faults.document_apply_successes);
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 1).?);
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 2).?);
@@ -80144,7 +80155,7 @@ fn implementationTests() type {
             try RaftTableApplyStateMachine.applyReady(&apply_sm, group_id, null, &shifted_entries, &.{});
             try std.testing.expectEqual(@as(u64, 5), apply_sm.appliedIndex(group_id));
             try std.testing.expectEqual(@as(usize, 0), apply_sm.retry_apply_checkpoints.count());
-            try std.testing.expectEqual(@as(usize, 12), apply_sm.test_faults.document_apply_attempts);
+            try std.testing.expectEqual(@as(usize, 14), apply_sm.test_faults.document_apply_attempts);
             try std.testing.expectEqual(@as(usize, 5), apply_sm.test_faults.document_apply_successes);
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 4).?);
             try std.testing.expectEqual(.succeeded, apply_sm.takeApplyOutcome(group_id, 5).?);
