@@ -315,7 +315,13 @@ pub const RaftApplyStore = struct {
         if (response.ptr == null) return error.MissingTimelineBaseline;
         var parsed = try @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
         errdefer parsed.deinit();
-        if (@import("../data/statement_route.zig").changesRoute(bytes)) {
+        const install = @import("../data/statement_route.zig").changesRoute(bytes);
+        errdefer {
+            std.log.warn("statement replay rejected group={d} entry={d}/{d} installed={d}/{d} install={}", .{
+                group_id, term, index, parsed.value.installed.term, parsed.value.installed.index, install,
+            });
+        }
+        if (install) {
             if (parsed.value.installed.term != term or parsed.value.installed.index != index)
                 return error.InvalidTimelinePosition;
         } else {
