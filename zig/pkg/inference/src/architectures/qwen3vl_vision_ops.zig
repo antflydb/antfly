@@ -27,10 +27,17 @@ const ops = @import("../ops/ops.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
-/// Pages above this many patches project and run their MLP in row chunks of
-/// this size (the qualified length of the resident projections), so the
-/// up-projection and its activation hold one chunk rather than the page.
+/// Metal's chunk: pages above this many patches project and run their MLP in
+/// row chunks of this size (`BackendTraits.projection_row_limit`), so the
+/// up-projection and its activation hold one chunk rather than the page. A
+/// backend without the limit (CUDA) runs whole pages, so its fused-block
+/// rewrites match them.
 pub const chunk_rows: usize = 16_384;
+
+fn chunkRows(cb: *const ComputeBackend) usize {
+    const limit = cb.traits().projection_row_limit;
+    return if (limit == 0 or !cb.supportsCopyRows2D()) std.math.maxInt(usize) else limit;
+}
 
 pub const Input = struct {
     /// Positioned patch embeddings, `[rows, vision_hidden]`.
@@ -128,7 +135,7 @@ fn block(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: anyty
         break :residual try cb.add(x, projected);
     };
     defer cb.free(residual);
-    if (rows > chunk_rows and cb.supportsCopyRows2D()) return mlpChunked(cb, allocator, weights, cfg, residual, rows, layer, name);
+    if (rows > chunkRows(cb)) return mlpChunked(cb, allocator, weights, cfg, residual, rows, layer, name);
     return mlp(cb, weights, cfg, residual, rows, layer, name);
 }
 
@@ -159,9 +166,10 @@ fn mlpChunked(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: 
     const hidden_size: usize = cfg.vision_hidden;
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(hidden_size) })) orelse return error.UnsupportedResidentQwenVision;
     errdefer cb.free(output);
+    const chunk = chunkRows(cb);
     var start: usize = 0;
-    while (start < rows) : (start += chunk_rows) {
-        const count = @min(chunk_rows, rows - start);
+    while (start < rows) : (start += chunk) {
+        const count = @min(chunk, rows - start);
         const part = try cb.sliceRows2D(allocator, residual, start, count, hidden_size);
         defer cb.free(part);
         const sum = try mlp(cb, weights, cfg, part, count, layer, name);
@@ -173,12 +181,13 @@ fn mlpChunked(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: 
 
 /// A biased projection; above `chunk_rows` rows, in chunks of that many.
 fn linearRows(cb: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
-    if (rows <= chunk_rows or !cb.supportsCopyRows2D()) return cb.linear(input, weight, bias, rows, depth, columns);
+    const chunk = chunkRows(cb);
+    if (rows <= chunk) return cb.linear(input, weight, bias, rows, depth, columns);
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return error.UnsupportedResidentQwenVision;
     errdefer cb.free(output);
     var start: usize = 0;
-    while (start < rows) : (start += chunk_rows) {
-        const count = @min(chunk_rows, rows - start);
+    while (start < rows) : (start += chunk) {
+        const count = @min(chunk, rows - start);
         const part = try cb.sliceRows2D(std.heap.page_allocator, input, start, count, depth);
         defer cb.free(part);
         const projected = try cb.linear(part, weight, bias, count, depth, columns);
