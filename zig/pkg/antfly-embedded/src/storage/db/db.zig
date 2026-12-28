@@ -48628,6 +48628,7 @@ pub const DB = struct {
             .deadline_ns = deadline_ns,
             .clock = self.backend_runtime.monotonicClock(),
         };
+        var io_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
         var stable_target = sequence;
         while (true) {
             if (completion == .successful_requests) {
@@ -48640,12 +48641,15 @@ pub const DB = struct {
                 // derived indexes still catch up to this exact primary cut.
                 try runtime.requireHealthyForQueryCapture(completion != .published_requests);
             }
+            if (io_trace) |*span| span.mark("client", "enrichment");
             try self.runDerivedUntilWithVisibilityWait(stable_target, wait);
+            if (io_trace) |*span| span.mark("client", "derived");
 
             const next_target = self.core.nextDerivedSequence();
             if (completion == .published_cut or next_target <= stable_target) {
                 try waitForManagedIndexesApplied(self, sequence, sync_targets.all_indexes);
                 _ = try self.runArtifactRepairMetadataMaintenancePass();
+                if (io_trace) |*span| span.mark("client", "repair");
                 return;
             }
             stable_target = next_target;
@@ -48682,6 +48686,7 @@ pub const DB = struct {
 
     pub fn waitForCurrentSyncLevelWithCancellation(self: *DB, sync_level: types.SyncLevel, cancellation: types.CancellationToken) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("waitForCurrentSyncLevelWithCancellation", .{ self, sync_level, cancellation });
+        var io_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
         try self.executor.checkSyncLevelHealth(sync_level);
         const sequence = self.core.nextDerivedSequence();
         try self.markPrecomputedEnrichmentAppliedForSync(sync_level, sequence);
@@ -48690,6 +48695,7 @@ pub const DB = struct {
         if (self.executor.hasWorkers()) {
             notifyExecutorForSyncLevelWithDenseBulkDeferral(self.async_context, self.executor, sync_level, sequence, sync_targets);
         }
+        if (io_trace) |*span| span.mark("client", "targets");
         try self.waitForSyncLevelWithCancellation(sync_level, sequence, sync_targets, cancellation, false);
     }
 
@@ -53628,6 +53634,8 @@ pub const DB = struct {
                 } else try self.runMaintenanceUntilWithCancellation(sequence, sync_targets, cancellation, deadline_ns);
                 if (self.text_merge_runtime == null) {
                     try wait.check();
+                    var merge_trace = @import("../benchmark_device_io.zig").CatchUp.begin();
+                    defer if (merge_trace) |*span| span.mark("client", "merge");
                     // See `write_amplification_trace.zig`'s `.text_merge_drain`
                     // doc comment: this is the self-sufficiency fallback that
                     // runs any scheduled text-index merge synchronously when

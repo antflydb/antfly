@@ -926,6 +926,16 @@ order separately. The measured I/O includes concurrent work on the device.
 
 ### Attributing device reads in the embedded fixture
 
+Use `--catchup-io` with `--transition-queries` in `passage_memory_cycles.py`
+or set `ANTFLY_BENCH_CATCHUP_IO=1` in the fixture. This adds three intervals
+before the first search. `update` covers writes, `ack_sample` measures the
+benchmark's own statistics probe, and `full_index` measures the remaining
+wait for indexing. On Linux, `catchup_stages` reports stages lasting at
+least 50 ms with thread CPU and block I/O. A stage that spans a boundary
+appears once under `crossing`. Client waits overlap worker activity. Use
+interval device counters for totals and stage counters for diagnosis.
+
+
 Use a dedicated Linux guest and a fresh disposable Docker volume. The
 sampler needs access to tracefs and the volume's backing filesystem.
 Run `passage_cycle_reads.py capture VOLUME --seconds 60` inside the guest

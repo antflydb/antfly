@@ -662,6 +662,10 @@ const Transition = struct {
         }
 
         fn finish(self: Interval, name: []const u8) !void {
+            try self.report("memory_interval", name);
+        }
+
+        fn report(self: Interval, comptime marker: []const u8, name: []const u8) !void {
             const elapsed = platform.time.monotonicNs() - self.started;
             const end_unix_ns = platform.time.realtimeNs();
             const disk = platform.process_memory.processDiskBytes();
@@ -672,7 +676,7 @@ const Transition = struct {
                 const current = try Device.sample() orelse return error.MissingBenchmarkDevice;
                 break :blk try current.difference(prior);
             } else null;
-            std.debug.print("memory_interval {f}\n", .{std.json.fmt(.{
+            std.debug.print(marker ++ " {f}\n", .{std.json.fmt(.{
                 .phase = name,
                 .start_unix_ns = self.start_unix_ns,
                 .end_unix_ns = end_unix_ns,
@@ -1340,15 +1344,22 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         if (dense) try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
             \\{"field":"embedding","dims":128,"metric":"cosine","external":true,"quantization_bits":4}
         });
+        const trace_progress = transition_count != 0 and platform.env.getenvBool("ANTFLY_BENCH_CATCHUP_IO");
         for (0..cycles) |cycle| {
             const level = manager.lifetimes.admission_level.load(.acquire);
             if (transient) manager.lifetimes.admission_level.store(4, .release);
+            const update_span = if (trace_progress) try transition.begin() else null;
             const started = platform.time.monotonicNs();
             try f.update(&db, cycle);
             const acknowledged = platform.time.monotonicNs();
+            if (update_span) |span| try span.report("memory_progress_io", "update");
+            const sample_span = if (trace_progress) try transition.begin() else null;
             try f.sample(&db, cycle, "ack", null);
+            if (sample_span) |span| try span.report("memory_progress_io", "ack_sample");
+            const wait_span = if (trace_progress) try transition.begin() else null;
             try db.waitForCurrentSyncLevel(.full_index);
             const searchable = platform.time.monotonicNs();
+            if (wait_span) |span| try span.report("memory_progress_io", "full_index");
             if (transient) manager.lifetimes.admission_level.store(level, .release);
             std.debug.print("memory_progress {f}\n", .{std.json.fmt(.{
                 .cycle = cycle,

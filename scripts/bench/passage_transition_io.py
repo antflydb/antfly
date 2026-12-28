@@ -240,10 +240,44 @@ def maintenance_summary(lines, bounds):
     return groups
 
 
-def verify_intervals(events, truth, queries):
+def catchup_summary(events, bounds):
+    """Summarize long stages. Workers can overlap each other and client waits."""
+    result = {}
+    for event in events:
+        kind, stage = event.get("kind"), event.get("stage")
+        if kind == "client":
+            valid = stage in ("targets", "enrichment", "derived", "repair", "merge")
+        else:
+            valid = kind in ("dense_vector", "full_text") and stage in (
+                "prepare",
+                "apply",
+                "publish",
+            )
+        begin = metric(event, "start_unix_ns")
+        end = metric(event, "end_unix_ns")
+        if not valid or not begin or end <= begin:
+            raise ValueError("invalid catch-up stage")
+        if end <= bounds["update"][0] or begin >= bounds["full_index"][1]:
+            continue
+        phase = next(
+            (name for name, (a, b) in bounds.items() if a <= begin and end <= b),
+            "crossing",
+        )
+        group = result.setdefault(phase, {}).setdefault(
+            f"{kind}.{stage}", {"count": 0, "wall_ns": 0, "max_ns": 0}
+        )
+        group["count"] += 1
+        group["wall_ns"] += end - begin
+        group["max_ns"] = max(group["max_ns"], end - begin)
+        for key in ("thread_cpu_us", "thread_read_bytes", "thread_written_bytes"):
+            group[key] = group.get(key, 0) + metric(event, key)
+    return result
+
+
+def verify_intervals(events, truth, queries, *, progress=None, stages=()):
     # Old binaries do not report these. Never substitute a query interval
     # for missing maintenance or idle counters.
-    if not events and not truth:
+    if not events and not truth and progress is None and not stages:
         return {}
     phases = (
         "indexed",
@@ -254,6 +288,15 @@ def verify_intervals(events, truth, queries):
         "reopened",
         "warm",
     )
+    if progress is not None or stages:
+        if tuple(item.get("phase") for item in progress or ()) != (
+            "update",
+            "ack_sample",
+            "full_index",
+        ):
+            raise ValueError("incomplete catch-up intervals")
+        events = [*progress, *events]
+        phases = ("update", "ack_sample", "full_index", *phases)
     if tuple(item.get("phase") for item in events) != phases or len(truth) != 1:
         raise ValueError("incomplete I/O intervals or exhaustive reference")
     result = {}
@@ -287,7 +330,14 @@ def verify_intervals(events, truth, queries):
         or hits > total
     ):
         raise ValueError("invalid exhaustive reference")
-    return {"intervals": result, "recall_at_10": hits / total}
+    summary = {"intervals": result, "recall_at_10": hits / total}
+    if progress:
+        bounds = {
+            item["phase"]: (item["start_unix_ns"], item["end_unix_ns"])
+            for item in progress
+        }
+        summary["catchup_stages"] = catchup_summary(stages, bounds)
+    return summary
 
 
 if __name__ == "__main__":

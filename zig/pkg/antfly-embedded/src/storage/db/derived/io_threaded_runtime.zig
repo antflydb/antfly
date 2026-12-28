@@ -1331,6 +1331,7 @@ fn workerMain(worker: *Worker) void {
         // has collected its batch. Otherwise a stable cursor can only observe
         // the pre-wait tail and every newly arrived record forces another
         // publication cycle.
+        var io_trace = @import("../../benchmark_device_io.zig").CatchUp.begin();
         waitForReplayWindow(runtime, worker, from_sequence, io);
         const window = prepareWorkerReplayWindow(runtime, worker) catch |err| {
             runtime.mutex.lockUncancelable(io);
@@ -1355,6 +1356,7 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "begin_catch_up_session", err);
             return;
         };
+        if (io_trace) |*span| span.mark(@tagName(worker.kind.kind), "prepare");
         const pace_start = if (interactiveReplay(runtime, worker, window)) platform_time.monotonicNs() else null;
         var stats = catchUpWorker(runtime, worker, window) catch |err| {
             if (err == error.WorkerStopping) close_success = false;
@@ -1380,6 +1382,7 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "catch_up", err);
             return;
         };
+        if (io_trace) |*span| span.mark(@tagName(worker.kind.kind), "apply");
         if (stats.last_sequence == 0 and window.target > window.applied) {
             if (worker.replay_cursor != null) {
                 if (worker.replay_cursor.?.canFollowTail()) {
@@ -1515,6 +1518,7 @@ fn workerMain(worker: *Worker) void {
             };
         }
 
+        if (io_trace) |*span| span.mark(@tagName(worker.kind.kind), "publish");
         // Count successful durable publications, distinct from collection
         // attempts that can still be rolled back or retried.
         if (window.separate_records and persisted and caught_up_sequence > window.applied and stats.applied_entries != 0) {

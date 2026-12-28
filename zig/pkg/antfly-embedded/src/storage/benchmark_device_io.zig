@@ -156,6 +156,47 @@ pub const RestartTrace = struct {
     }
 };
 
+/// Long synchronous stages only. Worker spans overlap client waits, so
+/// report their own thread counters separately from the cgroup intervals.
+pub const CatchUp = struct {
+    const platform = @import("antfly_platform");
+    const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
+    threadlocal var enabled: ?bool = null;
+    start_ns: u64,
+    cpu_us: u64,
+    read_blocks: u64,
+    write_blocks: u64,
+
+    pub fn begin() ?CatchUp {
+        if (comptime !supported) return null;
+        if (enabled == null) enabled = platform.env.getenvBool("ANTFLY_BENCH_CATCHUP_IO");
+        if (!enabled.?) return null;
+        const ru = std.posix.getrusage(std.os.linux.rusage.THREAD);
+        return .{
+            .start_ns = platform.time.realtimeNs(),
+            .cpu_us = @intCast((ru.utime.sec + ru.stime.sec) * 1_000_000 + ru.utime.usec + ru.stime.usec),
+            .read_blocks = @intCast(ru.inblock),
+            .write_blocks = @intCast(ru.oublock),
+        };
+    }
+
+    pub fn mark(self: *CatchUp, kind: []const u8, comptime stage: []const u8) void {
+        if (comptime !supported) return;
+        const end = begin() orelse return;
+        defer self.* = end;
+        if (end.start_ns -| self.start_ns < 50 * std.time.ns_per_ms) return;
+        std.debug.print("memory_catchup_stage {f}\n", .{std.json.fmt(.{
+            .kind = kind,
+            .stage = stage,
+            .start_unix_ns = self.start_ns,
+            .end_unix_ns = end.start_ns,
+            .thread_cpu_us = end.cpu_us -| self.cpu_us,
+            .thread_read_bytes = (end.read_blocks -| self.read_blocks) * 512,
+            .thread_written_bytes = (end.write_blocks -| self.write_blocks) * 512,
+        }, .{})});
+    }
+};
+
 pub const Device = struct {
     reads: u64,
     bytes: u64,
