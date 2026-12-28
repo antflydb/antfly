@@ -502,13 +502,9 @@ required_symbols=(
   antfly_kv_write_suffix_turboquant_f32
   antfly_gemma4_mtp_preproject_f32
   antfly_cluster_screen_scores
-  antfly_cluster_screen_scores_row
   antfly_cluster_screen_select
-  antfly_cluster_screen_select_row
   antfly_cluster_screen_candidates
-  antfly_cluster_screen_candidates_group
   antfly_cluster_screen_final
-  antfly_cluster_screen_final_group
   antfly_probability_top8_f32_128
   antfly_gemma4_mtp_verify_commit_u32
   antfly_linear_q8_0_argmax_rows_stage1_tile4
