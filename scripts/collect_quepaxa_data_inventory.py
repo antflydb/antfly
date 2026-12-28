@@ -24,6 +24,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery import metadata_auth
 from recovery import replica_envelopes
 from recovery.evidence import validate_data_root, unique_fields
 from recovery.quepaxa import DataLineage, Shard, data_directories
@@ -46,6 +47,7 @@ def collect(
     retained_wals=(),
     retained_checkpoints=(),
     replica_envelopes_pin=None,
+    auth_roots=(),
 ):
     """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
@@ -112,6 +114,7 @@ def collect(
         ),
         retired_members=retired_members,
         replica_envelopes_pin=replica_envelopes_pin,
+        auth_roots=auth_roots,
     )
 
 
@@ -154,6 +157,7 @@ def main():
         )
     ReplicaIndexes.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
+    metadata_auth.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(
@@ -171,6 +175,7 @@ def main():
             ],
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
+            auth_roots=args.auth_root,
             histories=[
                 (
                     root,

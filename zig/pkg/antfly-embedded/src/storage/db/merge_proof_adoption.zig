@@ -344,6 +344,15 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, current: *const Fence, co
     errdefer candidate.deinit(alloc);
     if (candidate.candidate.donor.producer_kind == .graph and !try graphEnrollmentCurrent(alloc, txn, current.progress.value))
         return error.ArtifactAdoptionUnsupported;
+    const proof = candidate.adopted.proof;
+    if (proof.producer_kind == .index and mapping.receiver_binding.effect_protocol >= 17) {
+        const catalogs = try @import("artifact_inventory.zig").catalogs(txn);
+        if (catalogs.enrichments.len != 0) {
+            const configs = try @import("catalog/index_manager.zig").deserializeCatalog(alloc, catalogs.indexes);
+            defer @import("types.zig").freeIndexConfigs(alloc, configs);
+            candidate.coverage = try @import("guarded_vector_merge.zig").adoptionCoverage(alloc, candidate.candidate.arena.allocator(), configs, catalogs.enrichments, proof);
+        }
+    }
     return candidate;
 }
 

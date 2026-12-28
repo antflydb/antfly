@@ -264,6 +264,41 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("storage-batch-contract-test", "Verify collector OOM ownership and bounded provider batches without HTTP discovery")
         .dependOn(&addFilteredTestRunArtifact(b, batch_contract_tests).step);
 
+    const protected_generation_tests = b.addTest(.{
+        .name = "protected-storage-generation-tests",
+        .root_module = batch_contract_mod,
+        .filters = selectTestFilters(b, &.{
+            "index generation manifest",
+            "active repair shadow root validation",
+            "repair shadow cleanup",
+            "relational index system source staging",
+            "relational index system retained source",
+            "relational index system rewrite tail",
+            "protected LEANN",
+            "replicated LEANN shadow retains",
+            "encrypted leann shadow staging",
+            "private scratch requires a staging decision",
+            "protected directory text index publishes searchable ciphertext",
+            "cold mapped vector blocks validate every shard before admission",
+            "enrolled vector WAL protects sealed and active vectors",
+            "enrolled HBC posting WAL authenticates sealed extents",
+            "posting vector WAL",
+            "encrypted vector WAL idle publication",
+            "vector block rebuild fence survives encrypted",
+            "vector block startup recognizes only its own unpublished files",
+            "vector generation startup alone discards a crashed builder spool",
+            "storage.posting startup preserves live controls and removes only unpublished siblings",
+            "source vector payloads writable startup reclaims abandoned temporary outputs",
+            "enrolled source vector payloads reopen encrypted",
+            "db context sources evaluate antfly filter trees with storage row filters",
+        }),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const protected_generation_run = addFilteredTestRunArtifact(b, protected_generation_tests);
+    protected_generation_run.addArg("--require-no-skips");
+    b.step("antfly-storage-protection-test", "Verify protected source staging, rewrite spools, index publication and LEANN recovery")
+        .dependOn(&protected_generation_run.step);
+
     const cypher_control_wire_tests = b.addTest(.{
         .root_module = batch_contract_mod,
         .filters = &.{ "distributed txn private control wire", "completion begin wire", "internal batch topology control", "ordered artifact inventory private batch", "ordered artifact inventory merge proof adoption is private", "artifact publication upload control is private", "row policy publication Raft codec", "internal batch graph endpoint cleanup", "leann record survives the internal batch wire", "time series document revision wire" },
@@ -358,6 +393,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, api_http_runtime_test_mod, true);
     api_http_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+
+    const cohort_recovery_filters = selectTestFilters(b, &.{
+        "backup cohort admission waits",
+        "backup cohort ambiguous publication",
+        "backup cohort discovery pins",
+        "catalog convergence checks fresh voter reports",
+        "catalog convergence blocks restoring ranges",
+    });
+    const cohort_recovery_tests = b.addTest(.{
+        .name = "protected-cohort-recovery-tests",
+        .root_module = api_http_runtime_test_mod,
+        .filters = compileFiltersWithAnchors(b, &.{"api HTTP runtime discovery"}, cohort_recovery_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const cohort_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, cohort_recovery_tests, cohort_recovery_filters);
+    cohort_recovery_run.addArg("--require-no-skips");
+    b.step("antfly-cohort-recovery-test", "Verify backup repository continuity and voter readiness during catalog recovery")
+        .dependOn(&cohort_recovery_run.step);
 
     const schema_contract_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/schema_contract_test_root.zig"),
@@ -790,6 +843,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = hidden_quepaxa_placement_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // Both runners exercise testInitialFkHiddenPlacement. Debug retains
+    // the catalog, cold owners and hybrid receipts in the same stack frame.
+    if (optimize == .debug) {
+        initial_fk_admission_tests.stack_size = 32 * 1024 * 1024;
+        hidden_quepaxa_placement_tests.stack_size = 32 * 1024 * 1024;
+    }
     const hidden_quepaxa_placement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hidden_quepaxa_placement_tests, hidden_quepaxa_placement_filters);
     hidden_quepaxa_placement_run.addArg("--require-no-skips");
     b.step("quepaxa-hidden-fk-placement-test", "Verify private QuePaxa placement admission and recovery").dependOn(&hidden_quepaxa_placement_run.step);
@@ -889,9 +948,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "relational index publication hybrid proof",
             "relational index publication adapters delegate cryptography",
             "store root PQ migration pins authority",
+            "metadata HA proof policy keeps protected checkpoints",
+            "store root attestation",
+            "initial child ML-DSA policy survives Raft snapshots",
+            "initial child root receipt requires enrollment",
             "managed table file initial cohort checks enrolled voter keys",
             "managed table file acknowledgment authenticates",
             "SQL relation boot proof",
+            "SQL relation boot requires complete recovery and fallible clean shutdown proof",
             "initial FK retirement ACK signature",
             "hosted initial FK retirement page signature",
             "retirement ACK validates exact canceled work",
@@ -907,6 +971,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "QuePaxa restore topology admits audience bindings",
             "QuePaxa native relation decoder activation",
             "QuePaxa proof decoder advertisement",
+            "QuePaxa split vector registration",
             "SELinux approvals and authority updates require the ML-DSA-87 decoder",
             "SELinux snapshot installation preserves the authority epoch after withdrawal",
         },
@@ -916,6 +981,32 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_publication_step.dependOn(&proof_policy_run.step);
     b.step("antfly-metadata-proof-policy-test", "Verify hybrid enrollment, historical proof admission and decoder requirements")
         .dependOn(&proof_policy_run.step);
+    // Exercise the durable receipt and recovery fixtures without linking
+    // production inference and storage owners from the broad metadata suite.
+    const index_proof_mod = b.createModule(.{
+        .root_source_file = metadata_unit_baseline_mods[8].root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, index_proof_mod, true);
+    index_proof_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const index_proof_tests = b.addTest(.{
+        .root_module = index_proof_mod,
+        .filters = &.{
+            "relational index publication signs and retains a QuePaxa prefix",
+            "relational index publication signatures bind owner authority",
+            "relational index publication authenticated owner ACKs",
+            "relational index publication native reporter retirement bounds every commit",
+            "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
+            "relational index publication snapshot decoder checks",
+            "relational index publication hybrid proof policy follows",
+        },
+        .test_runner = index_publication_tests.test_runner,
+    });
+    const index_proof_run = b.addRunArtifact(index_proof_tests);
+    index_proof_run.addArg("--require-no-skips");
+    b.step("antfly-index-proof-recovery-test", "Verify index owner, delivery and consumption policy across decoder activation")
+        .dependOn(&index_proof_run.step);
     const index_owner_ack_http_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
         .filters = &.{ "relational index publication ACK", "system catalog read identity" },
@@ -1276,6 +1367,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     ordinary_catalog_step.dependOn(&ordinary_catalog_run.step);
     const sql_index_ddl_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = api_http_runtime_test_mod, .filters = &.{ "SQL catalog", "SQL index DDL", "SQL policy DDL", "SQL pgwire", "SQL rewrite response", "httpx SQL original nullability relaxation" } });
     const sql_command_producer_tests = b.addTest(.{
+        .name = "sql-command-producer-tests",
         .root_module = api_http_runtime_test_mod,
         .filters = &.{ "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
@@ -1301,6 +1393,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native outbox aborts every staged write before WAL publication",
         "SQL command producer native providers must prove transaction-wide shared writer serialization",
         "SQL command producer native idle renewal during observation preserves one execution permit",
+        "SQL command producer native finishing renewal during observation preserves one successor permit",
         "SQL command producer native idle facade handoff stages one command and cannot adopt ready or executing SQL",
         "SQL command producer native restarted process adopts a durable connection with its open transaction",
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",
@@ -1341,6 +1434,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_command_producer_run.step.dependOn(&sql_command_producer_audit.step);
     b.step("antfly-sql-command-producer-test", "Qualify durable SQL source permits, exact control delivery and native cold retirement")
         .dependOn(&sql_command_producer_run.step);
+    const managed_relation_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"api.sql.execution.managed_relation."},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const managed_relation_run = addCuratedTestRunArtifact(b, managed_relation_tests, managed_relation_tests.filters);
+    managed_relation_run.addArg("--require-no-skips");
+    b.step("antfly-sql-managed-relation-test", "Verify managed SQL projection grants, pgcrypto operands and protected row materialization")
+        .dependOn(&managed_relation_run.step);
     const sql_read_admission_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = api_http_runtime_test_mod, .filters = &.{"SQL statement read admission"} });
     const sql_view_authority_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
@@ -1473,7 +1575,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa backup decoder admission", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
+        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa backup decoder admission", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -2025,6 +2127,41 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_api_restore_jobs_test_step = b.step("antfly-api-restore-jobs-test", "Run durable restore job store tests");
     lib_api_restore_jobs_test_step.dependOn(&run_api_restore_jobs_tests.step);
 
+    // Exercise the production envelope and keyring without linking the
+    // database or inference archives into a file-only measurement.
+    inline for (.{ false, true }) |benchmark| {
+        const stream_mod = b.createModule(.{
+            .root_source_file = b.path(if (benchmark) "pkg/antfly/src/backup_stream_benchmark.zig" else "pkg/antfly/src/backup_encryption_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        const stream_owner = @import("../../../build_support/embedded/source_owner.zig");
+        stream_owner.attach(stream_mod);
+        stream_owner.registerStorageIndependent(stream_mod);
+        stream_mod.addImport("antfly_platform", platform_mod);
+        stream_mod.addImport("antfly_credentials", antfly_imports.credentials);
+        stream_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
+        stream_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
+        stream_mod.addImport("antfly_cancellation", antfly_imports.cancellation);
+        const stream_tests = b.addTest(.{
+            .root_module = stream_mod,
+            .filters = if (benchmark) &.{"backup stream epoch benchmark"} else &.{
+                "encrypted backup stream",
+                "inspection retains small authenticated frames and leaves larger bodies sparse",
+                "encrypted backup rewrap with AES local recovery key",
+            },
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        const run_stream = b.addRunArtifact(stream_tests);
+        run_stream.addArg("--require-no-skips");
+        const step = if (benchmark)
+            b.step("antfly-backup-stream-bench", "Compare synced plaintext and AFE writes and full reads across a key epoch")
+        else
+            b.step("antfly-backup-stream-test", "Verify encrypted backup streams and bounded positional reads");
+        step.dependOn(&run_stream.step);
+    }
+
     const portable_backup_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/portable_backup_test_root.zig"),
         .target = target,
@@ -2071,6 +2208,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable archive accepts long history with a bounded decoded working set",
             "portable archive schema scratch authenticates ciphertext and record positions",
             "portable export inventory seals physical blocks and bounds tag overhead",
+            "encrypted portable AFB2 chunks share one logical object allocation",
             "encrypted positional portable restore reads released AFB1 and AFB2 generations",
             "portable complete image validation reports legacy canonical map gaps",
             "identity validation accepts missing canonical rows but rejects conflicts",
@@ -2113,7 +2251,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "version two publication policy requires a supported cipher and preserves the recovery identity",
             "backup recovery requires exact retained verifier enrollment",
             "backup signer endpoint rejects redirection, malformed credentials and invalid response lengths",
-            "backup signer configuration validates the launch requirement and configuration path",
+            "backup signer configuration and independent policy require absolute paths",
             "backup signer requires the independently pinned repository generation and both keys",
             "backup signer requires a live deadline before opening its credential",
             "repository epoch fences GC and active publication leases retain candidates",
@@ -2437,6 +2575,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_usermgr_test_step = b.step("antfly-usermgr-test", "Run standalone pkg/antfly/src/usermgr tests");
     lib_usermgr_test_step.dependOn(&run_lib_usermgr_tests.step);
 
+    b.step("antfly-usermgr-storage-test", "Run user manager storage contracts without linking the separate ABI provider")
+        .dependOn(&run_lib_usermgr_tests.step);
+
     const usermgr_abi_provider_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr_abi_test_provider.zig"),
         .target = target,
@@ -2652,6 +2793,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     } ++ hot_standby_test_filters;
     const lib_unit_default_filters = [_][]const u8{
         "context host caches catalog declarations",
+        "context host cancels scoped planning",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",
@@ -3440,6 +3582,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http retry sleep is bounded by request deadline",
         "api http transient read retry honors expired request deadline before source query",
         "api http transient read retry stops before source query when client cancellation is signaled",
+        "api http authenticated hierarchy traversal keeps row and producer grants without a graph callback",
         "api http hierarchy traversal preserves policy and cursor across remote hydration seam",
         "api http public sort gate accepts synthetic hierarchy child positions",
         "api http public sort capability gate validates mapped sortable fields",
@@ -3685,7 +3828,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
     const artifact_http_filters = &.{
+        "api managed workflow storage",
+        "api agent jobs delegate only rebuildable credentials and stop when they are revoked",
+        "external lake native released filesystem objects migrate",
+        "api http server join partition worker tracks matched right ids",
+        "query builder runtime preflight injects mandatory row filter",
         "artifact graph expansion",
+        "distributed graph root probe retires resolved keys between shard waves",
         "reranker templates render media into image documents",
         "artifact repair body",
         "artifact repair query params",
@@ -3984,6 +4133,28 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     }) });
     cmd_test_step.dependOn(&b.addRunArtifact(invocation_tests).step);
+    const storage_contract_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/storage_contract_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = true,
+    });
+    test_imports.configure(b, storage_contract_mod, true);
+    storage_contract_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    // This offline fixture uses the file codecs directly. Calls that require
+    // the shared database or inference runtime must fail at link time.
+    @import("../../../build_support/embedded/source_owner.zig").registerStorageIndependent(storage_contract_mod);
+    const storage_contract = b.addExecutable(.{ .name = "antfly-storage-contract", .root_module = storage_contract_mod });
+    b.step("antfly-storage-contract-bin", "Build the offline storage command process fixture").dependOn(&b.addInstallArtifact(storage_contract, .{}).step);
+
+    const auth_directory_tests = b.addTest(.{
+        .name = "auth-directory-tests",
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"auth directory protection"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-auth-directory-test", "Verify the encrypted auth store and standby seed installation").dependOn(&addFilteredTestRunArtifact(b, auth_directory_tests).step);
+
     const cli_contract_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/cli_contract_main.zig"),
         .target = target,
@@ -4193,6 +4364,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL relation lifetime captured retirement delivery",
             "FK generation publication coordinator resumes",
             "store capabilities fit each released metadata decoder",
+            "split vector registration observes",
             "SQL native image attempts durably",
             "SQL native restore terminal delivery",
             "SQL native unpublished cancellation",
@@ -4204,6 +4376,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native backup transfer checks a split cipher prefix before accepting the body",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
+            "managed replica WAL pairs",
+            "managed replica WAL requires the committed change",
             "wal replica state commit-only Ready avoids sync",
             "wal replica state batches applied watermark persistence",
             "managed Raft rollback fixture",
@@ -4220,6 +4394,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "context statement issuer",
             "managed point ambiguous writes",
             "managed relational range stream",
             "managed coordinator retries only definitely unsubmitted writes",
@@ -4254,6 +4429,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed checkpoint proof",
             "managed checkpoint route digest",
             "managed checkpoint activation",
+            "managed replacement control",
             "managed checkpoint snapshot retention",
             "managed checkpoint read capability",
             "managed checkpoint grant binds",
@@ -4286,6 +4462,60 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // together and exceeds the default 16 MiB main stack in Debug.
     const managed_raft_recovery_tests = managed_raft_recovery.executable;
     if (optimize == .debug) managed_raft_recovery_tests.stack_size = 32 * 1024 * 1024;
+    // The full recovery root links the physical storage and inference
+    // libraries. Proof fixtures only need enrollment and transport code.
+    const managed_proof_mod = b.createModule(.{
+        .root_source_file = managed_raft_recovery_mod.root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, managed_proof_mod, true);
+    managed_proof_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const managed_proof_tests = b.addTest(.{
+        .root_module = managed_proof_mod,
+        .filters = &.{
+            "split vector registration",
+            "metadata ordered artifact inventory guarded vector",
+            "store capabilities fit each released metadata decoder",
+            "store-root readiness",
+            "QuePaxa proof decoder advertisement",
+            "metadata raft apply store snapshot key registry covers every durable projection class",
+            "managed checkpoint snapshot retention",
+            "retained cohort snapshot authenticates",
+            "retained cohort selection binds",
+            "retained primary reports preserve",
+            "retained physical Raft generation",
+            "retained ordinary Raft state audits",
+            "wal replica state refuses a retained suffix",
+            "wal replica state resumes deferred reclamation",
+            "managed replica WAL pairs",
+            "managed replacement control reports idle successor progress",
+            "managed table file acknowledgment authenticates",
+            "managed replica WAL requires the committed change",
+            "managed cohort checkpoint offers",
+            "managed cohort peer envelopes",
+            "managed cohort membership barriers",
+            "managed cohort activation requires",
+            "managed rotation readiness requires",
+            "managed checkpoint authority retains the ordinary wire shape",
+            "Raft directory grant",
+            "directory transfer distinguishes",
+            "directory replacement grants",
+            "hosted checkpoint signer",
+            "hosted checkpoint floor",
+            "checkpoint policy activation persists",
+            "managed checkpoint rollout requires one leader",
+            "managed checkpoint proof",
+            "managed checkpoint route digest",
+            "managed checkpoint activation",
+            "managed checkpoint grant binds",
+            "managed checkpoint snapshot routes negotiate",
+            "managed conditional decoder activation",
+        },
+        .test_runner = managed_raft_recovery.object.test_runner,
+    });
+    b.step("antfly-managed-raft-proof-test", "Verify managed voter activation and checkpoint proofs without the recovery cluster")
+        .dependOn(&b.addRunArtifact(managed_proof_tests).step);
     const run_managed_raft_recovery_tests = managed_raft_recovery.run(b);
     run_managed_raft_recovery_tests.addArgs(&.{ "--require-no-skips", "--timeout-ms=900000" });
     const install_managed_raft_recovery = b.addInstallBinFile(managed_raft_recovery_tests.getEmittedBin(), "managed-raft-recovery-tests");
@@ -4359,13 +4589,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const graph_cleanup_runtime_step = b.step("graph-cleanup-runtime-test", "Run cleanup routing scalability and protocol regressions");
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_runtime_tests).step);
     graph_cleanup_runtime_step.dependOn(&addFilteredTestRunArtifact(b, graph_cleanup_wire_tests).step);
-    const leann_regression_tests = b.addTest(.{
+    // Link the storage and runtime providers in the final link. The combined
+    // LEANN closure exceeds the direct Debug Mach-O relocation range.
+    const leann_regression_tests = @import("linked_tests.zig").add(b, .{
+        .name = "leann-regression-tests",
         .root_module = antfly_test_mod,
-        .filters = selectTestFilters(b, &.{ "leann", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
+        .filters = selectTestFilters(b, &.{ "leann", "LEANN replay publishes", "reembed", "chunked dense", "synchronous chunk", "synchronously builds chunk", "generated memo reuses only", "public table query handler preserves retryable", "preserves public query availability" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The linked Debug runner otherwise uses the 8 MiB platform default
+    // for the two-store standby catalog and projection recovery fixtures.
+    if (optimize == .debug) leann_regression_tests.executable.stack_size = 32 * 1024 * 1024;
     b.step("leann-regression-test", "Run LEANN storage, provenance, split and recovery regressions")
-        .dependOn(&addFilteredTestRunArtifact(b, leann_regression_tests).step);
+        .dependOn(&leann_regression_tests.run(b).step);
 
     const leann_replication_runtime_tests = b.addTest(.{
         .root_module = data_implementation_module,
@@ -5222,6 +5458,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL pgwire native metadata system catalog distinguishes preflight",
             "catalog retirement resolves",
             "catalog recovery binds",
+            "hosted catalog workflows inherit",
             "hosted catalog rejects scheduling hints",
             "hosted catalog sizes routed and colocated",
             "hosted catalog propagates peer TLS requirements",
@@ -5234,6 +5471,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "subscription receipt RPC binds internal service",
             "backup cohort admission waits",
             "backup cohort ambiguous publication",
+            "backup cohort discovery pins",
             "api session maintenance fences publication",
             "api session maintenance skips revoked",
             "catalog restore dispatch recovers after a failed wake",
@@ -5260,6 +5498,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog watch separates readiness from routing",
             "catalog watch recognizes the three extension projections",
             "catalog convergence respects the first fence",
+            "catalog convergence checks fresh voter reports",
             "catalog convergence blocks restoring ranges",
             "catalog convergence observes the dropped identity",
             "catalog convergence recovers transient reads",
@@ -7695,6 +7934,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lib_standalone_runtime_test_mod,
         .filters = selectTestFilters(b, &.{
             "standalone runtime module compiles",
+            "standalone HA key withdrawal waits for replay before promotion",
             "index alias standalone",
             "privacy standalone progress retains routing and join planning generations",
             "privacy standalone compact bindings refresh on policy publication and survive progress",
@@ -7780,6 +8020,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "standalone routing watch confirms absence before deadline and retries after expiry",
             "standalone metadata catalog source provides compact routing",
             "standalone metadata rejects corrupt catalog without double-freeing owned paths",
+            "standalone metadata policy requires protected Lite and an explicit HA keyring",
+            "standalone protected metadata captures both port routes and reopens the installed authority",
+            "standalone checkpoint target retains generation and rejects malformed protection",
             "standalone metadata finalizes schema migration from resident runtime evidence",
             "standalone unified server lifecycle propagates startup failure",
             "runtime lease watchdog publishes active self-fenced proof from exact expired lease",
@@ -7858,10 +8101,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     standalone_initial_fk_test_mod.addImport("usermgr_storage", usermgr_storage_initial_fk_test_mod);
     const standalone_native_activation_tests = b.addTest(.{
         .root_module = standalone_initial_fk_test_mod,
-        .filters = &.{ "standalone native startup activates actual root", "standalone native root ownership excludes" },
+        .filters = &.{
+            "standalone native startup activates actual root",
+            "standalone native root ownership excludes",
+            "native FK provision recovers the exact hybrid predecessor",
+            "native initial FK provisions an empty physical owner",
+            "SQL native initial foreign-key boot admission binds",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
     });
+    // Debug retains independent copies of the signed enrollment, creation
+    // and receipt JSON values in the checkpoint/replay fixture. Match the
+    // Debug server's stack for this test executable.
+    if (optimize == .debug) standalone_native_activation_tests.stack_size = 32 * 1024 * 1024;
     const standalone_native_activation_run = addFilteredTestRunArtifact(b, standalone_native_activation_tests);
     standalone_native_activation_run.addArg("--require-no-skips");
     b.step("antfly-standalone-native-activation-test", "Verify real native startup enrollment, cancellation and interrupted reporter recovery")
@@ -8385,7 +8638,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
     const cold_storage_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
-        .filters = &.{ "native atomic write sink", "background collection admission preserves debt", "enrolled vector WAL protects", "enrolled source vector payloads reopen", "incremental vector WAL successor agrees", "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures", "cold mapped vector blocks validate every shard", "mapped exact batches validate CRC", "storage io reservations", "replay helper", "bounded read workers", "governed read workers", "read dispatch profiling", "projection page cache", "projection page leases", "vector block tiered checkpoints preserve", "source vector payloads checkpoint inventory reuses", "source vector payloads retain online consolidation output", "source vector payloads failed prepare leaves primary unchanged", "source vector payloads recover both outcomes of an ambiguous primary commit", "source vector payloads group commit batches waiting preparations" },
+        .filters = &.{ "native atomic write sink", "background collection admission preserves debt", "enrolled vector WAL protects", "enrolled source vector payloads reopen", "incremental vector WAL successor agrees", "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "enrolled vector WAL idle publication", "enrolled posting vector WAL idle publication", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures", "cold mapped vector blocks validate every shard", "mapped exact batches validate CRC", "storage io reservations", "replay helper", "bounded read workers", "governed read workers", "read dispatch profiling", "projection page cache", "projection page leases", "vector block tiered checkpoints preserve", "source vector payloads checkpoint inventory reuses", "source vector payloads retain online consolidation output", "source vector payloads failed prepare leaves primary unchanged", "source vector payloads recover both outcomes of an ambiguous primary commit", "source vector payloads group commit batches waiting preparations" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, cold_storage_tests, "install-cold-storage-tests", "Install cold storage and WAL recovery tests for a matched host", "cold-storage-tests");
@@ -8406,9 +8659,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const native_vector_store_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        // The broad "vector block" filter also selects DB catalog tests.
-        // Keep readiness and physical ordering on the DB root above.
-        .filters = &.{ "storage.vector_block_store", "vector block member binding", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached" },
+        // Select physical stores here. The catalog's WAL publication tests
+        // need the DB owner and its resolver and vector dependencies.
+        .filters = &.{ "storage.vector_block_store", "storage.vector_wal_view", "enrolled posting vector WAL", "vector block member binding", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached", "enrolled source vector payloads", "source vector payloads physical inventory" },
     });
     const run_native_vector_store_tests = b.addRunArtifact(native_vector_store_tests);
     const native_vector_store_test_step = b.step("vector-block-store-test", "Run native vector segment publication and recovery tests");
@@ -9405,11 +9658,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // These are physical DB regressions, not HTTP integration tests.
         // Reuse the focused storage root to avoid compiling unrelated API owners.
         .root_module = batch_contract_mod,
-        .filters = selectTestFilters(b, &.{"privacy protected model migration"}),
+        .filters = selectTestFilters(b, &.{
+            "privacy protected model migration",
+            "split bootstrap vectors",
+            "ordered artifact inventory split bootstrap",
+            "db range cardinality",
+            "sparse owner range",
+            "online direct vector guarded merge",
+            "derived coverage outcome transitions are exclusive and idempotent",
+        }),
         .max_rss = 12 * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-protected-backfill-test", "Verify protected model migration batching without model inference")
+    b.step("antfly-protected-backfill-test", "Verify protected model migration and split recovery without model inference")
         .dependOn(&addFilteredTestRunArtifact(b, protected_backfill_tests).step);
     const db_test_step = b.step("antfly-storage-db-test", "Run storage/db owner tests using the shared unit artifacts");
     db_test_step.dependOn(&run_kernel_owner_abi_tests.step);
@@ -10326,8 +10587,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.graph_edge_ttl_expiration.",
             "storage.db.graph_edge_ttl_tombstone.",
             "storage.db.graph_state_name.",
+            "storage.db.guarded_vector_merge.",
             "storage.db.lease.",
+            "storage.db.memory_cycles.",
             "storage.db.merge_contract.",
+            "storage.db.merge_guarded_rollback.",
             "storage.db.merge_page_system_test.",
             "storage.db.merge_page_wire.",
             "storage.db.online_merge_io.",
@@ -10340,6 +10604,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.source_pin.",
             "storage.db.source_pin_gc.",
             "storage.db.source_publication_job.",
+            "storage.db.split_embeddings.",
             "storage.db.mod.",
             "storage.db.native_backup.",
             "storage.db.core.",
@@ -10632,7 +10897,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         unit_storage_shard_audit.addArg("--dedicated");
         unit_storage_shard_audit.addFileArg2(b.path(b.fmt("pkg/antfly/src/storage/{s}", .{source})), .{ .make_absolute = true });
     }
-    for ([_][]const u8{ "server_db_integration_test.zig", "server_transaction_recovery.zig", "artifact_upload_recovery.zig", "server_coordinated_ttl.zig", "server_query_visibility.zig", "server_document_child_range.zig", "server_group_metadata.zig", "kernel_owner_trigger_test.zig", "metadata_raft_apply_client.zig" }) |source| {
+    for ([_][]const u8{ "server_db_integration_test.zig", "server_transaction_recovery.zig", "artifact_upload_recovery.zig", "server_coordinated_ttl.zig", "server_query_visibility.zig", "server_document_child_range.zig", "server_group_metadata.zig", "kernel_owner_trigger_test.zig", "metadata_raft_apply_client.zig", "auth_directory.zig" }) |source| {
         unit_storage_shard_audit.addArg("--dedicated");
         unit_storage_shard_audit.addFileArg2(b.path(b.fmt("pkg/antfly/src/storage/{s}", .{source})), .{ .make_absolute = true });
     }

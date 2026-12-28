@@ -51,6 +51,26 @@ test "portable WAL read-only mutations fail without changing persisted bytes" {
     try std.testing.expectEqualStrings("retained", entries[0].data);
 }
 
+test "portable WAL rejects protected mounts before consulting plaintext storage" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var protection = lsm_backend.WalProtection.initForStore(io, &@as([32]u8, @splat(7)), @splat(2));
+    defer protection.deinit();
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = "unopened" };
+    for ([_]bool{ false, true }) |read_only| {
+        var opts: WalOptions = .{ .storage = storage, .read_only = read_only };
+        opts.lsm_options.wal_protection = &protection;
+        try std.testing.expectError(error.InvalidProtectedSegmentConfiguration, WAL.open("/wal", opts));
+        opts.lsm_options.wal_protection = null;
+        opts.lsm_options.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "child" };
+        try std.testing.expectError(error.InvalidProtectedSegmentConfiguration, WAL.open("/wal", opts));
+    }
+    try std.testing.expectEqual(0, memory.files.count());
+}
+
 pub const CommitBackend = enum {
     sync,
     worker_thread,
@@ -145,6 +165,10 @@ pub const WAL = struct {
     stats: WalStats = .{},
 
     pub fn open(path: [*:0]const u8, opts: WalOptions) !WAL {
+        // This log is a flat byte stream, never an LSM mount. Opening a
+        // protected child here would silently discard its key and scope.
+        if (opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null)
+            return error.InvalidProtectedSegmentConfiguration;
         const storage = opts.storage orelse return error.MissingStorageBackend;
         const alloc = std.heap.page_allocator;
         const root_path = try alloc.dupe(u8, std.mem.span(path));

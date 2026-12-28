@@ -108,7 +108,7 @@ var diagnostics: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gat
 
 fn applyInner(svc: anytype, alloc: std.mem.Allocator, command_json: []const u8, request: operation.RequestContext, compact: bool, stage: *Stage, action: *?staging.Command.Action) ![]u8 {
     try request.ensureActive();
-    var command = try staging.parseCommand(alloc, command_json);
+    var command = try staging.parseSubmission(alloc, command_json);
     defer command.deinit();
     action.* = command.value.action;
     if (compact and !staging.Command.isProgressOnly(command.value.action)) return error.InvalidRestoreStaging;

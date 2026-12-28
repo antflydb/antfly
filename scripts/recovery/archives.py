@@ -34,31 +34,52 @@ from .key_dependency import (
     PRIMARY_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     EnvelopeDependency,
+    ManagedGeneration,
     descriptor_fields,
     evidence_rows,
     managed_descriptors,
+    managed_envelope_bindings,
     managed_suites,
     require_descriptors,
     valid_cipher_count,
     valid_name,
-    valid_source_pin,
+    valid_nonempty_pin,
 )
 
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
+
+
+_RESTORE_PROTECTION = frozenset(
+    {"sha256", "cipher", "envelope_cipher", "wrapping_key_id"}
+)
+_RESTORE_STREAM = _RESTORE_PROTECTION | {"stream_id", "size_bytes", "payload_format"}
+_RESTORE_FILE = _RESTORE_PROTECTION | {"file_id", "documents"}
+
+
+def require_restore_envelope(row, fmt, *, required=False):
+    """Validate the published drill receipt, never a raw native inventory row."""
+    # Older restores can omit the descriptor. Never silently project away
+    # additional wrappers or cipher claims from a replayed receipt.
+    fields = _RESTORE_FILE if fmt == "aflite" else _RESTORE_STREAM
+    if not isinstance(row, dict) or row.keys() - {"key_dependency"} != fields:
+        raise ValueError("unexpected recovery envelope fields")
+    # Authenticated streams and Lite files both carry nonempty headers.
+    if not valid_nonempty_pin(row["sha256"]):
+        raise ValueError("invalid recovery envelope digest")
+    EnvelopeDependency.read(row, fmt, required=required)
 
 
 def valid_lite_recovery(proof):
     """The closed recovery destination was authenticated and fully scanned."""
     if isinstance(proof, dict):
         try:
-            EnvelopeDependency.read(proof, "aflite")
+            require_restore_envelope(proof, "aflite")
         except (KeyError, ValueError, TypeError):
             return False
     return (
         isinstance(proof, dict)
         and valid_cipher_count(proof.get("documents"))
         and proof["documents"] > 0
-        and valid_source_pin(proof.get("sha256"))
         and isinstance(proof.get("file_id"), str)
         and re.fullmatch("[0-9a-f]{32}", proof["file_id"]) is not None
         and proof.get("cipher") in ARCHIVE_CIPHERS
@@ -75,7 +96,7 @@ def valid_lite_restore(restore, expected_probe):
         and restore.keys()
         == {"file_protection", "file_key_required", "lite_probe_sha256"}
         and restore["file_key_required"] is True
-        and valid_source_pin(expected_probe)
+        and valid_nonempty_pin(expected_probe)
         and restore["lite_probe_sha256"] == expected_probe
         and valid_lite_recovery(restore["file_protection"])
     )
@@ -105,14 +126,16 @@ def valid_archive_size(size):
 
 def validate_archive_metadata(fmt, row):
     """Earlier audit reports did not retain the inspector's payload type."""
-    if (
-        fmt in ("afe", "managed_afe", "aflite", NATIVE_PRIMARY_AFE_FORMAT)
-        and "size_bytes" in row
-        and not valid_archive_size(row["size_bytes"])
-    ):
-        raise ValueError("invalid archive size")
+    if fmt in ("afe", "managed_afe", "aflite", NATIVE_PRIMARY_AFE_FORMAT):
+        if "size_bytes" in row and not valid_archive_size(row["size_bytes"]):
+            raise ValueError("invalid archive size")
+        # Local, provider and repository inventories name the same kind
+        # of nonempty payload differently. Older scans can omit the pin.
+        for field in ("expected_sha256", "sha256", "content_sha256"):
+            if field in row and not valid_nonempty_pin(row[field]):
+                raise ValueError("invalid retained archive digest")
     # Older retained Lite audits omitted the authenticated full-scan count.
-    # Empty files are valid, even though a canary drill requires a document.
+    # A valid file may have no documents but always includes a header.
     if (
         fmt == "aflite"
         and "documents" in row
@@ -212,16 +235,10 @@ def archive_bindings(copy, fmt, *, local):
             if "key_dependencies" in table:
                 # Both members were validated against these values. The
                 # same retained bytes must reopen the same generation.
-                pair = table["key_dependencies"]
-                yield (
-                    ("managed_generation", digest, table["table"]),
-                    (
-                        pair["kind"],
-                        pair["primary_binding"],
-                        pair["file_envelope_sha256"],
-                        pair["field_envelope_sha256"],
-                    ),
-                )
+                generation = ManagedGeneration.from_table(table)
+                yield generation.owner_binding(table["table"])
+                yield from managed_envelope_bindings(table["key_dependencies"])
+                yield ("managed_generation", digest, table["table"]), generation
             for field in ("file_id", "policy_id", *MANAGED_CIPHERS):
                 if field in table:
                     yield (field, digest, table["table"]), table[field]
@@ -230,6 +247,9 @@ def archive_bindings(copy, fmt, *, local):
 def match_archive_payload(pin, report, copy):
     archive = report["archive"]
     managed = "managed_checks_sha256" in pin
+    require_restore_envelope(
+        archive, "managed_afe" if managed else "afe", required=managed
+    )
     if (
         not valid_archive_size(archive["size_bytes"])
         or not valid_archive_size(copy["size_bytes"])
@@ -272,6 +292,7 @@ def match_archive_payload(pin, report, copy):
         "managed_restore" in report
         or archive["payload_format"] not in PLAIN_AFE_PAYLOADS
         or not valid_lite_restore(lite, pin.get("lite_probe_sha256"))
+        or lite["file_protection"]["sha256"] == archive["sha256"]
     ):
         raise ValueError(
             "archive recovery differs from inventory, audit or pinned data"
@@ -310,7 +331,7 @@ def validate_managed_restore(managed, inventory):
     )
     if (
         observed != managed_table_inventory(inventory)
-        or not valid_source_pin(managed["checks_sha256"])
+        or not valid_nonempty_pin(managed["checks_sha256"])
         or not valid_cipher_count(managed["verified_probe_count"])
         or managed["verified_probe_count"] < len(rows)
     ):
@@ -345,7 +366,7 @@ def managed_checks_binding(managed):
 
 def validate_managed_probe(pin, *, minimum=1):
     """Apply the same trusted checks contract to local and provider restores."""
-    if not isinstance(pin, dict) or not valid_source_pin(
+    if not isinstance(pin, dict) or not valid_nonempty_pin(
         pin.get("managed_checks_sha256")
     ):
         raise ValueError("invalid managed recovery checks digest")
@@ -357,7 +378,7 @@ def lite_probe_digest(document_key, document_sha256):
     """Commit to the canary key and expected value without publishing either."""
     if not isinstance(document_key, str) or not document_key.strip():
         raise ValueError("invalid Lite document key")
-    if not valid_source_pin(document_sha256):
+    if not valid_nonempty_pin(document_sha256):
         raise ValueError("invalid Lite document digest")
     return canonical_json_sha256(
         {"document_key": document_key, "document_sha256": document_sha256}
@@ -392,7 +413,7 @@ def local_probes(recovery, field):
                 validate_managed_probe(pin)
             elif field == "tenant_probes":
                 validate_tenant_probe(pin)
-            elif not valid_source_pin(pin):
+            elif not valid_nonempty_pin(pin):
                 raise ValueError("invalid Lite recovery probe")
             pins[scope, ref] = pin
     return pins
@@ -449,6 +470,9 @@ def lite_scan_bindings(lite, archive_digest=None):
         # Repeated restores may use fresh destination keys and check
         # different canaries. The full scan must count the same rows.
         yield ("restored_documents", archive_digest), lite["documents"]
+        # One closed destination cannot attest restores of different
+        # archives. Identical mirrors may share the same observation.
+        yield ("lite_restore_source", lite["sha256"]), archive_digest
     yield from (
         # Reconcile identical Lite bytes with other drills and local
         # inventories. The drill deletes its temporary destination,

@@ -750,9 +750,12 @@ fn validateSlotName(name: []const u8) !void {
     if (!validation.isIdentifier(name)) return error.InvalidSlotName;
 }
 
-fn validateSyncPolicyNames(names: []const []const u8) !void {
-    for (names) |name| {
+pub fn validateSyncPolicyNames(names: []const []const u8) !void {
+    for (names, 0..) |name, i| {
         if (!validation.isIdentifier(name)) return error.InvalidSyncPolicy;
+        for (names[0..i]) |previous| {
+            if (std.mem.eql(u8, name, previous)) return error.InvalidSyncPolicy;
+        }
     }
 }
 

@@ -431,7 +431,7 @@ pub const WAL = struct {
         const mount = if (opts.directory_keyring) |keys| blk: {
             if (opts.resolvedBackend() != .lsm or opts.no_sync or opts.lsm_options.directory_key != null or
                 opts.lsm_options.wal_protection != null) return error.UnsupportedKernelWalOptions;
-            const owned = try directory_keys.Mount.init(std.heap.page_allocator, .{ .owner = keys.owner, .keyring_path = keys.keyring_path, .wrapping_key_id = keys.wrapping_key_id });
+            const owned = try directory_keys.Mount.initReplica(std.heap.page_allocator, keys);
             physical.lsm_options.backend.create_if_missing = physical.lsm_options.backend.create_if_missing and keys.create_if_missing;
             physical.lsm_options.directory_key = owned.root();
             break :blk owned;

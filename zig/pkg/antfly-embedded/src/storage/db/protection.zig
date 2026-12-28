@@ -43,6 +43,12 @@ pub const IndexProtection = union(enum) {
         return self != .plaintext;
     }
 
+    /// Maintenance only needs to know whether durable index WALs are
+    /// enrolled. The storage bindings retain the key and directory scope.
+    pub fn protectsIndexWals(self: IndexProtection) bool {
+        return self.owner() != null;
+    }
+
     /// A policy can cross mounts, a borrowed key cannot. Inspect only the
     /// tag, since the previous owner may already have closed.
     pub fn scratchRequirement(self: IndexProtection) IndexProtection {
@@ -69,7 +75,7 @@ pub const IndexProtection = union(enum) {
     /// An algebraic index stays in the primary. All other kinds allocate
     /// separate storage and must never fall back to plaintext on a managed mount.
     pub fn requireIndex(self: IndexProtection, kind: Kind) !void {
-        if (kind != .algebraic and self == .directory and self.owner() == null)
+        if (kind != .algebraic and self == .directory and !self.protectsIndexWals())
             return error.LsmDirectoryIndexProtectionRequired;
     }
 
@@ -81,7 +87,7 @@ pub const IndexProtection = union(enum) {
                 .protected_scratch = self.protectScratch(),
             },
             .dense_vector => .{
-                .posting = if (self.owner()) |parent| .init(parent, name) else null,
+                .posting = if (self.owner()) |parent| try Posting.init(parent, name) else null,
                 .leann = if (self.owner()) |parent| .{ .parent = parent, .name = name } else null,
             },
             .sparse_vector => .{ .directory = if (self.owner()) |parent| .{ .parent = parent, .index_name = name } else null },
@@ -90,10 +96,10 @@ pub const IndexProtection = union(enum) {
         };
     }
 
-    /// Pass through even a primary-only owner. Both vector stores must
-    /// reject that role before opening files. Null selects unscoped storage.
-    pub fn vectors(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
-        return self.directoryParent();
+    /// Spills may require protection even without durable vector keys.
+    /// Preserve primary-only owners so both stores reject that role.
+    pub fn vectors(self: IndexProtection) @import("../vector_block_store.zig").Protection {
+        return .{ .directory = self.directoryParent(), .protected_scratch = self.protectScratch() };
     }
 
     // Preserve the primary-only role through physical admission. Null
@@ -141,14 +147,20 @@ pub const Mount = struct {
         return Manager.initWithOptions(alloc, path, options);
     }
 
+    /// Borrow one provider for the whole read, including any retained files.
+    /// A later operation observes a completed rewrap through the same mount.
+    pub fn directoryKeyForRead(self: Mount) ?lsm_backend_mod.DirectoryKey {
+        const backend = self.primary orelse return null;
+        return backend.directoryKeyForRead();
+    }
+
     pub fn checkpoint(self: Mount, io: std.Io, artifact_version: u32) !lsm_backend_mod.Options {
         var opts = lsm_backend_mod.Options{
             .backend = .{ .read_only = true, .create_if_missing = false },
             .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
         };
         if (@import("../lsm_backend/wal_checkpoint.zig").isManagedVersion(artifact_version)) {
-            const owner = self.primary orelse return error.LsmDirectoryKeyRequired;
-            opts.directory_key = owner.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
+            opts.directory_key = self.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
         } else if (artifact_version >= 2) {
             const owner = self.primary orelse return error.LsmWalKeyRequired;
             opts.wal_protection = owner.options.wal_protection orelse return error.LsmWalKeyRequired;

@@ -312,6 +312,7 @@ pub const Call = union(enum) {
     store_root_pq_pins: [2]@import("../metadata/store_root_enrollment.zig").Identity,
     managed_checkpoint_authority: @import("../metadata/managed_checkpoint_policy.zig").Query,
     start_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Start,
+    change_managed_checkpoint: []const u8,
     activate_managed_checkpoint_policy: @import("../metadata/managed_checkpoint_rollout.zig").Command,
     native_raft_return_cutover: @import("../metadata/native_return_cutover.zig").Command,
     reserve_quepaxa_successor: @import("../metadata/quepaxa_successor_plan.zig").Plan,

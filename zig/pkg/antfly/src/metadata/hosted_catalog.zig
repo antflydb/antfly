@@ -123,8 +123,12 @@ pub const Services = struct {
     }
 };
 
+const ProjectionKey = @FieldType(@import("storage/mod.zig").ApplyStoreConfig, "directory_keyring");
+const WorkflowMount = local.common_directory_key_mount.Mount;
+
 pub const Bindings = struct {
     group: u64,
+    projection_key: ProjectionKey,
     workers: Workers,
     services: Services,
     root: []const u8,
@@ -148,6 +152,7 @@ pub const Application = struct {
     writes: sources.table_writes.HostedProvisionedTableWriteSource,
     reranker: reranking.Runtime,
     storage_owner: ?*StorageOwner = null,
+    workflow_mount: ?*WorkflowMount = null,
     session_store: ?*sessions.Owned = null,
     server: kernel.ApiHttpServer,
     handler: kernel.HttpxHandler,
@@ -215,6 +220,8 @@ pub const Application = struct {
 
         var cfg = base;
         options.services.install(&cfg, options.executor);
+        self.workflow_mount = try inheritWorkflowMount(a, &cfg, options.projection_key);
+        errdefer if (self.workflow_mount) |mount| mount.deinit();
         // Reprocess cursors belong to the accepting API issuer. Both
         // colocated and routed catalogs can serve these public requests.
         if (cfg.artifact_reprocess_job_directory == null and cfg.deployment_mode == .distributed and options.root.len != 0)
@@ -284,6 +291,7 @@ pub const Application = struct {
     pub fn drain(self: *Application) void {
         kernel.deinitHandler(&self.handler);
         self.server.deinit();
+        if (self.workflow_mount) |mount| mount.deinit();
         if (self.session_store) |store| store.destroy(self.alloc);
         self.closeRoutedCache();
         self.reranker.deinit();
@@ -308,6 +316,33 @@ pub const Application = struct {
         self.alloc.destroy(self);
     }
 };
+
+/// Catalog sessions are replicated. Local workflow directories instead
+/// inherit the projection's provider and derive a distinct per-role owner.
+/// Own the copied binding until the server drains all lazy issuers.
+fn inheritWorkflowMount(a: std.mem.Allocator, cfg: *api.ApiHttpServerConfig, projection: ProjectionKey) !?*WorkflowMount {
+    if (cfg.session_directory_key != null) return null;
+    const binding = projection orelse return null;
+    const mount = try WorkflowMount.initReplica(a, binding);
+    cfg.session_directory_key = mount.root();
+    return mount;
+}
+
+test "hosted catalog workflows inherit the local projection binding and retain explicit mounts" {
+    const a = std.testing.allocator;
+    var cfg: api.ApiHttpServerConfig = .{};
+    try std.testing.expect(try inheritWorkflowMount(a, &cfg, null) == null);
+    try std.testing.expect(cfg.session_directory_key == null);
+    var owner = "antfly/metadata-raft/apply/v1/42/3".*;
+    const key: ProjectionKey = .{ .owner = &owner, .keyring_path = "metadata-keys", .wrapping_key_id = "pinned", .create_if_missing = false };
+    const mount = (try inheritWorkflowMount(a, &cfg, key)) orelse return error.TestUnexpectedResult;
+    defer mount.deinit();
+    @memset(&owner, 0);
+    try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", cfg.session_directory_key.?.owner);
+    try std.testing.expectEqualStrings("pinned", mount.keyring.wrapping_key_id.?);
+    try std.testing.expect(try inheritWorkflowMount(a, &cfg, key) == null);
+    try std.testing.expectEqualStrings("antfly/metadata-raft/apply/v1/42/3", cfg.session_directory_key.?.owner);
+}
 
 test "hosted catalog rejects scheduling hints without publication fences and binds cleanup to its own sessions" {
     const Worker = struct {

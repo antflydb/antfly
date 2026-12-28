@@ -417,12 +417,15 @@ pub fn rerankContentWithOptions(
                 if (has_media) {
                     const rerank_parts = local.rerank_documents_with_context orelse return error.RerankerMediaUnsupported;
                     if (local.model_capabilities) |resolve| {
-                        const capabilities = try managed_embedder.AntflyProviderBoundary.call(
+                        if (options.admission_guard) |guard| try guard.revalidate();
+                        const observed = managed_embedder.AntflyProviderBoundary.call(
                             "model_capabilities",
                             local.boundary_dispatch,
                             resolve,
                             .{ local.ptr, alloc, cfg.model, .rerank },
                         );
+                        if (options.admission_guard) |guard| try guard.revalidate();
+                        const capabilities = try observed;
                         if (!capabilities.input_modalities.image) return error.RerankerMediaUnsupported;
                     }
                     const scores = admit_media: {
@@ -437,6 +440,7 @@ pub fn rerankContentWithOptions(
                                 rerank_parts,
                                 .{ local.ptr, alloc, cfg.model, query, content.parts.?, request_context },
                             )) |value| break :admit_media value else |err| {
+                                if (options.admission_guard) |guard| try guard.revalidate();
                                 // The linked host reports the rerank core's 400/413 as
                                 // InvalidArguments: this model cannot score these
                                 // documents, a query error like the remote path's 400.
@@ -453,7 +457,7 @@ pub fn rerankContentWithOptions(
                         }
                     };
                     errdefer alloc.free(scores);
-                    try validateScores(scores, documents.len);
+                    try validateScores(scores, documents.len, options.admission_guard);
                     try request_context.check();
                     return scores;
                 }
@@ -478,6 +482,7 @@ pub fn rerankContentWithOptions(
                                 .{ local.ptr, alloc, cfg.model, query, documents },
                             );
                         if (attempt_result) |value| break :admit_text value else |err| {
+                            if (options.admission_guard) |guard| try guard.revalidate();
                             // Same admission-refusal exemption as the media path above.
                             if (!repair_failure.isAdmissionRefusal(err)) return err;
                             const delay_ns = (try repair_failure.nextAdmissionRetryDelayNs(request_context, attempt, &remaining_budget_ns)) orelse return err;
@@ -487,7 +492,7 @@ pub fn rerankContentWithOptions(
                     }
                 };
                 errdefer alloc.free(scores);
-                try validateScores(scores, documents.len);
+                try validateScores(scores, documents.len, options.admission_guard);
                 try request_context.check();
                 return scores;
             }
@@ -589,7 +594,7 @@ pub fn rerankContentWithOptions(
                 return err;
             };
             defer result.deinit();
-            try validateScores(result.scores, documents.len);
+            try validateScores(result.scores, documents.len, options.admission_guard);
             try request_context.check();
             return try alloc.dupe(f32, result.scores);
         },
@@ -603,7 +608,7 @@ pub fn rerankContentWithOptions(
             defer quota.release();
             const scores = try rerankCloudflare(alloc, http, cfg, endpoint, token, request_context, options.attemptObserver(quota, &guarded_attempt), query, documents);
             errdefer alloc.free(scores);
-            try validateScores(scores, documents.len);
+            try validateScores(scores, documents.len, options.admission_guard);
             try request_context.check();
             return scores;
         },
@@ -615,7 +620,7 @@ pub fn rerankContentWithOptions(
             defer quota.release();
             const scores = try rerankCohere(alloc, http, cfg, token, request_context, options.attemptObserver(quota, &guarded_attempt), query, documents);
             errdefer alloc.free(scores);
-            try validateScores(scores, documents.len);
+            try validateScores(scores, documents.len, options.admission_guard);
             try request_context.check();
             return scores;
         },
@@ -655,7 +660,7 @@ pub fn rerankContentWithOptions(
                 .cancellation = httpCancellation(request_context.cancellation),
             });
             errdefer alloc.free(scores);
-            try validateScores(scores, documents.len);
+            try validateScores(scores, documents.len, options.admission_guard);
             try request_context.check();
             return scores;
         },
@@ -679,7 +684,10 @@ fn expectRerankerAuthorization(req: httpx.testing_mod.RequestInfo) !void {
     try std.testing.expectEqualStrings("docs", req.header("X-Antfly-Source-Table") orelse "");
 }
 
-fn validateScores(scores: []const f32, document_count: usize) !void {
+// Scores encode information about every candidate. Revalidate while the
+// provider result is still owned here, before handing it to any caller.
+fn validateScores(scores: []const f32, document_count: usize, admission: ?provider_limits.AdmissionGuard) !void {
+    if (admission) |guard| try guard.revalidate();
     if (scores.len != document_count) return error.InvalidRerankerResponse;
     for (scores) |score| {
         if (!std.math.isFinite(score)) return error.InvalidRerankerResponse;
@@ -1284,6 +1292,15 @@ test "reranking runtime retries antfly admission refusals and recovers within bu
         .admission_guard = .{ .ptr = &state, .check = State.check },
     }, "query", &.{ "doc1", "doc2" }));
     try std.testing.expectEqual(@as(usize, 1), state.calls);
+
+    // A successful response is still private if the grant expired while
+    // the model was running. The returned allocation must be released.
+    state = .{ .failures_remaining = 0 };
+    try std.testing.expectError(error.Forbidden, rerankDocumentsWithOptions(alloc, &client, cfg, .{
+        .antfly_provider = local,
+        .admission_guard = .{ .ptr = &state, .check = State.check },
+    }, "query", &.{ "doc1", "doc2" }));
+    try std.testing.expectEqual(@as(usize, 1), state.calls);
 }
 
 test "reranking runtime authentication owns wire credentials and stable quota sources" {
@@ -1583,6 +1600,13 @@ test "reranking runtime sends image documents to linked rerankers that accept im
         accepts_images: bool,
         reject: bool = false,
         document_calls: usize = 0,
+        discoveries: usize = 0,
+        denied: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const state: *@This() = @ptrCast(@alignCast(ptr));
+            if (state.denied) return error.Forbidden;
+        }
 
         fn dense(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![][]f32 {
             return try a.alloc([]f32, 0);
@@ -1607,6 +1631,8 @@ test "reranking runtime sends image documents to linked rerankers that accept im
         }
         fn capabilities(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, task: @import("antfly_inference_work").Task) anyerror!@import("antfly_inference_work").InferenceCapabilities {
             const state: *@This() = @ptrCast(@alignCast(ptr));
+            state.discoveries += 1;
+            state.denied = true;
             return .{ .task = task, .input_modalities = .{ .text = true, .image = state.accepts_images }, .input_granularity = .item, .output = .ranked_items, .result_cardinality = .one_per_request };
         }
     };
@@ -1640,6 +1666,17 @@ test "reranking runtime sends image documents to linked rerankers that accept im
     state.reject = true;
     try std.testing.expectError(error.RerankerMediaUnsupported, rerankContentWithOptions(alloc, &client, cfg, .{ .antfly_provider = local }, "invoice total", content));
     state.reject = false;
+
+    // Check the grant on both sides of local capability discovery. The
+    // callback revokes it, even if the model would reject the input anyway.
+    const guarded = Options{ .antfly_provider = local, .admission_guard = .{ .ptr = &state, .check = State.check } };
+    state = .{ .accepts_images = false, .denied = true };
+    try std.testing.expectError(error.Forbidden, rerankContentWithOptions(alloc, &client, cfg, guarded, "invoice total", content));
+    try std.testing.expectEqual(@as(usize, 0), state.discoveries);
+    state.denied = false;
+    try std.testing.expectError(error.Forbidden, rerankContentWithOptions(alloc, &client, cfg, guarded, "invoice total", content));
+    try std.testing.expectEqual(@as(usize, 1), state.discoveries);
+    try std.testing.expectEqual(@as(usize, 0), state.document_calls);
 
     local.rerank_documents_with_context = null;
     try std.testing.expectError(error.RerankerMediaUnsupported, rerankContentWithOptions(alloc, &client, cfg, .{ .antfly_provider = local }, "invoice total", content));

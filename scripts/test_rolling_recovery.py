@@ -21,6 +21,7 @@ from copy import deepcopy
 
 import pytest
 
+from recovery.evidence import voter_key_index
 from recovery.restart_files import RestartFiles
 from recovery.rolling import (
     digest,
@@ -142,6 +143,95 @@ def test_retry_preserves_verified_cut_across_reencoding():
     require_continuation(previous, current, RECOVERY)
 
 
+def test_resume_requires_each_rejoin_check_then_all_final_reads():
+    for count in range(len(ORDER) + 1):
+        previous = checkpoint(count)
+        step = previous["clusters"]["primary"]
+        if count < len(ORDER):
+            required = step["required_rejoin_checks"]
+            assert required == ["cold_reopen", "local_read", "quorum_healthy"]
+        else:
+            required = step["required_local_reads"]
+            assert required == ORDER
+        required.pop()
+        with pytest.raises(ValueError, match="history"):
+            require_continuation(previous, checkpoint(3, final=True), RECOVERY)
+
+
+def test_rotation_checkpoint_worker_exit_after_install(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from recovery import rolling
+
+    output = tmp_path / "progress"
+    progress = checkpoint(1)
+    worker = """
+import json, os, sys
+from pathlib import Path
+from recovery import evidence, rolling
+
+install = evidence._publish_new_checkpoint
+
+def stop_after_install(*args):
+    install(*args)
+    os._exit(71)
+
+evidence._publish_new_checkpoint = stop_after_install
+rolling.publish_checkpoint(Path(sys.argv[1]), json.load(sys.stdin))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", worker, str(output)],
+        cwd=Path(__file__).resolve().parent,
+        input=json.dumps(progress).encode(),
+        timeout=30,
+    )
+    assert result.returncode == 71
+    assert output.stat().st_nlink == 1
+    assert not list(tmp_path.glob(".rotation-*"))
+    original = output.stat()
+    rolling.publish_checkpoint(output, progress, retry=True)
+    assert output.stat().st_ino == original.st_ino
+    assert json.loads(output.read_text()) == progress
+
+
+def test_rotation_checkpoint_rejects_truncated_name(tmp_path):
+    from recovery import rolling
+
+    with pytest.raises(ValueError, match="null byte"):
+        rolling.publish_checkpoint(tmp_path / "progress\0suffix", checkpoint(1))
+    assert not list(tmp_path.iterdir())
+
+
+def test_rotation_checkpoint_requires_exclusive_rename(tmp_path, monkeypatch):
+    import ctypes
+    import errno
+    from recovery import rolling
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: object())
+    with pytest.raises(OSError) as result:
+        rolling.publish_checkpoint(tmp_path / "progress", checkpoint(1))
+    assert result.value.errno == errno.ENOTSUP
+    assert not list(tmp_path.iterdir())
+
+
+def test_rotation_checkpoint_concurrent_publisher_keeps_first_cut(tmp_path):
+    from recovery import rolling
+
+    output = tmp_path / "progress"
+
+    def publish_first():
+        rolling.publish_checkpoint(output, checkpoint(1))
+
+    with pytest.raises(FileExistsError):
+        rolling.publish_checkpoint(
+            output, checkpoint(2), retry=True, check_current=publish_first
+        )
+    assert json.loads(output.read_text()) == checkpoint(1)
+    assert not list(tmp_path.glob(".rotation-*"))
+
+
 @pytest.mark.parametrize(
     "fault", ["changed", "perms", "symlink", "alias", "directory", "swap"]
 )
@@ -182,7 +272,8 @@ def test_retry_rejects_untrusted_or_changed_checkpoint(tmp_path, monkeypatch, fa
 
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
-    "change", ["replace", "redirect", "permissions", "alias", "rewrite"]
+    "change",
+    ["replace", "replace_and_advance", "redirect", "permissions", "alias", "rewrite"],
 )
 def test_rotation_checkpoint_must_survive_directory_sync(
     tmp_path, monkeypatch, retry, change
@@ -203,7 +294,7 @@ def test_rotation_checkpoint_must_survive_directory_sync(
         sync(fd)
         if not rolling.stat.S_ISDIR(rolling.os.fstat(fd).st_mode):
             return
-        if change == "replace":
+        if change in ("replace", "replace_and_advance"):
             peer.replace(output)
         elif change == "redirect":
             root.rename(tmp_path / "previous")
@@ -216,9 +307,17 @@ def test_rotation_checkpoint_must_survive_directory_sync(
         else:
             output.write_bytes(b"other checkpoint")
 
+    def check_current():
+        if change == "replace_and_advance" and not peer.exists():
+            raise ValueError(
+                "QuePaxa application checkpoint changed during fleet reconciliation"
+            )
+
     monkeypatch.setattr(rolling.os, "fsync", change_publication)
-    with pytest.raises(ValueError, match="checkpoint"):
-        rolling.publish_checkpoint(output, current, retry=retry)
+    with pytest.raises(ValueError, match="^checkpoint changed during sync$"):
+        rolling.publish_checkpoint(
+            output, current, retry=retry, check_current=check_current
+        )
     assert output.exists()
     assert not list(tmp_path.rglob(".rotation-*"))
 
@@ -252,7 +351,16 @@ def test_joint_membership_requires_both_majorities_before_advancing():
         started_at="2026-01-01T00:01:00Z",
         available_keys=["new"],
     )
-    row = dict(scope_id="a", restart=restart, recovered_at="2026-01-01T00:02:00Z")
+    row = dict(
+        cluster="primary",
+        voter="a",
+        scope_id="a",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+    )
 
     def check():
         return check_rolling_recovery(
@@ -364,7 +472,12 @@ def handoff():
         processes[voter] = restart["after_process"]
         restart["processes_after_sha256"] = digest(processes)
         observed["primary", voter] = dict(
-            member, restart=restart, recovered_at=at(10 * i + 5)
+            member,
+            restart=restart,
+            recovered_at=at(10 * i + 5),
+            cold_reopen=True,
+            local_read=True,
+            quorum_healthy=True,
         )
     final = dict(
         membership_sha256=stages[-1]["membership_sha256"],
@@ -394,6 +507,80 @@ def handoff():
         )["steps"]["primary"]
 
     return recovery, observed, final, check, reports
+
+
+@pytest.mark.parametrize("cut", ["before_unlink", "lost_reply"])
+def test_retirement_retry_requires_joint_quorum_even_after_unlink(
+    handoff, tmp_path, monkeypatch, cut
+):
+    from recovery import lifecycle
+    from test_managed_lifecycle import mock_history_fleet
+
+    recovery, observed, _, verify, _ = handoff
+    # Keep a separate catalog majority alive while the outgoing data quorum fails.
+    pin = recovery["rolling"]["primary"]
+    for stage in (pin, *pin["membership_transitions"]):
+        stage["groups"]["catalog"] = dict(voters=list("acd"), quorum=2)
+    fleet, _, state, files, removals, left, right = mock_history_fleet(
+        tmp_path, monkeypatch, fault="reappear" if cut == "lost_reply" else None
+    )
+    assert fleet()["cursor"] == 1
+    assert fleet()["phase"] == "verifying"
+    assert fleet()["phase"] == "verified"
+
+    # Exercise the operator hook alongside the real coordinator/member
+    # checks. A durable intent alone never authorizes a later retry.
+    advance_offline = lifecycle.advance_offline
+    stop = cut == "before_unlink"
+
+    def guarded(*args, **kwargs):
+        confirm_intent = kwargs.get("before_reclaim")
+        if confirm_intent is not None:
+
+            def approve():
+                confirm_intent()
+                decision = verify()
+                assert decision["next_check"] == "verify_retirement"
+                if stop:
+                    raise InterruptedError("operator cancelled")
+
+            kwargs["before_reclaim"] = approve
+        return advance_offline(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "advance_offline", guarded)
+    if stop:
+        failure = pytest.raises(InterruptedError, match="operator cancelled")
+    else:
+        failure = pytest.raises(OSError, match="lost unlink reply")
+    with failure:
+        fleet("--reclaim")
+    stop = False
+    paths = [state / "fleet.json", state / "members/0.json"]
+    intents = [path.read_bytes() for path in paths]
+    assert all(json.loads(intent)["phase"] == "reclaiming" for intent in intents)
+    assert files[0].exists() == (cut == "before_unlink")
+    calls = int(cut == "lost_reply")
+    assert left.reclaim_retired_file.call_count == calls
+    with pytest.raises(ValueError, match="before any reclaim intent"):
+        fleet("--cancel")
+
+    # The incoming group still has a majority. The outgoing group lost it.
+    restart = observed["primary", "b"]["restart"]
+    healthy = restart["ready_during"]
+    restart["ready_during"] = ["c", "d"]
+    with pytest.raises(ValueError, match="lost group quorum"):
+        fleet("--reclaim")
+    assert [path.read_bytes() for path in paths] == intents
+    assert left.reclaim_retired_file.call_count == calls
+    right.reclaim_retired_file.assert_not_called()
+
+    restart["ready_during"] = healthy
+    assert fleet("--reclaim")["cursor"] == 1
+    assert removals == files[:1] and files[1].is_file()
+    assert fleet("--reclaim")["phase"] == "confirming"
+    assert fleet()["phase"] == "complete"
+    assert fleet("--verify-phase", "complete")["verified_members"] == 2
+    assert removals == files
 
 
 @pytest.mark.parametrize("role", [{}, dict(transfer_role="primary")])
@@ -766,6 +953,302 @@ def test_handoff_preflight_rejects_bad_observations(handoff, count, voter, fault
         check(count, pending)
 
 
+def _handoff_key_index(pin):
+    return {
+        "new": [
+            dict(
+                cluster="primary",
+                voter=node,
+                restart_index=i,
+                scope_id=node,
+                ref=node,
+                store_id=node,
+                envelope_sha256=digest(node),
+            )
+            for i, node in enumerate(pin["order"])
+        ]
+    }
+
+
+@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
+def test_live_restart_gate_reconstructs_joint_and_stable_stages(handoff, count, voter):
+    from types import SimpleNamespace
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    transition = observed["primary", voter]["restart"]["transition"]
+    key_index = _handoff_key_index(pin)
+    step = check(count, {"primary": transition}, key_index=key_index)
+    sample = dict(
+        processes=transition["processes"],
+        membership_sha256=transition["membership_sha256"],
+        ready=transition["ready"],
+        keyrings=pin["keyrings"],
+    )
+    gate = dict(
+        voter=voter,
+        cluster="primary",
+        key_index=key_index,
+        restart_files=SimpleNamespace(check=lambda *_: []),
+        observe=lambda: sample,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    joint = deepcopy(step.get("joint_groups", {}))
+    if joint:
+        joint["data"]["outgoing"]["quorum"] = 2.0
+        with pytest.raises(ValueError, match="placement stage"):
+            require_restart_ready(step | dict(joint_groups=joint), pin, **gate)
+    for change in (
+        dict(transition_sha256={}),
+        dict(required_rejoin_checks=["cold_reopen", "quorum_healthy"]),
+        dict(group_quorums=dict(step["group_quorums"], data=2.0)),
+        dict(joint_groups={} if count == 1 else {"data": pin["groups"]["data"]}),
+        dict(nonvoting=[voter]),
+        dict(required_keys=["old"]),
+        dict(expected_processes=pin["initial_processes"]),
+    ):
+        with pytest.raises(ValueError):
+            require_restart_ready(step | change, pin, **gate)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["start", "scan", "observe", "recheck", "confirm_observation", "confirmation"],
+)
+def test_restart_cancellation_rechecks_the_live_quorum_on_retry(
+    handoff, boundary, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from recovery import rolling
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    proof = observed["primary", "b"]["restart"]["transition"]
+    index = _handoff_key_index(pin)
+    step = check(1, {"primary": proof}, key_index=index)
+    original = deepcopy(step)
+    ready = pin["order"].copy()
+    events = ["start"]
+
+    def check_current():
+        if events[-1] == boundary:
+            raise InterruptedError("restart cancelled")
+
+    def scan(*args):
+        events.append("scan")
+        return []
+
+    def observe():
+        events.append(
+            "confirm_observation"
+            if boundary == "confirm_observation" and "observe" in events
+            else "observe"
+        )
+        if boundary == "confirm_observation" and events[-1] == boundary:
+            # A cancelled wait can also return an incomplete quorum.
+            return None
+        return dict(
+            membership_sha256=proof["membership_sha256"],
+            processes=proof["processes"],
+            ready=ready.copy(),
+            keyrings=pin["keyrings"],
+        )
+
+    def recheck(files):
+        events.append(
+            "confirmation" if events.count("observe") == 2 and boundary else "recheck"
+        )
+        return True
+
+    monkeypatch.setattr(rolling, "current_generations", recheck)
+
+    def attempt():
+        return require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="b",
+            key_index=index,
+            restart_files=SimpleNamespace(check=scan),
+            observe=observe,
+            check_current=check_current,
+        )
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        attempt()
+    assert events[-1] == boundary
+    assert step == original
+
+    # The earlier quorum observation cannot be reused after cancellation.
+    boundary = None
+    ready.remove("d")
+    with pytest.raises(ValueError, match="live roster"):
+        attempt()
+    assert events[-2:] == ["scan", "observe"]
+    ready.append("d")
+    assert attempt()["ready"] == ready
+    assert events[-7:] == [
+        "scan",
+        "observe",
+        "recheck",
+        "recheck",
+        "observe",
+        "recheck",
+        "recheck",
+    ]
+    assert step == original
+
+
+@pytest.mark.parametrize("boundary", ["files", "approval"])
+@pytest.mark.parametrize("changed", ["ready", "processes", "membership", "keyrings"])
+def test_live_restart_refreshes_detached_quorum_after_blocking_checks(
+    handoff, monkeypatch, boundary, changed
+):
+    from types import SimpleNamespace
+    from recovery import rolling
+
+    recovery, observed, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    proof = observed["primary", "b"]["restart"]["transition"]
+    index = _handoff_key_index(pin)
+    step = check(1, {"primary": proof}, key_index=index)
+    original = deepcopy(step)
+    live = deepcopy(
+        dict(
+            membership_sha256=proof["membership_sha256"],
+            processes=proof["processes"],
+            ready=pin["order"],
+            keyrings=pin["keyrings"],
+        )
+    )
+    baseline = deepcopy(live)
+    samples = []
+
+    def observe():
+        samples.append(deepcopy(live))
+        return samples[-1]
+
+    def change(where):
+        if where != boundary or len(samples) != 1 or live != baseline:
+            return
+        if changed == "ready":
+            live["ready"].remove("d")
+        elif changed == "processes":
+            live["processes"]["a"] = "unexpected-restart"
+        elif changed == "membership":
+            live["membership_sha256"] = digest("changed")
+        else:
+            live["keyrings"]["c"] = []
+
+    def recheck(_):
+        change("files")
+        return True
+
+    monkeypatch.setattr(rolling, "current_generations", recheck)
+
+    def attempt():
+        return require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="b",
+            key_index=index,
+            restart_files=SimpleNamespace(check=lambda *_: []),
+            observe=observe,
+            check_current=(lambda: change("approval"))
+            if boundary == "approval"
+            else None,
+        )
+
+    with pytest.raises(ValueError, match="live roster|keyrings"):
+        attempt()
+    assert samples == [baseline, live]
+    assert step == original
+    # The same approved step can retry only against fresh observations.
+    live = deepcopy(baseline)
+    assert attempt() == baseline
+    assert len(samples) == 4
+    assert step == original
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "lost_joint",
+        "lost_exit",
+        "extra_transition",
+        "malformed_handoff",
+        "reused_handoff",
+        "bad_receipt",
+        "reused_receipt",
+        "receipt_as_handoff",
+        "unresolved",
+        "pending_reads",
+        "missing_final",
+        "premature_final",
+    ],
+)
+def test_stop_after_handoff_requires_complete_restart_history(handoff, fault):
+    from unittest.mock import Mock
+
+    recovery, _, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    key_index = _handoff_key_index(pin)
+    # Both transitions are behind the next stop. Neither can disappear from
+    # the prefix merely because the current group has returned to stable.
+    step = check(3, key_index=key_index)
+    sample = dict(
+        processes=step["expected_processes"],
+        membership_sha256=step["membership_sha256"],
+        ready=pin["order"],
+        keyrings=pin["keyrings"],
+    )
+    files = Mock()
+    files.check.return_value = []
+    observe = Mock(return_value=sample)
+    gate = dict(
+        voter="d",
+        cluster="primary",
+        key_index=key_index,
+        restart_files=files,
+        observe=observe,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    files.reset_mock()
+    observe.reset_mock()
+    transitions = step["transition_sha256"]
+    receipts = step["receipt_sha256"]
+    if fault == "lost_joint":
+        del transitions["b"]
+    elif fault == "lost_exit":
+        del transitions["c"]
+    elif fault == "extra_transition":
+        transitions["d"] = digest("future")
+    elif fault == "malformed_handoff":
+        transitions["b"] = "unverified"
+    elif fault == "reused_handoff":
+        transitions["c"] = transitions["b"]
+    elif fault == "bad_receipt":
+        receipts[0] = None
+    elif fault == "reused_receipt":
+        receipts[2] = receipts[1]
+    elif fault == "receipt_as_handoff":
+        transitions["b"] = receipts[1]
+    elif fault == "unresolved":
+        step["from_membership_sha256"] = pin["membership_sha256"]
+    elif fault == "pending_reads":
+        step["required_live_inputs"] = pin["order"]
+    elif fault == "missing_final":
+        del step["final_sha256"]
+    elif fault == "premature_final":
+        step["final_sha256"] = digest("premature")
+    with pytest.raises(ValueError, match="history|digest"):
+        require_restart_ready(step, pin, **gate)
+    files.check.assert_not_called()
+    observe.assert_not_called()
+
+
 def test_resume_across_both_membership_changes(handoff):
     recovery, observed, _, check, _ = handoff
 
@@ -975,7 +1458,14 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
         available_keys=["new"],
     )
     row = dict(
-        scope_id="primarya", restart=restart, recovered_at="2026-01-01T00:02:00Z"
+        cluster="primary",
+        voter="a",
+        scope_id="primarya",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
     )
 
     identity = ("primary" if pending == "same_cluster" else "secondary", "c")
@@ -1124,6 +1614,315 @@ def test_staging_change_preserves_previous_checkpoint(
         assert len(list(original.glob(".*-*"))) == 1
 
 
+def test_mounted_restore_spool_cannot_supply_live_voter_coverage(tmp_path):
+    primary = tmp_path / "table-db" / "directory.key"
+    scope = digest("restore")
+    spool = (
+        tmp_path / f"table-db.restore-source-{scope}.materializing" / "source.spool.key"
+    )
+    for path in (primary, spool):
+        path.parent.mkdir()
+        path.write_bytes(path.name.encode())
+    envelope = hashlib.sha256(primary.read_bytes()).hexdigest()
+    item = dict(
+        ref="table",
+        format="directory_key",
+        owner="a",
+        path=str(primary.relative_to(tmp_path)),
+        sha256=envelope,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+    mount = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
+    files = RestartFiles(tmp_path, [mount])
+    use = dict(
+        cluster="primary",
+        voter="a",
+        scope_id="local",
+        ref="table",
+        envelope_sha256=envelope,
+    )
+    key_index = {
+        "spool": [
+            dict(
+                use,
+                restore_scope=scope,
+                spool_sha256=hashlib.sha256(spool.read_bytes()).hexdigest(),
+            )
+        ]
+    }
+    with pytest.raises(ValueError, match="incomplete live restart inventory"):
+        files.check("primary", ["a"], key_index)
+    key_index["primary"] = [use]
+    assert files.check("primary", ["a"], key_index)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "omitted_retained",
+        "omitted_snapshot",
+        "omitted_spool",
+        "extra_available",
+        "incomplete_available",
+        "scope",
+        "orphan_spool",
+        "orphan_snapshot",
+        "misordered_peer",
+        "missing_live",
+        "duplicate_live",
+        "reused_scope_ref",
+        "reused_store",
+        "wrong_retained_role",
+        "missing_peer_ring",
+        "missing_peer_key",
+    ],
+)
+def test_live_gate_rebuilds_dependencies_before_observing_any_voter(fault):
+    from unittest.mock import Mock
+
+    plan = deepcopy(RECOVERY)
+    pin = plan["rolling"]["primary"]
+    pin["keyrings"]["b"].extend(["retained", "snapshot", "spool", "extra"])
+    planned = voter_rows(plan["roster"], observed=False, rolling=True)
+
+    def envelope(name, key):
+        return dict(object_id=name, expected_sha256=digest(name), wrapping_key_id=key)
+
+    audited = {v: {v: envelope(v, "successor")} for v in ORDER}
+    audited["b"]["b"]["restore_spools"] = {
+        digest("source"): dict(wrapping_key_id="spool", sha256=digest("spool"))
+    }
+    key_index = voter_key_index(
+        plan["rolling"],
+        planned,
+        audited,
+        history={("primary", "b"): {("backup", "old"): envelope("old", "retained")}},
+        raft_packages={
+            ("b", "b"): [
+                (
+                    "snapshot",
+                    dict(
+                        backend="raft",
+                        transfer_role=role,
+                        group=17,
+                        snapshot_ref="cut",
+                        snapshot_index=27,
+                        snapshot_term=2,
+                        transfer_scope="21" * 16,
+                        package_sha256=digest("package"),
+                    ),
+                )
+                for role in ("envelope", "payload", "primary")
+            ]
+        },
+    )
+    # Only the current cluster participates in this stop decision.
+    key_index["remote"] = [dict(cluster="other", voter="b")]
+    step = rotation_step(
+        "primary",
+        pin,
+        planned,
+        [digest("a")],
+        None,
+        processes={"a": "new-a", "b": "old-b", "c": "old-c"},
+        required_keys={
+            ("primary", "b"): {"successor", "retained", "snapshot", "spool"}
+        },
+        key_index_sha256=digest(key_index),
+    )
+    sample = dict(
+        membership_sha256=pin["membership_sha256"],
+        processes=step["expected_processes"],
+        ready=ORDER,
+        keyrings=pin["keyrings"],
+    )
+    files = Mock()
+    files.check.return_value = []
+    observe = Mock(return_value=sample)
+    gate = dict(
+        cluster="primary",
+        voter="b",
+        key_index=key_index,
+        restart_files=files,
+        observe=observe,
+    )
+    assert require_restart_ready(step, pin, **gate) == sample
+    files.reset_mock()
+    observe.reset_mock()
+    if fault.startswith("omitted_"):
+        step["required_keys"].remove(fault.removeprefix("omitted_"))
+    elif fault == "incomplete_available":
+        step["expected_available_keys"].remove("extra")
+    elif fault == "extra_available":
+        step["required_keys"].append("extra")
+        step["required_keys"].sort()
+    elif fault == "scope":
+        step["scope_id"] = "a"
+    elif fault.startswith("orphan_"):
+        key_index[fault.removeprefix("orphan_")][0]["store_id"] = "unrelated"
+    elif fault == "misordered_peer":
+        key_index["successor"][-1]["restart_index"] = 0
+    elif fault == "missing_live":
+        key_index["successor"].pop(1)
+    elif fault == "duplicate_live":
+        key_index["successor"].append(key_index["successor"][0])
+    elif fault == "reused_scope_ref":
+        key_index["successor"][2].update(scope_id="a", ref="a")
+    elif fault == "reused_store":
+        key_index["successor"][2]["store_id"] = "a"
+    elif fault == "wrong_retained_role":
+        key_index["retained"][0]["retained"] = 1
+    elif fault == "missing_peer_ring":
+        del pin["keyrings"]["c"]
+    elif fault == "missing_peer_key":
+        pin["keyrings"]["c"] = ["another"]
+    # Recompute the commitment so this exercises reconciliation independently
+    # of the existing digest check.
+    step["restart_inputs_sha256"] = restart_inputs_digest(
+        "primary", pin, digest(key_index)
+    )
+    with pytest.raises(ValueError):
+        require_restart_ready(step, pin, **gate)
+    files.check.assert_not_called()
+    observe.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "cross_cut",
+        "package",
+        "role",
+        "mixed_spool",
+        "conflicting_generation",
+        "foreign_backend",
+        "lost_optional_role",
+        "empty_package",
+        "zero_package",
+    ],
+)
+def test_live_gate_reconciles_shared_transfer_roles_before_stop(backend, fault):
+    from unittest.mock import Mock
+
+    pin = RECOVERY["rolling"]["primary"]
+    # Every required role shares one wrapping key. Checking the key set
+    # alone cannot distinguish a complete recovery plan from a partial cut.
+    uses = [
+        dict(
+            cluster="primary",
+            voter=node,
+            restart_index=i,
+            scope_id=node,
+            ref=node,
+            store_id=node,
+            envelope_sha256=digest(node),
+        )
+        for i, node in enumerate(ORDER)
+    ]
+    package = dict(
+        uses[-1],
+        backend=backend,
+        group=17,
+        snapshot_index=27,
+        transfer_scope="21" * 16,
+        package_sha256=digest("package"),
+    )
+    roles = ["payload", "primary", "frozen", "witness"]
+    if backend == "raft":
+        package.update(snapshot_ref="cut", snapshot_term=2)
+        roles.append("envelope")
+        # Another valid snapshot on this WAL is a distinct role set.
+        uses.extend(
+            dict(
+                package,
+                snapshot_ref="prior",
+                snapshot_index=23,
+                package_sha256=digest("prior"),
+                transfer_role=role,
+            )
+            for role in roles
+        )
+    else:
+        package.update(generation_id="81" * 16, selector_sha256=digest("selector"))
+    uses.extend(dict(package, transfer_role=role) for role in roles)
+    index = {"successor": uses}
+    files = Mock()
+    files.check.return_value = []
+
+    def check(step=None):
+        if step is None:
+            step = checkpoint(0, key_index=index)["clusters"]["primary"]
+        sample = dict(
+            membership_sha256=pin["membership_sha256"],
+            processes=step["expected_processes"],
+            ready=ORDER,
+            keyrings=pin["keyrings"],
+        )
+        return require_restart_ready(
+            step,
+            pin,
+            voter="a",
+            cluster="primary",
+            key_index=index,
+            restart_files=files,
+            observe=lambda: sample,
+        )
+
+    check()
+    files.reset_mock()
+    if fault == "lost_optional_role":
+        # An optional store can only be distinguished from an absent one
+        # by the trusted plan's commitment to the entire original index.
+        approved = checkpoint(0, key_index=index)["clusters"]["primary"]
+        uses.remove(
+            next(row for row in reversed(uses) if row.get("transfer_role") == "frozen")
+        )
+        with pytest.raises(ValueError, match="restart decision"):
+            check(approved)
+        files.check.assert_not_called()
+        return
+    row = uses[-1]
+    if fault in ("empty_package", "zero_package"):
+        for use in uses:
+            if use.get("snapshot_index") == package["snapshot_index"]:
+                use["package_sha256"] = (
+                    hashlib.sha256(b"").hexdigest()
+                    if fault == "empty_package"
+                    else "0" * 64
+                )
+    elif fault == "missing":
+        uses.pop()
+    elif fault == "duplicate":
+        uses.append(dict(row))
+    elif fault == "cross_cut":
+        row["snapshot_index"] += 1
+    elif fault == "package":
+        row["package_sha256"] = digest("different")
+    elif fault == "role":
+        row["transfer_role"] = "unknown"
+    elif fault == "mixed_spool":
+        row.update(restore_scope=digest("restore"), spool_sha256=digest("spool"))
+    elif fault == "conflicting_generation":
+        if backend == "raft":
+            row["snapshot_term"] += 1
+        else:
+            row["selector_sha256"] = digest("other")
+    elif fault == "foreign_backend":
+        row["backend"] = "raft" if backend == "quepaxa" else "quepaxa"
+    with pytest.raises(ValueError, match="snapshot"):
+        check()
+    files.check.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1140,13 +1939,23 @@ def test_staging_change_preserves_previous_checkpoint(
         "changed_inventory",
         "changed_peer_key",
         "changed_peer_plan",
+        "partial_ready_decision",
+        "skipped_restart",
+        "stale_process",
+        "wrong_quorum",
+        "decision_changed_while_sampling",
+        "plan_changed_while_sampling",
+        "index_changed_while_sampling",
         "missing_commitment",
         "changed_during_observation",
         "changed_during_hash",
+        "ready_changed_during_recheck",
+        "plan_changed_during_recheck",
+        "peer_replaced_during_approval",
         "incomplete_sample",
     ],
 )
-def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
+def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path, monkeypatch):
     copies, uses = [], []
     for voter in ORDER:
         path = tmp_path / voter / "directory.key"
@@ -1167,6 +1976,8 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
                 cluster="primary",
                 voter=voter,
                 scope_id="local",
+                restart_index=ORDER.index(voter),
+                store_id=voter,
                 ref=voter,
                 envelope_sha256=sha,
             )
@@ -1181,6 +1992,7 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     )
     key_index = {"successor": uses}
     step = checkpoint(1, key_index=key_index)["clusters"]["primary"]
+    step["scope_id"] = "local"
     pin = deepcopy(RECOVERY["rolling"]["primary"])
     live = dict(
         membership_sha256=pin["membership_sha256"],
@@ -1195,7 +2007,11 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
         restart_files=RestartFiles(tmp_path, [scope]),
         observe=lambda: deepcopy(live),
     )
-    assert require_restart_ready(step, pin, **gate) == live
+    receipt = require_restart_ready(step, pin, **(gate | {"observe": lambda: live}))
+    assert receipt == live
+    live["keyrings"]["c"].append("later")
+    assert "later" not in receipt["keyrings"]["c"]
+    live["keyrings"]["c"].pop()
     if fault == "peer":
         live["processes"]["a"] = "unexpected"
     elif fault == "ready":
@@ -1221,6 +2037,28 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
     elif fault == "changed_peer_key":
         # Keep every physical file and voter present, but change its key assignment.
         key_index["other"] = [uses.pop()]
+    elif fault == "partial_ready_decision":
+        step["required_ready"] = live["ready"] = ["a", "b"]
+    elif fault == "skipped_restart":
+        step["completed"] = []
+        step["receipt_sha256"] = []
+    elif fault == "stale_process":
+        step["expected_processes"]["b"] = live["processes"]["b"] = "replacement"
+    elif fault == "wrong_quorum":
+        step["group_quorums"]["data"] = 1
+    elif fault.endswith("_while_sampling"):
+
+        def change_inputs():
+            if fault == "decision_changed_while_sampling":
+                step["next_check"] = "membership_transition"
+            elif fault == "plan_changed_while_sampling":
+                pin["keyrings"]["c"].append("changed")
+                live["keyrings"]["c"].append("changed")
+            else:
+                key_index["unavailable"] = [uses.pop()]
+            return live
+
+        gate["observe"] = change_inputs
     elif fault == "changed_peer_plan":
         # Observations agree with a different plan, not the one that issued this step.
         pin["keyrings"]["a"].append("other")
@@ -1246,6 +2084,34 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
             return pins
 
         gate["restart_files"].check = changed
+    elif fault == "peer_replaced_during_approval":
+        observed = False
+
+        def observe():
+            nonlocal observed
+            observed = True
+            return live
+
+        def refresh_approval():
+            if observed:
+                path = tmp_path / "c" / "directory.key"
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+
+        gate.update(observe=observe, check_current=refresh_approval)
+    elif fault.endswith("_during_recheck"):
+        from recovery import rolling
+
+        def refresh(files):
+            if fault == "ready_changed_during_recheck":
+                live["ready"].remove("c")
+            else:
+                pin["keyrings"]["c"].append("changed")
+            return True
+
+        gate["observe"] = lambda: live
+        monkeypatch.setattr(rolling, "current_generations", refresh)
     elif fault == "incomplete_sample":
         del live["keyrings"]
     with pytest.raises(ValueError):
@@ -1391,6 +2257,8 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
         assert check_restart_cut(positions, rows, positions, stage, "104") == (
             {"17": 8} if backend == "raft" else {}
         )
+        with pytest.raises(ValueError, match="placement majority"):
+            check_restart_cut(positions, rows, positions, stage, "104", ready={"101"})
         for node in (True, "104", 103):
             with pytest.raises(ValueError, match="stopped placement voter"):
                 stable_catalog_sample(
@@ -1776,6 +2644,141 @@ def test_raft_placement_uses_each_voters_applied_configuration():
         membership_index=23,
         applied_index=23,
     )
+
+
+def test_raft_restart_requires_the_same_ready_and_applied_quorum():
+    from recovery.replica_roster import (
+        check_placement_sample,
+        check_restart_cut,
+        voter_set_fingerprint,
+    )
+
+    nodes = list("12345")
+    stage = dict(
+        groups={"17": dict(voters=nodes, quorum=3)},
+        placement=dict(backend="raft", generations={"17": dict.fromkeys(nodes, 1)}),
+    )
+
+    def sample(*positions):
+        return {
+            "17": {
+                node: dict(
+                    group_id=17,
+                    local_voter=True,
+                    voter_set_known=True,
+                    joint_consensus=False,
+                    transition_pending=False,
+                    voter_count=5,
+                    relocation_generation=1,
+                    voter_set_fingerprint=list(voter_set_fingerprint([1, 2, 3, 4, 5])),
+                    raft_membership_index=10,
+                    raft_applied_index=applied,
+                )
+                for node, applied in zip(nodes, positions, strict=True)
+                if applied
+            }
+        }
+
+    before = check_placement_sample(sample(20, 19, 19, 19, 19), stage)
+    during = sample(None, 20, 20, 19, 21)
+    ready = {"2", "3", "4"}
+    after = check_placement_sample(sample(21, 20, 20, 20, 21), stage)
+    # Voters 2, 3 and 5 reached 20 but voter 5 was intermittently offline.
+    with pytest.raises(ValueError, match="pre-restart placement cut"):
+        check_restart_cut(before, during, after, stage, "1", ready=ready)
+    during["17"]["4"]["raft_applied_index"] = 20
+    # Voter 5's high-water mark still binds the returning voter.
+    late = check_placement_sample(sample(20, 20, 20, 20, 21), stage)
+    with pytest.raises(ValueError, match="outage placement cut"):
+        check_restart_cut(before, during, late, stage, "1", ready=ready)
+    assert check_restart_cut(before, during, after, stage, "1", ready=ready) == {
+        "17": 21
+    }
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("fault", ["partial_read", "returning", "earlier"])
+def test_placement_gate_reconciles_interrupted_rejoin_before_next_stop(backend, fault):
+    from unittest.mock import Mock
+    from recovery.replica_roster import PLACEMENT_FORMAT, placement_digest
+
+    order = ["1", "2", "3"]
+    groups = {"17": dict(voters=order, quorum=2)}
+    placement = dict(backend=backend, generations={"17": dict.fromkeys(order, 1)})
+    pin = dict(
+        order=order,
+        groups=groups,
+        placement=placement,
+        membership_format=PLACEMENT_FORMAT,
+        membership_sha256=placement_digest("primary", groups, placement),
+        keyrings={node: ["new"] for node in order},
+        initial_processes={node: "old-" + node for node in order},
+    )
+    index = _handoff_key_index(pin)
+    processes = {"1": "new-1", "2": "new-2", "3": "old-3"}
+    prior = dict(
+        cluster="primary",
+        voter="2",
+        rollout="upgrade",
+        cold_reopen=True,
+        local_read=fault != "partial_read",
+        quorum_healthy=True,
+        restart=dict(
+            membership_sha256=pin["membership_sha256"],
+            ready_before=order,
+            ready_during=["1", "3"],
+            ready_after=order,
+            after_process="new-2",
+            processes_after_sha256=digest(processes),
+        ),
+    )
+    # Reconstructing a stop from a freshly ready roster must not move a
+    # completed voter's cold-read confirmation onto a different process.
+    if fault != "partial_read":
+        processes["2" if fault == "returning" else "1"] = "replacement"
+    step = rotation_step(
+        "primary",
+        pin,
+        {("primary", node): dict(rollout="upgrade", scope_id=node) for node in order},
+        [digest("earlier"), digest(prior)],
+        None,
+        processes=processes,
+        required_keys={("primary", "3"): {"new"}},
+        key_index_sha256=digest(index),
+    )
+    files, observe = Mock(), Mock()
+    with pytest.raises(ValueError, match="confirmation|confirmed processes"):
+        require_restart_ready(
+            step,
+            pin,
+            cluster="primary",
+            voter="3",
+            key_index=index,
+            observe=observe,
+            restart_files=files,
+            prior_evidence=prior,
+        )
+    files.check.assert_not_called()
+    observe.assert_not_called()
+
+
+@pytest.mark.parametrize("lagging", [1, 4])
+def test_joint_restart_needs_a_caught_up_quorum_on_each_side(lagging):
+    from recovery.replica_roster import raft_restart_placements
+
+    stage, before = _raft_placement_capture()
+    before[1]["applied_index"] = 21
+    during = [dict(r, applied_index=26) for r in before if r["node_id"] != 2]
+    after = [dict(r, applied_index=26) for r in before]
+    captures = dict(before=before, during=during, after=after)
+    raft_restart_placements(captures, stage, offline=2)
+    # One side has two caught-up voters. The other side needs the lagging
+    # survivor to have reached the stopped voter's index of 21.
+    for row in during:
+        if row["group_id"] == 17 and row["node_id"] == lagging:
+            row["applied_index"] = 20
+    with pytest.raises(ValueError, match="pre-restart placement cut"):
+        raft_restart_placements(captures, stage, offline=2)
 
 
 def test_raft_handoff_preserves_progress_for_unchanged_groups():
@@ -2222,6 +3225,11 @@ def catalog_sample():
         "opaque",
         "zero_incarnation",
         "invalid_generation",
+        "cold_reopen",
+        "local_read",
+        "quorum_healthy",
+        "other_voter",
+        "other_cluster",
     ],
 )
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
@@ -2307,18 +3315,23 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
     elif fault == "opaque":
         del pin["membership_format"]
 
+    row = dict(
+        cluster=cluster,
+        voter="1",
+        scope_id="1",
+        restart=restart,
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+    )
+
     def check():
         return check_rolling_recovery(
             {cluster: pin},
             {},
             planned,
-            {}
-            if pending
-            else {
-                (cluster, "1"): dict(
-                    scope_id="1", restart=restart, recovered_at="2026-01-01T00:02:00Z"
-                )
-            },
+            {} if pending else {(cluster, "1"): row},
             {v: ({}, dict(completed_at="2026-01-01T00:00:00Z")) for v in labels},
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
@@ -2332,7 +3345,26 @@ def test_catalog_restart_evidence_gates_rolling_progress(fault, backend):
             progress=True,
         )
 
-    if fault == "invalid_generation" and backend == "raft":
+    if fault in (
+        "cold_reopen",
+        "local_read",
+        "quorum_healthy",
+        "other_voter",
+        "other_cluster",
+    ):
+        # An interrupted rejoin can already have all catalog observations.
+        # None of them supplies confirmation that this voter read locally.
+        field = fault.removeprefix("other_")
+        previous = row.pop(field)
+        with pytest.raises(ValueError, match="confirmation"):
+            check()
+        for value in (False, 1, "other"):
+            row[field] = value
+            with pytest.raises(ValueError, match="confirmation"):
+                check()
+        row[field] = previous
+        assert check()["steps"][cluster]["voter"] == "2"
+    elif fault == "invalid_generation" and backend == "raft":
         assert check()["steps"][cluster]["voter"] == "1"
     elif fault:
         with pytest.raises(ValueError, match="catalog|missing restart evidence"):
@@ -2716,3 +3748,105 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         ValueError, match="QuePaxa|restart file|restart inputs|restart selector"
     ):
         check()
+
+
+def test_mounted_quepaxa_history_keeps_only_reachable_prefixes():
+    import struct
+    from blake3 import blake3
+    from recovery.quepaxa import DataProgress, Shard
+
+    def sample(*positions):
+        rows = {}
+        for node, index in enumerate(positions):
+            raw = b"QPC4" + struct.pack("<QQQ", 17, 10, index) + bytes([index]) * 32
+            rows[str(node)] = {"17": (raw + blake3(raw).digest()).hex()}
+        return rows
+
+    shards = {"17": Shard(17, 10)}
+    members = {"17": ["0", "1", "2"]}
+    progress = DataProgress(shards)
+    progress.sample(sample(5, 6, 7), members)
+    mounted = sample(5, 8, 9)
+    positions = progress.sample(mounted, members)
+    pending = progress.prefixes.between(shards, positions)
+    assert pending == {"17": [[6, "06" * 32], [7, "07" * 32]]}
+    resumed = DataProgress(shards)
+    resumed.resume_mounted(mounted, members, pending)
+    positions = resumed.sample(sample(6, 8, 10), members)
+    assert resumed.prefixes.between(shards, positions) == {
+        "17": [[7, "07" * 32], [9, "09" * 32]]
+    }
+    positions = resumed.sample(sample(10, 10, 10), members)
+    assert resumed.prefixes.between(shards, positions) == {}
+
+    for invalid in (
+        None,
+        {"99": []},
+        {"17": {}},
+        {"17": []},
+        {"17": pending["17"][::-1]},
+        {"17": pending["17"] * 2},
+        {"17": [[True, "01" * 32]]},
+        {"17": [[6, "ff"]]},
+        {"17": [[4, "04" * 32]]},
+        {"17": [[8, "08" * 32]]},
+        {"17": [[10, "0a" * 32]]},
+    ):
+        with pytest.raises(ValueError, match="prefix"):
+            DataProgress(shards).resume_mounted(mounted, members, invalid)
+    # Replaying receipts already supplies these prefixes independently.
+    with pytest.raises(ValueError, match="prefix"):
+        progress.resume_mounted(mounted, members, {})
+
+
+def test_restart_capture_waits_for_fixed_outage_cut_without_accepting_bad_evidence():
+    import struct
+    from blake3 import blake3
+    from recovery.quepaxa import DataProgress, RestartCheckpointCapture, Shard
+
+    def sample(**positions):
+        rows = {}
+        for node, index in positions.items():
+            raw = b"QPC2" + struct.pack("<QQQ", 17, 10, index) + bytes([index]) * 32
+            rows[node] = {"17": (raw + blake3(raw).digest()).hex()}
+        return rows
+
+    members = {"17": {"1": 1, "2": 1, "3": 1}}
+    before = sample(**{"1": 8, "2": 8, "3": 6})
+    progress = DataProgress({"17": Shard(17, 10)})
+    # A pre-stop observation that has since advanced still binds the prefix
+    # when a slower survivor passes through the same position during outage.
+    progress.sample(sample(**{"1": 7, "2": 6, "3": 5}), members)
+    progress.sample(before, members)
+    with pytest.raises(ValueError, match="restart voter"):
+        RestartCheckpointCapture(progress, "4")
+    capture = RestartCheckpointCapture(progress, "1")
+    with pytest.raises(ValueError, match="missing outage"):
+        capture.after(before)
+    conflicting = sample(**{"2": 8, "3": 7})
+    raw = bytes.fromhex(conflicting["3"]["17"])[:28] + bytes([99]) * 32
+    conflicting["3"]["17"] = (raw + blake3(raw).digest()).hex()
+    with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+        capture.during(conflicting)
+    assert capture.during(sample(**{"2": 8, "3": 7})) is None
+    during = sample(**{"2": 9, "3": 10})
+    assert capture.during(during) == during
+    with pytest.raises(ValueError, match="already captured"):
+        capture.during(during)
+    pending = sample(**{"1": 9, "2": 11, "3": 12})
+    assert capture.after(pending) is None
+    with pytest.raises(ValueError, match="missed the outage cut"):
+        DataProgress({"17": Shard(17, 10)}).restart(
+            dict(before=before, during=during, after=pending), "1", members
+        )
+    with pytest.raises(ValueError, match="progress"):
+        capture.after(sample(**{"1": 8, "2": 11, "3": 12}))
+    invalid = deepcopy(pending)
+    invalid["1"]["17"] = "00" * 92
+    with pytest.raises(ValueError, match="settled"):
+        capture.after(invalid)
+    ready = sample(**{"1": 10, "2": 14, "3": 15})
+    assert capture.after(ready) == ready
+    DataProgress({"17": Shard(17, 10)}).restart(
+        dict(before=before, during=during, after=ready), "1", members
+    )

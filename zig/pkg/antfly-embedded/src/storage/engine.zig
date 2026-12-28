@@ -351,7 +351,7 @@ pub const VTable = struct {
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     mergeCleanupKeysPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     repairVerifiedPrimarySnapshot: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64) Outcome(void),
-    repairVerifiedPrimarySnapshotWithKeys: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys) Outcome(void),
+    repairVerifiedPrimarySnapshotWithKeys: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool) Outcome(void),
     restoreSnapshotToStagedGeneration: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) Outcome(void),
     restoreIdentityPreservingSnapshotToStagedGeneration: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions, expected_namespace: @import("db/doc_identity.zig").Namespace) Outcome(void),
     openVerifiedRestoreSourceWithCancellation: *const fn (staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions, expected_namespace: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) Outcome(DB),
@@ -439,7 +439,7 @@ pub const VTable = struct {
     beginRawGraphReadLease: *const fn (self: *DB) Outcome(@import("raw_graph_read_lease.zig").Handle),
     beginQueryReadLease: *const fn (self: *DB) Outcome(DB.QueryReadLease.Protocol.Handle),
     searchRequestAtCurrentIdentityGeneration: *const fn (self: *DB, req: types.SearchRequest) Outcome(types.SearchRequest),
-    graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
+    graphHasIncomingEdgesForInternalReadBoundedAt: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize, audience: ?types.RecordedContextAudience) Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult),
     catchUpPendingDerivedReplayWithProgress: *const fn (*DB, *anyopaque, db.ReplayProgressHook, @import("named_callback.zig").Dispatch) Outcome(void),
     captureRelationalStatementSnapshot: *const fn (self: *DB) Outcome(session_contract.Statement),
     beginRelationalRows: *const fn (self: *DB, alloc: std.mem.Allocator, request: @import("read_reader_values.zig").Request) Outcome(session_contract.Handle),
@@ -534,6 +534,7 @@ pub const VTable = struct {
     repairRecoverableStartupIndexFailures: *const fn (self: *DB, alloc: std.mem.Allocator, limit: usize, options: types.ArtifactRepairRunOptions) Outcome(DB.StartupIndexRepairResult),
     updateRange: *const fn (self: *DB, byte_range: types.ByteRange) Outcome(void),
     setSplitDeltaFinalSeq: *const fn (self: *DB, seq: u64) Outcome(void),
+    splitEmbeddingPage: *const fn (self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) Outcome([]const types.SplitReplicationContext.embeddings.Row),
     mergeArtifactsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     importContextMergeState: *const fn (self: *DB, donor: *DB, byte_range: types.ByteRange) Outcome(void),
     alignOrderedArtifactCatalog: *const fn (self: *DB, command: @import("db/artifact_inventory.zig").Command, configs: []const types.IndexConfig, context: @import("db/artifact_reconcile_intent.zig").Context) Outcome(void),
@@ -707,7 +708,9 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 97 carries placement and limits for private portable export scratch.
 /// Version 98 publishes a slice of enrichment definitions in one catalog operation.
 /// Version 99 keeps model replay selection and ordered admission in the storage owner.
-pub const descriptor_version: u32 = 99;
+/// Version 100 passes the recipient LEANN mode to native snapshot repair.
+/// Version 101 adds bounded split vector capture on the leased donor.
+pub const descriptor_version: u32 = 101;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

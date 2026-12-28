@@ -23,7 +23,12 @@ import struct
 from collections import defaultdict
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, file_generation, table_primary
+from .evidence import (
+    canonical_json_sha256,
+    file_generation,
+    split_shadow_primary,
+    table_primary,
+)
 
 from .key_dependency import ARCHIVE_CIPHERS, valid_cipher_count
 
@@ -36,6 +41,8 @@ CONTROL_SEGMENT_KINDS = {
 }
 
 VECTOR_SUFFIXES = (".afvw", ".afpw", ".afvb", ".afps")
+VECTOR_METADATA = ".afvmeta"
+VECTOR_INPUT_SUFFIXES = (*VECTOR_SUFFIXES, VECTOR_METADATA)
 INDEX_DIRECTORIES = {
     "vector-blocks": "exact_vector",
     "source-vectors": "source_vector",
@@ -101,6 +108,8 @@ def secondary_envelopes(path):
         table = path.parent.parent
         if table.name.startswith(".repair-shadow-"):
             table = table.parent
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     if "indexes" not in path.parts:
@@ -111,6 +120,8 @@ def secondary_envelopes(path):
         table = parent.parent
         if table.name.startswith(".repair-shadow-"):
             table = table.parent
+        else:
+            table = split_shadow_primary(table)
         if table_primary(table):
             return (table / "directory.key",)
     return ()
@@ -833,8 +844,11 @@ class PublishedRoots:
             key = (root, name, shadow)
             lanes = self.targets.get(key, set())
             if native or is_native:
+                # A fresh build certifies the posting store before it replaces
+                # its v1 construction pointer. A stopped build in that window
+                # has no committed v2 locator, even with a valid AUTHORITY.
                 if (
-                    not is_native
+                    native != is_native
                     or key not in self.native
                     or lanes - {"posting", "hbc_compatibility"}
                 ):
@@ -851,7 +865,7 @@ class PublishedRoots:
                 raise ValueError("incomplete authenticated active index stores")
 
 
-def _verify_index_parent(base, parent, item):
+def verify_index_parent(base, parent, item):
     if (
         "envelope" not in item
         or Path(os.path.abspath(base / item["envelope"]))
@@ -863,9 +877,139 @@ def _verify_index_parent(base, parent, item):
         raise ValueError("index member differs from audited primary")
 
 
-def _check_leann_identity(item, relative, sealed):
-    # Sealed snapshots name both authenticated writer roles leann.store.
-    # A retained live generation preserves the original writer filename.
+def index_restart_controls(base, copies):
+    """Group small publication controls by physical key once per pinned inventory."""
+    groups = defaultdict(dict)
+    for item in copies:
+        fmt = item["format"]
+        if "disposition" in item:
+            continue
+        if fmt == "directory_index_artifact":
+            if item["kind"] not in (
+                "active_index_root",
+                "index_generation",
+                "index_repair",
+            ):
+                continue
+        elif fmt == "directory_manifest_artifact":
+            if "lsm_scope" not in item or (
+                item["kind"] not in WAL_RECEIPTS
+                and item["kind"] not in ("descriptor", "sealed")
+            ):
+                continue
+        elif fmt not in (
+            "directory_index_control",
+            "directory_source_control",
+            "directory_index_checkpoint",
+        ):
+            continue
+        path = base / item["path"]
+        for envelope in secondary_envelopes(path):
+            members = groups[envelope]
+            if path in members:
+                raise ValueError("duplicate restart index control")
+            members[path] = item
+    return groups
+
+
+def frozen_index_controls(base, key, controls, observed):
+    """Reconcile control locations without listing payload or segment lanes."""
+    root = (base / key["path"]).parent
+    expected = {}
+    for path, item in controls.items():
+        verify_index_parent(base, key, item)
+        if item["format"] == "directory_index_checkpoint":
+            # The aggregate digest includes all runs. The full audit pins
+            # the manifest separately so restart needs only this control.
+            expected[path / "manifest.bin"] = item["manifest_sha256"]
+        else:
+            expected[path] = item["sha256"]
+        if "authority_sha256" in item:
+            expected[path.with_name("AUTHORITY")] = item["authority_sha256"]
+
+    def directory(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # The pinned parent listing covers new children.
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid frozen index directory")
+        observed.add((path, file_generation(info)))
+        return True
+
+    def check(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or path not in expected:
+            raise ValueError("unlisted frozen index control")
+        found.add(path)
+
+    def vector(path):
+        if directory(path):
+            check(path / "CURRENT")
+            if path.name == "posting-segments":
+                check(path / "AUTHORITY")
+            elif path.name == "source-vectors":
+                for name in SOURCE_CONTROL_NAMES:
+                    check(path / name)
+
+    def store(path):
+        check(path / "manifest.bin")
+        check(path / "wal.protection")
+        if directory(path / "wal"):
+            for name in WAL_CONTROLS:
+                check(path / "wal" / name)
+
+    found = set()
+    if not directory(root):
+        raise ValueError("missing frozen index primary")
+    roots = [root]
+    for path in root.iterdir():
+        if repair_candidate(path.name):
+            check(path)
+        elif (
+            path.name.startswith(".repair-shadow-")
+            or split_shadow_primary(path) == root
+        ) and directory(path):
+            roots.append(path)
+    for parent in roots:
+        for name in ("vector-blocks", "source-vectors"):
+            vector(parent / name)
+        indexes = parent / "indexes"
+        if not directory(indexes):
+            continue
+        for index in indexes.iterdir():
+            if index.name == ".antfly-generation-directory":
+                marker = index.lstat()
+                if parent == root or not stat.S_ISREG(marker.st_mode) or marker.st_size:
+                    raise ValueError("invalid frozen index generation marker")
+                observed.add((index, file_generation(marker)))
+                continue
+            if not directory(index):
+                raise ValueError("changed frozen index directory")
+            # Sealed native images keep shared exact vectors directly under
+            # indexes/vector-blocks. Installation moves them to the table root.
+            if index.name == "vector-blocks":
+                check(index / "CURRENT")
+            check(index / ROOT_POINTER)
+            check(index / GENERATION)
+            for name in INDEX_DIRECTORIES:
+                vector(index / name)
+            store(index)
+            for name in LSM_SUBDIRECTORIES:
+                child = index / name
+                if directory(child):
+                    store(child)
+    if found != expected.keys():
+        raise ValueError("missing frozen index control")
+    return expected
+
+
+def _check_leann_identity(item, relative):
+    # Both native snapshots and live generations preserve the writer basename.
     writer = item.get("artifact_id")
     filename = relative[-1]
     if (
@@ -877,8 +1021,7 @@ def _check_leann_identity(item, relative, sealed):
         or type(writer) is not int
         or "lsm_scope" in item
         or "shard" in item
-        or (sealed and (filename != "leann.store" or writer not in (0, 1)))
-        or (not sealed and writer != LEANN_FILES.get(filename))
+        or writer != LEANN_FILES.get(filename)
     ):
         raise ValueError("misplaced secondary index payload for LEANN graph")
 
@@ -888,6 +1031,7 @@ class _ManifestHistory:
 
     def __init__(self):
         self.members = {}
+        self.has_runs = False
 
     def add(self, path, item, counts):
         kind = item["kind"]
@@ -909,7 +1053,7 @@ class _ManifestHistory:
             raise ValueError("misplaced secondary index manifest")
         self.members[kind, number] = (sequence, counts)
 
-    def verify(self, scope):
+    def verify(self, scope, *, has_wal):
         if ("sealed", 0) in self.members:
             if len(self.members) != 1:
                 raise ValueError("mixed sealed and segmented secondary index")
@@ -942,6 +1086,10 @@ class _ManifestHistory:
                     raise ValueError("discontinuous secondary index journal")
         if descriptor:
             return
+        if self.has_runs:
+            raise ValueError("missing secondary index run manifest")
+        if has_wal:
+            raise ValueError("missing secondary index manifest descriptor")
         # The only descriptor-free pair allowed by _manifest_members is
         # the retained dense checkpoint and its first compatibility journal.
         if scope and scope[0] == "hbc_compatibility" and len(self.members) == 2:
@@ -1042,6 +1190,17 @@ def secondary_commitment(root, base, copies, results):
             )
         ):
             raise ValueError("misplaced secondary index payload or store")
+        vector = (
+            item["format"]
+            in (
+                "directory_index_control",
+                "directory_index_wal",
+                "directory_source_control",
+            )
+            or item.get("kind") in CONTROL_SEGMENT_KINDS.values()
+        )
+        if vector and path.parent.name not in INDEX_DIRECTORIES:
+            raise ValueError("misplaced native vector identity")
         if (
             not journal
             and not unlogged_marker
@@ -1059,7 +1218,7 @@ def secondary_commitment(root, base, copies, results):
         ):
             continue
         parent = independent[child] if direct else primaries[primary]
-        _verify_index_parent(base, parent, item)
+        verify_index_parent(base, parent, item)
         if item.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(Path(*relative), item)
         sealed = Path(parent["path"]).parent.name == "primary-lsm"
@@ -1068,10 +1227,15 @@ def secondary_commitment(root, base, copies, results):
             and "indexes" in relative
             and len(relative) - relative.index("indexes") >= 3
         ):
-            _check_leann_identity(item, relative, sealed)
-        if sealed:
-            identity = native_member(path)
-            if identity is not None:
+            _check_leann_identity(item, relative)
+        # A retained live generation can outlast its CURRENT. Check the
+        # native file identity even when there is no checkpoint to link it.
+        identity = native_member(path)
+        if vector and identity is None:
+            raise ValueError("unrecognized native vector identity")
+        if identity is not None:
+            _require_vector_identity(identity, item)
+            if sealed:
                 if (
                     identity["format"]
                     in ("directory_index_wal", "directory_index_artifact")
@@ -1174,6 +1338,9 @@ def secondary_commitment(root, base, copies, results):
                 )
             elif item.get("kind") == ("directory_run" if direct else "lsm_run"):
                 store = path.parent.parent
+                # A sibling generation or a protection marker alone cannot
+                # account for this lane once the volume is detached.
+                histories[store, scope].has_runs = True
                 if direct and (
                     item["format"] != "directory_index_artifact"
                     or path.parent.name != "runs"
@@ -1221,8 +1388,8 @@ def secondary_commitment(root, base, copies, results):
         raise ValueError("missing secondary index protection marker or WAL control")
     for wal in wals.values():
         wal.verify()
-    for (_, scope), history in histories.items():
-        history.verify(scope)
+    for (store, scope), history in histories.items():
+        history.verify(scope, has_wal=(store, scope) in wals)
     return canonical_json_sha256(
         [
             f"antfly/secondary-index-coverage/v{SECONDARY_INDEX_VERSION}",
@@ -1267,7 +1434,7 @@ def check_detached_indexes(root, generations):
             ):
                 raise ValueError("missing sealed posting authority")
             lanes.add("blocks" if name == "vector-blocks" else "posting")
-        elif parts[1:] == ("leann.store",):
+        elif len(parts) == 2 and parts[1] in LEANN_FILES:
             lanes.add("leann")
         elif parts[1:] == ("manifest.bin",):
             lanes.add("lsm")
@@ -1472,7 +1639,7 @@ class SecondaryInventory:
             if path not in self.vectors:
                 raise ValueError("missing vector member in physical primary scope")
             base, item, result = self.vectors[path]
-            _verify_index_parent(base, primaries[primary], item)
+            verify_index_parent(base, primaries[primary], item)
             if path.name == "CURRENT" and identity["kind"] == "hbc_posting":
                 published.record(primary, path, item, result)
         independent = journal_envelopes(Path(), self.journal_keys, primaries)
@@ -1495,12 +1662,7 @@ class SecondaryInventory:
                 raise ValueError("missing or duplicated index member")
             ((source, item, result),) = declared[path]
             if identity.get("kind") == "leann_graph":
-                _check_leann_identity(
-                    item,
-                    path.relative_to(table).parts,
-                    parent["path"].parent.name == "primary-lsm",
-                )
-                expected["artifact_id"] = item["artifact_id"]
+                _check_leann_identity(item, path.relative_to(table).parts)
             if identity.get("kind") == "journal":
                 # An authenticated link binds the next ID. The number of verified
                 # frames determines that journal's first valid sequence.
@@ -1579,16 +1741,27 @@ def require_posting_owner(path, item):
         raise ValueError(f"vector posting index owner differs from inventory: {path}")
 
 
+def vector_file_candidate(name):
+    """Retain unpublished siblings for inspection even outside the expected lane."""
+    return name.endswith(VECTOR_INPUT_SUFFIXES) or (
+        ".tmp-" in name and name.partition(".tmp-")[0].endswith(VECTOR_INPUT_SUFFIXES)
+    )
+
+
 def native_member(path):
     """Return the native file identity within a vector store, independent of CURRENT."""
     kind = INDEX_DIRECTORIES.get(path.parent.name)
     if kind is None:
-        if path.name.endswith(VECTOR_SUFFIXES):
+        if vector_file_candidate(path.name):
             raise ValueError(f"unknown vector file location: {path}")
         return None
     # Stopped stores cannot attest a build spool or unfinished publication.
     # Only the storage owner may clean those up before a new audit.
     base, separator, _ = path.name.partition(".tmp-")
+    # The optional mapped metadata cache has no protected encoding. Even a
+    # cache for a live generation cannot inherit a directory key receipt.
+    if base.endswith(VECTOR_METADATA):
+        raise ValueError(f"plaintext vector metadata cache: {path}")
     if (
         separator
         and (
@@ -1596,7 +1769,7 @@ def native_member(path):
             or base in SOURCE_CONTROL_NAMES
             or base.endswith(VECTOR_SUFFIXES)
         )
-    ) or (path.name.startswith(("spool-", "compact-")) and path.suffix == ".tmp"):
+    ) or (base.startswith(("spool-", "compact-")) and base.endswith(".tmp")):
         raise ValueError(f"unfinished vector publication: {path}")
     if kind == "source_vector" and path.name in SOURCE_CONTROL_NAMES:
         return dict(format="directory_source_control", control_name=path.name)
@@ -1737,6 +1910,14 @@ def validated_index_wal_counts(report):
     return {cipher for cipher, count in counts.items() if count}
 
 
+def _require_vector_identity(identity, item):
+    if any(
+        type(item.get(key)) is not type(value) or item[key] != value
+        for key, value in identity.items()
+    ):
+        raise ValueError("native vector identity differs from filename")
+
+
 class VectorInventory:
     """Bind one recovery scope's vector receipts to native checkpoint paths."""
 
@@ -1757,11 +1938,7 @@ class VectorInventory:
                 raise ValueError("missing mounted vector checkpoint member")
 
     def register(self, path, identity, item, audit):
-        if any(
-            type(item.get(k)) is not type(v) or item[k] != v
-            for k, v in identity.items()
-        ):
-            raise ValueError("mounted vector identity differs from filename")
+        _require_vector_identity(identity, item)
         if identity.get("kind", "").startswith("hbc_posting"):
             require_posting_owner(path, item)
         control = item.get("control_ref")

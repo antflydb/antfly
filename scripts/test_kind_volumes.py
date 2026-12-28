@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -203,13 +204,16 @@ def test_decryption_rechecks_retained_digest(tmp_path):
         read_bytes(cipher, path, b"same", receipt)
 
 
-@pytest.mark.parametrize("changed_at", ["cold", "post-write", "missing-row", None])
+@pytest.mark.parametrize(
+    "changed_at", ["cold", "post-write", "applied", "missing-row", None]
+)
 @pytest.mark.parametrize("groups", [(7,), (7, 9, 11)])
 def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
     drill.groups = groups
     drill.shards = len(groups)
     drill.docs = {}
+    drill.auth = {n: {"sha256": f"{100 + n:064x}"} for n in drill.diagnostic_nodes}
     evidence = [
         dict(voter=n, restored_uid=f"uid-{n}", restored_volume=f"pv-{n}")
         for n in drill.diagnostic_nodes
@@ -218,9 +222,12 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
 
     def bindings():
         phase = "post-write" if "write" in events else "cold"
+        if "post-write" in events:
+            assert "applied" in events
+            phase = "final"
         events.append(phase)
         result = {n: (f"uid-{n}", f"pv-{n}") for n in drill.diagnostic_nodes}
-        if phase == changed_at:
+        if phase == changed_at or (phase == "final" and changed_at == "applied"):
             result[1], result[2] = result[2], result[1]
         return result
 
@@ -228,6 +235,25 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     monkeypatch.setattr(drill, "replace_volumes", lambda path: evidence)
     monkeypatch.setattr(drill, "bound_volumes", bindings)
     monkeypatch.setattr(drill, "placement", lambda: groups)
+    placement = {"groups": groups}
+    monkeypatch.setattr(drill, "observe_placement", lambda: placement)
+    from test_kind_recovery import data_cursor
+
+    drill.applications = {group: group + 1 for group in groups}
+
+    def checkpoints(*, offline=None):
+        assert offline is None
+        index = 2 if "write" in events else 1
+        if index == 2 and "applied" not in events:
+            events.append("applied")
+        return {
+            str(node): {
+                str(group): data_cursor(group, group + 1, index) for group in groups
+            }
+            for node in (4, 5, 6)
+        }
+
+    monkeypatch.setattr(drill, "capture_data_checkpoints", checkpoints)
 
     def write(node):
         events.append("write")
@@ -256,10 +282,19 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         with pytest.raises(RuntimeError, match="restored volume bindings changed"):
             drill.exercise()
     else:
-        assert drill.exercise()["post_restore_writes"] == len(groups)
-    assert events == (
-        ["cold"] if changed_at == "cold" else ["cold", "write", "post-write"]
-    )
+        result = drill.exercise()
+        assert result["post_restore_writes"] == len(groups)
+        for row in result["volumes"]:
+            assert row["restored_auth_sha256"] == drill.auth[row["voter"]]["sha256"]
+        assert result["post_restore_placement"] == placement
+        assert result["post_restore_checkpoints"] == checkpoints()
+        assert result["restored_checkpoints"] != result["post_restore_checkpoints"]
+    expected = ["cold", "write", "post-write", "applied", "final"]
+    if changed_at == "cold":
+        expected = expected[:1]
+    elif changed_at == "post-write":
+        expected = expected[:3]
+    assert events == expected
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
@@ -293,6 +328,10 @@ def test_volume_reads_are_bounded_by_file_and_block_size(tmp_path, monkeypatch, 
         assert read_bytes(cipher, reader, b"identity") == data
         calls = reader.open.return_value.__enter__.return_value.read.call_args_list
         assert all(0 < call.args[0] <= min(size, volumes.BLOCK) for call in calls)
+        fills = reader.open.return_value.__enter__.return_value.readinto.call_args_list
+        assert sum(len(call.args[0]) for call in fills) == length
+        assert all(0 < len(call.args[0]) <= volumes.BLOCK for call in fills)
+        assert len({id(call.args[0].obj) for call in fills}) == 1
     monkeypatch.setattr(volumes, "LIMIT", 3)
     with pytest.raises(ValueError, match="fixture size"):
         read_bytes(cipher, path, b"identity")
@@ -365,3 +404,198 @@ def test_physical_stream_never_exposes_provisional_plaintext(tmp_path):
     with pytest.raises(InvalidTag):
         with volumes.unseal(key, path, b"identity"):
             pytest.fail("exposed provisional plaintext")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "phase",
+        "class",
+        "namespace",
+        "wrong_claim",
+        "deleting",
+        "missing",
+        "duplicate",
+        "new_uid",
+        "path_change",
+        "uid_reuse",
+        "path_reuse",
+        "unbound_claim",
+        None,
+    ],
+)
+def test_physical_volume_bindings_survive_replacement(monkeypatch, fault):
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    claims, volumes_by_name = [], []
+
+    def populate(prefix):
+        claims.clear()
+        volumes_by_name.clear()
+        for node in drill.diagnostic_nodes:
+            name = f"{prefix}-{node}"
+            claim = dict(
+                namespace=drill.namespace, name=f"voter-{node}", uid="claim-" + name
+            )
+            claims.append(
+                dict(
+                    metadata=claim,
+                    spec=dict(volumeName=name, storageClassName="standard"),
+                    status=dict(phase="Bound"),
+                )
+            )
+            volumes_by_name.append(
+                dict(
+                    metadata=dict(name=name, uid="id-" + name),
+                    spec=dict(
+                        claimRef=dict(kind="PersistentVolumeClaim", **claim),
+                        storageClassName="standard",
+                        hostPath=dict(path="/local/" + name),
+                    ),
+                    status=dict(phase="Bound"),
+                )
+            )
+
+    def run(command):
+        if command == drill.kube + ["get", "pvc", "-o", "json"]:
+            return json.dumps({"items": claims})
+        names = sorted(c["spec"]["volumeName"] for c in claims)
+        assert command == drill.base + ["get", "pv", *names, "-o", "json"]
+        return json.dumps({"items": volumes_by_name})
+
+    monkeypatch.setattr(volumes, "run", run)
+    populate("source")
+    before = drill.bound_volumes()
+    assert before == drill.bound_volumes()
+    original = volumes_by_name[0]
+    if fault not in ("new_uid", "path_change"):
+        populate("replacement")
+    row = volumes_by_name[0]
+    if fault == "phase":
+        row["status"]["phase"] = "Released"
+    elif fault == "class":
+        row["spec"]["storageClassName"] = "other"
+    elif fault == "namespace":
+        row["spec"]["claimRef"]["namespace"] = "other"
+    elif fault == "wrong_claim":
+        row["spec"]["claimRef"]["uid"] = "other"
+    elif fault == "deleting":
+        row["metadata"]["deletionTimestamp"] = "2026-12-26T00:00:00Z"
+    elif fault == "missing":
+        volumes_by_name.pop()
+    elif fault == "duplicate":
+        volumes_by_name.append(row)
+    elif fault == "new_uid":
+        row["metadata"]["uid"] = "recreated"
+    elif fault == "path_change":
+        row["spec"]["hostPath"]["path"] = "/local/changed"
+    elif fault == "uid_reuse":
+        row["metadata"]["uid"] = original["metadata"]["uid"]
+    elif fault == "path_reuse":
+        row["spec"]["hostPath"]["path"] = (
+            "/other/.." + original["spec"]["hostPath"]["path"]
+        )
+    elif fault == "unbound_claim":
+        claims[0]["status"]["phase"] = "Pending"
+    else:
+        after = drill.bound_volumes()
+        assert after != before and after == drill.bound_volumes()
+        evidence = [
+            dict(
+                voter=n,
+                source_uid=before[n][0],
+                source_volume=before[n][1],
+                restored_uid=after[n][0],
+                restored_volume=after[n][1],
+            )
+            for n in before
+        ]
+        drill.record_backing_volumes(evidence)
+        assert "/local/" not in json.dumps(evidence)
+        for item in evidence:
+            for phase in ("source", "restored"):
+                name = item[phase + "_volume"]
+                assert item[phase + "_volume_uid"] == "id-" + name
+                assert (
+                    item[phase + "_path_sha256"]
+                    == hashlib.sha256(("/local/" + name).encode()).hexdigest()
+                )
+        evidence[0]["source_volume"] = evidence[1]["source_volume"]
+        with pytest.raises(RuntimeError, match="differs from observed binding"):
+            drill.record_backing_volumes(evidence)
+        return
+    with pytest.raises(RuntimeError):
+        drill.bound_volumes()
+    assert len(drill.volume_history) == len(before)
+
+
+@pytest.mark.parametrize(
+    "change", ["tag", "identity", "digest", "size", "source", None]
+)
+def test_capture_verification_uses_only_a_streaming_digest(
+    tmp_path, monkeypatch, change
+):
+    import hashlib
+
+    path = tmp_path / "archive"
+    key = AESGCM.generate_key(bit_length=256)
+    identity = volumes.binding("cluster", 5, "claim")
+
+    def blocks():
+        yield from (bytes([i]) * volumes.BLOCK for i in range(9))
+        yield b"last"
+
+    size, digest, original = volumes.seal(key, path, blocks(), identity)
+    if change == "tag":
+        # Keep the ciphertext digest consistent to exercise GCM finalization.
+        with path.open("r+b") as out:
+            out.seek(-1, 2)
+            tag = out.read(1)
+            out.seek(-1, 2)
+            out.write(bytes([tag[0] ^ 1]))
+            out.seek(0)
+            digest = hashlib.file_digest(out, "sha256").hexdigest()
+    if change == "identity":
+        identity = volumes.binding("cluster", 4, "claim")
+    if change == "source":
+        original = bytes(32)
+    if change == "digest":
+        digest = "0" * 64
+    if change == "size":
+        size -= 1
+    receipt = dict(archive_bytes=size, sha256=digest)
+    monkeypatch.setattr(
+        volumes, "encrypted_spool", lambda *args: pytest.fail("spooled")
+    )
+    if change is None:
+        assert volumes.verify_capture(key, path, identity, receipt, original) is None
+    else:
+        error = InvalidTag if change in ("tag", "identity") else RuntimeError
+        with pytest.raises(error):
+            volumes.verify_capture(key, path, identity, receipt, original)
+
+
+def test_failed_capture_sync_keeps_all_source_volumes(tmp_path, monkeypatch):
+    import errno
+
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    drill.claims = {node: str(node) for node in drill.diagnostic_nodes}
+    bindings = {n: (str(n), f"pv-{n}") for n in drill.diagnostic_nodes}
+    syncs = []
+
+    def sync(fd):
+        syncs.append(fd)
+        if len(syncs) == len(bindings):
+            raise OSError(errno.ENOSPC, "capture sync failed")
+
+    monkeypatch.setattr(volumes.os, "fsync", sync)
+    monkeypatch.setattr(volumes, "run", lambda args: '{"items":[]}')
+    monkeypatch.setattr(
+        volumes, "delete_resource", lambda *args: pytest.fail("deleted source")
+    )
+    monkeypatch.setattr(drill, "bound_volumes", lambda: bindings.copy())
+    monkeypatch.setattr(drill, "helpers", lambda capture: [])
+    monkeypatch.setattr(drill, "disconnect", lambda node: None)
+    monkeypatch.setattr(drill, "archive", lambda node: (b"copy" for _ in range(1)))
+    with pytest.raises(OSError, match="capture sync failed"):
+        drill.replace_volumes(tmp_path)
+    assert len(syncs) == len(bindings)

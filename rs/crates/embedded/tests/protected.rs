@@ -517,6 +517,12 @@ fn migrate_released_plaintext_and_restore_a_pinned_hosted_backup() {
         let staged = parse(&receipt);
         let id = staged["file_id"].as_str().unwrap();
         assert!(!id.is_empty());
+        let reserved = parse(&db.pending_protected_migrations_json(SECRET).unwrap());
+        let stage = reserved[0]["stage_id"].as_str().unwrap();
+        assert_eq!(stage.len(), 32);
+        for byte in stage.bytes() {
+            assert!(matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        }
         db.close().unwrap();
         fs::remove_file(&source).unwrap();
 
@@ -525,6 +531,7 @@ fn migrate_released_plaintext_and_restore_a_pinned_hosted_backup() {
         let pending = parse(&db.pending_protected_migrations_json(SECRET).unwrap());
         assert_eq!(pending.as_array().unwrap().len(), 1);
         assert_eq!(pending[0]["file_id"], id);
+        assert_eq!(pending[0]["stage_id"], stage);
         assert_eq!(pending[0]["source_sha256"], PIN);
         assert_eq!(pending[0]["state"], "verified");
         let table = db.protected_table("reports");

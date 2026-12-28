@@ -33,6 +33,9 @@ pub const ControlledWal = struct {
     recovered_checkpoint: ?@import("snapshot_payload_store.zig").PayloadReceipt = null,
     validator_context: *anyopaque,
     validate_recovered_entry: *const fn (*anyopaque, raft_engine.core.Entry) anyerror!void,
+    /// Only an explicitly mounted, authenticated checkpoint transition
+    /// may validate a full ordered suffix across the applied watermark.
+    validate_membership: ?*const fn (*anyopaque, *wal_replica_state.WalReplicaState, []const u64, []const u64) anyerror!void = null,
 
     fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
         return r.group_id == self.record.group_id and r.local_node_id == self.record.local_node_id and r.replica_id == self.record.replica_id and
@@ -41,10 +44,7 @@ pub const ControlledWal = struct {
     }
 };
 
-pub const NodeWalProtection = struct {
-    root_incarnation: u128,
-    keyring_path: []const u8,
-};
+pub const NodeWalProtection = wal_replica_state.NodeWalProtection;
 
 pub const WalReplicaProviderConfig = struct {
     node_wal: ?NodeWalProtection = null,
@@ -201,7 +201,7 @@ pub const WalReplicaProvider = struct {
 
     const PlacementIntent = @import("../reconciler.zig").PlacementIntent;
     fn placementOwner(intent: PlacementIntent) wal_replica_state.WalReplicaState.PlacementOwner {
-        return .{ .node = intent.record.local_node_id, .replica = intent.record.replica_id, .generation = intent.relocation_generation };
+        return .{ .group_id = intent.record.group_id, .node = intent.record.local_node_id, .replica = intent.record.replica_id, .generation = intent.relocation_generation };
     }
 
     pub fn bindPlacements(self: *WalReplicaProvider, previous: []const PlacementIntent, current: []const PlacementIntent) void {
@@ -223,15 +223,7 @@ pub const WalReplicaProvider = struct {
         }
     }
 
-    pub const CommittedPlacement = struct {
-        group_id: u64,
-        node_id: u64,
-        relocation_generation: u64,
-        voters: []const u64,
-        outgoing: []const u64,
-        membership_index: u64,
-        applied_index: u64,
-    };
+    pub const CommittedPlacement = wal_replica_state.WalReplicaState.CommittedPlacement;
 
     /// Capture under the Raft owner lock. Both voter slices borrow the
     /// current configuration until the owner next advances. Placement
@@ -248,64 +240,7 @@ pub const WalReplicaProvider = struct {
         if (status.id == 0 or status.group_id == 0 or status.id != placement.record.local_node_id or
             status.group_id != placement.record.group_id) return error.PlacementIdentityMismatch;
         const state = self.stateForGroup(status.group_id) orelse return error.UnknownGroup;
-        const conf = status.conf_state;
-        if (!state.managed_wal or state.append_in_progress or state.asynchronous_failure != null or
-            !state.store.conf_state.eql(conf) or status.applied_index > status.hard.commit_index or
-            state.store.hard_state.commit_index != status.hard.commit_index or
-            state.store.hard_state.current_term != status.hard.current_term)
-            return error.PlacementNotReady;
-        const owner = state.placement_owner orelse return error.MembershipEntryUnavailable;
-        if (!std.meta.eql(owner, placementOwner(placement))) return error.PlacementIdentityMismatch;
-        const observed = if (prior_to_exit != 0) blk: {
-            const joint = state.observed_joint orelse return error.MembershipEntryUnavailable;
-            if (conf.voters_outgoing.len != 0 or joint.applied >= prior_to_exit or
-                !std.mem.eql(u64, joint.conf.voters, conf.voters)) return error.MembershipEntryUnavailable;
-            break :blk joint.conf;
-        } else conf;
-        if (std.mem.indexOfScalar(u64, observed.voters, status.id) == null and
-            std.mem.indexOfScalar(u64, observed.voters_outgoing, status.id) == null)
-            return error.PlacementNotVoter;
-
-        // A commit-only Ready can leave the persisted HardState behind.
-        // Use the completed durable watermark, never the last log index.
-        const applied = @min(status.applied_index, state.durableCompletedAppliedIndex());
-        const entries = state.store.entries_state.items;
-        var cursor = entries.len;
-        var need_exit = prior_to_exit != 0;
-        while (cursor > 0) {
-            cursor -= 1;
-            const entry = entries[cursor];
-            if (entry.index > status.hard.commit_index) continue;
-            if (entry.index <= state.store.snapshot_state.metadata.index) break;
-            if (entry.entry_type != .conf_change and entry.entry_type != .conf_change_v2) continue;
-            if (entry.index > applied or entry.index > state.durable_last_index) return error.PlacementNotReady;
-            if (prior_to_exit != 0) {
-                if (entry.entry_type != .conf_change_v2) return error.MembershipEntryUnavailable;
-                var change = try raft_engine.core.ConfChangeV2.decode(entry.data, self.alloc);
-                defer change.deinit(self.alloc);
-                if (need_exit) {
-                    if (entry.index != prior_to_exit or change.changes.len != 0) return error.MembershipEntryUnavailable;
-                    need_exit = false;
-                    continue;
-                }
-                // The automatic single-change form never enters joint
-                // consensus. Only a joint entry can precede the named exit.
-                if (change.changes.len == 0 or (change.transition == .auto and change.changes.len == 1) or
-                    entry.index > state.observed_joint.?.applied)
-                    return error.MembershipEntryUnavailable;
-            }
-            return .{
-                .group_id = status.group_id,
-                .node_id = status.id,
-                .relocation_generation = placement.relocation_generation,
-                .voters = observed.voters,
-                .outgoing = observed.voters_outgoing,
-                .membership_index = entry.index,
-                .applied_index = if (prior_to_exit == 0) applied else state.observed_joint.?.applied,
-            };
-        }
-        // Snapshot metadata records the cut, not the configuration entry.
-        return error.MembershipEntryUnavailable;
+        return state.committedPlacementAt(status, placementOwner(placement), prior_to_exit);
     }
 
     pub fn diagnostics(self: *const WalReplicaProvider) Diagnostics {
@@ -348,14 +283,24 @@ pub const WalReplicaProvider = struct {
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
+        var resumed_membership = false;
         if (self.cfg.controlled) |controlled| {
             const voters = desc.initial_voters orelse desc.group.raft_config.peers;
             const peers = desc.group.raft_config.peers;
             const expected = controlled.cohort_voters orelse &[_]u64{controlled.record.local_node_id};
             if (desc.group.group_id != controlled.record.group_id or desc.group.local_node_id != controlled.record.local_node_id or
-                !std.mem.eql(u64, voters, expected) or !std.mem.eql(u64, peers, expected)) return error.InvalidPrimaryKeyPolicyBinding;
+                !std.mem.eql(u64, voters, expected)) return error.InvalidPrimaryKeyPolicyBinding;
             const conf = state.store.conf_state;
-            if (((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
+            if (controlled.validate_membership) |validate| {
+                if (!restart or controlled.cohort_voters == null or state != controlled.state or
+                    self.cfg.data_proposal_admission == null or self.returnBinding(record.group_id) != null)
+                    return error.InvalidPrimaryKeyPolicyBinding;
+                try validate(controlled.validator_context, state, voters, peers);
+                desc.group.raft_config.disable_proposal_forwarding = true;
+                desc.group.raft_config.proposal_admission = self.cfg.data_proposal_admission;
+                resumed_membership = true;
+            } else if (!std.mem.eql(u64, peers, expected) or
+                ((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
                 conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave)
                 return error.InvalidPrimaryKeyPolicyBinding;
             const snapshot = state.store.snapshot_state.metadata;
@@ -363,20 +308,22 @@ pub const WalReplicaProvider = struct {
                 if (controlled.cohort_voters == null or !state.managed_wal or receipt.manifest_len == 0 or
                     snapshot.index != receipt.identity.index or snapshot.term != receipt.identity.term or
                     state.store.compactedIndex() != snapshot.index or state.durableCompletedAppliedIndex() < snapshot.index or
-                    !snapshot.conf_state.eql(conf) or !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
+                    (!resumed_membership and !snapshot.conf_state.eql(conf)) or
+                    !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
                     return error.InvalidPrimaryKeyPolicyBinding;
             } else if (snapshot.index != 0 or state.store.compactedIndex() != 0) {
                 return error.InvalidPrimaryKeyPolicyBinding;
             }
-            // The recovered suffix may contain commands this storage-only
-            // placement has no authority to apply.
-            const applied = state.completedAppliedIndex();
-            var tail = state.store.entries_state.items.len;
-            while (tail > 0) {
-                tail -= 1;
-                const entry = state.store.entries_state.items[tail];
-                if (entry.index <= applied) break;
-                try controlled.validate_recovered_entry(controlled.validator_context, entry);
+            if (!resumed_membership) {
+                // Ordinary storage-only groups admit only known row commands.
+                const applied = state.completedAppliedIndex();
+                var tail = state.store.entries_state.items.len;
+                while (tail > 0) {
+                    tail -= 1;
+                    const entry = state.store.entries_state.items[tail];
+                    if (entry.index <= applied) break;
+                    try controlled.validate_recovered_entry(controlled.validator_context, entry);
+                }
             }
         }
         // A replacement may need a checkpoint before it can replay the
@@ -391,7 +338,7 @@ pub const WalReplicaProvider = struct {
         if (learner) {
             for (initial) |id| if (std.mem.indexOfScalar(u64, routes, id) == null) return error.InvalidPrimaryKeyPolicyBinding;
         }
-        try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
+        if (!resumed_membership) try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
         desc.group.raft_config.conf_state_covers_applied = true;
@@ -533,6 +480,13 @@ pub const WalReplicaProvider = struct {
         }
     }
 
+    /// Offline staging and the eventual online voter must agree on the
+    /// durable owner. A controlled replica already owns an open WAL.
+    pub fn journalConfig(self: *const WalReplicaProvider, owner: *protection.OwnerBuffer, group: u64, node: u64, access: protection.Access) !wal_replica_state.WalReplicaStateConfig {
+        if (self.cfg.controlled != null) return error.InvalidPrimaryKeyPolicyBinding;
+        return self.cfg.state.forNode(self.cfg.node_wal, owner, group, node, access);
+    }
+
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
         if ((record.bootstrap_mode == .native_raft_return or self.returnBinding(record.group_id) != null) and
             !acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
@@ -545,10 +499,13 @@ pub const WalReplicaProvider = struct {
 
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
-        state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
+        var owner: protection.OwnerBuffer = undefined;
+        const returning = self.returnBinding(record.group_id);
+        const config = try self.journalConfig(&owner, record.group_id, record.local_node_id, if (returning == null) .provision else .recover);
+        state.* = if (returning) |binding| blk: {
             break :blk switch (binding.application.format) {
-                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
-                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, config, binding.plan, binding.authorized, binding.application),
+                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, config, binding.plan, binding.authorized, binding.application),
             };
         } else blk: {
             var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
@@ -558,17 +515,6 @@ pub const WalReplicaProvider = struct {
                 if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
             else
                 null;
-            var config = self.cfg.state;
-            var owner: protection.OwnerBuffer = undefined;
-            if (self.cfg.node_wal) |keys| {
-                // The snapshot inherits the same stable node identity at open.
-                const journal: protection.Journal = .{ .raft = .{
-                    .root_incarnation = keys.root_incarnation,
-                    .group = record.group_id,
-                    .node = record.local_node_id,
-                } };
-                try journal.bind(&config.wal, &owner, keys.keyring_path, .provision);
-            }
             break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
         };
         errdefer state.deinit();

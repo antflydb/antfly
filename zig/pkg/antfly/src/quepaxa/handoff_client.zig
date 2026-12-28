@@ -15,6 +15,7 @@
 
 //! Read a sealed predecessor from an old replica using a receiver-specific key.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const http = @import("antfly_local_sources").common_http_http_common;
 const operation = @import("antfly_local_sources").api_operation;
 
@@ -75,7 +76,7 @@ pub const SnapshotResume = struct {
         std.mem.writeInt(u64, encoded[72..80], state.total, .little);
         std.mem.writeInt(u64, encoded[80..88], state.offset, .little);
         std.crypto.hash.Blake3.hash(encoded[0..88], encoded[88..], .{});
-        var marker = try self.dir.createFileAtomic(io, self.name, .{ .replace = true });
+        var marker = try self.dir.createFileAtomic(io, self.name, .{ .permissions = snapshot_files.permissions, .replace = true });
         defer marker.deinit(io);
         try marker.file.writeStreamingAll(io, &encoded);
         try marker.file.sync(io);
@@ -637,7 +638,7 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     const journal: ResultJournal = .{
         .io = io,
         .file = results,
-        .observer = .{ .ptr = &native, .apply = UnusedObserver.apply, .rejection = UnusedObserver.rejection },
+        .observer = .{ .ptr = &native, .native_policy = .allow_native, .apply = UnusedObserver.apply, .rejection = UnusedObserver.rejection },
         .group = cut.group,
         .application = cut.application,
     };
@@ -648,7 +649,7 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(result_bytes[0..result_len], &digest, .{});
     const key: [32]u8 = @splat(4);
-    try Snapshot.writeNativeFile(io, archive, cut, .{
+    try Snapshot.writeNativeFile(.allow_native, io, archive, cut, .{
         .ptr = &native,
         .vtable = &.{ .len = Native.len, .write_to = Native.stream, .read_all = Native.noInline, .deinit = Native.deinit },
     }, .{
@@ -670,11 +671,11 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     var donor: Donor = .{
         .io = io,
         .file = archive,
-        .image = try Snapshot.openNativeFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
+        .image = try Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, Wire.max_handoff_snapshot_bytes),
     };
     try std.testing.expect(donor.image.length > Wire.legacy_max_handoff_snapshot_bytes);
     if (at_limit) try std.testing.expectEqual(Wire.max_handoff_snapshot_bytes, donor.image.length);
-    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.openNativeFile(io, archive, key, null, donor.image.length - 1));
+    try std.testing.expectError(error.SnapshotTooLarge, Snapshot.NativePolicy.allow_native.openFile(io, archive, key, null, donor.image.length - 1));
     const client: Download = .{
         .group = cut.group,
         .epoch = 1,
@@ -704,10 +705,10 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     try std.testing.expectEqual(donor.transferred, (try progress.load(io)).?.offset);
     try std.testing.expectEqual(donor.transferred, try spool.length(io));
     try std.testing.expect(try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
-    try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+    try std.testing.expectEqualDeep(donor.image, try Snapshot.NativePolicy.allow_native.openFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
     if (at_limit) {
         try spool.writePositionalAll(io, "X", donor.image.length - 4096);
-        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+        try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.NativePolicy.allow_native.openFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
         std.debug.print("Verified resumed QuePaxa snapshot and corruption rejection at {d} bytes\n", .{donor.image.length});
     }
 }
@@ -788,15 +789,22 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
     }
     const progress = SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 11);
     {
-        const file = try tmp.dir.createFile(io, "partial", .{ .read = true });
+        const file = try snapshot_files.create(io, tmp.dir, "partial", .preserve);
         defer file.close(io);
         try std.testing.expectError(error.HandoffUnavailable, client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
         try std.testing.expectEqual(@as(u64, 16), (try progress.load(io)).?.offset);
         try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 12).load(io) == null);
         try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", @splat(9), 11).load(io) == null);
+        if (@import("builtin").os.tag != .windows) {
+            try std.testing.expect((try file.stat(io)).permissions.toMode() & 0o077 == 0);
+            try std.testing.expect((try tmp.dir.statFile(io, "marker", .{})).permissions.toMode() & 0o077 == 0);
+            try file.setPermissions(io, .fromMode(0o644));
+        }
     }
-    const file = try tmp.dir.openFile(io, "partial", .{ .mode = .read_write });
+    const file = try snapshot_files.create(io, tmp.dir, "partial", .preserve);
     defer file.close(io);
+    if (@import("builtin").os.tag != .windows)
+        try std.testing.expect((try file.stat(io)).permissions.toMode() & 0o077 == 0);
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
     try std.testing.expectEqual(@as(usize, 3), donor.calls);

@@ -4779,6 +4779,14 @@ pub const ApiHttpClient = struct {
     }
 
     pub fn fetchGroupDocumentArtifactManifestControlled(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table: []const u8, key: []const u8, artifact: []const u8, opts: db_mod.types.LookupOptions) !QueryResponse {
+        return self.fetchManifestReadControlled(base_uri, group_id, table, .manifest, key, artifact, opts);
+    }
+
+    pub fn fetchGroupDocumentArtifactManifestsControlled(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table: []const u8, key: []const u8, opts: db_mod.types.LookupOptions) !QueryResponse {
+        return self.fetchManifestReadControlled(base_uri, group_id, table, .manifests, key, "", opts);
+    }
+
+    fn fetchManifestReadControlled(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table: []const u8, op: @import("http_routes.zig").DocumentReadRequest.Operation, key: []const u8, artifact: []const u8, opts: db_mod.types.LookupOptions) !QueryResponse {
         if (opts.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
         const now = opts.executionNowNs();
         const timeout: ?u32 = if (opts.execution_deadline_ns) |deadline| blk: {
@@ -4791,7 +4799,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
-        const body = try @import("http_routes.zig").DocumentReadRequest.encode(self.alloc, .manifest, key, "", artifact);
+        const body = try @import("http_routes.zig").DocumentReadRequest.encode(self.alloc, op, key, "", artifact);
         defer self.alloc.free(body);
         var cancellation = if (opts.cancellation) |token| http_common.RequestCancellation.fromToken(token) else http_common.RequestCancellation{};
         var buffer: [20]u8 = undefined;
@@ -4800,7 +4808,9 @@ pub const ApiHttpClient = struct {
             .{ .name = @import("http_routes.zig").artifact_reprocess_status_header, .value = "1" },
             .{ .name = @import("antfly_public_limits").Execution.timeout_header, .value = budget },
         };
-        var response = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = if (timeout != null) &headers else headers[0..1], .timeout_ms = timeout, .cancellation = if (opts.cancellation != null) &cancellation else null });
+        const start: usize = if (op == .manifest) 0 else 1;
+        const end: usize = if (timeout != null) headers.len else 1;
+        var response = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = headers[start..end], .timeout_ms = timeout, .cancellation = if (opts.cancellation != null) &cancellation else null });
         defer response.deinit(self.alloc);
         return self.takeDocumentRead(&response);
     }
@@ -8187,6 +8197,7 @@ fn consumerTests() type {
                 try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifest(url, 1, "docs", "one", "advice"));
                 try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifestControlled(url, 1, "docs", "one", "advice", .{}));
                 try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifests(url, 1, "docs", "one"));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifestsControlled(url, 1, "docs", "one", .{}));
             }
             probe.status = 200;
             var response = try client.fetchGroupDocumentArtifactManifestControlled(url, 1, "docs", "one", "advice", .{});

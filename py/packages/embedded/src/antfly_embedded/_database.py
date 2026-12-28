@@ -479,7 +479,11 @@ class Database:
         return decode_json_response(data, raw)
 
     def run_until_idle(self) -> None:
-        """Drain pending enrichment and index work."""
+        """Drain pending enrichment and index work.
+
+        Retired index cleanup runs separately. See :meth:`add_index` for
+        same-name recreation after a delete.
+        """
         handle = self._acquire()
         try:
             errors.raise_for_code(self._lib.antfly_db_run_until_idle(ctypes.c_void_p(handle)))
@@ -945,13 +949,17 @@ class Database:
             self._release()
 
     def add_index(self, config: JSONInput) -> None:
-        """Add or replace an index; retry the identical request on BusyError.
+        """Add or replace an index.
 
-        A graph's ``replaces`` registers a resumable background shadow; the old
+        A deleted index can still reserve its name after :meth:`run_until_idle`.
+        If :class:`BusyError` reports ``IndexArtifactCleanupPending``, retry the
+        identical request with bounded backoff while the old generation retires.
+
+        A graph's ``replaces`` registers a resumable background shadow. The old
         index serves until activation. It also works when the old index is absent.
         Optional ``wait: {timeout_ms: N}`` waits for activation. A wait timeout
-        leaves the accepted shadow running; inspect ``pending_work_stats()``.
-        Waits release native admission between quanta; cancellation raises
+        leaves the accepted shadow running. Inspect ``pending_work_stats()``.
+        Waits release native admission between quanta. Cancellation raises
         CancelledError. ReplacementFailedError, ReplacementPendingError and
         ReplacementConfigurationMismatchError classify replacement preconditions.
         """

@@ -17,6 +17,8 @@
 
 import re
 
+from .standby_seed import SEEDS
+
 from .archives import (
     managed_table_inventory,
     validate_archive_metadata,
@@ -37,9 +39,10 @@ from .key_dependency import (
     RUN_CIPHERS,
     EnvelopeDependency,
     KeyDependency,
+    ManagedGeneration,
     RetainedDependencies,
     archive_ciphers,
-    checkpoint_run_ids,
+    check_nested_dependencies,
     cohort_descriptors,
     descriptor_fields,
     evidence_rows,
@@ -52,12 +55,14 @@ from .key_dependency import (
     raft_transfer_roles,
     raft_wrapper_suites,
     repository_descriptors,
+    require_checkpoint_manifest,
     require_descriptors,
     restore_spool_descriptors,
     source_artifact_cipher,
     transfer_descriptors,
     valid_cipher_count,
 )
+from .native import check_backup_id
 from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -188,13 +193,44 @@ def raft_directory_ciphers(copy):
     return frozenset(suites), manifest["unverified_checkpoints"] == 0
 
 
+# These claims are meaningful only at the level that decodes them. In
+# particular, a provider projection must not silently discard an additional
+# application key or a second set of managed table descriptors.
+SINGLE_KEY_FIELDS = frozenset({"wrapping_key_id", "key_dependency"})
+TABLE_KEY_FIELDS = frozenset(
+    {"file_wrapping_key_id", "field_wrapping_key_id", "key_dependencies"}
+)
+COMPONENT_FIELDS = (
+    SINGLE_KEY_FIELDS
+    | TABLE_KEY_FIELDS
+    | {
+        "data_key_id",
+        "wrappers",
+        "native_primaries",
+        "tables",
+        "managed_tables",
+        "ordinary_tables",
+    }
+)
+
+
+def _check_component_fields(row, allowed):
+    if not (COMPONENT_FIELDS - allowed).isdisjoint(row):
+        raise ValueError("unexpected key claim outside its retained component")
+
+
+def _check_leaf(row, *, table=False):
+    # A nested primary is an envelope only, never an independent journal
+    # inventory. Its outer artifact must account for any recovery components.
+    check_nested_dependencies(None, row)
+    _check_component_fields(row, TABLE_KEY_FIELDS if table else SINGLE_KEY_FIELDS)
+
+
 def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
     validate_archive_metadata(fmt, copy)
     spools = restore_spool_descriptors(copy, owner=owner)
-    if fmt != "directory_key" and "quepaxa_generation" in copy:
-        raise ValueError("unexpected QuePaxa generation evidence")
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
         raise ValueError("invalid index LSM scope")
     components = []
@@ -208,7 +244,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     else:
         envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
 
-    def add(role, key, member=None, suites=(), *, descriptor=None):
+    def add(role, key, member=None, suites=(), *, descriptor=None, generation=None):
         components.append(
             KeyDependency(
                 fmt,
@@ -217,6 +253,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 member,
                 ciphers=frozenset(suites),
                 envelope=descriptor,
+                managed_generation=generation,
             )
         )
 
@@ -246,6 +283,14 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         or fmt in RAFT_WRAPPER_ROLES
         or fmt == "native_repository"
     )
+    allowed = {"wrappers"} if wrapped else set(SINGLE_KEY_FIELDS)
+    if fmt == "managed_afe":
+        allowed.update(("tables", "ordinary_tables"))
+    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        allowed.add("native_primaries")
+    elif fmt in ARTIFACT_ROOTS:
+        allowed.add("data_key_id")
+    _check_component_fields(copy, allowed)
     if (
         ("wrappers" in copy) != wrapped
         or ("wrapping_key_id" in copy) == wrapped
@@ -257,6 +302,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         wrappers = evidence_rows(copy["wrappers"])
         if not wrappers:
             raise ValueError("missing retained wrappers")
+        for row in wrappers:
+            _check_leaf(row)
         descriptors = {}
         if fmt in RAFT_COHORT_COMPONENTS:
             descriptors = cohort_descriptors(copy)
@@ -278,6 +325,10 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     descriptor=descriptors.get((row["role"], row["path"])),
                 )
         elif fmt == "native_repository":
+            # Historical key-only receipts can omit the backup ID. When
+            # supplied it must be a valid native publication reference.
+            if "backup_id" in copy:
+                check_backup_id(copy["backup_id"])
             if type(copy["verified_object_count"]) is not int or copy[
                 "verified_object_count"
             ] != len(wrappers):
@@ -328,13 +379,16 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if pairs and envelope is None:
                 raise ValueError("missing managed archive stream descriptor")
             for table in tables:
+                _check_leaf(table, table=True)
                 pair = pairs.get(table["table"], {})
+                generation = ManagedGeneration.from_table(table) if pair else None
                 add(
                     "file",
                     table["file_wrapping_key_id"],
                     table["table"],
                     managed_suites(table, "primary_file", check_ciphers, flat=True),
                     descriptor=pair.get("file"),
+                    generation=generation,
                 )
                 add(
                     "field",
@@ -342,9 +396,11 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     table["table"],
                     managed_suites(table, "primary_field", check_ciphers, flat=True),
                     descriptor=pair.get("field"),
+                    generation=generation,
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             for row in copy["native_primaries"]:
+                _check_leaf(row)
                 inner, classified = native_primary_ciphers(row)
                 add(
                     "primary",
@@ -358,6 +414,31 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             if check_ciphers:
                 unknown = copy["native_unclassified_artifacts"]
                 complete = complete and type(unknown) is int and unknown == 0
+    elif fmt in SEEDS:
+        _check_leaf(copy)
+        metadata = fmt == "metadata_seed"
+        manifest = copy.get("manifest_bytes") if metadata else 0
+        if (
+            copy.get(SEEDS[fmt].validation) is not True
+            or copy["archive_cipher"] != "aes256-gcm"
+            or copy["envelope_cipher"] != "aes256-gcm"
+            or not re.fullmatch("[0-9a-f]{32}", copy["object_id"])
+            or type(copy["size_bytes"]) is not int
+            or type(copy["payload_bytes"]) is not int
+            or type(manifest) is not int
+            or (metadata and manifest != 8)
+            or not (0 if metadata else 1)
+            <= copy["payload_bytes"]
+            < copy["size_bytes"] - manifest
+        ):
+            raise ValueError("invalid standby seed evidence")
+        add(
+            "backup_stream",
+            copy["wrapping_key_id"],
+            copy["generation"],
+            backup_suites(copy),
+            descriptor=envelope,
+        )
     elif fmt == LAKE_CACHE_FORMAT:
         if (
             copy["scope"] != "antfly/lake-range-cache/v1"
@@ -413,8 +494,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             )
     else:
         if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
-            if "run_ids" in copy:
-                checkpoint_run_ids(copy["run_ids"], copy.get("run_cipher_counts"))
+            require_checkpoint_manifest(copy)
             suites = suite(copy.get("manifest_cipher")) | counts(
                 "run_cipher_counts", RUN_CIPHERS
             )
@@ -431,11 +511,11 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
-            for scope, descriptor in spools.items():
+            for slot, descriptor in spools.items():
                 add(
                     "restore_spool",
                     descriptor.key_reference,
-                    scope,
+                    slot,
                     {descriptor.cipher},
                     descriptor=descriptor,
                 )
@@ -507,8 +587,16 @@ def s3_dependencies(copy, check_ciphers):
     """S3 reports name the archive suite and managed table list differently."""
     fmt = copy.get("format", "afe")
     validate_archive_metadata(fmt, copy)
-    if fmt != "directory_key" and "quepaxa_generation" in copy:
-        raise ValueError("unexpected QuePaxa generation evidence")
+    check_nested_dependencies(fmt, copy)
+    allowed = set(SINGLE_KEY_FIELDS)
+    if fmt == "managed_afe":
+        allowed.update(("tables", "ordinary_tables", "managed_tables"))
+    _check_component_fields(copy, allowed)
+    if (
+        copy.get("stream_id", copy.get("object_id")) != copy.get("object_id")
+        or copy.get("archive_cipher", copy["cipher"]) != copy["cipher"]
+    ):
+        raise ValueError("conflicting S3 archive identity or cipher")
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],
@@ -642,6 +730,8 @@ def validate_root_evidence(row):
 def retirement_result(args, copy, evidence):
     retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
     try:
+        if "format" in evidence and evidence["format"] != copy["format"]:
+            raise ValueError("retained evidence differs from inventory format")
         row = {"format": copy["format"], **evidence}
         if getattr(args, "require_key_descriptors", False):
             require_descriptors(row)

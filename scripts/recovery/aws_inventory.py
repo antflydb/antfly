@@ -21,7 +21,9 @@ import re
 from .archives import managed_table_inventory
 from .evidence import VerificationError, unique_fields
 from .key_dependency import evidence_rows
+from .object_inventory import valid_object_text
 from .retirement_targets import KMS_KEY_ARN
+from .snapshots import backup_point_identity
 
 
 S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
@@ -90,20 +92,23 @@ def validate_backup_vault_report(vault, points):
     validate_backup_points({p["recovery_point_arn"]: p for p in points})
 
 
-def backup_point_bindings(vault):
+def backup_point_bindings(vault, account):
     """Reconcile lifecycle state and both sides of shared parent-child relationships."""
     points = vault["recovery_points"]
+    identities = {}
     children = {}
     for point in points:
+        arn = point["recovery_point_arn"]
+        identities[arn] = backup_point_identity(account, arn)
         parent = point.get("parent_recovery_point_arn")
         if parent is not None:
-            children.setdefault(parent, set()).add(point["recovery_point_arn"])
+            children.setdefault(parent, set()).add(identities[arn])
     for point in points:
         arn = point["recovery_point_arn"]
         yield (
-            ("backup_membership", arn),
+            ("backup_membership", identities[arn]),
             (
-                point.get("parent_recovery_point_arn"),
+                identities.get(point.get("parent_recovery_point_arn")),
                 frozenset(children.get(arn, ())),
                 point.get("encrypted"),
                 point.get("status"),
@@ -157,6 +162,7 @@ def backup_vault_inventory(raw, account, region):
                 "invalid or duplicate backup vault scope or inventory"
             )
         points = {}
+        identities = set()
         for entry in vault["recovery_points"]:
             if not isinstance(entry, dict) or entry.keys() != {
                 "recovery_point_arn",
@@ -172,26 +178,49 @@ def backup_vault_inventory(raw, account, region):
                 raise VerificationError(
                     "invalid or duplicate recovery point ARN or key"
                 )
+            identity = backup_point_identity(account, point)
+            if identity in identities:
+                raise VerificationError("duplicate physical recovery point in vault")
+            identities.add(identity)
             points[point] = entry["kms_key_arn"]
         vaults[arn] = (vault["kms_key_arn"], source, points)
     return vaults
 
 
 def s3_version_ref(prefix, key, version):
-    if not isinstance(key, str) or not key.startswith(prefix) or "\0" in key:
+    if not valid_object_text(key) or not key.startswith(prefix):
         raise VerificationError("invalid object key in S3 retirement scope")
-    if not isinstance(version, str) or version in ("", "null") or "\0" in version:
+    if not valid_object_text(version) or version == "null" or not version.strip():
         raise VerificationError("expected a non-null S3 version ID")
     return key, version
+
+
+def s3_encryption(algorithm, enabled):
+    """Normalize the encryption observations used at acquisition and replay."""
+    # S3 can omit a disabled flag on the wire. A captured observation always
+    # records a boolean. Dual-layer KMS cannot use S3 Bucket Keys.
+    if (
+        not isinstance(algorithm, str)
+        or algorithm not in S3_KMS_ALGORITHMS
+        or type(enabled) is not bool
+        or (enabled and algorithm != "aws:kms")
+    ):
+        raise VerificationError("invalid S3 encryption algorithm or bucket key flag")
+    return algorithm, enabled
 
 
 def validate_s3_heads(report, identities):
     pending = report.get("pending_multipart_uploads")
     if type(pending) is not int or pending != 0:
         raise ValueError("missing or nonempty S3 multipart upload inventory")
-    keys = {key for key, _ in identities}
+    # A latest delete marker can hide every archived version of a key.
+    # Apply the same identity rules to each retained version as to its head.
+    prefix = report["prefix"]
+    if not valid_object_text(prefix, allow_empty=True):
+        raise ValueError("invalid S3 inventory prefix")
+    keys = {s3_version_ref(prefix, key, version)[0] for key, version in identities}
     heads = set()
-    deleted = 0
+    deleted = set()
     for row in evidence_rows(report["latest_versions"]):
         ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
         key = ref[0]
@@ -199,24 +228,41 @@ def validate_s3_heads(report, identities):
         if type(marker) is not bool or key in heads or marker == (ref in identities):
             raise ValueError("inconsistent S3 latest version evidence")
         heads.add(key)
-        deleted += marker
+        if marker:
+            deleted.add(ref)
+    # The latest marker (if any) is already accounted for by the head.
+    # Require an explicit identity for every older marker so overlapping
+    # scopes can compare their full histories even when the counts agree.
+    for row in evidence_rows(report.get("noncurrent_delete_markers", [])):
+        if row.keys() != {"object_key", "version_id"}:
+            raise ValueError("invalid S3 noncurrent delete marker")
+        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
+        if ref[0] not in heads or ref in identities or ref in deleted:
+            raise ValueError("inconsistent S3 noncurrent delete marker")
+        deleted.add(ref)
     count = report["delete_marker_count"]
-    if (
-        type(count) is not int
-        or count < deleted
-        or (count and not heads)
-        or not keys.issubset(heads)
-    ):
+    if type(count) is not int or count != len(deleted) or not keys.issubset(heads):
         raise ValueError("incomplete S3 latest version evidence")
+
+    s3_encryption(report.get("bucket_encryption"), report.get("bucket_key_enabled"))
+    for copy in evidence_rows(report["copies"]):
+        s3_encryption(
+            copy.get("object_encryption"), copy.get("object_bucket_key_enabled")
+        )
+
+
+def kms_key_in_region(arn, region):
+    """A multi-region KMS key still has a distinct ARN for each replica."""
+    return (
+        isinstance(arn, str)
+        and KMS_KEY_ARN.fullmatch(arn) is not None
+        and arn.split(":", 4)[3] == region
+    )
 
 
 def validate_s3_key(arn, region):
     """SSE-KMS uses the bucket's region, including for shared and multi-region keys."""
-    if (
-        not isinstance(arn, str)
-        or not KMS_KEY_ARN.fullmatch(arn)
-        or arn.split(":", 4)[3] != region
-    ):
+    if not kms_key_in_region(arn, region):
         raise VerificationError(
             "expected an immutable KMS key ARN in the S3 bucket region"
         )
@@ -230,6 +276,7 @@ def s3_retirement_inventory(raw, args):
         or inventory["version"] != 1
         or (inventory["bucket"], inventory["bucket_owner"], inventory["prefix"])
         != (args.bucket, args.bucket_owner, args.prefix)
+        or not valid_object_text(inventory["prefix"], allow_empty=True)
         or not isinstance(inventory["copies"], list)
     ):
         raise VerificationError("expected a version 1 inventory for the exact S3 scope")

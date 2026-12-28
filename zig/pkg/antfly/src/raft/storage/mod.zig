@@ -52,10 +52,32 @@ pub const BootstrapSource = union(enum) {
     },
 };
 
+pub const ReplicaStateBackend = enum { file_image, wal };
+
 pub const ReplicaPathLayout = struct {
     root_dir: []const u8,
     log_dir: []const u8,
     snapshot_dir: []const u8,
+
+    /// Both backends share the snapshot directory and collect orphans from
+    /// their own durable cursor. Under the root lock, reject a foreign cursor
+    /// before an empty recovery could collect the other owner's snapshots.
+    pub fn requireBackend(self: ReplicaPathLayout, io: std.Io, backend: ReplicaStateBackend) !void {
+        const log = std.Io.Dir.cwd().openDir(io, self.log_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer log.close(io);
+        const foreign: []const u8 = switch (backend) {
+            .file_image => "state-wal",
+            .wal => "state.bin",
+        };
+        _ = log.statFile(io, foreign, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        return error.ReplicaStateBackendMismatch;
+    }
 
     pub fn initForReplica(alloc: std.mem.Allocator, base_dir: []const u8, group_id: u64, replica_id: u64) !ReplicaPathLayout {
         const root_dir = try std.fmt.allocPrint(alloc, "{s}/group-{d}/replica-{d}", .{ base_dir, group_id, replica_id });

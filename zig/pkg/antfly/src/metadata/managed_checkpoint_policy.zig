@@ -23,13 +23,40 @@ const group_ids = local.common_group_ids;
 
 const magic = "AFCPQF1\x00";
 
+/// Immutable receipt selected by the committed activation and current
+/// bootstrap roster. The digest also pins the authenticated ancestry.
+pub const Handoff = struct {
+    published: Activation,
+    checksum: [32]u8,
+    /// Present only while the predecessor is fenced by another reservation.
+    operation: ?[32]u8 = null,
+};
+
+pub const HandoffRead = struct {
+    terminal: Handoff,
+    prior: ?Handoff = null,
+
+    pub fn selected(self: HandoffRead) Handoff {
+        return self.prior orelse self.terminal;
+    }
+};
+
 /// Read the retained policy together with the current pinned identities of
 /// the requesting voter and its peer. The ticket authenticates the requester.
 pub const Query = struct {
     ticket: @import("managed_table_file.zig").TicketRequest,
     peer: u64,
     cohort: [32]u8,
+    /// Only snapshot transfer needs the exact, current file reservation.
+    include_transfer_binding: ?bool = null,
     include_activation_intent: ?bool = null,
+    handoff: ?HandoffRead = null,
+    /// Scope this read to one committed replacement for a current member
+    /// of either roster. A nested handoff is bound to the same operation.
+    assignment: ?[32]u8 = null,
+    /// Pre-reservation read from the activated seal donor. Mutually
+    /// exclusive with a committed assignment or historical read.
+    preview: ?@import("managed_checkpoint_preview.zig").Request = null,
     activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
 };
 
@@ -51,6 +78,25 @@ pub const Authority = struct {
         if (!std.crypto.timing_safe.eql([32]u8, self.cohort, commitment)) return error.StoreRootEnrollmentChanged;
         const digest = try @import("managed_table_file.zig").ReservationOffer.digest(a, plan);
         if (!std.crypto.timing_safe.eql([32]u8, self.file_plan_digest, digest)) return error.StoreRootEnrollmentChanged;
+    }
+};
+
+/// A single linearizable read binds the pins and activation to the same
+/// verified bootstrap ticket. Never accept an ordinary authority reply in
+/// its place. In particular, the cohort alone does not bind the file ID.
+pub const TransferAuthority = struct {
+    pub const max_wire_bytes = Authority.max_wire_bytes + 8 * 1024;
+
+    policy: Authority,
+    plan: @import("managed_table_file.zig").Plan,
+    reporter: u64,
+    peer: @import("store_root_enrollment.zig").Identity,
+
+    pub fn requireCurrent(self: *const TransferAuthority, plan: @import("managed_table_file.zig").Plan, reporter: u64, peer: u64) !void {
+        const commitment = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(self.plan, plan) or self.reporter != reporter or self.peer.node_id != peer or
+            peer == plan.identity.node_id or !std.crypto.timing_safe.eql([32]u8, self.policy.cohort, commitment))
+            return error.StoreRootEnrollmentChanged;
     }
 };
 
@@ -135,14 +181,35 @@ pub fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
     return group;
 }
 
-pub fn validateSnapshotRow(prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8) !void {
+pub fn decodeSnapshotRow(prefix: []const u8, row_key: []const u8, raw: []const u8) !Activation {
     const group = (try dataGroupForKey(prefix, row_key)) orelse return error.InvalidCheckpointProofPolicy;
-    _ = try readActivation(.{ .metadata_incarnation = cluster, .data_group = group }, raw);
+    const current = try Activation.decode(raw);
+    if (current.scope.data_group != group) return error.InvalidCheckpointProofPolicy;
+    return current;
+}
+
+/// A floor is only meaningful with its own ordered, enrolled roster. The
+/// snapshot and standby validators verify every cohort signature once, at
+/// the cohort row. Bind that exact row here before admitting the policy.
+pub fn validateSnapshotRow(metadata_group: u64, prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8, rows: anytype) !void {
+    const current = try decodeSnapshotRow(prefix, row_key, raw);
+    if (!std.meta.eql(current.scope.metadata_incarnation, cluster)) return error.InvalidCheckpointProofPolicy;
+    const cohort = @import("managed_replica_cohort.zig");
+    var buf: [128]u8 = undefined;
+    const address = try cohort.key(&buf, metadata_group, current.scope.data_group);
+    const bytes = if (comptime @typeInfo(@TypeOf(rows.get(address))) == .optional)
+        rows.get(address) orelse return error.InvalidCheckpointProofPolicy
+    else
+        rows.get(address) catch |err| switch (err) {
+            error.NotFound => return error.InvalidCheckpointProofPolicy,
+            else => return err,
+        };
+    if (!std.mem.eql(u8, &current.cohort, &cohort.durableDigest(bytes))) return error.InvalidCheckpointProofPolicy;
 }
 
 /// Resolve the floor for a live route from the current catalog image.
-/// The cohort at activation is evidence of rollout, while later admitted
-/// cohorts of the same group continue to inherit the strict policy.
+/// This determines the minimum policy across membership changes. A live
+/// transfer additionally checks the roster via readCohortActivation.
 pub fn requiresMldsa87(scope: Scope, raw: ?[]const u8) !bool {
     return (try readActivation(scope, raw)) != null;
 }
@@ -153,6 +220,14 @@ pub fn readActivation(scope: Scope, raw: ?[]const u8) !?Activation {
     const current = try Activation.decode(encoded);
     if (!std.meta.eql(scope, current.scope)) return error.InvalidCheckpointProofPolicy;
     return current;
+}
+
+/// A retained floor still prohibits downgrade after a membership change,
+/// but it is not an approval of a different set of signing roots.
+pub fn readCohortActivation(scope: Scope, raw: ?[]const u8, cohort: [32]u8) !?Activation {
+    const active = (try readActivation(scope, raw)) orelse return null;
+    if (!std.mem.eql(u8, &active.cohort, &cohort)) return error.CheckpointActivationChanged;
+    return active;
 }
 
 /// Compare one live row to its authenticated replacement before installing
@@ -251,6 +326,58 @@ test "managed checkpoint proof binds the exact physical file within a cohort and
     try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.value.requirePlan(a, stale));
 }
 
+test "managed checkpoint activation transfer requires the current reservation and bounded pin pair" {
+    const a = std.testing.allocator;
+    const enrollment = @import("store_root_enrollment.zig");
+    const wide = std.math.maxInt(u64);
+    const local_identity: enrollment.Identity = .{
+        .metadata_incarnation = @splat(255),
+        .node_id = wide,
+        .store_id = wide,
+        .root_incarnation = std.math.maxInt(u128),
+        .public_key = @splat(255),
+        .pq_key_id = @splat(255),
+    };
+    var remote = local_identity;
+    remote.node_id -= 1;
+    remote.store_id -= 1;
+    const pin: enrollment.PqPin = .{ .key_id = @splat(255), .public_key = @splat(255) };
+    const reply: TransferAuthority = .{
+        .policy = .{ .cohort = @splat(255), .policy_revision = wide, .local = pin, .remote = pin },
+        .reporter = wide,
+        .peer = remote,
+        .plan = .{
+            .identity = local_identity,
+            .group = .{
+                .metadata_incarnation = local_identity.metadata_incarnation,
+                .metadata_group_id = wide,
+                .group_id = wide - 1,
+                .namespace = .{ .table_id = wide, .shard_id = wide, .range_id = wide },
+            },
+            .replica_id = wide,
+            .primary_policy = @splat(255),
+            .policy_id = @splat(255),
+            .policy_digest = @splat(255),
+            .expected = .{ .file_id = @splat(255), .owner_binding = @splat(255), .installed_digest = @splat(255) },
+            .cohort_digest = @splat(255),
+        },
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, reply, .{});
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len <= TransferAuthority.max_wire_bytes);
+    const parsed = try std.json.parseFromSlice(TransferAuthority, a, bytes, .{});
+    defer parsed.deinit();
+    try parsed.value.requireCurrent(reply.plan, wide, remote.node_id);
+    var other = reply.plan;
+    other.expected.file_id[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(other, wide, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide - 1, remote.node_id));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, parsed.value.requireCurrent(reply.plan, wide, local_identity.node_id));
+    const ordinary = try std.json.Stringify.valueAlloc(a, reply.policy, .{});
+    defer a.free(ordinary);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(TransferAuthority, a, ordinary, .{}));
+}
+
 test "managed checkpoint activation survives cold decode and rejects policy rewind" {
     const t = std.testing;
     const scope: Scope = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .data_group = 37 };
@@ -274,6 +401,10 @@ test "managed checkpoint activation survives cold decode and rejects policy rewi
     replacement_bytes = try replacement.encode();
     try requireRetained(scope, &encoded, &replacement_bytes, 52);
     try t.expect(try requiresMldsa87(scope, &replacement_bytes));
+    try t.expectEqual(@as(?Activation, null), try readCohortActivation(scope, null, activation.cohort));
+    try t.expectError(error.CheckpointActivationChanged, readCohortActivation(scope, &encoded, replacement.cohort));
+    try t.expectError(error.CheckpointActivationChanged, readCohortActivation(scope, &replacement_bytes, activation.cohort));
+    try t.expectEqual(@as(?Activation, replacement), try readCohortActivation(scope, &replacement_bytes, replacement.cohort));
     replacement.scope.data_group += 1;
     replacement_bytes = try replacement.encode();
     try t.expectError(error.InvalidCheckpointProofPolicy, requiresMldsa87(scope, &replacement_bytes));

@@ -612,8 +612,9 @@ pub const native_reporter_pq_version: u16 = 384;
 pub const remote_parent_loss_version: u16 = 385;
 /// A registered unclean parent boot can fence its own unlogged FK work.
 pub const parent_boot_loss_version: u16 = 386;
-/// Split publication, successor readiness and native Raft return require
-/// an enrolled ML-DSA-87 proof alongside the classical root signature.
+/// Split publication, successor readiness, QuePaxa schema replay and native
+/// Raft return require an enrolled ML-DSA-87 proof alongside the classical
+/// root signature.
 pub const consensus_proof_version: u16 = 387;
 /// SELinux authority updates and approvals carry mandatory ML-DSA-87
 /// verifiers and signatures, including reenrollment after withdrawal.
@@ -621,7 +622,15 @@ pub const sql_selinux_approval_version: u16 = 388;
 /// QuePaxa successor plans retain the authenticated initial placement
 /// proof of a published relation after its private reservation is released.
 pub const quepaxa_generation_successor_version: u16 = 389;
-pub const current_version: u16 = quepaxa_generation_successor_version;
+/// Signed successor intents and archived proof chains are mutually
+/// dependent. Older voters cannot decode the transition or its snapshot.
+pub const managed_checkpoint_successor_version: u16 = 390;
+/// The receiver validates the source and locally publishes a transferred
+/// vector candidate only after applying its owning document.
+pub const split_vector_bootstrap_version: u16 = 391;
+/// Version 2 merge records seal base vector producers before snapshotting.
+pub const guarded_vector_merge_version: u16 = 392;
+pub const current_version: u16 = guarded_vector_merge_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -877,7 +886,7 @@ pub const Activation = struct {
     }
 };
 
-fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
+pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
     const parsed = std.json.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -886,21 +895,56 @@ fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     defer parsed.deinit();
     const value = parsed.value;
     if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+        (value.version >= entry_catalog_revision_version and std.mem.allEqual(u8, &value.membership_fingerprint, 0)) or
         !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
         return error.InvalidProofActivation;
     return value;
 }
 
-/// For enrolled signers the activation itself gates fresh installation and
-/// retirement proofs. Replaying an older cut must not disable either check.
+/// Preserve the first PQ enrollment decoder and every subsequent floor.
+/// Incremental replay may update the activation without touching the rows
+/// whose proofs depend on it, including native restores and checkpoint grants.
 /// A new voter set may re-activate the same protocol in this incarnation.
 pub fn requireRetainedProofActivation(alloc: std.mem.Allocator, before: ?[]const u8, after: ?[]const u8) !void {
     const next = if (after) |bytes| try decodeActivation(alloc, bytes) else null;
     const prior = try decodeActivation(alloc, before orelse return);
-    if (prior.version < managed_file_installation_pq_version) return;
+    if (prior.version < pq_store_root_version) return;
     const replacement = next orelse return error.InvalidProofActivation;
     if (replacement.version < prior.version or !std.meta.eql(prior.incarnation, replacement.incarnation))
         return error.InvalidProofActivation;
+}
+
+test "metadata table topology protocol preserves ML-DSA activation from the first enrollment decoder" {
+    const a = std.testing.allocator;
+    var activation: Activation = .{
+        .version = entry_catalog_revision_version - 1,
+        .incarnation = "11111111111111111111111111111111".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(0),
+    };
+    const legacy = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(legacy);
+    try requireRetainedProofActivation(a, null, legacy);
+    activation.version = entry_catalog_revision_version;
+    const missing = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, legacy, missing));
+
+    activation.membership_fingerprint = @splat(7);
+    activation.version = pq_store_root_version - 1;
+    var previous = try std.json.Stringify.valueAlloc(a, activation, .{});
+    defer a.free(previous);
+    try requireRetainedProofActivation(a, previous, null);
+    while (activation.version < current_version) {
+        activation.version += 1;
+        const active = try std.json.Stringify.valueAlloc(a, activation, .{});
+        errdefer a.free(active);
+        try requireRetainedProofActivation(a, previous, active);
+        try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, active, previous));
+        try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, active, null));
+        a.free(previous);
+        previous = active;
+    }
 }
 
 test "metadata table topology protocol preserves ML-DSA proof requirements across replay" {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
@@ -96,10 +97,7 @@ pub fn createScratch(alloc: std.mem.Allocator, io: std.Io, replica_root: []const
 }
 
 pub fn removeScratch(io: std.Io, directory: []const u8) void {
-    const protection = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(protection);
-    std.Io.Dir.cwd().deleteTree(io, directory) catch |err|
-        std.log.warn("native backup scratch cleanup failed err={s}", .{@errorName(err)});
+    snapshot_files.discardScratch(io, directory);
 }
 
 pub const Port = local.runtime_callback_abi.RequestPort(Request, local.api_operation.RequestContext, Capture);

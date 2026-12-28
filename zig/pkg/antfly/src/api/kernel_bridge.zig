@@ -290,6 +290,7 @@ fn createOpaqueServer(
 ) !OpaqueApiHttpServer {
     const functions = try validateFunctionTable();
     var cfg_copy = cfg;
+    const session_borrow: ?abi.native_abi.IoBorrow = if (cfg.session_directory_key) |key| .init(&key.io) else null;
     const api_io = if (cfg.backend_runtime) |runtime| runtime.apiIo() else null;
     const api_network_io = if (cfg.backend_runtime) |runtime| runtime.apiNetworkIo() else null;
     const api_filesystem_io = if (cfg.backend_runtime) |runtime| runtime.apiFilesystemIo() else null;
@@ -324,6 +325,7 @@ fn createOpaqueServer(
         .cfg = &cfg_copy,
         .cfg_contract = .of(server_mod.ApiHttpServerConfig),
         .runtime_io = if (cfg.backend_runtime != null) &runtime_io else null,
+        .session_io = if (session_borrow) |*borrow| borrow else null,
         .source = &source_copy,
         .source_contract = .of(server_mod.StatusSource),
         .table_reads = &reads_copy,

@@ -142,6 +142,7 @@ pub fn mark(alloc: std.mem.Allocator, txn: anytype, authority: publication.Autho
     const state = (try loadAt(alloc, txn, enrollment_key)) orelse return;
     defer state.deinit(alloc);
     if (!std.meta.eql(state.authority, authority)) return; // Next epoch needs its own baseline.
+    if (try @import("merge_state.zig").retainedAfterRollback(alloc, txn, document)) return;
     // Enrollment never reads or rewrites potentially huge scan checkpoints.
     const revision_key = scopedPrefix(revision_prefix, authority, state.root);
     const revision = std.math.add(u64, try count(txn, &revision_key), 1) catch return error.ResourceLimitExceeded;
@@ -466,6 +467,28 @@ pub const PendingRow = struct {
 
 // Call only after revalidating a native completion witness.
 fn settle(txn: anytype, authority: publication.Authority, root: u128, selected: []const u8, revision: u64) !bool {
+    return removePending(txn, authority, root, selected, revision);
+}
+
+/// The matching rollback is the authority to drop enrollment, independently
+/// of whether this source had already reached a terminal outcome.
+pub fn withdrawRetained(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, document: []const u8) !void {
+    if (!try @import("merge_state.zig").retainedAfterRollback(alloc, txn, document)) return error.MergeRangeStateMismatch;
+    const state = (try loadAt(alloc, txn, enrollment_key)) orelse return;
+    defer state.deinit(alloc);
+    if (!std.meta.eql(state.authority, authority)) return;
+    const prefix = scopedPrefix(pending_prefix, authority, state.root);
+    var i: usize = 0;
+    while (i < state.requirements.len) : (i += 32) {
+        const selected = try std.mem.concat(alloc, u8, &.{ &prefix, state.requirements[i..][0..32], document });
+        defer alloc.free(selected);
+        if (try optionalRevision(txn, selected)) |revision| {
+            if (!try removePending(txn, authority, state.root, selected, revision)) return error.ArtifactCatalogDrift;
+        }
+    }
+}
+
+fn removePending(txn: anytype, authority: publication.Authority, root: u128, selected: []const u8, revision: u64) !bool {
     if (try optionalRevision(txn, selected) != revision) return false;
     const prefix = scopedPrefix(pending_prefix, authority, root);
     if (!std.mem.startsWith(u8, selected, &prefix) or selected.len < prefix.len + 32) return error.ArtifactCatalogCorrupt;
@@ -1128,6 +1151,33 @@ test "privacy ordered artifact inventory producer readiness revisits enrollment 
     try mark(a, &memory, authority, "a");
     try std.testing.expect(try advanceSweep(&memory, &resumed, last, ""));
     try std.testing.expectEqual(@as(u64, 2), try count(&memory, &counterKey(authority, 1, id)));
+}
+
+test "ordered artifact inventory rollback withdraws only retained producer readiness" {
+    const a = std.testing.allocator;
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = (@import("artifact_inventory.zig").Catalogs{}).digest() };
+    const ids = [_][32]u8{ @splat(3), @splat(4) };
+    var memory: TestStore = .{};
+    defer memory.deinit();
+    try storeEnrollment(a, &memory, .{ .raw = &.{}, .authority = authority, .root = 1, .revision = 0, .baseline = true, .requirements = std.mem.asBytes(&ids), .cursor = "", .work_cursor = "", .bound = "" });
+    try putNumber(&memory, &scopedPrefix(revision_prefix, authority, 1), 0);
+    for (ids) |id| try putNumber(&memory, &counterKey(authority, 1, id), 0);
+    try mark(a, &memory, authority, "a");
+    try mark(a, &memory, authority, "n");
+    const merge = @import("merge_state.zig");
+    const ranges = @import("range_state.zig");
+    const state: merge.State = .{ .phase = .rolled_back, .transition_id = 1, .donor_group_id = 2, .receiver_group_id = 3, .receiver_base_range = .{ .start = "a", .end = "m" }, .merged_range = .{ .start = "a", .end = "" } };
+    var encoded: std.ArrayListUnmanaged(u8) = .empty;
+    defer encoded.deinit(a);
+    try merge.encode(&encoded, a, state);
+    try memory.put(merge.key, encoded.items);
+    const range = try ranges.encodeRangeAlloc(a, state.receiver_base_range);
+    defer a.free(range);
+    try memory.put(ranges.range_key, range);
+    try std.testing.expectError(error.MergeRangeStateMismatch, withdrawRetained(a, &memory, authority, "a"));
+    for (0..2) |_| try withdrawRetained(a, &memory, authority, "n");
+    try mark(a, &memory, authority, "n");
+    for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try count(&memory, &counterKey(authority, 1, id)));
 }
 
 test "privacy ordered artifact inventory producer readiness isolates streams and fences duplicate stale completion" {

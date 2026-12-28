@@ -3891,7 +3891,9 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 required = @max(required, if (command == .apply_sql_policy_publication) metadata_topology_protocol.guarded_publication_version else metadata_topology_protocol.bound_catalog_incarnation_version);
         },
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| {
-            if (record.artifact_sources_protocol_version >= 4) {
+            if (record.artifact_sources_protocol_version >= metadata_table_manager.split_vector_protocol_version) {
+                required = @max(required, metadata_topology_protocol.split_vector_bootstrap_version);
+            } else if (record.artifact_sources_protocol_version >= 4) {
                 required = @max(required, metadata_topology_protocol.index_alias_lifecycle_version);
             } else if (record.artifact_sources_protocol_version >= 3) required = @max(required, @max(metadata_topology_protocol.index_aliases_version, metadata_topology_protocol.source_control_version));
         },
@@ -4653,7 +4655,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (try @import("catalog_lifecycle.zig").decoder(a, command)) |version| return version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .apply_store_root_enrollment => return metadata_topology_protocol.store_root_enrollment_version,
+        .apply_store_root_enrollment => |bytes| return @import("store_root_enrollment.zig").Request.decoderVersion(a, bytes),
         .ack_initial_fk_retirement => |bytes| return @import("fk_initial_retirement_wire.zig").AckRequest.decoderVersion(a, bytes),
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
@@ -5293,12 +5295,12 @@ test "native primary preparation coordinator requires setting authority" {
         .key = "\x00\x00__api_restore_jobs__:0000000000000001",
         .value = "{\"source_kind\":\"native_encrypted_table\"}",
     } };
-    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, native_job));
-    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, native_job));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
     var signed_native_job = native_job;
     signed_native_job.create_restore_job.value = "{\"format_version\":8,\"source_kind\":\"native_encrypted_table\"}";
     try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, signed_native_job));
-    try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
     const restore_wire = try std.json.Stringify.valueAlloc(a, .{
@@ -10512,7 +10514,7 @@ pub const MetadataHttpService = struct {
         var owned_backend_runtime: ?backend_runtime_mod.BackendRuntimeHandle = null;
         errdefer if (owned_backend_runtime) |*runtime| runtime.deinit();
         const backend_runtime = cfg.backend_runtime orelse blk: {
-            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{});
+            owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .catalog_server);
             break :blk owned_backend_runtime.?.ptr();
         };
         var http_deps = deps.http;
@@ -10604,7 +10606,7 @@ pub const MetadataHttpService = struct {
         self.backend_runtime_mutex.lockUncancelable(std.Options.debug_io);
         defer self.backend_runtime_mutex.unlock(std.Options.debug_io);
         if (self.backend_runtime == null) {
-            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .{});
+            self.owned_backend_runtime = try backend_runtime_mod.BackendRuntimeHandle.init(self.alloc, .catalog_server);
             self.backend_runtime = self.owned_backend_runtime.?.ptr();
         }
         if (self.backend_runtime) |runtime| return runtime;
@@ -17447,6 +17449,55 @@ test "metadata service reallocation barrier covers configured and transitional m
     );
     defer std.testing.allocator.free(required);
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 6 }, required);
+}
+
+test "metadata table topology protocol preserves ML-DSA checkpoint activation through learner promotion and voter replacement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const backend = .{ .alloc = a };
+    const protocol = metadata_topology_protocol;
+    const cluster: metadata_mod.MetadataClusterIncarnation = @splat('4');
+    var nodes = [_]u64{ 1, 2, 3, 4, 5 };
+    const initial = nodes[0..3];
+    const final = nodes[2..];
+    const all = &nodes;
+    const states = [_]raft_engine.core.ConfState{
+        .{ .voters = initial },
+        .{ .voters = initial, .learners = nodes[3..] },
+        .{ .voters = all, .voters_outgoing = initial },
+        .{ .voters = all },
+        .{ .voters = final, .voters_outgoing = all, .learners_next = nodes[0..2] },
+        .{ .voters = final, .learners = nodes[0..2] },
+        .{ .voters = final },
+    };
+    var first: ?[]const u8 = null;
+    var previous: ?[]const u8 = null;
+    for (states, 0..) |state, i| {
+        const ids = try collectReallocationBarrierNodeIds(a, state, &.{});
+        const expected: []const u64 = if (i == 0) initial else if (i == states.len - 1) final else all;
+        try std.testing.expectEqualSlices(u64, expected, ids);
+        const ready = try tableTopologyProtocolReadiness(1, protocol.managed_checkpoint_successor_version, cluster, ids);
+        var active: protocol.Activation = .{
+            .version = ready.required_version,
+            .incarnation = cluster,
+            .member_count = ready.protected_member_count,
+            .membership_fingerprint = ready.protected_membership_fingerprint,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, active, .{});
+        _ = try topologyActivationAdmission(&backend, bytes, ready);
+        try protocol.requireRetainedProofActivation(a, previous, bytes);
+        // The original three cannot approve the final three. A joint or
+        // learner-only role change with the same protected set can reuse it.
+        if (first) |old| {
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, topologyActivationAdmission(&backend, old, ready));
+        } else first = bytes;
+        if (i > 1 and i < states.len - 1) _ = try topologyActivationAdmission(&backend, previous.?, ready);
+        active.version = protocol.managed_checkpoint_pq_version;
+        const lower = try std.json.Stringify.valueAlloc(a, active, .{});
+        try std.testing.expectError(error.InvalidProofActivation, protocol.requireRetainedProofActivation(a, previous orelse bytes, lower));
+        previous = bytes;
+    }
 }
 
 fn shutdownRuntimeStatusProtocolProbe(service: *MetadataHttpService) void {

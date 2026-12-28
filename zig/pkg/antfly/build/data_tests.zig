@@ -44,6 +44,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("history-control-apply-test", "Verify native retention completion precedes shared Raft applied publication").dependOn(&history_apply_tests.run(b).step);
     const lib_data_runtime_default_filters = [_][]const u8{
         "OCR recovery catalog",
+        "QuePaxa slot admission distinguishes guarded vectors",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",
@@ -156,6 +157,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime raft status changes force immediate store status publication",
         "data runtime managed source worker issues",
         "data runtime store report",
+        "system catalog placement annotation preserves local precedence with indexed lookup",
         "system catalog initial report collection is isolated fenced and cancellable",
         "data runtime reallocation request refreshes group status once per request",
         "data runtime replicated split policy is identity and phase aware",
@@ -213,6 +215,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime retries incomplete split provisioning projections",
         "data runtime metadata bootstrap retry delay is bounded and jittered",
         "data runtime heartbeat cache cannot regress to an older full report",
+        "data runtime heartbeat binds QuePaxa voters to acknowledged placement",
         "data runtime activity-only snapshots reuse the durable status generation",
         "idle cached runtime status stays fresh only for the published root generation",
         "runtime status disk usage cache is scoped to one root generation",
@@ -254,12 +257,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft protocol barrier is fail closed for legacy batch parsers",
         "raft protocol barrier rejects unsupported future versions",
         "raft protocol barrier rejects noninteger and out of range tokens",
+        "context registration activates first row evidence without downgrading mixed groups",
         "raft proposal binds context artifact output only after the durable activation floor",
         "Raft protocol gates staged restore audience admission and pages",
         "raft proposal materializes a default batch timestamp exactly once",
         "raft proposal preserves isolated catalog admission through document revision negotiation",
         "raft proposal preserves guarded graph cleanup through document revision negotiation",
         "raft model protocol preflight checks the artifact reader independently of the batch floor",
+        "standby journal readers follow the publishing primary",
         "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers",
         "online merge admission distinguishes unsupported peers and fences leader authority",
         "distributed online merge admission declines both owners and direct source proposals",
@@ -355,13 +360,32 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // Debug read-admission fixtures open the linked storage engine on
     // the main thread. Match the Debug server and storage owner tests.
     if (data_runtime_test_mod.optimize == .debug) lib_data_runtime_tests.executable.stack_size = 32 * 1024 * 1024;
-    const implementation_tests = b.addTest(.{
+    const implementation_options: std.Build.TestOptions = .{
         .name = "data-runtime-implementation-tests",
         .root_module = options.data_implementation_module,
         .filters = lib_data_runtime_tests.object.filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("data-runtime-implementation-tests", b.graph.host.result, target.result, options.data_implementation_module.optimize, lib_data_runtime_tests.object.step.max_rss),
+    };
+    const implementation_tests = b.addTest(implementation_options);
+    // Check both sides of the runtime boundary without linking the storage,
+    // query and inference archives. Reuse the execution suite's filters.
+    const addCheck = @import("../../../build_support/antfly/test_support.zig").addTestCheckStep;
+    addCheck(b, lib_data_runtime_tests.object, "antfly-data-runtime-source-check", "Type-check data runtime integration tests");
+    // The regular implementation test links archives directly into its root
+    // module. Use the same source split as the consumer for type checking.
+    const implementation_check = @import("linked_tests.zig").add(b, implementation_options);
+    addCheck(b, implementation_check.object, "antfly-data-runtime-implementation-check", "Type-check data runtime implementation tests");
+    const runtime_check = b.step("antfly-data-runtime-check", "Type-check both data runtime test roots without linking");
+    runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-source-check").?.step);
+    runtime_check.dependOn(&b.top_level_steps.get("antfly-data-runtime-implementation-check").?.step);
+    const admission_tests = b.addTest(.{
+        .root_module = lib_data_runtime_tests.object.root_module,
+        .filters = &.{"QuePaxa slot admission distinguishes"},
+        .test_runner = lib_data_runtime_tests.object.test_runner,
     });
+    b.step("quepaxa-admission-test", "Verify cancellation and decision boundaries without a mounted storage engine")
+        .dependOn(&b.addRunArtifact(admission_tests).step);
     const run_lib_data_runtime_tests = @import("linked_tests.zig").runPair(b, lib_data_runtime_tests, implementation_tests);
     const lib_data_runtime_test_step = b.step("antfly-data-runtime-test", "Run focused data runtime tests");
     lib_data_runtime_test_step.dependOn(&run_lib_data_runtime_tests.step);
@@ -423,6 +447,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store verifies transfer keys",
         "data raft apply store authenticates a QuePaxa plaintext enrollment witness",
         "QuePaxa packages protected native snapshots without downgrading the image",
+        "replication.file_snapshot_artifact.",
         "data raft apply store bounds and retires resource-managed group owners",
         "data raft apply placement transition retains union on abort and retires without allocation",
         "data raft apply placement transition retires high cardinality summaries in one pass",

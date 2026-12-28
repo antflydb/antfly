@@ -2475,6 +2475,21 @@ test "opaque storage context owns Lite system namespaces auth and table owners" 
     var auth_write = try users.beginWrite();
     try auth_write.put(.{ .name = "usermgr_users" }, "userpass:admin", "hash");
     try auth_write.commit();
+    {
+        var check = try users.beginWrite();
+        defer check.abort();
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = "usermgr_casbin" }));
+        try std.testing.expectError(error.InvalidArgument, check.openCursor(.{ .name = null }));
+        {
+            var cursor = try check.openCursor(.{ .name = "usermgr_users" });
+            defer cursor.close();
+            const entry = (try cursor.seekAtOrAfter("userpass:")).?;
+            try std.testing.expectEqualStrings("userpass:admin", entry.key);
+            try std.testing.expectEqualStrings("hash", entry.value);
+            try std.testing.expect((try cursor.next()) == null);
+        }
+        try check.delete(.{ .name = "usermgr_users" }, "userpass:admin");
+    }
     var auth_read = try users.beginRead();
     var auth_cursor = try auth_read.openCursor(.{ .name = "usermgr_users" });
     const first = (try auth_cursor.first()).?;
@@ -2758,6 +2773,56 @@ test "opaque storage owner preserves dense profiles and captured identity" {
             if (body.get("profile")) |value| if (value != .null) return error.UnexpectedUnprofiledMetadata;
         }
     }
+}
+
+test "opaque storage owner rejects detached artifact jobs and replay observations" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var owner = try client.Owner.open(.{
+        .path = .fromSlice(path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+    });
+    defer owner.deinit();
+    const Case = struct {
+        fn reject(handle: *client.Owner, operation: abi.ArtifactOperation, body: anytype, expected: anyerror) !void {
+            const raw = try std.json.Stringify.valueAlloc(std.testing.allocator, body, .{});
+            defer std.testing.allocator.free(raw);
+            try std.testing.expectError(expected, handle.artifactOperationJson("docs", operation, raw, null, null, false));
+        }
+    };
+
+    try Case.reject(&owner, .repair_issues, .{ .owner_table_id = 8 }, error.NotFound);
+    // Only the original owner reaches exact-range input validation.
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 7, .exact = true } }, error.InvalidArgument);
+    try Case.reject(&owner, .reprocess_document_range, .{ .artifact_name = "units", .request = .{ .owner_table_id = 8, .exact = true } }, error.NotFound);
+
+    // After a scan lease is released, a replacement must reject deferred
+    // work and observations for requests sent to the original writer.
+    const digest: [32]u8 = @splat(1);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document, .{
+        .owner_table_id = 8,
+        .doc_key = "doc",
+        .artifact_name = "units",
+        .observe_extraction = digest,
+    }, error.DocIdentityNamespaceMismatch);
+    try Case.reject(&owner, .reprocess_document_range, .{
+        .request = .{ .owner_table_id = 8 },
+        .artifact_name = "units",
+        .observe_invocation = .{ .digest = digest },
+    }, error.DocIdentityNamespaceMismatch);
 }
 
 test "opaque storage owner performs coarse batch and query on one live DB" {
@@ -4397,6 +4462,11 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.range_end = .{};
+        request.replicated_leann = 1;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        request.replicated_leann = 0;
         bytes[bytes.len / 2] ^= 1;
         try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
         try std.testing.expect(rejected == null);
@@ -4468,6 +4538,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var recipient = table;
     recipient.context = target_context.handle;
     recipient.path = .fromSlice(target_path);
+    recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");

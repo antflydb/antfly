@@ -282,6 +282,7 @@ pub const SourceRecord = struct {
     }
     fn requireHead(head: Head, signed: delivery.Signed) !void {
         const data = signed.data;
+        data.requireTargetPolicy(signed.closure_mldsa87 != null) catch return error.InvalidCatalogRecord;
         const raw = &data.header.bytes;
         if (!equal(head.metadata_incarnation, signed.proof.identity.metadata_incarnation) or !equal(head.binding_digest, try bindingDigest(data.source)) or
             !equal(head.scope_digest, raw[40..72].*) or head.ordinal != std.mem.readInt(u64, raw[104..112], .little) or
@@ -296,27 +297,51 @@ pub const SourceRecord = struct {
         if (json.len == 0 or json.len > delivery.max_wire_bytes) return error.InvalidCatalogRecord;
         return std.mem.concat(alloc, u8, &.{ &try head.encode(), &try signed.data.source.encode(), &signed.data.header.bytes, &.{ 0, 0, 0, 0 }, json });
     }
-    /// Source and completion JSON is stored canonically after the fixed header.
-    pub fn hasQuePaxaPrefix(bytes: []const u8) bool {
-        return bytes.len > prefix_len and std.mem.indexOf(u8, bytes[prefix_len..], "\"quepaxa_prefix\":") != null;
+    const WireParts = struct { completion: []const u8, signed: []const u8 };
+
+    fn wireParts(bytes: []const u8) !WireParts {
+        if (bytes.len <= prefix_len or bytes.len > max_bytes) return error.InvalidCatalogRecord;
+        const len = std.mem.readInt(u32, bytes[prefix_len - 4 ..][0..4], .little);
+        if (len > max_completion_bytes or len >= bytes.len - prefix_len) return error.InvalidCatalogRecord;
+        const signed = bytes[prefix_len + len ..];
+        if (signed.len > delivery.max_wire_bytes) return error.InvalidCatalogRecord;
+        return .{ .completion = bytes[prefix_len..][0..len], .signed = signed };
+    }
+
+    /// The snapshot decoder checks the two independent JSON values without
+    /// verifying the signature twice. verifyOwner authenticates the complete
+    /// anchored record, including the immutable binary prefix.
+    pub fn snapshotDecoderVersion(bytes: []const u8) !u16 {
+        const parts = try wireParts(bytes);
+        const reader = @import("../schema_reader_wire.zig");
+        const version = @max(reader.indexDeliveryDecoderVersion(parts.signed), if (parts.completion.len == 0) 0 else reader.indexDeliveryDecoderVersion(parts.completion));
+        // Released classical rows predate the delivery command decoder.
+        return if (version == @import("../topology_protocol.zig").index_delivery_version) 0 else version;
     }
 
     pub const Prefix = struct { head: Head, binding: jobs.Binding, header: Source.Header, completion: ?Consumed, signed_bytes: []const u8 };
+
+    /// Completion may have been signed after a protocol upgrade. A classical
+    /// completion can only follow a classical closure. Use the same bounded
+    /// marker scan as decoder admission without materializing target proofs.
+    fn requireCompletionPolicy(signed_bytes: []const u8, consumption_mldsa87: ?[]const u8) !void {
+        if (consumption_mldsa87 != null) return;
+        if (@import("../schema_reader_wire.zig").requiresHybridIndexDelivery(signed_bytes)) return error.InvalidCatalogRecord;
+    }
+
     /// Bounded completion lookup never reparses all target delivery proofs.
     /// The owner directory independently anchors the complete retained bytes.
     pub fn peek(alloc: std.mem.Allocator, bytes: []const u8) !Prefix {
-        if (bytes.len <= prefix_len or bytes.len > max_bytes) return error.InvalidCatalogRecord;
+        const parts = try wireParts(bytes);
         const head = try Head.decode(bytes[0..Head.encoded_len]);
         const binding = try jobs.Binding.decode(bytes[Head.encoded_len..][0..jobs.Binding.encoded_len]);
         if (!equal(head.binding_digest, try bindingDigest(binding))) return error.InvalidCatalogRecord;
         const header = try Source.Header.decode(bytes[Head.encoded_len + jobs.Binding.encoded_len ..][0..Source.header_len], binding, head.ordinal);
         if (!equal(head.batch_digest, header.digest()) or !equal(head.scope_digest, header.bytes[40..72].*) or head.batch_rows != std.mem.readInt(u32, header.bytes[96..100], .little) or
             head.source_sequence != orderedValue(try header.orderedPosition()) or @backingInt(head.state) != header.bytes[184]) return error.InvalidCatalogRecord;
-        const len = std.mem.readInt(u32, bytes[prefix_len - 4 ..][0..4], .little);
-        if (len > max_completion_bytes or len >= bytes.len - prefix_len) return error.InvalidCatalogRecord;
         var complete: ?Consumed = null;
-        if (len != 0) {
-            var parsed = try std.json.parseFromSlice(Consumed, alloc, bytes[prefix_len..][0..len], .{ .ignore_unknown_fields = false, .max_value_len = @import("../hybrid_proof.zig").encoded_len });
+        if (parts.completion.len != 0) {
+            var parsed = try std.json.parseFromSlice(Consumed, alloc, parts.completion, .{ .ignore_unknown_fields = false, .max_value_len = @import("../hybrid_proof.zig").encoded_len });
             defer parsed.deinit();
             complete = parsed.value;
             try complete.?.verify();
@@ -324,7 +349,7 @@ pub const SourceRecord = struct {
             complete.?.requireSource(binding, header) catch return error.InvalidCatalogRecord;
             const canonical = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
             defer alloc.free(canonical);
-            const original = bytes[prefix_len..][0..len];
+            const original = parts.completion;
             if (!std.mem.eql(u8, canonical, original)) return error.InvalidCatalogRecord;
             // A prefix borrows only the retained bytes, never the parser arena.
             if (complete.?.consumption_mldsa87) |signature| {
@@ -332,12 +357,13 @@ pub const SourceRecord = struct {
                 complete.?.consumption_mldsa87 = original[offset..][0..signature.len];
             }
         }
-        const signed_bytes = bytes[prefix_len + len ..];
-        if (signed_bytes.len > delivery.max_wire_bytes) return error.InvalidCatalogRecord;
+        const signed_bytes = parts.signed;
+        if (complete) |item| try requireCompletionPolicy(signed_bytes, item.consumption_mldsa87);
         return .{ .head = head, .binding = binding, .header = header, .completion = complete, .signed_bytes = signed_bytes };
     }
     pub fn completed(alloc: std.mem.Allocator, bytes: []const u8, consumed: Consumed) ![]u8 {
         const prefix_ = try peek(alloc, bytes);
+        try requireCompletionPolicy(prefix_.signed_bytes, consumed.consumption_mldsa87);
         try consumed.requireHead(prefix_.head);
         try consumed.requireSource(prefix_.binding, prefix_.header);
         try consumed.verify();
@@ -422,6 +448,11 @@ pub const Status = struct {
             equal(head.batch_digest, request.signed.data.header.digest()) and equal(head.logical_digest, try request.signed.data.logicalDigest());
     }
 };
+/// Only the storage owner can distinguish a validated historical retry
+/// from new evidence at its current catalog cut. Carry that decision
+/// through the private owner projection so retries never enter a new log.
+pub const Preflight = struct { submit: bool };
+
 pub const Request = struct {
     signed: delivery.Signed,
     consumed: ?Consumed = null,
@@ -739,8 +770,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
 fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, encoded: ?[]const u8) !void {
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     const hybrid_proof = @import("../hybrid_proof.zig");
-    const identity = try hybrid_proof.retainedEnrollment(alloc, reader, group, proof.identity, 1024);
-    const public = try hybrid_proof.retainedVerifier(reader, group, identity, encoded != null);
+    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, proof.identity, encoded != null);
     hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
@@ -780,6 +810,37 @@ pub fn deleteOwner(txn: anytype, group: u64, table: u64, owner: progress.OwnerSt
     var buf: [192]u8 = undefined;
     if (try anchored(txn, try sourceKey(&buf, group, table, owner.owner.ordinal), owner.source_delivery) != null) try txn.delete(try sourceKey(&buf, group, table, owner.owner.ordinal));
     if (try anchored(txn, try targetKey(&buf, group, table, owner.owner.ordinal), owner.target_inventory) != null) try txn.delete(try targetKey(&buf, group, table, owner.owner.ordinal));
+}
+
+test "relational index publication hybrid proof policy follows the accepted delivery through completion" {
+    // Exercise the format decision separately from signature verification.
+    // A later completion can advance the floor without rewriting the closure.
+    const legacy = "{\"proof\":{}}";
+    const hybrid = "{\"proof\":{},\"closure_mldsa87\":\"signature\"}";
+    try SourceRecord.requireCompletionPolicy(legacy, null);
+    try SourceRecord.requireCompletionPolicy(legacy, "new");
+    try SourceRecord.requireCompletionPolicy(hybrid, "new");
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy(hybrid, null));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{\"closure_\\u006dldsa87\" :\"signature\"}", null));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{\"parts\":[{\"claim_mldsa87\":null}]}", null));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.requireCompletionPolicy("{", null));
+}
+
+test "relational index publication snapshot decoder checks the retained completion and source independently" {
+    const protocol = @import("../topology_protocol.zig");
+    const header: [SourceRecord.prefix_len]u8 = @splat(0);
+    const legacy = header ++ "{\"proof\":{}}".*;
+    try std.testing.expectEqual(@as(u16, 0), try SourceRecord.snapshotDecoderVersion(&legacy));
+    const hybrid = header ++ "{\"closure_\\u006dldsa87\":\"proof\"}".*;
+    try std.testing.expectEqual(protocol.index_ack_pq_version, try SourceRecord.snapshotDecoderVersion(&hybrid));
+    const completion = "{\"consumption_mldsa87\":\"proof\"}";
+    var mixed = header ++ completion.* ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
+    const boundary = mixed[SourceRecord.prefix_len - 4 ..][0..4];
+    std.mem.writeInt(u32, boundary, completion.len, .little);
+    try std.testing.expectEqual(protocol.index_ack_pq_version, try SourceRecord.snapshotDecoderVersion(&mixed));
+    std.mem.writeInt(u32, boundary, mixed.len - SourceRecord.prefix_len, .little);
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&mixed));
+    try std.testing.expectError(error.InvalidCatalogRecord, SourceRecord.snapshotDecoderVersion(&header));
 }
 
 test "relational index publication source acceptance propagates every staged write failure and skips duplicate writes" {

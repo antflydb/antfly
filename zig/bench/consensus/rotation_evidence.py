@@ -123,6 +123,21 @@ def bind_collected(copies, collected):
     assert not observed
 
 
+def extend_standalone_controls(copies):
+    """Pin WAL controls for both serving and retired voters before replay."""
+    from recovery.envelope_rotation import standalone_control_inventory
+
+    # ReplicaIndexes adds table and journal controls alongside the indexes.
+    # The other stores include sessions, voter logs and apply projections.
+    controls = [
+        control
+        for key in copies
+        if key["format"] == "directory_key"
+        for control in standalone_control_inventory(key)
+    ]
+    copies.extend(controls)
+
+
 def audit_rotation(
     cli,
     root,
@@ -198,6 +213,7 @@ def audit_rotation(
     for path, owner, ring in retained:
         retained_keys[include(path, owner, ring)] = key_id(ring)
 
+    extend_standalone_controls(copies)
     rings = directory / "profiles.json"
     rings.write_text(json.dumps(profiles))
     tables = {

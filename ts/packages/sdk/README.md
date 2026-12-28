@@ -150,11 +150,22 @@ const job = await client.tables.restore('recovered_products', {
   connection: 'archive-reader',
   destination_primary_key_policy_id: '0123456789abcdef0123456789abcdef',
 }, { idempotencyKey: 'restore-products-001' });
+console.log(job.job_id, job.manifest_policy_generation, job.native_manifest_sha256);
 console.log((await client.restoreJobs.get(job.job_id)).phase);
 ```
 
-If the restore response is lost, resubmit the same request with the same
-idempotency key. For a table backup conflict, inspect `AntflyHTTPError.body`
+When you supply a destination policy, the SDK checks the returned job's
+backup identity and policy, the idempotency key if supplied, and the
+signed manifest details. Keep the job ID, manifest digest, repository ID,
+policy generation and both signing-key fingerprints for later checks.
+The server verifies the manifest signatures.
+
+A generation above `Number.MAX_SAFE_INTEGER` cannot be identified reliably
+in JavaScript. If the response is lost or `AntflyResponseError` reports
+uncertain admission, reconcile the original request using its original
+idempotency key. Never switch keys to retry an uncertain restore.
+
+For a table backup conflict, inspect `AntflyHTTPError.body`
 for `backup_id` and `artifact_backup_id` before retrying. A
 `backup_decoder_unavailable` response requires checking voter health and versions.
 

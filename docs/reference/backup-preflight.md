@@ -467,8 +467,8 @@ under the same approved joint stage. Run `collect` before stopping the
 voter and after it rejoins. While voter 3 is offline, for example, call
 `collect_during_restart(jointStage, request, offline=3, timeout=30)`.
 Keep the original incoming and outgoing voter sets. Only the stopped
-voter is omitted from the responses. Each group must retain a majority
-on each side.
+voter is omitted from the responses. For each affected group, wait for
+a majority on each side to apply at least the highest pre-stop index.
 
 Store the three arrays in a JSON object with keys `before`, `during` and
 `after`. Verify the file against its independently retained digest.
@@ -480,9 +480,12 @@ python3 scripts/verify_raft_placement.py \
   --restarting-voter 3
 ```
 
-Copy the resulting three placement fields into the restart receipt. The
-returning voter must reach the highest applied index observed during
-its outage in each affected group. Retain the captures before leaving
+Copy the resulting three placement fields into the restart receipt. Record
+continuous readiness separately in `ready_during`. The
+[rolling verifier](s3-storage.md#resuming-rolling-recovery-checks) counts
+only continuously ready voters toward those majorities. The returning
+voter must reach the highest applied index observed during its outage in
+each affected group before the local read. Retain the captures before leaving
 joint consensus. A later handoff observation cannot reconstruct them.
 
 If the reconciler already exited, call
@@ -930,6 +933,20 @@ audit. If the live ref has advanced, pass the original retained ref with
 `--reference-file`. Keep that file and the matching completion seal when
 archiving a generation. A manifest and its blobs alone cannot be restored.
 
+For a read-only estimate, add `--dry-run` to the command for a new
+destination. The `planned` report includes the ordered reference revisions
+and generation digests, the number of unique blobs and their total bytes.
+This pass reads control files and checks blob sizes. Authentication of
+the payloads and verification of both signatures run during staging.
+
+To require the approved plan, hash its exact stdout, including the trailing
+newline. Supply `--expect-plan-sha256 "$APPROVED_PLAN_SHA256"` on the
+initial copy and every resume or cancellation. Staging recomputes the plan
+before copying. Changing a ref revision, destination, archive size limit
+or expansion limit invalidates approval. The copy budget can change between
+batches. Keep the verification tools, credentials and policy pinned
+independently. A plan cannot serve as a published receipt.
+
 Keep the staging report with the audit. Each staged generation includes
 the approved `manifest_trust` after the CLI verifies both signatures.
 Its `generation_sha256` covers the relative path, byte length and SHA-256
@@ -948,6 +965,12 @@ streams the selected objects into the new directory and verifies both
 signatures and every encrypted object there. Use `--max-input-bytes` and
 `--max-expanded-bytes` to bound individual archive objects. It publishes
 the entire refs directory in one rename after checking every generation.
+The command rechecks the pinned inputs, staged files and directory
+membership after syncing the rename and again after syncing removal of
+the staging marker. These checks read file identities without copying
+the archives again. A change at either point withholds the receipt even
+when refs are visible. After resolving the change, use `--resume` if
+the marker remains or `--verify-published` if the marker is gone.
 Only exit 0 and a JSON status of `staged` qualify the copy for a restore
 attempt. A multi-generation response includes a distinct `blob_count`
 and a `generations` array in request order. Preserve the original JSON
@@ -985,6 +1008,14 @@ Resuming checks the source metadata again and opens only the source
 blobs with missing bytes. The final invocation needs enough time to
 verify the complete staged selection.
 
+Set `--timeout` to a positive number of seconds for each generation's
+authentication. The default is 900 seconds. If authentication times out
+before publication, staging exits 2 without a receipt and keeps the private
+copy. Retry with `--resume` and a larger timeout, or stop the unpublished
+selection with `--cancel`. A retry rechecks every signature and encrypted
+object. It reuses complete staged blobs without reading their payloads
+from the donor again.
+
 If staging stops before completion, repeat the command with `--resume`
 and the same approved inventory digest, ordered references, reference
 file path and destination. Keep the original snapshot mounted read-only.
@@ -997,7 +1028,29 @@ trust in the copied bytes. The command copies missing blob tails, checks
 metadata against the source and reauthenticates every staged object and
 signature. It rejects unexpected entries, links and mismatched metadata.
 If publication was interrupted after the refs rename and the marker is
-still present, retrying verifies the published files in place.
+still present, retrying verifies the published files in place. At this
+point the donor blobs may be offline. Keep the donor metadata, detached
+signatures and recovery configuration available. Supply the same plan
+digest if one was approved. The retry checks the installed blob lengths
+against that plan and authenticates every installed object again.
+
+To cancel an **unpublished** selection, stop the active copy or wait
+until it returns `pending`. Supply the original ordered references,
+destination and inventory digest. Repeat `--reference-file` with its
+original path if you used one.
+
+```sh
+python3 scripts/stage_native_recovery.py inventory.json \
+  --inventory-sha256 "$APPROVED_INVENTORY_SHA256" --ref "$INVENTORY_REF" \
+  --destination "$RECOVERY_SCRATCH/repository" --cancel
+```
+
+Cancellation takes the exclusive workspace lock and records a terminal
+marker. The donor and recovery keys may be offline. If you lose the reply,
+repeat the cancellation command. A `cancelled` receipt leaves the partial
+files in place. Include those files in retention inventory until the
+workspace has been disposed of under your recovery policy. Start a new
+restore in a fresh directory. Once refs are published, cancellation fails.
 
 If the marker is gone and you lost the success report, repeat the
 original command with `--verify-published` before opening the repository.
@@ -1014,6 +1067,23 @@ independently recorded pins. An extra file, leftover marker or missing
 generation blocks the receipt. If published bytes fail verification,
 start in a new directory. Never use the presence of refs alone as a
 recovery receipt.
+
+If the donor repository and signature sets will be unavailable, record
+the SHA-256 digest of the successful staging command's exact stdout,
+including the final newline. Store that digest with the independently
+approved recovery plan before detaching the donor. A pending progress
+report cannot serve as the receipt.
+
+Repeat the original command with `--verify-published` and
+`--published-receipt-sha256 "$APPROVED_RECEIPT_SHA256"`. Omit
+`--reference-file`, `--resume` and `--max-copy-bytes`. Keep the pinned
+inventory, ordered references, verifier policy, recovery keys and
+verification tools available. This mode reads the published manifests,
+refs, seals and attestations from the locked destination. It authenticates
+the complete selection and compares the regenerated receipt with the
+approved digest. A changed reference revision or selection blocks
+acceptance even when the individual manifests still verify. Never derive
+the approved digest from the repository under examination.
 
 For the drill, configure a fresh cluster with the historical verifier,
 the archive recovery keys and a fresh destination primary policy. Restore
@@ -1271,19 +1341,29 @@ Refresh receipts missing this field before
 a cipher audit. Fleet verification compares the wrapping cipher across
 copies with the same envelope digest.
 
-The retention auditor also records the SHA-256 digest of the primary
-checkpoint's embedded `directory.key`. Refresh older version 3 through 7
-reports that include primary checkpoints before evaluating retirement.
-The fleet verifier compares matching envelopes across live stores,
-checkpoints and retained archives. Conflicting owners, store IDs or
-wrapping keys block retirement. Keep each reported dependency until
+The retention auditor also records SHA-256 digests for the primary
+checkpoint's embedded `directory.key` and encrypted `manifest.bin`.
+Before evaluating retirement, refresh checkpoint audit reports that
+lack `manifest_sha256` or the ordered `run_ids` from the sealed manifest.
+A primary inventory can pin `manifest_sha256` alongside the aggregate
+checkpoint digest. The auditor checks both when present.
+
+Rewrapping changes the aggregate checkpoint digest. For copies with
+identical encrypted manifests, the fleet verifier still requires the same
+store ID, index scope and name, and ordered run IDs. It also compares
+matching envelopes across live stores, checkpoints and retained archives.
+Conflicting owners, store IDs or wrapping keys block retirement. Keep each reported dependency until
 the conflicting copies have been reconciled and audited again.
 
 For a sealed index LSM checkpoint, run
 `antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
 Use a `directory_index_checkpoint` inventory entry with `owner`,
-`envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
-`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
+`envelope`, `envelope_sha256`, `lsm_scope`, `index_name`, `manifest_sha256`
+and the reported checkpoint `sha256`. Compute `manifest_sha256` over the
+exact encrypted `manifest.bin` bytes from the same immutable checkpoint.
+The inventory collector records this digest automatically. Regenerate
+inventories and audit reports that lack it before requesting retirement.
+Supported scopes are `text_catalog`, `text_wal`, `sparse`,
 `hbc_compatibility`, `graph_forward`, `graph_reverse` and `change_journal`. The keyring must open the retained parent envelope.
 The verifier binds the scope and name to the evidence and authenticates
 the manifest and every run. Both use AES-256-GCM.
@@ -1417,7 +1497,9 @@ For example, two copies of a WAL can have identical bytes and distinct uses.
 
 Include all enrolled stores in the scope. Use `retained` for historical
 disk images, frozen table generations and sealed QuePaxa history even
-when stored alongside an active replica. Keep the register outside the
+when stored alongside an active replica. Register both the staged primary
+under `table-db.restore-stage-*` and its `change_journal` as `retained`.
+They may share owners with the live pair. Keep the register outside the
 scanned directories. Pin the SHA-256 of its exact JSON bytes.
 
 For independent fleet verification, set `replica_envelopes` to the
@@ -1635,13 +1717,74 @@ unavailable copies. To retire a predecessor, include `voter_recovery` in a
 version 4 or later fleet plan. Bind each rotated root to a live member's
 `data_root_id` and verify every successor envelope after cold restart.
 
+For an authenticated data voter the account store is separate, even
+when the voter uses the default layout. Its location is
+`BASE/metadata/auth` alongside `BASE/data/replicas`. Stop both stores
+and keep plans and keyrings outside them. A populated default account
+store must be enrolled. A custom replica path does not identify the host
+base, so declare the account path explicitly.
+
+- When accounts use the voter primary ring, pass `--auth-root AUTH_ROOT`
+  on the plan and every retry. Its envelope counts toward `--max-envelopes`.
+- For other account keys pass `--independent-auth-root AUTH_ROOT`
+  with `--auth-keyring ACCOUNT_READ_RING --auth-profile ACCOUNT_PROFILE`.
+  Use a distinct, single-key read ring and profile. The verifier must open
+  the users and policies under this key. It preserves the account envelope.
+- If the runtime variables are present, the selected file must agree with
+  the declaration. Data hosts choose `ANTFLY_AUTH_DIRECTORY_KEYRING`,
+  `ANTFLY_STANDALONE_WORKFLOW_KEYRING`, then Raft and QuePaxa metadata rings,
+  then Raft and QuePaxa primary rings, in that order. Only an exported
+  primary selection can supply an implicit binding at the default path.
+
+For `collect_raft_snapshot_inventory.py --table` and
+`collect_quepaxa_data_inventory.py`, pass
+`--auth-root REPLICA_ROOT AUTH_ROOT AUTH_PROFILE` for each such disk.
+Use the replica root above the group directories. Include the separate
+account root in `directory_envelope_roots` and its exact envelope in that
+voter's cold recovery roster. Require the successor key or the verified
+unchanged independent key, plus the logged account controls.
+
 For QuePaxa, use separate live scopes for
 [catalog or agent rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-metadata-rotation)
 and [data WAL and apply rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-data-wal-and-apply-rotation).
-Include the unchanged primary, journal and session envelopes in the data
-audit and cold recovery roster. Only stores covered by the specific
+Include the unchanged primary, journal, session and co-mounted account
+envelopes in the data audit and cold recovery roster. Only stores covered by the specific
 rewrap carry its plan digest. Reconcile all scopes sharing a WAL key
 together, including retained voter disks.
+
+When a Raft or QuePaxa catalog voter also hosts accounts, include its
+separate `metadata/auth` directory. Pass `--auth-root AUTH_ROOT` to
+[`rewrap_stopped_metadata.py`](../../scripts/rewrap_stopped_metadata.py)
+for planning and every retry. Add `--auth CURRENT SUCCESSOR` for
+independent account keyrings. Otherwise the account store uses the
+`--metadata` pair. Both roots must be stopped. Keep the plan and
+keyrings outside both roots. Resume with the original `--plan` and
+`--expect-plan-sha256`, using `--advance` for one step at a time.
+The rotation checks the account directory identity and opens its users
+and policies before reporting completion.
+
+To leave an independently keyed account store unchanged, pass
+`--independent-auth-root AUTH_ROOT` instead. The rotator checks that
+neither metadata generation can open that envelope and pins its identity
+and digest. The default `BASE/metadata/replicas` layout also checks
+`BASE/metadata/auth` when no path is supplied. If either metadata key
+opens it, include `--auth-root` when planning. A custom replica root
+does not identify the data directory, so always declare its account
+store explicitly. Keep the same flags throughout a partial rotation.
+
+An independent auth store still needs a positive audit under its own
+profile and a matching cold recovery observation before retirement.
+Neither metadata rejection establishes that the accounts can reopen.
+
+For each live or retained catalog with an account store, give
+[`collect_raft_catalog_inventory.py`](../../scripts/collect_raft_catalog_inventory.py)
+or [`collect_quepaxa_catalog_inventory.py`](../../scripts/collect_quepaxa_catalog_inventory.py)
+one `--auth-root REPLICA_ROOT AUTH_ROOT AUTH_PROFILE` tuple.
+`REPLICA_ROOT` must match a catalog root already declared to the
+collector. Include both physical roots in `directory_envelope_roots` and
+the live voter's `…/node-N/auth` reference in its `stores` map. The
+operator supplies these paths explicitly. A catalog-only inventory
+cannot establish that a separate account store is safe to retire.
 
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
@@ -1993,6 +2136,10 @@ Use the [version 2 managed checks format](s3-storage.md#recovering-managed-rows-
 shared with S3 and local recovery. Include every managed and ordinary
 table name and at least one probe per managed table. Mount the operator
 secret, a public-only proof and a decrypt-capable proof in separate files.
+For a grant restricted to a signed SQL or document projection, add
+`"projected_decrypt": true` to its probe and include at least one
+private-value check for that table. The public proof must still read
+the redacted row and reject decryption.
 Pin the updated checks digest in the fleet plan. A version 1 receipt
 cannot satisfy that pin.
 
@@ -2615,12 +2762,22 @@ The audit paginates [zonal and regional disks](https://cloud.google.com/compute/
 [instant snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/instantSnapshots/aggregatedList),
 [global snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/snapshots/list)
 and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
-in each listed region. It reads each disk and standard or archive snapshot
-individually to resolve its current encryption key. Before issuing a
-verified result, the audit repeats the paginated listings, region discovery
-and resource reads under the original deadline. A changed ID, missing
-resource, new snapshot, changed key or failed confirmation makes the result
-unverified. The report preserves known dependencies from the first pass.
+in each listed region. Each pass must cover every region named by the
+aggregate disk and instant snapshot listings, including empty regional
+and zonal groups. Both `zones/us-west4-b` and `zones/us-west4-ai2b`
+require a scan of `regions/us-west4` under the
+[Compute Engine naming rules](https://docs.cloud.google.com/compute/docs/regions-zones).
+The fleet verifier also checks
+both regional and zonal disk paths against `completed_snapshot_scopes`.
+Keep the independently approved region list even if some regions have
+no retained disks.
+
+The audit reads each disk and standard or archive snapshot individually
+to resolve its current encryption key. Before issuing a verified result,
+the audit repeats the paginated listings, region discovery and resource
+reads under the original deadline. A changed ID, missing resource, new
+snapshot, changed key or failed confirmation makes the result unverified.
+The report preserves known dependencies from the first pass.
 Keep writes and inventory changes on hold through reconciliation. Two
 observations cannot establish an atomic snapshot.
 

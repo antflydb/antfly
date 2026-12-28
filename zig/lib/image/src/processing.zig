@@ -15,6 +15,7 @@
 
 const std = @import("std");
 pub const work_control = @import("image_work_control");
+pub const ruled_grid = @import("ruled_grid.zig");
 
 pub const Resample = @import("image_values").Resample;
 pub const PixelFormat = @import("image_values").PixelFormat;

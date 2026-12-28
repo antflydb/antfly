@@ -509,19 +509,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var final_artifact_mutations = std.StringHashMapUnmanaged(FinalDenseArtifactMutation).empty;
             defer final_artifact_mutations.deinit(alloc);
 
+            // Retained rows are still available to handoff. They cannot
+            // change this owner's materialized counters or bootstrap delta.
+            var owned_members = try @import("range_state.zig").vectorMemberRange(alloc, index_manager.byte_range);
+            defer owned_members.deinit(alloc);
             for (delete_keys) |key| {
-                if (!isEmbedding(key)) continue;
+                if (!isEmbedding(key) or !owned_members.contains(key)) continue;
                 const gop = try final_artifact_mutations.getOrPut(alloc, key);
                 if (!gop.found_existing) gop.value_ptr.* = .deleted;
             }
             for (store_writes.items, 0..) |write, write_idx| {
-                if (!isEmbedding(write.key)) continue;
+                if (!isEmbedding(write.key) or !owned_members.contains(write.key)) continue;
                 try final_artifact_mutations.put(alloc, write.key, .{ .write = write_idx });
             }
             for (promotions, 0..) |promotion, promotion_idx| {
-                if (!isEmbedding(promotion.final_key)) continue;
+                if (!isEmbedding(promotion.final_key) or !owned_members.contains(promotion.final_key)) continue;
                 try final_artifact_mutations.put(alloc, promotion.final_key, .{ .promotion = promotion_idx });
             }
+
+            if (final_artifact_mutations.count() == 0) return;
 
             // Resolve the committed side of every overwrite through one sorted
             // probe. Point-reading here made the globally serialized commit section
@@ -738,10 +744,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try S.ownerField(self, "core").*.store.putBatchWithReplayWithOptions(null, &.{}, deletes[0..], null, .{ .durability = .ride_along });
         }
 
-        pub fn denseArtifactCounterBootstrapKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
-        }
-
+        pub const denseArtifactCounterBootstrapKeyAlloc = dense_counters.denseArtifactCounterBootstrapKeyAlloc;
         pub const denseArtifactNameForEntry = dense_counters.denseArtifactNameForEntry;
         pub const denseArtifactTargetCounterKeyAlloc = dense_counters.denseArtifactTargetCounterKeyAlloc;
 
@@ -755,7 +758,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const dense_artifact_counter_bootstrap_magic = "AFDCB001";
 
-        pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
+        pub const dense_artifact_counter_bootstrap_prefix = dense_counters.dense_artifact_counter_bootstrap_prefix;
 
         pub const dense_artifact_target_counter_prefix = dense_counters.dense_artifact_target_counter_prefix;
 
@@ -9935,8 +9938,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             const readiness = @import("artifact_producer_readiness.zig");
             const source_specific = index_name.len != readiness.localScopeIndex(index_name).len;
+            const owned = try @import("range_state.zig").loadRangeTxn(scratch, &txn);
             var counts: ?readiness.OutcomeCounts = null;
             for (doc_keys) |doc_key| {
+                if (!owned.contains(doc_key)) continue;
                 const marker_key = try internal_keys.derivedCoverageOutcomeKeyAlloc(scratch, index_name, generation, doc_key);
                 if (seen.contains(marker_key)) continue;
                 try seen.put(scratch, marker_key, {});
@@ -14586,6 +14591,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !void {
             if (outcomes.len == 0) return;
             if (try orderedCoverageActive(store)) return;
+            var guard = index_manager.lockLocalCoverage();
+            defer guard.release();
             const generation = index_manager.coverageGenerationForIndex(index_name) orelse return;
             const tags = std.meta.tags(DerivedCoverageOutcome);
 
@@ -14640,7 +14647,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             {
                 var marker_probe = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
                 defer marker_probe.abort();
+                const ranges = @import("range_state.zig");
+                const owned = try ranges.loadRangeTxn(alloc, &marker_probe);
+                defer ranges.freeRange(alloc, owned);
                 for (outcomes) |transition| {
+                    if (!owned.contains(transition.doc_key)) continue;
                     if (seen.contains(transition.doc_key)) continue;
                     try seen.put(alloc, transition.doc_key, {});
                     const target_index = @backingInt(transition.outcome);

@@ -97,7 +97,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 155 adds cache occupancy, serving WAL ownership, per-slice
 // demand, pressure and allocation origins to storage memory telemetry.
 // Version 156 carries model selection and ordered replay observations through the artifact owner.
-pub const abi_version: u32 = 156;
+// Version 157 prevents older snapshot receivers from silently ignoring the
+// recipient's choice of replicated LEANN storage.
+pub const abi_version: u32 = 157;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -707,6 +709,16 @@ pub const ManagedFileStageCheckpointRequest = extern struct {
     receipt_proof: ManagedFileApplyResult = .{},
 };
 
+/// Internal to the controlled learner handoff. No mounted primary or
+/// caller-supplied file key material crosses this boundary.
+pub const ManagedFileIncomingRequest = extern struct {
+    authorization: BorrowedBytes,
+    snapshot_registry: BorrowedBytes,
+    root: BorrowedBytes,
+    sealed_manifest: BorrowedBytes,
+    primary_path: BorrowedBytes,
+};
+
 pub const ManagedFileStageRotationRequest = extern struct {
     checkpoint: ManagedFileCheckpointRequest,
     sequence: u64,
@@ -742,7 +754,9 @@ pub const MetadataApplyOpenRequest = extern struct {
     version: u32 = abi_version,
     no_sync: u8 = 0,
     read_only: u8 = 0,
-    _reserved0: u16 = 0,
+    /// The native owner must check the backing file before using a borrowed
+    /// system store. The control-side store is only an opaque proxy.
+    require_protected_borrowed_store: u16 = 0,
     context: ?*anyopaque = null,
     root_dir: BorrowedBytes = .{},
     /// Existing process-owned durable system keyspace. Retained by the callee.
@@ -2459,7 +2473,8 @@ pub const NativePrimaryBackupArtifact = extern struct {
 
 pub const SnapshotPrepareRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    /// Formerly reserved. Zero retains the local Raft projection layout.
+    replicated_leann: u32 = 0,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
@@ -2913,6 +2928,11 @@ pub extern fn antfly_managed_file_stage_inherited_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileStageCheckpointRequest,
     wrapping_digest: *const [32]u8,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_import_learner(
+    request: *const ManagedFilePrepareRequest,
+    incoming: *const ManagedFileIncomingRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_stage_rotation(

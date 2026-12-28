@@ -117,6 +117,8 @@ pub const Control = union(enum) {
     pq_pins: [2]@import("store_root_enrollment.zig").Identity,
     managed_checkpoint_authority: @import("managed_checkpoint_policy.zig").Query,
     plan_checkpoint_policy: @import("managed_checkpoint_rollout.zig").Start,
+    preflight_checkpoint_change: []const u8,
+    checkpoint_change_status: []const u8,
     preflight_checkpoint_policy: @import("managed_checkpoint_rollout.zig").Command,
     checkpoint_policy_status: @import("managed_checkpoint_rollout.zig").Command,
     replacement_status: @import("store_root_enrollment.zig").Request,

@@ -242,6 +242,11 @@ pub fn Adapter(comptime Group: type) type {
 /// Walk durable merge records fairly across turns. The cursor is advisory.
 pub const Reconciler = struct {
     previous: u64 = 0,
+    artifact_peers: driver.ArtifactPeers = .{},
+
+    pub fn deinit(self: *Reconciler, alloc: Allocator) void {
+        self.artifact_peers.deinit(alloc);
+    }
 
     pub fn step(self: *Reconciler, group: anytype, work: operation.GroupWorkToken, service: @import("../api/internal_service_auth.zig").Config, allow_admission: bool) !bool {
         const Group = @TypeOf(group.*);
@@ -250,6 +255,7 @@ pub const Reconciler = struct {
         const cut = try catalog_http.runCatalogRequest(catalog.ReadCut, group, request, Group.readWorkCut, .{ group, work });
         const records = try group.store.listMergeTransitions(a, cut.group);
         defer group.store.freeMergeTransitions(a, records);
+        self.artifact_peers.retainSnapshots(records);
         var next: ?transitions.MergeTransitionRecord = null;
         var first: ?transitions.MergeTransitionRecord = null;
         for (records) |record| {
@@ -274,7 +280,11 @@ pub const Reconciler = struct {
         if (record.online == null and record.rollback_reason == null)
             try catalog_http.runCatalogRequest(void, group, request, Group.ensureOnlineMergeReady, .{group});
 
-        var runtime = try driver.create(a, adapter.port(), group.peer.transport, .{
+        // The authenticated adapter and work token are turn-local. Keep
+        // candidate selection across retries, including an ambiguous RPC.
+        var port = adapter.port();
+        port.artifact_peers = &self.artifact_peers;
+        var runtime = try driver.create(a, port, group.peer.transport, .{
             .replicated_source_pins = true,
             .native_retained_snapshots = true,
             .transferable_artifacts = true,

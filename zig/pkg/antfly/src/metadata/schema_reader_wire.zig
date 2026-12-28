@@ -81,9 +81,13 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
 }
 
+pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {
+    return requiresMarker(bytes, "@index-delivery");
+}
+
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    return if (requiresMarker(bytes, "@index-delivery")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
+    return if (requiresHybridIndexDelivery(bytes)) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {

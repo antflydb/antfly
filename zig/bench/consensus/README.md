@@ -3934,6 +3934,14 @@ fixture and cannot authorize removal of any deployment key.
 
 ### Cold handoff between engines
 
+Choose the migration path **before sealing the source**. The physical
+handoff below reproduces a clear snapshot and stages a clear Raft WAL.
+It requires storage policies that permit those operations. For protected
+tables, use the [encrypted portable backup workflow](../../ENCRYPTION.md#recovering-an-encrypted-quepaxa-table-into-raft)
+with a recovery key and a fresh encrypted destination. Verify the restored
+data and indexes before routing writes. Portable restore creates new
+consensus groups and leaves historical journal retention with the source.
+
 To exercise production metadata cutover and the destination data processes
 from `zig/`, build the enrollment CLI and both server binaries, then run the
 process test.

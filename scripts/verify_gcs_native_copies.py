@@ -30,21 +30,29 @@ from recovery.spool import BLOCK, encrypted_spool
 from recovery.gcp import GoogleReader, pages
 from recovery.generations import scratch_identity
 from recovery.retirement_targets import NUMBER
+from recovery.gcs_inventory import (
+    OBJECT_ENCRYPTION_FIELDS,
+    OBJECT_LIFECYCLE_FIELDS,
+    encryption_key,
+    generation_state,
+    valid_bucket_identity,
+)
 from recovery.gcs_native import copy_summary, layout, require
 from recovery.authority import PinnedInventory
 from recovery.evidence import VerificationError, remaining_seconds
 from recovery.evidence import audit_timestamp, bounded_recovery_chunks
 
 OBJECT_FIELDS = (
-    "bucket,name,generation,metageneration,size,kmsKeyName,customerEncryption"
+    f"bucket,name,generation,metageneration,size,{OBJECT_ENCRYPTION_FIELDS},"
+    f"{OBJECT_LIFECYCLE_FIELDS}"
 )
 
 
 def verify_metadata(row, bucket, name, pin):
+    require(row["bucket"] == bucket and row["name"] == name)
+    # Both the native repository listing and its separate ZIP pin live objects.
     require(
-        row["bucket"] == bucket
-        and row["name"] == name
-        and "customerEncryption" not in row
+        generation_state(row)["state"] == "live" and row.get("restoreToken") is None
     )
     require(
         row["generation"] == pin["generation"]
@@ -52,7 +60,7 @@ def verify_metadata(row, bucket, name, pin):
     )
     require(
         row["size"] == str(pin["size_bytes"])
-        and row.get("kmsKeyName") == pin["kms_key_name"]
+        and encryption_key(row) == pin["kms_key_name"]
     )
 
 
@@ -130,13 +138,7 @@ def verify(plan, get, media, scratch, *, deadline):
                 "fields": "name,projectNumber,metageneration,timeCreated,iamConfiguration,softDeletePolicy,encryption"
             },
         )
-        require(
-            settings["name"] == bucket
-            and settings["projectNumber"] == plan["project_number"]
-        )
-        require(
-            NUMBER.fullmatch(settings["metageneration"]) and settings["timeCreated"]
-        )
+        require(valid_bucket_identity(settings, bucket, plan["project_number"]))
         iam = settings["iamConfiguration"]
         require(
             iam["uniformBucketLevelAccess"]["enabled"] is True

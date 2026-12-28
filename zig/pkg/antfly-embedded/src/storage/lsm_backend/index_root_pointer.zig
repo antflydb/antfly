@@ -44,14 +44,15 @@ pub fn validRelativeRepairIndexRoot(index_name: []const u8, relative_path: []con
 
     var iter = std.mem.splitScalar(u8, relative_path, '/');
     const root = iter.next() orelse return false;
-    if (root.len == 0 or !std.mem.startsWith(u8, root, repair_shadow_root_prefix)) return false;
-    if (std.mem.eql(u8, root, repair_shadow_root_prefix)) return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, "indexes")) return false;
-    } else return false;
-    if (iter.next()) |component| {
-        if (!std.mem.eql(u8, component, index_name)) return false;
-        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-    } else return false;
-    return iter.next() == null;
+    const indexes = iter.next() orelse return false;
+    const name = iter.next() orelse return false;
+    return iter.next() == null and std.mem.eql(u8, name, index_name) and validRepairIndexComponents(root, indexes, name);
+}
+
+/// The pointer carries a portable relative path. The generation writer and
+/// reader extract the same three components from a native storage path.
+pub fn validRepairIndexComponents(root: []const u8, indexes: []const u8, name: []const u8) bool {
+    return root.len > repair_shadow_root_prefix.len and std.mem.startsWith(u8, root, repair_shadow_root_prefix) and
+        std.mem.eql(u8, indexes, "indexes") and name.len != 0 and
+        !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
 }

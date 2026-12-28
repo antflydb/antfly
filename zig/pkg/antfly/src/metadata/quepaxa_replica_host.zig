@@ -15,10 +15,12 @@
 
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../common/http/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const protection = @import("../storage/replica_protection.zig");
 const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -35,15 +37,18 @@ pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype
 pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool, read_only: bool) !storage.ApplyStore {
     var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
     if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
-    var projection_owner: [192]u8 = undefined;
-    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
-        store_cfg.directory_keyring = .{
-            .owner = try replica_wal.directoryOwner(&projection_owner, .metadata, cfg),
-            .keyring_path = keyring_path,
-            .create_if_missing = pending,
-        };
-    }
+    var projection_owner: protection.OwnerBuffer = undefined;
+    try bindLocalProjection(&store_cfg, &projection_owner, cfg, pending);
     return storage.ApplyStore.init(a, store_cfg);
+}
+
+/// The voter projection and the accepting gateway derive their local
+/// workflow owner from the same certified catalog identity and keyring.
+pub fn bindLocalProjection(store_cfg: *storage.ApplyStoreConfig, projection_owner: *protection.OwnerBuffer, cfg: anytype, pending: bool) !void {
+    if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+        const identity: protection.MetadataProjection = .{ .quepaxa = try protection.QuePaxa.fromConfig(cfg) };
+        try identity.bindProjection(store_cfg, projection_owner, keyring_path, pending, null);
+    }
 }
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {
@@ -382,7 +387,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var owner: [128]u8 = undefined;
                 try captured.?.writeGeneration(self.a, io, file, cfg.epoch, signing_key, Log.PeerProtocol.max_handoff_snapshot_bytes, try metadata_snapshot.protection(&owner, cfg));
@@ -500,7 +505,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const dir = try generation.openDir(io, root_dir);
             defer if (!installed) dir.close(io);
             {
-                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+                const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
                 defer file.close(io);
                 var transfer = donor.history.transfer;
                 if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
@@ -584,7 +589,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer if (!publishing) root_dir.deleteTree(io, &generation.name()) catch {};
             const dir = try generation.openDir(io, root_dir);
             defer dir.close(io);
-            const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
+            const file = try snapshot_files.create(io, dir, voter_wal.snapshot_name, .exclusive);
             defer file.close(io);
             if (donor) |source| {
                 var transfer = source.history.transfer;

@@ -88,6 +88,26 @@ def test_detached_compaction_requires_independent_receipt(
         assert name in validate(*rotation).directories
 
 
+@pytest.mark.parametrize("digest", ["0" * 64, _digest("")])
+@pytest.mark.parametrize(
+    "field", ["keyring", "mount_sha256", "payload_generation_sha256", "wal_protection"]
+)
+def test_detached_consensus_rejects_matching_empty_pins(rotation, field, digest):
+    pin, plan, final, members, _, keys, stores, fingerprints = rotation
+    wal = "group-12/node-4-quepaxa-epoch-2/wal"
+    for document in (plan, final):
+        if field == "keyring":
+            document["rings"]["wal"][0]["sha256"] = digest
+        elif field == "wal_protection":
+            document[field][wal] = digest
+            members[Path(pin["root"]) / wal / "wal.protection"]["sha256"] = digest
+        else:
+            document[field] = digest
+    with pytest.raises(ValueError):
+        validate(*rotation)
+    assert not (keys or stores or fingerprints)
+
+
 def test_detached_consensus_replay(rotation):
     pin, plan, _, members, _, keys, stores, fingerprints = rotation
     result = validate(*rotation)
@@ -218,21 +238,32 @@ def test_detached_consensus_rejects_inconsistent_evidence(rotation, fault):
         "retained_receipt",
         "retained_missing",
         "retained_live",
+        "changed_journal_index",
+        "missing_primary_marker",
+        "missing_approval",
         "owner",
         "receipt",
     ],
 )
-def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
+def test_fleet_consensus_requires_complete_cold_disk(voter, fault):
     import json
     from recovery import voter_rotation as fleet
     from recovery.retained_inventory import directory_envelope_members
 
-    pin, plan, final, members, receipts, *_ = rotation
-    archive = "group-13/table-db/frozen-archive-" + "f" * 64
-    history_owner = fleet.table_owners("quepaxa", plan["root_id"], 13, frozen=True)[0]
-    frozen = dict(owner=history_owner, sha256=_digest(archive))
-    for document in (plan, final):
-        document["retained_primary"] = {archive: frozen}
+    from recovery.envelope_rotation import control_inventory, storage_controls
+    from test_frozen_inventory import history as create_history
+
+    imported, image, installed = create_history(voter.root / "group-13")
+    voter.plan = rotate.run(voter.command)
+    plan_path = Path(voter.approved[-3])
+    plan_path.write_text(json.dumps(voter.plan))
+    voter.approved[-1] = stopped.digest(plan_path)
+    pin, plan, final, members, receipts, *_ = evidence(voter)
+    archive = str(installed.relative_to(voter.root))
+    frozen = plan["retained_primary"][archive]
+    if fault == "missing_approval":
+        for document in (plan, final):
+            del document["retained_wal_controls"]
     pin["plan_sha256"] = final["plan_sha256"] = hashlib.sha256(
         json.dumps(plan).encode()
     ).hexdigest()
@@ -272,7 +303,33 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
         wrapping_key_id="old-primary",
         expected_sha256=frozen["sha256"],
     )
-    if fault == "retained_owner":
+    for store in (imported, imported / "change_journal", image):
+        label = str(store.relative_to(voter.root))
+        envelope = store / "directory.key"
+        key = members[envelope] = dict(
+            plan["retained_primary"][label],
+            path=str(envelope),
+            ref=label,
+            format="directory_key",
+        )
+        row = receipts[label] = dict(
+            ref=label,
+            object_id=_digest(label)[:32],
+            wrapping_key_id="old-primary",
+            expected_sha256=key["sha256"],
+        )
+        if store != image:
+            for control in control_inventory(key, storage_controls(store, {})):
+                members[Path(control["path"])] = control
+                receipts[control["ref"]] = dict(
+                    row, ref=control["ref"], expected_sha256=control["sha256"]
+                )
+    if fault == "changed_journal_index":
+        index = members[imported / "change_journal/wal/index"]
+        index["sha256"] = receipts[index["ref"]]["expected_sha256"] = _digest("changed")
+    elif fault == "missing_primary_marker":
+        del members[imported / "wal.protection"]
+    elif fault == "retained_owner":
         members[history]["owner"] = primary[name]
     elif fault == "retained_digest":
         members[history]["sha256"] = _digest("other")
@@ -353,3 +410,102 @@ def test_consensus_scope_identity_and_placement(node, application, epoch, confli
         "other": disk("b", 4, 99, 7),
     }
     assert conflicting_scopes(scopes) == conflicts
+
+
+def test_detached_consensus_retry_does_not_inherit_a_partial_audit(rotation):
+    _, plan, _, members, _, keys, stores, fingerprints = rotation
+    # An earlier voter already passed. The last store on this voter fails
+    # verification, and its independent evidence is supplied on retry.
+    keys.add(Path("/other/directory.key"))
+    stores.add("dd" * 16)
+    fingerprints[_digest("prior")] = {"id": "previous"}
+    prior = deepcopy((keys, stores, fingerprints))
+    path = Path(plan["root"]) / next(reversed(plan["stores"])) / "directory.key"
+    row = members.pop(path)
+    with pytest.raises(ValueError, match="missing consensus rotation audit"):
+        validate(*rotation)
+    assert (keys, stores, fingerprints) == prior
+    members[path] = row
+    assert len(validate(*rotation).successors) == len(plan["stores"])
+    assert (
+        keys >= prior[0]
+        and stores >= prior[1]
+        and fingerprints.items() >= prior[2].items()
+    )
+
+
+def _successor_package(package):
+    result = deepcopy(package)
+    result["quepaxa_generation"].update(
+        id=None, selector_sha256=None, cut_index=None, cut_hash=None
+    )
+    return result
+
+
+def test_successor_cannot_pin_both_initial_and_selected_wals(
+    voter, tmp_path, monkeypatch
+):
+    from recovery.consensus_rotation import _targets
+
+    name, _ = stopped.compacted_plan(voter, tmp_path, monkeypatch)
+    plan = voter.plan
+    plan["shards"][1]["epoch"] = 2
+    selected = name.replace("node-4/", "node-4-quepaxa-epoch-2/")
+    original = "group-13/node-4-quepaxa-epoch-2/wal"
+    package = plan["compactions"][name]
+    for path, pin in ((original, _successor_package(package)), (selected, package)):
+        assert path in _targets(dict(plan, compactions={path: pin}))
+    pins = {original: _successor_package(package), selected: package}
+    for order in (pins, dict(reversed(pins.items()))):
+        with pytest.raises(ValueError, match="compacted WAL"):
+            _targets(dict(plan, compactions=order))
+
+
+def test_one_stopped_voter_cannot_replay_two_transfer_scopes(
+    voter, tmp_path, monkeypatch
+):
+    from recovery.consensus_rotation import _targets
+
+    name, _ = stopped.compacted_plan(voter, tmp_path, monkeypatch)
+    plan = voter.plan
+    original = "group-12/node-4-quepaxa-epoch-2/wal"
+    package = _successor_package(plan["compactions"][name])
+    package["quepaxa_generation"]["group"] = 12
+    transfer = package["quepaxa_transfer"]
+    for item in transfer["transfer_dependencies"].values():
+        item["member"] = item["member"].replace("group-13/", "group-12/")
+    plan["compactions"][original] = package
+    assert original in _targets(plan)
+    prior = transfer["transfer_scope"]
+    changed = "bc" * 16
+    package["quepaxa_generation"]["transfer_scope"] = changed
+    transfer["transfer_scope"] = changed
+    for item in transfer["transfer_dependencies"].values():
+        item["member"] = item["member"].replace(prior, changed)
+    assert original in _targets(dict(plan, compactions={original: package}))
+    with pytest.raises(ValueError, match="transfer scope"):
+        _targets(plan)
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"status": "unverified"},
+        {"status": "unknown"},
+        {"expected_sha256": _digest("different-envelope")},
+        {"ref": "other-voter"},
+        {"quepaxa_history": {"node": 4}},
+        {"quepaxa_transfer": {"index": 17}},
+        {"quepaxa_package_sha256": _digest("unknown")},
+    ],
+)
+def test_active_rotation_receipt_cannot_claim_other_or_unplanned_evidence(
+    rotation, claim
+):
+    _, _, _, _, receipts, *_ = rotation
+    receipts["ref/group-12/node-4-quepaxa-epoch-2/wal"].update(claim)
+    with pytest.raises(
+        ValueError,
+        match="consensus rotation audit|unplanned compaction|audited envelope",
+    ):
+        validate(*rotation)

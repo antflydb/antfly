@@ -314,7 +314,15 @@ const FileProtection = struct {
     }
 };
 
+fn envelopeDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    Sha.hash(bytes, &digest, .{});
+    return digest;
+}
+
 pub const ReplicaKeyEvidence = struct {
+    file_envelope_sha256: [32]u8,
+    field_envelope_sha256: [32]u8,
     file: record.KeyDependency,
     field: record.KeyDependency,
     file_envelope_cipher: record.Cipher,
@@ -329,7 +337,7 @@ pub const ReplicaKeyEvidence = struct {
 
 /// Open the enrolled replica file read-only and authenticate both wrappers.
 /// The operator provides the owner binding and file ID from trusted metadata.
-/// The audit exposes only key identifiers and cipher requirements.
+/// Report authenticated envelope digests for reconciliation without disclosing key material.
 pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAudit) !ReplicaKeyEvidence {
     const native = @import("native.zig");
     var scoped: FileKeys = .{
@@ -358,6 +366,8 @@ pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAud
     const file_dependency = try protection.dependency.dupe(a);
     errdefer file_dependency.free(a);
     return .{
+        .file_envelope_sha256 = envelopeDigest(generation.envelope),
+        .field_envelope_sha256 = envelopeDigest(field),
         .file = file_dependency,
         .field = try view.dupe(a),
         .file_cipher = generation.cipher.suite,
@@ -1465,11 +1475,11 @@ pub const Table = opaque {
     const progress_header = 16 + 16 + 8 + 1;
     const replica_rows_magic = "AFLTR001";
 
-    fn replicaRowsManifest(owner: *const State, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
+    fn replicaRowsManifest(policy_digest: [32]u8, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
         const pos: db_types.OrderedApplyReceipt = receipt orelse .{ .term = 0, .index = 0 };
         var manifest: [56]u8 = undefined;
         manifest[0..8].* = replica_rows_magic.*;
-        manifest[8..40].* = owner.policy_digest;
+        manifest[8..40].* = policy_digest;
         std.mem.writeInt(u64, manifest[40..48], pos.term, .little);
         std.mem.writeInt(u64, manifest[48..56], pos.index, .little);
         return manifest;
@@ -1485,6 +1495,14 @@ pub const Table = opaque {
         return bytes;
     }
 
+    /// Bind a transfer to the same retained SQL receipt and policy on
+    /// initial export and on a subsequent authenticated membership change.
+    pub fn replicaCheckpointManifest(policy_digest: [32]u8, receipt: ?ColumnTable.AppliedReceipt) [90]u8 {
+        const position = if (receipt) |covered| covered.position else null;
+        const proof = if (receipt) |covered| covered.proof else null;
+        return replicaRowsManifest(policy_digest, position) ++ replicaProofBytes(proof);
+    }
+
     /// Emit the logical primary rows into a scoped authenticated stream.
     /// Only the fresh stream key is wrapped for transfer. The donor's file
     /// and field data keys stay in its native owner.
@@ -1496,9 +1514,7 @@ pub const Table = opaque {
         const receipt = try self.replicaArchiveReceipt();
         const position = if (receipt) |covered| covered.position else null;
         if (!std.meta.eql(position, expected)) return error.SourceFileChanged;
-        var manifest: [90]u8 = undefined;
-        manifest[0..56].* = replicaRowsManifest(source, expected);
-        manifest[56..90].* = replicaProofBytes(if (receipt) |covered| covered.proof else null);
+        const manifest = replicaCheckpointManifest(source.policy_digest, receipt);
         const codec = @import("../encrypted_backup.zig");
         var sealer = try codec.Sealer.initScoped(source.alloc, source.io, provider, identity, &manifest, output);
         defer sealer.deinit(source.alloc);
@@ -1561,7 +1577,7 @@ pub const Table = opaque {
         const codec = @import("../encrypted_backup.zig");
         var opener = try codec.Opener.initScoped(a, provider, input, identity, max_plaintext_bytes);
         defer opener.deinit(a);
-        const header = replicaRowsManifest(target, expected);
+        const header = replicaRowsManifest(target.policy_digest, expected);
         const manifest = opener.manifest.bytes;
         if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
         var reader: ReplicaRowsReader = .{ .opener = &opener };
@@ -2076,6 +2092,18 @@ pub const Table = opaque {
         _ = try self.confirmEnrollmentWithWrapping(operator_secret, .{ .require_digest = digest });
     }
 
+    /// The offline coordinator holds the exclusive embedded handle. Surface
+    /// any outstanding writer error before closing it and bind the next
+    /// read-only observation to the file we actually opened.
+    pub fn inventoryFileStat(self: *Table, operator_secret: []const u8) !std.Io.File.Stat {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (db.openModeCanWrite(s.connection.open_mode)) try s.connection.db.sync(true);
+        return s.connection.backend.native_docstore.?.file.file.stat(s.io);
+    }
+
     /// Reauthenticate the two active wrappers even if their unwrapped data
     /// keys are cached. This evidence describes only the selected generation.
     pub fn keyDependenciesJson(self: *Table, a: A, operator_secret: []const u8) ![]u8 {
@@ -2099,10 +2127,8 @@ pub const Table = opaque {
         const field_record = verified.describe(.field);
         // Rewrapping back to a previous key ID changes the envelope without
         // changing its owner or provider. Bind the exact authenticated bytes.
-        var file_digest: [32]u8 = undefined;
-        var field_digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(generation.envelope, &file_digest, .{});
-        std.crypto.hash.sha2.Sha256.hash(field, &field_digest, .{});
+        const file_digest = envelopeDigest(generation.envelope);
+        const field_digest = envelopeDigest(field);
         // Keep the flat projection for SDKs and report both authenticated
         // members against the same physical owner for recovery tooling.
         return std.json.Stringify.valueAlloc(a, .{
@@ -2568,6 +2594,10 @@ pub const ColumnTable = opaque {
 
     pub fn finishReplicaImport(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
         return self.table().finishReplicaImport(destination.table(), source_secret, target_secret, image_digest, expected);
+    }
+
+    pub fn inventoryFileStat(self: *ColumnTable, operator_secret: []const u8) !std.Io.File.Stat {
+        return self.table().inventoryFileStat(operator_secret);
     }
 
     pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {

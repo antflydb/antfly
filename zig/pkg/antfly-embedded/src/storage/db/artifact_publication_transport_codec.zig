@@ -37,6 +37,14 @@ pub fn controlAdmissionHint(bytes: []const u8) bool {
     return mode != .publish and mode != .append_chunks;
 }
 
+/// Document sweeps may emit one control per obligation. They can be retried
+/// independently, but only the exact command digest identifies a duplicate.
+pub fn documentControlAdmissionHint(bytes: []const u8) bool {
+    if (!controlAdmissionHint(bytes)) return false;
+    const Mode = @FieldType(publication.Command, "mode");
+    return bytes[4] == @backingInt(@as(Mode, .complete_streams)) or bytes[4] == @backingInt(@as(Mode, .reconcile_units));
+}
+
 /// Locally queued pages of one immutable generation share a trailer.
 /// This is only a scheduling hint. Do not decode or hash the (potentially
 /// large) payload on the caller's thread. The worker still verifies it.

@@ -160,7 +160,7 @@ pub fn executeStorageKernelGraphHydrate(
     }
     try checkQueryDeadline(search_req);
     const incoming = if (req.incoming_index_name.len > 0)
-        try db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, req.incoming_index_name, req.keys, .{ .generation = req.incoming_index_identity.incarnation, .config_fingerprint = req.incoming_index_identity.config_hash }, req.identity_read_generation, req.incoming_ttl_now_ns, @min(req.incoming_max_scanned_rows, @import("../graph/work_budget.zig").default_max_explored_edges))
+        try db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, req.incoming_index_name, req.keys, .{ .generation = req.incoming_index_identity.incarnation, .config_fingerprint = req.incoming_index_identity.config_hash }, req.identity_read_generation, req.incoming_ttl_now_ns, @min(req.incoming_max_scanned_rows, @import("../graph/work_budget.zig").default_max_explored_edges), req.recorded_context_audience)
     else
         null;
     const has_incoming = if (incoming) |probe| probe.has_incoming else @constCast((&[_]bool{})[0..]);
@@ -253,6 +253,7 @@ pub fn validateGraphHydrateIncomingIndexIdentity(
     db: *db_mod.DB,
 ) !void {
     if (comptime storage_engine.enabled) return storage_engine.call("queryValidateGraphHydrateIncomingIndexIdentity", .{ req, db });
+    try req.validateRecordedAudience();
     if (req.incoming_index_name.len > 0) {
         if (!req.incoming_index_identity.valid()) return error.IndexGenerationMismatch;
         const actual = db.core.index_manager.coverageIdentityForIndex(req.incoming_index_name) orelse

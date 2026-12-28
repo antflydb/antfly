@@ -18,6 +18,7 @@
 //! Data is fsynced before its receipt, and publication follows full shared AFB
 //! verification. Interrupted transfer resumes at an exact bounded byte offset.
 const std = @import("std");
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const Allocator = std.mem.Allocator;
 const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
 const pin = @import("source_pin.zig");
@@ -308,7 +309,7 @@ pub fn receive(db: *DB, descriptor: Descriptor, chunk: Chunk, cancellation: Canc
             else => return err,
         }
     else
-        try std.Io.Dir.cwd().createFile(lease.io, path, .{ .read = true, .truncate = false });
+        try snapshot_files.createFile(lease.io, .cwd(), path, .preserve);
     defer file.close(lease.io);
     var archive = try storage.Artifact.init(db.alloc, lease.io, file, db.core.primary_store_owner.storageMount(), descriptor.scope.pin(), if (current.next_offset == 0) .create else .{ .reopen = current.next_offset });
     defer archive.deinit();
@@ -343,8 +344,12 @@ pub fn finish(db: *DB, descriptor: Descriptor, cancellation: Cancellation) !Stat
     defer lease.alloc.free(artifact);
     // A crash after rename but before the publication receipt resumes final
     // verification against the already renamed file, never the mutable owner.
-    const file = std.Io.Dir.cwd().openFile(lease.io, staging, .{}) catch |err| switch (err) {
-        error.FileNotFound => try std.Io.Dir.cwd().openFile(lease.io, artifact, .{}),
+    var renamed = false;
+    const file = backup.reopenStagingFile(lease.io, staging) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            renamed = true;
+            break :blk try backup.reopenStagingFile(lease.io, artifact);
+        },
         else => return err,
     };
     defer file.close(lease.io);
@@ -356,12 +361,18 @@ pub fn finish(db: *DB, descriptor: Descriptor, cancellation: Cancellation) !Stat
     if (!verified.complete) return .{ .next_offset = descriptor.total_bytes, .complete = false, .verification_bytes = verified.verified_bytes };
     try cancellation.check();
     try authorize(db, descriptor);
-    std.Io.Dir.rename(.cwd(), staging, .cwd(), artifact, lease.io) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
+    // Before publishing a receipt, bind the verified handle to the final
+    // name. A missing staging file is resumable only at the open above.
+    try file.sync(lease.io);
+    if (!renamed) try std.Io.Dir.rename(.cwd(), staging, .cwd(), artifact, lease.io);
     try fs.syncDirPortable(lease.io, lease.root);
     const stat = try file.stat(lease.io);
+    const named = try std.Io.Dir.cwd().statFile(lease.io, artifact, .{ .follow_symlinks = false });
+    if (!snapshot_files.canLink(named) or named.inode != stat.inode or named.size != stat.size or
+        !std.meta.eql(named.mtime, stat.mtime)) return error.SourceFileChanged;
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (named.nlink != 1) return error.InvalidSnapshotStagingFile;
+    }
     const certificate_size = snapshot.encoded_size;
     const body_size = certificate_size + 64;
     var receipt: [body_size + 32]u8 = undefined;

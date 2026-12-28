@@ -707,16 +707,28 @@ When these envs are absent, the remote backup tests skip cleanly.
 
 With MinIO and the AWS CLI on PATH, run the self-contained test from
 `zig/`. It uses disposable credentials, a loopback bucket and a fresh
-test CA. Each rejected proxy must receive a ClientHello and no HTTP
-request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
-under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
-ML-DSA-87. Its upstream to MinIO is local HTTP.
+test CA. Each rejected proxy must report the expected handshake error
+for every ClientHello and receive no HTTP requests. The controls cover
+P-384, X25519MLKEM768 and an ECDSA P-384 leaf under the same CA. The
+successful proxy uses SecP384r1MLKEM1024 and an ML-DSA-87 leaf. Its
+upstream to MinIO is local HTTP.
 
 ```sh
 go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
 export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
 export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
 uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+To run just this drill and emit a JSON receipt, build the same proxy
+and run the following command from `zig/`. The `loopback_s3_tls` section
+records TLS 1.3, negotiated groups and cipher suites for the local
+Antfly-to-proxy requests. It identifies the generated fixture leaf and
+each rejected offer. Hosted S3 requires separate deployment evidence.
+
+```sh
+PYTHONPATH="$PWD/../scripts" e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus s3-loopback-tls --binary zig-out/bin/antfly --proxy zig-out/s3-tls-proxy
 ```
 
 For a manual key exchange check, run the loopback MinIO fixture through
@@ -755,14 +767,33 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
-The managed checkpoint cases exercise document and relational tables with
+Twelve managed checkpoint cases exercise document and relational tables with
 the default file cipher and AES-GCM. They run with Raft on both services,
 a QuePaxa catalog with Raft data hosts, and QuePaxa on both services.
 The protected files use dedicated Raft voters in all three configurations.
 The relational cases keep each pgwire ticket through catch-up and verify
 the stored outcome after a cold restart. Only a confirmed unknown receipt
 permits resubmission of the same ticket. A failed receipt lookup permits
-another observation.
+another observation. Four more cases run with each catalog engine to check
+that the owner seals the surviving voter and the replacement reopens cold.
+
+To check prepared statements across managed SQL failover on encrypted
+APFS or LUKS2 storage, run the three Raft cases together.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus encrypted-managed-sql --binary zig/zig-out/bin/antfly \
+  > zig/zig-out/managed-sql.json
+```
+
+The two column cases replace protected values, restart the data voters
+and revoke the shared or separate decrypt roles on the existing session.
+The range case adds 256 rows per input to a sparse join, stops the leader
+and checks protected and public results after revocation. The drill checks
+that the spill directory is empty and scans the cluster files for value
+markers. The JSON report records the server digest and each case's
+ordered checks and elapsed time under `managed_sql_grants`. Elapsed time
+includes setup and recovery and should only be used to diagnose the drill.
 
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
@@ -863,21 +894,32 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
   > zig/zig-out/local-recovery.json
 ```
 
-Set `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute path of the OpenSSL 3.5+
-libcrypto matching `ANTFLY_PQ_OPENSSL`. The 70 server cases cover 18 OAuth
-issuer checks, 10 enrollment and historical verifier checks, 11 ingress and
-peer checks, 12 managed checkpoint transfers, two standby connections,
-one S3 restore and 16 lake cases. The runner also launches the embedded archive test
-separately. Adding `--openssl-library` selects two signed native recovery
-cases. Each signed case runs a cold restore and reconciles the published
-generation with simulated GCS and ZIP copies.
+Both the full run and the signed native primary run require
+`ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
+libcrypto. The full run checks 89 server cases and one embedded archive
+restore. It covers issuer and verifier history, managed checkpoints,
+signed backups, peer and proxy connections, standby, S3 and lake storage.
+
+To check just the six native primary cases, run the following from the
+repository root with the candidate and both OpenSSL paths set.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus signed-native-primary --binary "$ANTFLY_BIN" \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  > zig/zig-out/signed-native-primary.json
+```
+
+Raft and QuePaxa each exercise normal recovery and recovery with a cold
+worker. The other two cases publish through the metadata and data
+coordinators. Every case must attest to ML-DSA-87 and SLH-DSA-SHA2-256s
+signatures and an independently configured verifier. Simulated GCS and ZIP
+copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. Including the embedded archive case, the JSON lists
-73 passed cases with signed recovery or 71 without, UTC timestamps,
-issuer and relay measurements and tool digests.
-With `--openssl-library`, the JSON includes `signed_recovery`. The
+exits successfully. The full report lists 90 passed cases, UTC timestamps,
+issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
 
@@ -894,7 +936,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 90 passes with signed recovery or 88 without. The eighteen embedded
+Expect 107 passes with the native library. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

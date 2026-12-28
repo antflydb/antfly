@@ -240,9 +240,16 @@ pub const Worker = struct {
         // Hydration opens its own owner snapshot. A producer may have
         // published new dependencies since the preceding edge read.
         if (self.artifact_source) |source| {
-            if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0)
+            if (req.incoming_index_name.len != 0) {
+                if (self.hydration_target != null or !std.mem.eql(u8, source.table, table_name) or
+                    !std.mem.eql(u8, source.index, req.incoming_index_name)) return error.UnsupportedQueryRequest;
+                if (source.scope.incarnation != req.incoming_index_identity.incarnation)
+                    return error.IndexGenerationMismatch;
+                controlled.recorded_context_audience = source.scope.audience;
+                controlled.recorded_context_audience_owned = false;
+            } else if (!req.include_hits or req.metric_reads.len != 0) {
                 return error.UnsupportedQueryRequest;
-            if (self.hydration_target) |target| {
+            } else if (self.hydration_target) |target| {
                 if (!std.mem.eql(u8, target.table, table_name)) return error.UnsupportedQueryRequest;
                 controlled.recorded_context_audience = target.audience;
                 controlled.recorded_context_audience_owned = false;
@@ -252,6 +259,7 @@ pub const Worker = struct {
             } else if (@import("context_index_access.zig").projectsGenerated(req.fields)) {
                 return error.UnsupportedQueryRequest;
             }
+            try controlled.validateRecordedAudience();
             if (controlled.recorded_context_audience) |audience|
                 try @import("context_index_access.zig").requireProjectionAudience(req.fields, audience);
         }
@@ -1805,7 +1813,7 @@ fn requireStampedCrossRangeRequest(
     }
 }
 
-fn identityReadGenerationForGroup(
+pub fn identityReadGenerationForGroup(
     identity_read_generation: ?u64,
     identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration,
     group_id: u64,
@@ -1839,7 +1847,7 @@ fn validateSourceSnapshotGroupSet(
     }
 }
 
-fn validateMatchingSourceSnapshots(
+pub fn validateMatchingSourceSnapshots(
     base_result: db_mod.types.SearchResult,
     match_anchor_result: db_mod.types.SearchResult,
 ) !void {
@@ -10266,11 +10274,13 @@ pub fn probeIncomingEdgesForKeysWithOptions(
     defer if (group_ids.len > 0) alloc.free(group_ids);
     if (group_ids.len == 0) return error.TableNotFound;
 
-    var route_projection_available = true;
-    var route_projection_complete = true;
+    // Physical routing negatives have no publication audience. A generated
+    // graph must cross the owner's current audience gate even for a miss.
+    var route_projection_available = worker.artifact_source == null;
+    var route_projection_complete = route_projection_available;
     const route_window_size: usize = 256;
     var route_start: usize = 0;
-    while (route_start < keys.len) {
+    while (route_projection_available and route_start < keys.len) {
         const route_end = @min(keys.len, route_start + route_window_size);
         const maybe_routes = try worker.resolveIncomingSourceGroups(
             alloc,
@@ -10408,6 +10418,7 @@ test "distributed graph root probe retires resolved keys between shard waves" {
         request_sizes: [3]usize = .{ 0, 0, 0 },
         allowances: [3]u32 = .{ 0, 0, 0 },
         physical_directory: bool = false,
+        expect_audience: bool = false,
     };
     const FakeCatalog = struct {
         const tables = [_]metadata_table_manager.TableRecord{
@@ -10489,6 +10500,21 @@ test "distributed graph root probe retires resolved keys between shard waves" {
             if (state.calls >= state.request_sizes.len) return error.UnexpectedTestCall;
             state.request_sizes[state.calls] = req.keys.len;
             state.allowances[state.calls] = req.incoming_max_scanned_rows;
+            try std.testing.expectEqual(state.expect_audience, req.recorded_context_audience != null);
+            if (state.expect_audience) {
+                try std.testing.expect(!req.recorded_context_audience_owned);
+                try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, req));
+                const encoded = try encodeGraphHydrateRequest(a, req);
+                defer a.free(encoded);
+                var decoded = try parseGraphHydrateRequest(a, encoded);
+                defer decoded.deinit(a);
+                try std.testing.expect(decoded.recorded_context_audience_owned);
+                try std.testing.expectEqualDeep(req.recorded_context_audience, decoded.recorded_context_audience);
+                try std.testing.expectEqualDeep(req.incoming_index_identity, decoded.incoming_index_identity);
+                var mixed = req;
+                mixed.include_hits = true;
+                try std.testing.expectError(error.InvalidQueryRequest, encodeGraphHydrateRequest(a, mixed));
+            }
             try std.testing.expectEqual(@as(u64, 5_000_000_000), req.incoming_ttl_now_ns);
             state.calls += 1;
             if (req.incoming_max_scanned_rows == 0) return error.GraphExploredEdgesBudgetExceeded;
@@ -10577,6 +10603,43 @@ test "distributed graph root probe retires resolved keys between shard waves" {
     try std.testing.expectEqualSlices(bool, &.{ false, true }, directory_roots);
     try std.testing.expectEqualSlices(usize, &.{ 1, 1, 0 }, &state.request_sizes);
     try std.testing.expectEqual(@as(usize, 0), directory_budget.remaining_physical_edges);
+
+    state = .{ .expect_audience = true };
+    var scoped = FakeWorker.iface(&state);
+    const identity = (try catalogGraphIndexIdentity(alloc, catalog, "docs", "graph_idx")).?;
+    scoped.artifact_source = .{ .table = "docs", .index = "graph_idx", .scope = .{
+        .incarnation = identity.incarnation,
+        .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:1"} },
+    } };
+    const scoped_roots = try probeIncomingEdgesForKeysWithOptions(
+        alloc,
+        catalog,
+        scoped,
+        "docs",
+        topology_epoch,
+        null,
+        "graph_idx",
+        &.{ "root:a", "root:b" },
+        .stale,
+        .{ .ttl_now_ns = 5_000_000_000, .index_identity = identity },
+    );
+    defer alloc.free(scoped_roots);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, scoped_roots);
+    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    scoped.artifact_source.?.scope.incarnation ^= 1;
+    try std.testing.expectError(error.IndexGenerationMismatch, probeIncomingEdgesForKeysWithOptions(
+        alloc,
+        catalog,
+        scoped,
+        "docs",
+        topology_epoch,
+        null,
+        "graph_idx",
+        &.{"root:a"},
+        .stale,
+        .{ .ttl_now_ns = 5_000_000_000, .index_identity = identity },
+    ));
+    try std.testing.expectEqual(@as(usize, 2), state.calls);
 }
 
 fn finalizeHydratedHits(
@@ -10605,10 +10668,7 @@ pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydra
 fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHydrateRequest, legacy: bool) ![]u8 {
     const metric_reads = try graphMetricReadJsonAlloc(alloc, req.metric_reads);
     defer if (metric_reads.len > 0) alloc.free(metric_reads);
-    if (req.recorded_context_audience) |audience| {
-        if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0) return error.InvalidQueryRequest;
-        try audience.validate();
-    }
+    try req.validateRecordedAudience();
     const encoded = try jsonStringifyAlloc(alloc, GraphHydrateRequestJson{
         ._recorded_context_audience = req.recorded_context_audience,
         .keys = req.keys,
