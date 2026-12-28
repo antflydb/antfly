@@ -62,13 +62,33 @@ pub const Page = struct {
 };
 pub const Limits = struct { rows: usize = 128, bytes: usize = 64 * 1024 };
 
+/// A selected head can fill a discovery page by itself. Look past it in
+/// the same snapshot, stopping at the first unselected state. At most two
+/// state rows are visited, even for a backlog of abandoned attempts.
+pub fn retirementCandidate(alloc: std.mem.Allocator, store: anytype, scope: []const u8) !?generations.State {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    return scan(&scratch, store, scope, null, .{}, .retirement);
+}
+
 /// A caller must recheck the state/head in its ordered write transaction.
 /// Concurrent begins can land behind this cursor; a fair discovery sweep must
 /// wrap at the end, not treat a completed scan as an admission/seal barrier.
 pub fn discover(alloc: std.mem.Allocator, store: anytype, scope: []const u8, after: ?Cursor, limits: Limits) !Page {
-    if (!scopes.isKey(scope) or scope.len > publication.max_payload_bytes - 33 or limits.rows == 0 or limits.rows > 128 or limits.bytes == 0 or limits.bytes > 64 * 1024) return error.InvalidBatchRequest;
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
+    return scan(&arena, store, scope, after, limits, .page);
+}
+
+fn scan(
+    arena: *std.heap.ArenaAllocator,
+    store: anytype,
+    scope: []const u8,
+    after: ?Cursor,
+    limits: Limits,
+    comptime mode: enum { page, retirement },
+) !(if (mode == .page) Page else ?generations.State) {
+    if (!scopes.isKey(scope) or scope.len > publication.max_payload_bytes - 33 or limits.rows == 0 or limits.rows > 128 or limits.bytes == 0 or limits.bytes > 64 * 1024) return error.InvalidBatchRequest;
     const a = arena.allocator();
     var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
     defer read.abort();
@@ -80,22 +100,24 @@ pub fn discover(alloc: std.mem.Allocator, store: anytype, scope: []const u8, aft
         if (!std.mem.eql(u8, &cursor.scope_digest, &digest)) return error.InvalidBatchRequest;
     }
     const kind = keys.findComponentTerminator(scope, 1).? + 2;
-    const head_key = try a.dupe(u8, scope);
-    head_key[kind] = try scopes.physicalKind(scope, keys.producer_generation_head_kind);
-    const raw_head = read.get(head_key) catch |err| if (err == error.NotFound) null else return err;
+    // Reuse one physical key buffer for the head, the sealed state and
+    // the cursor. Recovery never needs a row prefix or incarnation clock.
+    const start = try a.alloc(u8, scope.len + 33);
+    @memcpy(start[0..scope.len], scope);
+    start[kind] = try scopes.physicalKind(scope, keys.producer_generation_head_kind);
+    const raw_head = read.get(start[0..scope.len]) catch |err| if (err == error.NotFound) null else return err;
+    start[kind] = try scopes.physicalKind(scope, keys.producer_generation_state_kind);
+    start[scope.len] = 1;
     const selected: ?publication.Digest = if (raw_head) |raw| blk: {
         const spec = try generations.Spec.decode(raw);
         if (!std.mem.eql(u8, &spec.scope_digest, &digest)) return error.ArtifactCatalogCorrupt;
-        var selected_plan = try generations.Plan.init(a, scope, spec);
-        defer selected_plan.deinit();
-        const state = selected_plan.load(&read) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
-        if (state.retiring or !std.meta.eql(state.progress, spec.output)) return error.ArtifactCatalogCorrupt;
-        break :blk spec.id();
+        const id = spec.id();
+        @memcpy(start[scope.len + 1 ..], &id);
+        const encoded_state = read.get(start) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
+        const state = try generations.State.decode(encoded_state);
+        if (state.retiring or !std.meta.eql(state.spec, spec) or !std.meta.eql(state.progress, spec.output)) return error.ArtifactCatalogCorrupt;
+        break :blk id;
     } else null;
-    const start = try a.alloc(u8, scope.len + 33);
-    @memcpy(start[0..scope.len], scope);
-    start[kind] = try scopes.physicalKind(scope, keys.producer_generation_state_kind);
-    start[scope.len] = 1;
     @memcpy(start[scope.len + 1 ..], if (after) |cursor| &cursor.after else &@as(publication.Digest, @splat(0)));
     const prefix = start[0 .. scope.len + 1];
     var cursor = try read.openPhysicalCursorAdapter();
@@ -105,24 +127,31 @@ pub fn discover(alloc: std.mem.Allocator, store: anytype, scope: []const u8, aft
     var states: std.ArrayList(generations.State) = .empty;
     var bytes: usize = 0;
     var at_end = true;
-    const started = time.monotonicNs();
+    const started = if (mode == .page) time.monotonicNs() else 0;
     while (entry) |row| {
         if (!std.mem.startsWith(u8, row.key, prefix)) break;
         const size = row.key.len +| row.value.len;
         if (size > publication.max_payload_bytes) return error.ArtifactCatalogCorrupt;
-        if (states.items.len != 0 and (states.items.len >= limits.rows or size > limits.bytes -| bytes or time.monotonicNs() -| started >= 2 * std.time.ns_per_ms)) {
+        if (mode == .page and states.items.len != 0 and (states.items.len >= limits.rows or size > limits.bytes -| bytes or time.monotonicNs() -| started >= 2 * std.time.ns_per_ms)) {
             at_end = false;
             break;
         }
         if (row.key.len != prefix.len + 32) return error.ArtifactCatalogCorrupt;
+        // The selected row was authenticated above in this same snapshot.
+        if (mode == .retirement and selected != null and std.mem.eql(u8, row.key[prefix.len..], &selected.?)) {
+            entry = try cursor.next();
+            continue;
+        }
         const state = try generations.State.decode(row.value);
         const id = state.spec.id();
         if (!std.mem.eql(u8, row.key[prefix.len..], &id) or !std.mem.eql(u8, &state.spec.scope_digest, &digest)) return error.ArtifactCatalogCorrupt;
+        if (mode == .retirement) return state;
         if (state.retiring and selected != null and std.mem.eql(u8, &selected.?, &id)) return error.ArtifactCatalogCorrupt;
         try states.append(a, state);
         bytes += size;
         entry = try cursor.next();
     }
+    if (mode == .retirement) return null;
     const next: ?Cursor = if (!at_end) .{ .authority = authority, .scope_digest = digest, .after = states.items[states.items.len - 1].spec.id() } else null;
-    return .{ .arena = arena, .authority = authority, .selected = selected, .states = states.items, .next = next, .at_end = at_end };
+    return .{ .arena = arena.*, .authority = authority, .selected = selected, .states = states.items, .next = next, .at_end = at_end };
 }

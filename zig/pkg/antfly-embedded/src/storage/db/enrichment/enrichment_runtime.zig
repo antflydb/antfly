@@ -43943,16 +43943,13 @@ fn submitChunkGenerationCommand(runtime: *EnrichmentRuntime, token: *@import("..
 }
 
 fn pruneOrderedChunkGenerations(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, scope: []const u8) !void {
-    var page = try @import("../artifact_generation_recovery.zig").discover(runtime.alloc, runtime.artifact_store orelse return, scope, null, .{});
-    defer page.deinit();
-    for (page.states) |state| {
-        if (page.selected) |selected| if (std.mem.eql(u8, &selected, &state.spec.id())) continue;
-        var command = try token.command(&.{});
-        command.mode = .prune_chunks;
-        command.chunk_generation = .{ .spec = state.spec.encode(), .retired_through = state.retired_through };
-        try submitChunkGenerationCommand(runtime, token, &command, .{});
-        return error.ArtifactPublicationPending;
-    }
+    const recovery = @import("../artifact_generation_recovery.zig");
+    const state = try recovery.retirementCandidate(runtime.alloc, runtime.artifact_store orelse return, scope) orelse return;
+    var command = try token.command(&.{});
+    command.mode = .prune_chunks;
+    command.chunk_generation = .{ .spec = state.spec.encode(), .retired_through = state.retired_through };
+    try submitChunkGenerationCommand(runtime, token, &command, .{});
+    return error.ArtifactPublicationPending;
 }
 
 fn findOrderedChunkGeneration(runtime: *EnrichmentRuntime, scope: []const u8, authority: ordered_publication.Authority, input: [32]u8, output: @import("../artifact_chunk_manifest.zig").Manifest) !?@import("../artifact_chunk_generation.zig").State {
