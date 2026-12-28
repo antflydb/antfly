@@ -69547,6 +69547,13 @@ pub const DB = struct {
             // The coordinator verifies passage completeness after combining
             // all owners. A payload-only owner has no local passages.
             req.hierarchy_grouped_matches = false;
+            if (req.aggregations_json.len != 0) {
+                // Only the reduction needs the unprojected unit. The coordinator
+                // applies the requested projection after merging the pinned rows.
+                req.include_stored = true;
+                req.include_all_fields = true;
+                req.fields = &.{};
+            }
             const found = try statement.reader.hydrateUnit(a, hit, req);
             try statement.validateCurrent();
             return found;

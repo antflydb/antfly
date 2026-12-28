@@ -1344,6 +1344,7 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try groupedParents(Owner, true, .unit_numeric);
     try groupedParents(Owner, true, .unit_rows);
     try groupedParents(Owner, true, .unit_keys);
+    try groupedParents(Owner, true, .unit_keys_total);
     try checkOwnerPair(Owner, false, false);
     try checkOwnerPair(Owner, true, false);
     try checkOwnerPair(Owner, false, true);
@@ -2506,13 +2507,13 @@ fn namedTextLists() !void {
     try std.testing.expectEqualStrings("5", no_page.aggregation_results[0].value_json.?);
 }
 
-const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_numeric, unit_rows, unit_keys };
+const ParentReduction = enum { none, labels, sum, unit, all_units, overlap, split, unit_total, unit_numeric, unit_rows, unit_keys, unit_keys_total };
 
 fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduction) !void {
     errdefer std.debug.print("groupedParents chunks={} mode={s}\n", .{ chunks, @tagName(mode) });
     const aggregate = mode == .labels or mode == .sum;
-    const bare = mode == .unit_rows or mode == .unit_keys;
-    const reduce_units = mode == .unit_numeric or mode == .unit_total or mode == .overlap or mode == .split;
+    const bare = mode == .unit_rows or mode == .unit_keys or mode == .unit_keys_total;
+    const reduce_units = mode == .unit_numeric or mode == .unit_total or mode == .unit_keys_total or mode == .overlap or mode == .split;
     const unit = reduce_units or bare or mode == .unit or mode == .all_units or mode == .overlap;
     const last = if (mode == .overlap) @as([]const u8, "a") else "z";
     const a = std.testing.allocator;
@@ -2567,7 +2568,7 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
     const contract = @import("antfly_local_sources").api_query_contract;
     var parsed = try contract.parsePublicQueryRequest(a, null, "docs", if (mode == .unit_rows)
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["text"],"limit":3,"hierarchy":{"group_by":{"level":"unit"}}}
-    else if (mode == .unit_keys)
+    else if (mode == .unit_keys or mode == .unit_keys_total)
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":[],"limit":3,"hierarchy":{"group_by":{"level":"unit"}}}
     else if (unit)
         \\{"full_text_index":"unit_text","full_text_search":{"query":"archive"},"fields":["text"],"filter_query":{"term":{"path":"/source_id","value":"wanted"}},"limit":1,"hierarchy":{"group_by":{"level":"unit","matches":{"limit":2,"fields":["text"]}}},"consistency":{"mode":"published"}}
@@ -2778,7 +2779,7 @@ fn groupedParents(comptime Owner: type, comptime chunks: bool, mode: ParentReduc
 fn expectUnitRow(row: db_mod.types.SearchHit, mode: ParentReduction) !void {
     try std.testing.expect(row.artifact_ref.?.unit_id != null);
     try std.testing.expectEqual(0, row.chunk_hits.len);
-    if (mode == .unit_keys) {
+    if (mode == .unit_keys or mode == .unit_keys_total) {
         try std.testing.expect(row.stored_data == null);
     } else {
         const data = row.stored_data orelse return error.MissingUnitPayload;

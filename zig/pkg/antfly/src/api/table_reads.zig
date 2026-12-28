@@ -12806,10 +12806,9 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
             defer query_api.freeAggregationRequests(alloc, shapes);
             if (!aggregation_contract.supportsStatementRows(shapes) or
                 (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
+            // The worker must receive the caller's explicit hierarchy projection,
+            // including fields: []. Unit aggregation widens only verified rows.
             shard.count_only = false;
-            shard.include_stored = true;
-            shard.include_all_fields = true;
-            shard.fields = &.{};
             return shard;
         }
         if (comptime control_only_storage_sources) return null;
