@@ -125641,6 +125641,12 @@ test "db default full text index searches opted-in chunks with no other consumer
             try std.testing.expectEqualStrings("before", ids[0]);
             return loadParentStoredForSearchManyCallback(ctx, alloc, request, ids);
         }
+        fn loadMembers(ctx: ?*anyopaque, alloc: Allocator, ids: []const []const u8) ![]?[]u8 {
+            // Every page holds one hit. Its payload and its optional source
+            // require at most one key per batch, even for a deep offset.
+            try std.testing.expectEqual(1, ids.len);
+            return loadStoredSearchDocumentManyCallback(ctx, alloc, ids);
+        }
         fn shape(ctx: ?*anyopaque, alloc: Allocator, request: types.SearchRequest, raw: types.SearchResult, members: bool) !types.SearchResult {
             return db_query_result_shape.postprocessTextSearchResult(alloc, request, raw, members, .{
                 .ctx = ctx,
@@ -125649,6 +125655,7 @@ test "db default full text index searches opted-in chunks with no other consumer
                 .load_parent_stored = loadParentStoredForSearchCallback,
                 .load_many_parent_stored = load,
                 .load_stored = loadStoredSearchDocumentCallback,
+                .load_many_stored = loadMembers,
             });
         }
     };
@@ -125675,6 +125682,46 @@ test "db default full text index searches opted-in chunks with no other consumer
     try std.testing.expectEqualStrings("before", page.hits[0].id);
     try std.testing.expect(page.hits[0].stored_data != null);
     try std.testing.expectEqual(1, page.hits[0].chunk_hits.len);
+
+    // Direct members have public sort keys but need their physical keys
+    // for payloads and revisions. Sorting and filtering can both discard
+    // candidates, so read only the final component page.
+    for ([_]bool{ false, true }) |sorted| {
+        const order = [_]types.SortField{.{ .field = "_id" }};
+        var member = try db_query_search.searchTextQuery(a, .{
+            .index_name = "implicit",
+            .return_mode = .member,
+            .offset = if (sorted) 1 else 3,
+            .order_by = if (sorted) &order else &.{},
+            .limit = 1,
+            .include_stored = true,
+            .hierarchy_include_source = true,
+        }, .{ .match_all = {} }, .{
+            .ctx = &db,
+            .text_index_entry = DB.textIndexEntryCallback,
+            .text_index_is_chunk_backed = DB.textIndexIsChunkBackedCallback,
+            .search_match_all = DB.searchMatchAllCallback,
+            .project_stored_search = DB.projectStoredBytesForSearchCallback,
+            .project_key = DB.publicArtifactSearchKeyCallback,
+            .native_artifact_ids = true,
+            .filter_candidate_presence = true,
+            .load_stored = loadStoredSearchDocumentCallback,
+            .load_many_stored_values = Page.loadMembers,
+            .postprocess = Page.shape,
+        });
+        defer member.deinit();
+        try std.testing.expectEqual(4, member.total_hits);
+        try std.testing.expectEqual(types.TotalHitsRelation.exact, member.total_hits_relation);
+        try std.testing.expectEqual(1, member.hits.len);
+        const hit = member.hits[0];
+        try std.testing.expect(hit.stored_data != null);
+        if (sorted) try std.testing.expect(hit.artifact_ref != null);
+        if (hit.artifact_ref) |ref| {
+            try std.testing.expect(ref.revision != null);
+            try std.testing.expect(hit.ancestor_source_data != null);
+            try std.testing.expect(std.mem.startsWith(u8, hit.id, "af1:"));
+        }
+    }
 
     const Counts = struct {
         fn check(database: *DB, request: types.SearchRequest, total: u32, relation: types.TotalHitsRelation) !void {

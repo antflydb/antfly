@@ -484,7 +484,18 @@ pub fn reshapeChunkBackedResult(
     raw: types.SearchResult,
     shaper: ChunkParentResultShaper,
 ) !types.SearchResult {
-    if (req.return_mode == .member or req.return_mode == .chunk) return try hydrateDirectChunkAncestors(alloc, req, raw, shaper);
+    if (req.return_mode == .member or req.return_mode == .chunk) {
+        var direct = raw;
+        errdefer direct.deinit();
+        try hydrateDirectMemberPage(req, &direct, .{
+            .ctx = shaper.ctx,
+            .worker_stop = shaper.worker_stop,
+            .load_stored = shaper.load_stored,
+            .load_many_stored = shaper.load_many_stored,
+            .artifact_derivation_digest = shaper.artifact_derivation_digest,
+        });
+        return direct;
+    }
 
     var input = raw;
     defer input.deinit();
@@ -1027,219 +1038,227 @@ fn hitHasChunkIdentity(hit: types.SearchHit) bool {
     return internal_keys.isChunkArtifactRecordKey(internal_keys.derivedEmbeddingBaseKey(hit.id) orelse hit.id);
 }
 
-fn hydrateDirectChunkAncestors(
-    alloc: Allocator,
-    req: types.SearchRequest,
-    raw: types.SearchResult,
-    shaper: ChunkParentResultShaper,
-) !types.SearchResult {
-    const needs_chunk_payloads = req.include_stored or req.hierarchy_include_source or req.hierarchy_include_unit;
-    if (!needs_chunk_payloads or raw.hits.len == 0) return raw;
-    if (shaper.load_stored == null and shaper.load_many_stored == null) return raw;
+/// The result owns hit bodies. Work buffers and producer state only live
+/// through this page, including when the caller retains an output arena.
+pub const DirectMemberLoader = struct {
+    ctx: ?*anyopaque,
+    worker_stop: ?*const std.atomic.Value(bool) = null,
+    load_stored: @FieldType(ChunkParentResultShaper, "load_stored"),
+    load_many_stored: @FieldType(ChunkParentResultShaper, "load_many_stored"),
+    artifact_derivation_digest: @FieldType(ChunkParentResultShaper, "artifact_derivation_digest") = null,
 
-    var owned = raw;
-    errdefer owned.deinit();
-
-    var infos = try alloc.alloc(?ChunkAncestorInfo, owned.hits.len);
-    defer {
-        for (infos) |*maybe_info| {
-            if (maybe_info.*) |*info| info.deinit(alloc);
+    fn read(self: @This(), alloc: Allocator, keys: []const []const u8) ![]?[]u8 {
+        if (self.load_many_stored) |load| {
+            const values = try load(self.ctx, alloc, keys);
+            errdefer freeOptionalOwnedBytes(alloc, values);
+            if (values.len != keys.len) return error.InvalidChunkArtifact;
+            return values;
         }
-        alloc.free(infos);
+        const values = try alloc.alloc(?[]u8, keys.len);
+        @memset(values, null);
+        errdefer freeOptionalOwnedBytes(alloc, values);
+        for (keys, values) |key, *value| value.* = try self.load_stored.?(self.ctx, alloc, key);
+        return values;
     }
-    @memset(infos, null);
+};
 
-    const chunk_payloads = try loadDirectChunkPayloads(alloc, owned.hits, shaper);
-    defer freeOptionalOwnedBytes(alloc, chunk_payloads);
+const member_batch_size = 256;
+const ProducerDigests = std.StringHashMapUnmanaged(?[32]u8);
 
-    defer if (req.include_stored) {
-        for (owned.hits, 0..) |*hit, i| {
-            if (hit.stored_data != null) continue;
-            if (chunk_payloads[i]) |payload| {
-                hit.stored_data = payload;
-                chunk_payloads[i] = null;
-            }
-        }
+/// The caller retains ownership on success and failure. The same digest
+/// cache covers every batch, even for thousands of chunks of one source.
+pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchResult, loader: DirectMemberLoader) !void {
+    const alloc = result.alloc;
+    const hits = result.hits;
+    if (!req.include_stored and !req.hierarchy_include_source and !req.hierarchy_include_unit) return;
+    if (hits.len == 0 or (loader.load_stored == null and loader.load_many_stored == null)) return;
+    const control = @import("../../../search/query.zig").ExecutionControl{
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+        .worker_stop = loader.worker_stop,
     };
-
-    try hydrateArtifactRevisions(alloc, &owned, chunk_payloads, shaper);
-    if (!req.hierarchy_include_source and !req.hierarchy_include_unit) return owned;
-
-    var source_count: usize = 0;
-    var unit_count: usize = 0;
-    for (owned.hits, 0..) |hit, i| {
-        const chunk_key = (try chunkStorageKeyForHitAlloc(alloc, hit)) orelse continue;
-        defer alloc.free(chunk_key);
-        const payload = chunk_payloads[i] orelse hit.stored_data;
-        const info = parseChunkAncestorInfoAlloc(alloc, chunk_key, payload) catch |err| switch (err) {
-            error.InvalidChunkArtifact, error.InvalidInternalUserKey => continue,
-            else => return err,
-        };
-        if (req.hierarchy_include_source) source_count += 1;
-        infos[i] = info;
-        if (req.hierarchy_include_unit and info.unit_key != null and hit.ancestor_unit_data == null) {
-            // A direct unit member and its unit ancestor share a storage key.
-            // Reuse the complete member payload even when the hit itself has
-            // already been projected to a smaller set of requested fields.
-            if (std.mem.eql(u8, chunk_key, info.unit_key.?)) {
-                if (chunk_payloads[i]) |full| {
-                    if (req.include_stored and hit.stored_data == null) {
-                        owned.hits[i].ancestor_unit_data = try alloc.dupe(u8, full);
-                    } else {
-                        owned.hits[i].ancestor_unit_data = full;
-                        chunk_payloads[i] = null;
-                    }
-                }
-                // This key was already read, including a definitive miss.
-                alloc.free(info.unit_key.?);
-                infos[i].?.unit_key = null;
-            } else unit_count += 1;
-        }
-    }
-
-    if (req.hierarchy_include_source and source_count > 0) {
-        try hydrateDirectChunkSourceAncestors(alloc, &owned, infos, source_count, shaper);
-    }
-    if (req.hierarchy_include_unit and unit_count > 0) {
-        try hydrateDirectChunkUnitAncestors(alloc, &owned, infos, unit_count, shaper);
-    }
-
-    return owned;
-}
-
-// Capture content and derivation identity from the same storage view as the
-// member and its parent. These opaque revisions are not traversal cursors.
-fn hydrateArtifactRevisions(alloc: Allocator, result: *types.SearchResult, payloads: []const ?[]u8, shaper: ChunkParentResultShaper) !void {
-    if (shaper.load_stored == null and shaper.artifact_derivation_digest == null) return;
-    // A document may have thousands of members but one producer state.
-    // Hash that state once per pinned query view, retaining only its digest.
-    var states = std.StringHashMapUnmanaged(?[32]u8).empty;
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var states: ProducerDigests = .empty;
     defer {
         var keys = states.keyIterator();
-        while (keys.next()) |key| alloc.free(key.*);
-        states.deinit(alloc);
+        while (keys.next()) |key| scratch.free(key.*);
+        states.deinit(scratch);
     }
-    for (result.hits, 0..) |*hit, i| {
-        const ref = if (hit.artifact_ref) |*ref| ref else continue;
-        const payload = payloads[i] orelse hit.stored_data orelse continue;
-        const state_digest: ?[32]u8 = if (shaper.artifact_derivation_digest) |resolve|
-            // Source units can have different inputs under the same parent and
-            // producer. The storage port owns its derivation/cache identity.
-            try resolve(shaper.ctx, alloc, ref.*, payload)
-        else native_state: {
-            const load = shaper.load_stored orelse break :native_state null;
-            var state_key = std.ArrayListUnmanaged(u8).empty;
-            defer state_key.deinit(alloc);
-            try internal_keys.appendDocumentPrefix(&state_key, alloc, ref.document_id);
-            try state_key.append(alloc, internal_keys.asset_state_kind);
-            // Dense hits report the source chunk or document unit. Fingerprint
-            // the producer that owns that member's payload.
-            const producer = if (ref.kind == .chunk and ref.source != null and ref.source.?.kind == .asset)
-                ref.source.?.name
-            else if (ref.kind == .embedding and ref.source != null and (ref.source.?.kind == .chunk or (ref.source.?.kind == .asset and ref.source.?.unit_id != null)))
-                ref.source.?.name
-            else
-                ref.name;
-            try internal_keys.appendEncodedComponent(&state_key, alloc, producer);
-            break :native_state if (states.getEntry(state_key.items)) |cached| cached.value_ptr.* else blk: {
-                const state = try load(shaper.ctx, alloc, state_key.items);
-                defer if (state) |value| alloc.free(value);
-                var digest: ?[32]u8 = null;
-                if (state) |value| {
-                    var bytes: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(value, &bytes, .{});
-                    digest = bytes;
-                }
-                const key = try alloc.dupe(u8, state_key.items);
-                errdefer alloc.free(key);
-                try states.put(alloc, key, digest);
-                break :blk digest;
+
+    var first: usize = 0;
+    while (first < hits.len) : (first += member_batch_size) {
+        try control.check();
+        const window = hits[first..@min(hits.len, first + member_batch_size)];
+        // Only physical members participate in these reads. A primary can
+        // have exactly the same public ID as a member on the page.
+        var keys: [member_batch_size][]const u8 = undefined;
+        var positions: [member_batch_size]u8 = undefined;
+        var count: usize = 0;
+        defer for (keys[0..count]) |key| scratch.free(key);
+        for (window, 0..) |*hit, i| {
+            const key = try chunkStorageKeyForHitAlloc(scratch, hit.*) orelse {
+                if (hit.stored_data) |payload| try hydrateArtifactRevision(alloc, scratch, hit, payload, loader, &states);
+                continue;
             };
-        };
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly-artifact-member-revision-v1");
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, payload.len, .little);
-        hash.update(&length);
-        hash.update(payload);
-        if (state_digest) |value| {
-            hash.update(&.{1});
-            hash.update(&value);
-        } else hash.update(&.{0});
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
-        const revision = try std.fmt.allocPrint(alloc, "sha256:{s}", .{std.fmt.bytesToHex(&digest, .lower)});
-        errdefer alloc.free(revision);
-        const derivation = if (state_digest) |value|
-            try std.fmt.allocPrint(alloc, "sha256:{s}", .{std.fmt.bytesToHex(&value, .lower)})
+            keys[count] = key;
+            positions[count] = @intCast(i);
+            count += 1;
+        }
+        if (count == 0) continue;
+
+        const ancestors = req.hierarchy_include_source or req.hierarchy_include_unit;
+        const infos = try scratch.alloc(?ChunkAncestorInfo, if (ancestors) count else 0);
+        @memset(infos, null);
+        defer {
+            for (infos) |*maybe| if (maybe.*) |*info| info.deinit(scratch);
+            scratch.free(infos);
+        }
+        // Only a stored body or a directly reused unit can outlive this batch.
+        const body_alloc = if (req.include_stored)
+            result.stored_data_allocator orelse alloc
+        else if (req.hierarchy_include_unit)
+            alloc
         else
-            null;
-        // Commit the pair only after every fallible allocation succeeds.
-        if (ref.revision) |old| alloc.free(old);
-        if (ref.derivation_revision) |old| alloc.free(old);
-        ref.revision = revision;
-        ref.derivation_revision = derivation;
+            scratch;
+        const payloads = try loader.read(body_alloc, keys[0..count]);
+        defer freeOptionalOwnedBytes(body_alloc, payloads);
+        try control.check();
+        for (keys[0..count], positions[0..count], payloads, 0..) |key, pos, *stored, i| {
+            const hit = &window[pos];
+            defer if (req.include_stored and hit.stored_data == null) {
+                hit.stored_data = stored.*;
+                stored.* = null;
+            };
+            const payload = stored.* orelse hit.stored_data;
+            if (payload) |bytes| try hydrateArtifactRevision(alloc, scratch, hit, bytes, loader, &states);
+            if (!ancestors) continue;
+            const info = parseChunkAncestorInfoAlloc(scratch, key, payload) catch |err| switch (err) {
+                error.InvalidChunkArtifact, error.InvalidInternalUserKey => continue,
+                else => return err,
+            };
+            infos[i] = info;
+            if (!req.hierarchy_include_unit or hit.ancestor_unit_data != null) continue;
+            const unit = info.unit_key orelse continue;
+            if (!std.mem.eql(u8, key, unit)) continue;
+            // A unit member and its ancestor share a key. Reuse the full
+            // payload even if the hit already holds a narrower projection.
+            if (stored.*) |full| {
+                if (req.include_stored and (hit.stored_data == null or result.stored_data_allocator != null)) {
+                    hit.ancestor_unit_data = try alloc.dupe(u8, full);
+                } else {
+                    hit.ancestor_unit_data = full;
+                    stored.* = null;
+                }
+            }
+            // This key was already read, including a definitive miss.
+            scratch.free(unit);
+            infos[i].?.unit_key = null;
+        }
+        if (req.hierarchy_include_source) {
+            try control.check();
+            try hydrateDirectAncestors(.source, alloc, window, positions[0..count], infos, loader);
+        }
+        if (req.hierarchy_include_unit) {
+            try control.check();
+            try hydrateDirectAncestors(.unit, alloc, window, positions[0..count], infos, loader);
+        }
     }
+    try control.check();
 }
 
-fn loadDirectChunkPayloads(
+fn hydrateDirectAncestors(
+    comptime level: enum { source, unit },
     alloc: Allocator,
-    hits: []const types.SearchHit,
-    shaper: ChunkParentResultShaper,
-) ![]?[]u8 {
-    const loaded = try alloc.alloc(?[]u8, hits.len);
-    errdefer {
-        freeOptionalOwnedBytes(alloc, loaded);
+    hits: []types.SearchHit,
+    positions: []const u8,
+    infos: []const ?ChunkAncestorInfo,
+    loader: DirectMemberLoader,
+) !void {
+    var keys: [member_batch_size][]const u8 = undefined;
+    var targets: [member_batch_size]*?[]u8 = undefined;
+    var count: usize = 0;
+    for (positions, infos) |pos, maybe_info| {
+        const info = maybe_info orelse continue;
+        const target = if (level == .source) &hits[pos].ancestor_source_data else &hits[pos].ancestor_unit_data;
+        if (target.* != null) continue;
+        keys[count] = if (level == .source) info.parent_doc_key else info.unit_key orelse continue;
+        targets[count] = target;
+        count += 1;
     }
-    @memset(loaded, null);
+    if (count == 0) return;
+    const values = try loader.read(alloc, keys[0..count]);
+    defer alloc.free(values);
+    for (targets[0..count], values) |target, value| target.* = value;
+}
 
-    const storage_keys = try alloc.alloc(?[]u8, hits.len);
-    defer {
-        for (storage_keys) |maybe_key| if (maybe_key) |key| alloc.free(key);
-        alloc.free(storage_keys);
-    }
-    @memset(storage_keys, null);
-    var missing_count: usize = 0;
-    for (hits, 0..) |hit, i| {
-        if (try chunkStorageKeyForHitAlloc(alloc, hit)) |chunk_key| {
-            storage_keys[i] = chunk_key;
-            missing_count += 1;
-        }
-    }
-    if (missing_count == 0) return loaded;
-
-    if (shaper.load_many_stored) |load_many| {
-        const keys = try alloc.alloc([]const u8, missing_count);
-        defer alloc.free(keys);
-        var key_index: usize = 0;
-        for (storage_keys) |maybe_key| {
-            const key = maybe_key orelse continue;
-            keys[key_index] = key;
-            key_index += 1;
-        }
-        var many = try load_many(shaper.ctx, alloc, keys);
-        defer {
-            for (many) |value| if (value) |bytes| alloc.free(bytes);
-            if (many.len > 0) alloc.free(many);
-        }
-        key_index = 0;
-        for (storage_keys, 0..) |maybe_key, i| {
-            if (maybe_key == null) continue;
-            if (many[key_index]) |bytes| {
-                loaded[i] = bytes;
-                many[key_index] = null;
+// Content and derivation identity come from the same pinned storage view.
+fn hydrateArtifactRevision(
+    alloc: Allocator,
+    scratch: Allocator,
+    hit: *types.SearchHit,
+    payload: []const u8,
+    loader: DirectMemberLoader,
+    states: *ProducerDigests,
+) !void {
+    if (loader.load_stored == null and loader.artifact_derivation_digest == null) return;
+    const ref = if (hit.artifact_ref) |*ref| ref else return;
+    const state_digest: ?[32]u8 = if (loader.artifact_derivation_digest) |resolve|
+        // Source units can have different inputs under the same parent and
+        // producer. The storage port owns its derivation/cache identity.
+        try resolve(loader.ctx, scratch, ref.*, payload)
+    else native_state: {
+        const load = loader.load_stored orelse break :native_state null;
+        var state_key = std.ArrayListUnmanaged(u8).empty;
+        defer state_key.deinit(scratch);
+        try internal_keys.appendDocumentPrefix(&state_key, scratch, ref.document_id);
+        try state_key.append(scratch, internal_keys.asset_state_kind);
+        // Dense hits report the source chunk or document unit. Fingerprint
+        // the producer that owns that member's payload.
+        const producer = if (ref.kind == .chunk and ref.source != null and ref.source.?.kind == .asset)
+            ref.source.?.name
+        else if (ref.kind == .embedding and ref.source != null and (ref.source.?.kind == .chunk or (ref.source.?.kind == .asset and ref.source.?.unit_id != null)))
+            ref.source.?.name
+        else
+            ref.name;
+        try internal_keys.appendEncodedComponent(&state_key, scratch, producer);
+        break :native_state if (states.getEntry(state_key.items)) |cached| cached.value_ptr.* else blk: {
+            const state = try load(loader.ctx, scratch, state_key.items);
+            defer if (state) |value| scratch.free(value);
+            var digest: ?[32]u8 = null;
+            if (state) |value| {
+                var bytes: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(value, &bytes, .{});
+                digest = bytes;
             }
-            key_index += 1;
-        }
-        return loaded;
-    }
-
-    const load_one = shaper.load_stored orelse return loaded;
-    for (storage_keys, 0..) |maybe_key, i| {
-        const key = maybe_key orelse continue;
-        loaded[i] = try load_one(shaper.ctx, alloc, key);
-    }
-    return loaded;
+            const key = try scratch.dupe(u8, state_key.items);
+            errdefer scratch.free(key);
+            try states.put(scratch, key, digest);
+            break :blk digest;
+        };
+    };
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly-artifact-member-revision-v1");
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, payload.len, .little);
+    hash.update(&length);
+    hash.update(payload);
+    if (state_digest) |value| {
+        hash.update(&.{1});
+        hash.update(&value);
+    } else hash.update(&.{0});
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const revision = try std.fmt.allocPrint(alloc, "sha256:{s}", .{std.fmt.bytesToHex(&digest, .lower)});
+    errdefer alloc.free(revision);
+    const derivation = if (state_digest) |value|
+        try std.fmt.allocPrint(alloc, "sha256:{s}", .{std.fmt.bytesToHex(&value, .lower)})
+    else
+        null;
+    // Commit the pair only after every fallible allocation succeeds.
+    if (ref.revision) |old| alloc.free(old);
+    if (ref.derivation_revision) |old| alloc.free(old);
+    ref.revision = revision;
+    ref.derivation_revision = derivation;
 }
 
 fn parseChunkAncestorInfoAlloc(alloc: Allocator, chunk_key: []const u8, payload: ?[]const u8) !ChunkAncestorInfo {
@@ -1279,97 +1298,6 @@ fn jsonObjectStringDupe(alloc: Allocator, object: std.json.ObjectMap, key: []con
     const value = object.get(key) orelse return null;
     if (value != .string) return null;
     return try alloc.dupe(u8, value.string);
-}
-
-fn hydrateDirectChunkSourceAncestors(
-    alloc: Allocator,
-    result: *types.SearchResult,
-    infos: []const ?ChunkAncestorInfo,
-    source_count: usize,
-    shaper: ChunkParentResultShaper,
-) !void {
-    const load_many = shaper.load_many_stored;
-    const load_one = shaper.load_stored;
-    if (load_many == null and load_one == null) return;
-
-    const parent_ids = try alloc.alloc([]const u8, source_count);
-    defer alloc.free(parent_ids);
-    var index: usize = 0;
-    for (infos) |maybe_info| {
-        const info = maybe_info orelse continue;
-        parent_ids[index] = info.parent_doc_key;
-        index += 1;
-    }
-
-    var loaded = if (load_many) |load_many_fn|
-        try load_many_fn(shaper.ctx, alloc, parent_ids)
-    else blk: {
-        const out = try alloc.alloc(?[]u8, source_count);
-        errdefer freeOptionalOwnedBytes(alloc, out);
-        @memset(out, null);
-        for (parent_ids, 0..) |parent_id, i| {
-            out[i] = try load_one.?(shaper.ctx, alloc, parent_id);
-        }
-        break :blk out;
-    };
-    defer freeOptionalOwnedBytes(alloc, loaded);
-
-    index = 0;
-    for (result.hits, infos) |*hit, maybe_info| {
-        if (maybe_info == null) continue;
-        if (loaded[index]) |bytes| {
-            hit.ancestor_source_data = bytes;
-            loaded[index] = null;
-        }
-        index += 1;
-    }
-}
-
-fn hydrateDirectChunkUnitAncestors(
-    alloc: Allocator,
-    result: *types.SearchResult,
-    infos: []const ?ChunkAncestorInfo,
-    unit_count: usize,
-    shaper: ChunkParentResultShaper,
-) !void {
-    const load_many = shaper.load_many_stored;
-    const load_one = shaper.load_stored;
-    if (load_many == null and load_one == null) return;
-
-    const unit_keys = try alloc.alloc([]const u8, unit_count);
-    defer alloc.free(unit_keys);
-    var index: usize = 0;
-    for (infos, result.hits) |maybe_info, hit| {
-        if (hit.ancestor_unit_data != null) continue;
-        const info = maybe_info orelse continue;
-        const unit_key = info.unit_key orelse continue;
-        unit_keys[index] = unit_key;
-        index += 1;
-    }
-
-    var loaded = if (load_many) |load_many_fn|
-        try load_many_fn(shaper.ctx, alloc, unit_keys)
-    else blk: {
-        const out = try alloc.alloc(?[]u8, unit_count);
-        errdefer freeOptionalOwnedBytes(alloc, out);
-        @memset(out, null);
-        for (unit_keys, 0..) |unit_key, i| {
-            out[i] = try load_one.?(shaper.ctx, alloc, unit_key);
-        }
-        break :blk out;
-    };
-    defer freeOptionalOwnedBytes(alloc, loaded);
-
-    index = 0;
-    for (result.hits, infos) |*hit, maybe_info| {
-        const info = maybe_info orelse continue;
-        if (info.unit_key == null or hit.ancestor_unit_data != null) continue;
-        if (loaded[index]) |bytes| {
-            hit.ancestor_unit_data = bytes;
-            loaded[index] = null;
-        }
-        index += 1;
-    }
 }
 
 fn searchHitScoresEqual(left: ?f32, right: ?f32) bool {
@@ -4206,6 +4134,54 @@ test "external lake chunk postprocessing owns parent and member hydration failur
     };
 }
 
+test "reshapeChunkBackedResult validates direct member and ancestor batches and releases partial results" {
+    const a = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        fail_at: usize,
+        cancel: bool,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn read(raw: ?*anyopaque, alloc: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            const fail = self.calls == self.fail_at;
+            if (fail and self.cancel) self.stop.store(true, .release);
+            const out = try alloc.alloc(?[]u8, keys.len + @as(usize, @intFromBool(fail and !self.cancel)));
+            @memset(out, null);
+            errdefer freeOptionalOwnedBytes(alloc, out);
+            for (out) |*value| value.* = try alloc.dupe(u8, "{\"_source_artifact_name\":\"units\"}");
+            return out;
+        }
+    };
+
+    for ([_]bool{ false, true }) |cancel| for (1..4) |fail_at| {
+        var loader: Loader = .{ .cancel = cancel, .fail_at = fail_at };
+        const hits = try a.alloc(types.SearchHit, 1);
+        hits[0] = .{ .id = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "doc", "chunks", "page:000001", 0) };
+        const result = reshapeChunkBackedResult(a, .{
+            .return_mode = .member,
+            .include_stored = true,
+            .hierarchy_include_source = true,
+            .hierarchy_include_unit = true,
+        }, .{ .alloc = a, .hits = hits, .total_hits = 1 }, .{
+            .ctx = &loader,
+            .worker_stop = &loader.stop,
+            .resolve_parent_id = TestChunkParentShaper.resolveParentId,
+            .load_parent_stored = TestChunkParentShaper.loadParentStored,
+            .load_many_stored = Loader.read,
+        });
+        if (result) |value| {
+            var unexpected = value;
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(@as(anyerror, if (cancel) error.Cancelled else error.InvalidChunkArtifact), err);
+        }
+        try std.testing.expectEqual(fail_at, loader.calls);
+    };
+}
+
 test "native asset members hydrate source authority and revision identity" {
     const Runner = struct {
         fn run(alloc: Allocator) !void {
@@ -4283,15 +4259,18 @@ test "direct PDF member preserves stored page metadata with independent ancestor
     const embedding = try internal_keys.derivedEmbeddingArtifactKeyAlloc(alloc, unit, "visual");
     defer alloc.free(embedding);
     const projected_page = "{\"unit_id\":\"page:000001\"}";
-    for ([_]bool{ true, false, false }, [_]bool{ false, false, true }) |projected, missing| {
+    for ([_]bool{ false, true }) |split| for ([_]bool{ true, false, false }, [_]bool{ false, false, true }) |projected, missing| {
+        var buffer: [4096]u8 = undefined;
+        var bodies = std.heap.FixedBufferAllocator.init(&buffer);
+        const body_alloc = if (split) bodies.allocator() else alloc;
         const hits = try alloc.alloc(types.SearchHit, 1);
         hits[0] = .{
             .id = try alloc.dupe(u8, unit),
             .artifact_ref = try artifact_ids.decodeArtifactRefAlloc(alloc, embedding),
-            .stored_data = if (projected) try alloc.dupe(u8, projected_page) else null,
+            .stored_data = if (projected) try body_alloc.dupe(u8, projected_page) else null,
         };
         var loader: Loader = .{ .unit = unit, .missing = missing };
-        var result = try reshapeChunkBackedResult(alloc, .{ .return_mode = .member, .include_stored = true, .hierarchy_include_unit = true }, .{ .alloc = alloc, .hits = hits, .total_hits = 1 }, .{ .ctx = &loader, .load_stored = Loader.load, .resolve_parent_id = TestChunkParentShaper.resolveParentId, .load_parent_stored = TestChunkParentShaper.loadParentStored });
+        var result = try reshapeChunkBackedResult(alloc, .{ .return_mode = .member, .include_stored = true, .hierarchy_include_unit = true }, .{ .alloc = alloc, .stored_data_allocator = if (split) body_alloc else null, .hits = hits, .total_hits = 1 }, .{ .ctx = &loader, .load_stored = Loader.load, .resolve_parent_id = TestChunkParentShaper.resolveParentId, .load_parent_stored = TestChunkParentShaper.loadParentStored });
         defer result.deinit();
         try std.testing.expectEqual(@as(usize, 1), loader.reads);
         if (missing) {
@@ -4301,7 +4280,9 @@ test "direct PDF member preserves stored page metadata with independent ancestor
         }
         try std.testing.expectEqualStrings(if (projected) projected_page else Loader.page, result.hits[0].stored_data.?);
         try std.testing.expectEqualStrings(Loader.page, result.hits[0].ancestor_unit_data.?);
-    }
+        try std.testing.expectEqual(split, bodies.ownsSlice(result.hits[0].stored_data.?));
+        try std.testing.expect(!bodies.ownsSlice(result.hits[0].ancestor_unit_data.?));
+    };
 }
 
 test "direct PDF member and page embedding share the page producer derivation" {
@@ -4318,6 +4299,15 @@ test "direct PDF member and page embedding share the page producer derivation" {
     const Loader = struct {
         key: []const u8,
         reads: usize = 0,
+        batches: usize = 0,
+        fn many(raw: ?*anyopaque, alloc: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try std.testing.expect(keys.len <= 256);
+            self.batches += 1;
+            const values = try alloc.alloc(?[]u8, keys.len);
+            @memset(values, null);
+            return values;
+        }
         fn load(raw: ?*anyopaque, alloc: Allocator, key: []const u8) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             try std.testing.expectEqualStrings(self.key, key);
@@ -4326,14 +4316,24 @@ test "direct PDF member and page embedding share the page producer derivation" {
         }
     };
     var loader: Loader = .{ .key = state.items };
-    const hits = try a.alloc(types.SearchHit, 2);
-    for (hits, [_][]const u8{ page, embedding }) |*hit, key| hit.* = .{ .id = try a.dupe(u8, page), .artifact_ref = try artifact_ids.decodeArtifactRefAlloc(a, key), .stored_data = try a.dupe(u8, "{}") };
-    var result: types.SearchResult = .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len) };
+    const hits = try a.alloc(types.SearchHit, 257);
+    for (hits, 0..) |*hit, i| hit.* = .{ .id = try a.dupe(u8, page), .artifact_ref = try artifact_ids.decodeArtifactRefAlloc(a, if (i == 0) page else embedding), .stored_data = try a.dupe(u8, "{}") };
+    var result = try reshapeChunkBackedResult(a, .{ .return_mode = .member, .include_stored = true }, .{
+        .alloc = a,
+        .hits = hits,
+        .total_hits = @intCast(hits.len),
+    }, .{
+        .ctx = &loader,
+        .load_stored = Loader.load,
+        .load_many_stored = Loader.many,
+        .load_parent_stored = TestChunkParentShaper.loadParentStored,
+        .resolve_parent_id = TestChunkParentShaper.resolveParentId,
+    });
     defer result.deinit();
-    try hydrateArtifactRevisions(a, &result, &.{ null, null }, .{ .ctx = &loader, .load_stored = Loader.load, .load_parent_stored = TestChunkParentShaper.loadParentStored, .resolve_parent_id = TestChunkParentShaper.resolveParentId });
+    try std.testing.expectEqual(@as(usize, 2), loader.batches);
     try std.testing.expectEqual(@as(usize, 1), loader.reads);
-    try std.testing.expectEqualStrings(hits[0].artifact_ref.?.revision.?, hits[1].artifact_ref.?.revision.?);
-    try std.testing.expectEqualStrings(hits[0].artifact_ref.?.derivation_revision.?, hits[1].artifact_ref.?.derivation_revision.?);
+    try std.testing.expectEqualStrings(hits[0].artifact_ref.?.revision.?, hits[hits.len - 1].artifact_ref.?.revision.?);
+    try std.testing.expectEqualStrings(hits[0].artifact_ref.?.derivation_revision.?, hits[hits.len - 1].artifact_ref.?.derivation_revision.?);
 }
 
 test "a dense chunk member reports its chunk with the chunk's revisions" {
