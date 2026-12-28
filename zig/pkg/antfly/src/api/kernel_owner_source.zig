@@ -14558,7 +14558,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn borrow(batch: *const @This(), route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, buffer: []u8) !?ReadPoint {
             const range = batch.matchingRange(route, group, table) orelse return null;
             const definition = batch.definition;
-            if (definition.storage) |settings| try settings.requireServerPrimaryAvailable();
+            try definition.storage.requireServerPrimaryAvailable();
             const ns = route.route.identity_namespace;
             const snap = &batch.cut.snapshot.value;
             const path = std.fmt.bufPrint(buffer, "{s}/group-{d}/table-db", .{ batch.source.replica_root_dir, group }) catch return error.NameTooLong;
