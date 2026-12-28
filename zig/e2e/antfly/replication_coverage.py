@@ -31,7 +31,11 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
-from replication_matrix import publish_report
+from replication_matrix import (
+    CATALOG_CAPABILITY_FIELDS,
+    CATALOG_DISPATCH,
+    publish_report,
+)
 
 _METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 _PARAMETER = re.compile(r"\{[^{}]+\}")
@@ -54,11 +58,33 @@ def assert_distributed_rejection(response, status, expected):
         record()
 
 
+def assert_catalog_outcome(response, expected):
+    """Check the public contract before recording an ambiguous or terminal outcome."""
+    if expected == "MetadataMutationOutcomeUnknown":
+        # A status read can find no receipt. It did not submit a mutation.
+        assert response.status_code == 503, response.status_code
+        assert response.text.strip() == expected, response.text
+        assert "X-Antfly-Raft-Mutation-Outcome" not in response.headers
+    elif expected == "unknown-v1":
+        assert response.status_code == 409, response.text
+        assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == expected
+    elif expected in ("graph_cycle", "transaction_outcome_unknown"):
+        assert response.status_code == 409, response.text
+        result = response.json()
+        assert result["code"] == expected and result["retryable"] is False, result
+    else:
+        raise ValueError("Unknown catalog outcome")
+    record = getattr(response, "_record_catalog_outcome", None)
+    if record is not None:
+        record(expected)
+
+
 class Coverage:
     def __init__(self, paths):
         self.routes = []
         self.operations = {}
         self.rejections = defaultdict(lambda: defaultdict(set))
+        self.outcomes = defaultdict(lambda: defaultdict(set))
         for path, entry in paths.items():
             if not path.startswith("/db/v1/"):
                 continue
@@ -81,7 +107,11 @@ class Coverage:
                 return f"{method} {template}" if method in methods else None
         return None
 
-    def record(self, scenario, backend, operations, binaries, rejections):
+    def record(self, scenario, backend, operations, binaries, rejections, outcomes):
+        for role, operation, status, outcome in outcomes:
+            self.outcomes[operation][backend].add(
+                (scenario, binaries, role, status, outcome)
+            )
         for role, operation, status in rejections:
             self.rejections[operation][backend].add((scenario, binaries, role, status))
         for role, operation in operations:
@@ -97,7 +127,17 @@ class Coverage:
             paired = rejected.get("raft/raft", set()) & rejected.get(
                 "quepaxa/quepaxa", set()
             )
+            outcomes = self.outcomes.get(operation, {})
+            common_outcomes = outcomes.get("raft/raft", set()) & outcomes.get(
+                "quepaxa/quepaxa", set()
+            )
             rows[operation] = {
+                "matched_outcomes": [
+                    {"test": test, "role": role, "status": status, "outcome": outcome}
+                    for test, role, status, outcome in sorted(
+                        {(t, r, s, o) for t, _, r, s, o in common_outcomes}
+                    )
+                ],
                 "matched_rejections": [
                     {"test": test, "role": role, "status": status}
                     for test, role, status in sorted(
@@ -164,6 +204,7 @@ class Recorder:
         self.pending = {}
         self.digests = {}
         self.builds = defaultdict(set)
+        self.capabilities = defaultdict(dict)
         self.changed = set()
 
     def fingerprint(self, path):
@@ -241,6 +282,7 @@ class Recorder:
         }
         hits = set()
         rejections = set()
+        outcomes = set()
         send = requests.Session.send
 
         def observe(session, request, **kwargs):
@@ -267,6 +309,10 @@ class Recorder:
                     response._record_replication_rejection = lambda: rejections.add(
                         (role, operation, status)
                     )
+                if operation and status in (409, 503):
+                    response._record_catalog_outcome = lambda outcome: outcomes.add(
+                        (role, operation, status, outcome)
+                    )
             return response
 
         with pytest.MonkeyPatch.context() as patch:
@@ -278,7 +324,14 @@ class Recorder:
             self.changed.add(item.nodeid)
             return
         if prior is not None:
-            old_scenario, old_backend, old_hits, old_binaries, old_rejections = prior
+            (
+                old_scenario,
+                old_backend,
+                old_hits,
+                old_binaries,
+                old_rejections,
+                old_outcomes,
+            ) = prior
             if (scenario, backend, binaries) != (
                 old_scenario,
                 old_backend,
@@ -288,7 +341,15 @@ class Recorder:
                 return
             hits.update(old_hits)
             rejections.update(old_rejections)
-        self.pending[item.nodeid] = (scenario, backend, hits, binaries, rejections)
+            outcomes.update(old_outcomes)
+        self.pending[item.nodeid] = (
+            scenario,
+            backend,
+            hits,
+            binaries,
+            rejections,
+            outcomes,
+        )
 
     def pytest_runtest_logreport(self, report):
         if report.when == "setup":
@@ -299,7 +360,20 @@ class Recorder:
             result = self.pending.pop(report.nodeid, None)
             if result:
                 self.coverage.record(*result)
-                self.builds[result[3]].add(report.nodeid)
+                scenario, backend, _, binaries, _, _ = result
+                self.builds[binaries].add(report.nodeid)
+                if scenario == CATALOG_DISPATCH:
+                    # Only record allowlisted numbers after successful teardown.
+                    # Never copy arbitrary user properties or request metadata.
+                    engine, data = backend.split("/")
+                    if engine == data and report.nodeid == scenario.format(
+                        engine=engine
+                    ):
+                        self.capabilities[binaries][engine] = {
+                            name: value
+                            for name, value in report.user_properties
+                            if name in CATALOG_CAPABILITY_FIELDS and type(value) is int
+                        }
 
         if report.when == "teardown" and self.progress is not None:
             publish_report(self.progress, self.report(), incomplete=True)
@@ -312,6 +386,9 @@ class Recorder:
                 "data_sha256": data,
                 "cli_sha256": cli,
                 "tests": sorted(tests),
+                "catalog_capabilities": self.capabilities.get(
+                    (metadata, data, cli), {}
+                ),
             }
             for (metadata, data, cli), tests in sorted(self.builds.items())
         ]

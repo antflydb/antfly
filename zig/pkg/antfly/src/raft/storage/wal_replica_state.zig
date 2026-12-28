@@ -54,7 +54,14 @@ const min_encoded_entry_len = 8 + 8 + 1 + 4;
 var applied_watermark_tmp_nonce: std.atomic.Value(u64) = .init(0);
 
 pub const WalReplicaStateConfig = struct {
-    wal: wal_mod.WalOptions = .{ .backend = .lsm },
+    // A folded checkpoint is a single, potentially multi-MiB value. Probing
+    // the entire block for compression during prefix reclamation stalls the
+    // next Ready on every replica at once. Keep these short-lived runs raw.
+    // Readers still honor the codec stored in each existing block.
+    wal: wal_mod.WalOptions = .{
+        .backend = .lsm,
+        .disable_compression = true,
+    },
     managed_row_log: bool = false,
     // Ready frames and the completion watermark are incremental durable
     // checkpoints. Only fold them into a new full image at a replay limit.
@@ -4205,6 +4212,45 @@ test "wal replica state amortizes large privacy publications and preserves repla
         }
         try std.testing.expectEqual(@as(u64, 1), state.statsSnapshot().checkpoint_persist_calls);
         try std.testing.expectEqual(@as(usize, 0), state.delta_records_since_checkpoint);
+    }
+}
+
+test "wal replica replays compressed checkpoints and raw successors across codec changes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/wal-codec", .{tmp.sub_path});
+    defer a.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 199, 15);
+    defer layout.deinit(a);
+    var compressed: WalReplicaStateConfig = .{};
+    compressed.wal.disable_compression = false;
+    const payload = try a.alloc(u8, 64 * 1024);
+    defer a.free(payload);
+    @memset(payload, 'x');
+
+    for ([_]WalReplicaStateConfig{ compressed, .{}, compressed }, 0..) |cfg, previous| {
+        var state = try WalReplicaState.init(a, layout, cfg);
+        defer state.deinit();
+        try std.testing.expectEqual(previous, state.completedAppliedIndex());
+        try std.testing.expectEqual(previous, state.store.entries_state.items.len);
+        for (state.store.entries_state.items) |entry| try std.testing.expectEqualSlices(u8, payload, entry.data);
+        if (previous == 2) break;
+        const index = previous + 1;
+        try state.groupStorage().persistReady(199, .{
+            .hard_state = .{ .current_term = 2, .voted_for = 1, .commit_index = index },
+            .entries = &.{.{ .term = 2, .index = index, .data = payload }},
+        });
+        try state.setAppliedIndex(index);
+        try state.flushForShutdown();
+        if (comptime !@hasField(wal_mod.WAL, "store_owner")) continue;
+        const stats = state.wal.store_owner.lsm.backend.snapshotWriteStats();
+        if (previous == 0) {
+            try std.testing.expect(stats.table_file_compressed_blocks > 0);
+        } else {
+            try std.testing.expect(stats.table_file_raw_blocks > 0);
+            try std.testing.expectEqual(@as(u64, 0), stats.table_file_compressed_blocks);
+        }
     }
 }
 

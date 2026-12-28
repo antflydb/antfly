@@ -112,6 +112,8 @@ pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_
 pub const consensus_proof_decoder_version = protocol.batch_protocol_version;
 pub const generation_successor_decoder_version: u16 = protocol.maximum_decodable_batch_protocol_version + 1;
 pub const context_capability: u64 = 1 << 8;
+pub const model_rotation_capability: u64 = 1 << 9;
+pub const ordered_repair_capability: u64 = 1 << 10;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -2145,17 +2147,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn acquireContextWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
-            const token = try self.acquireAvailableWork(cancellation);
-            // Members in earlier builds advertise higher, unrelated decoder
-            // numbers. Require explicit context support once per mount, even
-            // when the protected snapshot floor already exceeds this floor.
+            var token = try self.acquireAvailableWork(cancellation);
+            // A high decoder number alone does not imply context support.
+            // Reuse the all-voter decision only inside the exact configuration
+            // that made it, even when the original owner is now unavailable.
             if (!self.context_activated.load(.acquire)) {
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 const quorum = self.workWait(cancellation);
-                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, context_capability });
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
                 const random = entropy.interface();
-                const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                var observation: WorkObservation = .{ .mount = self };
+                var prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+                if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
+                const ready = observation.assignment.?.contextReady(token.configuration);
+                if (!ready) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, context_capability });
                 const active = try projection.raftBatchProtocolVersionForRequest(token.group);
                 if (!validActivatedWriteProtocol(active) or active < row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
                 if (active < context_protocol) {
@@ -2163,8 +2168,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, context_protocol);
                     defer self.peer.alloc.free(barrier);
                     _ = try quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds });
-                    _ = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                    prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
                     if (try projection.raftBatchProtocolVersionForRequest(token.group) < context_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                }
+                if (!ready) {
+                    // An intervening handoff or write invalidates the prefix.
+                    // Publish only with the new generation bound to the proof.
+                    token = try self.commitClaim(.{
+                        .previous = token.generation,
+                        .node = token.node,
+                        .context_ready = true,
+                    }, prefix, quorum, random);
                 }
                 self.context_activated.store(true, .release);
             }
@@ -2255,7 +2269,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (assignment.token(config, observation.decision)) |token| return token;
             }
             if (expected_generation != previous) return error.ShardWorkChanged;
-            const claim = shard_work.Claim{ .previous = previous, .node = config.node };
+            return self.commitClaim(.{
+                .previous = previous,
+                .node = config.node,
+                .context_ready = if (observation.assignment) |prior| prior.contextReady(config.epoch) else false,
+            }, prefix, quorum, random);
+        }
+
+        fn commitClaim(self: *Self, claim: shard_work.Claim, prefix: u64, quorum: ConsensusWait, random: std.Random) !WorkToken {
             const command = claim.encode();
             const nonce = random.int(u64);
             const index = quorum.run(.admission, Peer.submitSlotBoundResultAfter, .{
@@ -2264,9 +2285,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.PrefixChanged => return error.ShardWorkChanged,
                 else => return err,
             };
+            var observation: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             const token = try self.requireLocalWork(observation);
-            if (token.generation != index) return error.ShardWorkChanged;
+            if (token.generation != index or !std.meta.eql(observation.assignment.?.claim, claim)) return error.ShardWorkChanged;
             return token;
         }
 
@@ -2661,7 +2683,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
                 }
             } else try requireRows(req);
-            const minimum = try requiredBatchProtocol(a, req);
+            const requirements = try batchRequirements(a, req);
+            const minimum = requirements.version;
             // Activate the final receipt format while all voters can still
             // accept the merge. Cleanup can then run on a cold majority.
             var required_protocol = if (private_control) |control| blk: {
@@ -2684,9 +2707,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
+            if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
+                const required = if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol))
+                    model_rotation_capability | ordered_repair_capability
+                else
+                    model_rotation_capability;
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
+            }
+
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
-            if (req.commit_requires == .direct_enrichments) {
+            // A seed vote needs the same ordered read barrier and frozen
+            // effects as a direct vote. Resolution has only resolved rows.
+            if (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote) {
                 if (self.binding.native_first) return error.CommitRequirementUnavailable;
                 if (req.prepared_enrichments_json == null) {
                     if (comptime !linked_storage) return error.CommitRequirementUnavailable;
@@ -2745,7 +2778,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // The mutation is already durable. Share the request budget
             // with projection work so the caller can receive an applied
             // receipt even if local visibility still needs to catch up.
-            const visibility: @import("visibility_wait.zig").VisibilityWait = .{ .clock = clock, .cancellation = cancellation };
+            const visibility = @import("visibility_wait.zig").VisibilityWait.afterApply(clock, cancellation);
             if (comptime linked_storage) {
                 const owner = self.apply.kernel_owner_source orelse return error.EnrichmentRetryInProgress;
                 owner.waitForCurrentSyncGroupLocalWithContext(group, table, req.sync_level, visibility.requestContext()) catch |err| return visibility.classify(err);
@@ -3131,7 +3164,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
                         readiness catch |err| switch (err) {
-                            error.ApplicationDecoderUnavailable => return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work),
+                            error.ApplicationDecoderUnavailable => {
+                                // Backup preparation retries temporary storage refusals
+                                // under the same fence. A missing voter decoder must
+                                // instead unwind the cohort before the first freeze.
+                                if (req.relational_topology) |control| {
+                                    if (control.fence.role == .backup_snapshot and control.action == .begin)
+                                        return error.ApplicationDecoderUnavailable;
+                                }
+                                return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work);
+                            },
                             else => return err,
                         };
                         const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
@@ -3880,13 +3922,13 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } };
         const a = std.testing.allocator;
         try std.testing.expect(!isDagActivationCommand(req));
-        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
-        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
-        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
@@ -4683,11 +4725,10 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
     try std.testing.expectError(error.InvalidBatchRequest, validatePolicyControl(req, fence));
 }
 
-fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
-    return protocol.withExactEnvelopeFloor(
-        try runtime.DataServer.requiredSharedBatchProtocolVersion(a, req),
-        local.api_internal_batch.requiresExactPrepareProtocol(req),
-    ).?;
+fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {
+    var requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
+    requirements.version = protocol.withExactEnvelopeFloor(requirements.version, local.api_internal_batch.requiresExactPrepareProtocol(req)).?;
+    return requirements;
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

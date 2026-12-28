@@ -18,6 +18,7 @@
 const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
+const repair_transition_field = @import("../../hierarchy_navigation.zig").repair_transition_field;
 const Allocator = std.mem.Allocator;
 const chunk_artifact_mod = @import("../../../chunking/chunk.zig");
 const documents = @import("antfly_documents");
@@ -155,7 +156,15 @@ fn matches(comptime T: type, expected: T, actual: std.json.Value) bool {
         .@"struct" => |info| blk: {
             if (actual != .object) break :blk false;
             inline for (info.field_names, info.field_types) |reflected_name, field_type| {
-                const item = actual.object.get(reflected_name) orelse break :blk false;
+                // Older v0.3 pages omit these observations in every mirror.
+                // Their absence has exactly the same fingerprint as the default.
+                const item: std.json.Value = actual.object.get(reflected_name) orelse
+                    if (comptime T == extraction.NativeTextDiagnostics and std.mem.eql(u8, reflected_name, "glyph_mappings"))
+                        .null
+                    else if (comptime T == extraction.NativeTextDiagnostics and std.mem.eql(u8, reflected_name, "startxref_corrected"))
+                        .{ .bool = false }
+                    else
+                        break :blk false;
                 if (!matches(field_type, @field(expected, reflected_name), item)) break :blk false;
             }
             break :blk true;
@@ -217,7 +226,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     if (!try fingerprints.matchesPersistedFingerprint(owned, unit, fingerprint)) return error.InvalidDocumentExtractionManifest;
     if (expected.fingerprint) |declared| if (!std.mem.eql(u8, fingerprint, declared)) {
         const repair = expected.repair_publication orelse return error.InvalidDocumentExtractionManifest;
-        const stamp = try string(object, "_artifact_repair_transition");
+        const stamp = try string(object, repair_transition_field);
         if (!std.mem.eql(u8, stamp, &repair.transition(declared, fingerprint))) return error.InvalidDocumentExtractionManifest;
     };
     const route: Route = .{
@@ -563,7 +572,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
     defer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer };
     json.beginObject() catch return error.OutOfMemory;
-    json.objectField("_artifact_repair_transition") catch return error.OutOfMemory;
+    json.objectField(repair_transition_field) catch return error.OutOfMemory;
     json.write(&repair.publication.transition(repair.parent, unit_fingerprint)) catch return error.OutOfMemory;
     inline for (@typeInfo(@TypeOf(payload)).@"struct".field_names) |name| {
         json.objectField(name) catch return error.OutOfMemory;

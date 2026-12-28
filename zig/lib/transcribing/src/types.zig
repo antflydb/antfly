@@ -23,6 +23,14 @@ pub const Provider = enum {
     vertex,
     apple,
 
+    pub fn defaultModel(self: @This()) ?[]const u8 {
+        return switch (self) {
+            .openai => "whisper-1",
+            .vertex => "latest_long",
+            else => null,
+        };
+    }
+
     /// These adapters consume an already acquired recording through
     /// RemoteOptions.resolved_audio. The asset runtime adapts local Antfly
     /// callbacks to inline data URIs at their URL-based compatibility boundary.

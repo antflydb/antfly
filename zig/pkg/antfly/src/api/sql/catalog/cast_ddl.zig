@@ -26,7 +26,7 @@ const common = @import("../recovery/catalog_recovery.zig");
 
 pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl: local.sql_ast.CatalogDdl) !catalog.DdlOutcome {
     if (ddl.kind != .cast or (ddl.action != .create and ddl.action != .drop)) return error.UnsupportedSqlExecution;
-    if (root.active_transaction != null or !root.server.source.vtable.supports_sql_casts) return error.UnsupportedSqlExecution;
+    if (root.active_transaction != null or !root.server.source.supports(.sql_casts)) return error.UnsupportedSqlExecution;
     try root.context.ensureActive();
     try recovery.authorize(root.server, root.identity.*, root.database);
     var arena = std.heap.ArenaAllocator.init(allocators.scratch);

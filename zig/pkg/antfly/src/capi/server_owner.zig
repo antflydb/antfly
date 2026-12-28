@@ -705,6 +705,7 @@ pub const StorageOwnerRuntimeHooks = struct {
         if (self.config.artifact_publication_enqueue_fn == null) return null;
         return .{
             .ptr = self,
+            .catalog_revision = self.config.artifact_catalog_revision,
             .enqueue_status = enqueueArtifactPublicationStatus,
             .enqueue_tracked_status = if (self.config.artifact_publication_enqueue_tracked_fn != null) enqueueTrackedArtifactPublicationStatus else null,
             .applied_fn = if (self.config.artifact_publication_applied_fn != null) artifactPublicationApplied else null,
@@ -3083,6 +3084,10 @@ pub fn metadataApplyStoreProjection(
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
                     const value = handle.store.ownerReadinessTransitions(a, group_id, input, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .planning_tables => {
+                    const value = handle.store.listPlanningTables(a, group_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .read_control_stores => |groups| {
@@ -9430,6 +9435,7 @@ pub fn storageOwnerWaitForSync(
         @backingInt(kernel_owner_abi.SyncLevel.full_text) => .full_text,
         @backingInt(kernel_owner_abi.SyncLevel.enrichments) => .enrichments,
         @backingInt(kernel_owner_abi.SyncLevel.full_index) => .full_index,
+        @backingInt(kernel_owner_abi.SyncLevel.quorum_read) => if (request.target != null) .full_index else return .invalid_argument,
         else => return .invalid_argument,
     };
     switch (sync_level) {
@@ -9451,7 +9457,10 @@ pub fn storageOwnerWaitForSync(
             target.sequence = handle.db.core.nextDerivedSequence();
             const timeout_ms = if (handle.db.enrichment_runtime) |runtime| runtime.syncWaitTimeoutMs() else 5 * std.time.ms_per_min;
             target.deadline_ns = antfly.platform_time.monotonicNs() +| (std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64));
-            target.captured = 1;
+            target.captured = if (request.sync_level == @backingInt(kernel_owner_abi.SyncLevel.quorum_read))
+                handle.db.quorumReadSyncPhase() catch |err| return storageOwnerStatusFromError(err)
+            else
+                1;
         } else if ((target.captured != 1 and target.captured != 2) or std.mem.readInt(u128, &target.root_incarnation_le, .little) != root) return storageOwnerStatusFromError(error.StorageKernelOwnerStaleDescriptor);
         if (antfly.platform_time.monotonicNs() >= target.deadline_ns) return storageOwnerStatusFromError(error.Timeout);
         handle.db.waitForResolvedTransactionSyncTargetWithCancellation(sync_level, &target.sequence, &target.captured, cancellation) catch |err| return storageOwnerStatusFromError(err);
@@ -11765,10 +11774,11 @@ pub fn storageOwnerArtifactOperationJson(
             ) catch return .invalid_argument;
             defer parsed.deinit();
             if (parsed.value.observe_extraction) |digest| {
+                if (parsed.value.selective()) return .invalid_argument;
                 const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
                 return storageOwnerArtifactJsonResponse(out_response, .{ .handled = sequence != null, .accepted_sequence = sequence });
             }
-            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete, parsed.value.review_mask, parsed.value.digest_only) catch |err| switch (err) {
+            if (handle.db.submitExtractionReplay(handle.alloc, &parsed.value) catch |err| switch (err) {
                 error.ArtifactReplayAlreadyComplete => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false }),
                 error.ArtifactReplayNotSubmitted => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .retry_admission = true }),
                 else => return storageOwnerStatusFromError(err),
@@ -11777,12 +11787,20 @@ pub fn storageOwnerArtifactOperationJson(
             }
             // A selective replay must never fall back to unconditional work
             // if the producer changed while the page was being dispatched.
-            if (parsed.value.review_mask != null or parsed.value.only_incomplete or parsed.value.digest_only) return .invalid_argument;
-            const accepted = handle.db.reprocessDocumentArtifactAcceptance(
+            if (parsed.value.selective()) return .invalid_argument;
+            var deferred: db_mod.DB.DeferredReplays = .{};
+            defer deferred.deinit(handle.alloc);
+            const accepted = handle.db.submitArtifactReprocess(
                 handle.alloc,
                 parsed.value.doc_key,
                 parsed.value.artifact_name,
-            ) catch |err| return storageOwnerStatusFromError(err);
+                &deferred,
+            ) catch |err| switch (err) {
+                error.ArtifactPublicationPending => return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            };
+            if (deferred.probe) |probe|
+                return storageOwnerArtifactJsonResponse(out_response, .{ .handled = false, .observe_invocation = probe });
             return storageOwnerArtifactJsonResponse(out_response, accepted);
         },
         .reprocess_document_range => {
@@ -11793,20 +11811,28 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
-            var deferred: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer {
-                for (deferred.items) |key| handle.alloc.free(key);
-                deferred.deinit(handle.alloc);
+            if (parsed.value.observe_invocation) |probe| {
+                const index = handle.db.observeModelReplay(probe) catch |err| return storageOwnerStatusFromError(err);
+                return storageOwnerArtifactJsonResponse(out_response, .{ .sequence = index });
             }
+            var deferred: db_mod.DB.DeferredReplays = .{};
+            defer deferred.deinit(handle.alloc);
             var result = handle.db.reprocessArtifactPage(
                 handle.alloc,
                 parsed.value.artifact_name,
                 parsed.value.request,
                 &deferred,
-            ) catch |err| return storageOwnerStatusFromError(err);
+            ) catch |err| switch (err) {
+                error.ArtifactPublicationPending => return storageOwnerArtifactJsonResponse(out_response, .{ .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            };
             defer result.deinit(handle.alloc);
-            if (deferred.items.len != 0)
-                return storageOwnerArtifactJsonResponse(out_response, .{ .extraction_keys = deferred.items, .page = result });
+            if (deferred.probe) |probe|
+                return storageOwnerArtifactJsonResponse(out_response, .{ .observe_invocation = probe, .page = result });
+            if (deferred.model_targets.items.len != 0)
+                return storageOwnerArtifactJsonResponse(out_response, .{ .extraction_keys = deferred.keys.items, .model_targets = deferred.model_targets.items, .page = result });
+            if (deferred.keys.items.len != 0)
+                return storageOwnerArtifactJsonResponse(out_response, .{ .extraction_keys = deferred.keys.items, .page = result });
             return storageOwnerArtifactJsonResponse(out_response, result);
         },
         .list_repair_issues => {

@@ -55,6 +55,11 @@ pub const OwnedTransaction = struct {
 pub const Source = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    // The coordinator may live in a different kernel from the owner.
+    // Error numbers are local to each Zig binary, including NotLeader.
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
     pub const VTable = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
@@ -73,7 +78,7 @@ pub const Source = struct {
     /// must never replace its existing authority with a newer assignment.
     pub fn bindMetadataWork(self: Source, group: u64, context: *RequestContext) !bool {
         const capture = self.vtable.capture_metadata orelse return false;
-        const token = capture(self.ptr, group, context.*) catch |err| switch (err) {
+        const token = Boundary.call("capture_metadata", self.boundary_dispatch, capture, .{ self.ptr, group, context.* }) catch |err| switch (err) {
             error.NotLeader => return false,
             else => return err,
         };
@@ -83,6 +88,21 @@ pub const Source = struct {
         }
         context.metadata_work = token;
         return true;
+    }
+
+    pub fn replicatedWork(self: Source, group: u64, context: RequestContext) !ReplicatedWork {
+        const acquire = self.vtable.replicated_work orelse return .fallback;
+        return Boundary.call("replicated_work", self.boundary_dispatch, acquire, .{ self.ptr, group, context });
+    }
+
+    pub fn commitOwned(self: Source, a: std.mem.Allocator, owner: OwnedTransaction, tables: []const transaction.TableCommitRequest, level: SyncLevel, context: RequestContext) !?transaction.CommitOutcome {
+        const publish = self.vtable.commit_owned_transaction orelse return error.ShardWorkChanged;
+        return Boundary.call("commit_owned_transaction", self.boundary_dispatch, publish, .{ self.ptr, a, owner, tables, level, context });
+    }
+
+    pub fn publishGc(self: Source, a: std.mem.Allocator, name: []const u8, command: GenerationGc, token: WorkToken, context: RequestContext) !void {
+        const publish = self.vtable.publish_generation_gc orelse return error.ShardWorkChanged;
+        return Boundary.call("publish_generation_gc", self.boundary_dispatch, publish, .{ self.ptr, a, name, command, token, context });
     }
 
     pub fn isLocalLeader(self: Source, group_id: u64) bool {
@@ -111,8 +131,8 @@ pub fn mayCoordinate(source: ?Source, a: std.mem.Allocator, table_id: u64, group
 pub fn schedule(source: ?Source, a: std.mem.Allocator, table_id: u64, group_id: u64, descriptor: ?Persistence.Descriptor, purpose: NativePurpose, context: RequestContext, authority: *?WorkToken) !bool {
     authority.* = null;
     if (table_id == 0 or group_id == 0) return error.InvalidCatalogRecord;
-    if (descriptor == null) if (source) |scheduler| if (scheduler.vtable.replicated_work) |acquire| {
-        switch (try acquire(scheduler.ptr, group_id, context)) {
+    if (descriptor == null) if (source) |scheduler| {
+        switch (try scheduler.replicatedWork(group_id, context)) {
             .fallback => {},
             .unavailable => return false,
             .owned => |token| {
@@ -129,7 +149,8 @@ fn mayCoordinateFallback(source: ?Source, a: std.mem.Allocator, table_id: u64, g
         try native.validate();
         const selected = source orelse return false;
         const callback = selected.vtable.native_local orelse return false;
-        return callback(selected.ptr, a, .{ .table_id = table_id, .group_id = group_id, .descriptor = native, .purpose = purpose }, context);
+        const selection = NativeSelection{ .table_id = table_id, .group_id = group_id, .descriptor = native, .purpose = purpose };
+        return Source.Boundary.call("native_local", selected.boundary_dispatch, callback, .{ selected.ptr, a, selection, context });
     }
     return if (source) |selected| selected.isLocalLeader(group_id) else true;
 }
@@ -180,4 +201,28 @@ test "SQL relation lifetime maintenance selects captured native owner without a 
     try std.testing.expect(try scheduleRetirement(source, a, 11, 22, descriptor, .{}, &token, &selected));
     try std.testing.expect(selected.retirement_work_token == null);
     try std.testing.expectEqual(@as(usize, 1), fake.raft_calls);
+}
+
+test "catalog recovery binds worker callback errors across kernel boundaries without admitting fallback" {
+    const Fixture = struct {
+        fn capture(_: *anyopaque, _: u64, _: RequestContext) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken {
+            return error.NotLeader;
+        }
+        fn unavailable(_: *anyopaque, _: u64, _: RequestContext) anyerror!ReplicatedWork {
+            return error.ShardWorkChanged;
+        }
+    };
+    var state: u8 = 0;
+    try std.testing.expectError(error.NotLeader, Source.Boundary.callRemote(
+        "capture_metadata",
+        Source.Boundary.local_dispatch,
+        &Fixture.capture,
+        .{ &state, 7, RequestContext{} },
+    ));
+    try std.testing.expectError(error.ShardWorkChanged, Source.Boundary.callRemote(
+        "replicated_work",
+        Source.Boundary.local_dispatch,
+        &Fixture.unavailable,
+        .{ &state, 7, RequestContext{} },
+    ));
 }

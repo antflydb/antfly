@@ -98,9 +98,27 @@ pub const Port = struct {
 /// this shard offset before advancing the offset. Cold restart or takeover
 /// can start from shard zero without creating new cohorts or reservations.
 pub const Sweep = struct {
+    const Owner = @import("antfly_local_sources").api_operation.GroupWorkToken;
+    owner: ?Owner = null,
     after_table: ?u64 = null,
     from_shard: u32 = 0,
     has_later_shards: bool = false,
+
+    // Only a new dispatch can replace the assignment. The cursor belongs
+    // to that assignment, including the incarnation across a restore.
+    pub fn assign(self: *Sweep, owner: Owner) void {
+        if (self.owner == null or !std.meta.eql(self.owner.?, owner))
+            self.* = .{ .owner = owner };
+    }
+
+    pub fn workContext(self: *const Sweep, stop: *std.atomic.Value(bool)) !Context {
+        return .{
+            .metadata_work = self.owner orelse return error.NotLeader,
+            .setting_admin = true,
+            .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 15 * std.time.ns_per_s,
+            .cancellation = .fromAtomic(stop),
+        };
+    }
 
     pub fn begin(self: *Sweep, work: ?birth.EnrollmentWork) !?birth.AdvanceRequest {
         const record = work orelse {

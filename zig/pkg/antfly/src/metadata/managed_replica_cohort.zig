@@ -25,6 +25,48 @@ const A = std.mem.Allocator;
 
 const proofs = @import("hybrid_proof.zig").detached;
 
+/// A report can select a starting endpoint or a checkpoint candidate.
+/// It never proves admission, a committed write, or a safe read.
+pub const LeaderObservation = struct {
+    term: u64 = 0,
+    leader: ?u64 = null,
+    conflicting_leaders: bool = false,
+
+    pub fn observe(self: *LeaderObservation, term: u64, leader: ?u64) void {
+        if (term == 0 or term < self.term) return;
+        if (term > self.term) self.* = .{ .term = term };
+        const node = leader orelse return;
+        if (self.leader) |prior| self.conflicting_leaders = self.conflicting_leaders or node != prior;
+        self.leader = node;
+    }
+
+    pub fn observeReport(
+        self: *LeaderObservation,
+        node: u64,
+        voters: usize,
+        roster: @import("table_manager.zig").VoterSetFingerprint,
+        status: @import("table_manager.zig").GroupStatusReport,
+    ) void {
+        const matches = status.local_leader and status.local_voter and status.voter_set_known and
+            status.voter_count == voters and std.meta.eql(roster, status.voter_set_fingerprint) and
+            !status.joint_consensus and !status.transition_pending and status.raft_applied_index != 0;
+        // Even a follower or an incomplete higher-term report supersedes
+        // all lower-term claims to leadership.
+        self.observe(status.raft_term, if (matches) node else null);
+    }
+
+    pub fn preferredVoter(self: LeaderObservation, voters: []const u64) ?u8 {
+        if (self.conflicting_leaders) return null;
+        const index = std.mem.indexOfScalar(u64, voters, self.leader orelse return null) orelse return null;
+        return std.math.cast(u8, index);
+    }
+
+    pub fn requireLeader(self: LeaderObservation) !u64 {
+        if (self.conflicting_leaders) return error.CheckpointActivationChanged;
+        return self.leader orelse error.ReadUnavailable;
+    }
+};
+
 pub const max_attestation_bytes = 10 * 1024;
 
 pub const AttestationPort = local.runtime_callback_abi.RequestPort(Scope, local.api_operation.RequestContext, Replica);
@@ -395,4 +437,39 @@ test "managed table file initial cohort checks enrolled voter keys and requires 
     const repeated = try std.json.Stringify.valueAlloc(a, admitted.value, .{});
     defer a.free(repeated);
     try std.testing.expectEqualSlices(u8, &durableDigest(wire), &durableDigest(repeated));
+}
+
+test "managed point routing requires an unambiguous highest-term voter in the installed cohort" {
+    const tm = @import("table_manager.zig");
+    const voters = [_]u64{ 4, 5, 6 };
+    const roster = tm.voterSetFingerprint(&voters, null);
+    var report: tm.GroupStatusReport = .{
+        .group_id = 8,
+        .raft_term = 7,
+        .local_leader = true,
+        .local_voter = true,
+        .voter_set_known = true,
+        .voter_count = voters.len,
+        .voter_set_fingerprint = roster,
+        .raft_applied_index = 1,
+    };
+    var observed: LeaderObservation = .{};
+    observed.observeReport(4, voters.len, roster, report);
+    try std.testing.expectEqual(@as(?u8, 0), observed.preferredVoter(&voters));
+    report.raft_term += 1;
+    report.local_leader = false;
+    observed.observeReport(6, voters.len, roster, report);
+    try std.testing.expect(observed.preferredVoter(&voters) == null);
+    report.local_leader = true;
+    report.voter_set_fingerprint[0] ^= 1;
+    observed.observeReport(6, voters.len, roster, report);
+    try std.testing.expect(observed.preferredVoter(&voters) == null);
+    report.voter_set_fingerprint = roster;
+    observed.observeReport(5, voters.len, roster, report);
+    try std.testing.expectEqual(@as(?u8, 1), observed.preferredVoter(&voters));
+    observed.observeReport(6, voters.len, roster, report);
+    try std.testing.expect(observed.preferredVoter(&voters) == null);
+    report.raft_term += 1;
+    observed.observeReport(4, voters.len, roster, report);
+    try std.testing.expectEqual(@as(?u8, 0), observed.preferredVoter(&voters));
 }

@@ -60,7 +60,11 @@ pub const StatusDetail = error_abi.Detail;
 // Version 54 carries captured restore work authority in the API context and configuration.
 // Version 55 carries the producer work fence into the generated DAG source seal.
 // Version 56 carries incarnation-scoped privacy authority through status callbacks.
-pub const abi_version: u32 = 56;
+// Version 57 carries an assigned catalog recovery step and the data router.
+// Version 58 binds publication and restore callbacks to stable error codes.
+// Version 59 carries one deadline-aware catalog observation through StatusSource.
+// Version 60 negotiates metadata ownership of changefeed pressure probes.
+pub const abi_version: u32 = 60;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
@@ -252,6 +256,8 @@ pub const GeneratedDagPublicationInput = struct {
 
 /// A bound Cypher or SQL context request run as its sealed principal. The result
 /// is allocated with `allocator` and owned by the caller.
+pub const CatalogRecoveryInput = @import("catalog_recovery.zig").Task;
+
 pub const ContextStatementInput = struct {
     allocator: std.mem.Allocator,
     owner_table_id: u64,
@@ -282,6 +288,7 @@ pub const FunctionTable = extern struct {
     resume_restore_jobs: *const fn (*const CallContext) callconv(.c) Status,
     poll_restore_jobs: *const fn (*const CallContext) callconv(.c) Status,
     prepare_restore_leadership: *const fn (*const CallContext) callconv(.c) Status,
+    run_catalog_recovery: *const fn (*const CallContext) callconv(.c) Status,
     schedule_session_maintenance: *const fn (*const CallContext) callconv(.c) Status,
     storage_maintenance_active: *const fn (*const CallContext) callconv(.c) Status,
     check_ready: *const fn (*const CallContext) callconv(.c) Status,

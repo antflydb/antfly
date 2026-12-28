@@ -28,7 +28,7 @@ const A = std.mem.Allocator;
 pub fn snapshot(root: *execution.Adapter, a: A, request: types.SnapshotRequest) !types.Snapshot {
     try root.context.ensureActive();
     if (root.server.cfg.auth_enabled and root.identity.* == null) return error.Forbidden;
-    if (!root.server.source.vtable.supports_sql_types) return error.UnsupportedSqlExecution;
+    if (!root.server.source.supports(.sql_types)) return error.UnsupportedSqlExecution;
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_type_snapshot = request });
@@ -43,7 +43,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
         if (definition != .set_not_null or !definition.set_not_null) return error.UnsupportedSqlExecution;
     }
     if (ddl.kind != .named_type or (ddl.action != .create and ddl.action != .alter_schema and ddl.action != .drop and ddl.action != .comment)) return error.UnsupportedSqlExecution;
-    if (root.active_transaction != null or !root.server.source.vtable.supports_sql_types) return error.UnsupportedSqlExecution;
+    if (root.active_transaction != null or !root.server.source.supports(.sql_types)) return error.UnsupportedSqlExecution;
     if (root.server.cfg.auth_enabled and root.identity.* == null) return error.Forbidden;
     var region = std.heap.ArenaAllocator.init(allocators.scratch);
     defer region.deinit();

@@ -22,6 +22,57 @@ const record = @import("transaction_session_record.zig");
 const wire = @import("transaction_session_wire.zig");
 const A = std.mem.Allocator;
 const RoutingContext = local.api_operation.RequestContext;
+/// The Raft journal admits a comparison against a pinned session read and
+/// verifies the exact result at the observed proposal. Ordinary commands are
+/// dispatched by the catalog service before reaching this protocol hook.
+pub fn raftProtocolCommand(svc: *@import("service.zig").MetadataHttpService, a: A, request: RoutingContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+    if (call.policy().protocol != .replicated_session_journal) return error.UnsupportedOperation;
+    if (!request.setting_admin or request.metadata_work != null) return error.Forbidden;
+    const catalog = try svc.catalogIdentity();
+    const identity: wire.Identity = .{ .group = catalog.metadata_group_id, .incarnation = catalog.metadata_incarnation };
+    switch (call) {
+        .transaction_session_read => |query| {
+            if (query.cut == null) try svc.ensureSessionLinearizableRead(request);
+            try request.ensureActive();
+            const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+            var txn = try projected.openSessionRead(a, identity.group);
+            defer txn.abort();
+            return wire.read(a, &txn, identity, query);
+        },
+        .transaction_session_compare => |compare| {
+            if (!std.meta.eql(compare.identity, identity)) return error.CatalogGenerationChanged;
+            const frame = try wire.decodeBytes(a, compare.frame, wire.max_compare_bytes);
+            defer a.free(frame);
+            const changes = try record.decode(a, frame);
+            defer a.free(changes.changes);
+            try svc.ensureSessionLinearizableRead(request);
+            {
+                const projected = svc.projectedStore() orelse return error.MissingMetadataStore;
+                var txn = try projected.openSessionRead(a, identity.group);
+                defer txn.abort();
+                if (!try record.matches(&txn, a, identity.group, changes)) return a.dupe(u8, "false");
+            }
+            const command: @import("storage/mod.zig").TransitionCommand = .{ .apply_transaction_sessions = frame };
+            const version = try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, command);
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, version);
+            const term = (try svc.localSessionLeadershipTerm(request)) orelse return error.NotLeader;
+            const accepted = try a.dupe(u8, "true");
+            errdefer a.free(accepted);
+            const rejected = try a.dupe(u8, "false");
+            errdefer a.free(rejected);
+            var submitted = false;
+            // The read and decoder enrollment above cannot mutate the session.
+            // Preserve the Raft admission evidence even if result lookup fails.
+            defer if (submitted) request.markSQLSubmission();
+            const applied = svc.proposeSessionCommandObserved(frame, term, &submitted, request) catch |err|
+                return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+            a.free(if (applied) rejected else accepted);
+            return if (applied) accepted else rejected;
+        },
+        else => unreachable,
+    }
+}
+
 pub const Host = struct {
     ptr: *anyopaque,
     read: ?*const fn (*anyopaque, A) anyerror!erased.ReadTxn = null,

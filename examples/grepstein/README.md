@@ -935,6 +935,35 @@ CPU/memory/disk through existing instance configuration and scale inference
 separately. Indexing large datasets and automatic large-corpus capacity selection
 are deferred; their raw originals can be preserved independently.
 
+### Handling reader retirement
+
+A retired reader can be [replaced in place](../../docs/design/artifact-pipeline-migrations.md#replacing-a-model-in-place).
+Leave reprocessing off to keep accepted pages. For a quality experiment use
+an isolated candidate, freeze the comparison manifests and advance a bounded
+job. Compare literal text, tables, citations and coverage against the serving
+generation. Keep an unqualified comparison generation advisory. A matching
+footer across all three readings cannot verify the interior of a page.
+A timeout while fetching the comparison is a read failure. Repeat that read
+against the same generation before deciding whether extraction needs work.
+
+### Optional transcript comparison in Admin
+
+A reviewer can request a second opinion on an unverified preserved candidate.
+Configure only the private Admin service with `GREPSTEIN_ADVISOR_URL` (a fixed
+HTTPS endpoint ending in `/ai/v1/chat/completions`), `GREPSTEIN_ADVISOR_MODEL`
+and a dedicated inference-only `GREPSTEIN_ADVISOR_KEY`. Leave them unset to
+disable the feature. Review data handling for that destination before enabling
+it. A model change applies to the next explicit comparison after rollout.
+Refresh an open review if its model or page has changed.
+
+The comparison sends the candidate and both reference transcripts to the
+configured service on request. It sends no page images, keys for reading the
+corpus, or human decisions. The server verifies the current page and review
+version and bounds input, response size, concurrency and duration. The
+result is an unverified checklist displayed as plain text. It never fills
+a correction, changes the review journal or queues OCR. Check the original
+and use the normal authenticated controls for a decision.
+
 ### Investigating incomplete OCR
 
 A manifest's `merge_status: converged` reports artifact publication, not OCR
@@ -1517,6 +1546,13 @@ Use a sealed, generation-pinned GCS publication and a source-only table with
 unique keys. Upgrade all servers first. The [migration design](../../docs/design/artifact-pipeline-migrations.md)
 covers cost, concurrency, failure recovery and retirement. Run one operator at
 a time. Budget for both pipelines and for new writes to trigger both readers.
+
+**Before staging on ordered shards**, run the pilot on a separate table
+containing only the pilot documents. Registering an OCR or caption producer
+can schedule historical extraction across the table immediately. Key bounds,
+batch size and cancellation apply only to the explicit job. Confirm the
+inference budget for the full table before running `stage`.
+
 The example uses a pinned 0.8B reader with 4B on eligible recovery crops,
 150 dpi bounded to 1600 pixels on the long edge and 2 MP, one image per batch,
 8192 output tokens per item and up to four recovery regions. This policy
@@ -1612,11 +1648,29 @@ grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
 
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
-candidate generation. One page can have multiple reasons. Investigate
+candidate generation. One page can have multiple reasons. A preserved v3
+window with a complete list of terminal OCR failures reports `failed_ocr`
+on each affected page alongside any literal differences. Repair those
+failures before reviewing the window. The queue still checks the other
+pages against both baselines. Inconsistent manifests, retryable failures
+or changed sources invalidate the entire window. Investigate
 `unverified_record` against the source and both manifests. Only an ending
 summary with the publication hash means traversal finished. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
+
+Qualification retries an interrupted manifest or unit read at most twice
+with the same cursor and snapshot. It stops on a changed generation or a
+conflict. It never replays an export, review or write.
+
+On older contact sheets, `v1_contact_labels` and `v2_contact_labels`
+can help explain a discrepancy. With `repeated_layer_labels`, numbered
+filenames match the OCR grid in order and recur in the appended text
+layer. Check the other text, cell positions and original page too.
+`check_grid_labels` flags a difference from the grid. With
+`check_layer_labels` the extra layer has different filenames or counts.
+These are hints for reviewers. The complete readings still determine
+the comparison and its fingerprint.
 
 A quality issue can also carry a `recovery_interruption` code, even when
 the manifest reports zero failed OCR pages. Check reader readiness and
@@ -1895,10 +1949,36 @@ or partial OCR. Machine quality counts remain visible. A missing journal,
 stale or revoked decision cannot clear a flag. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
-To open a private qualification queue entry, select its generation,
-enter the document ID and original page, then choose **Open review page**.
+To open a private qualification queue entry, select its generation
+(`v2`, `v3` or `v3_preserved`), enter the document ID and original page,
+then choose **Open review page**. You can compare against `v1`, but
+whole-page verification is unavailable for that baseline.
 This works even for a machine-accepted page that differs from a frozen
 reading. Load the current transcript before acting on an older queue.
+
+For a `footer_only` photo, check the stamp and look for other readable
+text anywhere on the page, including labels, signs and handwriting.
+If only the stamp is legible, the matching stamp is a complete transcript.
+Keep visual descriptions in the separate caption.
+
+For a failed page, open **Review full v3_preserved transcript** on the
+listed original page. Compare the retained text, both frozen readings and
+any recovery suggestions against the whole original. When words are missing,
+publish the complete corrected transcript. If the text is already exact and
+the remainder is visibly redacted or obscured, choose the matching **Keep
+visible text** action. Leave ambiguous pages open. Never reconstruct hidden
+content. A solid panel hint only helps locate candidates.
+
+Each action records a private decision and republishes one transcript without
+inference. Reload after indexing. Other failed pages in that window still
+need their own repair, and successful siblings remain read-only until the
+window is complete. Then verify the republished generation separately.
+
+The private queue preserves `failed_ocr` and adds `solid_panel: true` for
+candidates. Compare `failed_solid_panel_candidates` with
+`pending_literal_verification_pages` and the verified disposition counts
+`reviewer_redacted_pages`, `reviewer_obscured_pages` and
+`reviewer_transcribed_failures`. A page may have multiple queue entries.
 
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only
@@ -1913,8 +1993,26 @@ reading. It never edits the frozen producer.
 An `unverified_text_layer` flag means the visible scan may disagree with
 its invisible text. Check dates, identifiers and addresses even if both
 frozen readings agree. Qualification checks older publications using their
-saved native diagnostics. A correction preserves the OCR attempt count,
+saved native diagnostics, including pages that retained PDF text after a
+completed reader call. A visible stamp or a caption cannot confirm the
+other text on the scan. A correction preserves the OCR attempt count,
 including zero. Publish or discard edits before verifying the indexed text.
+
+For fresh `v3_preserved` processing, eligible hidden layers can cost one
+additional full-page grounding read. Antfly preserves the PDF text and
+citation spans. Only a matching independent literal can produce an
+`embedded_text_proof`. Qualification checks the page, PDF, text, pinned
+reader and grounding receipt together. A matching receipt only resolves
+the hidden-layer flag. Check every other hold, including a difference
+with either frozen generation. Inspecting a saved publication does not
+initiate inference or grant human verification. An old publication
+without proof still needs review or explicit fresh processing.
+
+`literal_comparison_unsupported` means the comparator could not safely
+interpret a transcript. This requires manual comparison even when all
+three strings match. A confirmed loss against the other reference retains
+its own regression flag. Only standalone synthetic image markers from
+completed legacy OCR are omitted when building the comparison text.
 
 The private API accepts `action: "correct"` and a complete `transcript`
 with the same preview, row version and previous-event guards. A single

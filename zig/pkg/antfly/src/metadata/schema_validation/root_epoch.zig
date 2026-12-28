@@ -230,7 +230,11 @@ pub const Request = struct {
         if (self.lineage != .quepaxa_replay or previous.lineage != .quepaxa_replay) return error.InvalidGenerationPublication;
         const work = WorkToken.decode(self.lineage.quepaxa_replay.work);
         const old = WorkToken.decode(previous.lineage.quepaxa_replay.work);
-        if (work.configuration < old.configuration or work.generation <= old.generation)
+        // A successor configuration carries forward the same application
+        // history. Generation numbers are comparable only within that history.
+        if (work.group != old.group or work.application != old.application or
+            !std.mem.eql(u8, &work.incarnation, &old.incarnation) or
+            work.configuration < old.configuration or work.generation <= old.generation)
             return error.GenerationPublicationChanged;
     }
 

@@ -96,7 +96,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 154 combines the source work authority and initial child retirement inspection with encrypted native progress.
 // Version 155 adds cache occupancy, serving WAL ownership, per-slice
 // demand, pressure and allocation origins to storage memory telemetry.
-pub const abi_version: u32 = 155;
+// Version 156 carries model selection and ordered replay observations through the artifact owner.
+pub const abi_version: u32 = 156;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -134,7 +135,8 @@ pub const WalOpenRequest = extern struct {
     /// 0 plain, 1 managed enrollment or reopen, 2 managed existing only.
     /// Previous owners reject values greater than one before opening a WAL.
     has_directory_keyring: u8 = 0,
-    _reserved0: [4]u8 = @splat(0),
+    disable_compression: u8 = 0,
+    _reserved0: [3]u8 = @splat(0),
     directory_owner: BorrowedBytes = .{},
     keyring_path: BorrowedBytes = .{},
     wrapping_key_id: BorrowedBytes = .{},
@@ -1513,6 +1515,9 @@ pub const ArtifactWorkHooks = extern struct {
 };
 
 pub const RuntimeHooksConfig = extern struct {
+    /// Borrowed until close joins the owner's workers. Only the registry
+    /// advances this word, and only for this exact installed descriptor.
+    artifact_catalog_revision: ?*const u64 = null,
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
     /// durable receipt before reporting output or coverage as complete.
@@ -2351,6 +2356,9 @@ pub const SyncLevel = enum(u32) {
     full_text = 2,
     enrichments = 3,
     full_index = 4,
+    /// Internal read barrier after an applied quorum ReadState. Requires
+    /// a target. This is never an acknowledgement level for mutations.
+    quorum_read = 5,
 };
 
 /// Fixed visibility target, borrowed across bounded waits. A later slice

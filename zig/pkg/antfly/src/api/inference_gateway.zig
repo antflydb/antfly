@@ -1525,7 +1525,15 @@ fn executeVendorConnection(server: anytype, ctx: *httpx.Context, task: gateway.T
     else
         execution_options.managed_task_defaults orelse .{ .object = .empty };
     try provider.object.put(a, "provider", .{ .string = cfg.provider });
-    try provider.object.put(a, "model", .{ .string = target.connection.model });
+    // The model on a managed speech adapter names its connection. Once
+    // resolved, write the selector the vendor actually consumes.
+    const field_name = if (task == .synthesize) blk: {
+        const speech = @import("antfly_synthesizing");
+        const id = std.meta.stringToEnum(speech.Provider, cfg.provider) orelse return error.UnsupportedInferenceFeature;
+        _ = provider.object.swapRemove("model");
+        break :blk speech.modelField(id) orelse "model";
+    } else "model";
+    try provider.object.put(a, field_name, .{ .string = target.connection.model });
     if (cfg.url orelse default_url) |url| {
         const key = if (task == .read or task == .transcribe or task == .synthesize)
             "base_url"

@@ -1008,6 +1008,7 @@ pub const StdHttpListener = struct {
             }
         }
 
+        const expected_bytes = request.head.content_length;
         const body_reader = if (request.head.expect) |expect| blk: {
             if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
                 request.head.expect = null;
@@ -1026,20 +1027,29 @@ pub const StdHttpListener = struct {
             };
         } else request.readerExpectNone(&.{});
 
-        return self.readRequestBodyWithTimeout(stream, body_reader) catch |err| switch (err) {
-            error.Timeout => blk: {
+        const body = self.readRequestBodyWithTimeout(stream, body_reader) catch |err| switch (err) {
+            error.Timeout => {
                 std.log.warn("http request body read timed out timeout_ms={d}", .{self.cfg.body_read_timeout_ms});
-                break :blk null;
+                return null;
             },
-            error.StreamTooLong => blk: {
+            error.StreamTooLong => {
                 try request.respond("request too large", .{
                     .status = .payload_too_large,
                     .keep_alive = false,
                 });
-                break :blk null;
+                return null;
             },
             else => return err,
         };
+        // allocRemaining can finish at peer EOF before Content-Length. Never
+        // dispatch a prefix of a mutation, even if it parses on its own.
+        if (expected_bytes) |expected| {
+            if (body.len != expected) {
+                self.alloc.free(body);
+                return null;
+            }
+        }
+        return body;
     }
 
     fn readRequestBodyWithTimeout(
@@ -1802,6 +1812,22 @@ test "std http listener accepts Expect 100-continue request bodies" {
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("ping", body);
     try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", output_writer.buffered());
+}
+
+test "std http listener discards a short fixed-length upload before dispatch" {
+    var input: std.Io.Reader = .fixed("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n{}");
+    var buffer: [256]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var server: std.http.Server = .init(&input, &output);
+    var request = try server.receiveHead();
+    var listener: StdHttpListener = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{},
+        .app = undefined,
+        .io_impl = undefined,
+        .io_owner = .shared,
+    };
+    try std.testing.expectEqual(null, try listener.readRequestBody(null, &request));
 }
 
 test "std http listener rejects oversized request body with 413" {

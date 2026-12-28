@@ -15,12 +15,17 @@
 
 //! Antfly host adapters for the QuePaxa library.
 const std = @import("std");
+pub const PeerListener = @import("httpx_runtime.zig").Runtime;
+pub const peer_route = @import("router.zig").peer_route;
 const transport = @import("../common/http/mod.zig");
 
 /// Replica startup must unwind its WAL and projection if transport setup fails.
 pub fn initPeerExecutor(executor: *transport.StdHttpExecutor, alloc: std.mem.Allocator, frame_limit: usize) !void {
-    try executor.initInPlaceFallible(alloc, try @import("../raft/host.zig").peerHttpExecutorConfig(.{
+    try executor.initInPlaceFallible(alloc, try @import("../replication/transport/mod.zig").peerHttpExecutorConfig(.{
         .resolve_before_connect = true,
+        .keep_alive = true,
+        .reuse_resolved_connections = true,
+        .concurrent_resolved_pool = true,
         .max_response_bytes = frame_limit,
     }));
 }
@@ -31,3 +36,7 @@ pub const Follower = @import("follower.zig").Follower;
 pub const Genesis = @import("genesis.zig").Genesis;
 pub const Apply = @import("apply.zig").QuePaxaApply;
 pub const CheckpointedApply = @import("checkpoint.zig").CheckpointedApply;
+
+pub const testing = struct {
+    pub const SelectorFault = @import("selector_fault.zig");
+};

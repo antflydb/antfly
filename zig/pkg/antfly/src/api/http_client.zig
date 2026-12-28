@@ -702,6 +702,20 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !u16 {
+        return (try self.fetchDataRaftCapabilities(base_uri, timeout_ms, cancellation)).data_raft_batch_protocol_version;
+    }
+
+    pub const DataRaftCapabilities = struct {
+        data_raft_batch_protocol_version: u16 = 0,
+        artifact_effect_protocol: u16 = 0,
+    };
+
+    pub fn fetchDataRaftCapabilities(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !DataRaftCapabilities {
         const uri = try self.joinRoute(base_uri, routes.Routes.internal_capabilities);
         defer self.alloc.free(uri);
         var resp = try self.executeRequest(.{
@@ -712,12 +726,12 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const Parsed = struct { data_raft_batch_protocol_version: u16 = 0 };
+        const Parsed = DataRaftCapabilities;
         const parsed = try std.json.parseFromSlice(Parsed, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
-        return parsed.value.data_raft_batch_protocol_version;
+        return parsed.value;
     }
 
     pub fn fetchLookup(
@@ -4514,7 +4528,8 @@ pub const ApiHttpClient = struct {
         var route_deadline_buf: [10]u8 = undefined;
         var id_buf: [32]u8 = undefined;
         var scope_buf: [internal_batch_forwarding.WindowedScope.encoded_size]u8 = undefined;
-        var request_headers: [7]http_common.RequestHeader = undefined;
+        var previous_buf: [20]u8 = undefined;
+        var request_headers: [8]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
@@ -4532,6 +4547,13 @@ pub const ApiHttpClient = struct {
                 .value = if (context.campaign_allowed) "true" else "false",
             };
             header_count += 1;
+            if (context.previous_node_id) |node| {
+                request_headers[header_count] = .{
+                    .name = internal_batch_forwarding.previous_node_header,
+                    .value = try std.fmt.bufPrint(&previous_buf, "{d}", .{node}),
+                };
+                header_count += 1;
+            }
         }
         if (encoded_route_fence) |encoded| {
             request_headers[header_count] = .{
@@ -4594,10 +4616,13 @@ pub const ApiHttpClient = struct {
                 });
                 return error.RaftBatchWriteTransportOutcomeUnknown;
             }
-            // Local executor saturation is a rejected attempt only while the
-            // transport certifies that no request bytes could have been sent.
-            if (forwarding != null and delivery == .not_sent and err == error.ConcurrencyUnavailable)
-                return error.LeaderUnavailable;
+            // A peer may be rotating certificates or have no executor capacity.
+            // Rerouting is safe only with transport proof that the write was
+            // never sent. The next peer must meet the same TLS policy.
+            if (forwarding != null and delivery == .not_sent) switch (err) {
+                error.TlsAlert, error.ConcurrencyUnavailable => return error.LeaderUnavailable,
+                else => {},
+            };
             return err;
         };
         defer resp.deinit(self.alloc);
@@ -4684,6 +4709,10 @@ pub const ApiHttpClient = struct {
                 if (forwarding == null or (outcome != null and
                     std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)))
                 {
+                    // A decoder refusal must unwind the backup cohort instead
+                    // of retrying leadership until its deadline expires.
+                    if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.backup_decoder_unavailable_body))
+                        return error.ApplicationDecoderUnavailable;
                     if (forwarding != null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), internal_batch_forwarding.admission_unavailable_body))
                         return error.StorageReadTemporarilyUnavailable;
                     return error.LeaderUnavailable;
@@ -4713,6 +4742,25 @@ pub const ApiHttpClient = struct {
         return response;
     }
 
+    // The key can travel in either the path or request body. Both routes
+    // must distinguish a missing artifact from a failed read. Transfer the
+    // owned body directly, including the executor's allocator.
+    fn takeDocumentRead(self: *ApiHttpClient, response: *http_common.HttpResponse) !QueryResponse {
+        switch (response.status) {
+            200 => {
+                const result = QueryResponse{ .owner_allocator = response.owner_allocator orelse self.alloc, .body = response.body };
+                response.body = &.{};
+                return result;
+            },
+            404 => return error.NotFound,
+            413 => return error.ResourceBudgetExceeded,
+            408, 504 => return error.Timeout,
+            409 => return remoteGroupConflictError(response.body),
+            503 => return remoteStorageReadUnavailableError(response.body),
+            else => return error.UnexpectedHttpStatus,
+        }
+    }
+
     fn fetchDocumentRead(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, op: @import("http_routes.zig").DocumentReadRequest.Operation, key: []const u8, artifact: []const u8) !QueryResponse {
         const encoded_table = try percentEncodePathComponent(self.alloc, table_name);
         defer self.alloc.free(encoded_table);
@@ -4724,15 +4772,7 @@ pub const ApiHttpClient = struct {
         defer self.alloc.free(body);
         var resp = try self.executeRequest(.{ .method = .POST, .uri = uri, .body = body });
         defer resp.deinit(self.alloc);
-        switch (resp.status) {
-            200 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
-            404 => return error.NotFound,
-            413 => return error.ResourceBudgetExceeded,
-            408, 504 => return error.Timeout,
-            409 => return remoteGroupConflictError(resp.body),
-            503 => return remoteStorageReadUnavailableError(resp.body),
-            else => return error.UnexpectedHttpStatus,
-        }
+        return self.takeDocumentRead(&resp);
     }
 
     pub fn fetchGroupDocumentArtifactManifestControlled(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table: []const u8, key: []const u8, artifact: []const u8, opts: db_mod.types.LookupOptions) !QueryResponse {
@@ -4759,15 +4799,7 @@ pub const ApiHttpClient = struct {
         };
         var response = try self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .headers = if (timeout != null) &headers else headers[0..1], .timeout_ms = timeout, .cancellation = if (opts.cancellation != null) &cancellation else null });
         defer response.deinit(self.alloc);
-        switch (response.status) {
-            200 => return .{ .body = try self.alloc.dupe(u8, response.body) },
-            404 => return error.NotFound,
-            413 => return error.ResourceBudgetExceeded,
-            408, 504 => return error.Timeout,
-            409 => return remoteGroupConflictError(response.body),
-            503 => return remoteStorageReadUnavailableError(response.body),
-            else => return error.UnexpectedHttpStatus,
-        }
+        return self.takeDocumentRead(&response);
     }
 
     pub fn fetchGroupDocumentArtifactManifest(
@@ -4805,14 +4837,7 @@ pub const ApiHttpClient = struct {
             .uri = uri,
         });
         defer resp.deinit(self.alloc);
-        switch (resp.status) {
-            200 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
-            404 => return error.NotFound,
-            413 => return error.ResourceBudgetExceeded,
-            409 => return remoteGroupConflictError(resp.body),
-            503 => return remoteStorageReadUnavailableError(resp.body),
-            else => return error.UnexpectedHttpStatus,
-        }
+        return self.takeDocumentRead(&resp);
     }
 
     pub fn fetchGroupDocumentArtifactManifests(
@@ -4846,13 +4871,7 @@ pub const ApiHttpClient = struct {
             .uri = uri,
         });
         defer resp.deinit(self.alloc);
-        switch (resp.status) {
-            200 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
-            404 => return error.NotFound,
-            409 => return remoteGroupConflictError(resp.body),
-            503 => return remoteStorageReadUnavailableError(resp.body),
-            else => return error.UnexpectedHttpStatus,
-        }
+        return self.takeDocumentRead(&resp);
     }
 
     pub fn fetchGroupDocumentArtifactReprocess(
@@ -4882,19 +4901,7 @@ pub const ApiHttpClient = struct {
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
 
-        var resp = try self.executeRequest(.{
-            .method = .POST,
-            .uri = uri,
-            .content_type = "application/json",
-            .body = "{}",
-        });
-        defer resp.deinit(self.alloc);
-        switch (resp.status) {
-            200, 202 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
-            404 => return error.NotFound,
-            409 => return remoteGroupConflictError(resp.body),
-            else => return remoteArtifactReprocessError(resp.status, resp.body),
-        }
+        return self.postArtifactReplay(uri, "{}");
     }
 
     pub fn fetchGroupDocumentArtifactRangeReprocess(
@@ -4920,18 +4927,39 @@ pub const ApiHttpClient = struct {
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
 
-        var resp = try self.executeRequest(.{
+        return self.postArtifactReplay(uri, body);
+    }
+
+    fn postArtifactReplay(self: *ApiHttpClient, uri: []const u8, body: []const u8) !QueryResponse {
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        var resp = self.executeRequest(.{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .body = body,
-        });
+            .delivery_tracker = &delivery,
+        }) catch |err| {
+            // A page can be deferred only if transport certifies that no
+            // request bytes were sent. Never infer this from the error alone.
+            if (delivery.load() == .not_sent and
+                @import("read_operational_errors.zig").normalizeDistributedReadTransportError(err) == error.StorageReadTemporarilyUnavailable)
+                return error.ArtifactPublicationPending;
+            return err;
+        };
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200, 202 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
+            200, 202 => {
+                const result = QueryResponse{ .owner_allocator = resp.owner_allocator orelse self.alloc, .body = resp.body };
+                resp.body = &.{};
+                return result;
+            },
             404 => return error.NotFound,
             409 => return remoteGroupConflictError(resp.body),
-            else => return remoteArtifactReprocessError(resp.status, resp.body),
+            else => {
+                const failure = remoteArtifactReprocessError(resp.status, resp.body);
+                if (failure == error.UnexpectedHttpStatus) std.log.warn("unexpected artifact replay response status={d}", .{resp.status});
+                return failure;
+            },
         }
     }
 
@@ -7865,6 +7893,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u32, 425), forwarding.remaining_ms);
                     try std.testing.expectEqual(@as(u8, 1), forwarding.forwards_remaining);
                     try std.testing.expect(!forwarding.campaign_allowed);
+                    try std.testing.expectEqual(@as(?u64, 101), forwarding.previous_node_id);
                     for (req.headers) |header| {
                         if (std.ascii.eqlIgnoreCase(header.name, "X-Antfly-Trusted-Principal")) {
                             try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
@@ -7904,7 +7933,7 @@ fn consumerTests() type {
                 "docs",
                 "{}",
                 500,
-                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false },
+                .{ .remaining_ms = 425, .forwards_remaining = 1, .campaign_allowed = false, .previous_node_id = 101 },
                 &cancellation,
                 "{\"route\":true}",
             );
@@ -8117,11 +8146,73 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), executor.attempts);
         }
 
+        test "api http client model rotation observes manifest absence and failed reads separately" {
+            const Probe = struct {
+                status: u16 = 200,
+                last: ?[*]u8 = null,
+
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const body = try std.testing.allocator.dupe(u8, "manifest");
+                    self.last = body.ptr;
+                    return .{ .status = self.status, .owner_allocator = std.testing.allocator, .body = body };
+                }
+            };
+            var probe = Probe{};
+            var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer scratch.deinit();
+            var client = ApiHttpClient.init(scratch.allocator(), .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } });
+            const url = "http://127.0.0.1:7777";
+            for ([_]u16{ 404, 408, 504, 500 }) |status| {
+                probe.status = status;
+                const expected: anyerror = switch (status) {
+                    404 => error.NotFound,
+                    408, 504 => error.Timeout,
+                    else => error.UnexpectedHttpStatus,
+                };
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifest(url, 1, "docs", "one", "advice"));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifestControlled(url, 1, "docs", "one", "advice", .{}));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifests(url, 1, "docs", "one"));
+            }
+            probe.status = 200;
+            var response = try client.fetchGroupDocumentArtifactManifestControlled(url, 1, "docs", "one", "advice", .{});
+            defer response.deinit(scratch.allocator());
+            try std.testing.expect(probe.last.? == response.body.ptr);
+            try std.testing.expectEqualStrings("manifest", response.body);
+        }
+
+        test "api http client model rotation defers replay only before a certified send boundary" {
+            const Probe = struct {
+                disposition: enum { before, after, unknown },
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const tracker = req.delivery_tracker orelse return error.TestExpectedDeliveryTracker;
+                    switch (self.disposition) {
+                        .before => tracker.markNotSent(),
+                        .after => tracker.markMayHaveBeenSent(),
+                        .unknown => {},
+                    }
+                    return error.ConcurrencyUnavailable;
+                }
+            };
+            var probe = Probe{ .disposition = .before };
+            var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } });
+            const url = "http://127.0.0.1:7777";
+            inline for (.{ .before, .after, .unknown }) |state| {
+                probe.disposition = state;
+                const expected = if (state == .before) error.ArtifactPublicationPending else error.ConcurrencyUnavailable;
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactRangeReprocess(url, 1, "docs", "advice", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactReprocess(url, 1, "docs", "one", "advice"));
+            }
+        }
+
         test "api http client requires explicit not-proposed marker and tracks delivery phase" {
             const OutcomeExecutor = struct {
                 const Mode = enum {
                     unmarked_unavailable,
                     marked_not_proposed,
+                    marked_decoder_unavailable,
+                    unmarked_decoder_unavailable,
                     marked_owner_unavailable,
                     unmarked_owner_unavailable,
                     unmarked_timeout,
@@ -8130,6 +8221,8 @@ fn consumerTests() type {
                     failure_after_send,
                     capacity_before_send,
                     capacity_after_send,
+                    tls_before_send,
+                    tls_after_send,
                     refused_after_send,
                     failure_unknown,
                 };
@@ -8158,10 +8251,11 @@ fn consumerTests() type {
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
                             }},
                         ),
-                        .marked_owner_unavailable => try http_route_helpers.textResponseWithHeaders(
+                        .unmarked_decoder_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.backup_decoder_unavailable_body),
+                        .marked_owner_unavailable, .marked_decoder_unavailable => try http_route_helpers.textResponseWithHeaders(
                             alloc,
                             503,
-                            internal_batch_forwarding.admission_unavailable_body,
+                            if (self.mode == .marked_owner_unavailable) internal_batch_forwarding.admission_unavailable_body else internal_batch_forwarding.backup_decoder_unavailable_body,
                             &.{.{
                                 .name = internal_batch_forwarding.outcome_header,
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
@@ -8194,6 +8288,14 @@ fn consumerTests() type {
                             tracker.markMayHaveBeenSent();
                             return error.ConcurrencyUnavailable;
                         },
+                        .tls_before_send => {
+                            tracker.markNotSent();
+                            return error.TlsAlert;
+                        },
+                        .tls_after_send => {
+                            tracker.markMayHaveBeenSent();
+                            return error.TlsAlert;
+                        },
                         .refused_after_send => {
                             tracker.markMayHaveBeenSent();
                             return error.ConnectionRefused;
@@ -8223,6 +8325,12 @@ fn consumerTests() type {
             executor.mode = .marked_not_proposed;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
 
+            executor.mode = .marked_decoder_unavailable;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .unmarked_decoder_unavailable;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
             executor.mode = .marked_owner_unavailable;
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, OutcomeExecutor.fetch(&client));
 
@@ -8245,6 +8353,11 @@ fn consumerTests() type {
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
 
             executor.mode = .capacity_after_send;
+            try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .tls_before_send;
+            try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .tls_after_send;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .refused_after_send;

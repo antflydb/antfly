@@ -2645,67 +2645,86 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
             .position = TestProofs.position(source, 1),
         }, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
     }
+    var context: TestContext = .{};
+    var first: roots.Request = undefined;
+    var second: roots.Request = undefined;
+    var stale: roots.Request = undefined;
+    {
+        var store = try local.storage_docstore.DocStore.open(a, path, .{});
+        defer store.close();
+        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try begin(a, &write, &prepared, &preparations, &.{input}, &context);
+
+        var work: @import("../../replication/shard_work_routing.zig").Token = .{
+            .group = owner.binding.fence.owner_group_id,
+            .application = 12,
+            .incarnation = prepared.head.metadata_incarnation,
+            .configuration = 2,
+            .node = signer.node_id,
+            .generation = 4,
+            .decision = 79,
+        };
+        const signing = local.storage_db_root_signing_identity;
+        const enrollment = @import("../store_root_enrollment.zig");
+        const seed: [32]u8 = @splat(27);
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        const pq: signing.PqIdentity = .{ .seed = seed, .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+        var enrolled = signer;
+        enrolled.pq_key_id = pq.key_id;
+        var address: [192]u8 = undefined;
+        const group = reads.Lookup.fromHead(prepared.head).group;
+        const encoded = try std.json.Stringify.valueAlloc(a, enrolled, .{});
+        defer a.free(encoded);
+        try write.put(try enrollment.key(&address, group, enrolled.store_id, enrolled.root_incarnation), encoded);
+        try write.put(try enrollment.pqKey(&address, group, enrolled.store_id, enrolled.root_incarnation), &public);
+        const original: reads.ReplayControl = .{ .head = prepared.head, .owner = owner };
+        var destination = preparations[0].value;
+        destination.physical_root_incarnation = 87;
+        var replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+        first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root, &pq);
+        var forged = first;
+        work.generation -= 1;
+        forged.lineage.quepaxa_replay.work = work.encode();
+        try std.testing.expectError(error.InvalidGenerationPublication, prepareRootAdoption(&write, forged, &context));
+        const head = try adoptRoot(&write, first, &context);
+        const adopted = try readOwner(&write, head, owner.ordinal);
+        try std.testing.expectEqual(@as(u64, 1), adopted.root_epoch);
+        try std.testing.expectEqual(@as(u16, 0), head.ready);
+
+        destination.physical_root_incarnation = 88;
+        replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+        const control: reads.ReplayControl = .{ .head = head, .owner = adopted };
+        const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) };
+        stale = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
+        try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, stale, &context));
+        work.generation = 5;
+        var unrelated = work;
+        unrelated.application += 1;
+        const foreign = try control.prepareQuePaxaAdoption(proposal, unrelated, root, &pq);
+        try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, foreign, &context));
+        second = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
+        _ = try adoptRoot(&write, second, &context);
+        try write.commit();
+    }
+
     var store = try local.storage_docstore.DocStore.open(a, path, .{});
     defer store.close();
-    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
-    var context: TestContext = .{};
-    var write = try store.beginWriteTxn();
-    errdefer write.abort();
-    try begin(a, &write, &prepared, &preparations, &.{input}, &context);
-
-    var work: @import("../../replication/shard_work_routing.zig").Token = .{
-        .group = owner.binding.fence.owner_group_id,
-        .application = 12,
-        .incarnation = prepared.head.metadata_incarnation,
-        .configuration = 2,
-        .node = signer.node_id,
-        .generation = 4,
-        .decision = 79,
-    };
-    const signing = local.storage_db_root_signing_identity;
-    const enrollment = @import("../store_root_enrollment.zig");
-    const seed: [32]u8 = @splat(27);
-    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
-    const pq: signing.PqIdentity = .{ .seed = seed, .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
-    var enrolled = signer;
-    enrolled.pq_key_id = pq.key_id;
-    var address: [192]u8 = undefined;
-    const group = reads.Lookup.fromHead(prepared.head).group;
-    const encoded = try std.json.Stringify.valueAlloc(a, enrolled, .{});
-    defer a.free(encoded);
-    try write.put(try enrollment.key(&address, group, enrolled.store_id, enrolled.root_incarnation), encoded);
-    try write.put(try enrollment.pqKey(&address, group, enrolled.store_id, enrolled.root_incarnation), &public);
-    const original: reads.ReplayControl = .{ .head = prepared.head, .owner = owner };
-    var destination = preparations[0].value;
-    destination.physical_root_incarnation = 87;
-    var replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
-    const first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root, &pq);
-    var forged = first;
-    work.generation -= 1;
-    forged.lineage.quepaxa_replay.work = work.encode();
-    try std.testing.expectError(error.InvalidGenerationPublication, prepareRootAdoption(&write, forged, &context));
-    const head = try adoptRoot(&write, first, &context);
-    const adopted = try readOwner(&write, head, owner.ordinal);
-    try std.testing.expectEqual(@as(u64, 1), adopted.root_epoch);
-    try std.testing.expectEqual(@as(u16, 0), head.ready);
-
-    destination.physical_root_incarnation = 88;
-    replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
-    const control: reads.ReplayControl = .{ .head = head, .owner = adopted };
-    const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) };
-    const stale = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
-    try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, stale, &context));
-    work.generation = 5;
-    const second = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
-    _ = try adoptRoot(&write, second, &context);
-    try write.commit();
-
     var read = try store.beginReadTxn();
     defer read.abort();
-    const lookup = Lookup.fromHead(head);
+    const lookup = Lookup.fromHead(prepared.head);
     try verifyGroup(a, &read, lookup.group, &context);
-    const before_close = try readHead(&read, lookup);
-    const newest = try readOwner(&read, before_close, owner.ordinal);
+    const recovered = try readHead(&read, lookup);
+    // Lost replies to either assignment remain idempotent after reopening.
+    // A different assignment for the same epoch must still be rejected.
+    for ([_]*const roots.Request{ &first, &second }) |request| {
+        const replay = try prepareRootAdoption(&read, request.*, &context);
+        try std.testing.expect(replay.epoch == null and replay.owner == null);
+        try std.testing.expectEqual(recovered.revision, replay.head.revision);
+    }
+    try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&read, stale, &context));
+    const newest = try readOwner(&read, recovered, owner.ordinal);
     try std.testing.expectEqual(@as(u64, 2), newest.root_epoch);
     try std.testing.expectEqual(@as(u128, 88), newest.physical_root_incarnation);
 }

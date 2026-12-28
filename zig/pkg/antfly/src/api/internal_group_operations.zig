@@ -57,6 +57,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     ResourceBudgetExceeded,
     RetainedEffectsFull,
     HistoryFull,
+    BackupDecoderUnavailable,
     AuthoritativeLookupMissing,
     TopologyChanged,
     IdentityReadGenerationChanged,
@@ -405,7 +406,14 @@ pub const Operations = struct {
             // Cutover can retire the physical owner between route admission
             // and an edge probe. Let the caller retry the whole read against
             // a fresh route, without losing this identity at the HTTP hop.
-            error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable => error.StorageReadTemporarilyUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.ConcurrencyUnavailable,
+            error.ResourceTemporarilyUnavailable,
+            error.StorageKernelOwnerStaleDescriptor,
+            error.StorageBusy,
+            error.StorageOwnerAdmissionPending,
+            error.WriterLocked,
+            => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
             // outcome, independent of the caller's request deadline. Preserve
             // its identity so remote and local reads have the same contract.
@@ -810,6 +818,13 @@ pub const Operations = struct {
             error.InvalidBatchRequest => return error.InvalidArgument,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
+            // Only the backup begin preflight proves that the owner
+            // declined before ordering the freeze. Keep other failures ambiguous.
+            error.ApplicationDecoderUnavailable => {
+                const control = input.relational_topology orelse return error.Internal;
+                if (control.fence.role != .backup_snapshot or control.action != .begin) return error.Internal;
+                return error.BackupDecoderUnavailable;
+            },
             error.DecisionNotProposed => return error.DecisionNotProposed,
             error.InvalidIntegrityTopologyFence => return error.InvalidArgument,
             error.IntegrityTopologyBusy, error.TransactionTopologyBusy, error.ConstraintRetirementInProgress => return error.Unavailable,
@@ -1165,7 +1180,10 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
-            else => return error.Internal,
+            else => {
+                std.log.warn("internal artifact replay failed group_id={d} err={s}", .{ group_id, @errorName(err) });
+                return error.Internal;
+            },
         }) orelse return error.NotFound;
         if (!handled.handled) return error.NotFound;
         return handled;
@@ -1196,7 +1214,10 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
-            else => return error.Internal,
+            else => {
+                std.log.warn("internal artifact replay failed group_id={d} err={s}", .{ group_id, @errorName(err) });
+                return error.Internal;
+            },
         }) orelse error.NotFound;
     }
 
@@ -2727,6 +2748,11 @@ fn consumerTests() type {
             optional_reads.vtable = &optional_vtable;
             const optional = Operations{ .reads = optional_reads, .shard_db_adapter = null };
             try std.testing.expectError(error.Unsupported, optional.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
+            for ([_]anyerror{ error.ConcurrencyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.StorageBusy }) |failure| {
+                fake.artifact_error = failure;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            }
             fake.artifact_error = error.ResourceBudgetExceeded;
             try std.testing.expectError(error.ResourceBudgetExceeded, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "dense"));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.NotLeader));

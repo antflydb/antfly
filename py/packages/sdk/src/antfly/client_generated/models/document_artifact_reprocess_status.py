@@ -25,9 +25,9 @@ class DocumentArtifactReprocessStatus:
         Attributes:
             requested_generation (int): Target generation recorded by the accepted request.
             status (DocumentArtifactReprocessStatusStatus): Published has a manifest receipt for the accepted request and
-                can include extraction failures. Pending has no matching publication. Superseded no longer matches the
-                configured producer. Unverified is a legacy intent whose target generation was reached without a publication
-                receipt.
+                can include extraction failures. Pending has no matching publication. Superseded means the configured producer
+                changed or a newer source revision replaced the input of a pending model replay. Unverified is a legacy intent
+                whose target generation was reached without a publication receipt.
             accepted_sequence (int | Unset): Replay sequence committed with the request in the accepting shard, when
                 available.
             worker (DocumentArtifactReprocessWorker | Unset): Sample of the owning shard's enrichment worker, when present.

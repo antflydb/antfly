@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 )
 
 const sqlMaxRequestBytes = 4 << 20
@@ -127,6 +128,10 @@ func executeBoundedNoReplayRequest(doer HttpRequestDoer, request *http.Request, 
 	if err != nil {
 		return nil, err
 	}
+	return boundNoReplayResponse(response, maximumResponse, protocol)
+}
+
+func boundNoReplayResponse(response *http.Response, maximumResponse int64, protocol string) (*http.Response, error) {
 	if response == nil || response.Body == nil {
 		return nil, fmt.Errorf("%s transport returned no response body", protocol)
 	}
@@ -143,9 +148,18 @@ func executeBoundedNoReplayRequest(doer HttpRequestDoer, request *http.Request, 
 
 type sqlBoundedBody struct {
 	io.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
 	remaining int64
 	maximum   int64
 	protocol  string
+}
+
+// An overflow retires the stream immediately. Parsers and raw callers
+// still own a deferred Close, even when the transport cannot close twice.
+func (body *sqlBoundedBody) Close() error {
+	body.closeOnce.Do(func() { body.closeErr = body.ReadCloser.Close() })
+	return body.closeErr
 }
 
 func (body *sqlBoundedBody) Read(buffer []byte) (int, error) {

@@ -279,6 +279,8 @@ export type DocumentArtifactReprocessWorker =
 export type DocumentArtifactRetryBacklog = components["schemas"]["DocumentArtifactRetryBacklog"];
 export type DocumentArtifactReprocessShardCursor =
   components["schemas"]["DocumentArtifactReprocessShardCursor"];
+export type ArtifactModelReplacement = components["schemas"]["ArtifactModelReplacement"];
+export type ModelReprocessOptions = components["schemas"]["ModelReprocessOptions"];
 export type DocumentArtifactReprocessJobStartRequest =
   components["schemas"]["DocumentArtifactReprocessJobStartRequest"];
 export type DocumentArtifactReprocessJob = components["schemas"]["DocumentArtifactReprocessJob"];

@@ -4793,7 +4793,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus managed-encrypted-checkpoints --binary zig/zig-out/bin/antfly
 ```
 
-This scope mounts disposable encrypted APFS or LUKS2 images. Each case
+Both checkpoint scopes run each workload with the Raft and QuePaxa
+catalogs over the same managed Raft data voters. The encrypted scope
+mounts disposable encrypted APFS or LUKS2 images. Each case
 checks that the cluster root, data voters and primary and snapshot keyrings
 reside on the mounted device. Missing volume evidence or a skipped test
 fails qualification. The report records the exact cases and executable

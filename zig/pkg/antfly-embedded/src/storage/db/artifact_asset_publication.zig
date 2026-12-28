@@ -45,6 +45,9 @@ fn authorizeScoped(allow_extraction: bool, alloc: std.mem.Allocator, txn: anytyp
 
 pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const manager.IndexManager.WritePlanSnapshot, source_key: []const u8, observed: ?[]const u8, materializer: producer_input.Materializer) !?context.Token {
     const authorized = (try authorizeScoped(true, alloc, txn, request, plan)) orelse return null;
+    if (authorized.effect_protocol < inventory.model_rotation_protocol and request.kind == .asset and
+        @import("enrichment/execution_policy.zig").requiresModelReader(alloc, request.execution_json))
+        return error.ArtifactPublicationPending;
     const authority = authorized.authority;
     var arena = std.heap.ArenaAllocator.init(alloc);
     var arena_owned = true;
@@ -65,12 +68,6 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
         if (!std.mem.eql(u8, expected, logical)) return error.EnrichmentSourceChanged;
     } else if (observed != null) return error.EnrichmentSourceChanged;
     const name = if (request.artifact_name.len != 0) request.artifact_name else request.index_name;
-    if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
-        if (!source.exists) return error.OnlineMergeArtifactTailsUnsupported;
-        const token = try @import("artifact_extraction_request.zig").capture(alloc, txn, request.doc_key, name);
-        arena.deinit();
-        return token;
-    }
     const owned_name = try owned.dupe(u8, name);
     var token: context.Token = .{
         .arena = arena,
@@ -78,6 +75,7 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
         .epoch = authority.epoch,
         .catalog_digest = authority.catalog_digest,
         .producer_kind = .enrichment,
+        .effect_protocol = authorized.effect_protocol,
         .producer_name = owned_name,
         // Enrichments have no owner-local index generation. Their immutable
         // definition is identified by the authority epoch plus catalog digest.
@@ -89,6 +87,10 @@ pub fn capture(alloc: std.mem.Allocator, txn: anytype, request: requests.Generat
     // state even on failure (do not deinitialize the stale local arena copy).
     arena_owned = false;
     errdefer token.deinit();
+    if (request.kind == .asset and authorized.requirement.scope == .producer_defined) {
+        try @import("artifact_extraction_request.zig").observeOutputs(alloc, txn, &token, null);
+        return token;
+    }
     const output_key = if (request.kind == .chunk_text)
         try @import("artifact_chunk_manifest.zig").keyAlloc(token.arena.allocator(), request.doc_key, name)
     else
@@ -415,9 +417,9 @@ pub fn prepareTextEffects(arena: *std.heap.ArenaAllocator, command: publication.
     const Consumer = struct { name: []const u8, generation: u64, members: []const Member };
     var consumers: std.ArrayList(Consumer) = .empty;
     var targets: std.ArrayList(derived.DerivedTargetRef) = .empty;
-    const include_default = try defaultTextConsumer(owned, config);
+    const include_default = try config.routesDefaultText(owned);
     const defaults = try owned.alloc(bool, configs.len);
-    for (configs, defaults) |candidate, *default| default.* = try defaultTextConsumer(owned, candidate);
+    for (configs, defaults) |candidate, *default| default.* = try candidate.routesDefaultText(owned);
     for (indexes) |index| {
         if (index.kind != .full_text) continue;
         const text = try manager.TextArtifactConsumer.init(owned, index.config_json);
@@ -469,10 +471,6 @@ pub fn prepareTextEffects(arena: *std.heap.ArenaAllocator, command: publication.
         }
     }
     return .{ .arena = arena.*, .batch = .{ .documents = documents.items, .changed_artifact_keys = changed }, .coverage = coverage.items, .target_hints = &.{ .enrichment, .full_text, .graph, .resolution } };
-}
-
-fn defaultTextConsumer(alloc: std.mem.Allocator, config: @import("catalog/enrichment_catalog.zig").EnrichmentConfig) !bool {
-    return config.full_text_index or (config.kind == .chunk and try @import("../../chunking/types.zig").parseHasFullTextIndexFromSlice(alloc, config.chunker_json));
 }
 
 test "model aware media vector label publication requires the complete guarded embedding set" {

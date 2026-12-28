@@ -1287,10 +1287,11 @@ test "metadata transition driver online service never invokes ordinary merge fal
             if (self.artifact_pending) return error.OnlineMergeArtifactPending;
             return error.OnlineMergePublicationPending;
         }
-        fn cas(ptr: *anyopaque, previous: @import("../metadata/online_merge.zig").State, next: @import("../metadata/online_merge.zig").State, cancel: bool) !bool {
+        fn cas(ptr: *anyopaque, previous: @import("../metadata/online_merge.zig").State, next: @import("../metadata/online_merge.zig").State, cancel: bool, proof: ?@import("../metadata/online_merge.zig").DagCutoverProof) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!self.recovery_published) return error.UnexpectedOnlineStep;
             try std.testing.expect(!cancel);
+            try std.testing.expect(proof == null);
             try std.testing.expectEqual(.publish, previous.phase);
             try std.testing.expectEqual(.snapshot, next.phase);
             try std.testing.expect(@import("../metadata/online_merge.zig").updateAllowed(previous, next));

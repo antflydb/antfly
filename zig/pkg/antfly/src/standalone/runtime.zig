@@ -775,7 +775,7 @@ const LocalStandaloneMetadata = struct {
     catalog_path: []const u8,
     operator_lock: ?std.Io.File = null,
     catalog_store: ?*antfly.storage_backend_erased.Store,
-    lifecycle_store: ?*antfly.metadata.RaftApplyStore = null,
+    lifecycle_store: ?*antfly.metadata.ApplyStore = null,
     // Bound only after the actual API durable session store has opened. Early
     // borrowed metadata sources cannot claim a producer that does not exist.
     sql_command_store: ?*antfly.public_api.transactions.DurableSessionStore = null,
@@ -784,7 +784,7 @@ const LocalStandaloneMetadata = struct {
     /// An empty coherent cut can be reused until durable metadata changes.
     /// Never suppress progress or retirement for a resident private owner.
     empty_provisioning_cut: ?struct {
-        store: *antfly.metadata.RaftApplyStore,
+        store: *antfly.metadata.ApplyStore,
         revision: u64,
     } = null,
     relation_reconciliation: @import("../metadata/standalone_relation_reconciliation.zig").Coordinator = .{},
@@ -1079,8 +1079,8 @@ const LocalStandaloneMetadata = struct {
         {
             const root = try std.fmt.allocPrint(alloc, "{s}/local-state", .{std.fs.path.dirname(catalog_path) orelse "."});
             defer alloc.free(root);
-            const lifecycle = try alloc.create(antfly.metadata.RaftApplyStore);
-            lifecycle.* = antfly.metadata.RaftApplyStore.init(alloc, .{ .root_dir = root, .borrowed_store = catalog_store }) catch |err| {
+            const lifecycle = try alloc.create(antfly.metadata.ApplyStore);
+            lifecycle.* = antfly.metadata.ApplyStore.init(alloc, .{ .root_dir = root, .borrowed_store = catalog_store }) catch |err| {
                 alloc.destroy(lifecycle);
                 return err;
             };
@@ -1314,8 +1314,7 @@ const LocalStandaloneMetadata = struct {
                 .drop_index = dropIndex,
                 .put_artifact_enrichment = putArtifactEnrichment,
                 .delete_artifact_enrichment = deleteArtifactEnrichment,
-                .wait_table_lifecycle = waitTableLifecycle,
-                .wait_table_projection = waitTableProjection,
+                .wait_catalog = waitCatalog,
                 .run_round = runRound,
                 .install_extension = installExtension,
                 .update_extension = updateExtension,
@@ -1634,7 +1633,7 @@ const LocalStandaloneMetadata = struct {
     }
     fn migrateRestoreJobs(self: *LocalStandaloneMetadata, legacy: *antfly.storage_backend_erased.Store) !void {
         const store = self.lifecycle_store orelse return;
-        const Row = antfly.metadata.RaftApplyStore.RestoreJobRow;
+        const Row = antfly.metadata.ApplyStore.RestoreJobRow;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -1697,7 +1696,7 @@ const LocalStandaloneMetadata = struct {
     /// lifecycle store as restore jobs and schema-migration progress, but —
     /// unlike those — they carry no catalog change for routing or
     /// join-planning caches to see. Cluster mode's equivalent
-    /// (RaftApplyStore's per-command projection signals) only advances its
+    /// (ApplyStore's per-command projection signals) only advances its
     /// catalog_revision for table/range/metadata_incarnation changes; this
     /// mirrors that by advancing only self.durable_revision (required so
     /// beginCatalogMutationLocked's staleness guard keeps matching the
@@ -2840,7 +2839,7 @@ const LocalStandaloneMetadata = struct {
         defer self.alloc.free(wire);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
-        const command = try physical.encodeStoreReportUpdate(self.alloc, .{ .update = update, .request_digest = digest, .expected_header = try physical.RaftApplyStore.reportHeaderDigest(self.alloc, header), .admission_cursor = base });
+        const command = try physical.encodeStoreReportUpdate(self.alloc, .{ .update = update, .request_digest = digest, .expected_header = try physical.ApplyStore.reportHeaderDigest(self.alloc, header), .admission_cursor = base });
         defer self.alloc.free(command);
         store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_report_update = command }) catch |err| {
             try self.refreshLifecycleProjectionLocked();
@@ -3385,6 +3384,34 @@ const LocalStandaloneMetadata = struct {
         return observed;
     }
 
+    const ddl_journal = @import("../system_catalog/journaled_mutation.zig");
+
+    // The catalog mutex is already held. Standalone uses the same immutable
+    // outcome lookup as both distributed adapters and applies locally.
+    fn applyJournaledDdlLocked(
+        self: *LocalStandaloneMetadata,
+        alloc: std.mem.Allocator,
+        context: antfly.public_api.operation.RequestContext,
+        store: *antfly.metadata.ApplyStore,
+        comptime preflight: ddl_journal.Preflight,
+        command: ddl_journal.Command,
+        observation: anytype,
+        comptime lookup: anytype,
+    ) ![]u8 {
+        const group = group_ids.main_metadata_group_id;
+        const bytes = switch (try ddl_journal.prepare(store, alloc, group, preflight, command, observation, lookup)) {
+            .retained => |prior| return prior,
+            .command => |encoded| encoded,
+        };
+        defer alloc.free(bytes);
+        if (preflight == .catalog) try ddl_journal.preflightPublicationEnrollment(store, alloc, group, command);
+        try context.ensureActive();
+        context.markSQLSubmission();
+        store.applyStandaloneCommand(group, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
+        self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
+        return @import("../metadata/transition_commit.zig").requiredResult(store, alloc, group, observation, lookup);
+    }
+
     fn systemCatalogAdmitted(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call, receiving_context: antfly.public_api.operation.RequestContext) anyerror![]u8 {
         const call = try unbound.requireCommandFence(context.sql_command_fence);
         if (call == .native_memory_create or call == .native_memory_drop) {
@@ -3487,6 +3514,8 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
+            // A standalone join has no remote shard finalizer to coordinate.
+            .shuffle_join_lease_read, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.UnsupportedOperation,
             .transaction_session_read, .transaction_session_compare => return error.UnsupportedOperation,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => return error.UnsupportedOperation,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission, .native_raft_return_cutover => return error.UnsupportedOperation,
@@ -4006,6 +4035,7 @@ const LocalStandaloneMetadata = struct {
                 if (bytes.len > @import("../metadata/store_root_enrollment.zig").max_command_bytes) return error.CatalogCommandTooLarge;
                 try context.ensureActive();
                 const prior_revision = self.durable_revision;
+                context.markSQLSubmission();
                 store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = bytes }) catch
                     return error.MetadataMutationOutcomeUnknown;
                 const observed_revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;
@@ -4674,7 +4704,7 @@ const LocalStandaloneMetadata = struct {
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 const Adapter = struct {
-                    store: *antfly.metadata.RaftApplyStore,
+                    store: *antfly.metadata.ApplyStore,
                     metadata_group_id: u64 = group_ids.main_metadata_group_id,
                     pub fn proposeTransitionCommandWithReceipt(self_: *@This(), command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
                         try self_.store.applyStandaloneCommand(self_.metadata_group_id, command);
@@ -4685,7 +4715,7 @@ const LocalStandaloneMetadata = struct {
                     pub fn ensureLinearizableReadWithContext(_: *@This(), ctx: antfly.public_api.operation.RequestContext) !void {
                         try ctx.ensureActive();
                     }
-                    pub fn projectedStore(self_: *@This()) ?*antfly.metadata.RaftApplyStore {
+                    pub fn projectedStore(self_: *@This()) ?*antfly.metadata.ApplyStore {
                         return self_.store;
                     }
                 };
@@ -4718,18 +4748,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = types.command(request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (types.outcomes.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlAuthorizationOutcome(alloc, group_ids.main_metadata_group_id, try types.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try types.observation(alloc, request),
+                    @TypeOf(store.*).sqlAuthorizationOutcome,
+                );
             },
             .sql_collation_snapshot => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -4754,18 +4781,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = types.command(request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (types.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlTypeOutcome(alloc, group_ids.main_metadata_group_id, try types.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try types.observation(alloc, request),
+                    @TypeOf(store.*).sqlTypeOutcome,
+                );
             },
             .sql_cast_snapshot => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -4784,18 +4808,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = try casts.command(alloc, request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (casts.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlCastOutcome(alloc, group_ids.main_metadata_group_id, try casts.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try casts.observation(alloc, request),
+                    @TypeOf(store.*).sqlCastOutcome,
+                );
             },
             .sql_publication_collection_ack, .sql_publication_slot_control => return error.UnsupportedOperation,
             .sql_publication_advance => |request| {
@@ -4828,24 +4849,15 @@ const LocalStandaloneMetadata = struct {
                 try catalog.validate(command);
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
-                const observation = try catalog.observation(alloc, command);
-                const previous = try store.sqlCatalogOutcome(alloc, group_ids.main_metadata_group_id, observation);
-                defer alloc.free(previous);
-                if (!std.mem.eql(u8, previous, "null")) return alloc.dupe(u8, previous);
-                try @import("../system_catalog/operations.zig").preflightPublicationEnrollment(store, alloc, group_ids.main_metadata_group_id, command);
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                context.markSQLSubmission();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                const outcome = store.sqlCatalogOutcome(alloc, group_ids.main_metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
-                if (std.mem.eql(u8, outcome, "null")) {
-                    alloc.free(outcome);
-                    return error.MetadataMutationOutcomeUnknown;
-                }
-                return outcome;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .catalog,
+                    command,
+                    try catalog.observation(alloc, command),
+                    @TypeOf(store.*).sqlCatalogOutcome,
+                );
             },
             .sql_native_index_prepare => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -4864,18 +4876,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = routines.command(request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (routines.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlNativeIndexOutcome(alloc, group_ids.main_metadata_group_id, try routines.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try routines.observation(alloc, request),
+                    @TypeOf(store.*).sqlNativeIndexOutcome,
+                );
             },
             .sql_graph_preparation_read => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -4912,18 +4921,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = routines.command(request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (routines.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlExtensionOutcome(alloc, group_ids.main_metadata_group_id, try routines.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try routines.observation(alloc, request),
+                    @TypeOf(store.*).sqlExtensionOutcome,
+                );
             },
             .sql_routine_snapshot => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -4942,18 +4948,15 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
                 if (!self.standaloneRelationPublicationSupported()) return error.UnsupportedSqlExecution;
                 const command = routines.command(request);
-                if (store.prepareSystemCatalogResult(alloc, group_ids.main_metadata_group_id, command)) |preview| {
-                    alloc.free(preview);
-                } else |err| {
-                    if (routines.Outcome.fromError(err) == null) return err;
-                }
-                const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
-                defer alloc.free(bytes);
-                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
-                try context.ensureActive();
-                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_system_catalog = bytes }) catch return error.MetadataMutationOutcomeUnknown;
-                self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
-                return store.sqlRoutineOutcome(alloc, group_ids.main_metadata_group_id, try routines.observation(alloc, request)) catch error.MetadataMutationOutcomeUnknown;
+                return self.applyJournaledDdlLocked(
+                    alloc,
+                    context,
+                    store,
+                    .semantic,
+                    command,
+                    try routines.observation(alloc, request),
+                    @TypeOf(store.*).sqlRoutineOutcome,
+                );
             },
             .sql_sequence_snapshot => |request| {
                 if (!context.setting_admin) return error.Forbidden;
@@ -5643,19 +5646,20 @@ const LocalStandaloneMetadata = struct {
     }
 
     pub fn dropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
-        var result = try dropTableExact(ptr, std.heap.page_allocator, table_name);
+        var result = try dropTableExact(ptr, std.heap.page_allocator, .{ .name = table_name });
         result.deinit(std.heap.page_allocator);
     }
 
     fn dropTableExact(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
-        table_name: []const u8,
+        target: antfly.metadata.topology_protocol.DropTarget,
     ) !antfly.metadata.topology_protocol.DropResult {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
-        const table = self.findTableByNameLocked(table_name) orelse return error.TableNotFound;
+        const table = self.findTableByNameLocked(target.name) orelse return if (target.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
+        target.check(table.table_id) catch return error.TableDropBindingChanged;
         if (table.storage_migration != null) return error.VectorMigrationActive;
         const table_id = table.table_id;
         const ranges = try self.manager.listRanges(alloc);
@@ -5814,19 +5818,24 @@ const LocalStandaloneMetadata = struct {
         try mutation.commit(self);
     }
 
-    fn waitTableLifecycle(_: *anyopaque, _: []const u8, _: antfly.public_api.http_server.TableVisibility) !void {}
-
-    fn waitTableProjection(ptr: *anyopaque, table_name: []const u8, schema_json: ?[]const u8, indexes_json: ?[]const u8) !void {
+    fn waitCatalog(ptr: *anyopaque, request: antfly.public_api.http_server.CatalogWait) !void {
+        try request.context.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const table = self.findTableByNameLocked(table_name) orelse return error.TableVisibilityTimeout;
-        if (schema_json) |expected| {
-            if (!std.mem.eql(u8, table.schema_json, expected)) return error.TableVisibilityTimeout;
-        }
-        if (indexes_json) |expected| {
-            if (!std.mem.eql(u8, table.indexes_json, expected)) return error.TableVisibilityTimeout;
-        }
+        const table = switch (request.demand) {
+            .extension, .retired_table => null,
+            else => self.findTableByNameLocked(request.name),
+        };
+        const ready = switch (request.demand) {
+            .retired_table => |id| if (id == 0) return error.InvalidTableId else !self.manager.tables.contains(id),
+            .lifecycle => |expected| (table != null) == (expected == .present),
+            .projection => |expected| expected.matches((table orelse return error.TableVisibilityTimeout).*),
+            .committed_schema => |expected| try expected.matches(self.alloc, (table orelse return error.TableVisibilityTimeout).*),
+            .write_quorum => table != null,
+            .extension => |expected| expected.matches(self.extension_catalog.installed.items, self.extension_catalog.packages.items, self.extension_catalog.members.items),
+        };
+        if (!ready) return error.TableVisibilityTimeout;
     }
 
     fn runRound(ptr: *anyopaque) !void {
@@ -5983,7 +5992,7 @@ const LocalStandaloneMetadata = struct {
         const tm = antfly.metadata.table_manager;
         const group = group_ids.main_metadata_group_id;
 
-        fn store(self: CdcService) !*antfly.metadata.RaftApplyStore {
+        fn store(self: CdcService) !*antfly.metadata.ApplyStore {
             return self.metadata.lifecycle_store orelse error.MissingMetadataStore;
         }
 
@@ -6412,7 +6421,7 @@ const LocalStandaloneMetadata = struct {
         }
     }
 
-    fn restorePrimingTerminal(self: *LocalStandaloneMetadata, store: *antfly.metadata.RaftApplyStore, captured: Staging.Job, prior: Staging.Progress) !bool {
+    fn restorePrimingTerminal(self: *LocalStandaloneMetadata, store: *antfly.metadata.ApplyStore, captured: Staging.Job, prior: Staging.Progress) !bool {
         var current = (try store.loadRestoreStaging(self.alloc, group_ids.main_metadata_group_id, captured.plan.id)) orelse return error.RestoreStagingChanged;
         defer current.deinit();
         if (!std.mem.eql(u8, &current.value.plan.id, &captured.plan.id) or
@@ -6452,7 +6461,7 @@ const LocalStandaloneMetadata = struct {
     fn retireTerminalInitialOwners(
         self: *LocalStandaloneMetadata,
         server: *antfly.data.runtime.DataServer,
-        store: *antfly.metadata.RaftApplyStore,
+        store: *antfly.metadata.ApplyStore,
         active: []const @import("../metadata/restore_provisioning_contract.zig").ProvisioningProjection.InitialFkOwner,
     ) !void {
         const publication = @import("../metadata/fk_generation_publication.zig");
@@ -17559,7 +17568,7 @@ test "standalone native index owner catalog calls preserve authority and capabil
     try std.testing.expectEqual(revision, try metadata.lifecycle_store.?.standaloneRevision());
 }
 
-fn withOwnerCatalogForTest(store: *antfly.metadata.RaftApplyStore, request: anytype, comptime check: anytype) !void {
+fn withOwnerCatalogForTest(store: *antfly.metadata.ApplyStore, request: anytype, comptime check: anytype) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -17582,7 +17591,7 @@ fn withOwnerCatalogForTest(store: *antfly.metadata.RaftApplyStore, request: anyt
     try check(&metadata, request, state.revision);
 }
 
-fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack) !void {
+fn testIndexCancellationCatalog(source: *antfly.metadata.ApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack) !void {
     const a = std.testing.allocator;
     const publication = @import("../metadata/relational_index/publication.zig");
     const group = group_ids.main_metadata_group_id;
@@ -17592,7 +17601,7 @@ fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @i
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/standalone-index-cancel", .{tmp.sub_path});
     defer a.free(path);
-    var store = try antfly.metadata.RaftApplyStore.init(a, .{ .root_dir = path });
+    var store = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = path });
     defer store.deinit();
     // Raft snapshots contain group state, not the standalone-local catalog
     // header/revision. Model a real initialized standalone restore target.
@@ -17628,7 +17637,7 @@ fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @i
 
 test "standalone native index owner catalog calls commit enrolled receipts and resolve lost replies" {
     try @import("../metadata/storage/apply_store.zig").OwnerAckTestFixture.run(struct {
-        pub fn enroll(store: *antfly.metadata.RaftApplyStore, request: @import("../metadata/store_root_enrollment.zig").Request) !void {
+        pub fn enroll(store: *antfly.metadata.ApplyStore, request: @import("../metadata/store_root_enrollment.zig").Request) !void {
             try withOwnerCatalogForTest(store, request, enrollThroughCatalog);
         }
 
@@ -17659,7 +17668,7 @@ test "standalone native index owner catalog calls commit enrolled receipts and r
             try std.testing.expectEqual(revision + 1, try metadata.lifecycle_store.?.standaloneRevision());
         }
 
-        pub fn apply(store: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
+        pub fn apply(store: *antfly.metadata.ApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
             try withOwnerCatalogForTest(store, ack, ackThroughCatalog);
             if (ack.signed.receipt.action == .fenced) try testIndexCancellationCatalog(store, ack);
         }
@@ -17780,7 +17789,7 @@ test "standalone shared restore HA policy mirrors mixed publication and durable 
     });
     const standby_root = try std.fmt.allocPrint(alloc, "{s}/standby-metadata", .{root});
     defer alloc.free(standby_root);
-    var standby = try antfly.metadata.RaftApplyStore.init(alloc, .{ .root_dir = standby_root });
+    var standby = try antfly.metadata.ApplyStore.init(alloc, .{ .root_dir = standby_root });
     defer standby.deinit();
     try standby.importHotStandbyCheckpoint(std.testing.io, checkpoint, baseline.size_bytes);
     const entries = try primary.log.iterateFrom(alloc, 1);
@@ -19128,7 +19137,7 @@ test "system catalog standalone startup migrates old relation seals before repor
     const control = @import("../metadata/relation_reconciliation_command.zig");
     const worker = @import("../metadata/relation_reconciliation_worker.zig");
     const T = struct {
-        fn apply(store: *antfly.metadata.RaftApplyStore, command: control.Command) !void {
+        fn apply(store: *antfly.metadata.ApplyStore, command: control.Command) !void {
             const bytes = try command.encodeAlloc(alloc);
             defer alloc.free(bytes);
             try store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_relation_reconciliation = bytes });
@@ -19568,7 +19577,7 @@ fn exerciseStandalonePolicyPublication(use_hot_standby: bool) !void {
     if (use_hot_standby) {
         const standby_root = try std.fmt.allocPrint(alloc, "{s}/policy-standby-metadata", .{root});
         defer alloc.free(standby_root);
-        var standby = try antfly.metadata.RaftApplyStore.init(alloc, .{ .root_dir = standby_root });
+        var standby = try antfly.metadata.ApplyStore.init(alloc, .{ .root_dir = standby_root });
         defer standby.deinit();
         try standby.importHotStandbyCheckpoint(std.testing.io, checkpoint, baseline.?.size_bytes);
         const owner_path = try std.fmt.allocPrint(alloc, "{s}/policy-standby-owner", .{root});
@@ -20226,8 +20235,11 @@ test "standalone table storage defaults persist for object tables across reopen 
         defer metadata.deinit();
         try std.testing.expectEqual(.object, metadata.manager.findTableByName("objects").?.storage.engine);
         try std.testing.expectEqual(previous_generation, metadata.manager.findTableByName("objects").?.object_storage_generation);
-        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, "objects");
+        try std.testing.expectError(error.TableVisibilityTimeout, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "former-name", .demand = .{ .retired_table = previous_table_id } }));
+        try std.testing.expectError(error.InvalidTableId, LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = 0 } }));
+        var dropped = try LocalStandaloneMetadata.dropTableExact(&metadata, a, .{ .name = "objects", .expected_table_id = previous_table_id });
         defer dropped.deinit(a);
+        try LocalStandaloneMetadata.waitCatalog(&metadata, .{ .name = "objects", .demand = .{ .retired_table = previous_table_id } });
         try LocalStandaloneMetadata.createTable(&metadata, a, "objects", .{ .storage = .{ .engine = .object } });
         const recreated = metadata.manager.findTableByName("objects").?;
         try std.testing.expect(recreated.table_id != previous_table_id or recreated.object_storage_generation != previous_generation);
@@ -20602,7 +20614,7 @@ test "standalone shared document state follows metadata HA replay and fenced own
     try std.testing.expectError(error.NotLeader, capability.compareExchange("documents/ha-run", null, queued, 2));
     const standby_root = try std.fmt.allocPrint(a, "{s}/standby", .{root});
     defer a.free(standby_root);
-    var standby = try antfly.metadata.RaftApplyStore.init(a, .{ .root_dir = standby_root });
+    var standby = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = standby_root });
     defer standby.deinit();
     try standby.importHotStandbyCheckpoint(std.testing.io, checkpoint, baseline.size_bytes);
     const entries = try primary.log.iterateFrom(a, 1);
@@ -20877,7 +20889,10 @@ test "standalone SQL prepared transactions preserve node-zero ownership and row 
 test "system catalog prepared ordinary DDL submits exact native outcomes through standalone recovery" {
     if (comptime control_only_storage_sources) return error.SkipZigTest;
     const C = @import("../system_catalog/catalog_mutations.zig");
-    const Command = @import("../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand;
+    const Command = LocalStandaloneMetadata.ddl_journal.Command;
+    const types = @import("../system_catalog/named_types.zig");
+    const target: system_catalog.Target = .{ .table = "prepared_phase" };
+    const type_request: types.SnapshotRequest = .{ .targets = &.{target} };
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20894,6 +20909,8 @@ test "system catalog prepared ordinary DDL submits exact native outcomes through
     var accepted_view: C.outcomes.Result = undefined;
     var prepared_relation: Command = undefined;
     var accepted_relation: C.outcomes.Result = undefined;
+    var type_commands: [2]types.Mutation = undefined;
+    var type_outcomes: [2]types.Outcome = undefined;
     for (0..2) |pass| {
         var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://localhost", ".", path, backend.ptr(), null, .local);
         defer metadata.deinit();
@@ -20941,6 +20958,29 @@ test "system catalog prepared ordinary DDL submits exact native outcomes through
             const before_note = try metadata.lifecycle_store.?.systemCatalogMeta(scratch, group_ids.main_metadata_group_id);
             accepted_relation = try (try std.json.parseFromSliceLeaky(C.Outcome, scratch, try source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = prepared_relation }), .{})).result();
             try std.testing.expectEqual(before_note.revision, accepted_relation.revision);
+
+            // The second nonce reaches the reducer with the current head
+            // and durably records the duplicate, even across a cold reopen.
+            for (&type_commands, &type_outcomes, 0..) |*operation, *outcome, i| {
+                const snapshot = try source.systemCatalog(scratch, private, .{ .sql_type_snapshot = type_request });
+                const cut = try std.json.parseFromSliceLeaky(types.Snapshot, scratch, snapshot, .{});
+                try cut.validate(scratch, type_request);
+                operation.* = .{
+                    .admission = .{ .nonce = @splat(@intCast(39 + i)), .head = cut.head },
+                    .target = target,
+                    .namespace_id = cut.scopes[0].namespace_id.?,
+                    .incarnation = cut.incarnation,
+                    .operation = .{ .create_enum = .{ .labels = &.{ "queued", "done" }, .owner = .auth_disabled } },
+                };
+                var submitted = false;
+                var ctx = private;
+                ctx.sql_completion_submission = &submitted;
+                const response = try source.systemCatalog(scratch, ctx, .{ .sql_type_mutate = operation.* });
+                try std.testing.expect(submitted);
+                outcome.* = try std.json.parseFromSliceLeaky(types.Outcome, scratch, response, .{});
+            }
+            try std.testing.expect(type_outcomes[0].success.identity != null);
+            try std.testing.expectEqual(.SqlDuplicateType, type_outcomes[1].rejected);
         } else {
             const before = try metadata.lifecycle_store.?.systemCatalogMeta(scratch, group_ids.main_metadata_group_id);
             const repeated = try source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = prepared });
@@ -20969,6 +21009,20 @@ test "system catalog prepared ordinary DDL submits exact native outcomes through
             try std.testing.expectEqualDeep(accepted_relation, try (try std.json.parseFromSliceLeaky(?C.Outcome, scratch, note_outcome, .{})).?.result());
             const annotated = (try metadata.lifecycle_store.?.getTable(scratch, group_ids.main_metadata_group_id, prepared_relation.mutation.table_id)).?;
             try std.testing.expectEqualStrings("retained standalone annotation", annotated.description);
+
+            const reloads = metadata.lifecycle_projection_reloads;
+            var submitted = false;
+            var ctx = private;
+            ctx.sql_completion_submission = &submitted;
+            for (&type_commands, &type_outcomes) |*operation, *outcome| {
+                const replay = try source.systemCatalog(scratch, ctx, .{ .sql_type_mutate = operation.* });
+                try std.testing.expectEqualDeep(outcome.*, try std.json.parseFromSliceLeaky(types.Outcome, scratch, replay, .{}));
+            }
+            var changed_type = type_commands[0];
+            changed_type.operation.create_enum.labels = &.{ "queued", "aborted" };
+            try std.testing.expectError(error.SequenceAdmissionConflict, source.systemCatalog(scratch, ctx, .{ .sql_type_mutate = changed_type }));
+            try std.testing.expect(!submitted);
+            try std.testing.expectEqual(reloads, metadata.lifecycle_projection_reloads);
             try std.testing.expectEqualDeep(before, try metadata.lifecycle_store.?.systemCatalogMeta(scratch, group_ids.main_metadata_group_id));
         }
     }
@@ -21453,7 +21507,7 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/alias-snapshot", .{tmp.sub_path});
-    var source = try antfly.metadata.RaftApplyStore.init(a, .{ .root_dir = root });
+    var source = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = root });
     defer source.deinit();
     const group: u64 = 21;
     const ready = try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"complete\":true}", .{});
@@ -21464,7 +21518,7 @@ test "index alias standalone snapshot install preserves swaps receipts and stale
     second.indexes_json = try aliases.put(scratch, first.indexes_json, "live", .{ .index = "b", .expected_index = "a", .idempotency_key = "second" }, ready, 2);
     try source.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = first, .replacement = second } });
     const snapshot = try source.snapshotBuilder().buildSnapshot(scratch, group);
-    var restored = try antfly.metadata.RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-restored", .{root}) });
+    var restored = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-restored", .{root}) });
     defer restored.deinit();
     try std.testing.expect(try restored.snapshotBuilder().installSnapshot(scratch, group, 100, snapshot));
     const current = (try restored.tableByName(a, group, "docs")).?;
