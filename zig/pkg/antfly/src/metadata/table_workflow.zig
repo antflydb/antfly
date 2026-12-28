@@ -20,6 +20,7 @@ const metadata_reconciler = @import("reconciler.zig");
 const placement_planner = @import("placement_planner.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const table_manager = @import("table_manager.zig");
+const beforeTopologyIntent = @import("authority.zig").beforeTopologyIntent;
 
 pub const PlacementReconcileSummary = struct {
     upserts: usize = 0,
@@ -119,12 +120,11 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.SplitIntent,
     ) !control_loop.ReconcileSummary {
-        try ensureCatalogWorkflowLease(service);
-        try ensureReconciliationPlacementReadCut(service);
+        try prepareTopologyIntent(service);
         const catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
-        try self.bootstrapDesiredFromCommitted(service);
-        var current = try self.loop.stateRef().captureCurrent(service);
+        self.bootstrapDesiredFromCommitted(service) catch |err| return beforeTopologyIntent(err);
+        var current = self.loop.stateRef().captureCurrent(service) catch |err| return beforeTopologyIntent(err);
         defer current.deinit(self.loop.alloc);
         try validateSplitIntentDocIdentity(current.current, intent);
         try self.loop.stateRef().tableManager().requestSplit(intent);
@@ -136,12 +136,11 @@ pub const TableWorkflow = struct {
         service: anytype,
         intent: table_manager.MergeIntent,
     ) !control_loop.ReconcileSummary {
-        try ensureCatalogWorkflowLease(service);
-        try ensureReconciliationPlacementReadCut(service);
+        try prepareTopologyIntent(service);
         const catalog_locked = lockCatalogMutation(service);
         defer unlockCatalogMutation(service, catalog_locked);
-        try self.bootstrapDesiredFromCommitted(service);
-        var current = try self.loop.stateRef().captureCurrent(service);
+        self.bootstrapDesiredFromCommitted(service) catch |err| return beforeTopologyIntent(err);
+        var current = self.loop.stateRef().captureCurrent(service) catch |err| return beforeTopologyIntent(err);
         defer current.deinit(self.loop.alloc);
         const requires_reassignment = try self.loop.stateRef().tableManager().mergeRequiresDocIdentityReassignment(
             intent.donor_group_id,
@@ -278,6 +277,11 @@ pub fn listProjectedPlacementVersionFences(
 
 const PlacementVersionFenceKey = struct { group_id: u64, local_node_id: u64 };
 
+fn prepareTopologyIntent(service: anytype) !void {
+    ensureCatalogWorkflowLease(service) catch |err| return beforeTopologyIntent(err);
+    ensureReconciliationPlacementReadCut(service) catch |err| return beforeTopologyIntent(err);
+}
+
 pub fn ensureCatalogWorkflowLease(service: anytype) !void {
     const ServiceType = @TypeOf(service);
     const ServiceDeclType = switch (@typeInfo(ServiceType)) {
@@ -353,6 +357,31 @@ pub fn ensureCatalogWorkflowLeaseWithContext(
     } else if (@hasDecl(ServiceDeclType, "ensureCatalogWorkflowLease")) {
         try service.ensureCatalogWorkflowLease();
     }
+}
+
+test "table workflow proves no topology submission on lease and placement read failure" {
+    const Service = struct {
+        lease: bool = false,
+        read_cut: bool = false,
+        reads: usize = 0,
+
+        pub fn ensureCatalogWorkflowLease(self: *@This()) !void {
+            if (!self.lease) return error.ReconcileLeaseNotHeld;
+        }
+
+        pub fn ensureReconciliationPlacementReadCut(self: *@This()) !void {
+            self.reads += 1;
+            if (!self.read_cut) return error.MetadataLinearizableReadTimeout;
+        }
+    };
+    var service: Service = .{};
+    try std.testing.expectError(error.MetadataMutationNotApplied, prepareTopologyIntent(&service));
+    try std.testing.expectEqual(0, service.reads);
+    service.lease = true;
+    try std.testing.expectError(error.MetadataMutationNotApplied, prepareTopologyIntent(&service));
+    service.read_cut = true;
+    try prepareTopologyIntent(&service);
+    try std.testing.expectEqual(2, service.reads);
 }
 
 test "table workflow cancellation stops before reconciliation lease work" {

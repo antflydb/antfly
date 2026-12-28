@@ -55,28 +55,72 @@ pub const epoch_key = "\x00epoch";
 // its logical API. Old binaries advance epoch_key on every successful write.
 // A discontinuity starts a new generation, invalidating every pre-gap prefix.
 pub const cache_namespace = "\x00reader_v1/";
-/// The metadata writer serializes proposals per group. One bounded result
-/// slot suffices, and readers must match both Raft coordinates.
+// Local issuers serialize their own writers. Forwarded compares and local
+// maintenance can still apply in the same batch before either issuer reads
+// its outcome. Keep the existing 17-byte head for Raft snapshots and the
+// common fast path, plus a bounded window of session decisions, newest first.
+// An unrelated catalog entry must not consume a slot.
 pub const apply_result_key = cache_namespace ++ "last-apply-result";
+const apply_window_key = cache_namespace ++ "apply-results-v1";
+const result_bytes = 17;
+const result_slots = 64;
+const window_bytes = result_bytes * result_slots;
+
+fn applyWindow(txn: anytype, key: []const u8) ![]const u8 {
+    const bytes = (try optionalGet(txn, key)) orelse return &.{};
+    if (bytes.len == 0 or bytes.len > window_bytes or bytes.len % result_bytes != 0)
+        return error.InvalidTransactionSessionRecord;
+    return bytes;
+}
 
 pub fn writeApplyResult(txn: anytype, a: std.mem.Allocator, group: u64, term: u64, index: u64, applied: bool) !void {
     const key = try keyAlloc(a, group, apply_result_key);
     defer a.free(key);
-    var result: [17]u8 = undefined;
+    const history = try keyAlloc(a, group, apply_window_key);
+    defer a.free(history);
+    var window: [window_bytes]u8 = undefined;
+    const result = window[0..result_bytes];
     std.mem.writeInt(u64, result[0..8], term, .little);
     std.mem.writeInt(u64, result[8..16], index, .little);
     result[16] = @intFromBool(applied);
-    try txn.put(key, &result);
+    const prior = try applyWindow(txn, history);
+    var used: usize = result_bytes;
+    if (prior.len != 0 and std.mem.readInt(u64, prior[8..16], .little) < index) {
+        const retained = @min(prior.len, window_bytes - result_bytes);
+        @memcpy(window[used..][0..retained], prior[0..retained]);
+        used += retained;
+    }
+    try txn.put(history, window[0..used]);
+    try txn.put(key, result);
 }
 
 pub fn readApplyResult(txn: anytype, a: std.mem.Allocator, group: u64, term: u64, index: u64) !bool {
     const key = try keyAlloc(a, group, apply_result_key);
     defer a.free(key);
     const result = (try optionalGet(txn, key)) orelse return error.SessionApplyResultUnavailable;
-    if (result.len != 17 or result[16] > 1) return error.InvalidTransactionSessionRecord;
-    if (std.mem.readInt(u64, result[0..8], .little) != term or std.mem.readInt(u64, result[8..16], .little) != index)
+    if (result.len != result_bytes or result[16] > 1) return error.InvalidTransactionSessionRecord;
+    const head = result[0..result_bytes].*;
+    var position = std.mem.readInt(u64, head[8..16], .little);
+    if (position == index and std.mem.readInt(u64, head[0..8], .little) == term) return head[16] == 1;
+    if (position <= index) return error.SessionApplyResultUnavailable;
+
+    // A snapshot or a writer that only supplied the head cannot prove a
+    // previous outcome. Never infer success from the current session value.
+    const history = try keyAlloc(a, group, apply_window_key);
+    defer a.free(history);
+    const window = try applyWindow(txn, history);
+    if (window.len == 0 or !std.mem.eql(u8, &head, window[0..result_bytes]))
         return error.SessionApplyResultUnavailable;
-    return result[16] == 1;
+    var offset: usize = result_bytes;
+    while (offset < window.len) : (offset += result_bytes) {
+        const entry = window[offset..][0..result_bytes];
+        const previous = std.mem.readInt(u64, entry[8..16], .little);
+        if (entry[16] > 1 or previous >= position) return error.InvalidTransactionSessionRecord;
+        if (previous < index) break;
+        if (previous == index and std.mem.readInt(u64, entry[0..8], .little) == term) return entry[16] == 1;
+        position = previous;
+    }
+    return error.SessionApplyResultUnavailable;
 }
 
 const count_watermark = cache_namespace ++ "count-epoch";
@@ -175,6 +219,54 @@ fn generation(txn: anytype, marker_key: []const u8, epoch: u64) !?u64 {
 }
 
 pub const RangeRead = enum { ordinary, bounded_probe };
+
+/// One bounded scan of a pinned session journal. Both the storage owner
+/// and an in-process catalog use the same exclusive continuation and cache
+/// generation. An unavailable prefix leaves the key visible to the reader.
+pub const PrefixPage = struct {
+    pub const max_rows = 64;
+    group: u64,
+    prefix: []const u8,
+    after: ?[]const u8,
+    length: usize,
+
+    pub fn visit(self: PrefixPage, alloc: std.mem.Allocator, cursor: anytype, scope: anytype, sink: anytype) !void {
+        var buffer: [96]u8 = undefined;
+        const namespace = try prefixForGroup(&buffer, self.group);
+        if (self.length > cached_prefix_bytes or !std.mem.startsWith(u8, self.prefix, namespace)) return error.InvalidTransactionSessionRecord;
+        if (self.after) |key| if (!std.mem.startsWith(u8, key, self.prefix)) return error.InvalidTransactionSessionRecord;
+        var entry = try cursor.seekAtOrAfter(self.after orelse self.prefix);
+        if (self.after) |key| if (entry != null and std.mem.eql(u8, entry.?.key, key)) {
+            entry = try cursor.next();
+        };
+        var checked_generation = false;
+        var cache_generation: ?u64 = null;
+        var count: usize = 0;
+        while (entry) |row| {
+            if (!std.mem.startsWith(u8, row.key, self.prefix)) break;
+            const value = scope.getRange(row.key, 0, self.length) catch |err| switch (err) {
+                error.EndOfStream, error.NotFound => &.{},
+                error.Unsupported => cached: {
+                    if (!checked_generation) {
+                        cache_generation = try cachedPrefixGeneration(scope, alloc, self.group);
+                        checked_generation = true;
+                    }
+                    const gen = cache_generation orelse break :cached &.{};
+                    const cached = cachedRangeForGeneration(scope, alloc, self.group, row.key[namespace.len..], 0, self.length, gen) catch |cache_err| switch (cache_err) {
+                        error.EndOfStream => null,
+                        else => return cache_err,
+                    };
+                    break :cached cached orelse &.{};
+                },
+                else => return err,
+            };
+            try sink.add(row.key, value);
+            count += 1;
+            if (count == max_rows) break;
+            entry = try cursor.next();
+        }
+    }
+};
 
 pub fn readRange(scope: anytype, a: std.mem.Allocator, group: u64, physical: []const u8, logical: []const u8, offset: u64, length: usize, mode: RangeRead) ![]const u8 {
     return scope.getRange(physical, offset, length) catch |err| switch (err) {
@@ -466,48 +558,83 @@ test "replicated session records preserve binary values and reject malformed cha
     try std.testing.expectEqualDeep(input, output);
     for (0..bytes.len) |end| try std.testing.expectError(error.InvalidTransactionSessionRecord, decode(a, bytes[0..end]));
 }
-test "replicated session compare and set rejects lost updates and scan phantoms atomically" {
-    const Map = struct {
-        a: std.mem.Allocator,
-        values: std.StringHashMapUnmanaged([]u8) = .empty,
-        fn deinit(self: *@This()) void {
-            var it = self.values.iterator();
-            while (it.next()) |entry| {
-                self.a.free(entry.key_ptr.*);
-                self.a.free(entry.value_ptr.*);
-            }
-            self.values.deinit(self.a);
+const TestMap = struct {
+    a: std.mem.Allocator,
+    values: std.StringHashMapUnmanaged([]u8) = .empty,
+    fn deinit(self: *@This()) void {
+        var it = self.values.iterator();
+        while (it.next()) |entry| {
+            self.a.free(entry.key_ptr.*);
+            self.a.free(entry.value_ptr.*);
         }
-        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
-            return self.values.get(key) orelse error.NotFound;
+        self.values.deinit(self.a);
+    }
+    pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+        return self.values.get(key) orelse error.NotFound;
+    }
+    pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+        const copy = try self.a.dupe(u8, value);
+        errdefer self.a.free(copy);
+        if (self.values.getPtr(key)) |old| {
+            self.a.free(old.*);
+            old.* = copy;
+            return;
         }
-        pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
-            const copy = try self.a.dupe(u8, value);
-            errdefer self.a.free(copy);
-            if (self.values.getPtr(key)) |old| {
-                self.a.free(old.*);
-                old.* = copy;
-                return;
-            }
-            const owned_key = try self.a.dupe(u8, key);
-            errdefer self.a.free(owned_key);
-            try self.values.put(self.a, owned_key, copy);
+        const owned_key = try self.a.dupe(u8, key);
+        errdefer self.a.free(owned_key);
+        try self.values.put(self.a, owned_key, copy);
+    }
+    pub fn delete(self: *@This(), key: []const u8) !void {
+        if (self.values.fetchRemove(key)) |entry| {
+            self.a.free(entry.key);
+            self.a.free(entry.value);
         }
-        pub fn delete(self: *@This(), key: []const u8) !void {
-            if (self.values.fetchRemove(key)) |entry| {
-                self.a.free(entry.key);
-                self.a.free(entry.value);
-            }
-        }
-    };
+    }
+};
+
+test "replicated session results survive a concurrent apply and expire by decision count" {
     const a = std.testing.allocator;
-    var map: Map = .{ .a = a };
+    var map: TestMap = .{ .a = a };
     defer map.deinit();
     try writeApplyResult(&map, a, 7, 2, 9, false);
     try std.testing.expect(!try readApplyResult(&map, a, 7, 2, 9));
     try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 7, 2, 8));
     try writeApplyResult(&map, a, 7, 3, 10, true);
     try std.testing.expect(try readApplyResult(&map, a, 7, 3, 10));
+    try std.testing.expect(!try readApplyResult(&map, a, 7, 2, 9));
+    try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 7, 3, 9));
+    try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 8, 3, 10));
+
+    // Widely spaced log indexes do not evict either caller prematurely.
+    for (2..result_slots) |i| try writeApplyResult(&map, a, 7, 3, i * 1024, false);
+    try std.testing.expect(!try readApplyResult(&map, a, 7, 2, 9));
+    try std.testing.expect(try readApplyResult(&map, a, 7, 3, 10));
+    try writeApplyResult(&map, a, 7, 3, result_slots * 1024, false);
+    try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 7, 2, 9));
+    try std.testing.expect(try readApplyResult(&map, a, 7, 3, 10));
+    const history = try keyAlloc(a, 7, apply_window_key);
+    defer a.free(history);
+    const latest = try keyAlloc(a, 7, apply_result_key);
+    defer a.free(latest);
+    try std.testing.expectEqual(window_bytes, (try map.get(history)).len);
+    try std.testing.expectEqual(result_bytes, (try map.get(latest)).len);
+    try std.testing.expectEqual(2, map.values.count());
+    try std.testing.expect(internalKey(apply_window_key));
+
+    // A different head cannot vouch for this retained window.
+    map.values.get(history).?[0] ^= 1;
+    try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 7, 3, 10));
+    try map.put(history, "truncated");
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, readApplyResult(&map, a, 7, 3, 10));
+    try map.delete(history);
+    try std.testing.expect(!try readApplyResult(&map, a, 7, 3, result_slots * 1024));
+    try std.testing.expectError(error.SessionApplyResultUnavailable, readApplyResult(&map, a, 7, 3, 10));
+}
+
+test "replicated session compare and set rejects lost updates and scan phantoms atomically" {
+    const a = std.testing.allocator;
+    var map: TestMap = .{ .a = a };
+    defer map.deinit();
     const first = try encode(a, .{ .changes = &.{.{ .key = "receipt", .expected = null, .value = "pending" }} });
     defer a.free(first);
     try std.testing.expect(try apply(&map, a, 7, first));
@@ -584,7 +711,7 @@ test "replicated session compare and set rejects lost updates and scan phantoms 
     // A cache hit may only use small projection keys, even on a backend with
     // no range-read method. An unrelated write preserves the session's entry.
     const PrefixOnly = struct {
-        map: *Map,
+        map: *TestMap,
         full: []const u8,
         pub fn get(self: *@This(), k: []const u8) ![]const u8 {
             if (std.mem.eql(u8, k, self.full)) return error.UnexpectedFullRead;

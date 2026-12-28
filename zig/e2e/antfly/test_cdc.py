@@ -4277,10 +4277,59 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
         server.stop()
 
 
+def _pressure_row_observation(client, table, index, timeout_s):
+    try:
+        row = client.get(
+            f"{table}/documents/row-{index}",
+            params={"consistency": "read_index", "fields": "ordinal"},
+            timeout=timeout_s,
+        )
+    except (requests.ConnectionError, requests.Timeout) as error:
+        return type(error).__name__
+    if row.status_code in (404, 503, 504):
+        return str(row.status_code)
+    row.raise_for_status()
+    assert row.status_code == 200
+    assert row.json().get("ordinal") == index, f"Wrong marker for row {index}"
+    return None
+
+
+def _reconcile_pressure_write(client, tables, index, reason, debug_logs):
+    # The submitting gateway can be waiting for local apply long after a
+    # quorum decided. Rotate only reads, keeping one budget across gateways.
+    deadline = time.monotonic() + 30
+    observations = {}
+    attempt = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        gateway = attempt % len(tables)
+        failure = _pressure_row_observation(
+            client, tables[gateway], index, min(5, remaining)
+        )
+        if failure is None:
+            return True
+        key = (gateway, failure)
+        observations[key] = observations.get(key, 0) + 1
+        attempt += 1
+        if attempt % len(tables) == 0:
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    pytest.fail(
+        f"Write {index} remained uncertain ({reason}), reads={observations}\n"
+        f"{debug_logs()}"
+    )
+
+
 def _exercise_changefeed_pressure(
-    client, api, name, debug_logs, read_state=None, cold_restart=None
+    client,
+    api,
+    name,
+    debug_logs,
+    read_state=None,
+    cold_restart=None,
+    write_group=None,
+    observation_apis=(),
 ):
     table = f"{api}/tables/{name}"
+    observations = (table, *(f"{url}/tables/{name}" for url in observation_apis))
     feeds = f"{api}/changefeeds"
     stalled = _changefeed_call(
         client,
@@ -4292,43 +4341,53 @@ def _exercise_changefeed_pressure(
     path = f"{feeds}/{stalled['id']}"
     payload = "x" * (9 * 1024**2)
 
-    def committed(table_url, index):
-        try:
-            row = client.get(
-                f"{table_url}/documents/row-{index}",
-                params={"consistency": "read_index", "fields": "ordinal"},
-                timeout=5,
-            )
-        except (requests.ConnectionError, requests.Timeout):
-            return False
-        if row.status_code in (404, 503, 504):
-            return False
-        row.raise_for_status()
-        return row.json().get("ordinal") == index
-
     def write(index):
-        try:
-            response = client.post(
-                f"{table}/batch",
-                json={
-                    "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
-                    "sync_level": "write",
-                },
-                timeout=60,
+        def reconcile(reason):
+            return _reconcile_pressure_write(
+                client, observations, index, reason, debug_logs
             )
-        except requests.RequestException as error:
-            pytest.fail(f"Write {index} failed: {error}\n{debug_logs()}")
+
+        body = {
+            "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
+            "sync_level": "write",
+        }
+        headers = (
+            {"Idempotency-Key": f"{write_group}:pressure-{index}"}
+            if write_group is not None
+            else None
+        )
+        deadline = time.monotonic() + 60
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"Write {index} remained uncertain\n{debug_logs()}"
+            try:
+                response = client.post(
+                    f"{table}/batch",
+                    headers=headers,
+                    json=body,
+                    timeout=remaining,
+                )
+            except (requests.ConnectionError, requests.Timeout) as error:
+                if headers is None:
+                    return reconcile(error)
+            else:
+                if response.status_code not in (503, 504):
+                    break
+                if headers is None:
+                    return reconcile(response.text)
+            # A generic gateway failure is ambiguous. Check this row's
+            # marker first and retry only with the original shard identity.
+            if _pressure_row_observation(client, table, index, 5) is None:
+                return True
+            time.sleep(0.2)
         if response.status_code == 429:
             assert response.headers.get("Retry-After")
             return False
         if response.status_code == 409 and response.text == "write outcome unknown":
-            # This unique key was submitted once. Check only the small marker
-            # field so recovery does not depend on forwarding a 9 MiB read.
-            assert wait_until(
-                lambda: committed(table, index), timeout_s=30, interval_s=0.2
-            ), f"Write {index} remained uncertain\n{debug_logs()}"
-            return True
+            return reconcile(response.text)
         assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
+        if headers is not None:
+            assert response.json()["status"] == "committed", response.text
         return True
 
     # Cross the soft 192 MiB watermark while staying below 256 MiB.
@@ -4375,7 +4434,9 @@ def _exercise_changefeed_pressure(
         deadline = time.monotonic() + 90
         for index in range(29):
             assert wait_until(
-                lambda index=index: committed(recovered, index),
+                lambda index=index: (
+                    _pressure_row_observation(client, recovered, index, 5) is None
+                ),
                 timeout_s=max(0, deadline - time.monotonic()),
                 interval_s=0.2,
             ), f"Missing row {index} after cold restart\n{debug_logs()}"

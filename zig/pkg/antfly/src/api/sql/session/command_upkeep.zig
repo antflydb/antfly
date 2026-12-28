@@ -34,6 +34,7 @@ pub const Service = struct {
     next: usize = 0,
     in_flight: usize = 0,
     due_ns: u64 = 0,
+    heartbeat_check_ns: std.atomic.Value(u64) = .init(0),
     completed: std.atomic.Value(u64) = .init(0),
     failures: std.atomic.Value(u64) = .init(0),
 
@@ -110,9 +111,23 @@ pub const Service = struct {
         if (self.in_flight == 0 and self.next == self.batch_len and self.after == null)
             self.due_ns = time.monotonicNs() +| std.time.ns_per_s;
     }
+    // An executing command can outlive the transaction lease. Share one
+    // bounded heartbeat check across all lanes, even on a failing store.
+    // Do not hold the scan mutex while accessing durable sessions.
+    fn checkSessionLeases(self: *Service) void {
+        if (self.server.cfg.session_owner_lease_ttl_ns == null) return;
+        const now = time.monotonicNs();
+        const due = self.heartbeat_check_ns.load(.monotonic);
+        if (now < due or self.heartbeat_check_ns.cmpxchgStrong(due, now +| std.time.ns_per_s, .monotonic, .monotonic) != null) return;
+        self.server.renewSqlSessionLeasesIfDue() catch {
+            _ = self.failures.fetchAdd(1, .monotonic);
+        };
+    }
+
     fn run(self: *Service) void {
         const io = self.io_impl.io();
         while (!self.stop_event.isSet()) {
+            self.checkSessionLeases();
             const item = self.claim() catch blk: {
                 _ = self.failures.fetchAdd(1, .monotonic);
                 break :blk null;

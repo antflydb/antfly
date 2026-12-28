@@ -349,28 +349,37 @@ test "privacy restore retains policy and consumers while replacing all source-ow
     }
 }
 
-/// A progress CAS may change only these runtime fields. Compare the remaining
-/// JSON, including unknown fields, so future policy/index fields fail closed.
-/// Keeping this allowlist here gives every metadata topology the same boundary.
+/// Both kinds of runtime change leave routing and policy fingerprints
+/// untouched. A scan submission is a user mutation and needs an exact
+/// rejection receipt. Periodic worker progress must not overwrite it.
+pub const Change = enum { definition, progress, scan_submission };
+
 pub fn progressOnly(a: A, before: []const u8, after: []const u8) !bool {
-    if (before.len == 0 or after.len == 0) return false;
+    return try classifyChange(a, before, after) != .definition;
+}
+
+/// Compare the remaining JSON, including unknown fields, so future
+/// policy/index fields fail closed.
+pub fn classifyChange(a: A, before: []const u8, after: []const u8) !Change {
+    if (before.len == 0 or after.len == 0) return .definition;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var lhs = try std.json.parseFromSliceLeaky(std.json.Value, scratch, before, .{});
     var rhs = try std.json.parseFromSliceLeaky(std.json.Value, scratch, after, .{});
-    if (lhs != .object or rhs != .object) return false;
-    const old = lhs.object.get(key) orelse return false;
-    const next_value = rhs.object.get(key) orelse return false;
-    if (old != .object or next_value != .object) return false;
+    if (lhs != .object or rhs != .object) return .definition;
+    const old = lhs.object.get(key) orelse return .definition;
+    const next_value = rhs.object.get(key) orelse return .definition;
+    if (old != .object or next_value != .object) return .definition;
     // Require a valid, unchanged policy binding before granting this path.
-    var prior = (try current(scratch, lhs)) orelse return false;
+    var prior = (try current(scratch, lhs)) orelse return .definition;
     defer prior.deinit();
-    var next_resource = (try current(scratch, rhs)) orelse return false;
+    var next_resource = (try current(scratch, rhs)) orelse return .definition;
     defer next_resource.deinit();
     removeProgress(&lhs);
     removeProgress(&rhs);
-    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(scratch, lhs, .{}), try std.json.Stringify.valueAlloc(scratch, rhs, .{}));
+    if (!std.mem.eql(u8, try std.json.Stringify.valueAlloc(scratch, lhs, .{}), try std.json.Stringify.valueAlloc(scratch, rhs, .{}))) return .definition;
+    return if (next_resource.value.scan_sequence != prior.value.scan_sequence) .scan_submission else .progress;
 }
 
 /// Normalize request-owned catalog JSON for semantic fingerprints. Runtime
@@ -1164,10 +1173,13 @@ test "privacy progress classification retains all semantic fields" {
     var resource = try next(a, null, .{ .mode = .monitor, .fields = &.{"body"} }, null);
     const before = try install(a, "{}", resource);
     resource.coverage.retry_after_millis = 200;
+    try std.testing.expectEqual(.progress, try classifyChange(a, before, try replaceResource(a, before, resource)));
     _ = try startScan(a, &resource, "a", "z", 50);
     const progress = try replaceResource(a, before, resource);
+    try std.testing.expectEqual(.scan_submission, try classifyChange(a, before, progress));
     try std.testing.expect(try progressOnly(a, before, progress));
     resource.resource_version += 1;
+    try std.testing.expectEqual(.definition, try classifyChange(a, before, try replaceResource(a, before, resource)));
     try std.testing.expect(!try progressOnly(a, before, try replaceResource(a, before, resource)));
     resource.resource_version -= 1;
     resource.unprotected_indexes_json = "{\"changed\":{}}";

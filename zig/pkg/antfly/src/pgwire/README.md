@@ -109,6 +109,9 @@ accept integer milliseconds or quoted `ms`, `s`, and `min` units. Session change
 inside a transaction commit/roll back with it; local changes expire at the
 transaction boundary; savepoint rollback restores both values. Zero disables
 the client-requested timeout but never the operator's hard statement deadline.
+The server reserves the last 5% of the hard limit, up to one second, for
+canceling work and sending the result. A shorter client limit still applies
+in full. If cleanup exceeds the hard limit, the watchdog closes the connection.
 `SET [SESSION|LOCAL] application_name`, `SHOW application_name`, and
 `RESET application_name` accept at most 128 bytes of UTF-8 text without
 control characters. Startup `application_name` obeys the same bound. Local and
@@ -822,12 +825,27 @@ retirement. Recovery applies the same rule, so permanently rejected plans stop
 retrying while their consumer evidence remains available for acknowledgement.
 A failed abort write leaves the transaction unresolved for a later recovery pass.
 
-Metadata API nodes bind a persistent node-local session store before opening SQL
-listeners. Every issuer runs bounded local recovery regardless of metadata
-leadership. On restart, recovery scans only references allocated by earlier
-store instances. Unpublished subscriptions are discarded without claiming the
-underlying transaction or DDL completed; published receipts still require a
-terminal witness and Cloud acknowledgement. Discard markers reject late pins.
+Metadata API nodes attach their durable session store before opening SQL
+listeners. With the hosted catalog journal, a connection remains bound to
+its authenticated issuer across a metadata handoff. Each new connection
+or command record transaction selects the local journal or the catalog's
+replicated session protocol. A transaction opened on the former worker
+retains its original fence. A lost compare reply requires reconciliation
+against the same journal entry. A managed write client can use the original
+ticket and parameters to observe its receipt on the same socket.
+
+Before sending buffered SELECT rows, pgwire rechecks the portal's policy
+and catalog binding. A transient loss of the catalog read can trigger
+two further checks under the original deadline. Each attempt releases
+query admission before waiting. A changed binding, denied grant or lost
+session stops delivery. These checks do not execute the statement again
+or authorize replay of a mutation with RETURNING.
+
+Each issuer runs bounded local recovery. On restart, recovery scans only
+references allocated by earlier store instances. Recovery discards unpublished
+subscriptions without claiming the transaction or DDL completed. Published
+receipts still require a terminal witness and Cloud acknowledgement. Discard
+markers reject late pins.
 
 Schema rewrite and TRUNCATE admission report the actual persistence boundary.
 Failures before submission retire their prepared consumer; failures after a

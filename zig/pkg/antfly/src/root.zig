@@ -234,6 +234,7 @@ test {
     _ = @import("metadata/restore_dispatch.zig");
     _ = @import("metadata/catalog_watch.zig");
     _ = @import("metadata/catalog_convergence.zig");
+    _ = @import("api/sql/execution/tenant_receipt.zig");
     _ = @import("metadata/transition_commit.zig");
     _ = @import("metadata/catalog_store_root.zig");
     _ = @import("system_catalog/journaled_mutation.zig");

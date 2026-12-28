@@ -3126,8 +3126,9 @@ pub const ApiHttpServer = struct {
     last_session_cleanup_ns: std.atomic.Value(u64) = .init(0),
     last_session_lease_renew_ns: std.atomic.Value(u64) = .init(0),
     // Written only by the renewal claimant, read before releasing the claim.
-    session_renewal_generation: ?u64 = null,
     session_renewal_in_flight: std.atomic.Value(bool) = .init(false),
+    queued_session_renewal_generation: ?u64 = null,
+    session_renewal_queued: std.atomic.Value(bool) = .init(false),
     last_session_maintenance_schedule_ns: std.atomic.Value(u64) = .init(0),
     memory_in_flight: std.atomic.Value(bool) = .init(false),
     memory_range_cursor: std.atomic.Value(usize) = .init(0),
@@ -4343,13 +4344,32 @@ pub const ApiHttpServer = struct {
         return @import("sql/session/data_locks.zig").authorize(self, input.alloc, input.context, input.group, input.table, input.command);
     }
 
+    /// SQL connections stay on their issuer across a metadata handoff. Only
+    /// operations that need the local restore queue acquire its assignment.
+    /// The store checks this exact token again under its admission lock.
+    pub fn restoreAdmissionControl(self: *ApiHttpServer, context: api_operation.RequestContext) !restore_jobs.Control {
+        try context.ensureActive();
+        var control = restore_jobs.Control.fromRequest(context);
+        if (self.restore_job_store.replicated == null) return control;
+        try self.ensureRestoreActive(null);
+        const guard = self.cfg.restore_execution_guard orelse return control;
+        const generation = self.restore_leadership_term.load(.acquire);
+        const owner = (try guard.acquireControlled(generation, context)) orelse return control;
+        if (owner.generation != generation or generation == 0) return error.NotLeader;
+        if (context.restore_work) |expected| if (!std.meta.eql(expected, owner)) return error.NotLeader;
+        if (context.metadata_work) |expected| if (!std.meta.eql(expected, owner)) return error.NotLeader;
+        control.owner = owner;
+        return control;
+    }
+
     pub fn executeQueryPopulationJob(self: *ApiHttpServer, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("../metadata/query_population_job.zig").Request) ![]u8 {
         if (!context.setting_admin) return error.Forbidden;
         try context.ensureActive();
         try request.validate(a);
         if (self.restore_job_store.replicated == null) return error.AsyncRestoreUnavailable;
-        try self.ensureRestoreActive(null);
-        return @import("catalog_population.zig").execute(self, a, context, request);
+        var owned = context;
+        owned.restore_work = (try self.restoreAdmissionControl(context)).owner;
+        return @import("catalog_population.zig").execute(self, a, owned, request);
     }
 
     pub fn attachRestoreJobRuntimeStore(self: *ApiHttpServer, store: *backend_erased.Store) !void {
@@ -6470,7 +6490,7 @@ pub const ApiHttpServer = struct {
                     .child_table_name = value.child_table_name,
                     .child_group_id = child.group_id,
                     .action = child.action,
-                    .request_mldsa87 = child.action != .cancel and value.request_mldsa87,
+                    .request_mldsa87 = child.action.attestsChildRoot() and value.request_mldsa87,
                 };
                 const receipt = self.executeFkInitialChild(alloc, value.child_table_name, child.group_id, request, context) catch |err| {
                     if (builtin.mode == .debug) std.log.debug("initial FK child deferred action={s} err={s}", .{ @tagName(child.action), @errorName(err) });
@@ -6633,29 +6653,12 @@ pub const ApiHttpServer = struct {
         const response = self.source.systemCatalog(alloc, trusted, .{ .fk_initial_create_begin = plan }) catch |err| switch (err) {
             error.MetadataAdmissionMemoryUnavailable => return error.OutOfMemory,
             error.GenerationPublicationChanged => return error.CatalogGenerationChanged,
-            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => {
-                var unknown = result;
-                unknown.state = .admission_unknown;
-                return unknown;
-            },
+            error.MetadataMutationOutcomeUnknown, error.OutOfMemory => return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest),
             else => return err,
         };
         defer alloc.free(response);
-        var parsed = std.json.parseFromSlice(@import("../metadata/fk_generation_publication.zig").InitialPublication, alloc, response, .{ .allocate = .alloc_always }) catch {
-            var unknown = result;
-            unknown.state = .admission_unknown;
-            return unknown;
-        };
-        defer parsed.deinit();
-        const accepted = parsed.value;
-        if (!std.mem.eql(u8, &accepted.plan.id, &plan.id) or !std.mem.eql(u8, &accepted.plan_digest, &expected_digest) or
-            accepted.plan.catalog_id != plan.catalog_id or
-            accepted.plan.child.table_id != plan.child.table_id)
-        {
-            var unknown = result;
-            unknown.state = .admission_unknown;
-            return unknown;
-        }
+        if (!catalog_create.matchesInitialAdmission(alloc, response, result, expected_digest))
+            return catalog_create.observeInitialAdmission(self.source, alloc, trusted, result, expected_digest);
         return result;
     }
 
@@ -15798,9 +15801,10 @@ pub const ApiHttpServer = struct {
             return if (target_exists_at_publication) error.TableAlreadyExists else error.TableNotFound;
         }
 
-        var created_metadata = false;
+        const created_metadata = !target_exists;
+        var creation: ?@import("../metadata/topology_protocol.zig").CreateReceipt = null;
         var storage_committed = false;
-        errdefer if (created_metadata and !storage_committed) self.source.dropTable(self.alloc, table_name) catch {};
+        errdefer if (!storage_committed) catalog_create.rollbackRestoreReservation(self, table_name, creation);
         if (!target_exists) {
             var create_req = backups_api.createTableRequestFromManifest(self.alloc, &manifest) catch {
                 return error.UnsupportedBackupFormat;
@@ -15814,17 +15818,8 @@ pub const ApiHttpServer = struct {
                 self.alloc.free(schema);
                 create_req.schema_json = initial_schema;
             }
-            const logical_target = try system_catalog.restoreTarget(self.alloc, table_name);
-            defer if (logical_target) |target| target.deinit(self.alloc);
-            const logical_name = if (logical_target) |target| try target.value.resourceNameAlloc(self.alloc) else try self.alloc.dupe(u8, table_name);
-            defer self.alloc.free(logical_name);
-            (if (logical_target != null) self.createRestoredTable(logical_name, table_name, create_req) else self.source.createTable(self.alloc, table_name, create_req)) catch |err| switch (err) {
-                error.UnsupportedOperation => {},
-                else => return err,
-            };
-            if (try self.tableExists(table_name)) created_metadata = true;
+            creation = try catalog_create.reserveForRestore(self, table_name, create_req);
             try self.waitForMetadataProjection(table_name, tables_api.effectiveSchemaJson(create_req.schema_json), create_req.indexes_json orelse tables_api.default_indexes_json);
-            created_metadata = true;
         }
 
         var previous_definition: ?metadata_table_manager.TableRecord = null;
@@ -15835,6 +15830,7 @@ pub const ApiHttpServer = struct {
         defer if (replacement_indexes) |value| self.alloc.free(value);
         if (replace_existing or created_metadata) {
             previous_definition = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.TableNotFound;
+            if (creation) |receipt| if (previous_definition.?.table_id != receipt.table_id) return error.TableGenerationChanged;
             // A physical generation reopens under the target's catalog storage
             // settings. Reject a mismatch while the old generation is live.
             if (manifest.format == .native and manifest.content_policy == .complete and
@@ -16322,53 +16318,75 @@ pub const ApiHttpServer = struct {
         alloc.free(@constCast(path));
     }
 
-    fn claimSessionRenewal(self: *ApiHttpServer, generation: ?u64) bool {
+    fn sessionRenewalDue(self: *ApiHttpServer, generation: ?u64) bool {
         if (!self.sessionMaintenanceCurrent(generation)) return false;
-        if (self.session_renewal_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
         // Native snapshot tokens also expire on coordinators without durable leases.
         const interval_ns = @min(self.cfg.session_owner_lease_renew_interval_ns orelse 5 * std.time.ns_per_s, 5 * std.time.ns_per_s);
         const previous = self.last_session_lease_renew_ns.load(.acquire);
-        if (previous != 0 and platform_time.monotonicNs() -| previous < interval_ns) {
+        return previous == 0 or platform_time.monotonicNs() -| previous >= interval_ns;
+    }
+
+    fn claimSessionRenewal(self: *ApiHttpServer, generation: ?u64) bool {
+        if (!self.sessionRenewalDue(generation)) return false;
+        if (self.session_renewal_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
+        if (!self.sessionRenewalDue(generation)) {
             self.session_renewal_in_flight.store(false, .release);
             return false;
         }
-        self.session_renewal_generation = generation;
         return true;
     }
 
-    fn finishSessionRenewal(ptr: *anyopaque) void {
-        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+    fn finishSessionRenewal(self: *ApiHttpServer) void {
         self.session_renewal_in_flight.store(false, .release);
     }
 
     // Catalog cleanup can outlive a session lease. Let the runtime enqueue
     // just the heartbeat while the previous full pass is still running.
-    // Share its shutdown owner and release the claim even on queue cancellation.
+    // Share its shutdown owner. Cancellation releases only the queue slot.
+    fn runQueuedSessionRenewal(ptr: *anyopaque) anyerror!void {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        try self.maybeRenewOwnedSessionLeases(self.queued_session_renewal_generation);
+    }
+
+    fn releaseQueuedSessionRenewal(ptr: *anyopaque) void {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        self.session_renewal_queued.store(false, .release);
+    }
+
     fn scheduleOverdueSessionRenewal(self: *ApiHttpServer, generation: ?u64) !void {
-        if (!self.claimSessionRenewal(generation)) return;
-        if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0) {
-            defer finishSessionRenewal(self);
-            return runSessionRenewal(self);
-        }
-        errdefer finishSessionRenewal(self);
+        if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0)
+            return self.maybeRenewOwnedSessionLeases(generation);
+        // Queue at most one backup heartbeat. Only the worker that actually
+        // starts renewal may claim execution and advance its schedule.
+        if (!self.sessionRenewalDue(generation) or self.session_renewal_in_flight.load(.acquire)) return;
+        if (self.session_renewal_queued.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        errdefer releaseQueuedSessionRenewal(self);
+        self.queued_session_renewal_generation = generation;
         try self.cfg.backend_runtime.?.durable_jobs.submit(.{
             .owner_id = self.session_maintenance_owner_id,
             .class = .maintenance,
             .ptr = self,
-            .run = runSessionRenewal,
-            .deinit = finishSessionRenewal,
+            .run = runQueuedSessionRenewal,
+            .deinit = releaseQueuedSessionRenewal,
         });
+    }
+
+    /// The session lease can be shorter than a single blocking SQL command.
+    /// An issuer needs a heartbeat even if the data runtime is stalled on
+    /// placement or cleanup. Revalidate catalog ownership at execution.
+    pub fn renewSqlSessionLeasesIfDue(self: *ApiHttpServer) !void {
+        const generation = if (self.cfg.session_cleanup_generation) |ready| ready.load(.acquire) else null;
+        return self.maybeRenewOwnedSessionLeases(generation);
     }
 
     fn maybeRenewOwnedSessionLeases(self: *ApiHttpServer, generation: ?u64) !void {
         if (!self.claimSessionRenewal(generation)) return;
-        defer finishSessionRenewal(self);
-        try runSessionRenewal(self);
+        defer self.finishSessionRenewal();
+        try self.runSessionRenewal(generation);
     }
 
-    fn runSessionRenewal(ptr: *anyopaque) anyerror!void {
-        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        if (!self.sessionMaintenanceCurrent(self.session_renewal_generation)) return;
+    fn runSessionRenewal(self: *ApiHttpServer, generation: ?u64) !void {
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         const owner_node_id = self.localSessionNodeId();
         self.last_session_lease_renew_ns.store(platform_time.monotonicNs(), .release);
         errdefer self.last_session_lease_renew_ns.store(0, .release);
@@ -17769,7 +17787,6 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch rejected phase=preparation table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.Conflict;
             },
-            error.AbortDecisionNotDurable,
             error.TransactionBeginFailed,
             error.PortableImportPublicationInProgress,
             error.PortableImportRecoveryRequired,
@@ -17802,7 +17819,7 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch unavailable table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.WriteUnavailable;
             },
-            error.CommitDecisionUnknown => return error.OutcomeUnknown,
+            error.CommitDecisionUnknown, error.AbortDecisionNotDurable => return error.OutcomeUnknown,
             // The dual-role FK source fence rejects an old-generation batch
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
@@ -22424,6 +22441,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(context);
         if (policies.column_transforms.len != 0 and !std.mem.eql(u8, policies.expression_schema, before.schema_json)) return error.SchemaVersionChanged;
         if (self.cfg.auth_enabled and identity == null) return contextualJsonErrorResponse(self.alloc, 403, "schema rewrite requires table administrator authorization");
+        const control = try self.restoreAdmissionControl(context);
         var snapshot = (try self.source.adminSnapshot()) orelse return contextualRetryableJsonErrorResponse(self.alloc, 503, "schema rewrite metadata is unavailable");
         defer self.source.freeAdminSnapshot(&snapshot);
         try context.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
@@ -22470,7 +22488,7 @@ pub const ApiHttpServer = struct {
         std.crypto.hash.Blake3.hash(encoded_request, &digest, .{});
         const backup_id = try alloc.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         var start: restore_jobs.StartRequest = .{ .scope = .cluster, .source_kind = .schema_rewrite, .expected_incarnation = context.expectedMetadataIncarnation(), .routine_actor = if (try @import("sql/triggers/restore.zig").needsActorForTables(alloc, cohort)) try @import("sql/triggers/restore.zig").actorForAdmission(self, identity) else null, .backup_id = backup_id, .location = try std.fmt.allocPrint(alloc, "metadata://schema-rewrite/{s}", .{std.fmt.bytesToHex(plan_id, .lower)}), .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = namespace, .idempotency_key = key, .destination_authorization_principal = storedDestinationPrincipal(identity) };
-        if (try self.restore_job_store.existingRewriteAdmission(self.alloc, start)) |existing| {
+        if (try self.restore_job_store.existingGenerationAdmissionAssigned(self.alloc, start, control.owner)) |existing| {
             defer self.alloc.free(existing);
             if (context.sql_completion_submission) |observed| observed.* = true;
             return self.restoreJobResponse(202, existing);
@@ -22497,7 +22515,7 @@ pub const ApiHttpServer = struct {
         try admission.bindSequenceHandoffs(self, alloc, context, &plan);
         start.rewrite_plan_json = try std.json.Stringify.valueAlloc(alloc, plan, .{});
         try ensureTableOperationActive(context);
-        const accepted = self.restore_job_store.startRecoverableObserved(self.alloc, start, true, context.sql_completion_submission) catch |err| {
+        const accepted = self.restore_job_store.startControlled(self.alloc, start, true, control) catch |err| {
             if (err == error.CatalogGenerationChanged) return err;
             return restoreJobStartErrorResponse(self.alloc, err);
         };
@@ -27053,13 +27071,13 @@ pub const ApiHttpServer = struct {
         return self.dispatchRestoreOwner(alloc, table_name, group_id, request, context, .captured);
     }
 
-    fn dispatchRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, context: api_operation.RequestContext, routing: enum { captured, recover }) anyerror!@import("restore_owner.zig").Response {
-        try context.ensureActive();
+    fn dispatchRestoreOwner(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("restore_owner.zig").Request, input_context: api_operation.RequestContext, routing: enum { captured, recover }) anyerror!@import("restore_owner.zig").Response {
+        const context = try input_context.platformDeadline();
         // Standalone has no replicated placement catalog. The local owner
         // receiver independently verifies the durable plan and exact scope.
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.restore_owner orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
+        const router = (self.cfg.session_router orelse fallback.router()).withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns }, .cancellation = context.cancellation });
         if (request.native_execution) |native| {
             try native.validate();
             // The receiving owner rejoins the immutable job and current Boot;
@@ -27108,7 +27126,18 @@ pub const ApiHttpServer = struct {
             .remote => |remote| {
                 var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
                 _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                return client.fetchRestoreOwner(remote.base_uri, group_id, table_name, request, context);
+                return client.fetchRestoreOwner(remote.base_uri, group_id, table_name, request, context) catch |err| {
+                    // A cold majority can leave a stopped voter first in the
+                    // placement report. The receiver still verifies the
+                    // original immutable plan, scope and command.
+                    var next = (try table_router.alternateOnRefusedConnect(alloc, self.catalogSource(), router, group_id, remote.base_uri, err)) orelse return err;
+                    defer next.deinit(alloc);
+                    try context.ensureActive();
+                    return switch (next) {
+                        .local => (self.cfg.restore_owner orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context),
+                        .remote => |other| client.fetchRestoreOwner(other.base_uri, group_id, table_name, request, context),
+                    };
+                };
             },
         }
     }
@@ -27536,6 +27565,14 @@ pub const ApiHttpServer = struct {
             .name_conflict => error.RestoreNameConflict,
             .dependent_view => error.RestoreDependentView,
         };
+    }
+
+    fn stagedRestoreWorkerRetry(err: anyerror) ?cluster_api_http.ClusterApi.ExecuteRestoreError {
+        // A rejected compare on an already pinned plan can resume by reading
+        // the durable cursor. Applying the generic job fence first would
+        // turn every such refusal into a new attempt with repository backoff.
+        if (err != error.MetadataMutationNotApplied and restoreJobErrorIsFenced(err)) return null;
+        return stagedRestoreError(err);
     }
 
     fn stagedRestoreError(err: anyerror) cluster_api_http.ClusterApi.ExecuteRestoreError {
@@ -29427,27 +29464,12 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => {
                 // Provision the control row only after a fresh catalog read
                 // identifies the service-owned binding for this attempt.
-                const observed = self.source.systemCatalog(alloc, context, .{ .resolve = target }) catch return err;
-                defer alloc.free(observed);
-                var resolved = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, observed, .{ .ignore_unknown_fields = true });
-                defer resolved.deinit();
-                const bound = resolved.value orelse return err;
-                if (bound.native_service != .memory or !std.mem.eql(u8, bound.name, physical)) return err;
+                if (!catalog_create.observeCreatedBinding(self.source, alloc, context, target, physical, .memory)) return err;
                 return;
             },
             else => return err,
         };
         alloc.free(result);
-    }
-
-    fn createRestoredTable(self: *ApiHttpServer, logical_name: []const u8, physical_name: []const u8, request: tables_api.CreateTableRequest) !void {
-        if (request.storage) |settings| try settings.requireServerPrimaryAvailable();
-        if (self.source.vtable.system_catalog == null) return self.source.createTable(self.alloc, physical_name, request);
-        const expanded = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(self.alloc, physical_name, request.indexes_json orelse tables_api.default_indexes_json, tables_api.effectiveSchemaJson(request.schema_json));
-        defer self.alloc.free(expanded);
-        var prepared = request;
-        prepared.indexes_json = expanded;
-        return catalog_create.submit(self, self.alloc, try system_catalog.Target.parse(logical_name), physical_name, prepared, null, .{});
     }
 
     pub fn sealCatalogReplicationSources(self: *ApiHttpServer, alloc: std.mem.Allocator, json: []const u8, source_table: []const u8, principal: []const u8, authorizer: stored_destination_authorization.Authorizer, context: api_operation.RequestContext) ![]u8 {
@@ -31787,7 +31809,7 @@ pub const ApiHttpServer = struct {
     ) !contextual_operations.OwnedResponse {
         const parsed = backups_api.parseRestoreRequest(self.alloc, body) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore request");
         defer parsed.deinit();
-        return self.handleParsedPublicTableRestore(table_name, parsed.value, idempotency_key, authenticated_identity);
+        return self.handleParsedPublicTableRestore(table_name, parsed.value, idempotency_key, authenticated_identity, .{});
     }
 
     pub fn handleParsedPublicTableRestore(
@@ -31796,11 +31818,12 @@ pub const ApiHttpServer = struct {
         restore_request: backups_api.RestoreRequest,
         idempotency_key: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted())
             return try contextualJsonErrorResponse(self.alloc, 503, "hot-standby restore authority is not ready");
         if (restore_request.destination_primary_key_policy_id != null)
-            return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity);
+            return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity, context);
         backups_api.validateBackupId(restore_request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
         const connection = restore_request.connection;
         var location = backups_api.openBackupLocationWithOptions(self.alloc, restore_request.location, .{
@@ -31813,6 +31836,9 @@ pub const ApiHttpServer = struct {
         }) catch |err| return try contextualJsonErrorResponse(self.alloc, 400, backups_api.backupLocationErrorMessage(err) orelse "invalid restore location");
         defer location.deinit(self.alloc);
         self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        // Retain the accepting worker across repository I/O. A former owner
+        // cannot publish the manifest after a handoff back to this server.
+        const control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         var source_kind: restore_jobs.SourceKind = .table_snapshot;
         var admitted_digest: ?[64]u8 = null;
         var admitted_ordinal: [1]u16 = undefined;
@@ -31936,7 +31962,7 @@ pub const ApiHttpServer = struct {
         defer if (admitted_child) |bytes| self.alloc.free(bytes);
         const admitted_children = if (admitted_child) |bytes| try std.json.Stringify.valueAlloc(self.alloc, &.{bytes}, .{}) else null;
         defer if (admitted_children) |bytes| self.alloc.free(bytes);
-        const admission = self.restore_job_store.startRecoverableGuarded(self.alloc, .{
+        const admission = self.restore_job_store.startControlled(self.alloc, .{
             .scope = .table,
             .source_kind = source_kind,
             .cluster_binding = if (admitted_digest) |*digest| .{ .manifest_sha256 = digest, .selected_ordinals = &admitted_ordinal, .recovery_manifests_json = admitted_children } else null,
@@ -31951,7 +31977,7 @@ pub const ApiHttpServer = struct {
             .idempotency_key = idempotency_key,
             .destination_authorization_fingerprint = destination_authorization_fingerprint,
             .destination_authorization_principal = storedDestinationPrincipal(authenticated_identity),
-        }, !portable_guarded) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        }, !portable_guarded, control) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         const encoded = switch (admission) {
             .accepted => |value| value,
             .unknown => |value| {
@@ -31973,6 +31999,7 @@ pub const ApiHttpServer = struct {
         request: backups_api.RestoreRequest,
         idempotency_key: ?[]const u8,
         identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         if ((self.cfg.auth_enabled and identity == null) or !try tablePermissionCurrentlyAllowed(identity, table_name, .admin))
             return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
@@ -31996,7 +32023,8 @@ pub const ApiHttpServer = struct {
             .idempotency_key = idempotency_key,
             .destination_authorization_principal = storedDestinationPrincipal(identity),
         };
-        if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes) catch |err|
+        var control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes, control.owner) catch |err|
             return try restoreJobStartErrorResponse(self.alloc, err)) |existing|
         {
             defer self.alloc.free(existing);
@@ -32062,13 +32090,14 @@ pub const ApiHttpServer = struct {
             .retention_owner = owner,
             .manifest_policy = pin.manifest_policy,
         };
-        const result = self.restore_job_store.startRecoverableObserved(self.alloc, admission, true, &may_be_admitted) catch |err| {
+        control.submitted = &may_be_admitted;
+        const result = self.restore_job_store.startControlled(self.alloc, admission, true, control) catch |err| {
             if (err == error.IdempotencyConflict) {
                 // A concurrent identical admission may have pinned the ref
                 // before it moved. Recover that first job using the request.
                 var unbound = admission;
                 unbound.native_backup = null;
-                if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, unbound, policy.bytes) catch |lookup_err|
+                if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, unbound, policy.bytes, control.owner) catch |lookup_err|
                     return try restoreJobStartErrorResponse(self.alloc, lookup_err)) |existing|
                 {
                     defer self.alloc.free(existing);
@@ -32114,12 +32143,14 @@ pub const ApiHttpServer = struct {
         body: []const u8,
         idempotency_key: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        context: api_operation.RequestContext,
     ) !contextual_operations.OwnedResponse {
         var req = backups_api.parseClusterRestoreRequest(self.alloc, body) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore request");
         defer backups_api.freeClusterRestoreRequest(self.alloc, &req);
         const connection = req.connection orelse return try contextualJsonErrorResponse(self.alloc, 400, "restore requires a named external_io connection");
         const restore_mode = backups_api.validateClusterRestoreMode(req.restore_mode) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore mode");
         self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        const control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         const idempotency_namespace = try restoreIdempotencyNamespaceAlloc(
             self.alloc,
             transactionPrincipal(authenticated_identity),
@@ -32145,7 +32176,7 @@ pub const ApiHttpServer = struct {
         // The store checks the key and new-job gate under one mutex.
         var admission: ?restore_jobs.Store.Admission = null;
         if (idempotency_key != null) {
-            admission = self.restore_job_store.startRecoverableGuarded(self.alloc, start_request, false) catch |err| switch (err) {
+            admission = self.restore_job_store.startControlled(self.alloc, start_request, false, control) catch |err| switch (err) {
                 error.RestoreNewAdmissionGuarded => null,
                 else => return try restoreJobStartErrorResponse(self.alloc, err),
             };
@@ -32225,7 +32256,7 @@ pub const ApiHttpServer = struct {
                 @import("sql/recovery/preparation_authority_keys.zig").requireConfiguration(self.cfg) catch return try contextualJsonErrorResponse(self.alloc, 503, "restore requires SQL preparation authority: configure antfly.sql_preparation.secret and antfly.sql_preparation.issuer, or the persisted antfly.sql_preparation.authority bundle");
                 if (self.cfg.auth_enabled and start_request.routine_actor == null) return try contextualJsonErrorResponse(self.alloc, 422, "restoring trigger attachments requires durable Basic or API-key authentication");
             }
-            admission = self.restore_job_store.startRecoverableGuarded(self.alloc, start_request, !guarded) catch |err|
+            admission = self.restore_job_store.startControlled(self.alloc, start_request, !guarded, control) catch |err|
                 return try restoreJobStartErrorResponse(self.alloc, err);
         }
         const encoded = switch (admission.?) {
@@ -32705,10 +32736,8 @@ pub const ApiHttpServer = struct {
                     self.alloc.free(failed);
                     return;
                 }
-                if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
-                // Match archive-backed staging: routing gaps and owner
-                // contention resume the same durable cooperative attempt.
-                const staged_err = stagedRestoreError(err);
+                const staged_err = stagedRestoreWorkerRetry(err) orelse return error.RestoreJobFenced;
+                if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
                 const retry = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(staged_err), restoreRetryDelayNs(staged_err, state.job_id, state.attempt_id));
                 self.alloc.free(retry);
                 self.wakeRequeuedRestoreJobs();
@@ -33771,7 +33800,7 @@ pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
 test "staged restore worker publishes a dependency complete mixed native cohort" {
     try @import("restore_worker_fixture.zig").run(RestoreWorkerTestDriver, false);
     try @import("restore_worker_fixture.zig").run(RestoreWorkerTestDriver, true);
-    try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .validation_route_gaps = 3 });
+    try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .validation_route_gaps = 3, .validation_refusals = 2 });
     for ([_]bool{ false, true }) |table_restore| {
         try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .table_restore = table_restore, .remove_connection_after_publication = true });
     }
@@ -34198,6 +34227,14 @@ test "native restore validation uncertainty remains an asynchronous retry" {
 }
 
 test "busy staged restore owner retains its pinned attempt" {
+    // Unpinned job transitions still require exact-attempt reconciliation.
+    try std.testing.expect(restoreJobErrorIsFenced(error.MetadataMutationNotApplied));
+    const refused = ApiHttpServer.stagedRestoreWorkerRetry(error.MetadataMutationNotApplied).?;
+    try std.testing.expectEqual(error.RestoreStagingWait, refused);
+    try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(refused, 42, 11));
+    for ([_]anyerror{ error.RestoreJobFenced, error.MetadataMutationOutcomeUnknown, error.MetadataProposalApplyTimeout, error.NotLeader, error.ReconcileLeaseNotHeld }) |err| {
+        try std.testing.expect(ApiHttpServer.stagedRestoreWorkerRetry(err) == null);
+    }
     try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.CatalogPublicationProofPending));
     try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.RestoreStagingResolutionPending));
     try std.testing.expect(!restoreJobFailureRequiresRecovery(true, error.BackupIntegrityFailure));
@@ -34365,6 +34402,8 @@ fn clusterPortableForeignKeyRestoreGuarded(
 }
 
 fn restoreJobStartErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
+    if (err == error.Canceled or err == error.DeadlineExceeded)
+        return try contextualJsonErrorResponse(alloc, 504, "restore admission interrupted");
     if (metadata_authority.isRetryableError(err)) return try contextualRetryableJsonErrorResponse(alloc, 503, "metadata leader unavailable");
     return switch (err) {
         error.InvalidIdempotencyKey => try contextualJsonErrorResponse(alloc, 400, "invalid idempotency key"),
@@ -46824,6 +46863,14 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
     const no_match = (try delete.admit(&adapter, ra, &delete_ticket)).?;
     try std.testing.expectEqual(tracked_storage.Outcome.no_match, no_match.committed.outcome);
+    try std.testing.expectEqual(@as(?u64, 0), try delete.recoverCount(&adapter, ra, &delete_ticket));
+    try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
+    for ([_]bool{ false, true }) |tracked| {
+        try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, managed_relation.commandError(error.MetadataSnapshotUnavailable, .{
+            .tracked = tracked,
+            .applied = adapter.managed_operation_affected != null,
+        }));
+    }
     const wire_values = @import("../pgwire/values.zig");
     const key_parameter = try wire_values.decodeNative(ra, 25, 0, "row");
     const bytea_text = try wire_values.decodeNative(ra, 17, 0, "\\x6e6f74657300ff");
@@ -52447,6 +52494,7 @@ test "api http server routes table batches through the batch commit hook" {
         batch_calls: usize = 0,
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
+        expiring_hook_calls: usize = 0,
         expire_during_commit: ?anyerror = null,
         commit_error: ?anyerror = null,
         repair_outcome: bool = false,
@@ -52497,6 +52545,7 @@ test "api http server routes table batches through the batch commit hook" {
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.expire_during_commit) |outcome| {
+                self.expiring_hook_calls += 1;
                 try cancellation.check();
                 try std.testing.io.sleep(.fromMilliseconds(120), .awake);
                 try std.testing.expect(cancellation.isCancelled());
@@ -52590,6 +52639,20 @@ test "api http server routes table batches through the batch commit hook" {
 
     // The same failed barrier has a different contract before dispatch.
     try std.testing.expectEqual(error.PreDecisionReadUnavailable, ApiHttpServer.precommitIntegrityPreparationError(error.ReadUnavailable));
+    writes.commit_error = error.PreDecisionDeadlineExceeded;
+    {
+        var expired = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .body = batch_body,
+        });
+        defer expired.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u16, 504), expired.status);
+        try std.testing.expectEqualStrings("request deadline exceeded", expired.body);
+        try std.testing.expect(expired.header("Retry-After") == null);
+        try std.testing.expectEqual(@as(usize, 2), writes.batch_commit_calls);
+    }
     const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
@@ -52607,6 +52670,24 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
 
+    for ([_]anyerror{ error.AbortDecisionNotDurable, error.CommitDecisionUnknown }) |err| {
+        writes.commit_error = err;
+        const before = writes.batch_commit_calls;
+        var response = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .body = batch_body,
+        });
+        defer response.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u16, 409), response.status);
+        const uncertainty = try std.json.parseFromSlice(struct { code: []const u8, retryable: bool }, std.testing.allocator, response.body, .{ .ignore_unknown_fields = true });
+        defer uncertainty.deinit();
+        try std.testing.expectEqualStrings("transaction_outcome_unknown", uncertainty.value.code);
+        try std.testing.expect(!uncertainty.value.retryable);
+        try std.testing.expect(response.header("Retry-After") == null);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
+    }
     writes.commit_error = error.HASyncCommitWouldBlock;
     const before_pending = writes.batch_commit_calls;
     var pending_ack = try executeHttpxTestRequest(&server, .{
@@ -52622,6 +52703,8 @@ test "api http server routes table batches through the batch commit hook" {
     writes.commit_error = null;
 
     for ([_]anyerror{ error.DeadlineExceeded, error.EnrichmentWaitTimeout }, [_]u16{ 409, 202 }) |failure, expected_status| {
+        const before = writes.batch_commit_calls;
+        const hooks_before = writes.expiring_hook_calls;
         writes.expire_during_commit = failure;
         var expired = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -52632,11 +52715,14 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer expired.deinit(std.testing.allocator);
         try std.testing.expectEqual(expected_status, expired.status);
+        try std.testing.expectEqual(hooks_before + 1, writes.expiring_hook_calls);
+        try std.testing.expectEqual(before, writes.batch_commit_calls);
     }
     writes.expire_during_commit = null;
 
     const abort_causes = [_]anyerror{ error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedRowPolicyDenied };
     for (abort_causes, [_]u16{ 503, 403 }) |failure, expected_status| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = failure;
         var aborted = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -52646,6 +52732,7 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer aborted.deinit(std.testing.allocator);
         try std.testing.expectEqual(expected_status, aborted.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         const result = try std.json.parseFromSlice(struct { status: []const u8, code: []const u8, retryable: bool }, std.testing.allocator, aborted.body, .{ .ignore_unknown_fields = true });
         defer result.deinit();
         try std.testing.expectEqualStrings("aborted", result.value.status);
@@ -52654,6 +52741,7 @@ test "api http server routes table batches through the batch commit hook" {
     }
 
     for ([_]anyerror{ error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress }) |wait_err| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = wait_err;
         var pending_resp = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -52663,10 +52751,12 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer pending_resp.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 202), pending_resp.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         try std.testing.expect(std.mem.indexOf(u8, pending_resp.body, "\"status\":\"committed_pending\"") != null);
     }
     const admission_pressures = [_]anyerror{ error.RetainedEffectsFull, error.LiteRetirementBacklogExceeded };
     for (admission_pressures) |pressure| {
+        const before = writes.batch_commit_calls;
         writes.commit_error = pressure;
         var pressured = try executeHttpxTestRequest(&server, .{
             .method = .POST,
@@ -52676,6 +52766,7 @@ test "api http server routes table batches through the batch commit hook" {
         });
         defer pressured.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 429), pressured.status);
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
         try std.testing.expectEqualStrings("1", pressured.header("Retry-After").?);
         try std.testing.expect(std.mem.indexOf(u8, pressured.body, "table_backpressured") != null);
     }
@@ -52696,6 +52787,7 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(std.mem.indexOf(u8, descriptor_pressure.body, "RLIMIT_NOFILE") != null);
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
+    const before_repair = writes.batch_commit_calls;
     writes.commit_error = error.EnrichmentWorkerFailed;
     var repair_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
@@ -52705,6 +52797,7 @@ test "api http server routes table batches through the batch commit hook" {
     });
     defer repair_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), repair_resp.status);
+    try std.testing.expectEqual(before_repair + 1, writes.batch_commit_calls);
     try std.testing.expect(std.mem.indexOf(u8, repair_resp.body, "\"status\":\"committed_repair_required\"") != null);
     writes.commit_error = null;
     writes.repair_outcome = true;
@@ -52716,6 +52809,7 @@ test "api http server routes table batches through the batch commit hook" {
     });
     defer repair_outcome_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), repair_outcome_resp.status);
+    try std.testing.expectEqual(before_repair + 2, writes.batch_commit_calls);
     try std.testing.expect(std.mem.indexOf(u8, repair_outcome_resp.body, "\"status\":\"committed_repair_required\"") != null);
     writes.repair_outcome = false;
     writes.legacy_visibility_pending_outcome = true;
@@ -52728,7 +52822,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 8) + unknown_causes.len + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(before_repair + 3, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;
@@ -54956,11 +55050,26 @@ test "api session maintenance skips revoked catalog wakeups and resumes on the c
     try std.testing.expectEqual(@as(u64, 0), server.last_session_maintenance_schedule_ns.load(.acquire));
     ready.store(1, .release);
     try std.testing.expect(!server.claimSessionRenewal(null));
+    server.queued_session_renewal_generation = 1;
+    server.session_renewal_queued.store(true, .release);
     try std.testing.expect(server.claimSessionRenewal(1));
     ready.store(2, .release);
-    try ApiHttpServer.runSessionRenewal(&server);
+    try server.runSessionRenewal(1);
     ApiHttpServer.finishSessionRenewal(&server);
     try std.testing.expectEqual(@as(u64, 0), server.last_session_lease_renew_ns.load(.acquire));
+    try ApiHttpServer.runQueuedSessionRenewal(&server);
+    try std.testing.expectEqual(@as(u64, 0), server.last_session_lease_renew_ns.load(.acquire));
+    // The queued generation cannot hold up its successor or clear a
+    // renewal that started independently while it waited for a worker.
+    try std.testing.expect(server.claimSessionRenewal(2));
+    ApiHttpServer.releaseQueuedSessionRenewal(&server);
+    try std.testing.expect(!server.session_renewal_queued.load(.acquire));
+    try std.testing.expect(!server.claimSessionRenewal(2));
+    ApiHttpServer.finishSessionRenewal(&server);
+    ready.store(0, .release);
+    try server.renewSqlSessionLeasesIfDue();
+    try std.testing.expectEqual(@as(u64, 0), server.last_session_lease_renew_ns.load(.acquire));
+    ready.store(2, .release);
     var stale = ApiHttpServer.SessionMaintenanceWork{ .server = &server, .cleanup_generation = 1 };
     try ApiHttpServer.SessionMaintenanceWork.run(&stale);
     try std.testing.expectEqual(@as(u64, 0), server.last_session_cleanup_ns.load(.acquire));
@@ -55264,8 +55373,8 @@ test "api http server can renew owned session leases via explicit maintenance ho
     owner.last_session_lease_renew_ns.store(0, .release);
     try owner.runSessionMaintenanceOnce();
 
-    // Simulate a full pass blocked in catalog cleanup. A queued heartbeat
-    // owns the claim until canceled and must not consume its schedule slot.
+    // Simulate a full pass blocked in catalog cleanup. A claimed heartbeat
+    // that never ran must not consume the next renewal opportunity.
     owner.last_session_lease_renew_ns.store(0, .release);
     owner.session_maintenance_in_flight.store(true, .release);
     try std.testing.expect(owner.claimSessionRenewal(null));
@@ -55274,6 +55383,23 @@ test "api http server can renew owned session leases via explicit maintenance ho
     ApiHttpServer.finishSessionRenewal(&owner);
     try owner.scheduleSessionMaintenance();
     try std.testing.expect(owner.last_session_lease_renew_ns.load(.acquire) != 0);
+    // Stop runtime ticks while cleanup still owns its slot. A SQL lock wait
+    // can outlive the transaction lease. Command upkeep must keep the same
+    // durable owner alive without a request or another maintenance round.
+    const guard = try owner.txn_sessions.mutation(alloc, txn_id, 7);
+    const before = (try owner.txn_sessions.getStatus(alloc, txn_id)).?;
+    try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+    owner.last_session_lease_renew_ns.store(0, .release);
+    try owner.ensureSqlCommandUpkeep();
+    const end = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+    while (owner.last_session_lease_renew_ns.load(.acquire) == 0 and platform_time.monotonicNs() < end)
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    try std.testing.expect(owner.last_session_lease_renew_ns.load(.acquire) != 0);
+    while (owner.session_renewal_in_flight.load(.acquire) and platform_time.monotonicNs() < end)
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    const after = (try owner.txn_sessions.getStatus(alloc, txn_id)).?;
+    try std.testing.expect(after.lease_expires_at > before.lease_expires_at);
+    try std.testing.expectEqual(guard, try owner.txn_sessions.mutation(alloc, txn_id, 7));
     try std.testing.expect(owner.session_maintenance_in_flight.load(.acquire));
     owner.session_maintenance_in_flight.store(false, .release);
 
@@ -64961,6 +65087,8 @@ test "api http server durability-pending restore preserves committed metadata" {
     try backups_api.writeManifest(alloc, backup_root_abs, &multi_manifest);
 
     const FakeSource = struct {
+        const topology = @import("../metadata/topology_protocol.zig");
+
         created: bool = false,
         dropped: bool = false,
 
@@ -64971,8 +65099,8 @@ test "api http server durability-pending restore preserves committed metadata" {
                     .status = status,
                     .admin_snapshot = adminSnapshot,
                     .free_admin_snapshot = freeAdminSnapshot,
-                    .create_table = createTable,
-                    .drop_table = dropTable,
+                    .create_table_with_receipt = createTable,
+                    .drop_table_exact = dropTable,
                 },
             };
         }
@@ -64988,6 +65116,7 @@ test "api http server durability-pending restore preserves committed metadata" {
                     .table_id = 1,
                     .name = "docs",
                     .description = "docs table",
+                    .schema_json = tables_api.default_schema_json,
                     .indexes_json = tables_api.default_indexes_json,
                     .replication_sources_json = "[]",
                     .placement_role = "data",
@@ -65016,17 +65145,24 @@ test "api http server durability-pending restore preserves committed metadata" {
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
 
-        pub fn createTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, _: tables_api.CreateTableRequest) !void {
+        pub fn createTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, request: tables_api.CreateTableRequest) !?topology.CreateReceipt {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
+            // As in the catalog, an omitted schema projects as the default.
+            try std.testing.expectEqualStrings(tables_api.default_schema_json, tables_api.effectiveSchemaJson(request.schema_json));
+            try std.testing.expect(!self.created);
             self.created = true;
+            return .{ .table_id = 1, .fence = .{ .transition = 2 } };
         }
 
-        pub fn dropTable(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8) !void {
+        pub fn dropTable(ptr: *anyopaque, a: std.mem.Allocator, target: topology.DropTarget) !topology.DropResult {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqualStrings("docs", table_name);
-            self.created = false;
             self.dropped = true;
+            try std.testing.expectEqualStrings("docs", target.name);
+            try target.check(1);
+            try target.checkCreation(2, 0);
+            self.created = false;
+            return .{ .table_id = 1, .expected_transition_generation = 2, .group_ids = try a.alloc(u64, 0) };
         }
     };
 
@@ -65142,11 +65278,89 @@ test "api http server durability-pending restore preserves committed metadata" {
     try std.testing.expectEqual(@as(u16, 202), restore_resp.status);
     const terminal_restore = try waitForTerminalRestoreJobAlloc(alloc, &server, restore_resp.body);
     defer alloc.free(terminal_restore);
+    var terminal_state = try std.json.parseFromSlice(restore_jobs.JobState, alloc, terminal_restore, .{ .ignore_unknown_fields = true });
+    defer terminal_state.deinit();
+    try std.testing.expectEqual(restore_jobs.Phase.succeeded, terminal_state.value.phase);
     try std.testing.expect(state.restored.load(.acquire));
     try std.testing.expect(source.created);
     try std.testing.expect(!source.dropped);
     try std.testing.expectEqual(@as(usize, 2), write_source.restore_calls);
-    try std.testing.expect(std.mem.indexOf(u8, terminal_restore, "\"succeeded\"") != null);
+}
+
+test "api restore rollback uses only the catalog creation receipt across name reuse" {
+    const topology = @import("../metadata/topology_protocol.zig");
+    const Fixture = struct {
+        table_id: u64 = 41,
+        generation: u64 = 3,
+        attempted_id: ?u64 = null,
+        invalid_reply: bool = false,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedStatusRead;
+        }
+
+        fn create(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: tables_api.CreateTableRequest) !?topology.CreateReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .table_id = self.table_id, .fence = .{ .transition = self.generation } };
+        }
+
+        fn mutate(ptr: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(input == .mutate and input.mutate.mutation.action == .create);
+            return std.json.Stringify.valueAlloc(a, system_catalog.MutationResult{
+                .revision = 3,
+                .resource = .{
+                    .kind = .table,
+                    .id = self.table_id,
+                    .name = input.mutate.mutation.name,
+                    .storage_name = if (self.invalid_reply) "other" else input.mutate.physical_name.?,
+                },
+            }, .{});
+        }
+
+        fn drop(ptr: *anyopaque, a: std.mem.Allocator, target: topology.DropTarget) !topology.DropResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempted_id = target.expected_table_id;
+            try target.check(self.table_id);
+            try target.checkCreation(self.generation, self.generation);
+            const old_id = self.table_id;
+            self.table_id = 0;
+            return .{ .table_id = old_id, .expected_transition_generation = 1, .group_ids = try a.alloc(u64, 0) };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{
+        .status = Fixture.status,
+        .system_catalog = Fixture.mutate,
+        .create_table_with_receipt = Fixture.create,
+        .drop_table_exact = Fixture.drop,
+    } }, null, null);
+    defer server.deinit();
+    const physical = try system_catalog.restoreStorageNameAlloc(a, "table:0123456789abcdef0123456789abcdef", .{ .table = "docs" });
+    defer a.free(physical);
+    for ([_][]const u8{ "docs", physical }) |name| {
+        fixture = .{};
+        const created = try catalog_create.reserveForRestore(&server, name, .{});
+        try std.testing.expectEqual(@as(u64, 41), created.?.table_id);
+        try std.testing.expectEqual(@as(topology.CreationFence, if (std.mem.eql(u8, name, "docs")) .{ .transition = 3 } else .{ .catalog = 3 }), created.?.fence);
+        fixture.table_id = 42;
+        catalog_create.rollbackRestoreReservation(&server, name, null);
+        try std.testing.expect(fixture.attempted_id == null);
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(created.?.table_id, fixture.attempted_id.?);
+        try std.testing.expectEqual(@as(u64, 42), fixture.table_id);
+        fixture.table_id = 41;
+        fixture.generation = 5;
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(@as(u64, 41), fixture.table_id);
+        fixture.generation = 3;
+        catalog_create.rollbackRestoreReservation(&server, name, created);
+        try std.testing.expectEqual(@as(u64, 0), fixture.table_id);
+    }
+    fixture = .{ .invalid_reply = true };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, catalog_create.reserveForRestore(&server, physical, .{}));
+    try std.testing.expect(fixture.attempted_id == null);
 }
 
 test "api restore rollback preserves a concurrently replaced table definition" {

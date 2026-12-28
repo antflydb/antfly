@@ -162,6 +162,20 @@ pub const Request = struct {
         if (self.deadline.raw.nanoseconds <= self.deadline.clock.now(self.io).nanoseconds)
             return error.QueryCanceled;
     }
+
+    /// Only for a repeatable catalog observation. The caller must keep
+    /// authentication, connection enrollment and SQL execution outside the
+    /// loop. Preserve the request deadline and the original admission error
+    /// when the remaining budget cannot accommodate another observation.
+    pub fn waitForCatalogReadRetry(self: Request, failure: anyerror, retries: u8) !void {
+        const mapped = @import("antfly_local_sources").sql_errors.catalogReadError(failure);
+        if (mapped != error.SqlStatementReadUnavailable or retries >= 2) return mapped;
+        try self.check();
+        const pause_ns = 10 * std.time.ns_per_ms;
+        if (self.deadline.raw.nanoseconds -| self.deadline.clock.now(self.io).nanoseconds <= pause_ns) return mapped;
+        try self.io.sleep(.fromNanoseconds(pause_ns), .awake);
+        try self.check();
+    }
 };
 
 /// Fixed-size storage survives error unwinding and per-statement arenas.

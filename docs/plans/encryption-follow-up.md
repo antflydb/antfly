@@ -169,7 +169,7 @@ hosted recovery identity or deployed endpoint.
 Server IDs below are SHA-256 prefixes of stripped Debug binaries tested
 on disposable macOS arm64 clusters. A pass applies to the named scenario.
 The [recovery runner](../../scripts/recovery/local_transport.py) currently
-selects 71 encrypted replica cases. This record combines focused reruns.
+selects 73 encrypted replica cases. This record combines focused reruns.
 
 | Scenario | Verified behavior | Evidence |
 |---|---|---|

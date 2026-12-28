@@ -4055,7 +4055,7 @@ configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
 
-Run the six [peer TLS cases](e2e/antfly/test_post_quantum_ingress.py)
+Run the seven [peer TLS cases](e2e/antfly/test_post_quantum_ingress.py)
 against a packaged server with the following command. Put HAProxy and
 OpenSSL on PATH or set `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`.
 
@@ -4074,7 +4074,7 @@ topology already on disk. The listener logs exclude query strings, headers
 and bodies. The loopback backend uses HTTP, so qualify any deployed proxy
 to server connection separately.
 
-To exercise disk recovery and peer TLS together, run the four data
+To exercise disk recovery and peer TLS together, run the five data
 cluster cases on a host that supports the disposable APFS or LUKS2
 fixture. The runner supplies the volume and QuePaxa flags.
 
@@ -4085,8 +4085,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 
 Raft loses a leader during a classical-only listener outage. Recovery
 requires a successful strict TLS batch on the returning voter and a
-local read of the write it missed. QuePaxa tests cold and rolling
-issuer replacement. Each case writes a distinct marker per shard,
+local read of the write it missed. Both engines roll issuer trust one
+voter at a time, then verify rejection of the retired issuer. QuePaxa
+also tests cold replacement. Each case writes a distinct marker per shard,
 checks its local copy on every voter, stops all six processes and
 remounts the encrypted volume. The stopped inventory covers the session
 store, primary, change journal, apply projection and WAL. The drill
@@ -4095,8 +4096,8 @@ rewraps each directory, rejects the predecessor key and verifies the
 successor with the original store identity.
 
 The `peer_recovery` report requires 42 directories for three Raft
-shards or 24 for one QuePaxa shard, including the six QuePaxa catalog
-directories that share the rotation. After reopening with successor
+shards, 18 for one Raft shard or 24 for one QuePaxa shard, including
+the six QuePaxa catalog directories that share the rotation. After reopening with successor
 directory keyrings, all voters must serve the retained and updated
 rows locally. Every data listener must record a fresh strict TLS
 request. This offline rotation leaves transfer keyrings unchanged.
@@ -4909,8 +4910,9 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus managed-encrypted-checkpoints --binary zig/zig-out/bin/antfly
 ```
 
-Both checkpoint scopes run each workload with the Raft and QuePaxa
-catalogs over the same managed Raft data voters. The encrypted scope
+Both checkpoint scopes run the document and relational workloads with
+the default file cipher and AES-GCM. Each combination runs with the Raft
+and QuePaxa catalogs over the same managed Raft data voters. The encrypted scope
 mounts disposable encrypted APFS or LUKS2 images. Each case
 checks that the cluster root, data voters and primary and snapshot keyrings
 reside on the mounted device. Missing volume evidence or a skipped test
@@ -10932,7 +10934,10 @@ and sampled public redaction. The 257-row run took 143 seconds and the
 4,097-row run took 535 seconds, including setup and teardown. Retained
 copies still have their own key dependencies.
 
-Run the packaged managed Raft rotation drill from the repository root.
+Run the packaged managed replica rotation drill from the repository root.
+It runs once with Raft and once with QuePaxa for the catalog and ordinary
+data routes. Both cases rotate the independently replicated managed Raft
+cohort and require its quorum before reopening the protected replicas.
 The focused runner requires an encrypted volume marker from the test
 and records the binary digest, operating system kernel and filesystem.
 
@@ -13603,13 +13608,23 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 41-case recovery check from the repository root with the E2E
+Run the 53-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
 ```
+
+The [lost-volume test](e2e/antfly/test_backup_restore.py)
+restores document and relational tables on fresh voters of the same
+engine. Each run removes a voter disk, writes through the surviving
+majority and takes a new portable backup. The fixture removes the source
+cluster and its keys before opening the restore target. It verifies that
+the replacement stores have new identities and that post-loss writes
+survive a cold restart. The first QuePaxa backup activates its decoder
+while the entire roster is still online. The fixture deletes that backup
+before the outage.
 
 The [chained replacement test](e2e/antfly/test_backup_restore.py)
 uses three active data voters and two spares. It replaces two original
@@ -13765,18 +13780,37 @@ historical dependencies in place. Fleet retirement still requires
 independent coverage of every voter and retained copy.
 
 QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).
-The current work assignment fences writes at an exact catalog prefix.
-The configuration epoch and committed index identify the result of a
-conditional write. If a later result has replaced that slot, the caller
-must resolve the unknown outcome. Activation must cover the current
-membership and the transaction session decoder, including compact frames.
+The opening quorum read supplies the group, incarnation, node and assignment
+generation for the transaction. Opening the local snapshot rechecks this
+assignment. A conditional write checks the same token against the exact
+catalog prefix used for submission. An empty commit performs its own quorum
+check. Returning work to the original node cannot revive a previous token.
+Activation must cover the current membership and the transaction session
+decoder, including compact frames.
+
+Raft and QuePaxa keep the last 64 session comparisons per metadata group.
+Each result binds the log index to its Raft term or QuePaxa configuration
+epoch. A local writer and a forwarded request can both apply before either
+reads its result. The projection records successes and rejections in the
+same transaction as the session changes. Other catalog operations leave
+the window intact. It takes at most 1,088 bytes of values plus the existing
+17-byte latest result per group. If the exact position has expired, the
+caller must reconcile the unknown outcome using its transaction receipt.
+The window does not change the lifetime of that receipt.
 
 The session adapter applies request deadlines to quorum reads, publication
 and receipt observation. It joins cancelled work before returning the
 submission flag to the caller. A timeout after submission can still mean
 the write committed. The linked voter test holds the quorum lock across
 deadlines and checks that a timed-out proposal never dispatched. It also
-checks lost ownership, conflicting writes and encrypted restart.
+checks stale incarnations, lost ownership, conflicting writes and encrypted
+restart.
+
+A session ownership read can retry a temporary quorum failure after 5 and
+15 milliseconds within the original deadline. A refused conditional write
+can rebuild the same guarded edit only while its identity, version and lease
+remain valid. Losing the reply after submission ends that loop. Both SQL
+frontends report SQLSTATE `40003` and disable automatic replay.
 
 Raft and QuePaxa metadata issuers use the configured `transaction_sessions`
 limits. Defaults are 1,024 sessions, 16 MiB per record, 64 savepoints,
@@ -13801,9 +13835,11 @@ WALs and checkpoints can still contain historical records.
 The encrypted volume tests `test_encrypted_quepaxa_session_expiry` and
 `test_encrypted_raft_session_expiry` set a single available slot, a
 60-second TTL and a one-second cleanup interval. A second pgwire client
-must receive SQLSTATE `53300` on BEGIN before and after crashing all
-metadata voters. The replacement quorum excludes the original issuer and
-must admit a new transaction after expiry without operator intervention.
+must receive the retryable SQL capacity diagnostic on BEGIN before and
+after crashing all metadata voters. Other causes of SQLSTATE `53300`, such
+as a failed quorum read, fail the check. The replacement quorum excludes the
+original issuer and must admit a new transaction after expiry without
+operator intervention.
 
 Run both session cases alone with the same evidence checks as the full
 replica suite.
@@ -13852,8 +13888,8 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 The reconnect case authenticates a new QuePaxa client on every poll.
 The Raft case opens a client after the first probe rolls back and keeps
 that socket through another retention interval. Both cases poll only
-after SQLSTATE `53300`. Startup failures, changed scopes and uncertain
-outcomes fail the run. The JSON report separates `raft_session_continuity`
+after a confirmed capacity refusal. Startup failures, changed scopes and
+uncertain outcomes fail the run. The JSON report separates `raft_session_continuity`
 and `quepaxa_session_continuity` from the ordinary expiry measurements.
 
 QuePaxa SQL lock reads and mutations use the original command and
@@ -16073,10 +16109,13 @@ the roll it kills all six processes together, restarts the cluster from
 the same roots and repeats the row and relational index checks.
 
 The rolling test exercises metadata-first, data-first, data node order
-and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` to send
-each data-step batch through the restarted voter instead of the reported
-leader. A read-index check establishes read availability only. Stop the
-roll on a failed write. Reconcile an uncertain outcome before proceeding.
+and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` in the
+standalone rolling test to send each data-step batch through the restarted
+voter. The digest-pinned verifier upgrade and rolling encrypted transfer
+always exercise that route. The fixture checks both seed rows on every
+released replica before inspecting plaintext roots or restarting a voter.
+A read-index check establishes read availability only. Stop the roll on
+a failed write. Reconcile an uncertain outcome before proceeding.
 
 During an upgrade, a lookup can lack the incoming foreign key stamp.
 The trigger coordinator can skip row preparation only after a complete
@@ -16085,10 +16124,14 @@ and there is no trigger or graph work. Typed preimage checks remain
 mandatory when needed.
 
 For fresh, single-shard ordinary Raft inserts and deletes, a stable
-voter set containing a released protocol-31 peer can use the historical
-unlabelled row envelope. All peers must report either 31 or support
-the current row producer format. Missing routes, failed probes and
-joint membership do not authorize compatibility. This selection occurs
+voter set containing a released protocol-31 or protocol-34 peer can use
+the historical unlabelled row envelope. Every peer must report one of
+those two versions or support the current row producer format. The
+lowest released version bounds pending, active and durable protocol
+barriers. Releases through v0.3.12 assigned numbers 31 through 34 to
+other operations. History and completion controls require at least 35.
+Missing routes, failed probes and joint membership do not authorize
+compatibility. This selection occurs
 before proposal and retains the catalog route fence. A storage root
 that requires producer identity rejects unlabelled writes. The selection
 does not cover transactions, CDC, typed JSON nulls, explicit seeds,

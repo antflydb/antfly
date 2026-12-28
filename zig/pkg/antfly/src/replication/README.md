@@ -19,6 +19,12 @@ The [QuePaxa catalog adapter](../metadata/quepaxa_catalog_http.zig) tracks propo
 
 A rejection describes one attempt. It cannot resolve an earlier ambiguous attempt under the same identity. The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
 
+A managed SQL write has an operation ticket. If a gateway loses its reply,
+use the same ticket to observe the durable result. A transient failure of a
+receipt lookup can be retried as a read. A session compare may be repeated
+only when its precondition failed or the session owner proves it never
+submitted the command. An unknown session outcome stays unknown.
+
 ## Admitting reads
 
 Check deployment policy before asking a group for a read barrier. A standby can serve a stale read when its replay gate allows it. Lease and read-index requests require the primary. A caller may explicitly allow stale fallback on a lease refusal from a group, except for relational scans. Timeouts and read-index failures never authorize fallback.
