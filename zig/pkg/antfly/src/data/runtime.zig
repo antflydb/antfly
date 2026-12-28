@@ -23612,12 +23612,12 @@ pub const DataServer = struct {
                     try Retention.ManagedBinding.requireLive(&key.resolved, state.snapshot_keyring);
                 } else if (state.snapshot_keyring != null) return error.InvalidPrimaryKeyPolicyBinding;
                 try state.requireSnapshotMetadata(request.group_id, identity, request.metadata_digest);
-                try target.pinWithKeyring(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic, state.snapshot_keyring);
+                try state.snapshotDirectory().pin(&target, try state.publishedSnapshotReceipt(identity));
             } else if (raft.host.owned_file_replica_provider) |provider| {
                 if (resolved != null) return error.InvalidPrimaryKeyPolicyBinding;
                 const state = provider.stateForGroup(request.group_id) orelse return error.UnknownGroup;
                 try state.requireSnapshotMetadata(request.group_id, identity, request.metadata_digest);
-                try target.pin(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic);
+                try state.snapshotDirectory().pin(&target, try state.publishedSnapshotReceipt(identity));
             } else return error.NativeSnapshotRequired;
         }
         // Manifest validation, any cross-disk copy, and directory sync never

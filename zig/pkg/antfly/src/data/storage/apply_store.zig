@@ -2280,7 +2280,7 @@ pub const ApplyStore = struct {
             const materialized = try self.materializeFile(alloc);
             defer alloc.free(materialized.path);
             defer alloc.free(materialized.application_manifest);
-            errdefer std.Io.Dir.cwd().deleteFile(self.owner.runtimeIo(), materialized.path) catch {};
+            errdefer snapshot_files.discardFile(self.owner.runtimeIo(), .cwd(), materialized.path);
             return .{ .artifact = try file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(
                 alloc,
                 self.owner.runtimeIo(),
@@ -2336,7 +2336,7 @@ pub const ApplyStore = struct {
             } else try std.fmt.allocPrint(alloc, "{s}/group-{d}-{d}.snap", .{ spool_dir, self.group_id, nonce });
             errdefer alloc.free(path);
             var created = false;
-            errdefer if (created) std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            errdefer if (created) snapshot_files.discardFile(io, .cwd(), path);
 
             var size: u64 = 0;
             var native_offset: u64 = 0;

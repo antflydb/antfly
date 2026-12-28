@@ -339,14 +339,7 @@ pub const WalReplicaState = struct {
             .metadata = .{ .index = plan.cut, .term = term, .conf_state = .{ .voters = @constCast(plan.target_voters) } },
             .data = &.{},
         };
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifactWithReceipt(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            plan.cut,
-            term,
-            image,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, .{ .index = plan.cut, .term = term }, image);
         try self.store.applySnapshot(snapshot);
         self.store.setHardState(.{ .commit_index = plan.cut, .current_term = term });
         self.applied_index = plan.cut;
@@ -561,6 +554,7 @@ pub const WalReplicaState = struct {
             return err;
         };
         errdefer root_lock.close(io_impl.io());
+        try layout.requireBackend(io_impl.io(), .wal);
         try fs_paths.createDirPathPortable(io_impl.io(), layout.log_dir);
         try fs_paths.createDirPathPortable(io_impl.io(), layout.snapshot_dir);
         const wal_dir = try std.fmt.allocPrint(alloc, "{s}/state-wal", .{layout.log_dir});
@@ -629,6 +623,10 @@ pub const WalReplicaState = struct {
         if (self.requested_bootstrap != null and self.verified_bootstrap == null and !self.emptyForManagedBootstrap()) return error.ManagedSnapshotPeerRejected;
     }
 
+    pub fn snapshotDirectory(self: *WalReplicaState) snapshot_payload_store.Directory {
+        return .{ .io = self.io_impl.io(), .path = self.layout.snapshot_dir, .keyring = self.snapshot_keyring };
+    }
+
     pub fn retainPublishedSnapshot(self: *WalReplicaState, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
         return self.retainPublishedSnapshotAlloc(self.alloc, expected, reference);
     }
@@ -653,7 +651,7 @@ pub const WalReplicaState = struct {
     }
 
     pub fn retainPublishedSnapshotAlloc(self: *WalReplicaState, alloc: std.mem.Allocator, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
-        return snapshot_payload_store.retainPublishedWithKeyring(alloc, self.io_impl.io(), self.layout.snapshot_dir, try self.publishedSnapshotReceipt(expected), reference, self.snapshot_keyring);
+        return self.snapshotDirectory().retain(alloc, try self.publishedSnapshotReceipt(expected), reference);
     }
 
     pub fn bindPlacement(self: *WalReplicaState, owner: ?PlacementOwner) void {
@@ -1038,15 +1036,7 @@ pub const WalReplicaState = struct {
             metadata.conf_state.voters_outgoing.len != 0 or metadata.conf_state.learners.len != 0 or
             metadata.conf_state.learners_next.len != 0 or metadata.conf_state.auto_leave or
             artifact.len() == 0 or artifact.applicationManifest().len == 0) return error.InvalidReplicaState;
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifact(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            metadata.index,
-            metadata.term,
-            artifact,
-            self.snapshot_keyring,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, snapshotIdentity(metadata), artifact);
         try self.store.applySnapshot(.{ .metadata = metadata, .data = &.{} });
         self.store.setHardState(.{
             .current_term = @max(current.current_term, metadata.term),
@@ -1231,9 +1221,9 @@ pub const WalReplicaState = struct {
                 const started = nowNs();
                 defer task.snapshot_ns = elapsedSince(started);
                 if (task.artifact) |artifact| {
-                    task.payload_receipt = try snapshot_payload_store.writeArtifact(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, artifact, owner.snapshot_keyring);
+                    task.payload_receipt = try owner.snapshotDirectory().publish(owner.alloc, snapshotIdentity(snapshot.metadata), artifact);
                 } else {
-                    task.payload_receipt = try snapshot_payload_store.writeBytes(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, snapshot.data, owner.snapshot_keyring);
+                    task.payload_receipt = try owner.snapshotDirectory().publishBytes(owner.alloc, snapshotIdentity(snapshot.metadata), snapshot.data);
                     task.matches_bootstrap = owner.matchesRequestedBootstrap(snapshot);
                 }
             }
@@ -1517,15 +1507,7 @@ pub const WalReplicaState = struct {
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
         const started_ns = nowNs();
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifact(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            metadata.index,
-            metadata.term,
-            artifact,
-            self.snapshot_keyring,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publish(self.alloc, snapshotIdentity(metadata), artifact);
         try self.store.compactToSnapshot(.{ .metadata = metadata, .data = &.{} }, compact_index);
         self.last_compacted_index = compact_index;
         self.stats.storage_compactions += 1;
@@ -1706,15 +1688,7 @@ pub const WalReplicaState = struct {
     }
 
     fn publishSnapshotPayload(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeBytes(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            snapshot.metadata.index,
-            snapshot.metadata.term,
-            snapshot.data,
-            self.snapshot_keyring,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().publishBytes(self.alloc, snapshotIdentity(snapshot.metadata), snapshot.data);
     }
 
     fn deleteSupersededSnapshotPayload(
@@ -1748,15 +1722,7 @@ pub const WalReplicaState = struct {
         }
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
         var digest: snapshot_payload_store.ManagedPayloadDigest = .{};
-        self.prepared_snapshot_receipt = try snapshot_payload_store.validateReceiptWithManagedDigest(
-            self.alloc,
-            self.io_impl.io(),
-            self.layout.snapshot_dir,
-            snapshot.metadata.index,
-            snapshot.metadata.term,
-            self.snapshot_keyring,
-            if (self.requested_bootstrap != null) &digest else null,
-        );
+        self.prepared_snapshot_receipt = try self.snapshotDirectory().verify(self.alloc, snapshotIdentity(snapshot.metadata), if (self.requested_bootstrap != null) &digest else null);
         if (self.requested_bootstrap) |pin| {
             const h = self.store.hard_state;
             if (!digest.is_portable or h.commit_index < snapshot.metadata.index or h.current_term < pin.term or snapshot.metadata.term > pin.term)
@@ -1807,14 +1773,7 @@ pub const WalReplicaState = struct {
             return snapshot;
         }
         if (snapshot.data.len == 0 and snapshot.metadata.index != 0) {
-            snapshot.data = try snapshot_payload_store.readPayload(
-                alloc,
-                self.io_impl.io(),
-                self.layout.snapshot_dir,
-                snapshot.metadata.index,
-                snapshot.metadata.term,
-                self.snapshot_keyring,
-            );
+            snapshot.data = try self.snapshotDirectory().read(alloc, snapshotIdentity(snapshot.metadata));
         }
         return snapshot;
     }
@@ -4824,6 +4783,34 @@ test "wal replica replays compressed checkpoints and raw successors across codec
     }
 }
 
+test "managed consensus snapshot admission preserves a file image when the backend changes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/file-owner", .{tmp.sub_path});
+    defer a.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(a, root, 250, 3);
+    defer layout.deinit(a);
+    {
+        var state = try storage_mod.PersistentReplicaState.init(a, layout);
+        defer state.deinit();
+        try state.groupStorage().persistReady(250, .{
+            .hard_state = .{ .current_term = 3, .commit_index = 5 },
+            .snapshot = .{ .metadata = .{ .index = 5, .term = 3 }, .data = @constCast("file-owner-image") },
+        });
+    }
+    try std.testing.expectError(error.ReplicaStateBackendMismatch, WalReplicaState.init(a, layout, .{}));
+    const log = try std.Io.Dir.cwd().openDir(io, layout.log_dir, .{});
+    defer log.close(io);
+    try std.testing.expectError(error.FileNotFound, log.statFile(io, "state-wal", .{ .follow_symlinks = false }));
+    var recovered = try storage_mod.PersistentReplicaState.init(a, layout);
+    defer recovered.deinit();
+    var snap = try recovered.storage().snapshot(a);
+    defer snap.deinit(a);
+    try std.testing.expectEqualStrings("file-owner-image", snap.data);
+}
+
 test "managed consensus snapshot survives async publication supersession restart and retained recovery" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4856,6 +4843,7 @@ test "managed consensus snapshot survives async publication supersession restart
         try awaitPersistence(pending);
         try state.setAppliedIndex(7);
     }
+    try std.testing.expectError(error.ReplicaStateBackendMismatch, storage_mod.PersistentReplicaState.init(a, layout));
     {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();

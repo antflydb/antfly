@@ -15,6 +15,7 @@
 
 //! Consensus snapshots and the embedded online-copy paths use the same
 //! private staging, recovery and immutable-file retention rules.
+const std = @import("std");
 const files = @import("antfly_runtime_fs").snapshot_files;
 pub const Published = files.Published;
 pub const sameVersion = files.sameVersion;
@@ -23,3 +24,23 @@ pub const create = files.createFile;
 pub const stagingSize = files.stagingSize;
 pub const canLink = files.canLink;
 pub const retain = files.retain;
+
+/// Only for a name already owned by the caller. Preserve cancellation for
+/// the outer operation, but finish rollback even when it was canceled.
+pub fn discardFile(io: std.Io, dir: std.Io.Dir, path: []const u8) void {
+    const previous = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous);
+    dir.deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("snapshot file cleanup failed err={s}", .{@errorName(err)}),
+    };
+}
+
+/// Remove an exclusively created scratch directory. Durable generation
+/// retirement and orphan sweeps must still check ownership and return errors.
+pub fn discardScratch(io: std.Io, path: []const u8) void {
+    const previous = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous);
+    std.Io.Dir.cwd().deleteTree(io, path) catch |err|
+        std.log.warn("snapshot scratch cleanup failed err={s}", .{@errorName(err)});
+}

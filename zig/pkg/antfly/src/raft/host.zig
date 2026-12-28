@@ -46,10 +46,7 @@ test "raft http listener config uses bounded per-connection serving" {
     try std.testing.expectEqual(default_http_listener_max_connection_threads, cfg.max_connection_threads);
 }
 
-pub const ReplicaStateBackend = enum {
-    file_image,
-    wal,
-};
+pub const ReplicaStateBackend = @import("storage/mod.zig").ReplicaStateBackend;
 
 pub const HostConfig = struct {
     local_node_id: u64,

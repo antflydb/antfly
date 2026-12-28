@@ -150,7 +150,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         input.index, input.term, std.mem.readInt(u64, &random, .little),
     });
     var pending = false;
-    defer if (pending) snapshots.deleteFile(io, tmp) catch {};
+    defer if (pending) snapshot_files.discardFile(io, snapshots, tmp);
     var candidate: File.Stat = undefined;
     var original: File.Stat = undefined;
     const result = blk: {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const checkpoint = @import("replication_checkpoint");
 
 /// Owns deletion of the immutable spool file after successful construction.
@@ -94,10 +95,7 @@ pub const FileSnapshotArtifact = struct {
 
     pub fn deinit(ptr: *anyopaque) void {
         const self: *FileSnapshotArtifact = @ptrCast(@alignCast(ptr));
-        std.Io.Dir.cwd().deleteFile(self.io, self.path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => std.log.warn("snapshot spool cleanup failed path={s} error={s}", .{ self.path, @errorName(err) }),
-        };
+        snapshot_files.discardFile(self.io, .cwd(), self.path);
         self.alloc.free(self.path);
         self.alloc.free(self.application_manifest);
         const alloc = self.alloc;

@@ -29,6 +29,7 @@ const manifest_header_len: usize = 112;
 pub const max_application_manifest_bytes = @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes;
 const digest_domain = "antfly-raft-snapshot-payload-v1\x00";
 const copy_buffer_len = 64 * 1024;
+const payload_path_format = "{s}/state-{d}-{d}.snap";
 pub const max_payload_bytes: u64 = 1 << 30;
 
 fn temporaryId(io: std.Io) !u64 {
@@ -64,6 +65,39 @@ pub const PayloadReceipt = struct {
         hash.update(manifest);
         hash.update(data);
         return std.mem.eql(u8, &hash.finalResult(), &self.digest);
+    }
+};
+
+/// Borrow the replica's directory and resolved wrapping policy as one unit.
+/// The owner constructs this view after opening its journal. Callers cannot
+/// vary protection between publishing, replaying and retaining the same cut.
+pub const Directory = struct {
+    io: std.Io,
+    path: []const u8,
+    keyring: ?Keyring,
+
+    pub fn publish(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, source: anytype) !PayloadReceipt {
+        return writeArtifact(alloc, self.io, self.path, id.index, id.term, source, self.keyring);
+    }
+
+    pub fn publishBytes(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, bytes: []const u8) !PayloadReceipt {
+        return self.publish(alloc, id, SliceSource{ .bytes = bytes });
+    }
+
+    pub fn read(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity) ![]u8 {
+        return readPayload(alloc, self.io, self.path, id.index, id.term, self.keyring);
+    }
+
+    pub fn verify(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, digest: ?*ManagedPayloadDigest) !PayloadReceipt {
+        return validateReceiptWithManagedDigest(alloc, self.io, self.path, id.index, id.term, self.keyring, digest);
+    }
+
+    pub fn retain(self: Directory, alloc: std.mem.Allocator, receipt: PayloadReceipt, reference: [32]u8) !RetainedSnapshot {
+        return retainPublishedWithKeyring(alloc, self.io, self.path, receipt, reference, self.keyring);
+    }
+
+    pub fn pin(self: Directory, target: *RetentionTarget, receipt: PayloadReceipt) !void {
+        try target.pinWithKeyring(self.path, receipt, .automatic, self.keyring);
     }
 };
 
@@ -114,7 +148,7 @@ pub const RetentionTarget = struct {
     pub fn pinWithKeyring(self: *@This(), source: []const u8, receipt: PayloadReceipt, mode: Mode, config: ?Keyring) !void {
         if (self.file != null or receipt.identity.index == 0 or receipt.identity.term == 0) return error.InvalidSnapshotRetention;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buffer, "{s}/state-{d}-{d}.snap", .{ source, receipt.identity.index, receipt.identity.term });
+        const path = try std.fmt.bufPrint(&buffer, payload_path_format, .{ source, receipt.identity.index, receipt.identity.term });
         const published = try Published.openFile(self.io, .cwd(), path, null, error.InvalidSnapshotRetention);
         var file = published.file;
         errdefer file.close(self.io);
@@ -176,7 +210,8 @@ pub const RetentionTarget = struct {
         defer self.alloc.free(temporary);
         var copied = try snapshot_files.create(self.io, std.Io.Dir.cwd(), temporary, .exclusive);
         var copied_open = true;
-        defer std.Io.Dir.cwd().deleteFile(self.io, temporary) catch {};
+        var temporary_owned = true;
+        defer if (temporary_owned) snapshot_files.discardFile(self.io, .cwd(), temporary);
         defer if (copied_open) copied.close(self.io);
         const length = switch (envelope) {
             .clear => |e| e.payloadOffset() + e.payload_len,
@@ -216,10 +251,12 @@ pub const RetentionTarget = struct {
         // rename an open writer. All failure exits close before cleanup too.
         copied.close(self.io);
         copied_open = false;
-        std.Io.Dir.renamePreserve(.cwd(), temporary, .cwd(), self.path, self.io) catch |err| switch (err) {
+        if (std.Io.Dir.renamePreserve(.cwd(), temporary, .cwd(), self.path, self.io)) |_| {
+            temporary_owned = false;
+        } else |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
-        };
+        }
         const installed = (try Published.openFile(self.io, .cwd(), self.path, null, error.InvalidSnapshotRetention)).file;
         errdefer installed.close(self.io);
         try checkPinnedShape(installed, self.io, expected, self.keyring != null);
@@ -522,7 +559,7 @@ pub fn stageArtifact(
     });
     defer alloc.free(tmp_path);
     var tmp_owned = false;
-    errdefer if (tmp_owned) std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    errdefer if (tmp_owned) snapshot_files.discardFile(io, .cwd(), tmp_path);
 
     const payload_len = source.len();
     if (payload_len > max_payload_bytes) return error.SnapshotPayloadTooLarge;
@@ -910,19 +947,18 @@ fn verifyDigest(envelope: Envelope, manifest: []const u8, payload: []const u8) !
 }
 
 pub fn delete(
-    alloc: std.mem.Allocator,
+    _: std.mem.Allocator,
     io: std.Io,
     snapshot_dir: []const u8,
     index: u64,
     term: u64,
 ) void {
     if (index == 0) return;
-    const path = pathAlloc(alloc, snapshot_dir, index, term) catch return;
-    defer alloc.free(path);
-    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => std.log.warn("raft snapshot payload cleanup failed path={s} error={s}", .{ path, @errorName(err) }),
-    };
+    // Admission can fail for lack of memory after staging succeeded.
+    // Rollback must not need another allocation to name the owned file.
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buffer, payload_path_format, .{ snapshot_dir, index, term }) catch return;
+    snapshot_files.discardFile(io, .cwd(), path);
 }
 
 /// First enrollment must start with an empty external payload directory.
@@ -1023,7 +1059,7 @@ fn payloadKind(name: []const u8) ?PayloadKind {
 }
 
 pub fn pathAlloc(alloc: std.mem.Allocator, snapshot_dir: []const u8, index: u64, term: u64) ![]u8 {
-    return try std.fmt.allocPrint(alloc, "{s}/state-{d}-{d}.snap", .{ snapshot_dir, index, term });
+    return try std.fmt.allocPrint(alloc, payload_path_format, .{ snapshot_dir, index, term });
 }
 
 test "raft snapshot retention binds the qualified receipt and preserves application provenance" {
@@ -1553,11 +1589,38 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     const retry = try stageArtifact(a, io, managed, 21, 4, source, keys);
     try std.testing.expect(!retry.installed);
     try std.testing.expectEqualDeep(receipt, retry.receipt);
-    retry.discard(a, io, managed);
-    try std.testing.expectEqualDeep(receipt, try validateReceipt(a, io, managed, 21, 4, keys));
     const pending = try stageArtifact(a, io, managed, 22, 4, source, keys);
     try std.testing.expect(pending.installed);
-    pending.discard(a, io, managed);
+    // Model a canceled storage lane even on platforms whose unlink runs
+    // synchronously. Rollback must preserve cancellation for its caller.
+    const Canceled = struct {
+        threadlocal var protection: std.Io.CancelProtection = .unblocked;
+        fn swap(_: ?*anyopaque, next: std.Io.CancelProtection) std.Io.CancelProtection {
+            const prior = protection;
+            protection = next;
+            return prior;
+        }
+        fn unlink(userdata: ?*anyopaque, dir: std.Io.Dir, name: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (protection == .unblocked) return error.Canceled;
+            return std.testing.io.vtable.dirDeleteFile(userdata, dir, name);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.swapCancelProtection = Canceled.swap;
+    vtable.dirDeleteFile = Canceled.unlink;
+    const canceled: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    retry.discard(failing.allocator(), canceled, managed);
+    pending.discard(failing.allocator(), canceled, managed);
+    try std.testing.expectEqual(std.Io.CancelProtection.unblocked, Canceled.protection);
+    const scratch = try std.fs.path.join(a, &.{ root, "transfer" });
+    defer a.free(scratch);
+    try tmp.dir.createDir(io, "transfer", .fromMode(0o700));
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer/primary.afe", .data = raw });
+    snapshot_files.discardScratch(canceled, scratch);
+    try std.testing.expectEqual(std.Io.CancelProtection.unblocked, Canceled.protection);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "transfer", .{}));
+    try std.testing.expectEqualDeep(receipt, try validateReceipt(a, io, managed, 21, 4, keys));
     const canceled_path = try pathAlloc(a, managed, 22, 4);
     defer a.free(canceled_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, canceled_path, .{}));

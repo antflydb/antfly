@@ -18,6 +18,7 @@
 //! Only an identical logical projection can carry the predecessor's receipts
 //! forward. The new transfer cannot itself authorize a membership change.
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
 const wire = @import("managed_apply_snapshot.zig");
 const successor = @import("../../metadata/managed_checkpoint_successor.zig");
@@ -63,8 +64,8 @@ pub const Converted = struct {
     }
 
     pub fn deinit(self: *Converted, a: A, io: std.Io) void {
-        std.Io.Dir.cwd().deleteFile(io, self.projection_path) catch {};
-        std.Io.Dir.cwd().deleteFile(io, self.primary_path) catch {};
+        snapshot_files.discardFile(io, .cwd(), self.projection_path);
+        snapshot_files.discardFile(io, .cwd(), self.primary_path);
         a.free(self.projection_path);
         a.free(self.primary_path);
         a.free(self.sealed_manifest);
@@ -118,7 +119,7 @@ pub const Capture = struct {
         const projected = try self.checkpoint.projection.materializeFile(a);
         defer a.free(projected.application_manifest);
         errdefer {
-            std.Io.Dir.cwd().deleteFile(io, projected.path) catch {};
+            snapshot_files.discardFile(io, .cwd(), projected.path);
             a.free(projected.path);
         }
         if (projected.application_manifest.len != 0) return error.InvalidManagedApplyIdentity;
@@ -218,7 +219,7 @@ fn convertPrimary(a: A, io: std.Io, authority: wire.Authority, binding: Binding,
     if (!std.mem.eql(u8, opener.manifest.bytes, &binding.primaryManifest())) return error.InvalidManagedApplyIdentity;
 
     const output = try std.Io.Dir.cwd().createFile(io, destination, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    errdefer std.Io.Dir.cwd().deleteFile(io, destination) catch {};
+    errdefer snapshot_files.discardFile(io, .cwd(), destination);
     defer output.close(io);
     var output_buffer: [32 * 1024]u8 = undefined;
     var writer = output.writer(io, &output_buffer);
@@ -254,7 +255,7 @@ fn convertPinned(a: A, io: std.Io, authority: wire.Authority, binding: Binding, 
     const path = try a.dupe(u8, destination);
     errdefer a.free(path);
     const primary = try convertPrimary(a, io, authority, binding, previous.primary, input.primary_path, path, context);
-    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    errdefer snapshot_files.discardFile(io, .cwd(), path);
     const sealed = try authority.sealCohortManifest(a, io, .{
         .cut = binding.next,
         .primary_receipt = previous.primary_receipt,

@@ -17,6 +17,7 @@
 //! supplies an authenticated full catalog cut and pins its metadata authority.
 //! No peer transport, native table writer, or retained snapshot is admitted.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
 const storage = @import("../raft/storage/mod.zig");
@@ -3288,7 +3289,7 @@ pub const Replica = struct {
             sealed_manifest: []u8,
 
             pub fn deinit(self: *Materialized, a: std.mem.Allocator, io: std.Io) void {
-                std.Io.Dir.cwd().deleteFile(io, self.projection.path) catch {};
+                snapshot_files.discardFile(io, .cwd(), self.projection.path);
                 a.free(self.projection.path);
                 a.free(self.projection.application_manifest);
                 a.free(self.sealed_manifest);
@@ -3301,13 +3302,13 @@ pub const Replica = struct {
         pub fn materialize(self: *CohortCheckpoint, a: std.mem.Allocator, io: std.Io, operator_secret: []const u8, primary_path: []const u8, keys: policy.SnapshotKeyring) !Materialized {
             const file = try self.projection.materializeFile(a);
             errdefer {
-                std.Io.Dir.cwd().deleteFile(io, file.path) catch {};
+                snapshot_files.discardFile(io, .cwd(), file.path);
                 a.free(file.path);
                 a.free(file.application_manifest);
             }
             const position = if (self.primary_receipt) |receipt| receipt.position else null;
             try self.primary.exportCheckpoint(operator_secret, primary_path, position, self.cut, keys);
-            errdefer std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+            errdefer snapshot_files.discardFile(io, .cwd(), primary_path);
             const projection = try checkpoint_wire.CohortFile.measure(io, file.path);
             if (projection.bytes != file.size) return error.SourceFileChanged;
             var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keys.keyring_path };

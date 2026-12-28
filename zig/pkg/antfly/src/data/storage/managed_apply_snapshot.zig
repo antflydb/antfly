@@ -17,6 +17,7 @@
 //! configuration selects the wrapping authority. Unlike the underlying
 //! directory keys, this scope can be shared by replicas of the same group.
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Backend = @import("../../storage/replica_protection.zig").Backend;
 const local = @import("antfly_local_sources");
 const record = local.common_secret_record;
@@ -90,7 +91,7 @@ pub const CohortFile = struct {
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         errdefer {
             file.close(io);
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            snapshot_files.discardFile(io, .cwd(), path);
         }
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
         var scratch: [64 * 1024]u8 = undefined;
@@ -191,12 +192,12 @@ pub const CohortManifest = struct {
         const projection = try self.projection.stage(io, input, projection_path);
         errdefer {
             projection.close(io);
-            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), projection_path);
         }
         const primary = try self.primary.stage(io, input, primary_path);
         errdefer {
             primary.close(io);
-            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), primary_path);
         }
         const trailing: ?u8 = input.peekByte() catch |err| switch (err) {
             error.EndOfStream => null,
@@ -591,8 +592,8 @@ pub const Authority = struct {
         };
         errdefer {
             staged.deinit(io);
-            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
-            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), primary_path);
+            snapshot_files.discardFile(io, .cwd(), projection_path);
         }
         try body.finish();
         return staged;
