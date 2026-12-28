@@ -32,26 +32,7 @@ import pytest
 import requests
 from conftest import finish_create_table
 from helpers import wait_until
-
-
-def store_root_proof(command):
-    # This runs before the workload. Preserve the reason a fresh owner was
-    # unavailable without logging a proof, path, key or command arguments.
-    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
-    if result.returncode:
-        code = "unclassified"
-        try:
-            detail = json.loads(result.stderr)["error"]["code"]
-            if isinstance(detail, str) and re.fullmatch(
-                r"[A-Z][A-Za-z0-9_]{0,79}", detail
-            ):
-                code = detail
-        except (KeyError, TypeError, ValueError):
-            pass
-        raise AssertionError(
-            f"store-root proof failed before enrollment: exit={result.returncode} code={code}"
-        )
-    return json.loads(result.stdout)
+from store_root_fixture import registered_local_incarnation, store_root_proof
 
 
 @pytest.mark.parametrize(
@@ -74,47 +55,6 @@ def test_store_root_failure_preserves_only_the_status(monkeypatch, stderr, code)
         store_root_proof(["private"])
     assert "private" not in str(failure.value)
     assert calls == [["private"]]
-
-
-def registered_local_incarnation(server, *, timeout_s=15.0):
-    # The HTTP listener precedes the first control-loop registration. Only a
-    # live record with a physical root and verifier can supply a proof. The
-    # proof itself must still succeed once, without retries or key creation.
-    from conftest import raise_if_server_process_exited
-
-    deadline = time.monotonic() + timeout_s
-    incarnation = None
-    while (remaining := deadline - time.monotonic()) > 0:
-        raise_if_server_process_exited(server)
-        response = requests.get(
-            f"{server.metadata_admin_url}/metadata/v1/admin/snapshot",
-            timeout=min(5, remaining),
-        )
-        response.raise_for_status()
-        snapshot = response.json()
-        current = snapshot["status"]["metadata_incarnation"]
-        if incarnation is not None and current != incarnation:
-            raise AssertionError("local metadata incarnation changed before enrollment")
-        incarnation = current
-        stores = [
-            store for store in snapshot.get("stores") or [] if store["store_id"] == 2
-        ]
-        if stores:
-            if len(stores) != 1 or stores[0]["node_id"] != 2:
-                raise AssertionError("unexpected owner of local store 2")
-            store = stores[0]
-            if (
-                store["live"]
-                and store["reporter_incarnation"]
-                and store["replica_root_incarnation"]
-                and any(store["replica_root_public_key"])
-            ):
-                raise_if_server_process_exited(server)
-                return current
-        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    raise AssertionError(
-        "local store 2 did not advertise a signing identity before enrollment"
-    )
 
 
 def test_enrollment_waits_for_owner_registration(monkeypatch):
@@ -171,33 +111,10 @@ def test_enrollment_waits_for_owner_registration(monkeypatch):
 
 
 def enroll_local_owner(api):
-    # The Raft fixture registers a store, but registration alone is not
-    # administrative approval of its signing identity. Use the same ceremony
-    # as the multi-node backup suite, only on this disposable local cluster.
-    from conftest import ANTFLY_PUBLIC_API_ROOT, StatefulAntflyServer
-    from test_backup_restore import _enroll_store_root_once
+    from conftest import StatefulAntflyServer
 
-    server = api._server
-    assert isinstance(server, StatefulAntflyServer)
-    assert server.host == "127.0.0.1" and server.metadata_admin_url
-    base = server.metadata_admin_url
-    identity = registered_local_incarnation(server)
-    command = [
-        server.binary,
-        "internal",
-        "store-root",
-        "proof",
-        "--replica-root-dir",
-        str(server.replica_root),
-        "--metadata-incarnation",
-        identity,
-        "--node-id",
-        "2",
-        "--store-id",
-        "2",
-    ]
-    proof = store_root_proof(command)
-    _enroll_store_root_once(requests, base + ANTFLY_PUBLIC_API_ROOT, proof)
+    assert isinstance(api._server, StatefulAntflyServer)
+    api._server.enroll_local_root()
 
 
 def pending_primary_rows(api, name, docs, deadline):
@@ -3423,14 +3340,24 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     config, recipe = hourly_config(shards, mode)
     # Fresh-by-default builds need enrollment even without a fixed table name.
     # Check distributed revision proofs for every multi-shard case.
-    enroll = bool(requested) or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
-    qualified = enroll and shards > 1
+    from conftest import explicit_statement_enrollment
+
+    enroll = explicit_statement_enrollment()
     if enroll:
         assert not os.getenv("ANTFLY_STATEFUL_URL")
         assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
+    # Ordinary local Raft fixtures may have activated the timeline without
+    # an explicit request. Never accept a legacy response in an explicit run.
+    qualified = shards > 1 and (
+        enroll
+        or (
+            api.uses_stateful_raft
+            and api.get_table(name).get("statement_ready") is True
+        )
+    )
     # Index replacement and coordinator restart preserve these ranges.
     # Establish the expected participants before any data is written.
     initial_groups = None

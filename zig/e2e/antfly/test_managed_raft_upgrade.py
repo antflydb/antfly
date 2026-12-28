@@ -564,7 +564,7 @@ def test_managed_upload_and_bootstrap_refuse_pre_managed_data_peer(managed_raft_
     caps_route = "/internal/v1/capabilities"
     offer_route = "/raft/v2/snapshot-managed-capability"
     with ExitStack() as cleanup:
-        peer = StatefulAntflyServer(historical, "127.0.0.1", 0)
+        peer = StatefulAntflyServer(historical, "127.0.0.1", 0, enroll_store_root=False)
         cleanup.callback(peer.stop)
         data_raft = f"http://127.0.0.1:{peer.data_raft_port}"
         capabilities = requests.get(data_raft + caps_route, timeout=5)
@@ -625,7 +625,7 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
     old = resolve_binary_path(os.environ["ANTFLY_PRE_MANAGED_RAFT_BIN"])
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with ExitStack() as cleanup:
-        peer = StatefulAntflyServer(old, "127.0.0.1", 0)
+        peer = StatefulAntflyServer(old, "127.0.0.1", 0, enroll_store_root=False)
         cleanup.callback(peer.stop)
         table = peer.api_url + "/tables/raft_upgrade"
         raft = f"http://127.0.0.1:{peer.data_raft_port}"
@@ -769,7 +769,7 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
 def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, managed):
     old = resolve_binary_path(os.environ["ANTFLY_PRE_MANAGED_RAFT_BIN"])
     with ExitStack() as cleanup:
-        peer = StatefulAntflyServer(old, "127.0.0.1", 0)
+        peer = StatefulAntflyServer(old, "127.0.0.1", 0, enroll_store_root=False)
         cleanup.callback(peer.stop)
         peer.data_proc.terminate()
         peer.data_proc.wait(timeout=20)

@@ -428,6 +428,13 @@ def wait_for_listener(url: str, timeout: float = 5.0) -> bool:
     return False
 
 
+def explicit_statement_enrollment() -> bool:
+    return (
+        bool(os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"))
+        or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
+    )
+
+
 def _start_stateful_server_with_retry(
     binary: str, port: int, *, raft_data_config: dict | None = None
 ) -> PublicAntflyServer | StandaloneAntflyServer | StatefulAntflyServer:
@@ -446,10 +453,9 @@ def _start_stateful_server_with_retry(
                     "127.0.0.1",
                     port,
                     data_config=raft_data_config,
-                    metadata_auth_enabled=(
-                        bool(os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"))
-                        or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
-                    ),
+                    # Explicit statement tests own their enrollment timing.
+                    metadata_auth_enabled=True,
+                    enroll_store_root=not explicit_statement_enrollment(),
                 )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
@@ -1280,8 +1286,9 @@ def _metadata_command(
         "--health",
         "true" if health_port is not None else "false",
         *(["--health-port", str(health_port)] if health_port is not None else []),
+        # Keep role-local auth and service state out of the data process's directory.
         "--data-dir",
-        str(root),
+        str(root / "metadata-runtime"),
         "--raft-tick-ms",
         "5",
         "--control-tick-ms",
@@ -1374,6 +1381,7 @@ class StatefulAntflyServer:
         *,
         auth_enabled: bool = False,
         metadata_auth_enabled: bool = False,
+        enroll_store_root: bool = True,
         data_config: dict | None = None,
         metadata_config: dict | None = None,
         metadata_binary: str | None = None,
@@ -1383,7 +1391,13 @@ class StatefulAntflyServer:
         self.metadata_binary = metadata_binary
         self.host = host
         self.auth_enabled = auth_enabled
-        self.metadata_auth_enabled = metadata_auth_enabled
+        # Enrollment requires an authenticated API. Use the existing data
+        # admin when available, otherwise enable the private metadata admin.
+        self.metadata_auth_enabled = metadata_auth_enabled or (
+            enroll_store_root and not auth_enabled
+        )
+        self._root_enrolled = False
+        self._bootstrap_admin_instance = secrets.token_hex(16)
         # Both roles must recognize prepared SQL and Cypher writes across
         # restarts. Keep this test authority private to this cluster.
         self._sql_preparation_secret = secrets.token_hex(32)
@@ -1454,6 +1468,8 @@ class StatefulAntflyServer:
 
         try:
             self._start_processes(truncate_logs=False)
+            if enroll_store_root:
+                self.enroll_local_root()
         except BaseException:
             # Startup failures inside wait_for_server already call stop(). A
             # direct Popen failure does not, so release every reservation and
@@ -1462,8 +1478,20 @@ class StatefulAntflyServer:
                 self.stop()
             raise
 
+    def enroll_local_root(self) -> None:
+        # Only the fixture creating this disposable replica root can approve
+        # it. A restart must recover the approval without a second POST.
+        from store_root_fixture import enroll_local_root
+
+        if not self._root_enrolled:
+            enroll_local_root(self)
+            self._root_enrolled = True
+
     def _start_processes(self, *, truncate_logs: bool) -> None:
         env = os.environ.copy()
+        if self.auth_enabled and self.metadata_auth_enabled:
+            # Independent role stores use the same local principal on reopen.
+            env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = self._bootstrap_admin_instance
         # Preserve explicit configuration, including incomplete pairs so
         # the runtime can reject them. Standalone provisions its own key.
         if not any(

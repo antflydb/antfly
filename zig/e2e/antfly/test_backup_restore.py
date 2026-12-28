@@ -67,6 +67,7 @@ from conftest import (
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
+from store_root_fixture import enroll_store_root_once as _enroll_store_root_once
 from encrypted_volumes import record_volume_evidence
 from helpers import assert_created_index, retry_index_creation, wait_until
 from native_debug import debuggable_command, native_stack_dumps
@@ -960,130 +961,6 @@ def _enroll_scaling_roots(cluster):
     for node in cluster.data_nodes:
         proof = _store_root_proof(cluster.binary, cluster.root, node["id"], incarnation)
         _enroll_store_root_once(requests, None, proof, resolve_api_url=current_url)
-
-
-def _enroll_store_root_once(
-    client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
-):
-    """Retry proven non-application and confirm the exact identity through status."""
-    identity = proof["identity"]
-    started = time.monotonic()
-    deadline = started + timeout_s
-    history = []
-
-    def record(phase, target, result):
-        # A final status timeout must not obscure the admission response.
-        # Do not include the enrollment proof, credentials or response body.
-        if isinstance(result, requests.Response):
-            outcome = result.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            label = f"{result.status_code}/{outcome}" if outcome else result.status_code
-        else:
-            label = type(result).__name__
-        elapsed = time.monotonic() - started
-        history.append(f"{elapsed:.2f}s {phase}@{urlsplit(target).port}={label}")
-
-    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-
-    def current_url(remaining):
-        if resolve_api_url is None:
-            return api_url
-        try:
-            return resolve_api_url(remaining)
-        except (requests.Timeout, requests.ConnectionError):
-            return None
-
-    # A missing or ambiguous reply switches to observation. Only the
-    # authority's explicit non-application outcome permits another POST.
-    not_applied = None
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if not_applied is not None:
-                raise AssertionError(
-                    f"store-root enrollment was not applied: {not_applied.text}"
-                )
-            raise AssertionError("store-root enrollment route unavailable")
-        target = current_url(remaining)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            continue
-        if target is None:
-            time.sleep(min(0.1, remaining))
-            continue
-        try:
-            response = client.post(
-                f"{target}/store-roots/enroll",
-                json=proof,
-                auth=auth,
-                timeout=min(5.0, remaining),
-            )
-        except (requests.Timeout, requests.ConnectionError) as error:
-            record("enroll", target, error)
-            response = None
-            break
-        record("enroll", target, response)
-        if (
-            response.status_code != 503
-            or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            != "not-applied-v1"
-        ):
-            break
-        not_applied = response
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-    if response is not None:
-        if response.ok:
-            assert response.json() == identity, response.text
-            assert time.monotonic() <= deadline, (
-                "store-root enrollment response exceeded deadline"
-            )
-        else:
-            try:
-                failure = response.json()
-            except ValueError:
-                failure = response.text.strip()
-            uncertain = (
-                failure == "MetadataMutationOutcomeUnknown"
-                if isinstance(failure, str)
-                else isinstance(failure, dict)
-                and any(
-                    failure.get(key) == "MetadataMutationOutcomeUnknown"
-                    for key in ("code", "error")
-                )
-            )
-            if response.status_code != 503 or not uncertain:
-                _check_response(response)
-    while (remaining := deadline - time.monotonic()) > 0:
-        target = current_url(remaining)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if target is None:
-            time.sleep(min(0.1, remaining))
-            continue
-        try:
-            status = client.post(
-                f"{target}/store-roots/enrollment-status",
-                json=identity,
-                auth=auth,
-                timeout=min(5.0, remaining),
-            )
-        except (requests.Timeout, requests.ConnectionError) as error:
-            record("status", target, error)
-        else:
-            record("status", target, status)
-            if status.ok:
-                assert status.json() == identity, status.text
-                assert time.monotonic() <= deadline, (
-                    "store-root enrollment observation exceeded deadline"
-                )
-                return
-            # A conflicting identity or authorization error is permanent.
-            assert status.status_code in (404, 503, 504), history
-        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
-    raise AssertionError(
-        f"store-root enrollment was not confirmed for node={identity.get('node_id')}: "
-        + ", ".join(history)
-    )
 
 
 def _backup_entry_public_name(entry: dict) -> str:

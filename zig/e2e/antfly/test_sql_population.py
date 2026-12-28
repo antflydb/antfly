@@ -44,16 +44,20 @@ def test_distributed_population_and_lock_ownership_survive_restart():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).is_file():
         pytest.skip(f"Antfly binary not found: {binary}")
-    server = StatefulAntflyServer(binary, "127.0.0.1", 0)
+    server = StatefulAntflyServer(
+        binary, "127.0.0.1", 0, auth_enabled=True, metadata_auth_enabled=True
+    )
     failed = True
     try:
-        _population_and_lock_ownership(
-            server,
-            requests,
-            server.api_url,
-            lambda: server.metadata_admin_url + "/db/v1",
-            server.restart,
-        )
+        with requests.Session() as session:
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            _population_and_lock_ownership(
+                server,
+                session,
+                server.api_url,
+                lambda: server.metadata_admin_url + "/db/v1",
+                server.restart,
+            )
         failed = False
     finally:
         server.stop(test_failed=failed)
