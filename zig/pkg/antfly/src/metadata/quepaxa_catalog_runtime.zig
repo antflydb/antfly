@@ -443,32 +443,30 @@ pub fn Server(comptime voters: usize) type {
                                 last_admission_error = err;
                             }
                         }
-                        if (comptime @import("api.zig").statement_decoder_ready) {
-                            const Owner = StatementOwner(@TypeOf(catalog.*));
-                            const Service = @import("service.zig").MetadataHttpService;
-                            var owner = Owner.forWork(catalog, work, self.service_auth.primary);
-                            const cancellation: @import("antfly_local_sources").api_operation.CancellationToken = .fromAtomic(&self.stopping);
-                            // Decided publications must progress independently
-                            // of other ranges still waiting for their copy.
-                            if (Service.resumeStatementSplit(&owner, &decided, null, cancellation)) {
-                                last_decision_error = null;
-                            } else |err| {
-                                if (err == error.Canceled or err == error.Cancelled) return;
-                                if (err != error.NotLeader and err != error.PrefixChanged and (last_decision_error == null or last_decision_error.? != err))
-                                    std.log.warn("QuePaxa statement split publication deferred err={s}", .{@errorName(err)});
-                                last_decision_error = err;
-                            }
-                            // Use the same cursor position as the source controller.
-                            // A grant is valid only for this work generation.
-                            var before = cursor.after;
-                            if (Service.resumeStatementParents(&owner, &before, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
-                                last_parent_error = null;
-                            } else |err| {
-                                if (err == error.Canceled or err == error.Cancelled) return;
-                                if (err != error.NotLeader and err != error.PrefixChanged and err != error.SplitBootstrapIncomplete and (last_parent_error == null or last_parent_error.? != err))
-                                    std.log.warn("QuePaxa statement split parent work deferred err={s}", .{@errorName(err)});
-                                last_parent_error = err;
-                            }
+                        const Owner = StatementOwner(@TypeOf(catalog.*));
+                        const Service = @import("service.zig").MetadataHttpService;
+                        var owner = Owner.forWork(catalog, work, self.service_auth.primary);
+                        const cancellation: @import("antfly_local_sources").api_operation.CancellationToken = .fromAtomic(&self.stopping);
+                        // Decided publications must progress independently
+                        // of other ranges still waiting for their copy.
+                        if (Service.resumeStatementSplit(&owner, &decided, null, cancellation)) {
+                            last_decision_error = null;
+                        } else |err| {
+                            if (err == error.Canceled or err == error.Cancelled) return;
+                            if (err != error.NotLeader and err != error.PrefixChanged and (last_decision_error == null or last_decision_error.? != err))
+                                std.log.warn("QuePaxa statement split publication deferred err={s}", .{@errorName(err)});
+                            last_decision_error = err;
+                        }
+                        // Use the same cursor position as the source controller.
+                        // A grant is valid only for this work generation.
+                        var before = cursor.after;
+                        if (Service.resumeStatementParents(&owner, &before, null, .{ .ptr = &owner, .deliver = Owner.deliver }, cancellation)) {
+                            last_parent_error = null;
+                        } else |err| {
+                            if (err == error.Canceled or err == error.Cancelled) return;
+                            if (err != error.NotLeader and err != error.PrefixChanged and err != error.SplitBootstrapIncomplete and (last_parent_error == null or last_parent_error.? != err))
+                                std.log.warn("QuePaxa statement split parent work deferred err={s}", .{@errorName(err)});
+                            last_parent_error = err;
                         }
                         if (cursor.step(catalog, work, &client)) {
                             last_error = null;

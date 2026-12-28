@@ -235,22 +235,13 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
-    // CREATE marks eligible distributed tables. Recovery installs durable
-    // preparations only. Neither mode discovers candidates by catalog name.
-    const timeline_mode = b.option(enum { off, recover, fresh }, "statement-timeline", "Distributed statement timelines (off, recover committed creates and preparations, fresh for eligible creates)") orelse .off;
-    production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off);
-    production_build_options.addOption(bool, "statement_fresh", timeline_mode == .fresh);
-    // The off control can run identical WAL workers for the comparison.
-    // Instrumentation must never change which storage scheduler is selected.
-    const ordered_apply = b.option(bool, "statement-ordered-apply", "Use ordered WAL workers even with timeline rollout disabled") orelse false;
-    production_build_options.addOption(bool, "statement_ordered_apply", timeline_mode != .off or ordered_apply);
     const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in statement timeline traces for isolated qualification") orelse false;
     production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal);
     // Tracing is observational. Only the isolated failure ladder may compile
     // workers that park storage or deliberately withhold transaction delivery.
     const test_faults = b.option(bool, "statement-test-faults", "Enable statement fault injection for isolated qualification only") orelse false;
-    if (test_faults and (timeline_mode != .fresh or !trace_terminal))
-        @panic("-Dstatement-test-faults=true requires -Dstatement-timeline=fresh and -Dstatement-terminal-trace=true");
+    if (test_faults and !trace_terminal)
+        @panic("-Dstatement-test-faults=true requires -Dstatement-terminal-trace=true");
     production_build_options.addOption(bool, "statement_test_faults", test_faults);
     if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
         if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");

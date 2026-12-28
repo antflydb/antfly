@@ -194,24 +194,18 @@ require_test_passed() {
 # Include the root "server" test so Zig discovers the listener regressions.
 # Use a separate invocation to keep the other suites' filters unchanged.
 if [[ "$stage" == release ]]; then
-    # Rollback has a distinct policy. A second copy of the fresh binary
-    # would silently admit new tables, even if existing ones recover.
-    recover_prefix="$reports/recover"
-    "${build[@]}" antfly --prefix "$recover_prefix" -Dstatement-timeline=recover \
-        -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recover-build.log"
-    [[ -x "$recover_prefix/bin/antfly" ]]
     # The CLI inventory audits every requested filter. Runtime/storage
     # filters belong only to their own suites.
-    "${build[@]}" antfly-cmd-test -Dstatement-timeline=fresh -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
+    "${build[@]}" antfly-cmd-test -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/cli.log"
     require_test_passed "$reports/cli.log" "table create observes committed readiness without replay on both catalog paths"
     require_test_passed "$reports/cli.log" "table create bounds a delayed status read and never accepts a replacement"
     # Curated server and maintenance suites also check their own inventories.
     "${build[@]}" antfly-server-db-test antfly-producer-maintenance-test \
-        -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
+        -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/maintenance.log"
     # Exercise unfiltered recovery and scheduler suites before fault injection.
     "${build[@]}" lib-raft-test antfly-raft-snapshot-publication-test \
-        -Dstatement-timeline=fresh -Dstatement-terminal-trace=true \
+        -Dstatement-terminal-trace=true \
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     for required in \
         "multi raft retryable async apply acknowledges only completed groups" \
@@ -233,7 +227,7 @@ esac
 prefix="$reports/install"
 # Each runtime audits its requested filters against its own linked binaries.
 # Keep the curated component inventories independent of both selections.
-flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=true
+flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dstatement-test-faults="$test_faults" -Dstrip=true -j1)
 "${build[@]}" antfly-raft-runtime-test "${flags[@]}" \
     -Dtest-filter="managed raft progress driver publishes source failure" \
@@ -244,6 +238,7 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
+    -Dtest-filter="data server registered data raft uses wal state backend by default" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
@@ -285,7 +280,12 @@ for required in \
     "remote metadata source pins read affinity for a whole pass" \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
-    "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
+    "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
+    "data server registered data raft uses wal state backend by default" \
+    "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \
+    "metadata raft apply store statement frontier identifies reserving creates across wire formats" \
+    "metadata raft apply store statement frontier fences retained and applied creates before PREPARE" \
+    "metadata raft apply store statement frontier refuses to enroll unmarked tables after cold open" \
     "metadata raft apply store statement frontier collects both enrolled QuePaxa quorums at the exact installed cuts" \
     "metadata raft apply store statement frontier budgets cutover probes within one deadline" \
     "metadata raft apply store statement frontier cutover requests preserve legacy JSON and require a named decision cut" \
@@ -329,6 +329,7 @@ for required in \
     "statement repair no worker producer publication preserves earlier text insertions" \
     "statement repair no worker graph suffix cannot certify an untrusted checkpoint" \
     "statement repair rejects a future progress cursor before asynchronous graph appends" \
+    "retained read client search cohort unwinds an unadmitted join exactly once" \
     "retained read client search cohort bounds fallback identity snapshots through pinned routing" \
     "retained read client search cohort keeps request and admission cancellation independent" \
     "statement repair no worker graph source TTL rejects untrusted checkpoints at the journal tip" \
@@ -736,8 +737,7 @@ run_case 'test_distributed_minimum_revisions[1]' minimum-single test_aggregation
 run_case 'test_distributed_minimum_revisions[3]' minimum-multi test_aggregations
 run_case 'test_grouped_hourly_statement[1]' grouped-hourly-1 test_aggregations
 run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
-# Keep the fresh-timeline opt-in on both engines. The general QuePaxa
-# suite can run without compiling fresh activation.
+# Run both native consensus engines, including single-range CREATE.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
     run_case 'test_single_range_hourly_activation[raft]' single-raft test_mounted_statement
@@ -810,8 +810,7 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
         run_case "test_hourly_$action" "$action" test_hourly_failover
     done
     if [[ "$stage" == release ]]; then
-        ANTFLY_HOURLY_RECOVER_BIN="$recover_prefix/bin/antfly" \
-            run_case test_hourly_recover_owner_replacement recovery-only test_hourly_failover
+        run_case test_hourly_recover_owner_replacement cold-voters test_hourly_failover
     fi
     run_case 'test_hourly_remote_proposal[transaction_resolve]' remote-proposal test_hourly_participant_loss
     run_case 'test_hourly_lost_receipt_proposal[transaction_resolve]' lost-receipt-proposal test_hourly_participant_loss

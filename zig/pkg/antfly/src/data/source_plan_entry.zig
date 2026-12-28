@@ -127,7 +127,7 @@ test "source plan entry requires activation and binds complete original owner" {
     const escaped = try encode(a, with_escape, required_protocol_version);
     defer a.free(escaped);
     try std.testing.expect(std.mem.indexOf(u8, escaped, "\\u") != null);
-    try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").statement_v1_ready, try admission.needsObservation(a, &.{.{ .index = 1, .data = escaped }}));
+    try std.testing.expect(admission.needsObservation(&.{.{ .index = 1, .data = escaped }}));
     var wrong = entry;
     wrong.source_owner.table_binding[0] ^= 1;
     try std.testing.expectError(error.HistoryResynchronizationRequired, encode(a, wrong, required_protocol_version));

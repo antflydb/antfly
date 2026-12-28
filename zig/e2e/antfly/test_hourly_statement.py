@@ -3400,7 +3400,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     name = requested or f"hourly_{mode}_{time.time_ns()}"
     table = f"/tables/{name}"
     config, recipe = hourly_config(shards, mode)
-    # Fresh-by-default builds need enrollment even without a fixed table name.
+    # Distributed fixtures need a registered store root for every table.
     # Check distributed revision proofs for every multi-shard case.
     from conftest import explicit_statement_enrollment
 
@@ -3411,15 +3411,11 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
         enroll_local_owner(api)
     finish_create_table(api, name, api._request("POST", table, config))
-    # Ordinary local Raft fixtures may have activated the timeline without
-    # an explicit request. Never accept a legacy response in an explicit run.
-    qualified = shards > 1 and (
-        enroll
-        or (
-            api.uses_stateful_raft
-            and api.get_table(name).get("statement_ready") is True
-        )
-    )
+    # Derive the expected protocol from the fixture. A missing readiness
+    # marker must fail qualification before the first write.
+    qualified = shards > 1 and (enroll or api.uses_stateful_raft)
+    if qualified:
+        assert api.get_table(name).get("statement_ready") is True
     # Index replacement and coordinator restart preserve these ranges.
     # Establish the expected participants before any data is written.
     initial_groups = None

@@ -40,8 +40,6 @@ pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalo
 /// Raft and mounted split formats. It never enables data-plane activation.
 pub const statement_decoder_header = "X-Antfly-Statement-Decoder";
 pub const statement_decoder_version = "1";
-pub const statement_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
-    (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 
 pub fn observedStatementDecoder(headers: anytype) bool {
     var seen = false;

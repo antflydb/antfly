@@ -62,15 +62,11 @@ pub const Observation = struct {
     }
 };
 
-/// Until the decoder is enabled an ordinary proposal cannot follow
-/// a valid installation. Once enabled all nonempty commands must prove
-/// compatibility with the durable prefix, including forwarded writes.
-pub fn needsObservation(alloc: std.mem.Allocator, entries: []const raft.Entry) !bool {
+/// Every non-empty command must match the durable owner prefix,
+/// including forwarded mutations. Empty Raft no-ops carry no effects.
+pub fn needsObservation(entries: []const raft.Entry) bool {
     for (entries) |entry| {
-        if (entry.entry_type != .normal) return true;
-        if (entry.data.len == 0) continue;
-        if (@import("../common/data_raft_protocol.zig").statement_v1_ready or @import("statement_route.zig").changesRoute(entry.data) or drains(entry.data) or
-            @import("statement_entry.zig").looksLikeEntry(entry.data) or try acquires(alloc, entry.data)) return true;
+        if (entry.entry_type != .normal or entry.data.len != 0) return true;
     }
     return false;
 }
@@ -308,7 +304,7 @@ fn checkSuccessorPreflight() !void {
         .retained_entries = &.{},
         .proposed_entries = &.{entry},
     };
-    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expect(needsObservation(context.proposed_entries));
     const old = Observation{ .applied_index = 3, .statement_head = .{ .position = .{ .term = 1, .index = 3 }, .seal = .{ .plan = @splat(1), .bounds = @splat(2) } }, .statement_target = @as([32]u8, @splat(1)) };
     const fresh = Observation{ .applied_index = 3 };
     {
@@ -362,13 +358,13 @@ fn checkConfigurationOrder() !void {
         .merged_end = "",
     } });
     defer alloc.free(payload);
-    try std.testing.expect(try needsObservation(alloc, &.{.{ .index = 1, .data = payload }}));
+    try std.testing.expect(needsObservation(&.{.{ .index = 1, .data = payload }}));
     const escaped = try std.mem.replaceOwned(u8, alloc, payload, "\"_merge_checkpoint\"", "\"_merge_check\\u0070oint\"");
     defer alloc.free(escaped);
-    try std.testing.expect(try needsObservation(alloc, &.{.{ .index = 1, .data = escaped }}));
+    try std.testing.expect(needsObservation(&.{.{ .index = 1, .data = escaped }}));
     const ordinary = try batch.encode(alloc, "docs", .{});
     defer alloc.free(ordinary);
-    try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").statement_v1_ready, try needsObservation(std.testing.failing_allocator, &.{.{ .index = 1, .data = ordinary }}));
+    try std.testing.expect(needsObservation(&.{.{ .index = 1, .data = ordinary }}));
     var entries = [_]raft.Entry{ .{ .data = payload }, .{ .entry_type = .conf_change } };
     var context: raft.ProposalAdmission.Context = .{
         .group_id = 2,
@@ -393,7 +389,7 @@ fn checkConfigurationOrder() !void {
     const merge = entries[1];
     context.origin = .local;
     context.proposed_entries = &.{pending};
-    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expect(needsObservation(context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, "other"));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
@@ -416,7 +412,7 @@ fn checkConfigurationOrder() !void {
     const stamped = "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":{}}";
     const proposal = raft.Entry{ .index = 4, .data = @constCast(stamped) };
     context.proposed_entries = &.{proposal};
-    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expect(needsObservation(context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, installed, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, installed, context, install));
     const freeze = raft.Entry{ .index = 4, .data = @constCast("{\"statement_freeze\":{}}") };
@@ -502,7 +498,7 @@ fn checkStatementDrain() !void {
         .proposed_entries = &.{barrier},
         .origin = .local,
     };
-    try std.testing.expect(try needsObservation(std.testing.failing_allocator, context.proposed_entries));
+    try std.testing.expect(needsObservation(context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
     try checkWithInstall(alloc, plain, context, drain);

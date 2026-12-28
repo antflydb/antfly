@@ -653,13 +653,6 @@ pub fn dataRaftConfig(group: u64, node: u64, peers: []const u64) raft_engine.cor
     };
 }
 
-// Select at build time so the queue and state machine agree. File-image replicas and
-// synchronous state machines keep their existing execution contract.
-fn orderedApplyEnabled() bool {
-    const root = @import("root");
-    return @hasDecl(root, "statement_ordered_apply") and root.statement_ordered_apply;
-}
-
 pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     var cfg: raft_engine.runtime.RuntimeConfig = .{};
     // The empty-queue liveness grant must remain large enough for one accepted
@@ -667,7 +660,8 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // accidental unbounded clone can exhaust the process.
     cfg.max_single_outbound_ready_bytes = data_raft_max_single_ready_bytes;
     cfg.max_single_apply_ready_bytes = data_raft_max_single_ready_bytes;
-    if (orderedApplyEnabled()) {
+    // Bound Ready ownership while the linked WAL delegate runs storage jobs.
+    if (comptime linked_storage) {
         cfg.max_group_apply_tasks = 4;
         cfg.max_group_apply_bytes = data_raft_max_regular_ready_bytes;
         cfg.max_pending_apply_tasks = 128;
@@ -2136,7 +2130,7 @@ pub const RaftTableApplyStateMachine = struct {
     fn admitMembership(ptr: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) anyerror!void {
         const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
         const admission = @import("merge_membership_admission.zig");
-        if (!try admission.needsObservation(self.alloc, context.proposed_entries)) return;
+        if (!admission.needsObservation(context.proposed_entries)) return;
         const store = self.topology_apply_store orelse return error.MembershipChangeFenced;
         const observation = store.observeMergeMembership(self.alloc, context.group_id) catch |err| {
             std.log.debug("membership observation failed group={} err={s}", .{ context.group_id, @errorName(err) });
@@ -2732,8 +2726,10 @@ pub const RaftTableApplyStateMachine = struct {
                 }
                 return .exact;
             }
-            if (!self.storage_closing and !@import("statement_route.zig").changesRoute(entry.data)) {
-                if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
+            // Installations must bind placement on the driver. Ordinary WAL
+            // work must yield when dispatch closes or the queue fills.
+            if (!@import("statement_route.zig").changesRoute(entry.data)) {
+                if (self.storage_closing or !workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
                 const bytes = try self.alloc.dupe(u8, entry.data);
                 const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
                 defer if (DataServer.trace_statement_rounds) {
@@ -3667,7 +3663,7 @@ pub const RaftTableApplyStateMachine = struct {
             // A single Ready may carry a suffix after the finished job.
             // During shutdown collection retain that suffix for ordinary
             // recovery rather than starting fresh work under the mutex.
-            if (driver == .raft and self.storage_closing and self.workers != null and applyProgress(self, group_id) != .ready)
+            if (driver == .raft and self.storage_closing and applyProgress(self, group_id) != .ready)
                 return error.RaftApplyWriterUnavailable;
             if (entry.entry_type == .normal) {
                 if (try @import("../replication/request_identity.zig").RaftRequest.decode(entry.data)) |request| {
@@ -5646,7 +5642,7 @@ const DataRaftBatchProtocolPreflight = struct {
 
     fn admitsStatementInstall(self: @This(), current_fingerprint: u64) bool {
         const protocol = @import("../common/data_raft_protocol.zig");
-        return linked_storage and protocol.statement_v1_ready and self.peers_statement_v1 and
+        return linked_storage and self.peers_statement_v1 and
             self.activatable_version >= protocol.statement_v1_batch_floor and current_fingerprint == self.conf_state_fingerprint;
     }
 
@@ -13354,18 +13350,11 @@ pub const DataServer = struct {
         group_id: u64,
         declared_dag: bool,
     };
-    // Dispatch only: waiting for an applied cleanup entry here would prevent
-    // the control/Raft driver from advancing that very entry.
-    // Keep the proposal and recovery paths type-checked in a gated
-    // build. The local decoder and linked storage must both be present.
-    fn statementProtocolReady() bool {
-        return linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready;
-    }
 
     // Separate from the idle close job. A slow installation must not
     // prevent other tables advancing their read frontiers.
     fn scheduleStatementActivation(self: *DataServer) !void {
-        if (!statementProtocolReady() or self.metadata_http_service == null) return;
+        if (!linked_storage or self.metadata_http_service == null) return;
         const runtime = self.backend_runtime orelse return;
         if (self.data_raft == null or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (self.dataRaftMonotonicNs() < self.statement_activation_retry_ns.load(.acquire) or self.statement_activation_busy.swap(true, .acq_rel)) return;
@@ -13401,7 +13390,7 @@ pub const DataServer = struct {
     }
 
     fn scheduleStatementClose(self: *DataServer) !void {
-        if (!statementProtocolReady()) return;
+        if (comptime !linked_storage) return;
         const runtime = self.backend_runtime orelse return;
         if ((self.data_raft == null and self.quepaxa_shards == null) or runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
         if (!self.statement_closes.due(self.dataRaftMonotonicNs())) return;
@@ -15240,6 +15229,8 @@ pub const DataServer = struct {
         visit.enter(.release, self.dataRaftMonotonicNs());
     }
 
+    // Dispatch only. Waiting for cleanup here would block the Raft driver
+    // that advances the entry.
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
         if (self.data_raft == null and self.quepaxa_shards == null) return;
         const runtime = self.backend_runtime orelse return;
@@ -21717,7 +21708,7 @@ pub const DataServer = struct {
         job.work_fence = null;
         // A graph upload and its journal must be routed at the same catalog
         // cut as the owner that will propose it, even for a non-graph table.
-        const require_fence = job.work_token != null or (job.raft_work != null and statementProtocolReady());
+        const require_fence = job.work_token != null or (job.raft_work != null and linked_storage);
         var budget = catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| data_raft_batch_leader_wait_ns;
         budget.cancellation = cancellation.token();
@@ -27028,7 +27019,7 @@ pub const DataServer = struct {
         var challenge = digest;
         var ready = drain;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -27202,7 +27193,7 @@ pub const DataServer = struct {
 
     fn receiveStatementSuccessor(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64) anyerror!ActivationControl.Split.Installed {
         const server: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
         try request.ensureActive();
         return server.installStatementSplit(try server.statementSplitAuthority(request), table, table_id, group, digest, request);
@@ -27253,7 +27244,7 @@ pub const DataServer = struct {
 
     fn receiveStatementInstall(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64) anyerror!ActivationControl.Ack {
         const server: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         if (deadline <= platform_time.monotonicNs()) return error.Timeout;
         if (server.metadata_http_service) |svc| {
             const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
@@ -27271,7 +27262,7 @@ pub const DataServer = struct {
 
     fn inspectStatementCopy(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) anyerror!ActivationControl.Split.CopyProof {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -27882,7 +27873,6 @@ pub const DataServer = struct {
 
     fn appendStatementSourceStep(self: *DataServer, group: u64, table: []const u8, transition: u64, attempt: u64, destination: u64, boundary: []const u8, kind: @FieldType(antfly.metadata_http_routes.StatementSourceStep, "kind"), sequence: ?u64) !void {
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -27967,7 +27957,7 @@ pub const DataServer = struct {
 
     fn receiveStatementParent(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const input = ParentRequest{ .table = table, .table_id = table_id, .digest = request_id, .retire = retire };
         const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
         try request.ensureActive();
@@ -34405,70 +34395,6 @@ pub const DataServer = struct {
         try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_target);
     }
 
-    // v0.3.9 through v0.3.11 advertise decoder 31 and v0.3.12 advertises
-    // decoder 34. Their ordinary row format is the same. Only a fresh,
-    // stateless row write can use their envelope. An unlabelled write has
-    // strictly less authority at storage (producer closure rejects it).
-    // Never change an existing private envelope, transaction or CDC command.
-    fn releasedRowCandidate(req: antfly.db.types.BatchRequest) bool {
-        if (req.source_producer != .ordinary or req.sync_level != .write or
-            (req.writes.len == 0 and req.deletes.len == 0)) return false;
-        var controls = req;
-        controls.source_producer = .unlabelled;
-        // Every public request carries a local response callback. It never
-        // appears on the wire and remains attached to the original request.
-        controls.seed_report = null;
-        controls.writes = &.{};
-        controls.deletes = &.{};
-        const defaults: antfly.db.types.BatchRequest = .{ .sync_level = .write };
-        if (!std.meta.eql(controls, defaults)) return false;
-        for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
-        return true;
-    }
-
-    fn releasedRowPeers(self: *DataServer, a: std.mem.Allocator, plan: DataRaftProtocolProbePlan, deadline: u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) ?u16 {
-        const protocol = @import("../common/data_raft_protocol.zig");
-        if (!plan.routes_complete) return null;
-        var released: ?u16 = null;
-        for (plan.peers) |peer| {
-            const version = self.probeDataRaftCapabilities(a, peer.node_id, peer.raft_url, deadline, signal).data_raft_batch_protocol_version;
-            if (protocol.releasedRowDecoder(version)) {
-                released = @min(released orelse version, version);
-            } else if (version < protocol.batch_row_producer_protocol_version) return null;
-        }
-        return released;
-    }
-
-    fn needsReleasedRowWire(self: *DataServer, a: std.mem.Allocator, group: u64, limit: ?u64, signal: ?*const antfly.raft.transport.http_common.RequestCancellation) !bool {
-        const raft = self.data_raft orelse return false;
-        const active = try self.dataRaftProtocolActivationEntry(group);
-        defer active.release(self.alloc);
-        const newest = @import("../common/data_raft_protocol.zig").released_caption_selection_decoder;
-        if (active.protocol_version.load(.acquire) > newest or active.pending_version.load(.acquire) > newest) return false;
-        const durable = self.durableDataRaftBatchProtocolVersion(group) catch return false;
-        if (durable > newest) return false;
-        const host = raft.host.http_host.host;
-        var term: u64 = undefined;
-        var plan = capture: {
-            lockAtomic(&self.data_raft_mutex);
-            defer self.data_raft_mutex.unlock();
-            const status = host.raftStatus(group) orelse return false;
-            const conf = status.conf_state;
-            if (conf.voters.len < 2 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) return false;
-            term = status.hard.current_term;
-            break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group, conf, host.cfg.local_node_id);
-        };
-        defer plan.deinit(a);
-        const deadline = @min(limit orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| std.time.ns_per_s);
-        const ceiling = self.releasedRowPeers(a, plan, deadline, signal) orelse return false;
-        if (durable > ceiling) return false;
-        lockAtomic(&self.data_raft_mutex);
-        defer self.data_raft_mutex.unlock();
-        const current = host.raftStatus(group) orelse return false;
-        return current.hard.current_term == term and dataRaftConfStateFingerprint(current.conf_state) == plan.conf_state_fingerprint and
-            active.protocol_version.load(.acquire) <= ceiling and active.pending_version.load(.acquire) <= ceiling;
-    }
-
     fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: antfly.db.types.CancellationToken) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
@@ -34572,19 +34498,12 @@ pub const DataServer = struct {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
-        const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
-        try cancellation.check();
-        var wire = req;
-        if (releasedRowCandidate(req) and try self.needsReleasedRowWire(alloc, fence.route.group_id, deadline, cancel) and
-            !try hasExplicitSeedMembers(alloc, req))
-        {
-            wire.source_producer = .unlabelled;
-            std.log.debug("released Raft row envelope group={d}", .{fence.route.group_id});
-        }
+        // Preserve producer identity through preflight and application. A
+        // decoder unable to apply this command cannot accept a weaker one.
         try cancellation.check();
         var dispatch: RowDispatch = .preparing;
         const fresh_rows = local_work == null and RowDispatch.ordinary(req);
-        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, wire, .{
+        self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
             .admission_deadline_ns = deadline,
             .row_dispatch = if (fresh_rows) &dispatch else null,
             .decision_receipt = decision_receipt,
@@ -38415,7 +38334,7 @@ pub const DataServer = struct {
             required_protocol_version = minimum_protocol_version;
             try ensureDataRaftBatchRouteActive(route);
             const preflighted_local_leader = raft.host.http_host.host.isLocalLeader(group_id);
-            if (statementProtocolReady() and
+            if (linked_storage and
                 (preflighted_local_leader or (req.transaction != null and req.transaction.? == .resolve and
                     req.transaction.?.resolve.statement_abort_group != 0)) and route.write_route_fence == null and req.restore_staging_scope == null and
                 route.initial_child_bootstrap == null and req.transaction != null)
@@ -38438,7 +38357,7 @@ pub const DataServer = struct {
             var backup_profile: ?DataRaftBatchProtocolPreflight = null;
             var proposal_fence: ?antfly.metadata_api.CatalogRouteFence = backup: {
                 const control = req.relational_topology orelse break :backup route.write_route_fence;
-                if (control.fence.role != .backup_snapshot or !statementProtocolReady() or !preflighted_local_leader or
+                if (control.fence.role != .backup_snapshot or !linked_storage or !preflighted_local_leader or
                     req.restore_staging_scope != null or route.initial_child_bootstrap != null)
                     break :backup route.write_route_fence;
                 const remaining = deadline_ns -| self.dataRaftMonotonicNs();
@@ -38983,8 +38902,7 @@ pub const DataServer = struct {
                 if (!preflighted_local_leader) break :preflight null;
                 const fence = proposal_fence orelse break :preflight null;
                 if (fence.statement_timeline == null) break :preflight null;
-                if (!statementProtocolReady())
-                    return error.UnsupportedRaftBatchProtocolVersion;
+                if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
                 if (routed_write_admission == null or restore_owner_descriptor != null or route.initial_child_bootstrap != null)
                     return error.InvalidTimelineOwner;
                 // An ordinary timeline entry has no idempotency receipt.
@@ -41233,7 +41151,7 @@ pub const DataServer = struct {
 
     fn orderMountedSource(self: *DataServer, mount: *@import("quepaxa_table.zig").TableHost, fence: antfly.metadata_api.CatalogRouteFence, token: @import("quepaxa_table.zig").WorkToken, record: antfly.metadata.SplitTransitionRecord, kind: antfly.db.types.SplitTransitionMutation.Kind, sequence: ?u64, context: antfly.public_api.operation.RequestContext) !void {
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
-        if (!statementProtocolReady() or (kind != .prepare and kind != .start)) return error.UnsupportedRaftBatchProtocolVersion;
+        if (kind != .prepare and kind != .start) return error.UnsupportedRaftBatchProtocolVersion;
         var request = try context.platformDeadline();
         if (request.deadline_ns == null) request.deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         try request.ensureActive();
@@ -42662,7 +42580,7 @@ pub const DataServer = struct {
         // same baseline, even when a new leader has a newer projection.
         // Only sparse replay may acknowledge a higher cursor. Otherwise
         // an interrupted page copy could skip a delete or a changed row.
-        const ordered_copy = statementProtocolReady() and (try source_store.observeMergeMembership(work_alloc, source_group_id)).installed();
+        const ordered_copy = linked_storage and (try source_store.observeMergeMembership(work_alloc, source_group_id)).installed();
         const baseline: u64 = if (ordered_copy) 0 else handoff.base_delta_sequence;
         const replication = try self.splitReplicationContext(
             transition_id,
@@ -42833,7 +42751,7 @@ pub const DataServer = struct {
             const ack = observation.acknowledgement orelse return error.TransitionOperationBusy;
             if (ack.delta_sequence != observation.delta_sequence) return error.TransitionOperationBusy;
         }
-        if (statementProtocolReady() and (try source_store.observeMergeMembership(self.alloc, source_group_id)).installed()) {
+        if (linked_storage and (try source_store.observeMergeMembership(self.alloc, source_group_id)).installed()) {
             if (try transitionHasCoordinatedConstraints(self.alloc, table_contract)) return error.InvalidTableTransitionFence;
             return self.appendStatementSourceStep(source_group_id, table_contract.table_name, transition_id, attempt_epoch, destination_group_id, effective_split_key, switch (kind) {
                 .prepare => .prepare,
@@ -43089,7 +43007,7 @@ pub const DataServer = struct {
         replication: antfly.db.types.SplitReplicationContext,
         delta_sequence: u64,
     ) !void {
-        if (statementProtocolReady()) {
+        if (linked_storage) {
             const store = self.localTransitionApplyStore() orelse return error.MissingSplitSourceStore;
             if ((try store.observeMergeMembership(self.alloc, source_group_id)).installed()) {
                 var observed = try store.observeSplitControl(self.alloc, source_group_id);
@@ -54697,7 +54615,8 @@ pub const DataServer = struct {
                         raft_backend_runtime,
                     );
                     if (comptime linked_storage) {
-                        if (cfg.data_raft_state_backend == .wal and orderedApplyEnabled()) apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
+                        // File-image replicas drive storage synchronously.
+                        if (cfg.data_raft_state_backend == .wal) apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
                     }
                     break :blk apply_sm;
                 };
@@ -72611,6 +72530,49 @@ fn consumerTests() type {
             server.requestDataRaftMetadataSync();
             try std.testing.expect(server.data_raft_metadata_sync_requested.swap(false, .acq_rel));
             try std.testing.expect(!server.data_raft_metadata_sync_requested.swap(false, .acq_rel));
+
+            const apply = server.data_raft_apply orelse return error.MissingDataRaft;
+            try std.testing.expectEqual(linked_storage, apply.workers != null);
+            if (comptime linked_storage) {
+                _ = try server.ensureKernelOwnerSource();
+                const workers = &apply.workers.?;
+                const cfg = data_raft.host.http_host.host.runtime_host.cfg;
+                try std.testing.expectEqual(4, cfg.max_group_apply_tasks);
+                try std.testing.expectEqual(data_raft_max_regular_ready_bytes, cfg.max_group_apply_bytes);
+                try std.testing.expectEqual(128, cfg.max_pending_apply_tasks);
+                try std.testing.expectEqual(4 * data_raft_max_regular_ready_bytes, cfg.max_pending_apply_bytes);
+
+                // Submit a valid close without its durable projection. Only
+                // collection may report the conflict or publish a completion.
+                const realm: [32]u8 = @splat('a');
+                const fence: antfly.metadata_api.CatalogRouteFence = .{
+                    .metadata_group_id = 1,
+                    .metadata_incarnation = realm,
+                    .catalog_revision = 10,
+                    .table_id = 1,
+                    .topology_epoch = 7,
+                    .statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 1, 3),
+                    .route = .{ .group_id = 77, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 77, .range_id = 3 } },
+                };
+                const bytes = try @import("statement_entry.zig").encode(std.testing.allocator, .{
+                    .table = "docs",
+                    .fence = &fence,
+                    .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 77, .range_id = 3 } },
+                }, .{ .close = @import("antfly_local_sources").storage_statement_read_fence.timeline.Time.tick(1) }, null);
+                defer std.testing.allocator.free(bytes);
+                try data_raft.retainDataApplyGroups(&.{77});
+                const machine = apply.stateMachine();
+                const entries = [_]raft_engine.core.Entry{.{ .term = 1, .index = 1, .entry_type = .normal, .data = bytes }};
+                try std.testing.expectError(error.RaftApplyWriterUnavailable, machine.applyReady(77, null, &entries, &.{}));
+                try workers.tasks.await(workers.io_impl.io());
+                try std.testing.expectEqual(.ready, machine.applyProgress(77));
+                try std.testing.expectEqual(.idle, apply.quepaxaStateMachine().applyProgress(77));
+                try std.testing.expectEqual(0, apply.appliedIndex(77));
+                try std.testing.expectError(error.ConflictingDataApplyBatch, machine.applyReady(77, null, &entries, &.{}));
+                try std.testing.expectEqual(.idle, machine.applyProgress(77));
+                try std.testing.expectEqual(0, apply.appliedIndex(77));
+                try std.testing.expectEqual(0, apply.read_barriers.appliedIndex(77));
+            }
         }
 
         test "unconfirmed hidden initial placement cannot retire admitted ordinary replica" {
@@ -80961,7 +80923,7 @@ fn consumerTests() type {
             fake.decoders[2] = Fake.profile;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(ready.peers_statement_v1);
-            try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));
+            try std.testing.expectEqual(linked_storage, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
             {
                 const protocol = @import("../common/data_raft_protocol.zig");
@@ -81003,11 +80965,11 @@ fn consumerTests() type {
             fake.decoders[2] = Fake.profile;
             const reprobed = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
             try std.testing.expect(reprobed.peers_statement_v1);
-            try std.testing.expectEqual(DataServer.statementProtocolReady(), reprobed.admitsStatementInstall(backup_plan.conf_state_fingerprint));
+            try std.testing.expectEqual(linked_storage, reprobed.admitsStatementInstall(backup_plan.conf_state_fingerprint));
             server.metadata_http_service = null;
-            try std.testing.expectError(if (DataServer.statementProtocolReady()) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementSuccessor(&server, alloc, 21, "docs", 1, @splat(0), 0));
+            try std.testing.expectError(if (linked_storage) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementSuccessor(&server, alloc, 21, "docs", 1, @splat(0), 0));
             for ([_]bool{ false, true }) |retire| {
-                try std.testing.expectError(if (DataServer.statementProtocolReady()) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementParent(&server, alloc, 21, "docs", 1, @splat(0), 0, retire));
+                try std.testing.expectError(if (linked_storage) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementParent(&server, alloc, 21, "docs", 1, @splat(0), 0, retire));
             }
             try std.testing.expectError(error.MissingMetadataStore, server.installLocalStatementSplit(1, "docs", 1, 21, @splat(0), .{}));
             const authority: DataServer.PreparationReader = .{ .ptr = &fake, .load = struct {
@@ -81494,13 +81456,13 @@ fn consumerTests() type {
             }
         }
 
-        test "data raft released row preflight rejects mixed decoders before activation and accepts a complete upgraded cohort" {
+        test "data raft row protocol preflight never strips producer identity to satisfy an older decoder" {
             const a = std.testing.allocator;
             const protocol = @import("../common/data_raft_protocol.zig");
             const required = protocol.batch_history_control_protocol_version;
             const Executor = struct {
                 second_version: u16 = protocol.batch_protocol_version,
-                third_version: u16 = protocol.released_caption_selection_decoder,
+                third_version: u16 = 34,
                 calls: usize = 0,
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -81541,35 +81503,16 @@ fn consumerTests() type {
             const ready = server.dataRaftBatchProtocolPreflight(a, plan, required, server.dataRaftMonotonicNs() + std.time.ns_per_s, null);
             try std.testing.expectEqual(required, ready.activatable_version);
             try std.testing.expectEqual(@as(u64, 77), ready.conf_state_fingerprint);
-            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
-            executor.second_version = protocol.batch_row_producer_protocol_version;
-            for ([_]u16{ 31, 34 }) |version| {
+            const row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "plain", .value = "{}" }} };
+            const row_version = try DataServer.requiredRaftBatchProtocolVersion(a, row);
+            try std.testing.expectEqual(protocol.batch_row_producer_protocol_version, row_version);
+            for ([_]u16{ 0, 31, 32, 33, 34, row_version - 1, row_version }) |version| {
                 executor.third_version = version;
-                try std.testing.expectEqual(@as(?u16, version), server.releasedRowPeers(a, plan, deadline, null));
+                entries = server.data_raft_protocol_capabilities.valueIterator();
+                while (entries.next()) |entry| entry.*.checked_at_ns = 0;
+                const result = server.dataRaftBatchProtocolPreflight(a, plan, row_version, server.dataRaftMonotonicNs() + std.time.ns_per_s, null);
+                try std.testing.expectEqual(if (version < row_version) @as(u16, 0) else row_version, result.activatable_version);
             }
-            executor.third_version = executor.second_version;
-            try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
-            executor.third_version = 34;
-            executor.second_version = 31;
-            try std.testing.expectEqual(@as(?u16, 31), server.releasedRowPeers(a, plan, deadline, null));
-            for ([_]u16{ 32, 33, 0 }) |version| {
-                executor.second_version = version;
-                try std.testing.expectEqual(@as(?u16, null), server.releasedRowPeers(a, plan, deadline, null));
-            }
-            var row: antfly.db.types.BatchRequest = .{ .source_producer = .ordinary, .writes = &.{.{ .key = "plain", .value = "{}" }} };
-            try std.testing.expect(DataServer.releasedRowCandidate(row));
-            row.seed_report = .{ .ptr = &executor, .report = struct {
-                fn receive(_: *anyopaque, _: []const u8) void {}
-            }.receive };
-            try std.testing.expect(DataServer.releasedRowCandidate(row));
-            row.source_producer = .legacy_cdc;
-            try std.testing.expect(!DataServer.releasedRowCandidate(row));
-            row.source_producer = .ordinary;
-            row.row_policy_principal_proof = "proof";
-            try std.testing.expect(!DataServer.releasedRowCandidate(row));
-            row.row_policy_principal_proof = "";
-            row.writes = &.{.{ .key = "typed", .value = "{\"j\":null}", .json_null_fields = &.{"j"} }};
-            try std.testing.expect(!DataServer.releasedRowCandidate(row));
             var request: antfly.db.types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }}, .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
             try std.testing.expectEqual(@import("../common/data_raft_protocol.zig").batch_graph_transaction_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
             request.transaction = null;
@@ -97759,6 +97702,7 @@ fn implementationTests() type {
                 .metadata_request_executors = &.{metadata_executor},
             }, &.{"http://metadata.vopr"});
             defer server.deinit();
+            try std.testing.expect(server.data_raft_apply.?.workers == null);
 
             const incarnation: antfly.metadata_api.MetadataClusterIncarnation =
                 "11111111111111111111111111111111".*;

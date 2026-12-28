@@ -51,8 +51,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "DAG write owner discovery",
         "hosted DAG activation",
         "data raft ordered history",
-        "data raft released row preflight",
-        "data raft protocol distinguishes released row decoders",
+        "data raft row protocol preflight",
+        "data raft protocol requires labelled rows",
         "data raft protocol advertisement requires native history",
         "completion recovery protocol classifies",
         // The storage suite owns the durable graph replay test. Both
@@ -354,7 +354,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = data_runtime_test_mod,
         .filters = selectTestFilters(b, &lib_data_runtime_default_filters),
         .test_runner = .{
-            .path = b.path("pkg/antfly-embedded/src/statement_test_runner.zig"),
+            .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
         },
         // The broad macOS ReleaseFast runtime root has measured at 12.12 GiB.

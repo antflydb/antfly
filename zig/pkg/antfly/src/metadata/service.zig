@@ -1327,7 +1327,7 @@ pub fn statementCopyPhase(step: metadata_reconciler.PlannedSplitStep) ?transitio
 }
 
 fn supportsStatementSplits(comptime Service: type) bool {
-    return (Service == MetadataHttpService or @hasDecl(Service, "ensureMountedSplitActivation")) and metadata_api.statement_decoder_ready;
+    return (Service == MetadataHttpService or @hasDecl(Service, "ensureMountedSplitActivation"));
 }
 
 // The caller owns the parent list through encoding. Only discovery uses
@@ -5817,7 +5817,6 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
     const probe = try DecoderProbe.inspect(service.alloc, commands);
-    if (probe != .topology and !metadata_api.statement_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     required_version = @max(required_version, probe.minimumVersion());
     if (probe == .topology and required_version == 0) return .{ .source_mutation = has_source };
     if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
@@ -11771,7 +11770,7 @@ pub const MetadataHttpService = struct {
         const request = try context.platformDeadline();
         const nonce = input.barrier_round orelse return error.InvalidTableTransitionFence;
         const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
-        if (request.deadline_ns == null or !metadata_api.statement_decoder_ready) return error.InvalidTableTransitionFence;
+        if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         try self.ensureLinearizableReadWithContext(request);
         var grant: @import("http_routes.zig").StatementBarrierGrant = undefined;
@@ -12177,15 +12176,11 @@ pub const MetadataHttpService = struct {
         try publishStatementSplit(self, term, .{ .table = table, .decision = id, .owners = responses, .cutover = evidence }, request);
     }
 
-    /// Fresh CREATE queues the physical table id in the same transaction as
-    /// the definition. That entry survives PREPARE, snapshots and leader
-    /// replacement, and disappears on activation or DROP. A committed
-    /// marker obligates every decoder-capable successor to finish the
-    /// initialization, even if that successor never marks new tables.
+    /// CREATE queues the physical table id atomically with the definition.
+    /// The entry survives PREPARE, snapshots and leader replacement. Only
+    /// activation or DROP retires it. A new leader can start from zero.
     pub const ActivationCursor = struct {
         after: u64 = 0,
-        pending_after: u64 = 0,
-        pending_first: bool = false,
         yield_after_progress: bool = false,
         sibling_due_ns: u64 = 0,
 
@@ -12196,13 +12191,13 @@ pub const MetadataHttpService = struct {
         // Only the exclusive worker touches this cursor. An advanced seek
         // can still mean a blocked restore, so require confirmed completion
         // before admitting another table. Never wrap in the same turn.
-        fn drain(self: *@This(), task: anytype, comptime fresh: bool) !void {
+        fn drain(self: *@This(), task: anytype) !void {
             self.yield_after_progress = false;
             const deadline = task.now() +| batch_ns;
             for (0..batch_limit) |_| {
                 const previous = self.after;
                 const completed = try task.step(self);
-                if (!fresh or !completed or self.after == 0 or self.after == previous) return;
+                if (!completed or self.after == 0 or self.after == previous) return;
                 // This bounds admission only. A started installation keeps
                 // its original per-range deadline and shutdown cancellation.
                 if (task.now() >= deadline) break;
@@ -12223,20 +12218,8 @@ pub const MetadataHttpService = struct {
             return true;
         }
 
-        fn next(self: *@This(), store: anytype, group: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget, comptime fresh: bool) !?u64 {
-            if (fresh) return store.nextFreshStatement(group, &self.after, budget);
-
-            // Recovery also supports preparations predating the CREATE queue.
-            // Alternate the first seek so a blocked table or a long receipt
-            // page cannot starve either prefix. Never share resume keys.
-            const pending = self.pending_first;
-            self.pending_first = !pending;
-            if (pending) {
-                if (try store.nextPendingStatement(group, &self.pending_after, budget)) |id| return id;
-                return store.nextFreshStatement(group, &self.after, budget);
-            }
-            if (try store.nextFreshStatement(group, &self.after, budget)) |id| return id;
-            return store.nextPendingStatement(group, &self.pending_after, budget);
+        fn next(self: *@This(), store: anytype, group: u64, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !?u64 {
+            return store.nextFreshStatement(group, &self.after, budget);
         }
     };
 
@@ -12251,7 +12234,6 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn resumeStatementFor(self: anytype, cursor: *ActivationCursor, installer: StatementInstaller, cancellation: api_operation.CancellationToken) !void {
-        const fresh = @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh;
         const Attempt = struct {
             owner: @TypeOf(self),
             installer: StatementInstaller,
@@ -12262,13 +12244,13 @@ pub const MetadataHttpService = struct {
             }
 
             fn step(attempt: @This(), position: *ActivationCursor) !bool {
-                return resumeOneStatementFor(attempt.owner, position, attempt.installer, attempt.cancellation, fresh);
+                return resumeOneStatementFor(attempt.owner, position, attempt.installer, attempt.cancellation);
             }
         };
-        try cursor.drain(Attempt{ .owner = self, .installer = installer, .cancellation = cancellation }, fresh);
+        try cursor.drain(Attempt{ .owner = self, .installer = installer, .cancellation = cancellation });
     }
 
-    fn resumeOneStatementFor(self: anytype, cursor: *ActivationCursor, installer: StatementInstaller, cancellation: api_operation.CancellationToken, comptime fresh: bool) !bool {
+    fn resumeOneStatementFor(self: anytype, cursor: *ActivationCursor, installer: StatementInstaller, cancellation: api_operation.CancellationToken) !bool {
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const request = api_operation.RequestContext{ .deadline_ns = deadline, .cancellation = cancellation };
         try request.ensureActive();
@@ -12278,7 +12260,7 @@ pub const MetadataHttpService = struct {
         };
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = deadline, .cancellation = cancellation };
-        const table = try cursor.next(store, self.metadata_group_id, budget, fresh) orelse return false;
+        const table = try cursor.next(store, self.metadata_group_id, budget) orelse return false;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -12630,9 +12612,7 @@ pub const MetadataHttpService = struct {
         };
     }
 
-    fn requireTimelineDecoder() !void {
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
-    }
+    fn requireTimelineDecoder() !void {}
 
     /// Bind a fresh installation to the definition observed on dequeue.
     /// No caller supplies an owner, baseline, placement or route.
@@ -12784,7 +12764,7 @@ pub const MetadataHttpService = struct {
         const request = try context.platformDeadline();
         const driver = ActivationDriverFor(@TypeOf(self.*)){ .service = self, .term = term, .installer = installer, .request = request };
         try driver.checkpoint();
-        if (!metadata_api.statement_decoder_ready or request.deadline_ns == null) return error.InvalidTableTransitionFence;
+        if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const group = self.metadata_group_id;
         const budget = @import("../api/table_catalog.zig").RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
@@ -12808,7 +12788,7 @@ pub const MetadataHttpService = struct {
         const source = input.split_receiver orelse return error.InvalidTableTransitionFence;
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready or request.deadline_ns == null) return error.InvalidTableTransitionFence;
+        if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         try self.ensureLinearizableReadWithContext(request);
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -12843,7 +12823,7 @@ pub const MetadataHttpService = struct {
     pub fn statementParentGrant(self: anytype, a: std.mem.Allocator, term: u64, table: u64, name: []const u8, receiver: u64, expected: [32]u8, retire: bool, context: api_operation.RequestContext) !TimelineActivation.Split.ParentGrant {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (request.deadline_ns == null or !metadata_api.statement_decoder_ready) return error.InvalidTableTransitionFence;
+        if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const group = self.metadata_group_id;
         const bytes = try store.pendingStatementFreeze(a, group, table, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) orelse {
@@ -12887,7 +12867,6 @@ pub const MetadataHttpService = struct {
     pub fn statementSealAuthority(self: anytype, a: std.mem.Allocator, term: u64, row: transition_state.SplitTransitionRecord, context: api_operation.RequestContext) !TimelineActivation.Split.Freeze {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null or (row.phase != .cutover_pending and row.phase != .rolling_back) or
             (row.phase == .cutover_pending and row.rollback_reason != null)) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
@@ -12908,7 +12887,6 @@ pub const MetadataHttpService = struct {
     pub fn statementRetirementChallenge(self: anytype, term: u64, prior: TimelineActivation.Intent, generation: u64, rolling: transition_state.SplitTransitionRecord, context: api_operation.RequestContext) ![32]u8 {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null or rolling.phase != .rolling_back or rolling.table_contract.table_id != prior.table or
             prior.metadata_group != self.metadata_group_id) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
@@ -12933,7 +12911,6 @@ pub const MetadataHttpService = struct {
     pub fn advanceStatementSplit(self: anytype, term: u64, advance: @FieldType(metadata_storage.TransitionCommand, "advance_statement_split"), context: api_operation.RequestContext) !void {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         const expected = try @import("storage/apply_store.zig").statementSplitStepCheck(self.alloc, advance);
@@ -12990,7 +12967,6 @@ pub const MetadataHttpService = struct {
         const request = try context.platformDeadline();
         try request.ensureActive();
         const group = self.metadata_group_id;
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null or decision.prior.metadata_group != group) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -13026,7 +13002,6 @@ pub const MetadataHttpService = struct {
     pub fn loadStatementSplitDelivery(self: anytype, a: std.mem.Allocator, term: u64, table: u64, receiver: u64, expected: [32]u8, context: api_operation.RequestContext) !TimelineActivation.Split.Delivery {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null or table == 0 or receiver == 0) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -13042,7 +13017,6 @@ pub const MetadataHttpService = struct {
     pub fn publishStatementSplit(self: anytype, term: u64, publication: TimelineActivation.Split.Publication, context: api_operation.RequestContext) !void {
         const request = try context.platformDeadline();
         try request.ensureActive();
-        if (!metadata_api.statement_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
         if (request.deadline_ns == null or publication.table == 0 or publication.owners.len > 4096) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -13120,10 +13094,6 @@ pub const MetadataHttpService = struct {
         const bytes = pending orelse return error.MissingStatementPreparation;
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (initial) |expected| try expected.check(plan);
-        // A replacement leader must support the mounted command before
-        // draining anyone, even when the initial CAS is already durable.
-        if (plan.usesQuePaxa() and !metadata_api.statement_decoder_ready)
-            return error.TableTopologyProtocolUpgradeRequired;
         phase = .drain;
         try driver.drainOwners(a, plan);
         phase = .collect;
@@ -13748,7 +13718,6 @@ pub const MetadataHttpService = struct {
         const contract = row.table_contract;
         const table = try store.getTable(a, self.metadata_group_id, contract.table_id) orelse return false;
         if (table.statement_timeline == null) return false;
-        if (!metadata_api.statement_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
         if (!std.mem.eql(u8, table.name, contract.table_name)) return error.InvalidTableTransitionFence;
         return true;
     }
@@ -14814,7 +14783,7 @@ pub const MetadataHttpService = struct {
             slot.node_id = node_id;
             if (node_id == local_node_id) {
                 slot.status = .{
-                    .statement_decoder = metadata_api.statement_decoder_ready,
+                    .statement_decoder = true,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,
@@ -23709,14 +23678,12 @@ test "statement recovery rehydrates repeated split attempts without an empty pro
 test "statement recovery cursor carries only the physical queue key across the projection wire" {
     const a = std.testing.allocator;
     const wire = @import("storage/raft_apply_contract.zig");
-    inline for (.{ "statement_fresh_page", "statement_pending_page" }) |tag| {
-        const input = @unionInit(wire.CatalogProjectionRequest, tag, @as(u64, 93));
-        const data = try std.json.Stringify.valueAlloc(a, input, .{});
-        defer a.free(data);
-        const decoded = try std.json.parseFromSlice(wire.CatalogProjectionRequest, a, data, .{});
-        defer decoded.deinit();
-        try std.testing.expectEqual(93, @field(decoded.value, tag));
-    }
+    const input = wire.CatalogProjectionRequest{ .statement_fresh_page = 93 };
+    const data = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(data);
+    const decoded = try std.json.parseFromSlice(wire.CatalogProjectionRequest, a, data, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(93, decoded.value.statement_fresh_page);
 }
 
 test "statement recovery selects mounted commands from the entire durable cover" {
@@ -23880,37 +23847,32 @@ test "statement recovery drains only completed fresh activations and yields on a
     };
     var cursor = Cursor{};
     var burst = Worker{};
-    try cursor.drain(&burst, true);
+    try cursor.drain(&burst);
     try std.testing.expectEqual(Cursor.batch_limit, burst.calls);
     try std.testing.expectEqual(Cursor.yield_ns, cursor.takeRetryDelayNs());
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
 
     var slow = Worker{ .cost = Cursor.batch_ns };
-    try cursor.drain(&slow, true);
+    try cursor.drain(&slow);
     try std.testing.expectEqual(1, slow.calls);
     try std.testing.expectEqual(Cursor.yield_ns, cursor.takeRetryDelayNs());
-    var recover = Worker{};
-    try cursor.drain(&recover, false);
-    try std.testing.expectEqual(1, recover.calls);
-    try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
-
     // A blocked restore advanced the seek, but did not complete. Leave its
     // successor for the next scheduled turn and do not wrap into a hot loop.
     var waiting = Worker{ .actions = &.{ .completed, .blocked, .completed, .empty } };
-    try cursor.drain(&waiting, true);
+    try cursor.drain(&waiting);
     try std.testing.expectEqual(2, waiting.calls);
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
-    try cursor.drain(&waiting, true);
+    try cursor.drain(&waiting);
     try std.testing.expectEqual(4, waiting.calls);
     try std.testing.expectEqual(0, cursor.after);
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
 
     var repeated = Worker{ .actions = &.{ .completed, .repeated } };
-    try cursor.drain(&repeated, true);
+    try cursor.drain(&repeated);
     try std.testing.expectEqual(2, repeated.calls);
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
     var stopping = Worker{ .actions = &.{ .completed, .canceled } };
-    try std.testing.expectError(error.Canceled, cursor.drain(&stopping, true));
+    try std.testing.expectError(error.Canceled, cursor.drain(&stopping));
     try std.testing.expectEqual(2, stopping.calls);
     try std.testing.expectEqual(std.time.ns_per_s, cursor.takeRetryDelayNs());
 
@@ -23927,43 +23889,14 @@ test "statement recovery follows the durable queue without catalog discovery" {
             return after.*;
         }
     };
-    const Recover = struct {
-        markers: bool = false,
+    var store = Fresh{};
+    var cursor = Cursor{};
+    for (1..4) |id| try std.testing.expectEqual(@as(?u64, id), try cursor.next(&store, 1, .{}));
 
-        fn nextFreshStatement(self: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
-            if (!self.markers) return null;
-            after.* += 1;
-            return after.*;
-        }
-
-        fn nextPendingStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
-            // Two pages of receipts followed by one unresolved preparation.
-            after.* = @min(after.* + 32, 66);
-            return if (after.* == 66) 66 else null;
-        }
-    };
-    // Neither store implements catalog discovery. Normal creation never
-    // even needs to know how to walk historical preparation receipts.
-    var fresh_store = Fresh{};
-    var recovering_store = Recover{};
-    var fresh = Cursor{};
-    var recovering = Cursor{};
-    for (1..4) |id| try std.testing.expectEqual(@as(?u64, id), try fresh.next(&fresh_store, 1, .{}, true));
-    for (1..3) |step| {
-        try std.testing.expect(try recovering.next(&recovering_store, 1, .{}, false) == null);
-        try std.testing.expectEqual(step * 32, recovering.pending_after);
-        try std.testing.expectEqual(0, recovering.after);
-    }
-    try std.testing.expectEqual(@as(?u64, 66), try recovering.next(&recovering_store, 1, .{}, false));
-
-    // A replacement decoder finds a pre-PREPARE obligation immediately.
-    // A full initialization backlog cannot indefinitely skip prior votes.
-    recovering_store.markers = true;
-    recovering = .{};
-    for ([_]u64{ 1, 2, 3, 4, 5, 66 }) |table|
-        try std.testing.expectEqual(@as(?u64, table), try recovering.next(&recovering_store, 1, .{}, false));
-    try std.testing.expectEqual(5, recovering.after);
-    try std.testing.expectEqual(66, recovering.pending_after);
+    // The cursor is process-local. Losing it must revisit the first
+    // unfinished CREATE rather than requiring discovery by table name.
+    var replacement = Cursor{};
+    try std.testing.expectEqual(@as(?u64, 1), try replacement.next(&store, 1, .{}));
 }
 
 test "statement recovery requires timeline preparation and preserves activation across service rounds" {
@@ -24040,11 +23973,6 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const bytes = try std.json.Stringify.valueAlloc(a, missing, .{});
         defer a.free(bytes);
         const prepare = metadata_storage.TransitionCommand{ .prepare_statement_timeline = bytes };
-        if (comptime !metadata_api.statement_decoder_ready) {
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, svc.proposeTransitionCommandAndWaitApplied(prepare));
-            try std.testing.expectEqualDeep(idle, try store.statementProtocol(group, .{}));
-            return;
-        }
         const receipt = try svc.proposeTransitionCommandAndWaitApplied(prepare);
         const prepared = try store.statementProtocol(group, .{});
         try std.testing.expect(prepared.format != .none);
@@ -24092,8 +24020,6 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const basis = (try store.statementBase(group, incarnation, docs_id, &.{100}, &route, .{})) orelse return error.MissingStatementRoute;
         try std.testing.expectEqualDeep(initial, basis);
         try std.testing.expect(try store.getStatementPreparationWithBudget(alias_alloc, group, docs_id, .{}) == null);
-        if (comptime !@hasDecl(@import("root"), "qualify_statement_timeline")) return error.SkipZigTest;
-        try std.testing.expect(metadata_api.statement_decoder_ready);
         const Receiver = struct {
             const local = @import("antfly_local_sources");
             const activation = @import("storage/statement_activation.zig");

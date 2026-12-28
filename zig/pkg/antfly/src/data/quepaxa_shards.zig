@@ -472,7 +472,7 @@ pub const Host = struct {
             // Each still repairs and captures its own application snapshot.
             .batch_read_probes = true,
             .decoder_version = table.decoder_version,
-            .statement_profile = @import("../common/data_raft_protocol.zig").advertised_mounted_timeline,
+            .statement_profile = @import("../common/data_raft_protocol.zig").mounted_timeline_profile,
             .statement_install_format = @import("../common/data_raft_protocol.zig").statement_install_format,
         };
     }

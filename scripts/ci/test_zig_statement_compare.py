@@ -147,6 +147,7 @@ class ComparisonTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name).resolve()
         self.builds = []
+        self.sources = {}
         self.launches = []
         self.changed = False
         self.report = None
@@ -154,7 +155,9 @@ class ComparisonTests(unittest.TestCase):
             compare.ROOT: "candidate",
             self.root / "base": "base",
             self.root / "release": "release",
+            self.root / "disabled": compare.DISABLED_COMMIT,
         }
+        self.disabled_ancestors = {"base"}
         self.dirty = None
         self.ancestors = {"base", "release"}
 
@@ -194,12 +197,19 @@ class ComparisonTests(unittest.TestCase):
 
     def git(self, path, *args):
         if args[0] == "status":
-            dirty = path == self.dirty or (self.changed and self.builds)
+            dirty = path == self.dirty or (
+                self.changed and self.builds and path == self.root / "disabled"
+            )
             return " M dirty" if dirty else ""
         if args[0] == "diff":
             return ""
+        if args == ("rev-parse", "--show-toplevel"):
+            return str(path)
         if args == ("rev-parse", "HEAD"):
             return self.heads[path]
+        if args[0] == "merge-base" and path == self.root / "disabled":
+            self.assertEqual(args[2], compare.DISABLED_COMMIT)
+            return args[1] if args[1] in self.disabled_ancestors else "fork"
         self.assertEqual(path, compare.ROOT)
         if args[0] == "merge-base":
             self.assertEqual(args[2], self.heads[compare.ROOT])
@@ -213,6 +223,7 @@ class ComparisonTests(unittest.TestCase):
 
     def build(self, source, dest, cmd, env):
         self.builds.append(dest.name)
+        self.sources[dest.name] = source
         (dest / "antfly").write_bytes(dest.name.encode())
         return True
 
@@ -234,9 +245,11 @@ class ComparisonTests(unittest.TestCase):
         # An excluded measurement must not invalidate the build.
         return SimpleNamespace(returncode=1)
 
-    def invoke(self, directory, *args, expected=1):
+    def invoke(self, directory, *args, expected=1, disabled="disabled"):
         output = self.root / directory
         argv = ["compare", str(self.root / "base"), str(output), *args]
+        if disabled is not None:
+            argv.extend(["--disabled-root", str(self.root / disabled)])
         with (
             patch.object(sys, "argv", argv),
             patch.multiple(
@@ -264,13 +277,75 @@ class ComparisonTests(unittest.TestCase):
         revision = "0e5d52801b" + "0" * 30
         self.heads[self.root / "base"] = revision
         self.ancestors.add(revision)
+        self.disabled_ancestors.add(revision)
         result = self.invoke("historical", "--base-ref", revision[:10])
         self.assertEqual(result["base_commit"], revision)
         self.assertEqual(self.builds, ["upstream", "off", "fresh"])
         with self.assertRaises(SystemExit):
             self.invoke("release", "--size", "release", "--base-ref", revision[:10])
 
-    def test_release_baseline_uses_only_v03_and_candidate_arms(self):
+    def test_native_candidate_and_historical_control_have_separate_sources(self):
+        self.report = release_report
+        with (
+            patch.dict(compare.SIZES, release=(120000, 16, 100)),
+            patch.dict(compare.os.environ, ANTFLY_STATEMENT_PHASES="1"),
+        ):
+            result = self.invoke("ordered", "--size", "release", expected=0)
+        self.assertEqual(
+            self.sources,
+            {
+                "upstream": self.root / "base",
+                "off": self.root / "disabled",
+                "fresh": compare.ROOT,
+            },
+        )
+        self.assertEqual(self.builds, list(compare.ARMS))
+        self.assertEqual(result["disabled_commit"], compare.DISABLED_COMMIT)
+        self.assertEqual(
+            [r["arm"] for r in result["runs"]], self.builds + self.builds[::-1]
+        )
+        expected = {
+            "upstream": [],
+            "off": [
+                "-Dstatement-timeline=off",
+                "-Dstatement-terminal-trace=false",
+                "-Dstatement-ordered-apply=true",
+            ],
+            "fresh": ["-Dstatement-terminal-trace=false"],
+        }
+        for arm, artifact in result["binaries"].items():
+            self.assertEqual(artifact["commit"], self.heads[self.sources[arm]])
+            command = artifact["build"]
+            for flag in ("-Dstrip=true", "-j1", "--release=fast"):
+                self.assertIn(flag, command)
+            self.assertEqual(
+                [flag for flag in command if flag.startswith("-Dstatement-")],
+                expected[arm],
+            )
+        for run, env in zip(result["runs"], self.launches):
+            self.assertEqual(run["commit"], self.heads[self.sources[run["arm"]]])
+            self.assertEqual(run["arm"], env["ANTFLY_COMPARISON_ARM"])
+            self.assertNotIn("ANTFLY_STATEMENT_PHASES", env)
+
+    def test_disabled_control_requires_separate_clean_pinned_main_checkout(self):
+        for root in (None, "base", compare.ROOT, "release"):
+            with self.subTest(root=root), self.assertRaises(SystemExit):
+                self.invoke("invalid", disabled=root)
+        self.dirty = self.root / "disabled"
+        with self.assertRaises(SystemExit):
+            self.invoke("invalid")
+        self.dirty = None
+        self.heads[compare.ROOT] = compare.DISABLED_COMMIT
+        with self.assertRaises(SystemExit):
+            self.invoke("invalid")
+        self.heads[compare.ROOT] = "candidate"
+        self.disabled_ancestors.clear()
+        with self.assertRaises(SystemExit):
+            self.invoke("invalid")
+        self.assertFalse(self.builds)
+        self.assertFalse((self.root / "invalid").exists())
+
+    def test_release_baseline_uses_v03_and_historical_control(self):
         self.heads[self.root / "base"] = "release"
         self.ancestors.remove("base")
         self.report = release_report
@@ -443,6 +518,8 @@ class ComparisonTests(unittest.TestCase):
 
     def test_release_rejects_wrong_sources_platform_or_artifacts(self):
         prior = self.invoke("first", "--size", "release")
+        sources = {arm: (root, self.heads[root]) for arm, root in self.sources.items()}
+        self.assertTrue(compare.exact_build(prior, prior, sources))
         changes = dict(
             candidate="other",
             built_candidate="old",
@@ -451,6 +528,7 @@ class ComparisonTests(unittest.TestCase):
             base_arm="v03",
             base_commit="old",
             upstream="old",
+            disabled_commit="old",
             release_line="other",
             host_id="other",
             host="linux",
@@ -462,7 +540,7 @@ class ComparisonTests(unittest.TestCase):
         for field, value in changes.items():
             with self.subTest(field=field):
                 wrong = dict(prior, **{field: value})
-                self.assertFalse(compare.exact_build(wrong, prior, compare.ARMS))
+                self.assertFalse(compare.exact_build(wrong, prior, sources))
 
         first = self.root / "first"
         reuse = ("--size", "release", "--reuse", str(first))
@@ -470,6 +548,12 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.invoke("changed", *reuse)
         (first / "fresh/antfly").write_bytes(b"fresh")
+        prior["binaries"]["off"]["commit"] = "candidate"
+        self.assertFalse(compare.exact_build(prior, prior, sources))
+        (first / "manifest.json").write_text(json.dumps(prior))
+        with self.assertRaises(SystemExit):
+            self.invoke("wrong-off", *reuse)
+        prior["binaries"]["off"]["commit"] = compare.DISABLED_COMMIT
         prior["binaries"]["off"]["build"].remove("-Dstrip=true")
         (first / "manifest.json").write_text(json.dumps(prior))
         with self.assertRaises(SystemExit):

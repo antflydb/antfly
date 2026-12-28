@@ -119,10 +119,6 @@ pub const statement_install_format: u16 = 6;
 // The packet's own batch floor is negotiated separately.
 // Profile 17 orders typed history and source controls on activated roots.
 pub const statement_v1_profile: u16 = 17;
-pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
-    (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
-pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
-
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -245,7 +241,6 @@ pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
 // Mounted peers must interpret the same prepared-vote envelopes as Raft.
 // Profile 19 requires the same owner controls on mounted cuts.
 pub const mounted_timeline_profile: u16 = 19;
-pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
 // Mixed split decisions carry authenticated mounted parent prefixes.
 // Probe every voter before admission and retain the floor on replay.
 pub const mounted_successor_batch_floor: u16 = mounted_timeline_batch_floor + 1;
@@ -298,21 +293,6 @@ pub const batch_history_retained_enrollment_protocol_version: u16 = 52;
 pub const batch_exact_prepare_protocol_version: u16 = 51;
 /// Version 50 atomically captures and releases bootstrap images in data Raft.
 pub const batch_history_bootstrap_protocol_version: u16 = 50;
-/// The v0.3.x line used barriers 31 through 34 for scalar-window retirement,
-/// OCR recovery, visual descriptions and caption selection. A persisted
-/// barrier from those releases proves no completion or history support.
-pub const released_scalar_window_decoder: u16 = 31;
-pub const released_caption_selection_decoder: u16 = 34;
-
-/// Only these released builds can receive an unlabelled ordinary row.
-/// A missing probe or an intermediate value cannot authorize a downgrade.
-pub fn releasedRowDecoder(version: u16) bool {
-    return switch (version) {
-        released_scalar_window_decoder, released_caption_selection_decoder => true,
-        else => false,
-    };
-}
-
 /// Completion admission, publication, participant recovery and root policy
 /// ship together. Require a fresh all-member barrier before using any of them.
 pub const batch_completion_admission_protocol_version = batch_history_control_protocol_version;
@@ -610,11 +590,10 @@ test "raft batch scoped source attempts require protocol 39 before every phase" 
 // root. Keep the protocol and coordinator tests with the consumer.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
-    test "data raft protocol distinguishes released row decoders from history activation" {
+    test "data raft protocol requires labelled rows before history activation" {
         const expect = @import("std").testing.expect;
-        for ([_]u16{ 0, 30, 32, 33, 35, batch_row_producer_protocol_version, batch_protocol_version }) |version| try expect(!releasedRowDecoder(version));
         for ([_]u16{ 31, 34 }) |version| {
-            try expect(releasedRowDecoder(version));
+            try expect(version < batch_row_producer_protocol_version);
             try expect(version < batch_history_control_protocol_version);
             try expect(version < batch_history_policy_protocol_version);
             try expect(version < batch_completion_admission_protocol_version);

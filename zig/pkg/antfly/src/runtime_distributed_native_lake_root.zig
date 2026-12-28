@@ -16,9 +16,6 @@
 //! Compiled owner of the distributed runtime entry points.
 
 const options = @import("build_options");
-pub const statement_decoder = @hasDecl(options, "statement_decoder") and options.statement_decoder;
-pub const statement_fresh = @hasDecl(options, "statement_fresh") and options.statement_fresh;
-pub const statement_ordered_apply = @hasDecl(options, "statement_ordered_apply") and options.statement_ordered_apply;
 pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
 pub const statement_test_faults = @hasDecl(options, "statement_test_faults") and options.statement_test_faults;
 pub const antfly_sources = @import("source_owner_control.zig");

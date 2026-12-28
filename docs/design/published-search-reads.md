@@ -6,7 +6,7 @@ Build and diagnose on main only until the main candidate passes the
 architecture and workload gates. Then backport the qualified changes
 together and independently qualify the release branch. Check a release gate only after **both** branches
 pass, with commands and revisions in the [evidence](#current-evidence). Historical
-results apply only to the tested revision. **Distributed activation remains opt-in.**
+results apply only to the tested revision. **Native visibility is mandatory for distributed document tables on main.**
 
 ### Current acceptance criteria
 
@@ -20,13 +20,13 @@ to look up prior results and superseded designs.
 | Capability | Main implementation | Evidence still required |
 | --- | --- | --- |
 | Simplification | Main uses one decoder vote, durable format and decision path. The query publication archive is removed. | Test both consensus engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
-| Native visibility | Fresh distributed tables use a durable timeline when enabled. Keep Lite compatible. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
+| Native visibility | Raft and QuePaxa initialize a durable timeline on CREATE. Lite keeps its existing native path. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
 | Statement execution | Primary, index and temporal readers belong to one statement. Exact fallback keeps the same cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
 | Bounded lifetime | Sealed windows coalesce independently of active writes. Maintenance shares bounded worker capacity. | Require writer progress, release on cancellation or failure, and two independent zero-debt observations within 30 seconds after the last confirmed write. Check memory, WAL and compaction pressure. |
 | Diagnostics and speed | Query profiles and transaction timings feed the local qualification harness. | Correlate slow requests and their critical workers. Compare identical optimized 120k workloads without competing builds. Report cold and steady-state latency separately. |
 | Authorization and applications | Local native Sources checks cover scoped text and external vectors. | Require no results after revocation and no cross-user leakage through search or delivery. Verify Engineering, private Drive, Calendar, Gmail and delegated Slack with two consenting accounts. |
-| Rollout | Default activation and release remain pending. | Qualify main before backporting. Independently test v0.3.x before merge and RC. Validate development and the managed deployment before promotion. |
+| Rollout | The native-only build needs release qualification. | Qualify main before backporting. Independently test v0.3.x before merge and RC. Validate development and the managed deployment before promotion. |
 
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
@@ -44,6 +44,12 @@ are engineering objectives. Investigate material regressions on comparable
 workloads and report outliers separately from correctness failures.
 
 ## Current evidence
+
+The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
+are reference results. Requalify the native build with the standard test
+runner, including cold replacement of a voting majority, recovery between
+CREATE and PREPARE, ordered WAL dispatch and independent Lite reopen.
+Missing timeline proofs must fail the distributed fixture.
 
 [Upstream integration and protocol cleanup](published-search-reads-evidence.md#main-run-2127m5)
 cover the merge through `5edcd14af2`. Rerun the post-commit receipt and
@@ -183,8 +189,12 @@ scripts/ci/zig-statement-ladder.sh release
 ```
 
 Use `scripts/ci/zig-statement-compare.py` with a clean upstream checkout,
-a new results directory and `--size release`. Keep unmodified, disabled
-and fresh results separate. Record failures, skipped arms, reader cadence,
+a new results directory, `--disabled-root PATH` and `--size release`.
+Give the supervisor a separate clean detached worktree of `5edb82f473`
+for the historical disabled arm. The common main baseline for that
+comparison is `5f8050c0bc`. Only the historical checkout receives the old
+build flags. The fresh arm always uses the native production path.
+Compare unmodified, disabled and fresh results separately. Record failures, skipped arms, reader cadence,
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
 speedup. Include the release line when backport qualification begins.

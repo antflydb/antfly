@@ -7,6 +7,18 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m6 through 2127m9
+
+These are pre-cutover measurements on the dedicated validation worktree
+using serial stripped builds. At `85e56d1806`, the hourly and QuePaxa
+proof suites passed 67 and 50 tests respectively. An owner filter matched
+no tests and was corrected. At `56ed76942d`, 55 owner, 266 focused,
+152 join and 144 ranked checks passed without leaks. Following the merge
+of `5f8050c0bc`, the workspace fixture needed a compile fix. At
+`5edb82f473` the rerun passed 144 ranked, 153 join and 3 public checks,
+including cleanup after an unadmitted join. These results do not qualify
+the subsequent removal of the build switches.
+
 ## Implementation and qualification evidence
 
 ### Main run 2127m5

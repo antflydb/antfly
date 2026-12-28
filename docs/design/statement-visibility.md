@@ -2,26 +2,40 @@
 
 Design target for [#2172](https://github.com/antflydb/antfly/issues/2172)
 on main and v0.3.x. Track deployment and evidence in the
-[release checklist](published-search-reads.md). Fresh Raft and QuePaxa tables
-initialize their own timeline when activation is enabled. Existing Lite
-databases retain their native single-statement capability. No installed
-distributed fleet requires a background nomination or migration sweep.
-Never infer a new timeline from an existing table's local counters.
+[release checklist](published-search-reads.md). On main, Raft and QuePaxa use
+one visibility protocol for distributed document tables. Lite retains
+its existing file format and native single-statement reads.
+
+## Initialization and recovery
+
+CREATE reserves the table identity and writes a durable initialization
+key in the same metadata transaction. The key survives PREPARE, owner
+changes and metadata snapshots. The final transaction publishes the
+verified timeline, records the receipt and removes the key. A new
+coordinator resumes this bounded queue and the independent split queue.
+No table scan, name-based enrollment, read-triggered metadata write or
+inference from unrelated local counters is permitted.
+
+An eligible distributed table cannot serve while initialization is
+pending. Missing work, conflicting placement and incomplete decoder or
+ownership evidence fail closed. The owner registration authenticates a
+physical storage root. It is still required after removing the optional
+table activation policy. The same executable handles both initial
+creation and recovery. Rollback to a decoder unable to verify the
+persisted protocol is unsupported.
+
+Linked Raft WAL storage dispatches ordered work through bounded workers.
+The Raft driver still owns placement installation and snapshots. File-image
+hosts and QuePaxa retain their storage-specific application contracts.
 
 ## Qualification controls
 
-Use `-Dstatement-timeline=fresh` for a new distributed test cluster.
-The `recover` mode finishes durable CREATE reservations and preparations
-after restart or leadership change. It never reserves new tables.
-The `off` build is a comparison control. Creating a
-table establishes its identity. Reads and table names cannot enroll a
-table or create a timeline.
-
 `-Dstatement-terminal-trace=true` enables diagnostics. Tests that pause
 storage or suppress transaction delivery must also pass
-`-Dstatement-test-faults=true` at build time. This option requires both
-fresh mode and tracing. Use fault-enabled binaries only on isolated
-fixtures. Build the release and performance controls without injection.
+`-Dstatement-test-faults=true`. Fault injection requires tracing. Only use
+fault-enabled binaries on isolated fixtures. Build release and performance
+controls without injection. The disabled benchmark arm uses a separate
+pre-cutover revision documented in the release checklist.
 
 ## Decision and evidence
 

@@ -143,10 +143,10 @@ def hourly_fixture(name):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated timeline fixture",
 )
 def test_hourly_owner_replacement(replicated_cluster):
-    """Keep the default-to-default control independent of the recovery build."""
+    """Check data and metadata replacement while retaining a live majority."""
     _owner_replacement(replicated_cluster)
 
 
@@ -155,18 +155,8 @@ def test_hourly_owner_replacement(replicated_cluster):
     reason="requires the isolated Raft qualification cluster",
 )
 def test_hourly_recover_owner_replacement(replicated_cluster):
-    """Rollback must serve existing timelines without reserving new ones."""
-    recover = os.environ.get("ANTFLY_HOURLY_RECOVER_BIN")
-    assert recover and os.path.isabs(recover), "set ANTFLY_HOURLY_RECOVER_BIN"
-    assert os.path.isfile(recover) and os.access(recover, os.X_OK)
-    for prefix in (
-        replicated_cluster.data_command_prefix,
-        replicated_cluster.metadata_command_prefix,
-    ):
-        assert not os.path.samefile(recover, prefix[0]), (
-            "expected a separate recover build"
-        )
-    _owner_replacement(replicated_cluster, recover=recover)
+    """Cold voters serve the installed timeline and initialize the next CREATE."""
+    _owner_replacement(replicated_cluster, cold_voters=True)
 
 
 def _statement_ready(session, url, name, table_id):
@@ -178,7 +168,7 @@ def _statement_ready(session, url, name, table_id):
     return table.get("statement_ready")
 
 
-def _owner_replacement(cluster, *, recover=None):
+def _owner_replacement(cluster, *, cold_voters=False):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
@@ -245,12 +235,6 @@ def _owner_replacement(cluster, *, recover=None):
             )
             return token
 
-        # Reuse the victim's Raft directory. A recovery-only replacement
-        # must serve the timeline installed by the fresh CREATE build.
-        if recover:
-            cluster.data_command_prefix = (recover, "data")
-            cluster.metadata_command_prefix = (recover, "metadata")
-
         first = "2026-12-01T08:00:00Z"
         second = "2026-12-01T09:00:00Z"
         write(0, first)
@@ -307,26 +291,19 @@ def _owner_replacement(cluster, *, recover=None):
         finally:
             cluster.restart_crashed_node(metadata=True, index=metadata_id - 1)
         verify((victim + 2) % 3, third, newest)
-        if recover:
-            # Reopening a follower alone does not exercise metadata leadership.
-            # Reopen every voter on its original disk so any election, including
-            # during CREATE, can only choose a recovery-only leader.
+        if cold_voters:
+            # Restart every metadata voter on its own disk. No live process
+            # may supply a previous CREATE decision or admission hint.
             cluster.restart_cold_majority(metadata=True, voters=(0, 1, 2))
             assert cluster.metadata_leader_id(timeout_s=60) in (1, 2, 3)
-            assert all(recover in proc.args for proc in cluster.metadata_procs)
-            assert recover in cluster.data_procs[victim].args
-
-            # Compare identical definitions on the same API process. A copied
-            # fresh binary also serves the old table, but would mark the new one.
-            control = name + "_recover"
+            control = name + "_cold"
             control_url = f"{cluster.data_api_urls[victim]}/tables/{control}"
             control_id, control_groups = create(control)
             assert control_id != table_id
             assert _statement_ready(s, urls[victim], name, table_id) is True
-            assert _statement_ready(s, control_url, control, control_id) is None
+            assert _statement_ready(s, control_url, control, control_id) is True
             probe = s.post(control_url + "/query", json=query, timeout=30)
-            state = activated_read(probe, len(control_groups), mode="published")
-            assert state == "legacy", state
+            assert fresh_roster(probe, len(control_groups)) == control_groups
 
             fourth = "2026-12-01T11:00:00Z"
             write(victim, fourth)
@@ -334,12 +311,14 @@ def _owner_replacement(cluster, *, recover=None):
             assert issued[final] > issued[newest]
             for index in range(3):
                 verify(index, fourth, final)
-            print("hourly recovery-only replacements served and advanced the floor")
+            print(
+                "hourly cold replacements initialized a new table and advanced the original floor"
+            )
 
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated timeline fixture",
 )
 def test_hourly_restore_forks_timeline(replicated_cluster):
     cluster = replicated_cluster

@@ -496,10 +496,6 @@ pub const RaftApplyStore = struct {
         return self.statementPage(group, after, .{ .statement_fresh_page = after.* }, budget);
     }
 
-    pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
-        return self.statementPage(group, after, .{ .statement_pending_page = after.* }, budget);
-    }
-
     pub fn nextDecidedStatementSplit(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
         return self.statementPage(group, after, .{ .statement_split_page = after.* }, budget);
     }

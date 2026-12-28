@@ -61,10 +61,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = if (@import("api.zig").statement_decoder_ready)
-        topology_protocol.quepaxa_mounted_split_version
-    else
-        topology_protocol.guarded_vector_merge_version;
+    pub const decoder_version = topology_protocol.quepaxa_mounted_split_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };
@@ -79,11 +76,12 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
-    const api = @import("api.zig");
     try testing.expect(Application.decoder_version >= topology_protocol.guarded_vector_merge_version);
-    try testing.expectEqual(api.statement_decoder_ready, Application.decoder_version >= topology_protocol.quepaxa_statement_activation_version);
-    try testing.expectEqual(api.statement_decoder_ready, Application.decoder_version >= topology_protocol.quepaxa_statement_parents_version);
-    try testing.expectEqual(api.statement_decoder_ready, Application.decoder_version >= topology_protocol.quepaxa_mounted_split_version);
+    try testing.expect(Application.decoder_version >= topology_protocol.quepaxa_statement_activation_version);
+    try testing.expect(Application.decoder_version >= topology_protocol.quepaxa_statement_parents_version);
+    const mounted = topology_protocol.quepaxa_mounted_split_version;
+    try testing.expectEqual(@as(?u16, mounted), catalog.catalogDecoderVersion(mounted));
+    try testing.expect(Application.decoder_version >= mounted);
     // A proof can be checked under a higher active floor without being an
     // independently admissible activation. Keep these two cases distinct.
     inline for (comptime @import("std").meta.tags(ProofPolicy).*) |policy| {

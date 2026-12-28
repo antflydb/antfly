@@ -27891,9 +27891,7 @@ pub const ApiHttpServer = struct {
             source.destination_relation_oid = selected;
             next_relation_oid = selected + 1;
         }
-        if (comptime @hasDecl(@import("root"), "statement_fresh") and @import("root").statement_fresh) {
-            for (sources) |*source| source.fresh_timeline = self.cfg.deployment_mode != .standalone;
-        }
+        for (sources) |*source| source.distributed = self.cfg.deployment_mode != .standalone;
         const selection = try driver.buildPlan(a, id, digest, sources, snapshot.tables, snapshot.ranges, req.restore_mode orelse "fail_if_exists");
         var plan = selection.plan orelse {
             // No reservation or owner side effect exists. A skipped no-op is

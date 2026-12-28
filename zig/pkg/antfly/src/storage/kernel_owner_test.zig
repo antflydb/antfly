@@ -7314,13 +7314,12 @@ test "selected owner readiness compiled timeline preparation survives store repl
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
-    if (@import("../metadata/api.zig").statement_decoder_ready) {
-        const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
-        try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
-        try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
-    } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.snapshotBuilder().proposalAdmission(group));
+    const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
+    try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
+    try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));
+    try std.testing.expectError(error.ConflictingMetadataAdmission, reopened.snapshotBuilder().proposalAdmission(group + 1));
     const observed = try reopened.statementProtocol(group, .{});
-    try std.testing.expect(observed.format != .none);
+    try std.testing.expectEqual(.timeline, observed.format);
     try std.testing.expectEqualDeep(incarnation, observed.incarnation.?);
     const recovered = try reopened.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
     defer a.free(recovered);
@@ -7329,7 +7328,9 @@ test "selected owner readiness compiled timeline preparation survives store repl
     // A fresh coordinator may resume this intent, never start over.
     try std.testing.expect(try reopened.statementBase(group, incarnation, 9, &ids, &ranges, .{}) == null);
     var cursor: u64 = 0;
-    try std.testing.expectEqual(@as(?u64, 9), try reopened.nextPendingStatement(group, &cursor, .{}));
+    // A direct upsert has no CREATE reservation. Its receipt is available
+    // by ID, but cannot nominate the table for initialization.
+    try std.testing.expect(try reopened.nextFreshStatement(group, &cursor, .{}) == null);
 }
 
 test "selected owner readiness compiled projections retain independent query control versions" {

@@ -30,9 +30,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# The last checkout with an activation switch. New builds are native-only.
+DISABLED_COMMIT = "5edb82f4737bfcd66c1a6d04cf3677881129b846"
 ARMS = ("upstream", "off", "fresh")
 BASE_ARMS = {"origin/main": "upstream", "origin/v0.3.x": "v03"}
-BASELINE_FIELDS = ("base_ref", "base_arm", "base_commit", "upstream")
+BASELINE_FIELDS = ("base_ref", "base_arm", "base_commit", "upstream", "disabled_commit")
 # Rows, ranges, replacement rounds. Change the data volume independently
 # of run length for the isolated and single-client controls.
 SIZES = {
@@ -120,17 +122,19 @@ def read_evidence(path):
     return data if isinstance(data, dict) else None
 
 
-def sources_unchanged(controls, candidate):
-    for path, expected in (*controls.values(), (ROOT, candidate)):
-        if git(path, "rev-parse", "HEAD") != expected or git(
-            path, "status", "--porcelain"
+def sources_unchanged(sources):
+    for arm, (path, expected) in sources.items():
+        if (
+            Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
+            or git(path, "rev-parse", "HEAD") != expected
+            or git(path, "status", "--porcelain", "--untracked-files=normal")
         ):
-            print("Checkout changed during comparison", path)
+            print(f"{arm} requires a clean checkout at {expected}: {path}")
             return False
     return True
 
 
-def exact_build(prior, manifest, arms):
+def exact_build(prior, manifest, sources):
     """Check build provenance independently of any previous timing verdict.
 
     Layout, pacing and control tick are runtime inputs. The caller also checks
@@ -154,7 +158,12 @@ def exact_build(prior, manifest, arms):
         )
         and prior.get("built_candidate", prior["candidate"]) == manifest["candidate"]
         and isinstance(prior.get("binaries"), dict)
-        and set(prior["binaries"]) == set(arms)
+        and set(prior["binaries"]) == set(sources)
+        and all(
+            isinstance(prior["binaries"][arm], dict)
+            and prior["binaries"][arm].get("commit") == commit
+            for arm, (_, commit) in sources.items()
+        )
     )
 
 
@@ -757,6 +766,12 @@ def main():
         "output", type=Path, help="new directory for binaries and reports"
     )
     parser.add_argument(
+        "--disabled-root",
+        type=Path,
+        required=True,
+        help=f"clean checkout of {DISABLED_COMMIT} for the historical off control",
+    )
+    parser.add_argument(
         "--size",
         choices=tuple(SIZES),
         default="small",
@@ -854,28 +869,28 @@ def main():
     else:
         base = remote_commit(args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
-    if baseline == ROOT or candidate == base:
-        parser.error("Use separate baseline and candidate revisions")
-    if git(baseline, "rev-parse", "HEAD") != base or git(
-        baseline, "status", "--porcelain"
-    ):
-        parser.error(f"Baseline must be clean and match {args.base_ref}")
-    if (
-        git(ROOT, "status", "--porcelain")
-        or git(ROOT, "merge-base", base, candidate) != base
-    ):
-        parser.error("Use a clean candidate containing the baseline commit")
-    controls = {}
+    disabled = args.disabled_root.resolve()
+    sources = {}
     if args.release_line:
-        release = args.release_line.resolve()
-        revision = remote_commit("origin/v0.3.x")
-        if git(release, "rev-parse", "HEAD") != revision or git(
-            release, "status", "--porcelain"
-        ):
-            parser.error("Release-line control must be clean and match origin/v0.3.x")
-        controls["v03"] = (release, revision)
-    controls[base_arm] = (baseline, base)
-    arms = (*controls, *ARMS[1:])
+        sources["v03"] = (args.release_line.resolve(), remote_commit("origin/v0.3.x"))
+    sources[base_arm] = (baseline, base)
+    sources["off"] = (disabled, DISABLED_COMMIT)
+    sources["fresh"] = (ROOT, candidate)
+    arms = tuple(sources)
+    roots, revisions = zip(*sources.values())
+    if len(set(roots)) != len(arms) or len(set(revisions)) != len(arms):
+        parser.error("Each comparison arm requires a distinct checkout and revision")
+    if not sources_unchanged(sources):
+        parser.error("Supply clean checkout roots matching the requested revisions")
+    if git(ROOT, "merge-base", base, candidate) != base:
+        parser.error("The candidate must contain the baseline commit")
+    # A v0.3.x backport has its own baseline. The historical off binary
+    # always comes from main, including when comparing a backport.
+    if (
+        base_arm == "upstream"
+        and git(disabled, "merge-base", base, DISABLED_COMMIT) != base
+    ):
+        parser.error("The disabled control must contain the upstream baseline commit")
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
     optimized = args.optimized or args.size == "release"
@@ -886,7 +901,8 @@ def main():
         base_arm=base_arm,
         base_commit=base,
         upstream=base if base_arm == "upstream" else None,
-        release_line=controls["v03"][1] if "v03" in controls else None,
+        release_line=sources["v03"][1] if "v03" in sources else None,
+        disabled_commit=DISABLED_COMMIT,
         candidate=candidate,
         size=args.size,
         layout=args.layout,
@@ -947,7 +963,7 @@ def main():
     prior = None
     if args.reuse:
         prior = json.loads((args.reuse / "manifest.json").read_text())
-        if check_targets and not exact_build(prior, manifest, arms):
+        if check_targets and not exact_build(prior, manifest, sources):
             parser.error(
                 "Release reuse requires a verified build of these exact arms on this host"
             )
@@ -973,7 +989,7 @@ def main():
     for arm in arms:
         dest = output / arm
         dest.mkdir()
-        source = controls[arm][0] if arm in controls else ROOT
+        source, commit = sources[arm]
         wrapper = Path("tools/run_bounded_zig_build.py")
         driver = (
             [sys.executable, str(wrapper), "--"]
@@ -983,12 +999,16 @@ def main():
         cmd = [*driver, "build", "antfly", "-Dstrip=true", "-j1"]
         if optimized:
             cmd.append("--release=fast")
-        if arm not in controls:
+        if arm == "off":
             cmd.extend(
-                [f"-Dstatement-timeline={arm}", "-Dstatement-terminal-trace=false"]
+                [
+                    "-Dstatement-timeline=off",
+                    "-Dstatement-terminal-trace=false",
+                    "-Dstatement-ordered-apply=true",
+                ]
             )
-            if arm == "off":
-                cmd.append("-Dstatement-ordered-apply=true")
+        elif arm == "fresh":
+            cmd.append("-Dstatement-terminal-trace=false")
         binary = dest / "antfly"
         # A prior three-arm run can supply the identical candidate and
         # main binaries while the additional release control builds fresh.
@@ -1000,17 +1020,21 @@ def main():
         ):
             parser.error("Release-line revision changed")
         if reuse:
+            if arm == "fresh":
+                commit = manifest["built_candidate"]
             copy_binary(args.reuse / arm / "antfly", binary)
         else:
-            print(arm, *cmd, flush=True)
+            print(arm, commit, *cmd, flush=True)
             if not build_arm(source, dest, cmd, env):
                 print(f"{arm} build failed. See {dest / 'build.log'}", flush=True)
                 failed = True
                 continue
         digest = executable_digest(binary)
-        artifact = dict(sha256=digest, build=cmd, isolated_workspace=True)
+        artifact = dict(
+            commit=commit, sha256=digest, build=cmd, isolated_workspace=True
+        )
         if reuse and prior["binaries"][arm] != artifact:
-            parser.error(f"{arm} digest or build options changed")
+            parser.error(f"{arm} source, digest or build options changed")
         manifest["binaries"][arm] = artifact
         save()
     # Never spend a release run on duplicate or missing executables.
@@ -1023,12 +1047,12 @@ def main():
     # Seal build provenance before waiting for an idle host. Neither a busy
     # machine nor a missed timing target invalidates an otherwise clean build.
     # Diagnostic reuse of older or different sources cannot certify a new build.
-    if not sources_unchanged(controls, candidate):
+    if not sources_unchanged(sources):
         manifest["complete"] = False
         save()
         return 1
     manifest["build_verified"] = not failed and (
-        prior is None or exact_build(prior, manifest, arms)
+        prior is None or exact_build(prior, manifest, sources)
     )
     save()
     # Mirror the order to expose cache warming and host drift. Never overlap
@@ -1061,6 +1085,7 @@ def main():
                 sample = host_sample()
         run = dict(
             arm=arm,
+            commit=manifest["binaries"][arm]["commit"],
             index=index,
             pre_load=sample["load"],
             before=sample,
@@ -1082,7 +1107,7 @@ def main():
             arm=arm, index=index, progress=str(progress.relative_to(output))
         )
         save()
-        print("Measuring", arm, index, flush=True)
+        print("Measuring", arm, run["commit"], index, flush=True)
         launched = time.monotonic()
         with (dest / f"{index}.log").open("w") as log:
             # The existing supervisor owns a new process group, so a stalled
@@ -1231,7 +1256,7 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    if not sources_unchanged(controls, candidate):
+    if not sources_unchanged(sources):
         failed = True
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.

@@ -2664,7 +2664,7 @@ pub const MetadataHttpServer = struct {
 
     pub fn metadataStatus(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const result = self.readOperations().status(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
-        if (metadata_api.statement_decoder_ready) try ctx.setHeader(metadata_api.statement_decoder_header, metadata_api.statement_decoder_version);
+        try ctx.setHeader(metadata_api.statement_decoder_header, metadata_api.statement_decoder_version);
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }
@@ -7583,6 +7583,7 @@ test "metadata status uses the typed httpx handler" {
     defer resp.deinit();
 
     try std.testing.expectEqual(@as(u16, 200), resp.status.code);
+    try std.testing.expectEqualStrings(metadata_api.statement_decoder_version, resp.headers.get(metadata_api.statement_decoder_header).?);
     try std.testing.expect(std.mem.indexOf(u8, resp.body.?, "\"metadata_group_id\":1900") != null);
 }
 

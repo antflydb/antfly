@@ -92,9 +92,7 @@ pub fn collect(b: *std.Build, step: *std.Build.Step, audit: *std.Build.Step.Run,
                     }
                 }
             } else {
-                // The qualification wrapper reexports the same main and inventory flags.
-                if (!std.mem.endsWith(u8, runner_path, "antfly-embedded/src/test_runner.zig") and
-                    !std.mem.endsWith(u8, runner_path, "antfly-embedded/src/statement_test_runner.zig"))
+                if (!std.mem.endsWith(u8, runner_path, "antfly-embedded/src/test_runner.zig"))
                     @panic("unit inventory needs an adapter for this test runner");
                 // Preserve actual filters on simple runners and linked executables.
                 for (run.argv.items) |value| switch (value) {
