@@ -956,13 +956,25 @@ disable the feature. Review data handling for that destination before enabling
 it. A model change applies to the next explicit comparison after rollout.
 Refresh an open review if its model or page has changed.
 
-The comparison sends the candidate and both reference transcripts to the
-configured service on request. It sends no page images, keys for reading the
-corpus, or human decisions. The server verifies the current page and review
+The default comparison sends only the candidate and both reference
+transcripts. An optional, separately confirmed action also sends the page
+image to the configured model. Neither action sends corpus credentials or
+human decisions. The server verifies the current page and review
 version and bounds input, response size, concurrency and duration. The
 result is an unverified checklist displayed as plain text. It never fills
 a correction, changes the review journal or queues OCR. Check the original
 and use the normal authenticated controls for a decision.
+
+For image comparison, use a vision-capable model and mount a private,
+read-only directory on Admin at `GREPSTEIN_ADVISOR_PAGE_DIR`. Only a trusted
+renderer should write this directory. Verify the processing PDF's SHA-256
+against its pinned locator and render the visible, redacted page into
+`<pdf-sha256>/<one-based-page-within-this-pdf>.png`. Use the actual processing
+window, so original page 26 in a window starting at 26 uses `1.png`. Limit
+each PNG to 3 MiB, 4 megapixels and 4096 pixels per side. Admin checks the
+page binding and image digest again before sending a freshly encoded PNG.
+Unavailable images leave the text comparison available. No reviewer can
+submit an arbitrary URL or upload an image to the advisor.
 
 ### Investigating incomplete OCR
 

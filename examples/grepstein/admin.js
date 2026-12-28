@@ -97,6 +97,7 @@
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
           node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
+          node(result,"p","This batch shows failures first, then disputed readings, unverified text layers and footer-only pages.");
           const filters = new Map();
           const filter = node(result,"select");
           filter.setAttribute("aria-label","Filter this batch by reason");
@@ -107,7 +108,7 @@
           const seen = new Set();
           for (const entry of data.items) {
             const card = node(result,"article");
-            const reasons = [...new Set([entry.status,...(entry.reasons || []),entry.recovery_interruption].filter(Boolean))];
+            const reasons = [...new Set([entry.status,entry.failed_ocr && "failed_ocr",...(entry.reasons || []),entry.recovery_interruption].filter(Boolean))];
             filters.set(card,reasons);
             for (const reason of reasons) if (!seen.has(reason)) { seen.add(reason); node(filter,"option",reason); }
             node(card,"strong",entry.id);
@@ -153,8 +154,10 @@
             for (const [name,status] of Object.entries(data)) {
               if(!name.startsWith("document_")) continue;
               const queryable = status?.milestones?.queryable?.reached ?? status?.readiness?.queryable ?? status?.queryable;
-              const state = queryable===true?"queryable":status?.readiness_state==="failed"?"failed":queryable===false?"building":"unknown";
-              node(result,"p",name+" · "+state+" · "+(status?.doc_count??"unknown")+" records");
+              const state = status?.readiness?.state || (queryable===true?"queryable":status?.readiness_state==="failed"?"failed":queryable===false?"building":"unknown");
+              node(result,"p",name+" · "+state.replaceAll("_"," ")+" · "+(status?.doc_count??"unknown")+" records");
+              const pending = status?.readiness?.pending_reasons;
+              if (pending?.length) node(result,"p","Waiting for "+pending.map(x=>x.replaceAll("_"," ")).join(", ")+".");
             }
           }
           if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page,

@@ -135,6 +135,12 @@ func contains(next, old string) bool {
 }
 
 func project(text string) (projection, error) {
+	return projectWithReadingOrder(text, nil)
+}
+
+// Only the private comparison view needs the combined reading order. Do
+// not allocate a second text buffer for the streaming qualification path.
+func projectWithReadingOrder(text string, visible *strings.Builder) (projection, error) {
 	var p projection
 	if len(text) > maxBytes || !utf8.ValidString(text) {
 		return p, errors.New("invalid or oversized literal page")
@@ -161,6 +167,9 @@ func project(text string) (projection, error) {
 		}
 		if kind == html.TextToken {
 			v := string(z.Text())
+			if visible != nil {
+				visible.WriteString(v)
+			}
 			if tag != "" {
 				content.WriteString(v)
 			} else if inTable {
@@ -177,6 +186,12 @@ func project(text string) (projection, error) {
 		}
 		t := z.Token()
 		end := kind == html.EndTagToken
+		if visible != nil {
+			switch t.Data {
+			case "table", "th", "td", "tr", "br", "p", "div":
+				visible.WriteByte(' ')
+			}
+		}
 		switch t.Data {
 		case "table":
 			if end {
