@@ -3764,10 +3764,10 @@ def test_voter_requires_complete_audited_root(voter_plan):
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
 
 
-def describe_managed_table(table, generation):
+def describe_managed_table(table, generation, *, file_id=None):
     from recovery.key_dependency import primary_identity
 
-    table["file_id"] = f"{generation:032x}"
+    table["file_id"] = file_id or f"{generation:032x}"
     table.setdefault("policy_id", f"{generation + 100:032x}")
     details = table["key_dependencies"] = {
         "kind": "document" if table["table"] == "documents" else "relational",
@@ -3913,6 +3913,39 @@ def test_managed_directory_requires_cancelled_file_identity(managed_directory_re
     assert "dependency_manifest" not in result
 
 
+def test_managed_directory_agrees_with_rekeyed_archive(
+    managed_directory_receipt, inventories, tmp_path
+):
+    _, receipt, reconcile = managed_directory_receipt
+    _, reports, _, _ = inventories
+    pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    # A rekey can replace the entire file while retaining the catalog policy.
+    table = reports["s3"]["copies"][0]["managed_tables"][0]
+    describe_managed_table(table, 1, file_id="cc" * 16)
+    pair = table["key_dependencies"]
+    pair["file_envelope_sha256"] = "cd" * 32
+    pair["field_envelope_sha256"] = "ce" * 32
+    # Native retained rows may omit the policy and inherit it from the catalog.
+    receipt["tables"]["documents"]["retired"][0].pop("policy_id")
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    scope = manifest_scopes(result)["local"]
+    generations = [
+        component["managed_generation"]
+        for resource in scope["resources"]
+        for component in resource["components"]
+        if component["scope"] == "managed_directory"
+    ]
+    assert len(generations) == 4
+    assert {row["policy_id"] for row in generations} == {table["policy_id"]}
+    assert all(row["file_id"] != table["file_id"] for row in generations)
+    receipt["tables"]["documents"]["active"]["policy_id"] = "cf" * 16
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "s3"}
+    assert "dependency_manifest" not in result
+
+
 def test_unpublished_managed_generation_blocks_replay(managed_directory_receipt):
     files, _, reconcile = managed_directory_receipt
     assert reconcile()["status"] == evidence.DEPENDENCY
@@ -3956,6 +3989,7 @@ def test_managed_directory_reconciles_reused_retained_field_envelope(
         "shared-field",
         "shared-role",
         "shared-owner",
+        "shared-policy",
         "managed-generation",
         "file_id",
         "policy_id",
@@ -4038,7 +4072,14 @@ def test_local_and_s3_archive_bindings(inventories, tmp_path, change):
         assert reconcile()["status"] == evidence.CLEAR
         table = local["tables"][0]
         pair = table["key_dependencies"]
-        if change == "shared-role":
+        if change == "shared-policy":
+            # A rewrap and a fresh backup can change all three digests.
+            # The primary still commits to the same immutable policy.
+            pair["file_envelope_sha256"] = "e7" * 32
+            pair["field_envelope_sha256"] = "e8" * 32
+            assert reconcile()["status"] == evidence.CLEAR
+            table["policy_id"] = "e9" * 16
+        elif change == "shared-role":
             pair["file_envelope_sha256"] = pair["field_envelope_sha256"]
         elif change == "shared-owner":
             describe_managed_table(table, 3)
@@ -5886,10 +5927,8 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
     del recovery["lite_probes"]
     recovery["managed_probes"] = {"local": pins}
     remote = reports["s3"]["copies"][0]
+    # The same managed primaries also appear in the pinned S3 receipt.
     tables = deepcopy(remote["managed_tables"])
-    for index, table in enumerate(tables, 1):
-        describe_managed_table(table, index)
-        table["policy_id"] = f"{index:032x}"
     for row in document["copies"] + reports["local"]["copies"]:
         if row["ref"] in ("daily", "offline"):
             row.update(
@@ -9366,6 +9405,57 @@ def pinned_managed_s3_receipt(audit, tmp_path):
     )
 
     return pin, report, path
+
+
+def test_managed_archive_generation_manifest(inventories, tmp_path):
+    _, reports, write, now = inventories
+    pinned_managed_s3_receipt(reports["s3"], tmp_path)
+    tables = reports["s3"]["copies"][0]["managed_tables"]
+
+    def reconcile():
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR
+    scope = manifest_scopes(result)["s3"]
+    pairs = {}
+    for resource in scope["resources"]:
+        for component in resource["components"]:
+            if component["role"] not in ("file", "field"):
+                assert "managed_generation" not in component
+                continue
+            pairs[component["member"], component["role"]] = component[
+                "managed_generation"
+            ]
+    for table in tables:
+        details = table["key_dependencies"]
+        for role in ("file", "field"):
+            assert pairs.pop((table["table"], role)) == dict(
+                kind=details["kind"],
+                primary_binding=details["primary_binding"],
+                policy_id=table["policy_id"],
+                file_id=table["file_id"],
+                file_envelope_sha256=details["file_envelope_sha256"],
+                field_envelope_sha256=details["field_envelope_sha256"],
+            )
+    assert not pairs
+    for row, key, value in [
+        (tables[0], "policy_id", None),
+        (tables[0], "policy_id", "00" * 16),
+        (tables[0]["key_dependencies"], "file_envelope_sha256", "00" * 32),
+        (
+            tables[0]["key_dependencies"],
+            "field_envelope_sha256",
+            hashlib.sha256(b"").hexdigest(),
+        ),
+    ]:
+        original = row.pop(key)
+        if value is not None:
+            row[key] = value
+        result = reconcile()
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        row[key] = original
 
 
 def test_s3_tls_checks_the_scoped_managed_restore(inventories, tmp_path):

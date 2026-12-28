@@ -39,6 +39,7 @@ from .key_dependency import (
     RUN_CIPHERS,
     EnvelopeDependency,
     KeyDependency,
+    ManagedGeneration,
     RetainedDependencies,
     archive_ciphers,
     check_nested_dependencies,
@@ -243,7 +244,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     else:
         envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
 
-    def add(role, key, member=None, suites=(), *, descriptor=None):
+    def add(role, key, member=None, suites=(), *, descriptor=None, generation=None):
         components.append(
             KeyDependency(
                 fmt,
@@ -252,6 +253,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 member,
                 ciphers=frozenset(suites),
                 envelope=descriptor,
+                managed_generation=generation,
             )
         )
 
@@ -379,12 +381,14 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             for table in tables:
                 _check_leaf(table, table=True)
                 pair = pairs.get(table["table"], {})
+                generation = ManagedGeneration.from_table(table) if pair else None
                 add(
                     "file",
                     table["file_wrapping_key_id"],
                     table["table"],
                     managed_suites(table, "primary_file", check_ciphers, flat=True),
                     descriptor=pair.get("file"),
+                    generation=generation,
                 )
                 add(
                     "field",
@@ -392,6 +396,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                     table["table"],
                     managed_suites(table, "primary_field", check_ciphers, flat=True),
                     descriptor=pair.get("field"),
+                    generation=generation,
                 )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             for row in copy["native_primaries"]:

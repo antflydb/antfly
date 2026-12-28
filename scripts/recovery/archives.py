@@ -34,6 +34,7 @@ from .key_dependency import (
     PRIMARY_CIPHERS,
     NATIVE_PRIMARY_AFE_FORMAT,
     EnvelopeDependency,
+    ManagedGeneration,
     descriptor_fields,
     evidence_rows,
     managed_descriptors,
@@ -230,17 +231,10 @@ def archive_bindings(copy, fmt, *, local):
             if "key_dependencies" in table:
                 # Both members were validated against these values. The
                 # same retained bytes must reopen the same generation.
-                pair = table["key_dependencies"]
-                yield from managed_envelope_bindings(pair)
-                yield (
-                    ("managed_generation", digest, table["table"]),
-                    (
-                        pair["kind"],
-                        pair["primary_binding"],
-                        pair["file_envelope_sha256"],
-                        pair["field_envelope_sha256"],
-                    ),
-                )
+                generation = ManagedGeneration.from_table(table)
+                yield generation.owner_binding(table["table"])
+                yield from managed_envelope_bindings(table["key_dependencies"])
+                yield ("managed_generation", digest, table["table"]), generation
             for field in ("file_id", "policy_id", *MANAGED_CIPHERS):
                 if field in table:
                     yield (field, digest, table["table"]), table[field]

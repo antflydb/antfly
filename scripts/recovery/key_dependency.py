@@ -668,6 +668,49 @@ class EnvelopeDependency:
 
 
 @dataclass(frozen=True)
+class ManagedGeneration:
+    """File and field envelopes observed together at one managed table cut."""
+
+    kind: str
+    primary_binding: str
+    policy_id: str
+    file_id: str
+    file_envelope_sha256: str
+    field_envelope_sha256: str
+
+    @classmethod
+    def from_table(cls, table, *, policy_id=None):
+        # Retained predecessors can inherit the catalog policy from the
+        # active generation, after the two primary bindings have matched.
+        policy = table.get("policy_id", policy_id)
+        if (
+            not isinstance(policy, str)
+            or not re.fullmatch("[0-9a-f]{32}", policy)
+            or not int(policy, 16)
+            or (policy_id is not None and policy != policy_id)
+        ):
+            raise ValueError("invalid managed generation policy")
+        pair = table["key_dependencies"]
+        return cls(
+            kind=pair["kind"],
+            primary_binding=pair["primary_binding"],
+            policy_id=policy,
+            file_id=table["file_id"],
+            file_envelope_sha256=pair["file_envelope_sha256"],
+            field_envelope_sha256=pair["field_envelope_sha256"],
+        )
+
+    def owner_binding(self, table):
+        # The primary binds the complete immutable table policy. A rewrap
+        # or rekey can change the file ID and both envelope digests.
+        return ("managed_policy", self.primary_binding), (
+            self.kind,
+            table,
+            self.policy_id,
+        )
+
+
+@dataclass(frozen=True)
 class KeyDependency:
     """One evidence-backed key use. Keep roles separate until matching targets.
 
@@ -683,6 +726,7 @@ class KeyDependency:
     key_version: str | None = None
     ciphers: frozenset[str] = frozenset()
     envelope: EnvelopeDependency | None = None
+    managed_generation: ManagedGeneration | None = None
 
     def __post_init__(self):
         if self.role is not None and (
@@ -694,7 +738,7 @@ class KeyDependency:
 
     def manifest_record(self):
         """Preserve per-member uses even when several roles share one key."""
-        return {
+        record = {
             "scope": self.scope,
             "role": self.role,
             "member": self.member,
@@ -705,6 +749,9 @@ class KeyDependency:
             "recovery": self.recovery,
             "recovery_checks": sorted(self.recovery_checks),
         }
+        if self.managed_generation is not None:
+            record["managed_generation"] = asdict(self.managed_generation)
+        return record
 
     @property
     def recovery(self):
@@ -1322,7 +1369,7 @@ def managed_descriptors(tables, *, required=False):
             raise ValueError("incomplete managed key descriptors")
         for role in ("file", "field"):
             digest = details[role + "_envelope_sha256"]
-            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            if not valid_nonempty_pin(digest):
                 raise ValueError("invalid managed envelope digest")
         name = table["table"]
         if not valid_name(name) or name in result:

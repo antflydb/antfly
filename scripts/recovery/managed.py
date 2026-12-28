@@ -35,6 +35,7 @@ from recovery.generations import (
 )
 from recovery.key_dependency import (
     KeyDependency,
+    ManagedGeneration,
     RetainedDependencies,
     managed_descriptors,
     managed_envelope_bindings,
@@ -635,6 +636,9 @@ def _components(directory, receipt):
                 ):
                     raise ValueError("retained generation owner changed")
             files.add(file)
+            generation = ManagedGeneration.from_table(
+                item, policy_id=active["policy_id"]
+            )
             components = tuple(
                 KeyDependency(
                     FORMAT,
@@ -643,6 +647,7 @@ def _components(directory, receipt):
                     member=file,
                     ciphers=frozenset(["aes256-gcm"]),
                     envelope=pair[role],
+                    managed_generation=generation,
                 )
                 for role in ("file", "field")
             )
@@ -663,7 +668,10 @@ def _components(directory, receipt):
                     state="active" if live else item["role"],
                     member=file,
                 ),
-                managed_envelope_bindings(item["key_dependencies"]),
+                (
+                    generation.owner_binding(name),
+                    *managed_envelope_bindings(item["key_dependencies"]),
+                ),
             )
     if files != {p.name for p in (directory / "embedded/tables").glob("*.aflite")}:
         raise ValueError("managed file coverage mismatch")
