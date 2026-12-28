@@ -12491,10 +12491,10 @@ pub const DataServer = struct {
                     const catalog_now = self.write_source.catalog.budget(null).nowNs();
                     const remaining = @min(CloseSchedule.minimum_spacing, job.catalog_until -| catalog_now, @min(deadline, job.deadline()) -| self.dataRaftMonotonicNs());
                     if (remaining > 0 and CloseSchedule.preProposalBusy(err) and !self.background_jobs_shutdown.load(.acquire)) {
-                        const start = Watch.now(armed.sm);
+                        const waiting_since = Watch.now(armed.sm);
                         self.statement_stats.add(.close_progress_waits, 1);
-                        defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(armed.sm) -| start);
-                        const progressed = armed.waitForAdvance(start +| remaining) catch |failure| {
+                        defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(armed.sm) -| waiting_since);
+                        const progressed = armed.waitForAdvance(waiting_since +| remaining) catch |failure| {
                             self.statement_closes.retry(job.table, retry_goal);
                             return failure;
                         };
