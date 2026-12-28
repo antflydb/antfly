@@ -66728,6 +66728,7 @@ pub const DB = struct {
         routed_reduction: bool = false,
         retain_lists: bool = false,
         vector_only: bool = false,
+        unprotected_primary: bool = false,
         owner_range: types.ByteRange,
         reader: TextStatement,
         arena: std.heap.ArenaAllocator,
@@ -66989,7 +66990,7 @@ pub const DB = struct {
             }
             const result = try projection.execute(a, reader.db.core.store, &reader.txn, statement.aggregates, statement.constraints, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, shards);
             errdefer a.free(result);
-            try statement.validateCurrent();
+            try statement.checkTemporalDelivery(delta.allocator());
             return result;
         }
 
@@ -67552,6 +67553,31 @@ pub const DB = struct {
             return TextStatement.withAggregationBudget([]u8, statement.reader.db, a, foldPrimaryHistograms, .{ statement, aggregations_json, trace });
         }
 
+        threadlocal var test_before_temporal_delivery: ?*const fn (*DB) anyerror!void = null;
+
+        /// Primary and materialized reductions both derive from the same
+        /// unprotected cut. A new privacy policy must take effect even if it
+        /// arrives between the last row (or shard fold) and delivery.
+        fn checkTemporalDelivery(statement: *@This(), arena: Allocator) !void {
+            if (builtin.is_test) if (test_before_temporal_delivery) |hook| try hook(statement.reader.db);
+            try statement.checkPrimaryAuthority(arena);
+        }
+
+        fn checkPrimaryAuthority(statement: *const @This(), arena: Allocator) !void {
+            try statement.validateCurrent();
+            try @import("privacy_read.zig").requireUnprotectedPrimary(statement.reader.db, arena);
+            try statement.validateCurrent();
+        }
+
+        /// The coordinator validates every pin again after folding. An
+        /// earlier shard can have changed policy while another was running.
+        pub fn validateDelivery(statement: *const @This(), a: Allocator) !void {
+            if (!statement.unprotected_primary) return statement.validateCurrent();
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            try statement.checkPrimaryAuthority(scratch.allocator());
+        }
+
         fn foldPrimaryHistograms(a: Allocator, statement: *@This(), aggregations_json: []const u8, trace: ReductionTrace) ![]u8 {
             try statement.validateCurrent();
             const reader = &statement.reader;
@@ -67573,7 +67599,7 @@ pub const DB = struct {
                 .histograms = try fold.finish(),
             }, .{});
             errdefer a.free(encoded);
-            try statement.validateCurrent();
+            try statement.checkTemporalDelivery(arena);
             return encoded;
         }
 
@@ -67781,9 +67807,7 @@ pub const DB = struct {
                     const docs: []const ?[]u8 = if (included == 0) &.{} else if (collector.canonical) blk: {
                         // Preserve the delivery-time policy check from the
                         // pinned loader even when no point reads are needed.
-                        if (try @import("privacy_read.zig").capture(view.db, page_alloc)) |policy| {
-                            if (policy.prepared.policy.mode != .monitor) return error.DenseSnapshotNeedsPrimary;
-                        }
+                        try @import("privacy_read.zig").requireUnprotectedPrimary(view.db, page_alloc);
                         break :blk collector.bodies[0..included];
                     } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, &view.request, null, .{ .txn = view.txn, .schema = view.schema });
                     const loaded_at = if (timed) platform_time.monotonicNs() else 0;
@@ -68594,7 +68618,7 @@ pub const DB = struct {
             errdefer for (input.pins) |*pin| pin.deinit();
             try self.bindStatementFence(&input.reader, fence.?);
             input.reader.admitted_window = try self.statementWindowLocked(&input.reader.txn, input.reader.revision, input.reader.target, input.reader.generation);
-            return .{ .vector_only = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
+            return .{ .vector_only = true, .unprotected_primary = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
         }
         var projection: ?@import("../query.zig").TemporalProjection = null;
         var decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index;
@@ -68708,7 +68732,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .reserved_vectors = reserved_vectors, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .reserved_vectors = reserved_vectors, .unprotected_primary = primary, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     fn executeRankedStatement(self: *DB, a: Allocator, statement: *RankedStatement, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats"), list_stats: ListStats, defer_matches: bool) !SearchWithCapturedRequestResult {
@@ -148625,6 +148649,64 @@ const StatementTemporalCoverageTest = struct {
             try std.testing.expectEqualStrings(key, hit.id);
     }
 };
+
+test "statement repair rechecks privacy before delivering exact and materialized histograms" {
+    const T = StatementTemporalCoverageTest;
+    const Publish = struct {
+        fn unrelated(owner: *DB) !void {
+            try owner.addEnrichment(.{ .name = "asset", .kind = .asset, .field = "body", .content_type = "application/json" });
+        }
+        fn redact(owner: *DB) !void {
+            try addPrivacyAbsentFieldProducer(T.a, owner, "late histogram privacy");
+        }
+    };
+    for ([_]bool{ false, true }) |materialized| {
+        var tmp = try TestDirectory.init("statement-delivery-privacy");
+        defer tmp.cleanup();
+        var producer: PrivacyAbsentFieldProducer = .{};
+        var db = try DB.open(T.a, tmp.path(), .{
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .enrichment = .{ .asset_producer = producer.interface() },
+            .ttl_cleanup = .{ .enabled = false },
+        });
+        defer db.close();
+        if (materialized) try db.addIndex(T.cfg);
+        try db.batch(.{ .writes = &.{.{ .key = "one", .value = T.early }}, .sync_level = .full_index });
+        var req = T.request;
+        if (!materialized) req.index_name = null;
+        var pin = try T.capture(&db, req);
+        defer pin.deinit();
+        const body = if (materialized) null else try std.json.Stringify.valueAlloc(T.a, .{ .exact_histograms = req.aggregations_json }, .{});
+        defer if (body) |owned| T.a.free(owned);
+
+        // The policy changes after encoding. Unrelated enrichments do
+        // not revoke the pin, but active protection invalidates the result.
+        DB.RankedStatement.test_before_temporal_delivery = Publish.unrelated;
+        defer DB.RankedStatement.test_before_temporal_delivery = null;
+        const encoded = try pin.temporalReduce(T.a, body);
+        defer T.a.free(encoded);
+        if (materialized) {
+            const reply = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
+            defer reply.deinit();
+            try std.testing.expectEqual(1, reply.value.primary_total.?);
+        } else {
+            const reply = try std.json.parseFromSlice(struct { total: u64 }, T.a, encoded, .{ .ignore_unknown_fields = true });
+            defer reply.deinit();
+            try std.testing.expectEqual(1, reply.value.total);
+        }
+        try pin.validateDelivery(T.a);
+        DB.RankedStatement.test_before_temporal_delivery = Publish.redact;
+        try std.testing.expectError(error.DenseSnapshotNeedsPrimary, pin.temporalReduce(T.a, body));
+        try std.testing.expectError(error.DenseSnapshotNeedsPrimary, pin.validateDelivery(T.a));
+        if (materialized) {
+            DB.RankedStatement.test_before_temporal_delivery = null;
+            const shards = try std.fmt.allocPrint(T.a, "[{s}]", .{encoded});
+            defer T.a.free(shards);
+            try std.testing.expectError(error.DenseSnapshotNeedsPrimary, pin.temporalReduce(T.a, shards));
+        }
+    }
+}
 
 test "statement repair corrects paused temporal deletes and replacements on the pinned generation" {
     const T = StatementTemporalCoverageTest;

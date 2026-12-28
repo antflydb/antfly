@@ -194,7 +194,8 @@ pub const Read = struct {
                 try from(raw).pin.bindScope(req);
             }
             fn check(raw: *anyopaque) !void {
-                try from(raw).pin.validateCurrent();
+                const owner = from(raw);
+                try owner.pin.validateDelivery(owner.alloc);
             }
             fn field(raw: *anyopaque, i: usize) !?[]const u8 {
                 return from(raw).pin.componentField(i);
