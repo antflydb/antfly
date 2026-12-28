@@ -1965,6 +1965,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 null;
             defer if (planned_batch) |batch| batch.destroy();
             executor.planned_batch = planned_batch;
+            if (planned_batch != null and @import("../plan/root.zig").stats_requested()) std.log.info("planned batch: reader epoch {d} takes planned decode steps", .{ctx.execution_id});
             var storage: [reader_execution_pool.Pool.max_capacity]runtime.scheduler.native_generate.StepItem = undefined;
             var step = std.ArrayListUnmanaged(runtime.scheduler.native_generate.StepItem).empty;
             ctx.configureGraphAdmission(&executor);

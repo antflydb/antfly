@@ -384,6 +384,24 @@ pub const PlannedBatch = struct {
 
 const NativeDecodeState = @import("decode_state_runtime.zig").NativeDecodeState;
 
+var declines_logged: std.atomic.Value(u32) = .init(0);
+
+/// `ANTFLY_INFERENCE_PLAN_STATS=1`: the first few decode steps a planned
+/// batch did not take, with what each row lacked or the error its step
+/// declined with.
+pub fn noteDecline(items: []const decode_batch.Item, err: ?anyerror) void {
+    if (!plan_mod.stats_requested() or declines_logged.fetchAdd(1, .monotonic) >= 8) return;
+    for (items, 0..) |item, row| {
+        const state = item.state;
+        std.log.info("planned batch: declined row {d}/{d} err={s} query={d} offset={d} total={d} kv={d} manager={} sequence={} pool={} capture={} recurrent={} delta={d}", .{
+            row,                                         items.len,               if (err) |e| @errorName(e) else "serves=false", item.query_sequence_len,
+            item.kv_position_offset,                     item.total_sequence_len, item.kv_sequence_len,                           state.kv_manager != null,
+            state.sequence_id != null,                   state.pool_id != null,   state.selection_capture_enabled,                state.recurrent_state_cache != null,
+            state.qwen3vl_mrope_position_delta orelse 0,
+        });
+    }
+}
+
 fn testItem(state: *NativeDecodeState, total_sequence_len: usize) decode_batch.Item {
     return .{
         .state = state,

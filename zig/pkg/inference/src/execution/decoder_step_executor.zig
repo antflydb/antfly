@@ -58,6 +58,10 @@ var last_planned_step_end_ns: u64 = 0;
 const BorrowedDecodeStateRuntime = state_runtime.BorrowedDecodeStateRuntime;
 const decode_batch = @import("decode_batch.zig");
 const MixedBatchDecodeItem = decode_batch.Item;
+
+fn plan_mod_stats() bool {
+    return @import("../plan/root.zig").stats_requested();
+}
 const buildOwnedMixedBatchDecodeContextLayout = decode_batch.buildLayout;
 pub const packed_head_rows = @import("../graph/packed_head_rows.zig");
 const max_gpu_token_burst_width = 8;
@@ -1974,6 +1978,7 @@ pub const Executor = struct {
         if (comptime build_options.enable_cuda) if (prepare_cuda_matmul)
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.prepareLightOnMatmulFrame(self.context.cb);
         if (self.packedQwenStepSelected(claimed)) {
+            if (self.planned_batch != null and plan_mod_stats()) std.log.info("planned batch: step of {d} rows took the packed path", .{claimed.len});
             // A packed step runs its decode rows eagerly.
             if (self.planned_batch) |batch| for (claimed) |item| if (item.phase == .decode) {
                 const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
@@ -2079,6 +2084,9 @@ pub const Executor = struct {
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.RecurrentStateCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
+        if (self.planned_batch != null) if (!(max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items))) {
+            if (max_query_seq_len == 1 and !has_prefill) @import("planned_batch.zig").noteDecline(items, null);
+        };
         if (self.planned_batch) |batch| if (max_query_seq_len == 1 and !has_prefill and @import("planned_batch.zig").PlannedBatch.serves(self.context.gpt_config, items)) {
             // ANTFLY_METAL_TRACE_PLANNED_STEP_GPU_BUSY: a planned step's wall
             // time against the GPU-busy time of the Metal work it encoded,
@@ -2099,7 +2107,10 @@ pub const Executor = struct {
             // A recurrent model's state the backend cannot copy into planned
             // slots declines before any step runs; the step runs eagerly.
             const planned_logits: ?[]f32 = batch.forward(self.context.allocator, self.context.gpt_config, items, input_ids) catch |err| switch (err) {
-                error.UnsupportedOperation, error.UnsupportedPlainKvAttention => null,
+                error.UnsupportedOperation, error.UnsupportedPlainKvAttention => blk: {
+                    @import("planned_batch.zig").noteDecline(items, err);
+                    break :blk null;
+                },
                 else => return err,
             };
             if (planned_logits) |logits| {
