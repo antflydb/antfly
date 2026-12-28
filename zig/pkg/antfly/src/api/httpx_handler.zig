@@ -643,7 +643,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     const protocol = @import("../common/data_raft_protocol.zig");
     try std.testing.expectEqual(protocol.batch_protocol_version, protocol.maximumForHistoryApply(true));
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
-    const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
+    const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_prepared_enrichments_protocol_version;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
     try std.testing.expectEqual(protocol.advertised_statement_v1, parsed.value.statement_v1);
     try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_effect_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
@@ -6214,7 +6214,9 @@ pub const AntflyApiHandler = struct {
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
             return textResponse(ctx, 400, "invalid managed write budget");
         } else {};
-        @import("../request_deadline.zig").tighten(ctx, if (write) budget.observation_ms else operations.read_timeout_ms);
+        const ingress_ms = if (write) budget.observation_ms else operations.readIngressBudget(ctx.header(operations.read_remaining_ms_header)) catch
+            return textResponse(ctx, 400, "invalid managed read budget");
+        @import("../request_deadline.zig").tighten(ctx, ingress_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
         const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
@@ -7201,6 +7203,7 @@ pub const AntflyApiHandler = struct {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
             error.InvalidArgument => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
+            error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
             error.IdentifiedGraphRequired => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
@@ -9040,7 +9043,7 @@ pub const AntflyApiHandler = struct {
                 };
             },
             error.PreDecisionDeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded before commit"),
-            error.CommitDecisionUnknown, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
+            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
                 _ = ctx.status(500);
                 return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
             },
@@ -9050,7 +9053,7 @@ pub const AntflyApiHandler = struct {
             error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
             error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
             error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Transaction admission or preparation unavailable.", .retryable = true }),
-            error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
+            error.TransactionBeginFailed => {
                 _ = ctx.status(503);
                 return ctx.text("transaction coordinator is temporarily unavailable");
             },
@@ -10047,11 +10050,11 @@ pub const AntflyApiHandler = struct {
                     _ = ctx.status(503);
                     return ctx.text("transaction committed; participant recovery is pending");
                 },
-                error.CommitDecisionUnknown => {
+                error.CommitDecisionUnknown, error.AbortDecisionNotDurable => {
                     _ = ctx.status(503);
                     return ctx.text("transaction outcome is unknown; retry this transaction id");
                 },
-                error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
+                error.TransactionBeginFailed => {
                     _ = ctx.status(503);
                     return ctx.text("transaction coordinator is temporarily unavailable");
                 },
@@ -10190,6 +10193,7 @@ pub const AntflyApiHandler = struct {
             body_data,
             ctx.header("idempotency-key"),
             authenticated_identity,
+            operationContext(ctx, authenticated_identity),
         );
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
@@ -10533,8 +10537,7 @@ pub const AntflyApiHandler = struct {
                     }
                 },
                 .execute => {
-                    const existing = (try bound.admit(&self.adapter, a, request.ticket.?)) orelse return false;
-                    const count = try managed.TrackedWrite.resultCount(existing);
+                    const count = (try bound.recoverCount(&self.adapter, a, request.ticket.?)) orelse return false;
                     self.result = try sql_runtime.Result.empty(std.heap.page_allocator, switch (bound.action) {
                         .insert => "INSERT",
                         .update => "UPDATE",
@@ -10666,14 +10669,11 @@ pub const AntflyApiHandler = struct {
                         self.prepared_response_budget.allocator().free(self.prepared_response.?);
                         self.prepared_response = null;
                     }
-                    if (self.adapter.connection_id) |connection_id|
-                        try prepared.closeForConnection(store, self.prepared_id.?, resource_principal, owner, now_ms, connection_id)
-                    else
-                        try prepared.close(store, self.prepared_id.?, resource_principal, owner, now_ms);
+                    try prepared.closeControlled(store, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id, self.adapter.context);
                     return;
                 }
                 if (self.prepared_mode == .execute) {
-                    resource = try prepared.loadForConnection(store, std.heap.page_allocator, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id);
+                    resource = try prepared.loadControlled(store, std.heap.page_allocator, self.prepared_id.?, resource_principal, owner, now_ms, self.adapter.connection_id, self.adapter.context);
                     const value = resource.?.value;
                     try value.verifyExecutionSession(self.adapter.session_id);
                     self.statement = value.statement;
@@ -10806,7 +10806,7 @@ pub const AntflyApiHandler = struct {
                 const response = std.json.Stringify.valueAlloc(self.prepared_response_budget.allocator(), .{ .prepared_id = @as([]const u8, &id), .expires_at_ms = expires, .owner_node_id = encoded_owner, .parameter_types = parameter_types, .parameter_descriptors = parameter_descriptors, .columns = description.binding.columns }, .{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
                 errdefer self.prepared_response_budget.allocator().free(response);
                 try self.adapter.context.ensureActive();
-                try prepared.create(self.adapter.server.txn_sessions.durable.?, .{ .id = id, .principal = resource_principal, .owner_node_id = self.adapter.server.localSessionNodeId(), .expires_at_ms = expires, .database = self.adapter.database, .namespace = self.adapter.namespace, .statement = self.statement, .session_id = if (attached_id) |session| std.fmt.bytesToHex(session, .lower) else null, .connection_id = self.adapter.connection_id, .connection_generation = self.adapter.connection_generation, .setting_epoch = if (compiled.uses_current_setting) description.settings.?.epoch else null, .lookup_path = if (self.adapter.ddl_search_path) |path| path.* else null, .parameter_types = description.binding.parameter_types, .parameter_descriptors = description.binding.parameter_descriptors, .bindings = bindings.items }, now_ms);
+                try prepared.createControlled(self.adapter.server.txn_sessions.durable.?, .{ .id = id, .principal = resource_principal, .owner_node_id = self.adapter.server.localSessionNodeId(), .expires_at_ms = expires, .database = self.adapter.database, .namespace = self.adapter.namespace, .statement = self.statement, .session_id = if (attached_id) |session| std.fmt.bytesToHex(session, .lower) else null, .connection_id = self.adapter.connection_id, .connection_generation = self.adapter.connection_generation, .setting_epoch = if (compiled.uses_current_setting) description.settings.?.epoch else null, .lookup_path = if (self.adapter.ddl_search_path) |path| path.* else null, .parameter_types = description.binding.parameter_types, .parameter_descriptors = description.binding.parameter_descriptors, .bindings = bindings.items }, now_ms, self.adapter.context);
                 self.prepared_response = response;
                 return;
             }
@@ -10850,7 +10850,7 @@ pub const AntflyApiHandler = struct {
             defer self.adapter.tenant_policies = null;
             const grants = @import("sql/execution/tenant_grant.zig");
             const grant = if (self.adapter.server.tenantTraffic(self.adapter.identity.*))
-                try grants.capture(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
+                try grants.captureForAdmission(grant_arena.allocator(), self.adapter.server, self.adapter.identity.* orelse return error.Forbidden, self.adapter.context)
             else
                 null;
             const quota = @import("sql/execution/tenant_quota.zig");
@@ -11222,7 +11222,7 @@ pub const AntflyApiHandler = struct {
     fn sqlConnectionError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         if (metadata_authority.isRetryableError(err)) return metadataNotLeaderResponse(ctx);
         var buffer: [256]u8 = undefined;
-        return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{ .code = sql_execution.sqlState(err), .message = sql_execution.diagnosticMessage(err, &buffer) });
+        return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{ .code = sql_execution.sqlState(err), .message = sql_execution.diagnosticMessage(err, &buffer), .retryable = sql_execution.diagnostic(err).retryable });
     }
 
     pub fn openSQLConnection(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -11257,7 +11257,8 @@ pub const AntflyApiHandler = struct {
             defer setting_scratch.deinit();
             var capture_adapter: sql_execution.Adapter = .{ .server = self.api_server, .identity = &identity, .context = operationContext(ctx, identity), .database = parsed.value.database, .namespace = parsed.value.namespace };
             const capture = capture_adapter.settingCapture().?;
-            const raw = try capture.owner.load(capture.owner.ptr, setting_scratch.allocator(), capture.scope);
+            const raw = capture.owner.load(capture.owner.ptr, setting_scratch.allocator(), capture.scope) catch |err|
+                return @import("antfly_local_sources").sql_errors.catalogReadError(err);
             login_defaults = try @import("antfly_local_sources").sql_setting_catalog.Baseline.init(ctx.allocator, raw);
             for (raw.definitions, login_defaults.?.entries) |definition, entry| {
                 if (!std.ascii.eqlIgnoreCase(definition.name, "statement_timeout")) continue;
@@ -11944,7 +11945,12 @@ pub const AntflyApiHandler = struct {
             // A tenant SELECT is fully buffered until the final grant and
             // policy reads succeed. Losing a leader anywhere in that window
             // can safely restart the entire read. Never reclassify a write.
-            const err = if (tenant_lease != null and job.execution_entered and !job.is_write)
+            const err = if (job.managed_write != null or job.adapter.managed_operation_affected != null)
+                @import("sql/execution/managed_relation.zig").commandError(failure, .{
+                    .tracked = job.managed_write != null,
+                    .applied = job.adapter.managed_operation_affected != null,
+                })
+            else if (tenant_lease != null and job.execution_entered and !job.is_write)
                 sql_execution.statementReadAdmissionError(job.adapter.context, failure)
             else
                 failure;
@@ -14305,6 +14311,17 @@ pub const AntflyApiHandler = struct {
     }
 
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
+        // The route can expire while resolving the table, offloading the
+        // request or preparing a write. A deadline alone never grants replay.
+        // The writer classifies possible submission and committed visibility
+        // waits separately, before they reach this HTTP boundary.
+        return self.batchWriteWithContext(ctx, table_name) catch |err| switch (err) {
+            error.DeadlineExceeded => textResponse(ctx, 504, "request deadline exceeded"),
+            else => err,
+        };
+    }
+
+    fn batchWriteWithContext(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
@@ -14732,6 +14749,7 @@ pub const AntflyApiHandler = struct {
             parsed.value,
             ctx.header("idempotency-key"),
             authenticated_identity,
+            operationContext(ctx, authenticated_identity),
         );
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
@@ -19236,7 +19254,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
         budgeted_transaction_calls: usize = 0,
         cancellation_batch_calls: usize = 0,
         fail_batch_commit: bool = false,
-        unknown_batch_commit: bool = false,
+        unknown_batch_commit: ?anyerror = null,
         defer_batch_commit: bool = false,
         defer_transaction_commit: bool = false,
         cancel_batch_visibility_wait: bool = false,
@@ -19324,7 +19342,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.batch_commit_calls += 1;
             if (self.fail_batch_commit) return error.CommitPropagationIncomplete;
-            if (self.unknown_batch_commit) return error.CommitDecisionUnknown;
+            if (self.unknown_batch_commit) |err| return err;
             if (self.defer_batch_commit) return .{ .committed = .{
                 .participant_count = 2,
                 .propagation_pending = true,
@@ -19469,25 +19487,30 @@ test "httpx multi batch route uses the batch commit hook and public response con
     try std.testing.expectEqual(@as(usize, 3), writes.batch_commit_calls);
 
     writes.fail_batch_commit = false;
-    writes.unknown_batch_commit = true;
-    var unknown = try requestWithRetry(
-        &client,
-        client_io.io(),
-        .POST,
-        batch_url,
-        "{\"tables\":{\"users\":{\"inserts\":{\"user:2\":{\"name\":\"Bob\"}}},\"orders\":{\"deletes\":[\"order:old\"]}},\"sync_level\":\"write\"}",
-        &headers,
-        20,
-    );
-    defer unknown.deinit();
-    try std.testing.expectEqual(@as(u16, 500), unknown.status.code);
-    try std.testing.expectEqualStrings(
-        "transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits",
-        unknown.body.?,
-    );
-    try std.testing.expectEqual(@as(usize, 4), writes.batch_commit_calls);
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable }) |err| {
+        const before = writes.batch_commit_calls;
+        writes.unknown_batch_commit = err;
+        var unknown = try requestWithRetry(
+            &client,
+            client_io.io(),
+            .POST,
+            batch_url,
+            "{\"tables\":{\"users\":{\"inserts\":{\"user:2\":{\"name\":\"Bob\"}}},\"orders\":{\"deletes\":[\"order:old\"]}},\"sync_level\":\"write\"}",
+            &headers,
+            20,
+        );
+        defer unknown.deinit();
+        try std.testing.expectEqual(@as(u16, 500), unknown.status.code);
+        try std.testing.expectEqualStrings(
+            "transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits",
+            unknown.body.?,
+        );
+        try std.testing.expectEqual(before + 1, writes.batch_commit_calls);
+        try std.testing.expectEqual(before + 1, writes.cancellation_batch_calls);
+    }
 
-    writes.unknown_batch_commit = false;
+    writes.unknown_batch_commit = null;
+    const before_cancel = writes.batch_commit_calls;
     writes.cancel_batch_visibility_wait = true;
     var canceled_batch_wait = try requestWithRetry(
         &client,
@@ -19503,7 +19526,8 @@ test "httpx multi batch route uses the batch commit hook and public response con
     var canceled_batch_parsed = try std.json.parseFromSlice(transactions_api.MultiBatchResponse, alloc, canceled_batch_wait.body.?, .{});
     defer canceled_batch_parsed.deinit();
     try std.testing.expectEqualStrings("committed_visibility_pending", canceled_batch_parsed.value.status);
-    try std.testing.expectEqual(@as(usize, 5), writes.cancellation_batch_calls);
+    try std.testing.expectEqual(before_cancel, writes.batch_commit_calls);
+    try std.testing.expectEqual(before_cancel + 1, writes.cancellation_batch_calls);
 
     writes.cancel_transaction_visibility_wait = true;
     var canceled_transaction_wait = try requestWithRetry(

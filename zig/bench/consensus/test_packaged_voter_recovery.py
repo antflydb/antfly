@@ -250,6 +250,55 @@ def test_rotation_collector_agrees_on_members_and_envelopes():
             bind_collected(copies, invalid)
 
 
+def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch):
+    from rotation_evidence import audit_rotation
+
+    ring = tmp_path / "ring"
+    ring.write_text(json.dumps({"active": "previous"}))
+    live = tmp_path / "data-1" / "data-apply-store"
+    retired = tmp_path / "data-2" / "api-transaction-sessions"
+    for store in (live, retired):
+        (store / "wal").mkdir(parents=True)
+        (store / "directory.key").write_bytes(store.name.encode())
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "wal/index").write_bytes(bytes(68))
+    (retired / "wal/checkpoint.index").write_bytes(bytes(68))
+
+    class InventoryCaptured(Exception):
+        pass
+
+    def inspect(command, **_):
+        copies = json.loads(command[3].read_bytes())["copies"]
+        for store in (live, retired):
+            key = next(
+                row for row in copies if Path(row["path"]) == store / "directory.key"
+            )
+            controls = [row for row in copies if row.get("envelope") == key["path"]]
+            assert {Path(row["path"]) for row in controls} == {
+                store / "wal.protection",
+                *store.joinpath("wal").iterdir(),
+            }
+            for row in controls:
+                assert row["recovery_profile"] == key["ref"]
+                assert row["envelope_sha256"] == key["sha256"]
+        raise InventoryCaptured
+
+    monkeypatch.setattr(subprocess, "run", inspect)
+    with pytest.raises(InventoryCaptured):
+        audit_rotation(
+            "antfly",
+            tmp_path,
+            "cluster",
+            1,
+            {1: {"DATA": ring}, 2: {"DATA": ring}},
+            {1: {"DATA": ring}},
+            {1: [(live, "antfly/data-raft/apply/v1/1", "DATA")]},
+            [(retired, "antfly/data-sessions/2", ring)],
+            {},
+            credentials={},
+        )
+
+
 def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
     from rotation_evidence import check_directory_manifest
 

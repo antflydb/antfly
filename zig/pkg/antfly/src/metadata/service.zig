@@ -851,12 +851,13 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
     }
 }
 
-const TableDefinitionApplyOutcome = enum { accepted, rejected, unknown };
+const TableDefinitionApplyOutcome = metadata_table_manager.TableDefinitionApplyOutcome;
 
 fn observeTableDefinitionApply(store: anytype, alloc: std.mem.Allocator, group_id: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, receipt: MetadataProposalReceipt) !TableDefinitionApplyOutcome {
     const current = (try store.getTable(alloc, group_id, expected.table_id)) orelse return .unknown;
     defer metadata_table_manager.freeTable(alloc, current);
-    if (try store.tableDefinitionReplacementRejected(alloc, group_id, receipt.term, receipt.index, expected, replacement)) return .rejected;
+    const recorded = try store.tableDefinitionReplacementOutcome(alloc, group_id, receipt.term, receipt.index, expected, replacement);
+    if (recorded != .unknown) return recorded;
     if (try @import("schema_migration_finalization.zig").matchesPublishedDefinition(alloc, current, replacement)) return .accepted;
     if (try store.resolverNamespaceReplacementMatches(alloc, group_id, current, replacement) or
         try metadata_table_manager.privacyPolicyInstallationMatches(alloc, expected, replacement, current)) return .accepted;
@@ -935,11 +936,14 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
         current: metadata_table_manager.TableRecord,
         reads: usize = 0,
         rejected_index: ?u64 = null,
+        accepted_index: ?u64 = null,
         observation_error: ?anyerror = null,
         failure_stage: enum { projection, rejection, comparison } = .projection,
-        pub fn tableDefinitionReplacementRejected(self: *@This(), _: std.mem.Allocator, _: u64, term: u64, index: u64, _: metadata_table_manager.TableRecord, _: metadata_table_manager.TableRecord) !bool {
+        pub fn tableDefinitionReplacementOutcome(self: *@This(), _: std.mem.Allocator, _: u64, term: u64, index: u64, _: metadata_table_manager.TableRecord, _: metadata_table_manager.TableRecord) !TableDefinitionApplyOutcome {
             if (self.failure_stage == .rejection) if (self.observation_error) |err| return err;
-            return term == 7 and self.rejected_index == index;
+            if (term == 7 and self.rejected_index == index) return .rejected;
+            if (term == 7 and self.accepted_index == index) return .accepted;
+            return .unknown;
         }
         pub fn resolverNamespaceReplacementMatches(self: *@This(), _: std.mem.Allocator, _: u64, current: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !bool {
             if (self.failure_stage == .comparison) if (self.observation_error) |err| return err;
@@ -1092,6 +1096,9 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
     // nothing about this proposal, including after an intervening ABA edit.
     superseded.store.rejected_index = 20;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replaceTableDefinitionStampedWithReceipt(&superseded, expected, replacement));
+    superseded.store.accepted_index = 19;
+    const accepted = try replaceTableDefinitionStampedWithReceipt(&superseded, expected, replacement);
+    try std.testing.expectEqual(@as(u64, 19), accepted.index);
     const guard: relation_catalog.RelationMutationGuard = .{ .target = .{ .name = "idx" }, .logical_table = "logical", .owner = .{ .table_id = expected.table_id, .schema_version = 1, .schema_digest = @splat(1), .kind = .index }, .incarnation = @splat(1) };
     const guarded_stamp = try replaceTableDefinitionGuardedWithReceipt(&committed, expected, replacement, guard);
     try std.testing.expectEqual(@as(u64, 19), guarded_stamp.index);
@@ -2933,6 +2940,10 @@ fn onlineMergeCatalog(service: anytype) @import("online_merge_driver.zig").Catal
     };
     return .{
         .ptr = service,
+        .routing = if (Service == MetadataService)
+            api_table_catalog.CatalogSource.fromMetadataService(service)
+        else
+            api_table_catalog.CatalogSource.fromMetadataHttpService(service),
         .vtable = &.{
             .current = Adapter.current,
             .context = Adapter.context,
@@ -5263,20 +5274,20 @@ fn relationSourceDecoderFloor(service: anytype) !u16 {
 /// Existing restore/rewrite plans keep their original admission contract.
 pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const u8, context: api_operation.RequestContext) !void {
     try context.ensureActive();
-    const wire = @import("schema_reader_wire.zig");
-    var required: u16 = if (wire.requiresTypeRetirement(bytes))
+    const features = @import("schema_reader_wire.zig").relationFeatures(bytes);
+    var required: u16 = if (features.type_retirement)
         metadata_topology_protocol.sql_type_retirement_version
-    else if (wire.requiresMaterializedRefresh(bytes))
+    else if (features.refresh)
         metadata_topology_protocol.sql_materialized_refresh_version
-    else if (wire.requiresMaterializedView(bytes))
+    else if (features.materialized)
         metadata_topology_protocol.sql_materialized_view_version
-    else if (wire.requiresPopulation(bytes))
+    else if (features.population)
         metadata_topology_protocol.sql_population_version
     else
         0;
     // CTAS/SELECT INTO reserve logical relation OIDs in the same immutable
     // Job. Readiness alone does not install the apply-side decoder barrier.
-    if (wire.requiresLogicalRelations(bytes)) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
+    if (features.logical) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
     if (required != 0) try ensureDurableDecoderActivation(service, context, required);
 }
 

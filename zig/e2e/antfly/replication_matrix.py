@@ -72,9 +72,21 @@ _STORE_ROOT = (
 )
 _ENROLLMENT_STATUS = "POST /db/v1/store-roots/enrollment-status"
 _DISCOVERY = "test_metadata_mutation_discovery.py::"
+_CREATE_REPLY = (
+    _DISCOVERY + "test_create_commit_lost_reply_is_observed_without_redelivery"
+)
 _SCHEMA_REPLY = (
     _DISCOVERY
     + "test_schema_commit_lost_reply_is_observed_without_redelivery[schema_reply-{engine}]"
+)
+_DROP_REPLY = (
+    _DISCOVERY
+    + "test_lost_drop_reply_cannot_retire_a_same_name_successor[drop_reply-{engine}]"
+)
+_INTEGRITY = "test_relational_integrity_recovery.py::"
+_MANAGED_HANDOFF = (
+    "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+    "[relational-handoff-{engine}]"
 )
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
 _BATCH = f"POST {_TABLE}/batch"
@@ -83,7 +95,13 @@ _BATCH = f"POST {_TABLE}/batch"
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
+        f"POST {_TABLE}",
+        409,
+        "unknown-v1",
+    ),
     _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
+    _DROP_REPLY: (f"DELETE {_TABLE}", 409, "unknown-v1"),
     _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
     _ABORT_REPLY + "[unconfirmed-abort-{engine}]": (
         _BATCH,
@@ -103,7 +121,21 @@ def gateway_outcome_failures(routes, cases):
 
 
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
+_ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
+_REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 RECOVERY_ROLES = {
+    # Require both the model change and a successful advance of its job.
+    # Creating the original enrichment cannot stand in for the PATCH.
+    **{
+        _ARTIFACT_REPLAY + case: {
+            "data": (f"PATCH {_ENRICHMENT}", f"POST {_REPROCESS_JOB}/advance"),
+        }
+        for case in (
+            "generator_rotation[leaf-{engine}]",
+            "generator_rotation[downstream-{engine}]",
+            "pdf_reader_rotation[{engine}]",
+        )
+    },
     "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": {
         "data": (
             f"PUT {_SCOPED_PRIVACY}",
@@ -121,7 +153,38 @@ RECOVERY_ROLES = {
     + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
         "data": ("POST /db/v1/databases/{databaseName}",),
     },
+    _CREATE_REPLY + "[create_reply-{engine}]": {
+        "data": (f"POST {_TABLE}", f"GET {_TABLE}"),
+    },
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
+    _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
+    _MANAGED_HANDOFF: {
+        "metadata": (
+            "POST /db/v1/sql",
+            "POST /db/v1/sql/prepared",
+            "POST /db/v1/sql/prepared/{prepared_id}/execute",
+        ),
+    },
+    # MCP verifies its own JSON-RPC receipt. Only the public REST operations
+    # observing and using the published table count toward OpenAPI coverage.
+    _INTEGRITY
+    + "test_mcp_initial_fk_retains_publication_identity_after_cold_quorum[{engine}]": {
+        "data": (f"GET {_TABLE}", f"GET {_TABLE}/constraints/status", _BATCH),
+    },
+    _INTEGRITY
+    + "test_initial_not_valid_fk_enforces_new_rows_after_cold_restart[{engine}]": {
+        "data": (
+            f"POST {_TABLE}",
+            f"GET {_TABLE}/schema/publication",
+            _BATCH,
+            _READ_DOCUMENT,
+        ),
+    },
+    _INTEGRITY
+    + "test_initial_partial_fk_builds_parent_support_before_publishing[{engine}]": {
+        "data": (f"POST {_TABLE}", f"GET {_TABLE}", _BATCH),
+    },
     _DISCOVERY
     + "test_dag_commit_recovers_lost_metadata_handoff_reply[prepared_handoff_reply-{engine}]": {
         "data": (_BATCH, _READ_DOCUMENT),
@@ -195,8 +258,19 @@ def node_ids(cases):
             yield case.format(engine=engine)
 
 
-def failures(report, cases, digest):
-    """Reject mixed binaries, skipped fixtures and unpaired public operations."""
+def _rejection_cases(operation, row):
+    status = REJECTIONS[operation]
+    if any(row["observed"].values()):
+        return set()
+    return {
+        entry["test"]
+        for entry in row["matched_rejections"]
+        if entry["role"] == "data" and entry["status"] == status
+    }
+
+
+def scenario_failures(report, cases, digest):
+    """Check a set of paired workloads independently of OpenAPI completeness."""
     if report["excluded_binary_changes"]:
         yield "A binary changed during the run"
     if len(report["builds"]) != 1:
@@ -224,23 +298,26 @@ def failures(report, cases, digest):
 
     paired = set()
     for operation, row in report["routes"].items():
-        paired.update(row["matched"])
+        if operation in REJECTIONS:
+            paired.update(_rejection_cases(operation, row))
+        else:
+            paired.update(row["matched"])
+    for case in sorted(set(cases) - paired):
+        yield f"No common route on the same server role for {case}"
+
+
+def failures(report, cases, digest):
+    """Require the paired workloads and the entire public operation surface."""
+    yield from scenario_failures(report, cases, digest)
+    for operation, row in report["routes"].items():
         if operation in REJECTIONS:
             status = REJECTIONS[operation]
-            rejected = {
-                entry["test"]
-                for entry in row["matched_rejections"]
-                if entry["role"] == "data" and entry["status"] == status
-            }
-            if not rejected or any(row["observed"].values()):
+            if not _rejection_cases(operation, row):
                 yield f"Expected only paired HTTP {status} rejections for {operation}"
-            paired.update(rejected)
         elif not row["matched"]:
             yield f"No paired success for {operation}"
     for operation in sorted(REJECTIONS.keys() - report["routes"].keys()):
         yield f"Obsolete rejection expectation for {operation}"
-    for case in sorted(set(cases) - paired):
-        yield f"No common route on the same server role for {case}"
 
 
 def publish_report(output, report, *, incomplete=False):

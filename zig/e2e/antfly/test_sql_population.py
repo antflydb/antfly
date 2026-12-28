@@ -135,11 +135,12 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
                 ),
             )
             result = response.json()
-            # Listening precedes initial catalog publication. Only these
-            # explicit pre-admission witnesses permit resubmission; a lost
-            # reply, active transaction or any receipt never does.
+            # Schema publication may lag startup. A participant's routing
+            # read may also fail during prepare. For DML the server can
+            # report the precommit diagnostic only before commit or after
+            # a proven abort. Never replay a transport or ambiguous error.
             witness = result.get("message", "")
-            not_admitted = (
+            rejected = (
                 connection is None
                 and response.status_code == 503
                 and result.get("code") == "53300"
@@ -156,12 +157,18 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
                         "catalog_receipt",
                     )
                 )
-                and witness.startswith(
-                    "The relation catalog publication is not ready to authorize "
-                    "this DDL. No schema change was admitted."
+                and (
+                    witness.startswith(
+                        "The relation catalog publication is not ready to authorize "
+                        "this DDL. No schema change was admitted."
+                    )
+                    or (
+                        statement.startswith(("INSERT ", "UPDATE ", "DELETE "))
+                        and retryable_precommit_read(result)
+                    )
                 )
             )
-            if not not_admitted or time.monotonic() >= deadline:
+            if not rejected or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
         assert response.status_code in (200, 202), (
@@ -237,11 +244,16 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
     }
 
     def unavailable(statement, owner):
+        # NOWAIT skips waiting for the contested lock. The session still
+        # needs to record its failed transaction and return the conflict.
+        # Match the session budget and never replay an interrupted probe.
         response = post_sql(
-            {"statement": statement, "connection_id": owner}, timeout=10
+            {"statement": statement, "connection_id": owner}, timeout=35
         )
         assert response.status_code >= 400, response.text
-        assert response.json()["code"] == "55P03", (response.text, server.debug_logs())
+        diagnostic = response.json()
+        assert diagnostic["code"] == "55P03", (response.text, server.debug_logs())
+        assert diagnostic["transaction_status"] == "failed", diagnostic
 
     sql("CREATE TABLE usage_records(id TEXT PRIMARY KEY, status TEXT)")
     sql("CREATE TABLE archived_records(id TEXT PRIMARY KEY, status TEXT)")

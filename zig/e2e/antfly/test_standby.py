@@ -957,8 +957,8 @@ def ha_cluster(request: pytest.FixtureRequest) -> HACluster:
             f"Antfly binary does not expose HA standalone flags; rebuild current Zig binary: {binary}"
         )
 
-    # Other modules import this fixture directly. Keep its storage lifetime
-    # here so each import gets the same setup and teardown automatically.
+    # Other suites import this fixture directly. Keep storage lifetime with
+    # the cluster so those suites need no additional fixture registration.
     with _standby_storage(request) as (workspace, volume):
         cluster = HACluster(binary, workspace=workspace)
         try:
@@ -2892,9 +2892,9 @@ def _check_repaired_seed(binary, checkpoint, archive, saved):
     """Run the retirement verifier against the actual repaired standby pair."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
-        from recovery.standby import validate_pin, verify_standby
         from recovery.authority import pin_file
         from recovery.generations import current_generations
+        from recovery.standby import validate_pin, verify_standby
 
     row = dict(
         ref="captured",

@@ -155,6 +155,8 @@ def audit_rotation(
     collected=None,
 ):
     """Pin original keys and all physical copies before restarting any voter."""
+    from recovery.envelope_rotation import standalone_control_inventory
+
     directory = root / evidence_name
     directory.mkdir()
     profiles = {}
@@ -186,6 +188,10 @@ def audit_rotation(
         )
         if path in histories:
             copies[-1]["quepaxa_history"] = histories[path]
+        # Sessions, apply stores and consensus WALs need independent control
+        # receipts on both live and retired disks. ReplicaIndexes below owns
+        # the paired table and change-journal controls.
+        copies.extend(standalone_control_inventory(copies[-1]))
         return ref
 
     for voter, stores in live.items():

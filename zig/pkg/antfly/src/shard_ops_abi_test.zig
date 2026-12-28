@@ -19,6 +19,8 @@ const shard = @import("raft/shard_ops.zig");
 const errors = @import("antfly_runtime_abi").error_abi;
 extern fn shard_adapter_test_provider(*shard.ShardOperationAdapter, *errors.Status) callconv(.c) void;
 extern fn shard_adapter_test_error_ordinal(errors.Status) callconv(.c) u16;
+const database = @import("metadata/shard_db_adapter.zig");
+extern fn shard_database_test_provider(*database.ShardDbAdapter, *errors.Status) callconv(.c) void;
 extern fn shard_adapter_test_call_contract(*@import("antfly_runtime_abi").native_abi.CallContract) callconv(.c) void;
 extern fn shard_adapter_test_callback_name(*usize) callconv(.c) [*]const u8;
 extern fn restore_persistence_test_provider(*@import("api/restore_jobs.zig").ReplicatedPersistence) callconv(.c) void;
@@ -106,6 +108,49 @@ test "shard adapter archive boundary restore persistence attaches ABI5 and trans
     var old = persistence;
     old.version = 4;
     try std.testing.expectError(error.UnsupportedVersion, old.load(std.testing.allocator));
+}
+
+test "shard adapter archive boundary preserves activation admission, schema, split and restore decisions" {
+    const alloc = std.testing.allocator;
+    var failure: errors.Status = .ok;
+    var adapter: database.ShardDbAdapter = undefined;
+    shard_database_test_provider(&adapter, &failure);
+    const target: database.IndexActivationTarget = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat(1),
+        .metadata_epoch = 2,
+        .table_id = 7,
+        .group_id = 42,
+        .identity_namespace = .{ .table_id = 7, .shard_id = 42, .range_id = 42 },
+        .table_name = "rows",
+        .index_name = "search",
+        .indexes_json = "{}",
+        .indexes_digest = @splat(0),
+    };
+    const progress = try adapter.activateIndex(alloc, target);
+    try std.testing.expect(progress.state == .observed and progress.serviceable);
+    const median = (try adapter.fetchMedianKey(alloc, 42)).?;
+    defer alloc.free(median);
+    try std.testing.expectEqualStrings("middle", median);
+    try std.testing.expect(try adapter.schemaIndexReady(alloc, "rows", 42, 3, 2));
+    try std.testing.expect(try adapter.restoreState(alloc, "rows", 42) == null);
+    var distinct = false;
+    for ([_]anyerror{
+        error.GroupLeaderUnavailable,        error.NotLeader,                      error.UnknownGroup,
+        error.InvalidIndexActivationTarget,  error.StaleIndexActivationTarget,     error.ConflictingIndexActivationTarget,
+        error.IndexActivationTargetConflict, error.RuntimeStatusPublicationFenced, error.StorageKernelOwnerTransitionRequired,
+        error.GenerationTransitionActive,    error.CatalogRoutingSnapshotTimeout,  error.BackgroundOwnerClosing,
+        error.ConcurrencyUnavailable,
+    }) |err| {
+        failure = errors.statusFromError(err);
+        distinct = distinct or shard_adapter_test_error_ordinal(failure) != @intFromError(err);
+        try std.testing.expectError(err, adapter.activateIndex(alloc, target));
+    }
+    try std.testing.expect(distinct);
+    failure = errors.statusFromError(error.StorageReadTemporarilyUnavailable);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, adapter.fetchMedianKey(alloc, 42));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, adapter.schemaIndexReady(alloc, "rows", 42, 3, 2));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, adapter.restoreState(alloc, "rows", 42));
 }
 
 test "shard adapter archive boundary preserves busy retry and topology read errors with independent ordinals" {

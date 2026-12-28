@@ -108,19 +108,19 @@ fn consumerTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "implementation_tests_only") and test_owner_root.implementation_tests_only) return struct {};
     const Suite = struct {
-        test "graph batch34 selects protected prepared effects without upgrading ordinary graph deltas" {
+        test "graph transaction protocol selects protected prepared effects without upgrading ordinary graph deltas" {
             const types = @import("antfly_local_sources").storage_db_types;
             var req: types.BatchRequest = .{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R" }} };
             try std.testing.expectEqual(@as(?u16, null), graphTransactionProtocol(req));
             req.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
-            try std.testing.expectEqual(@as(?u16, 34), graphTransactionProtocol(req));
+            try std.testing.expectEqual(@as(?u16, data_raft_protocol.batch_graph_transaction_protocol_version), graphTransactionProtocol(req));
             req.graph_writes = &.{};
             req.transforms = &.{.{ .key = "a", .operations = &.{.{ .op = .push, .path = "_edges.g.R", .value_json = "{\"target\":\"b\"}" }} }};
-            try std.testing.expectEqual(@as(?u16, 34), graphTransactionProtocol(req));
+            try std.testing.expectEqual(@as(?u16, data_raft_protocol.batch_graph_transaction_protocol_version), graphTransactionProtocol(req));
             req.transforms = &.{};
             try std.testing.expectEqual(@as(?u16, null), graphTransactionProtocol(req));
             req.graph_preparation = .{ .metadata_group_id = 1, .incarnation = @splat(1), .source_revision = 1, .table_id = 1, .schema_digest = @splat(2), .indexes = &.{.{ .name = "g", .digest = @splat(3) }} };
-            try std.testing.expectEqual(@as(?u16, 34), graphTransactionProtocol(req));
+            try std.testing.expectEqual(@as(?u16, data_raft_protocol.batch_graph_transaction_protocol_version), graphTransactionProtocol(req));
         }
 
         test "internal batch forwarding headers are all-or-none and strictly parsed" {

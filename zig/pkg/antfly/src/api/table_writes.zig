@@ -21266,7 +21266,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .finish_bulk_ingest = finishBulkIngest,
                 .abort_bulk_ingest = abortBulkIngest,
                 .batch_group_local = batchGroupLocal,
-                .batch_group_local_cancellable = batchGroupLocalCancellable,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedPolicyControlGroupLocal,
                 .txn_begin_group_local = txnBeginGroupLocal,
@@ -24016,17 +24016,6 @@ pub const ProvisionedTableWriteSource = struct {
         return native.batchGroupLocalRouted(alloc, group_id, table_name, req, route);
     }
 
-    fn batchGroupLocalCancellable(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        try cancellation.check();
-        const batcher = self.replicated_batcher orelse return batchGroupLocal(ptr, alloc, group_id, table_name, req);
-        try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        if (req.transaction != null and req.restore_staging_scope != null) {
-            try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{ .cancellation = cancellation });
-        } else try batcher.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
-        return {};
-    }
-
     fn batchGroupLocal(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -24034,22 +24023,36 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         req: db_mod.types.BatchRequest,
     ) !?void {
+        return batchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, .none);
+    }
+
+    fn batchGroupLocalWithCancellation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?void {
+        try cancellation.check();
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (self.replicated_batcher) |batcher| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             if (req.transaction != null and req.restore_staging_scope != null) {
                 // Resolve and acknowledge share private descriptor admission
                 // with begin and prepare, including local native targets.
-                try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{});
+                try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{ .cancellation = cancellation });
+            } else if (cancellation.ptr != null) {
+                try batcher.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
             } else try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
         }
         if (comptime control_only_storage_sources) {
             const owner = self.groupLocalWriteSource() orelse
                 return error.StorageKernelOwnerUnavailable;
-            return try owner.batchGroupLocal(alloc, group_id, table_name, req);
+            return try owner.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
         }
-        if (self.groupLocalWriteSource()) |owner| return try owner.batchGroupLocal(alloc, group_id, table_name, req);
+        if (self.groupLocalWriteSource()) |owner| return try owner.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         return try self.applyReplicatedBatchGroupLocal(alloc, group_id, table_name, req);
     }
@@ -27567,6 +27570,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .restore_table = restoreTable,
                 .batch = batch,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .txn_begin_group_local = txnBeginGroupLocal,
                 .txn_begin_group_local_with_pre_decision_context = txnBeginGroupLocalWithPreDecisionContext,
@@ -28848,6 +28852,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         return try batchGroupLocalFenced(ptr, alloc, group_id, table_name, req, 0);
     }
 
+    fn batchGroupLocalWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
+        return batchGroupLocalFencedWithCancellation(ptr, alloc, group_id, table_name, req, 0, cancellation);
+    }
+
     fn batchGroupLocalFenced(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -28895,7 +28903,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 return local_source.txnResolveGroupLocalWithCancellation(alloc, group_id, table_name, decision.txn_id, decision.status, decision.commit_version, topology_epoch, req.sync_level, context.cancellation);
             };
             if (topology_epoch != 0) table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
-            return try local_source.batchGroupLocal(alloc, group_id, table_name, req);
+            return try local_source.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, context.cancellation);
         }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);

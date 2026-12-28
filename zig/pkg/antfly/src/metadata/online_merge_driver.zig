@@ -180,6 +180,7 @@ pub const Routes = struct {
 
 pub const Catalog = struct {
     ptr: *anyopaque,
+    routing: @import("../api/table_catalog.zig").CatalogSource,
     vtable: *const VTable,
     internal_service_secret: ?[]const u8,
     internal_service_issuer: ?[]const u8,
@@ -195,7 +196,6 @@ pub const Catalog = struct {
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
         dag_producers: ?*const fn (*anyopaque, Allocator, online.State, operation.RequestContext) anyerror![]online.DagProducer = null,
-        history_drain: ?*const fn (*anyopaque, Allocator, online.State, []const u8, []const u8, operation.RequestContext) anyerror!HistoryDrain = null,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
         compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
@@ -501,6 +501,48 @@ const Adapter = struct {
         const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (needs_receiver_route) state.scope.fence.peer_group_id else null, request);
         return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
     }
+    // Every donor must expose a sealed cut and drain its changefeeds before
+    // publishing the merged range. Only a typed, unsupported history source
+    // can omit a cut. Timeouts and missing routes keep the donor in place.
+    fn historyDrain(self: *Self, owned: Owned, state: online.State) !Catalog.HistoryDrain {
+        const alloc = owned.arena.allocator();
+        const name = owned.context.record.table_contract.table_name;
+        const uri = owned.donor_uri;
+        const request = owned.request;
+        const table_catalog = @import("../api/table_catalog.zig");
+        const source = self.catalog.routing;
+        const budget = source.requestBudget(request);
+        var routing = (try table_catalog.captureTableRouting(alloc, source, name, budget, true)) orelse return error.OnlineMergeRevisionChanged;
+        defer routing.deinit(alloc);
+        const scope = state.scope;
+        const group = scope.fence.owner_group_id;
+        const route = for (routing.ranges) |range| {
+            if (range.group_id == group) break routing.routeForRange(range);
+        } else return error.OnlineMergeRevisionChanged;
+        if (route.identity_namespace.table_id != scope.fence.namespace.table_id or
+            route.identity_namespace.shard_id != scope.fence.namespace.shard_id or
+            route.identity_namespace.range_id != scope.fence.namespace.range_id)
+            return error.OnlineMergeRevisionChanged;
+        const live_table = for (routing.snapshot.value.tables) |candidate| {
+            if (candidate.table_id == routing.table_id) break candidate;
+        } else return error.OnlineMergeRevisionChanged;
+        const fence = routing.fenceForRoute(route);
+        var transport = self.client(alloc);
+        const expected = @import("changefeed_control.zig").tableBinding(live_table);
+        const qualified = transport.fetchGroupHistoryOwner(uri, group, name, .{ .version = 1, .expected_table_binding = expected }, fence, request) catch |err| switch (err) {
+            error.ChangefeedCapabilityUnsupported => return .no_history,
+            else => return err,
+        };
+        const cut = (try transport.fetchGroupMergeHistoryCut(uri, group, name, .{
+            .namespace = qualified.owner.namespace,
+            .transition = scope.fence.transition_id,
+            .receiver_group = scope.fence.peer_group_id,
+            .root_generation = qualified.owner.root_generation,
+            .require_completion_drain = true,
+        }, fence, request)) orelse return .unsealed;
+        return if (cut.retirementReady()) .ready else .draining;
+    }
+
     fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
         var result = api.ApiHttpClient.init(alloc, self.executor);
         _ = result.withInternalServiceAuth(self.catalog.internal_service_secret, self.catalog.internal_service_issuer);
@@ -965,24 +1007,19 @@ const Adapter = struct {
                 try publication.validate(previous);
                 bounds.dag_proof = publication;
             }
-            if (self.catalog.vtable.history_drain) |read| {
-                const alloc = owned.arena.allocator();
-                const group = previous.scope.fence.owner_group_id;
-                const name = owned.context.record.table_contract.table_name;
-                switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
-                    .ready => {},
-                    .draining => return false,
-                    .unsealed, .no_history => {
-                        try self.submit(owned, previous, group, .{ .online_source = .{ .seal_merge_history = .{
-                            .scope = previous.scope,
-                            .final_cut_digest = previous.final_cut_digest,
-                        } } });
-                        switch (try read(self.catalog.ptr, alloc, previous, name, owned.donor_uri, owned.request)) {
-                            .no_history, .ready => {},
-                            .unsealed, .draining => return false,
-                        }
-                    },
-                }
+            switch (try self.historyDrain(owned, previous)) {
+                .ready => {},
+                .draining => return false,
+                .unsealed, .no_history => {
+                    try self.submit(owned, previous, previous.scope.fence.owner_group_id, .{ .online_source = .{ .seal_merge_history = .{
+                        .scope = previous.scope,
+                        .final_cut_digest = previous.final_cut_digest,
+                    } } });
+                    switch (try self.historyDrain(owned, previous)) {
+                        .no_history, .ready => {},
+                        .unsealed, .draining => return false,
+                    }
+                },
             }
             return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, bounds);
         }
@@ -1156,9 +1193,7 @@ test "metadata transition driver online snapshot recovery retains donor choices 
     try std.testing.expectEqual(@as(usize, 0), peers.choices.count());
 }
 
-test "metadata transition driver online constructs every native checkpoint without reassignment" {
-    const batch_wire = @import("antfly_local_sources").api_internal_batch;
-    const alloc = std.testing.allocator;
+fn checkpointTestState() online.State {
     var state: online.State = .{ .scope = .{
         .fence = .{ .transition_id = 9, .attempt = 1, .peer_group_id = 3, .owner_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 4 }, .catalog_digest = @splat(7) },
         .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 5 },
@@ -1168,6 +1203,60 @@ test "metadata transition driver online constructs every native checkpoint witho
     state.certificate = .{ .cut = .{ .namespace = state.scope.fence.namespace, .applied_index = 19, .retained_start = 11 }, .objects = 1, .content_bytes = 100, .schema_manifest_digest = @splat(2), .ordered_content_digest = @splat(3) };
     state.acknowledged = 11;
     state.final_applied_index = 25;
+    return state;
+}
+
+test "online merge history seal requires the exact donor and irrevocable catalog cut" {
+    const testing = std.testing;
+    var state = checkpointTestState();
+    state.phase = .cutover;
+    state.final_sequence = state.acknowledged;
+    state.final_cut_digest = @splat(9);
+    var transitions = [_]state_mod.MergeTransitionRecord{.{
+        .transition_id = 9,
+        .donor_group_id = 2,
+        .receiver_group_id = 3,
+        .table_contract = .{
+            .table_name = "events",
+            .table_id = 1,
+            .source_identity = .{ .shard_id = 2, .range_id = 4 },
+            .target_identity = .{ .shard_id = 3, .range_id = 5 },
+        },
+        .online = state,
+    }};
+    var snapshot: @import("api.zig").AdminSnapshot = .{
+        .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat(3), .metrics = .{} },
+        .tables = &.{},
+        .ranges = &.{},
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &transitions,
+    };
+    const batch: types.BatchRequest = .{ .online_source = .{ .seal_merge_history = .{ .scope = state.scope, .final_cut_digest = state.final_cut_digest } } };
+    try merge_write.validateHistorySeal(&snapshot, "events", 2, batch);
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "renamed", 2, batch));
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "events", 3, batch));
+    var stale = batch;
+    stale.online_source.?.seal_merge_history.scope.fence.transition_id += 1;
+    try testing.expectError(error.OnlineMergeRevisionChanged, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    stale = batch;
+    stale.online_source.?.seal_merge_history.scope.copy_attempt.sequence += 1;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    stale = batch;
+    stale.online_source.?.seal_merge_history.final_cut_digest[0] ^= 1;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, stale));
+    snapshot.planning_view = true;
+    try testing.expectError(error.TopologyChanged, merge_write.validateHistorySeal(&snapshot, "events", 2, batch));
+    snapshot.planning_view = false;
+    transitions[0].online.?.phase = .final_tail;
+    try testing.expectError(error.InvalidOnlineMergeCommand, merge_write.validateHistorySeal(&snapshot, "events", 2, batch));
+}
+
+test "metadata transition driver online constructs every native checkpoint without reassignment" {
+    const batch_wire = @import("antfly_local_sources").api_internal_batch;
+    const alloc = std.testing.allocator;
+    var state = checkpointTestState();
     const context: Context = .{
         .record = .{ .transition_id = 9, .donor_group_id = 2, .receiver_group_id = 3 },
         .donor = .{ .group_id = 2, .table_id = 1, .start_key = "", .end_key = "m" },

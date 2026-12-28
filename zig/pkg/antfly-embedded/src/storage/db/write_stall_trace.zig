@@ -19,6 +19,7 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 var enabled_cache = std.atomic.Value(u8).init(0);
+var append_sync_cache = std.atomic.Value(u8).init(0);
 threadlocal var current: ?u64 = null;
 threadlocal var activity: []const u8 = "storage";
 var sequence = platform.atomic.Value(u64).init(1);
@@ -48,12 +49,31 @@ pub fn enterActivity(name: []const u8) []const u8 {
 }
 
 pub fn enabled() bool {
-    var cached = enabled_cache.load(.monotonic);
+    return flag(&enabled_cache, "ANTFLY_BENCH_WRITE_STALL_TRACE");
+}
+
+fn flag(cache: *std.atomic.Value(u8), comptime name: [*:0]const u8) bool {
+    var cached = cache.load(.monotonic);
     if (cached == 0) {
-        cached = if (platform.env.getenvBool("ANTFLY_BENCH_WRITE_STALL_TRACE")) 2 else 1;
-        enabled_cache.store(cached, .monotonic);
+        cached = if (platform.env.getenvBool(name)) 2 else 1;
+        cache.store(cached, .monotonic);
     }
     return cached == 2;
+}
+
+/// Measure the file sync itself, including waits in the I/O implementation.
+/// The hosted comparison collects these in separate diagnostic trials. Emit
+/// no paths or keys, and leave the normal append path free of clock reads.
+pub fn syncAppend(file: std.Io.File, io: std.Io) !void {
+    if (!flag(&append_sync_cache, "ANTFLY_BENCH_APPEND_SYNC_TRACE")) return file.sync(io);
+    const start = platform.time.monotonicNs();
+    const result = file.sync(io);
+    const elapsed = platform.time.monotonicNs() -| start;
+    const ok: u8 = if (result) |_| 1 else |_| 0;
+    // ReleaseFast can compile out informational logging. Write a single
+    // complete record after taking the end timestamp, even on sync failure.
+    std.debug.print("antfly_append_sync ns={d} ok={d}\n", .{ elapsed, ok });
+    return result;
 }
 
 pub fn batch(writes: anytype) ?u64 {

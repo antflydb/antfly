@@ -742,14 +742,42 @@ pub const max_legacy_reconciliation_commands: usize =
 /// unbounded second allocation during apply.
 pub const max_legacy_drop_range_count: usize = max_transition_command_bytes / @sizeOf(u64);
 
+/// Physical creates advance the table transition fence. A scoped CREATE
+/// returns the committed system catalog revision in its mutation result.
+pub const CreationFence = union(enum) {
+    transition: u64,
+    catalog: u64,
+};
+
+pub const CreateReceipt = struct {
+    table_id: u64,
+    fence: CreationFence,
+
+    pub fn dropTarget(self: CreateReceipt, name: []const u8) DropTarget {
+        return .{ .name = name, .expected_table_id = self.table_id, .creation_fence = self.fence };
+    }
+};
+
 /// Physical binding captured by public name resolution before forwarding.
 pub const DropTarget = struct {
     name: []const u8,
     expected_table_id: ?u64 = null,
+    creation_fence: ?CreationFence = null,
 
     pub fn check(self: DropTarget, actual: u64) !void {
+        if (self.creation_fence != null and self.expected_table_id == null) return error.TableGenerationChanged;
         if (self.expected_table_id) |expected| {
             if (expected == 0 or expected != actual) return error.TableGenerationChanged;
+        }
+    }
+
+    /// A legacy physical name can yield the same table ID after recreation.
+    /// Never compensate a create on the strength of that ID alone.
+    pub fn checkCreation(self: DropTarget, transition: u64, catalog: ?u64) !void {
+        const fence = self.creation_fence orelse return;
+        switch (fence) {
+            .transition => |expected| if (expected == 0 or expected != transition) return error.TableDropBindingChanged,
+            .catalog => |expected| if (expected == 0 or expected != catalog) return error.TableDropBindingChanged,
         }
     }
 };

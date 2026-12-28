@@ -160,6 +160,10 @@ pub const RaftApplyStore = struct {
 
     fn applyBatch(ptr: *anyopaque, batch: application.ApplyBatch) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        // A batch can durably commit an earlier relation-proof cut. The
+        // next call may carry only the remaining suffix, so refresh the
+        // local admission fence even when the ABI reports a later failure.
+        errdefer self.frontier_admission.afterApply(self, batch.group_id, 0, null);
         try statusToError(abi.antfly_metadata_apply_store_apply_batch(self.handle, &.{
             .group_id = batch.group_id,
             .commit_index = batch.commit_index,
@@ -2199,10 +2203,10 @@ pub const RaftApplyStore = struct {
     pub fn pendingResolverNamespaceSources(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.TableRecord {
         return self.projectionWithAllocator([]metadata.TableRecord, alloc, .{ .kind = .resolver_namespace_work, .group_id = group_id, .arg0 = 1 });
     }
-    pub fn tableDefinitionReplacementRejected(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
+    pub fn tableDefinitionReplacementOutcome(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !metadata_table_manager.TableDefinitionApplyOutcome {
         const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .current = expected, .replacement = replacement, .term = term, .index = index }, .{});
         defer alloc.free(bytes);
-        return self.projectionWithAllocator(bool, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .arg0 = 1, .key = .fromSlice(bytes) });
+        return self.projectionWithAllocator(metadata_table_manager.TableDefinitionApplyOutcome, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .arg0 = 1, .key = .fromSlice(bytes) });
     }
     pub fn resolverNamespaceReplacementMatches(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, current: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .current = current, .replacement = replacement }, .{});

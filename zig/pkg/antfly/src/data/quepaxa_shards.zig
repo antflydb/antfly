@@ -298,7 +298,7 @@ pub const Host = struct {
             .executor = undefined,
             .followers = .{ .io = io },
         };
-        try @import("../quepaxa/mod.zig").initPeerExecutor(&host.executor, a, peer_frame_bytes);
+        try @import("../replication/transport/mod.zig").initPeerExecutor(&host.executor, a, peer_frame_bytes);
         errdefer host.executor.deinit();
         try host.followers.start(follower_workers);
         return host;

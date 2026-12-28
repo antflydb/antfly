@@ -327,7 +327,7 @@ pub const TableWriteSource = struct {
             table_name: []const u8,
             req: db_mod.types.BatchRequest,
         ) anyerror!?void = null,
-        batch_group_local_cancellable: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, db_mod.types.BatchRequest, db_mod.types.CancellationToken) anyerror!?void = null,
+        batch_group_local_with_cancellation: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, db_mod.types.BatchRequest, db_mod.types.CancellationToken) anyerror!?void = null,
         batch_group_local_routed: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence) anyerror!?void = null,
         txn_begin_group_local: ?*const fn (
             ptr: *anyopaque,
@@ -1274,20 +1274,6 @@ pub const TableWriteSource = struct {
         });
     }
 
-    pub fn batchGroupLocalWithCancellation(
-        self: TableWriteSource,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        table_name: []const u8,
-        req: db_mod.types.BatchRequest,
-        cancellation: db_mod.types.CancellationToken,
-    ) !?void {
-        try cancellation.check();
-        const submit = self.vtable.batch_group_local_cancellable orelse
-            return self.batchGroupLocal(alloc, group_id, table_name, req);
-        return BoundaryAbi.call("batch_group_local_cancellable", self.boundary_dispatch, submit, .{ self.ptr, alloc, group_id, table_name, req, cancellation });
-    }
-
     pub fn batchGroupLocal(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
@@ -1297,6 +1283,20 @@ pub const TableWriteSource = struct {
     ) !?void {
         const fn_ptr = self.vtable.batch_group_local orelse return null;
         return try BoundaryAbi.call("batch_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req });
+    }
+
+    pub fn batchGroupLocalWithCancellation(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?void {
+        try cancellation.check();
+        const callback = self.vtable.batch_group_local_with_cancellation orelse
+            return self.batchGroupLocal(alloc, group_id, table_name, req);
+        return BoundaryAbi.call("batch_group_local_with_cancellation", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table_name, req, cancellation });
     }
 
     pub fn foregroundDocumentBatch(

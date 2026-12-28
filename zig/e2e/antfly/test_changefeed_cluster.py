@@ -19,6 +19,7 @@ import secrets
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
@@ -27,12 +28,13 @@ import test_backup_restore as backups
 import test_context_sources as enrichment_fixture
 import test_online_merge_recovery as faults
 from conftest import internal_service_headers
-from helpers import wait_until
+from helpers import precommit_batch_retry_delay, wait_until
 from test_cdc import (
     _changefeed_call,
     _exercise_changefeed_pressure,
     _exercise_partitioned_changefeed,
     _published_feed_roster,
+    _reconcile_pressure_write,
 )
 from test_graph import _add_taxonomy_to_hosted_table
 from test_relational_integrity_recovery import _schema
@@ -49,7 +51,36 @@ def distributed_feed_principal(monkeypatch):
     issuer = "antfly-e2e-changefeed"
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", issuer)
-    return _token(secret, admin=True, issuer=issuer, subject="user:changefeed-reader")
+
+    # Large history transfers and cold restarts can outlive one credential.
+    # Sign each request for the same reader without extending token lifetime.
+    def authorize(request):
+        # Requests runs session auth after merging per-request headers. Split
+        # and merge use the same header for an explicit service identity.
+        if "X-Antfly-Trusted-Principal" in request.headers:
+            return request
+        request.headers["X-Antfly-Trusted-Principal"] = _token(
+            secret, admin=True, issuer=issuer, subject="user:changefeed-reader"
+        )
+        return request
+
+    return authorize
+
+
+def test_changefeed_reader_preserves_explicit_service_identity(
+    distributed_feed_principal,
+):
+    header = "X-Antfly-Trusted-Principal"
+    with requests.Session() as reader:
+        reader.auth = distributed_feed_principal
+        public = requests.Request("GET", "http://fixture/db/v1/changefeeds")
+        assert reader.prepare_request(public).headers[header]
+        service = requests.Request(
+            "POST",
+            "http://fixture/internal/v1/tables/t/split",
+            headers={header.lower(): "explicit-service"},
+        )
+        assert reader.prepare_request(service).headers[header] == "explicit-service"
 
 
 def _restart_data_voters(cluster):
@@ -68,7 +99,7 @@ def test_changefeed_starts_on_published_restore(
     cluster = three_by_three_backup_cluster
     base = cluster.data_api_urls[0]
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         table, table_id = backups._three_by_three_cluster_backup_restore(
             cluster, session=client
         )
@@ -113,7 +144,7 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     cluster = three_by_three_backup_cluster
     table = f"multi_partition_feed_{time.time_ns()}"
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 3}
         )
@@ -138,7 +169,7 @@ def test_artifact_changefeed_keeps_its_start_after_cold_data_restart(
     table = f"artifact_feed_{time.time_ns()}"
     base = cluster.data_api_urls[0]
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1}
         )
@@ -207,7 +238,7 @@ def test_dag_changefeed_replays_snapshot(
     base = cluster.data_api_urls[0]
     with requests.Session() as client, requests.Session() as reader:
         client.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
-        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        reader.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 3}
         )
@@ -265,7 +296,7 @@ def test_changefeed_expiry_survives_metadata_owner_loss(
     admin = cluster.metadata_admin_urls[survivor]
     table = f"expiry_feed_{time.time_ns()}"
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1}
         )
@@ -309,7 +340,7 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
     table = f"handoff_feed_{time.time_ns()}"
     origin = cluster.data_api_urls[0]
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1}
         )
@@ -541,7 +572,7 @@ def test_changefeed_rejects_unconfirmed_pressure_at_current_revision(
     cluster = three_by_three_backup_cluster
     table = f"pressure_report_{time.time_ns()}"
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1, "indexes": {}}
         )
@@ -604,6 +635,30 @@ def test_changefeed_rejects_unconfirmed_pressure_at_current_revision(
     assert observed["revision"] == state["revision"]
 
 
+def test_changefeed_pressure_reconciles_with_strong_reads_only():
+    client = Mock(spec_set=["get"])
+    tables = ("http://original/table", "http://second/table", "http://third/table")
+    found = Mock(status_code=200)
+    found.json.return_value = {"ordinal": 15}
+    client.get.side_effect = [requests.ReadTimeout(), Mock(status_code=404), found]
+    assert _reconcile_pressure_write(client, tables, 15, "unknown", str)
+    assert [call.args[0] for call in client.get.call_args_list] == [
+        f"{table}/documents/row-15" for table in tables
+    ]
+    for call in client.get.call_args_list:
+        assert call.kwargs["params"] == {
+            "consistency": "read_index",
+            "fields": "ordinal",
+        }
+        assert 0 < call.kwargs["timeout"] <= 5
+
+    client.get.reset_mock()
+    client.get.side_effect = [found]
+    with pytest.raises(AssertionError, match="Wrong marker"):
+        _reconcile_pressure_write(client, tables, 16, "unknown", str)
+    assert client.get.call_count == 1
+
+
 @backups.both_replication_backends
 def test_distributed_changefeed_releases_history_pressure(
     distributed_feed_principal, three_by_three_backup_cluster
@@ -611,14 +666,16 @@ def test_distributed_changefeed_releases_history_pressure(
     cluster = three_by_three_backup_cluster
     table = f"history_pressure_{time.time_ns()}"
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1, "indexes": {}}
         )
-        assert wait_until(
+        topology = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
-        ), cluster.debug_logs()
+        )
+        assert topology, cluster.debug_logs()
+        (group,) = topology[1]
 
         def cold_restart():
             cluster.assert_processes_alive()
@@ -632,6 +689,8 @@ def test_distributed_changefeed_releases_history_pressure(
             cluster.debug_logs,
             _changefeed_state_reader(cluster.metadata_admin_urls[1]),
             cold_restart=cold_restart,
+            write_group=group if cluster.supports_identified_document_batches else None,
+            observation_apis=cluster.data_api_urls[1:],
         )
 
 
@@ -734,7 +793,7 @@ def test_initial_fk_child_changefeed_streams_cascade(
     base = cluster.data_api_urls[0]
     with requests.Session() as writer, requests.Session() as reader:
         writer.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
-        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        reader.auth = distributed_feed_principal
         for table, definition in ((parent, _schema()), (child, schema)):
             backups._create_cluster_table_when_admitted(
                 cluster, writer, table, {"num_shards": 1, "schema": definition}
@@ -804,7 +863,7 @@ def test_changefeed_continues_after_manual_shard_split(
     table = f"split_feed_{time.time_ns()}"
     base = cluster.data_api_urls[0]
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         backups._create_cluster_table_when_admitted(
             cluster, client, table, {"num_shards": 1}
         )
@@ -840,18 +899,15 @@ def test_changefeed_continues_after_manual_shard_split(
         )
         assert coordinator is not None, cluster.debug_logs()
         snapshot = cluster.metadata_snapshot(coordinator - 1, request_timeout_s=5)
-        physical = next(
-            record["name"]
-            for record in snapshot["tables"]
-            if int(record["table_id"]) == table_id
+        backups._admit_table_split(
+            client,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            snapshot,
+            table_id,
+            "doc:m",
+            route=coordinator - 1,
         )
-        split = client.post(
-            f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/tables/{quote(physical, safe='')}/split",
-            headers=internal_service_headers(),
-            json={"split_key": "doc:m"},
-            timeout=10,
-        )
-        assert split.ok, (split.text, cluster.debug_logs())
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=2),
             timeout_s=90,
@@ -883,11 +939,7 @@ def test_changefeed_continues_after_manual_shard_split(
             assert _published_feed_roster(client, base, table, 2) == groups
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [backups._quepaxa_backend()],
-    indirect=True,
-)
+@backups.both_replication_backends
 def test_changefeed_drains_donor_before_online_merge_publishes(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
@@ -897,7 +949,7 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
     pending = {"0:feed": {"title": "last donor event"}}
 
     with requests.Session() as reader:
-        reader.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        reader.auth = distributed_feed_principal
 
         def create_feed(owner, writer, table, documents):
             nonlocal feed, cursor
@@ -968,7 +1020,7 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
             cluster,
             before_merge=create_feed,
             after_accept=drain_donor,
-            request_headers={"X-Antfly-Trusted-Principal": distributed_feed_principal},
+            request_auth=distributed_feed_principal,
             documents={
                 "0:large": {"title": "donor"},
                 "0:small": {"title": "donor companion"},
@@ -993,7 +1045,7 @@ def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
 ):
     cluster = three_by_three_backup_cluster
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         table, documents, created = _cross_shard_feed(cluster, client)
         origin = cluster.data_api_urls[0]
         response = client.post(
@@ -1033,7 +1085,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
 ):
     cluster, fault = three_by_three_backup_cluster, owner_link_fault
     with requests.Session() as client:
-        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        client.auth = distributed_feed_principal
         table, documents, created = _cross_shard_feed(cluster, client)
 
         # Route every completion phase through the proxy. Dropping the first
@@ -1066,9 +1118,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                 while (remaining := deadline - time.monotonic()) > 0:
                     response = requests.post(
                         f"{origin}/tables/{table}/batch",
-                        headers={
-                            "X-Antfly-Trusted-Principal": distributed_feed_principal
-                        },
+                        auth=distributed_feed_principal,
                         json={"inserts": documents, "sync_level": "write"},
                         timeout=remaining,
                     )
@@ -1080,7 +1130,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                         0.1
                         if response.status_code == 503
                         and response.text.strip() == "write unavailable"
-                        else backups._precommit_batch_retry_delay(response)
+                        else precommit_batch_retry_delay(response)
                     )
                     if delay is None or delay >= deadline - time.monotonic():
                         break

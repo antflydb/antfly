@@ -4680,10 +4680,13 @@ pub const ApiHttpClient = struct {
                     }
                 }
             }
-            if (resp.status == 400 and std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body)) {
-                if (outcome == null or std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
-                    return error.InvalidBatchRequest;
-                return error.RaftBatchWriteOutcomeUnknown;
+            if (resp.status == 400) {
+                const invalid = std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body);
+                if (invalid or std.mem.eql(u8, resp.body, @errorName(error.UnsupportedCommitRequirement))) {
+                    if (outcome != null and !std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    return if (invalid) error.InvalidBatchRequest else error.UnsupportedCommitRequirement;
+                }
             }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
@@ -8270,6 +8273,17 @@ fn consumerTests() type {
                 null,
             ));
             executor.status = 400;
+            executor.body = @errorName(error.UnsupportedCommitRequirement);
+            try std.testing.expectError(error.UnsupportedCommitRequirement, client.fetchGroupBatchWithForwarding(
+                "http://127.0.0.1:1",
+                7,
+                "docs",
+                "{}",
+                500,
+                forwarding,
+                null,
+                null,
+            ));
             executor.body = internal_batch_forwarding.invalid_batch_body;
             try std.testing.expectError(error.InvalidBatchRequest, client.fetchGroupBatchWithForwarding(
                 "http://127.0.0.1:1",

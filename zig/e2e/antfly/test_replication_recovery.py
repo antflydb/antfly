@@ -806,9 +806,8 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
         assert_recovery_sql_rows(session, cluster.data_api_urls[0], table, INITIAL_ROWS)
-        # The ordinary Raft fixture has no identified document write capability.
         identified_reply = None
-        if cluster.backend == "quepaxa":
+        if cluster.supports_identified_document_batches:
             identified_reply = _withhold_identified_reply(
                 session, cluster, table, table_id
             )
@@ -946,7 +945,7 @@ def _rolling_restarts(cluster, record_property, *, backlog):
         )
         identified_reply = (
             _withhold_identified_reply(session, cluster, table, table_id)
-            if cluster.backend == "quepaxa"
+            if cluster.supports_identified_document_batches
             else None
         )
 

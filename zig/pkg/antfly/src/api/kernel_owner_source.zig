@@ -2380,8 +2380,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
-    /// Catalog and coordinator progress can precede local voter replay.
-    require_local_replay: bool = false,
+    /// Catalog publication can precede an individual voter's ordered apply.
+    require_schema_replay: bool = false,
+    /// A backup coordinator may observe the drained fence on another voter.
+    require_backup_seal_replay: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
@@ -2656,6 +2658,34 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Opening and closing both prevent ordered apply from borrowing the
         // owner. Keep the signal alive until the kernel joins its workers.
         proposals_paused: std.atomic.Value(bool) = .init(true),
+        // A worker can re-enter the registry (even through a parallel lookup)
+        // and discover that its own owner needs replacing. Joining that owner
+        // from the callback would wait for the caller itself. Count the whole
+        // call, including the time before and after its short storage leases.
+        in_flight: std.atomic.Value(usize) = .init(0),
+
+        fn beginProposal(self: *ContextCallback) bool {
+            if (self.proposals_paused.load(.acquire)) return false;
+            // Pair the increment and recheck with pauseAndDrain's store and
+            // load. Either retirement sees this user or the user sees pause.
+            _ = self.in_flight.fetchAdd(1, .seq_cst);
+            if (!self.proposals_paused.load(.seq_cst)) return true;
+            self.endProposal();
+            return false;
+        }
+
+        fn endProposal(self: *ContextCallback) void {
+            if (self.in_flight.fetchSub(1, .seq_cst) != 1 or !self.proposals_paused.load(.seq_cst)) return;
+            // The kernel joins its workers before freeing this callback.
+            // Only notify the control worker here, never close inline.
+            if (self.source.apply_control_started.load(.acquire))
+                self.source.apply_control_wake.set(self.source.apply_control_io.?);
+        }
+
+        fn pauseAndDrain(self: *ContextCallback) bool {
+            self.proposals_paused.store(true, .seq_cst);
+            return self.in_flight.load(.seq_cst) == 0;
+        }
 
         fn fromContext(ptr: ?*anyopaque) ?*ContextCallback {
             return @ptrCast(@alignCast(ptr orelse return null));
@@ -2979,6 +3009,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             var next_close_retry_ns: ?u64 = null;
             const retired_index = for (self.entries.items, 0..) |entry, index| {
                 if (!entry.retired or entry.closing or entry.active_users != 0) continue;
+                if (entry.context_callback.proposals_paused.load(.acquire) and
+                    entry.context_callback.in_flight.load(.acquire) != 0) continue;
                 if (entry.close_retry_at_ns <= close_now) break index;
                 next_close_retry_ns = @min(next_close_retry_ns orelse entry.close_retry_at_ns, entry.close_retry_at_ns);
             } else null;
@@ -6433,7 +6465,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The coordinator can observe a drained fence through a different
         // voter. Catch up the actual capture node before taking its lease.
         // Only retry the read proof, never an attempted native seal.
-        if (self.require_local_replay) {
+        if (self.require_backup_seal_replay) {
             var delay_ms: u32 = 1;
             while (true) {
                 self.read_safety_barrier.waitReadSafeControlled(group_id, "backup-seal", .{
@@ -7291,6 +7323,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Configuration and its admission flags are published. Keep the pin
         // while reading status or advancing repair, but let queries share it.
         if (lease.exclusive) lease.downgrade();
+        if (advance_index_repair and result.state == .busy and repair_options.activation_check != null) {
+            // A backup freeze blocks structural reconciliation while its seal
+            // waits for already-admitted local repair. Only the physical owner
+            // can distinguish that fence from a conflicting catalog operation.
+            // Keep configuration busy even if the last repair retired. Never
+            // cache the descriptor or publish readiness from this drain.
+            report(trace_id, group_id, "backup_repair_probe");
+            result = try lease.owner().repairBackupProjection(table_name, target_index_name, controls.wire());
+            if (trace_id) |id| std.log.info("antfly_stall_owner_backup_repair id={d} group={d} state={s} attempted={d} repaired={d} remaining={d}", .{
+                id, group_id, @tagName(result.state), result.repair_attempted, result.repair_repaired, result.repair_remaining,
+            });
+            result.state = .busy;
+        }
         if (advance_repair) {
             report(trace_id, group_id, "advance_repair");
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
@@ -7592,8 +7637,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
         if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
+        if (!entry.context_callback.pauseAndDrain() and !force_abandon) return false;
         entry.closing = true;
-        entry.context_callback.proposals_paused.store(true, .release);
         // Keep the closing owner registered until all storage work has drained.
         // A concurrent open or cleanup must not mistake a removed pointer for
         // permission to reopen, move, or delete the same physical root.
@@ -8857,7 +8902,11 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn entityUpsertOwnedBatch(ptr: ?*anyopaque, group: u64, table: abi.BorrowedBytes, key: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) callconv(.c) abi.Status {
-        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
+        const callback = ContextCallback.fromContext(ptr) orelse return .invalid_argument;
+        if (!callback.beginProposal()) return kernel_error_identity.statusFromError(error.Canceled);
+        defer callback.endProposal();
+        const cancellation = db_types.CancellationToken.fromAtomic(&callback.proposals_paused);
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -8866,6 +8915,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .table = table.slice(),
             .key = key.slice(),
             .work = token.*,
+            .cancellation = cancellation,
         }) catch |err| return kernel_error_identity.statusFromError(err);
         return .ok;
     }
@@ -8995,6 +9045,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Closing joins the producer while ordered replay needs this owner.
         // Cancel the quorum wait before joining, and don't issue a token if
         // the owner began draining while discovery was finishing.
+        if (!callback.beginProposal()) return .not_leader;
+        defer callback.endProposal();
         const paused = &callback.proposals_paused;
         const token = port.acquireWork(group_id, .fromAtomic(paused)) catch |err|
             return if (err == error.Canceled and paused.load(.acquire)) .not_leader else workerCallbackStatus(null, err);
@@ -12841,24 +12893,33 @@ pub const ProvisionedKernelOwnerSource = struct {
         var slot_retries: usize = 0;
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
-        errdefer if (controls.durable_catalog and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
+        const trace_wait = controls.durable_catalog or db_types.write_stall_trace.enabled();
+        errdefer if (trace_wait and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
             // Take a best-effort snapshot. Do not block or log while holding
             // the registry lock on this timeout path.
             var users: ?usize = null;
             var pending: usize = 0;
             var cause: []const u8 = "registry";
+            var historical = false;
+            var graph_prepared = false;
+            var awaiting_apply = false;
             if (self.mutex.state.tryLock()) {
                 defer self.mutex.unlock();
                 cause = if (self.mutex.reservations.forGroup(group_id) != null) "opening" else "absent";
+                awaiting_apply = self.apply_control_requests.contains(.{ .group_id = group_id, .table_name = table_name });
                 for (self.entries.items) |entry| {
                     if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
                     users = entry.active_users;
                     pending = entry.pending_apply_releases.load(.acquire);
+                    historical = entry.opened_for_historical_apply;
+                    graph_prepared = entry.graph_replay_indexes_prepared;
                     cause = if (entry.closing) "closing" else if (entry.retired) "retired" else if (entry.exclusive_active) "exclusive" else if (entry.exclusive_pending) "exclusive_pending" else if (entry.catalog_drain_pending) "drain" else "resident";
                     break;
                 }
             }
-            std.log.warn("durable catalog owner admission failed group={} initial={s} registry={} transition={} slot={} state={s} users={?} pending={}", .{ group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, cause, users, pending });
+            std.log.warn("{s} owner admission failed group={} initial={s} registry={} transition={} slot={} state={s} users={?} pending={} historical={} graph_prepared={} awaiting_apply={} exclusive={}", .{
+                if (controls.durable_catalog) "durable catalog" else "storage", group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, cause, users, pending, historical, graph_prepared, awaiting_apply, exclusive,
+            });
         };
         var reason = initial_error;
         if (controls.point_request) |point| point.initial_wait = initial_error;
@@ -12881,7 +12942,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.joinsRecovery() and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
-            if (controls.trace_query_id != null or controls.durable_catalog) switch (reason) {
+            if (controls.trace_query_id != null or trace_wait) switch (reason) {
                 error.StorageKernelOwnerRegistryContended => registry_retries += 1,
                 error.StorageKernelOwnerTransitionRequired => transition_retries += 1,
                 error.StorageKernelColdSlotBusy => slot_retries += 1,
@@ -13267,18 +13328,36 @@ pub const ProvisionedKernelOwnerSource = struct {
             error.SchemaReplayRequired => {
                 // No registry lock or cold slot may be held here. Replay can
                 // itself require a cold writer with the old pinned descriptor.
-                const now = platform_time.monotonicNs();
-                const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
-                try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
-                    .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
-                    .cancellation = controls.cancellation orelse .none,
-                });
+                if (try schemaRequiresReplay(self.alloc, raw_descriptor.schema_json)) {
+                    const now = platform_time.monotonicNs();
+                    const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
+                    try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
+                        .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
+                        .cancellation = controls.cancellation orelse .none,
+                    });
+                }
                 // Recheck identity and catalog freshness after the wait. The
                 // proof is only for this descriptor and this open attempt.
                 return self.tryOpenProjectedDescriptor(group_id, table_name, path, raw_descriptor, physical, admission, residency, controls, true);
             },
             else => return err,
         };
+    }
+
+    /// Even at version zero, a public foreign key or partition can be the
+    /// result of ordered hidden-child provisioning. Installing its schema
+    /// on an empty replica would invalidate the earlier provision command.
+    /// Skip nested schema/index definitions and inspect only the root.
+    fn schemaRequiresReplay(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+        const Shape = struct {
+            version: u32 = 0,
+            foreign_keys: ?[]const struct {} = null,
+            sql_partition: ?struct {} = null,
+        };
+        var shape = try std.json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer shape.deinit();
+        if (shape.value.version != 0 or shape.value.sql_partition != null) return true;
+        return if (shape.value.foreign_keys) |keys| keys.len != 0 else false;
     }
 
     fn tryOpenProjectedDescriptor(
@@ -13291,7 +13370,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         admission: LeaseAdmission,
         residency: Residency,
         controls: ReadControls,
-        replay_proven: bool,
+        schema_replay_checked: bool,
     ) !Lease {
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
@@ -13532,7 +13611,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (stale_index) |index| {
             // This attempt returns after removing its tombstone. Unrelated
             // reservations may remain active while registry state is updated.
-            if (!self.closeEntryAtIndexLocked(index, false, .state)) return error.SqlRelationOwnerUnavailable;
+            const stale = self.entries.items[index];
+            if (!self.closeEntryAtIndexLocked(index, false, .state) and stale.close_failure_reported)
+                return error.SqlRelationOwnerUnavailable;
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
@@ -13549,9 +13630,9 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         // Only cold catalog-driven opens install a new schema. An ordered
         // apply uses its own logged descriptor and must never wait on itself.
-        if (self.require_local_replay and !replay_proven and !controls.historical_raft_apply and
+        if (self.require_schema_replay and !schema_replay_checked and !controls.historical_raft_apply and
             !controls.durable_catalog and controls.catalog_observation != null and
-            OpeningLookup.ordinary(raw_descriptor) and (schemaVersionFromJson(raw_descriptor.schema_json) orelse 0) != 0)
+            OpeningLookup.ordinary(raw_descriptor) and raw_descriptor.schema_json.len != 0)
             return error.SchemaReplayRequired;
 
         // A queued query gets one admission attempt before background work
@@ -18470,6 +18551,73 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
     }
 }
 
+test "committed owner retirement interrupts an artifact quorum wait and discards a late token" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        worker: ?std.Io.Future(abi.Status) = null,
+        result: ?abi.Status = null,
+        observed_stop: bool = false,
+        token: abi.ArtifactWorkToken = @splat(0),
+
+        fn enqueue(_: *anyopaque, _: u64, _: [24]u8, _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn enqueueOwned(_: *anyopaque, _: u64, _: [24]u8, _: []const u8, _: abi.ArtifactWorkToken, _: *abi.ArtifactDispatchReceipt) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn acquire(raw: *anyopaque, _: u64, cancellation: db_types.CancellationToken) !?abi.ArtifactWorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try cancellation.check();
+            self.entered.set(std.testing.io);
+            const end = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+            while (!cancellation.isCancelled()) {
+                if (platform_time.monotonicNs() >= end) return error.Timeout;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            self.observed_stop = true;
+            // Model a quorum response racing the retirement notification.
+            return @as(abi.ArtifactWorkToken, @splat(7));
+        }
+
+        fn run(self: *@This(), hooks: abi.RuntimeHooksConfig) abi.Status {
+            return hooks.artifact_work.acquire.?(hooks.artifact_publication_ctx, 1, &self.token);
+        }
+
+        fn join(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.worker) |*worker| self.result = worker.await(std.testing.io);
+            self.worker = null;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var probe: Probe = .{};
+    var source = Source.init(std.testing.allocator, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    _ = source.withArtifactPublications(.{ .ptr = &probe, .enqueue_fn = Probe.enqueue, .acquire_work_fn = Probe.acquire, .enqueue_owned_fn = Probe.enqueueOwned });
+    source.test_apply_control_hooks = .{ .ptr = &probe, .before_close = Probe.join };
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    const hooks = source.runtimeHooksConfig(&lease.entry.context_callback);
+    lease.deinit();
+    probe.worker = try std.testing.io.concurrent(Probe.run, .{ &probe, hooks });
+    defer Probe.join(&probe);
+    try probe.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try source.quiesce(std.testing.io);
+    try std.testing.expect(probe.observed_stop);
+    try std.testing.expectEqual(kernel_error_identity.statusFromError(error.NotLeader), probe.result.?);
+    try std.testing.expect(std.mem.allEqual(u8, &probe.token, 0));
+    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+}
+
 const ContextOperation = @import("antfly_local_sources").storage_db_context_host_wire.Op;
 
 // Translate only after host routing, so an inbox can still be redirected
@@ -20693,7 +20841,7 @@ test "backup seal retries local replay admission and refuses a changed topology 
     const Source = ProvisionedKernelOwnerSource;
     var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait } });
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_backup_seal_replay = true;
     try std.testing.expectError(error.TopologyChanged, Source.backupPinControl(&source, std.testing.allocator, "docs", 7, .{ .seal = .{
         .id = "capture",
         .fence = .{
@@ -20712,6 +20860,10 @@ test "backup seal retries local replay admission and refuses a changed topology 
 
 test "cold schema open waits outside admission and rechecks catalog after replay" {
     const Source = ProvisionedKernelOwnerSource;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/catalog", .{tmp.sub_path});
+    defer std.testing.allocator.free(root);
     const Barrier = struct {
         fn wait(ptr: *anyopaque, group: u64, _: []const u8) !void {
             const source: *Source = @ptrCast(@alignCast(ptr));
@@ -20722,17 +20874,28 @@ test "cold schema open waits outside admission and rechecks catalog after replay
             source.catalog_observations.getPtr(group).?.revision += 1;
         }
     };
-    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    var source = Source.init(std.testing.allocator, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_schema_replay = true;
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign_keys\":[],\"sql_partition\":null}"));
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"types\":{\"foreign_keys\":[{}],\"version\":1}}"));
+    try std.testing.expect(try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign\\u005fkeys\":[{}]}"));
     source.read_safety_barrier = .{ .ptr = &source, .vtable = &.{ .wait_read_safe = Barrier.wait } };
-    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(1, "docs", "/unused", .{
-        .lsm_root_generation = 7,
-        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-        .schema_json = "{\"version\":1}",
-    }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
-    try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
-    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    // A new voter can see a published child before replay reaches the
+    // ordered provision and release. Both commands use schema version zero.
+    for ([_][]const u8{
+        "{\"version\":1}",
+        "{\"version\":0,\"foreign_keys\":[{\"name\":\"child_parent\"}]}",
+        "{\"sql_partition\":{\"parent\":{}},\"version\":0}",
+    }, 1..) |schema, group| {
+        try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(group, "docs", root, .{
+            .lsm_root_generation = 7,
+            .identity = .{ .table_id = 1, .shard_id = group, .range_id = group },
+            .schema_json = schema,
+        }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
+        try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(group).?.revision);
+        try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    }
 }
 
 test "owner descriptor catalog watermark advances model replay only for an installed projection" {
@@ -21708,10 +21871,68 @@ test "candidate callback bridge retains batch binding bulk reads and release own
     try std.testing.expectEqual(@as(usize, 0), fixture.releases);
 }
 
+test "storage owner entity sink bridge defers self retirement through the last callback" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fmt.allocPrint(alloc, "{s}/group-1/table-db", .{root});
+    defer alloc.free(path);
+    var source = ProvisionedKernelOwnerSource.init(alloc, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    try source.startApplyControl(io);
+    var descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .initial_range = .{ .start = "", .end = "" },
+        .schema_json = "{\"version\":0}",
+        .indexes_json = "{}",
+    };
+    var lease = try source.acquireDescriptor(1, "docs", path, descriptor);
+    const callback = &lease.entry.context_callback;
+    lease.deinit();
+    {
+        try std.testing.expect(callback.beginProposal());
+        defer callback.endProposal();
+        {
+            try std.testing.expect(callback.beginProposal());
+            defer callback.endProposal();
+            // Promotion re-reads the source after the schema changes. Closing
+            // inline here would synchronously await that very promotion.
+            descriptor.schema_json = "{\"version\":1}";
+            try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{}));
+            try std.testing.expectEqual(1, source.ownerCountForTest());
+            try std.testing.expect(callback.proposals_paused.load(.acquire));
+            try std.testing.expect(!callback.beginProposal());
+        }
+        try std.testing.expectEqual(1, source.ownerCountForTest());
+    }
+    const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (source.ownerCountForTest() != 0 and platform_time.monotonicNs() < deadline) try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(0, source.ownerCountForTest());
+    var current = try source.acquireDescriptor(1, "docs", path, descriptor);
+    defer current.deinit();
+    try std.testing.expect(!current.entry.context_callback.proposals_paused.load(.acquire));
+}
+
 test "storage owner entity sink bridge preserves curation capability and missing-row policy" {
     const Fixture = struct {
         supported: bool = true,
         seen: bool = false,
+        pause: ?*std.atomic.Value(bool) = null,
+        owned_calls: usize = 0,
+
+        fn owned(ptr: *anyopaque, _: std.mem.Allocator, _: []const runtime_callbacks.EntityUpsert, source: runtime_callbacks.EntitySink.PromotionSource) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.owned_calls += 1;
+            try source.cancellation.check();
+            self.pause.?.store(true, .release);
+            try source.cancellation.check();
+            return error.ExpectedOwnerCancellation;
+        }
+
         fn supports(ptr: *anyopaque) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.supported;
@@ -21728,7 +21949,7 @@ test "storage owner entity sink bridge preserves curation capability and missing
     var fixture: Fixture = .{};
     var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    _ = source.withRuntimeHooks(null, .{ .ptr = &fixture, .vtable = &.{ .upsert = Fixture.upsert, .upsert_batch = Fixture.batch, .supports_curation = Fixture.supports } }, null);
+    _ = source.withRuntimeHooks(null, .{ .ptr = &fixture, .vtable = &.{ .upsert = Fixture.upsert, .upsert_batch = Fixture.batch, .supports_curation = Fixture.supports, .upsert_owned_batch = Fixture.owned } }, null);
     var callback: ProvisionedKernelOwnerSource.ContextCallback = .{ .source = &source };
     const hooks = source.runtimeHooksConfig(&callback);
     var supported: u8 = 0;
@@ -21740,6 +21961,16 @@ test "storage owner entity sink bridge preserves curation capability and missing
     const entries = [_]abi.EntityUpsert{.{ .table = .fromSlice("entities"), .storage_table = .fromSlice("table:7"), .key = .fromSlice("entity/retired"), .doc_json = .fromSlice("{}"), .skip_if_missing = 1 }};
     try std.testing.expectEqual(abi.Status.ok, hooks.entity_sink.upsert_batch_fn.?(hooks.entity_sink.callback_ctx, &entries, entries.len));
     try std.testing.expect(fixture.seen);
+    // Retirement during a source read interrupts the call. A second
+    // publication from the same retired owner cannot enter the sink.
+    fixture.pause = &callback.proposals_paused;
+    callback.proposals_paused.store(false, .release);
+    const work: abi.ArtifactWorkToken = @splat(1);
+    for (0..2) |_| {
+        const result = hooks.entity_sink.upsert_owned_batch_fn.?(hooks.entity_sink.callback_ctx, 7, .fromSlice("docs"), .fromSlice("doc"), &work, &entries, entries.len);
+        try std.testing.expectEqual(kernel_error_identity.statusFromError(error.Canceled), result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.owned_calls);
 }
 
 test "raft batch round trips external transaction recovery authority through native callback statuses" {

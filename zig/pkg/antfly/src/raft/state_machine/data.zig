@@ -144,7 +144,7 @@ pub const DataStateMachine = struct {
         // A placement retirement may also close the local projection while
         // this replica still has Ready work. Leave it unapplied until the
         // host reconciles removal or readmission and let other groups advance.
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
+        return mod.isRetryableDataApply(err) or err == error.ApplyStoreGroupRetired;
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {
@@ -216,6 +216,9 @@ test "data state machine defers unavailable durable projections" {
         .data = @constCast("entry"),
     }}, &.{}));
     try std.testing.expect(machine.isApplyRetryable(17, error.ApplyStoreGroupRetired));
+    try std.testing.expect(machine.isApplyRetryable(17, error.ApplyStorageFull));
+    try std.testing.expect(!machine.isApplyRetryable(17, error.NoSpaceLeft));
+    try std.testing.expect(!machine.isApplyRetryable(17, error.DiskQuota));
     for (@import("../../api/storage_descriptor_errors.zig").failures) |fault| {
         builder.fault = fault;
         try std.testing.expectError(error.RaftApplyWriterUnavailable, machine.applyReady(17, null, &.{.{

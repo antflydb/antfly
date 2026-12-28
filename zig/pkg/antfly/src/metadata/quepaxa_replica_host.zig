@@ -132,7 +132,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer self.store.deinit();
             if (@hasDecl(Application, "restoreProjection")) try Application.restoreProjection(self, key, target);
             const peer_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20;
-            try quepaxa.initPeerExecutor(&self.http, a, peer_frame_bytes);
+            try @import("../replication/transport/mod.zig").initPeerExecutor(&self.http, a, peer_frame_bytes);
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,

@@ -619,8 +619,19 @@ pub const Owner = struct {
     }
 
     pub fn repairIndex(self: *Owner, table_name: []const u8, target_index_name: ?[]const u8, controls: abi.RepairControls) !abi.ReconcileResult {
+        return self.repairIndexVersion(table_name, target_index_name, controls, abi.abi_version);
+    }
+
+    pub fn repairBackupProjection(self: *Owner, table_name: []const u8, target_index_name: ?[]const u8, controls: abi.RepairControls) !abi.ReconcileResult {
+        var local = controls;
+        local.replica_local_only = 1;
+        return self.repairIndexVersion(table_name, target_index_name, local, abi.backup_repair_version);
+    }
+
+    fn repairIndexVersion(self: *Owner, table_name: []const u8, target_index_name: ?[]const u8, controls: abi.RepairControls, version: u32) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{
+            .version = version,
             .advance_index_repair = 1,
             .repair_only = 1,
             .table_name = .fromSlice(table_name),

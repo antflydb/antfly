@@ -1316,7 +1316,7 @@ pub const IoStorage = struct {
         defer file.close(io);
         const offset = try file.length(io);
         try file.writePositionalAll(io, contents, offset);
-        if (sync) try file.sync(io);
+        if (sync) try @import("../db/write_stall_trace.zig").syncAppend(file, io);
     }
 
     fn syncContentsAbsolute(ptr: *anyopaque, path: []const u8) !void {
@@ -3408,7 +3408,7 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         defer append_sync_demand.leave();
         trace.sourcePhase("lsm_append_fsync");
         const timer = AppendTimer.begin();
-        const synced = file.sync(io);
+        const synced = trace.syncAppend(file, io);
         timer.end(.append_fsync_ns);
         synced catch |err| {
             std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });

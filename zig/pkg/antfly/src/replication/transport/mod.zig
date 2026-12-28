@@ -16,4 +16,5 @@
 pub const Listener = @import("httpx_runtime.zig").Listener;
 pub const AbsoluteExecutor = @import("httpx_runtime.zig").AbsoluteExecutor;
 pub const peerHttpExecutorConfig = @import("peer_config.zig").peerHttpExecutorConfig;
+pub const initPeerExecutor = @import("peer_config.zig").initPeerExecutor;
 pub const forwardingConfig = @import("peer_config.zig").forwardingConfig;

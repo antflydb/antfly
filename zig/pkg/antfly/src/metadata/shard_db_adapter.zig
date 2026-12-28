@@ -61,6 +61,12 @@ pub const IndexActivationProgress = struct {
 pub const ShardDbAdapter = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    // HTTP handlers and the resident data owner can be compiled in separate
+    // archives. Translate failures in the callback's error domain, including
+    // a leadership change between routing and index activation.
+    boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
+
+    const BoundaryAbi = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
 
     pub const VTable = struct {
         fetch_median_key: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) anyerror!?[]u8,
@@ -89,7 +95,7 @@ pub const ShardDbAdapter = struct {
     };
 
     pub fn fetchMedianKey(self: ShardDbAdapter, alloc: std.mem.Allocator, group_id: u64) !?[]u8 {
-        return try self.vtable.fetch_median_key(self.ptr, alloc, group_id);
+        return BoundaryAbi.call("fetch_median_key", self.boundary_dispatch, self.vtable.fetch_median_key, .{ self.ptr, alloc, group_id });
     }
 
     pub fn schemaIndexReady(
@@ -100,7 +106,7 @@ pub const ShardDbAdapter = struct {
         schema_version: u32,
         read_schema_version: u32,
     ) !bool {
-        return try self.vtable.schema_index_ready(self.ptr, alloc, table_name, group_id, schema_version, read_schema_version);
+        return BoundaryAbi.call("schema_index_ready", self.boundary_dispatch, self.vtable.schema_index_ready, .{ self.ptr, alloc, table_name, group_id, schema_version, read_schema_version });
     }
 
     pub fn restoreState(
@@ -110,7 +116,7 @@ pub const ShardDbAdapter = struct {
         group_id: u64,
     ) !?restore_state_contract.State {
         const read = self.vtable.restore_state orelse return error.StorageKernelOwnerUnavailable;
-        return try read(self.ptr, alloc, table_name, group_id);
+        return BoundaryAbi.call("restore_state", self.boundary_dispatch, read, .{ self.ptr, alloc, table_name, group_id });
     }
 
     pub fn activateIndex(
@@ -119,7 +125,7 @@ pub const ShardDbAdapter = struct {
         target: IndexActivationTarget,
     ) !IndexActivationProgress {
         const activate = self.vtable.activate_index orelse return error.UnsupportedOperation;
-        return try activate(self.ptr, alloc, target);
+        return BoundaryAbi.call("activate_index", self.boundary_dispatch, activate, .{ self.ptr, alloc, target });
     }
 };
 

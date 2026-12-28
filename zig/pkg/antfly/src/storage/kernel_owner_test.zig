@@ -684,6 +684,46 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         try owner.configure("rows", changed_schema, indexes);
         const reconciliation = try owner.reconcile("rows", changed_schema, indexes, null, false);
         try std.testing.expectEqual(abi.ReconcileState.busy, reconciliation.state);
+        // A replica may continue local projection work for the existing cut.
+        // Never admit unfenced repair, producer work or a descriptor refresh.
+        const Check = struct {
+            active: bool = false,
+            calls: usize = 0,
+            fn current(ptr: ?*anyopaque) callconv(.c) u8 {
+                const check: *@This() = @ptrCast(@alignCast(ptr.?));
+                check.calls += 1;
+                return @intFromBool(check.active);
+            }
+
+            fn probe(self: *@This(), replica: *client.Owner, controls: abi.RepairControls) !abi.ReconcileState {
+                const start = self.calls;
+                for (0..100) |_| {
+                    const result = try replica.repairBackupProjection("rows", null, controls);
+                    // A cold writer may have the nonblocking apply lock. Only
+                    // retry contention *before* the authority check. A stale
+                    // token or an incomplete repair must remain observable.
+                    if (result.state != .busy or self.calls != start) return result.state;
+                    try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+                }
+                return error.BackupRepairAdmissionTimeout;
+            }
+        };
+        var check: Check = .{};
+        const controls = abi.RepairControls{ .context = &check, .activation_allowed = Check.current };
+        try std.testing.expectError(error.InvalidArgument, owner.repairBackupProjection("rows", null, .{}));
+        var invalid: abi.ReconcileResult = .{};
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_owner_reconcile(owner.handle, &.{
+            .version = abi.backup_repair_version,
+            .repair_only = 1,
+            .advance_index_repair = 1,
+            .table_name = .fromSlice("rows"),
+            .repair_controls = controls,
+        }, &invalid));
+        try std.testing.expectEqual(abi.ReconcileState.busy, try check.probe(&owner, controls));
+        try std.testing.expectEqual(@as(usize, 1), check.calls);
+        check.active = true;
+        try std.testing.expectEqual(abi.ReconcileState.complete, try check.probe(&owner, controls));
+        try std.testing.expectEqual(abi.ReconcileState.busy, (try owner.reconcile("rows", changed_schema, indexes, null, false)).state);
         var wrong = fence;
         wrong.attempt += 1;
         const wrong_request = try json.encode(alloc, seal.Request{ .seal = .{ .id = "wrong", .fence = wrong } });
@@ -707,6 +747,9 @@ test "opaque owner cold reopen preserves frozen document and relational backup c
         defer alloc.free(cancel);
         var canceled = try applyCommittedOwnerEntry(&owner, "rows", cancel, 1, 2);
         canceled.deinit();
+        const calls_before_release_probe = check.calls;
+        try std.testing.expectEqual(abi.ReconcileState.busy, (try owner.repairBackupProjection("rows", null, controls)).state);
+        try std.testing.expectEqual(calls_before_release_probe, check.calls);
         // Once the fence is gone, a stale ordinary descriptor is rejected.
         // Reopen with version zero to prove version one never reached disk.
         owner.deinit();

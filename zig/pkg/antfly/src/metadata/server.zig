@@ -1010,9 +1010,9 @@ fn captureCatalogWork(ptr: *anyopaque, group: u64, request: api_operation.Reques
     return svc.acquireCatalogWork(request);
 }
 
-fn captureRestoreWork(ptr: *anyopaque, generation: u64) !api_operation.GroupWorkToken {
+fn captureRestoreWork(ptr: *anyopaque, generation: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    const current = try svc.acquireCatalogWork(.{});
+    const current = try svc.acquireCatalogWork(request);
     if (current.generation != generation) return error.NotLeader;
     return current;
 }
@@ -1027,7 +1027,7 @@ const RaftRestoreSession = struct {
 
     pub fn begin(ptr: *anyopaque, term: u64, command: metadata_storage.TransitionCommand, admission: restore_persistence.Admission) !@This() {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        const owner = try captureRestoreWork(ptr, term);
+        const owner = try captureRestoreWork(ptr, term, .{});
         const request: api_operation.RequestContext = .{ .metadata_work = owner };
         if (command == .create_restore_job_with_staging)
             try service.ensureQueryPopulationDecoderWithContext(svc, command.create_restore_job_with_staging.plan_json, request);
@@ -2318,7 +2318,7 @@ test "metadata public api server carries auth and restore configuration" {
         paused,
     ));
     const restore_guard = server.owned_public_http_server.?.cfg.restore_execution_guard.?;
-    try std.testing.expectError(error.NotLeader, restore_guard.capture.?(restore_guard.ptr, paused.metadata_work.?.generation));
+    try std.testing.expectError(error.NotLeader, restore_guard.capture.?(restore_guard.ptr, paused.metadata_work.?.generation, .{}));
     try std.testing.expectError(error.NotLeader, server.owned_public_http_server.?.source.applyRestoreStaging(
         std.testing.allocator,
         "{\"action\":\"imported\"}",
@@ -2463,14 +2463,12 @@ fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: 
     if (std.mem.startsWith(u8, key, "privacy/")) {
         // Privacy belongs to the catalog even if agent jobs moved elsewhere.
         const receipt = try service.proposeCatalogWithContext(svc, .{ .metadata_work = token orelse return error.NotLeader }, command);
-        try svc.waitForTransitionApplied(receipt);
+        try @import("transition_commit.zig").awaitReceipt(svc, .{}, receipt, .workflow);
     } else {
         _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
     }
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
-    defer svc.alloc.free(current);
-    return !deletion and std.mem.eql(u8, current, value);
+    const observation = if (svc.projectedStore()) |store| store.getJobState(svc.alloc, svc.metadata_group_id, key) else error.MissingMetadataStore;
+    return @import("job_state.zig").confirmPublication(svc.alloc, key, value, observation);
 }
 
 test "metadata SQL session routing uses issuer IDs and orchestration endpoints" {

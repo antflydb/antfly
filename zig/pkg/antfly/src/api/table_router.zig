@@ -465,6 +465,28 @@ pub fn resolveGroupRoute(
     return null;
 }
 
+/// A refused connect happens before the HTTP request can reach an owner.
+/// Resolve the same group again using the original placement policy and
+/// deadline. A timeout, reset or error response cannot authorize a resend.
+pub fn alternateOnRefusedConnect(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    router: HostedGroupRouter,
+    group_id: u64,
+    refused_uri: []const u8,
+    err: anyerror,
+) !?GroupRoute {
+    if (err != error.ConnectionRefused or !router.observeReadEndpointFailure(refused_uri, err)) return null;
+    var next = (try resolveGroupRoute(alloc, catalog, router, group_id, .prefer_leader)) orelse return null;
+    errdefer next.deinit(alloc);
+    try router.budget.check();
+    if (next == .remote and std.mem.eql(u8, next.remote.base_uri, refused_uri)) {
+        next.deinit(alloc);
+        return null;
+    }
+    return next;
+}
+
 pub fn resolveGroupRoutes(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -1206,6 +1228,7 @@ fn consumerTests() type {
         test "catalog backed router skips non-serving relocation placements" {
             const FakeCatalog = struct {
                 quepaxa: bool = false,
+                ready: bool = false,
 
                 fn iface(self: *@This()) table_catalog.CatalogSource {
                     return .{
@@ -1217,10 +1240,10 @@ fn consumerTests() type {
                     };
                 }
 
-                fn placements(comptime quepaxa: bool) []raft_reconciler.PlacementIntent {
+                fn placements(comptime quepaxa: bool, comptime ready: bool) []raft_reconciler.PlacementIntent {
                     return @constCast((&[_]raft_reconciler.PlacementIntent{
                         .{ .store_id = 10, .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 1, .metadata_version = 1, .bootstrap_mode = if (quepaxa) .quepaxa_genesis else .empty }, .serving_state = .serving },
-                        .{ .store_id = 20, .record = .{ .group_id = 77, .replica_id = 2, .local_node_id = 2, .metadata_version = 1, .bootstrap_mode = if (quepaxa) .quepaxa_genesis else .empty }, .serving_state = .bootstrapping },
+                        .{ .store_id = 20, .record = .{ .group_id = 77, .replica_id = 2, .local_node_id = 2, .metadata_version = 1, .bootstrap_mode = if (quepaxa) .quepaxa_genesis else .empty }, .serving_state = if (ready) .serving else .bootstrapping },
                     })[0..]);
                 }
 
@@ -1234,10 +1257,10 @@ fn consumerTests() type {
                             .{ .store_id = 10, .node_id = 1, .api_url = "http://node-1", .role = "data", .health_class = "healthy", .live = true },
                             .{ .store_id = 20, .node_id = 2, .api_url = "http://node-2", .role = "data", .health_class = "healthy", .live = true },
                         })[0..]),
-                        .placement_intents = if (self.quepaxa) placements(true) else placements(false),
+                        .placement_intents = if (self.ready) placements(true, true) else if (self.quepaxa) placements(true, false) else placements(false, false),
                         .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                         .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-                        .merged_group_statuses = @constCast((&[_]metadata_reconciler.MergedGroupStatus{
+                        .merged_group_statuses = if (self.ready) &.{} else @constCast((&[_]metadata_reconciler.MergedGroupStatus{
                             .{ .group_id = 77, .leader_known = true, .leader_store_id = 20 },
                         })[0..]),
                     };
@@ -1263,6 +1286,16 @@ fn consumerTests() type {
             const voter = (try catalog_router.router().orderedEndpoint(std.testing.allocator, 77)) orelse return error.TestExpectedRemoteServingRoute;
             defer std.testing.allocator.free(voter);
             try std.testing.expectEqualStrings("http://node-1", voter);
+            const a = std.testing.allocator;
+            const routes = catalog_router.router();
+            try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused) == null);
+            catalog.ready = true;
+            for ([_]anyerror{ error.Timeout, error.ConnectionResetByPeer, error.RestoreValidationPending, error.Canceled }) |err|
+                try std.testing.expect(try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, err) == null);
+            var replacement = (try alternateOnRefusedConnect(a, catalog.iface(), routes, 77, voter, error.ConnectionRefused)).?;
+            defer replacement.deinit(a);
+            try std.testing.expectEqualStrings("http://node-2", replacement.remote.base_uri);
+            try std.testing.expectError(error.Timeout, alternateOnRefusedConnect(a, catalog.iface(), routes.withBudget(.{ .clock = .{ .deadline_ns = 0 } }), 77, voter, error.ConnectionRefused));
         }
     };
     return Suite;

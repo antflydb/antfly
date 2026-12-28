@@ -98,7 +98,26 @@ pub const Context = struct {
     }
     fn cas(self: *Context, key: []const u8, expected: ?[]const u8, value: []const u8) !void {
         try self.request.ensureActive();
-        if (!try self.writer.publish(self.persistence orelse return error.RestoreJobPersistenceUnavailable, key, expected, value)) return error.TableGenerationChanged;
+        const persistence = self.persistence orelse return error.RestoreJobPersistenceUnavailable;
+        const applied = self.writer.publish(persistence, key, expected, value) catch |err| {
+            if (err != error.MetadataMutationOutcomeUnknown or self.writer.authority != .replicated) return err;
+            // Every upload has a fresh random identity. A lost staging reply
+            // can be recovered by reading that exact row under the original
+            // assignment. Never repeat a CAS or infer failure from absence.
+            // The final catalog publication still checks the original fence.
+            self.request.ensureActive() catch return err;
+            const owner = self.writer.catalog orelse return err;
+            const scratch = @import("antfly_platform").allocator.reclaimingScratch(self.a);
+            const observed = (persistence.get(scratch, key) catch return err) orelse return err;
+            defer scratch.free(observed);
+            if (!std.mem.eql(u8, observed, value)) return err;
+            self.request.ensureActive() catch return err;
+            const current = owner.acquire() catch return err;
+            if (!std.meta.eql(current, self.writer.authority.replicated)) return err;
+            self.request.ensureActive() catch return err;
+            return;
+        };
+        if (!applied) return error.TableGenerationChanged;
     }
     pub fn encode(self: *Context, value: []const u8) ![]const u8 {
         // Identity distinguishes retained references from user keys that happen
@@ -302,6 +321,72 @@ fn gcAfter(state: *GC, key: []const u8) !void {
     if (key.len > state.after.len) return error.InvalidDocumentCheckpoint;
     @memcpy(state.after[0..key.len], key);
     state.len = key.len;
+}
+
+test "privacy checkpoint staging resolves a lost reply only for the exact bytes and original assignment" {
+    const Fake = struct {
+        token: jobs.WorkToken,
+        mode: enum { applied, absent, changed, unavailable, returned, restored, moved, lost_authority, rejected },
+        writes: usize = 0,
+        reads: usize = 0,
+
+        fn acquire(raw: *anyopaque) !jobs.WorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var current = self.token;
+            if (self.mode == .lost_authority) return error.NotLeader;
+            if (self.mode == .moved) current.node += 1;
+            if (self.mode == .returned) current.generation += 2;
+            if (self.mode == .restored) current.incarnation[0] ^= 1;
+            return current;
+        }
+        fn publish(raw: *anyopaque, token: jobs.WorkToken, key: []const u8, _: ?[]const u8, value: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.writes += 1;
+            try std.testing.expectEqualDeep(self.token, token);
+            try std.testing.expectEqualStrings("privacy/upload", key);
+            try std.testing.expectEqualStrings("chunk", value);
+            if (self.mode == .rejected) return error.NotLeader;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+        fn get(raw: *anyopaque, a: A, key: []const u8) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            try std.testing.expectEqualStrings("privacy/upload", key);
+            if (self.mode == .unavailable) return error.NotLeader;
+            if (self.mode == .absent) return null;
+            return try a.dupe(u8, if (self.mode == .changed) "other" else "chunk");
+        }
+        fn scan(_: *anyopaque, _: A, _: ?[]const u8) ![]u8 {
+            return error.UnexpectedCall;
+        }
+        fn cas(_: *anyopaque, _: []const u8, _: ?[]const u8, _: []const u8, _: u64) !bool {
+            return error.UnexpectedCall;
+        }
+    };
+    for ([_]jobs.WorkToken.Engine{ .raft, .quepaxa }) |engine| {
+        const token: jobs.WorkToken = .{ .group = 2, .node = 3, .generation = 5, .incarnation = @splat('a'), .engine = engine };
+        for (std.enums.values(@FieldType(Fake, "mode"))) |mode| {
+            var fake: Fake = .{ .token = token, .mode = mode };
+            var context: Context = .{
+                .a = std.testing.allocator,
+                .persistence = jobs.Persistence.fromLocal(&fake, .{ .get = Fake.get, .scan = Fake.scan, .cas = Fake.cas }),
+                .table = 8,
+                .writer = .{
+                    .authority = .{ .replicated = token },
+                    .catalog = .{ .ptr = &fake, .methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = Fake.acquire, .publish = Fake.publish }) },
+                },
+                .request = .{},
+            };
+            const result = context.cas("privacy/upload", null, "chunk");
+            switch (mode) {
+                .applied => try result,
+                .rejected => try std.testing.expectError(error.NotLeader, result),
+                else => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
+            }
+            try std.testing.expectEqual(@as(usize, 1), fake.writes);
+            try std.testing.expectEqual(@as(usize, if (mode == .rejected) 0 else 1), fake.reads);
+        }
+    }
 }
 
 test "privacy key generations round trip deduplicate and escape reference-shaped user keys" {

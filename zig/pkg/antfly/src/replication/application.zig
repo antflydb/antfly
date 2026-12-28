@@ -18,6 +18,17 @@ const std = @import("std");
 const raft_engine = @import("raft_engine");
 const checkpoint_storage = @import("replication_checkpoint");
 
+/// The application may defer a committed entry while retaining its cursor.
+/// Only a replay-safe projection can translate ENOSPC or EDQUOT into
+/// ApplyStorageFull. A raw storage error could instead be an uncertain WAL
+/// write and must keep its original recovery requirements.
+pub fn isRetryableDataApply(err: anyerror) bool {
+    return switch (err) {
+        error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ApplyStorageFull => true,
+        else => false,
+    };
+}
+
 pub const ApplyBatch = struct {
     group_id: u64,
     commit_index: u64,

@@ -123,6 +123,20 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
 /// immutable seal, including after acknowledgement. Admission getters reject
 /// those terminal records and therefore cannot establish this proof.
 pub const SealedOutcome = enum { unknown, aborted, committed, committed_pending, committed_repair_required };
+
+/// Decision and physical release must come from one immutable session read.
+/// A later read can fail even after the exact receipt was acknowledged.
+pub const SealedObservation = struct {
+    outcome: SealedOutcome = .unknown,
+    acknowledged: bool = false,
+
+    pub fn fromSession(state: anytype, expected_seal: []const u8) SealedObservation {
+        const outcome = sealedTerminalOutcome(state, expected_seal);
+        if (outcome == .unknown) return .{};
+        return .{ .outcome = outcome, .acknowledged = state.external_receipt_acknowledged };
+    }
+};
+
 pub fn sealedTerminalOutcome(state: anytype, expected_seal: []const u8) SealedOutcome {
     const std = @import("std");
     const seal = state.external_preparation orelse return .unknown;

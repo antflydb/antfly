@@ -26,6 +26,8 @@ const Identity = http.AuthenticatedIdentity;
 const tables = @import("tables.zig");
 const responses = @import("contextual_operations.zig");
 const initial = @import("fk_initial_create_plan_builder.zig");
+const publication = @import("../metadata/fk_generation_publication.zig");
+const authority = @import("../metadata/authority.zig");
 
 pub const Kind = enum { ordinary, initial_fk };
 
@@ -71,14 +73,67 @@ pub fn submit(
     if (request.tablespace_name) |tablespace| if (identity) |value| {
         if (!http.permissionsAllow(value.permissions, .tablespace, tablespace, .read)) return error.Forbidden;
     };
+    const result = submitScoped(server, alloc, scope, physical_name, request, context) catch |err| {
+        // Both ingresses mint a fresh physical name once per create. Only
+        // this attempt can have published that binding. Never replay a DDL
+        // whose reply was lost, even if the observation fails or finds null.
+        if (err == error.MetadataMutationOutcomeUnknown or err == error.UnexpectedHttpStatus or
+            err == error.MetadataProposalApplyTimeout or
+            (authority.isRetryableError(err) and !authority.isMutationNotAdmittedError(err)))
+        {
+            if (observeCreatedBinding(server.source, alloc, context, scope, physical_name, null)) return;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+        return err;
+    };
+    alloc.free(result);
+}
+
+fn submitScoped(server: *Server, alloc: std.mem.Allocator, scope: catalog.Target, physical_name: []const u8, request: tables.CreateTableRequest, context: Context) ![]u8 {
     const body = try tables.encodeStoredCreateTableRequestAlloc(alloc, request);
     defer alloc.free(body);
-    const result = try server.source.systemCatalog(alloc, context, .{ .mutate = .{
+    return server.source.systemCatalog(alloc, context, .{ .mutate = .{
         .mutation = .{ .action = .create, .kind = .table, .database = scope.database, .namespace = scope.namespace, .name = scope.table, .tablespace = request.tablespace_name },
         .create_table_json = body,
         .physical_name = physical_name,
     } });
-    alloc.free(result);
+}
+
+/// Only the transaction that reserved this name can identify the table that
+/// a failed restore may remove. Do not infer that identity from a later read.
+pub fn reserveForRestore(server: *Server, physical_name: []const u8, request: tables.CreateTableRequest) !?@import("../metadata/topology_protocol.zig").CreateReceipt {
+    const alloc = server.alloc;
+    const target = (try catalog.restoreTarget(alloc, physical_name)) orelse
+        return server.source.createTableWithReceipt(alloc, physical_name, request);
+    defer target.deinit(alloc);
+    if (request.storage) |settings| try settings.requireServerPrimaryAvailable();
+    if (server.source.vtable.system_catalog == null)
+        return server.source.createTableWithReceipt(alloc, physical_name, request);
+    const expanded = try tables.expandSchemaDerivedAlgebraicIndexesAlloc(alloc, physical_name, request.indexes_json orelse tables.default_indexes_json, tables.effectiveSchemaJson(request.schema_json));
+    defer alloc.free(expanded);
+    var prepared = request;
+    prepared.indexes_json = expanded;
+    const bytes = try submitScoped(server, alloc, target.value, physical_name, prepared, .{});
+    defer alloc.free(bytes);
+    const result = std.json.parseFromSlice(catalog.MutationResult, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
+    defer result.deinit();
+    const resource = result.value.resource orelse return error.MetadataMutationOutcomeUnknown;
+    if (result.value.revision == 0 or resource.kind != .table or resource.id == 0 or
+        !std.mem.eql(u8, resource.name, target.value.table) or !std.mem.eql(u8, resource.storage_name, physical_name))
+        return error.MetadataMutationOutcomeUnknown;
+    return .{ .table_id = resource.id, .fence = .{ .catalog = result.value.revision } };
+}
+
+pub fn rollbackRestoreReservation(server: *Server, physical_name: []const u8, creation: ?@import("../metadata/topology_protocol.zig").CreateReceipt) void {
+    const committed = creation orelse return;
+    var receipt = server.source.dropTableBound(server.alloc, committed.dropTarget(physical_name)) catch |err| {
+        switch (err) {
+            error.TableNotFound, error.TableGenerationChanged, error.TableDropBindingChanged => {},
+            else => std.log.warn("restore reservation cleanup failed table_id={d} err={s}", .{ committed.table_id, @errorName(err) }),
+        }
+        return;
+    };
+    receipt.deinit(server.alloc);
 }
 
 pub const Stage = enum { prepare, begin };
@@ -149,6 +204,146 @@ const Replies = struct {
 
 pub fn publicationStatus(accepted: Server.FkInitialCreateBegin) u16 {
     return if (accepted.state == .admission_unknown) 409 else 202;
+}
+
+/// Admission is identified by the exact plan, even when the child is
+/// still hidden. Decode only the proof, without rebuilding the schema or
+/// retaining a second copy of every parent and shard receipt.
+const InitialAdmission = struct {
+    plan: struct { id: [16]u8, catalog_id: u64, child: struct { table_id: u64 } },
+    plan_digest: publication.Digest,
+    revision: u64,
+    phase: publication.InitialPhase,
+};
+
+pub fn matchesInitialAdmission(a: std.mem.Allocator, bytes: []const u8, expected: Server.FkInitialCreateBegin, digest: publication.Digest) bool {
+    if (bytes.len > publication.max_bytes) return false;
+    const parsed = std.json.parseFromSlice(InitialAdmission, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const proof = parsed.value;
+    return proof.revision != 0 and proof.phase != .canceling and proof.phase != .canceled and
+        proof.plan.catalog_id == expected.catalog_id and proof.plan.child.table_id == expected.child_table_id and
+        std.mem.eql(u8, &proof.plan.id, &expected.plan_id) and std.mem.eql(u8, &proof.plan_digest, &digest);
+}
+
+/// Reconciliation is read-only and shares the original request's budget.
+fn observationContext(request: Context) ?Context {
+    var read = request.platformDeadline() catch return null;
+    read.deadline_ns = @min(read.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
+    read.deadline_io = null;
+    read.sql_completion_submission = null;
+    read.ensureActive() catch return null;
+    return read;
+}
+
+/// For server-generated per-attempt physical names only. This proves the
+/// create was published, never the receipt needed to roll back a restore.
+pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, request: Context, target: catalog.Target, physical_name: []const u8, service: ?catalog.ServiceOwner) bool {
+    const read = observationContext(request) orelse return false;
+    const bytes = source.systemCatalog(a, read, .{ .resolve = target }) catch return false;
+    defer a.free(bytes);
+    const parsed = std.json.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    read.ensureActive() catch return false;
+    const bound = parsed.value orelse return false;
+    return bound.table_id != 0 and bound.native_service == service and std.mem.eql(u8, bound.name, physical_name);
+}
+
+/// A lost BEGIN response permits one consistent observation, never a new
+/// reservation. The caller already owns both public response buffers.
+pub fn observeInitialAdmission(source: anytype, a: std.mem.Allocator, request: Context, expected: Server.FkInitialCreateBegin, digest: publication.Digest) Server.FkInitialCreateBegin {
+    var unknown = expected;
+    unknown.state = .admission_unknown;
+    const read = observationContext(request) orelse return unknown;
+    const bytes = source.systemCatalog(a, read, .{ .fk_initial_create_status = expected.child_table_id }) catch return unknown;
+    defer a.free(bytes);
+    read.ensureActive() catch return unknown;
+    return if (matchesInitialAdmission(a, bytes, expected, digest)) expected else unknown;
+}
+
+test "catalog creation observes only the exact scoped physical binding after a lost response" {
+    const scoped: catalog.Target = .{ .database = "app", .namespace = "media", .table = "docs" };
+    const physical = "table:0123456789abcdef0123456789abcdef";
+    const Source = struct {
+        reads: usize = 0,
+        answer: ?catalog.ResolvedTable = .{ .table_id = 27, .name = physical },
+        failure: ?anyerror = null,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, context: Context, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            self.reads += 1;
+            try std.testing.expect(call == .resolve);
+            try std.testing.expectEqualDeep(scoped, call.resolve);
+            try std.testing.expect(context.deadline_ns != null and context.sql_completion_submission == null);
+            if (self.failure) |err| return err;
+            return std.json.Stringify.valueAlloc(a, self.answer, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    var submitted = true;
+    const context: Context = .{ .sql_completion_submission = &submitted };
+    var source: Source = .{};
+    try std.testing.expect(observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, "table:replacement", null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, .memory));
+    source.answer.?.table_id = 0;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    source.answer = null;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    source.failure = error.MetadataLinearizableReadTimeout;
+    try std.testing.expect(!observeCreatedBinding(&source, a, context, scoped, physical, null));
+    try std.testing.expect(!observeCreatedBinding(&source, a, .{ .deadline_ns = 1 }, scoped, physical, null));
+    try std.testing.expectEqual(@as(usize, 6), source.reads);
+}
+
+test "catalog creation observes only the exact initial FK reservation after a lost response" {
+    const Source = struct {
+        reads: usize = 0,
+        failure: ?anyerror = null,
+        proof: InitialAdmission,
+
+        pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, context: Context, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            self.reads += 1;
+            try std.testing.expect(context.fk_generation_publication_authority and context.deadline_ns != null);
+            try std.testing.expect(context.sql_completion_submission == null);
+            try std.testing.expect(call == .fk_initial_create_status and call.fk_initial_create_status == 27);
+            if (self.failure) |err| return err;
+            return std.json.Stringify.valueAlloc(a, self.proof, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    const expected: Server.FkInitialCreateBegin = .{ .plan_id = @splat(5), .catalog_id = 3, .child_table_id = 27, .state = .pending };
+    const digest: publication.Digest = @splat(8);
+    const proof: InitialAdmission = .{
+        .plan = .{ .id = expected.plan_id, .catalog_id = 3, .child = .{ .table_id = 27 } },
+        .plan_digest = digest,
+        .revision = 1,
+        .phase = .provisioning_child,
+    };
+    var submitted = true;
+    const context: Context = .{ .fk_generation_publication_authority = true, .sql_completion_submission = &submitted };
+    var source: Source = .{ .proof = proof };
+    try std.testing.expectEqualDeep(expected, observeInitialAdmission(&source, a, context, expected, digest));
+    var unknown = expected;
+    unknown.state = .admission_unknown;
+    for (0..6) |index| {
+        source.proof = proof;
+        switch (index) {
+            0 => source.proof.plan.id[0] ^= 1,
+            1 => source.proof.plan.catalog_id += 1,
+            2 => source.proof.plan.child.table_id += 1,
+            3 => source.proof.plan_digest[0] ^= 1,
+            4 => source.proof.phase = .canceled,
+            5 => source.proof.revision = 0,
+            else => unreachable,
+        }
+        try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
+    }
+    source.proof = proof;
+    source.failure = error.GenerationPublicationNotFound;
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, context, expected, digest));
+    try std.testing.expectEqualDeep(unknown, observeInitialAdmission(&source, a, .{ .deadline_ns = 0 }, expected, digest));
+    try std.testing.expectEqual(@as(usize, 8), source.reads);
+    try std.testing.expect(submitted);
 }
 
 pub fn beginInitial(

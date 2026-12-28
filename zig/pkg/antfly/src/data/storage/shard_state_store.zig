@@ -4108,34 +4108,20 @@ pub fn appendOperationEffects(
         delta_deletes.deinit(alloc);
     }
 
-    // Ordinary row batches have no intermediate observers. Index the last
-    // operation by borrowed logical key instead of searching the growing
-    // staging lists twice per row. Never coalesce across split deltas,
-    // topology controls or an existing document overlay.
-    var last_row: std.StringHashMapUnmanaged(usize) = .empty;
-    defer last_row.deinit(alloc);
-    const coalesce = eligible: {
-        if (operations.len < 32 or split_state != null or merge_source_state != null or merge_receiver_state != null) break :eligible false;
-        for (writes.items) |pair| if (internal_keys.isInternalUserKey(pair.key)) break :eligible false;
-        for (deletes.items) |key| if (internal_keys.isInternalUserKey(key)) break :eligible false;
-        for (operations) |op| switch (op) {
-            .put, .delete, .flush_split_delta => {},
-            else => break :eligible false,
-        };
-        for (operations, 0..) |op, pos| switch (op) {
-            .put => |put| try last_row.put(alloc, put.key, pos),
-            .delete => |key| try last_row.put(alloc, key, pos),
-            else => {},
-        };
-        break :eligible true;
-    };
-
+    var rows: DocumentEffects = .{ .alloc = alloc, .writes = writes, .deletes = deletes };
+    defer rows.index.deinit(alloc);
+    var deltas: DocumentEffects = .{ .alloc = alloc, .writes = &delta_writes, .deletes = &delta_deletes };
+    defer deltas.index.deinit(alloc);
     var merge_copy_allowed = true;
     var topology_index: ?u64 = null;
     var scoped_merge_copy = false;
     var topology_rejected = false;
-    for (operations, 0..) |op, pos| {
+    for (operations) |op| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
+        if (op != .put and op != .delete) {
+            rows.invalidate();
+            deltas.invalidate();
+        }
         switch (op) {
             .topology_end => {
                 topology_rejected = false;
@@ -4253,23 +4239,10 @@ pub fn appendOperationEffects(
                 if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
                     try merge_rows.requireKey(base, put.key);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, put.key);
-                if (coalesce and last_row.get(put.key).? != pos) continue;
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, put.key);
-                errdefer alloc.free(state_key);
-                if (!coalesce) {
-                    removeOwnedWriteByKey(alloc, writes, state_key);
-                    removeDeleteByKey(alloc, deletes, state_key);
-                }
-                const state_value = try alloc.dupe(u8, put.value);
-                errdefer alloc.free(state_value);
-                try writes.append(alloc, .{ .key = state_key, .value = state_value });
+                try rows.stage(state_key, put.value);
                 if (split_state != null and split_state.?.phase == .splitting) {
-                    removeOwnedWriteByKey(alloc, &delta_writes, state_key);
-                    removeDeleteByKey(alloc, &delta_deletes, state_key);
-                    try delta_writes.append(alloc, .{
-                        .key = try alloc.dupe(u8, state_key),
-                        .value = try alloc.dupe(u8, put.value),
-                    });
+                    try deltas.stage(try alloc.dupe(u8, state_key), put.value);
                 }
             },
             .delete => |key_to_delete| {
@@ -4286,18 +4259,10 @@ pub fn appendOperationEffects(
                 if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
                     try merge_rows.requireKey(base, key_to_delete);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, key_to_delete);
-                if (coalesce and last_row.get(key_to_delete).? != pos) continue;
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, key_to_delete);
-                errdefer alloc.free(state_key);
-                if (!coalesce) {
-                    removeOwnedWriteByKey(alloc, writes, state_key);
-                    removeDeleteByKey(alloc, deletes, state_key);
-                }
-                try deletes.append(alloc, state_key);
+                try rows.stage(state_key, null);
                 if (split_state != null and split_state.?.phase == .splitting) {
-                    removeOwnedWriteByKey(alloc, &delta_writes, state_key);
-                    removeDeleteByKey(alloc, &delta_deletes, state_key);
-                    try delta_deletes.append(alloc, try alloc.dupe(u8, state_key));
+                    try deltas.stage(try alloc.dupe(u8, state_key), null);
                 }
             },
             .set_range => |range| {
@@ -4836,6 +4801,90 @@ pub fn freeOwnedWrites(
 fn groupDocumentPrefixAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "g:{d}:", .{group_id});
 }
+
+/// Keep the existing swap-remove order, including the order encoded into a
+/// split delta. Borrowed keys stay valid until their effect is displaced or
+/// a non-row operation takes ownership of the lists again.
+const DocumentEffects = struct {
+    const Location = union(enum) { write: usize, delete: usize };
+    const scan_limit = 32;
+
+    alloc: std.mem.Allocator,
+    writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
+    deletes: *std.ArrayListUnmanaged([]u8),
+    index: std.StringHashMapUnmanaged(Location) = .empty,
+    scan_only: bool = false,
+
+    fn invalidate(self: *DocumentEffects) void {
+        if (self.index.count() != 0) self.index.clearRetainingCapacity();
+        self.scan_only = false;
+    }
+
+    fn indexExisting(self: *DocumentEffects) !void {
+        const count = self.writes.items.len + self.deletes.items.len;
+        if (count < scan_limit or self.scan_only or self.index.count() != 0) return;
+        try self.index.ensureTotalCapacity(self.alloc, @intCast(count));
+        for (self.writes.items, 0..) |pair, i| self.index.putAssumeCapacity(pair.key, .{ .write = i });
+        for (self.deletes.items, 0..) |key, i| self.index.putAssumeCapacity(key, .{ .delete = i });
+        // A caller can seed the overlay with repeated effects. Preserve the
+        // original remove-all semantics for the rest of that row sequence.
+        if (self.index.count() != count) {
+            self.index.clearRetainingCapacity();
+            self.scan_only = true;
+        }
+    }
+
+    fn displace(self: *DocumentEffects, prior: Location) void {
+        switch (prior) {
+            .write => |i| {
+                const removed = self.writes.swapRemove(i);
+                if (i < self.writes.items.len)
+                    self.index.getPtr(self.writes.items[i].key).?.* = .{ .write = i };
+                self.alloc.free(removed.key);
+                self.alloc.free(removed.value);
+            },
+            .delete => |i| {
+                const removed = self.deletes.swapRemove(i);
+                if (i < self.deletes.items.len)
+                    self.index.getPtr(self.deletes.items[i]).?.* = .{ .delete = i };
+                self.alloc.free(removed);
+            },
+        }
+    }
+
+    /// Consume key on every path. Reserve all storage before removing a
+    /// previous value so callers always own a valid, independently freeable list.
+    fn stage(self: *DocumentEffects, key: []u8, value: ?[]const u8) !void {
+        errdefer self.alloc.free(key);
+        const owned = if (value) |bytes| try self.alloc.dupe(u8, bytes) else null;
+        errdefer if (owned) |bytes| self.alloc.free(bytes);
+        if (owned != null) {
+            try self.writes.ensureUnusedCapacity(self.alloc, 1);
+        } else {
+            try self.deletes.ensureUnusedCapacity(self.alloc, 1);
+        }
+        try self.indexExisting();
+        if (self.index.count() != 0) {
+            const slot = try self.index.getOrPut(self.alloc, key);
+            if (slot.found_existing) {
+                slot.key_ptr.* = key;
+                self.displace(slot.value_ptr.*);
+            }
+            slot.value_ptr.* = if (owned != null)
+                .{ .write = self.writes.items.len }
+            else
+                .{ .delete = self.deletes.items.len };
+        } else {
+            removeOwnedWriteByKey(self.alloc, self.writes, key);
+            removeDeleteByKey(self.alloc, self.deletes, key);
+        }
+        if (owned) |bytes| {
+            self.writes.appendAssumeCapacity(.{ .key = key, .value = bytes });
+        } else {
+            self.deletes.appendAssumeCapacity(key);
+        }
+    }
+};
 
 fn removeOwnedWriteByKey(
     alloc: std.mem.Allocator,
@@ -7036,6 +7085,64 @@ test "shard state store finalize split reclaims right-hand document range" {
     try std.testing.expectEqual(SplitTerminalOutcome.finalized, finalized.outcome);
 }
 
+test "shard state store indexed document effects preserve ordered replacement and ownership" {
+    const a = std.testing.allocator;
+    var writes: [2]std.ArrayListUnmanaged(docstore.OwnedKVPair) = .{ .empty, .empty };
+    var deletes: [2]std.ArrayListUnmanaged([]u8) = .{ .empty, .empty };
+    defer for (&writes, &deletes) |*w, *d| {
+        freeOwnedWrites(a, w);
+        for (d.items) |key| a.free(key);
+        d.deinit(a);
+    };
+    for (&writes, &deletes, 0..) |*w, *d, implementation| {
+        var rows: DocumentEffects = .{ .alloc = a, .writes = w, .deletes = d };
+        defer rows.index.deinit(a);
+        for (0..7) |round| {
+            rows.invalidate();
+            rows.scan_only = implementation == 0;
+            for (0..97) |i| {
+                const ordinal: u8 = @intCast((i * 17 + round) % 97);
+                const key = try a.dupe(u8, &.{ 0, 0xff, ordinal });
+                try rows.stage(key, if ((ordinal + round) % 3 == 0) null else &.{@intCast(round)});
+            }
+            if (implementation == 1) try std.testing.expectEqual(97, rows.index.count());
+        }
+        // A pre-existing duplicate must be removed even when it occurs
+        // across the two lists.
+        rows.invalidate();
+        const duplicate = w.items[0].key;
+        try d.append(a, try a.dupe(u8, duplicate));
+        try rows.stage(try a.dupe(u8, duplicate), null);
+        try std.testing.expect(rows.scan_only);
+        try std.testing.expectEqual(97, w.items.len + d.items.len);
+    }
+    try std.testing.expectEqualDeep(writes[0].items, writes[1].items);
+    try std.testing.expectEqualDeep(deletes[0].items, deletes[1].items);
+}
+
+test "shard state store indexed document effects clean up partial split staging" {
+    const Runner = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+            defer freeOwnedWrites(a, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            var rows: DocumentEffects = .{ .alloc = a, .writes = &writes, .deletes = &deletes };
+            defer rows.index.deinit(a);
+            for (0..DocumentEffects.scan_limit + 8) |i| {
+                const key = try a.dupe(u8, &.{@intCast(i)});
+                try rows.stage(key, if (i % 2 == 0) null else "value");
+            }
+            try rows.stage(try a.dupe(u8, &.{1}), null);
+            try rows.stage(try a.dupe(u8, &.{0}), "changed");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
 test "shard state store records and replays split deltas" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7107,6 +7214,30 @@ test "shard state store records and replays split deltas" {
     try std.testing.expectEqual(@as(usize, 1), copied_state.len);
     try std.testing.expectEqualStrings("doc:c", copied_state[0].key);
     try std.testing.expectEqualStrings("left-2", copied_state[0].value);
+
+    // A flush consumes one delta but leaves the raw overlay live. Reuse
+    // every key in a different role after the boundary.
+    var keys: [48][6]u8 = undefined;
+    var bulk: [keys.len * 2 + 2]DataOperation = undefined;
+    for (&keys, 0..) |*key, i| {
+        key.* = "doc:d0".*;
+        key[5] = @intCast(i);
+        bulk[i] = .{ .put = .{ .key = key, .value = @constCast("first") } };
+        bulk[keys.len + 1 + i] = .{ .delete = key };
+    }
+    bulk[keys.len] = .{ .flush_split_delta = 2 };
+    bulk[bulk.len - 1] = .{ .flush_split_delta = 3 };
+    try appendOperationEffects(&src, std.testing.allocator, 41, &bulk, &writes, &deletes);
+    try putOwnedBatch(&src, std.testing.allocator, writes.items, deletes.items);
+    const page = try listDeltasAfter(&src, std.testing.allocator, 41, 1);
+    defer shard_mod.freeDeltas(std.testing.allocator, page);
+    try std.testing.expectEqual(2, page.len);
+    try std.testing.expectEqual(keys.len, page[0].writes.len);
+    try std.testing.expectEqual(0, page[0].deletes.len);
+    try std.testing.expectEqual(0, page[1].writes.len);
+    try std.testing.expectEqual(keys.len, page[1].deletes.len);
+    for (page[0].writes, page[1].deletes) |write, key|
+        try std.testing.expectEqualStrings(write.key, key);
 }
 
 test "shard state store captures right-hand split handoff and filters delta catch-up" {
@@ -7228,11 +7359,12 @@ test "shard state store captures right-hand split handoff and filters delta catc
     try std.testing.expectEqualStrings("right-2", dst_state[1].value);
 }
 
-test "graph batch34 replay requires durable serving floor and cold owners reject unsupported floors" {
+test "graph transaction protocol replay requires durable serving floor and cold owners reject unsupported floors" {
     const a = std.testing.allocator;
+    const required = data_raft_protocol.batch_graph_transaction_protocol_version;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph34-floor", .{tmp.sub_path}, 0);
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph-txn-floor", .{tmp.sub_path}, 0);
     defer a.free(path);
     {
         var store = try docstore.DocStore.open(a, path.ptr, .{});
@@ -7244,11 +7376,11 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
             for (deletes.items) |key| a.free(key);
             deletes.deinit(a);
         }
-        const missing = [_]DataOperation{ .{ .require_raft_batch_protocol = .{ .version = 34 } }, .{ .put = .{ .key = @constCast("a"), .value = @constCast("{}") } } };
+        const missing = [_]DataOperation{ .{ .require_raft_batch_protocol = .{ .version = required } }, .{ .put = .{ .key = @constCast("a"), .value = @constCast("{}") } } };
         try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 91, &missing, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
-        const activate = [_]DataOperation{.{ .set_raft_batch_protocol = 34 }};
-        if (data_raft_protocol.batch_protocol_version < 34) {
+        const activate = [_]DataOperation{.{ .set_raft_batch_protocol = required }};
+        if (data_raft_protocol.batch_protocol_version < required) {
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 91, &activate, &writes, &deletes));
             try std.testing.expectEqual(@as(usize, 0), writes.items.len);
             const key = try groupRaftBatchProtocolKeyAlloc(a, 91);
@@ -7256,7 +7388,7 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
             var value: [2]u8 = undefined;
             // Deliberate stored future-version corruption exercises the real
             // cold reader; it grants no admitted activation or write success.
-            std.mem.writeInt(u16, &value, 34, .little);
+            std.mem.writeInt(u16, &value, required, .little);
             try store.put(key, &value);
         } else {
             try appendOperationEffects(&store, a, 91, &activate, &writes, &deletes);
@@ -7274,10 +7406,10 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
     }
     var cold = try docstore.DocStore.open(a, path.ptr, .{});
     defer cold.close();
-    if (data_raft_protocol.batch_protocol_version < 34) {
+    if (data_raft_protocol.batch_protocol_version < required) {
         try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, currentRaftBatchProtocolVersion(&cold, a, 91));
     } else {
-        try std.testing.expectEqual(@as(u16, 34), try currentRaftBatchProtocolVersion(&cold, a, 91));
+        try std.testing.expectEqual(required, try currentRaftBatchProtocolVersion(&cold, a, 91));
         const key = try groupDocumentStoreKeyAlloc(a, 91, "a");
         defer a.free(key);
         const value = try cold.get(a, key);
