@@ -162,7 +162,7 @@ pub fn lockWait(ns: u64) void {
 
 // Called under a storage mutex. Never allocate, wait or write logs here.
 pub fn maintenance(comptime op: metrics.Operation, elapsed_ns: u64) void {
-    metrics.record(op, elapsed_ns, false);
+    metrics.record(op, elapsed_ns, null, false);
     _ = flight.recorder().record(.{
         .op = switch (op) {
             .flush => .flush,
@@ -410,11 +410,11 @@ fn configuredThreshold() u64 {
 // Durations are measured at dispatch and on the worker. Keep phase
 // samples separate from the top-level duration to avoid double counting.
 pub fn worker(statement: u128, shard: u64, start: u64, queued: u64, wall: u64, cpu: ?u64, failed: bool) void {
-    metrics.record(.scheduler_wait, queued, false);
-    metrics.record(.shard_execution, wall, failed);
-    metrics.recordCpu(.shard_execution, cpu);
-    _ = flight.recorder().record(.{ .op = .scheduler_wait, .trace_id = statement, .shard = shard, .end_ns = start, .wall_ns = queued }, queued >= 5 * std.time.ns_per_s);
-    _ = flight.recorder().record(.{ .op = .shard_execution, .trace_id = statement, .shard = shard, .end_ns = start +| wall, .wall_ns = wall, .cpu_ns = cpu, .outcome = if (failed) .failed else .ok }, wall >= 5 * std.time.ns_per_s);
+    metrics.record(.scheduler_wait, queued, null, false);
+    metrics.record(.shard_execution, wall, cpu, failed);
+    const recorder = flight.recorder();
+    _ = recorder.record(.{ .op = .scheduler_wait, .trace_id = statement, .shard = shard, .end_ns = start, .wall_ns = queued }, queued >= 5 * std.time.ns_per_s);
+    _ = recorder.record(.{ .op = .shard_execution, .trace_id = statement, .shard = shard, .end_ns = start +| wall, .wall_ns = wall, .cpu_ns = cpu, .outcome = if (failed) .failed else .ok }, wall >= 5 * std.time.ns_per_s);
 }
 
 // The recovery driver executes these operations serially. Measure the
@@ -468,8 +468,7 @@ pub const Inline = struct {
         const same = self.thread == std.Thread.getCurrentId();
         const cpu = cpuElapsed(same, self.cpu);
         stats.observe(shard, 0, wall, cpu, true, if (same) lockWaitTotal() -% self.backend else 0);
-        metrics.record(.shard_execution, wall, failed);
-        metrics.recordCpu(.shard_execution, cpu);
+        metrics.record(.shard_execution, wall, cpu, failed);
         _ = flight.recorder().record(.{ .op = .shard_execution, .trace_id = stats.statement_id, .shard = shard, .end_ns = end, .wall_ns = wall, .cpu_ns = cpu, .outcome = if (failed) .failed else .ok }, wall >= 5 * std.time.ns_per_s);
     }
 };
@@ -726,8 +725,9 @@ pub const ScanPhases = struct {
         };
     }
 
-    fn report(self: @This(), thread_ns: ?u64) @This() {
+    fn report(self: @This(), elapsed: u64, thread_ns: ?u64) @This() {
         var sample = self;
+        sample.cursor_and_other_ns = elapsed -| self.directory_ns -| self.visibility_and_load_ns -| self.filter_and_fold_ns;
         if (sample.cpu) |*cpu| {
             const accounted = cpu.directory_ns +| cpu.visibility_and_load_ns +| cpu.filter_and_fold_ns;
             if (thread_ns == null or thread_ns.? < accounted) {
@@ -736,29 +736,23 @@ pub const ScanPhases = struct {
         }
         return sample;
     }
-
-    pub fn finish(self: *@This(), elapsed: u64, opens: usize, seeks: usize) void {
-        self.directory_opens = opens;
-        self.directory_seeks = seeks;
-        self.cursor_and_other_ns = elapsed -| self.directory_ns -| self.visibility_and_load_ns -| self.filter_and_fold_ns;
-    }
 };
 
 test "scan profiling separates elapsed and same thread CPU" {
     var measurements = ScanPhases{ .cpu = .{} };
     measurements.page(.{ .wall = 2, .cpu = 50 }, .{ .wall = 300, .cpu = 70 }, .{ .wall = 350, .cpu = 80 }, .{ .wall = 600, .cpu = 100 });
     measurements.page(.{ .wall = 700, .cpu = 110 }, .{ .wall = 900, .cpu = 120 }, .{ .wall = 940, .cpu = 122 }, .{ .wall = 960, .cpu = 126 });
-    measurements.finish(1000, 1, 2);
-    const sample = measurements.report(100);
+    const sample = measurements.report(1000, 100);
     try std.testing.expectEqual(498, sample.directory_ns);
     try std.testing.expectEqual(90, sample.visibility_and_load_ns);
     try std.testing.expectEqual(270, sample.filter_and_fold_ns);
     try std.testing.expectEqual(142, sample.cursor_and_other_ns);
     try std.testing.expectEqualDeep(ScanPhases.Cpu{ .directory_ns = 30, .visibility_and_load_ns = 12, .filter_and_fold_ns = 24, .cursor_and_other_ns = 34 }, sample.cpu.?);
-    try std.testing.expect(measurements.report(null).cpu == null);
-    try std.testing.expect(measurements.report(65).cpu == null);
+    try std.testing.expectEqual(0, measurements.report(858, null).cursor_and_other_ns);
+    try std.testing.expect(measurements.report(1000, null).cpu == null);
+    try std.testing.expect(measurements.report(1000, 65).cpu == null);
     measurements.page(.{ .wall = 970, .cpu = 128 }, .{ .wall = 980, .cpu = null }, .{ .wall = 990, .cpu = 131 }, .{ .wall = 999, .cpu = 134 });
-    try std.testing.expect(measurements.report(100).cpu == null);
+    try std.testing.expect(measurements.report(1000, 100).cpu == null);
 }
 
 /// Non-overlapping time spent rebuilding one generation during one turn.
@@ -930,7 +924,7 @@ pub const Span = struct {
         const elapsed = end -| self.start_ns;
         const same = self.thread == std.Thread.getCurrentId();
         const cpu = cpuElapsed(same, self.cpu);
-        metrics.record(self.op, elapsed, self.failure != null);
+        metrics.record(self.op, elapsed, cpu, self.failure != null);
         if (self.rows) |n| metrics.scanned(n);
         if (execution) |stats| {
             if (stats.aggregation_route) |route| metrics.recordRoute(route);
@@ -939,11 +933,10 @@ pub const Span = struct {
             .consensus_apply, .consensus_projection => .consensus_queue,
             .statement_close => .statement_close_queue,
             else => .scheduler_wait,
-        }, queued, false);
+        }, queued, null, false);
         const inclusive = if (execution) |stats| elapsed +| stats.before_execution_ns else elapsed +| (self.queued_ns orelse 0);
         const statement = if (execution) |stats| stats.statement_id else self.statement_id;
 
-        metrics.recordCpu(self.op, cpu);
         _ = flight.recorder().record(.{
             .op = switch (self.op) {
                 .statement_admission => .statement_admission,
@@ -1016,7 +1009,7 @@ pub const Span = struct {
             .recovery = self.recovery,
             .repair = self.repair,
             .commit = self.commit,
-            .scan = if (self.scan) |scan| scan.report(cpu) else null,
+            .scan = if (self.scan) |scan| scan.report(elapsed, cpu) else null,
         });
         flight.logEvent("{s}", .{line});
     }

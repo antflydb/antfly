@@ -142,7 +142,7 @@ pub const ComposedProfile = struct {
         self.record(metrics, .public_total, start);
         metrics.retainSlowPublic(self.*);
     }
-    fn duration(self: ComposedProfile, phase: Phase) u64 {
+    pub fn duration(self: *const ComposedProfile, phase: Phase) u64 {
         return self.nanoseconds[@backingInt(phase)];
     }
     fn composition(self: ComposedProfile) u64 {

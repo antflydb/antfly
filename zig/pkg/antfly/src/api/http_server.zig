@@ -30279,11 +30279,10 @@ pub const ApiHttpServer = struct {
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
-            const result = self.bindCatalogQuery(self.alloc, .{ .deadline_ns = deadline, .cancellation = if (cancellation) |value| value.token() else .none }, table_name, body, &identity, &resolver) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err);
-            resolver.public_preparation.public_binding_ns = platform_time.monotonicNs() -| started;
-            break :bind result;
+            break :bind self.bindCatalogQuery(self.alloc, .{ .deadline_ns = deadline, .cancellation = if (cancellation) |value| value.token() else .none }, table_name, body, &identity, &resolver) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err);
         };
         defer binding.deinit();
+        resolver.public_preparation.public_binding_ns = public_profile.duration(.public_binding);
         defer public_active.enter(.cleanup);
         const dispatch_started = platform_time.monotonicNs();
         public_active.enter(.dispatch);
@@ -72180,6 +72179,10 @@ test "system catalog NDJSON reuses one query definition without administrative s
     try std.testing.expectEqual(@as(u16, 200), single.status);
     try std.testing.expectEqual(@as(usize, 2), fake.bindings);
     const stages = fake.single orelse return error.MissingPublicPreparation;
+    const binding = @backingInt(@import("lake_query_metrics.zig").Phase.public_binding);
+    const stats = server.lake_query_metrics.snapshot();
+    try std.testing.expectEqual(1, stats.calls[binding]);
+    try std.testing.expectEqual(stages.public_binding_ns.?, stats.nanoseconds[binding]);
     try std.testing.expect(stages.ingress_policy_ns != null);
     try std.testing.expect(stages.catalog_resolve_ns.? <= stages.public_binding_ns.?);
     try std.testing.expect(stages.public_binding_ns.? + stages.authorization_ns.? <= stages.before_dispatch_ns.?);

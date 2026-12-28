@@ -69355,7 +69355,8 @@ pub const DB = struct {
                     collector.phases.projection_reused_rows = projected.rows.dictionary.hits;
                     collector.phases.projection_saturated_pages = projected.rows.dictionary.saturated_pages;
                 }
-                collector.phases.finish(platform_time.monotonicNs() -| span.start_ns, collector.directory.opened, collector.directory.seeks);
+                collector.phases.directory_opens = collector.directory.opened;
+                collector.phases.directory_seeks = collector.directory.seeks;
                 span.scan = &collector.phases;
                 span.finish(null);
             };

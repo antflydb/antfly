@@ -32,31 +32,25 @@ const Histogram = struct {
     cpu_ns: Counter = .init(0),
     cpu_samples: Counter = .init(0),
 
-    fn observeCpu(self: *Histogram, cpu: ?u64) void {
-        const ns = cpu orelse return;
-        _ = self.cpu_ns.fetchAdd(ns, .monotonic);
-        _ = self.cpu_samples.fetchAdd(1, .monotonic);
-    }
-
-    fn observe(self: *Histogram, ns: u64, failed: bool) void {
+    fn observe(self: *Histogram, ns: u64, cpu: ?u64, failed: bool) void {
         const index = for (bounds_ms, 0..) |ms, i| {
             if (ns <= ms * std.time.ns_per_ms) break i;
         } else bounds_ms.len;
         _ = self.wall_ns.fetchAdd(ns, .monotonic);
         if (failed) _ = self.failures.fetchAdd(1, .monotonic);
         _ = self.buckets[index].fetchAdd(1, .monotonic);
+        if (cpu) |sample| {
+            _ = self.cpu_ns.fetchAdd(sample, .monotonic);
+            _ = self.cpu_samples.fetchAdd(1, .monotonic);
+        }
     }
 };
 
 const Collection = [names.len]Histogram;
 const Operations = @import("operation_state.zig").shared("antfly_operation_metrics_v5", Collection, @splat(.{}), false);
 
-pub fn record(op: Operation, wall_ns: u64, failed: bool) void {
-    Operations.get()[@backingInt(op)].observe(wall_ns, failed);
-}
-
-pub fn recordCpu(op: Operation, cpu: ?u64) void {
-    Operations.get()[@backingInt(op)].observeCpu(cpu);
+pub fn record(op: Operation, wall_ns: u64, cpu: ?u64, failed: bool) void {
+    Operations.get()[@backingInt(op)].observe(wall_ns, cpu, failed);
 }
 
 const Scanned = @import("operation_state.zig").shared("antfly_operation_scanned_v1", Counter, .init(0), false);
@@ -233,12 +227,11 @@ fn writeCollection(writer: *std.Io.Writer, collection: *const Collection) !void 
 test "operation metrics bound series and export cumulative durations including failures" {
     var collection: Collection = @splat(.{});
     const query = &collection[@backingInt(Operation.query)];
-    query.observe(20 * std.time.ns_per_ms, false);
-    query.observe(20 * std.time.ns_per_ms + 1, true);
-    query.observe(31 * std.time.ns_per_s, false);
-    query.observeCpu(null);
-    query.observeCpu(0);
-    query.observeCpu(1500000000);
+    query.observe(20 * std.time.ns_per_ms, null, false);
+    try std.testing.expectEqual(0, query.cpu_samples.load(.monotonic));
+    query.observe(20 * std.time.ns_per_ms + 1, 0, true);
+    try std.testing.expectEqual(1, query.cpu_samples.load(.monotonic));
+    query.observe(31 * std.time.ns_per_s, 1500000000, false);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try writeCollection(&output.writer, &collection);

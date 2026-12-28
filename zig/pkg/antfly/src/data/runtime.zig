@@ -1453,13 +1453,13 @@ pub const RaftTableApplyStateMachine = struct {
                     std.log.warn("ordered {s} resumed group={d} index={d}", .{ stage.?, job.group, job.index });
                 }
             }
-            const start = platform_time.monotonicNs();
+            const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
             var result: []const u8 = "ok";
-            defer {
+            defer if (DataServer.trace_statement_rounds) {
                 const elapsed = platform_time.monotonicNs() -| start;
-                if (DataServer.trace_statement_rounds and elapsed >= 100 * std.time.ns_per_ms)
+                if (elapsed >= 100 * std.time.ns_per_ms)
                     std.log.warn("ordered storage completion group={d} index={d} phase={s} elapsed_ms={d} result={s} end_ns={d}", .{ job.group, job.index, if (prepared.decoded.participant_commit != null) "commit" else prepared.decoded.operation_tag, elapsed / std.time.ns_per_ms, result, start +| elapsed });
-            }
+            };
             job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, prepared.record.value.target(), .{ .term = job.term, .index = job.index }, &prepared.decoded, terminalFailure, true) catch |err| {
                 result = @errorName(err);
                 return err;
@@ -1513,7 +1513,7 @@ pub const RaftTableApplyStateMachine = struct {
                 .native => |*native| try native.run(),
                 .projection => |raw| {
                     if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
-                    const start = platform_time.monotonicNs();
+                    const start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
                     defer if (DataServer.trace_statement_rounds) {
                         const elapsed = platform_time.monotonicNs() -| start;
                         if (elapsed >= 100 * std.time.ns_per_ms)
