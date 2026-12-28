@@ -3425,12 +3425,9 @@ const RetainedRead = struct {
             }
             try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller.?, context));
         }
-        if (managed_revision != null) {
-            // Native credential withdrawal can race either catalog read.
-            // Do not advance a portal to a new grant generation mid-page.
-            try credential.validate();
-            if (!std.meta.eql(revision, credential.readRevision())) return error.Forbidden;
-        }
+        // Native and graph bindings also wait on the catalog. A grant
+        // change during any lookup must block release before either hint advances.
+        try credential.confirmReadRevision(revision);
         self.validated = revision;
         self.validated_stamp = cut.stamp;
     }
@@ -3468,8 +3465,7 @@ const RetainedMutation = struct {
             if (!std.mem.eql(u8, &id, &current) or credential.writable_block == null) return error.Forbidden;
             _ = try credential.transactionGuard(id);
         } else if (job.request.session_id != null) return error.Forbidden;
-        try credential.validate();
-        if (!std.meta.eql(self.revision, credential.readRevision())) return error.Forbidden;
+        try credential.confirmReadRevision(self.revision);
         var caller: ?http.AuthenticatedIdentity = try credential.identity(job.alloc);
         defer caller.?.deinit(job.alloc);
         const context = try requestContext(credential, &job.request).platformDeadline();
@@ -3478,8 +3474,7 @@ const RetainedMutation = struct {
         policies.allocator = job.alloc;
         try policies.validate(&root);
         try self.grant.recheck(try tenant_grants.capture(job.alloc, root.server, caller.?, context));
-        try credential.validate();
-        if (!std.meta.eql(self.revision, credential.readRevision())) return error.Forbidden;
+        try credential.confirmReadRevision(self.revision);
     }
 };
 
@@ -3756,6 +3751,13 @@ const Credential = struct {
 
     fn readRevision(self: *Credential) ReadRevision {
         return .{ .grants = self.grantRevision(), .token = self.trusted_revision };
+    }
+
+    /// Check both kinds of withdrawal at a portal boundary. A still-valid
+    /// credential can have lost a role since this page was authorized.
+    fn confirmReadRevision(self: *Credential, admitted: ReadRevision) !void {
+        try self.validate();
+        if (!std.meta.eql(admitted, self.readRevision())) return error.Forbidden;
     }
 
     fn descriptionRevision(self: *Credential) !u64 {
@@ -7878,6 +7880,7 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
         compact: bool = false,
         calls: usize = 0,
         binding_lookups: usize = 0,
+        withdraw: ?*usermgr.UserManager = null,
         fn call(raw: *anyopaque, a: std.mem.Allocator, ctx: operation.RequestContext, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
@@ -7890,6 +7893,10 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
                     var reply: Domain.ResolvedMany = .{ .revision = self.revision, .tables = &.{}, .source_epoch = .{ .incarnation = @splat(1), .revision = 2 } };
                     if (request.cursor_bindings.len != 0) {
                         if (!self.compact) return error.UnknownField;
+                        if (self.withdraw) |manager| {
+                            self.withdraw = null;
+                            try manager.removePermissionFromUser("alice", "docs", .table);
+                        }
                         if (request.cursor_catalog_cut == null or request.cursor_catalog_cut.?.revision != self.revision) self.binding_lookups += 1;
                         var hash = std.crypto.hash.Blake3.init(.{});
                         var protected = false;
@@ -7949,6 +7956,21 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
     try retained.check(a, credential, attached, true);
     try std.testing.expect(api.txn_sessions.remove(a, session.txn_id));
     try std.testing.expectError(error.SqlTransactionNotActive, retained.check(a, credential, attached, false));
+    // Revoke after the native access check, while resolving the serving
+    // policy. Neither a buffered result nor a resumed page may be released.
+    for ([_]bool{ true, false }) |materialized| {
+        const before = retained.validated;
+        const stamp = retained.validated_stamp;
+        if (!materialized) fake.revision += 1;
+        fake.withdraw = &manager;
+        try std.testing.expectError(error.Forbidden, retained.check(a, credential, req, materialized));
+        try std.testing.expect(fake.withdraw == null);
+        try std.testing.expectEqualDeep(before, retained.validated);
+        try std.testing.expectEqualDeep(stamp, retained.validated_stamp);
+        try std.testing.expectError(error.Forbidden, retained.check(a, credential, req, materialized));
+        try manager.addPermissionToUser("alice", grant);
+        try retained.check(a, credential, req, materialized);
+    }
     try manager.addRoleToSubject("bob", "auditor");
     fake.revision += 1;
     fake.binding_lookups = 0;

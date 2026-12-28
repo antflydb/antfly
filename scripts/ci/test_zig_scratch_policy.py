@@ -4610,6 +4610,34 @@ def function_flow(source, name):
 
 
 class QueryAuthorizationPolicy(unittest.TestCase):
+    def test_pgwire_portals_confirm_authority_after_the_last_catalog_wait(self):
+        source = (ROOT / "antfly/src/api/sql/transport/pgwire.zig").read_text()
+
+        def method(owner, name):
+            body = source.split(f"const {owner} = struct", 1)[1]
+            return function_flow(body, name)
+
+        confirm = method("Credential", "confirmReadRevision")
+        self.assertIn("tryself.validate();", confirm)
+        self.assertIn(
+            "if(!std.meta.eql(admitted,self.readRevision()))returnerror.Forbidden;",
+            confirm,
+        )
+        # A native graph or join can have bindings without a managed table.
+        # Every portal checks the same credential and grant generation before
+        # advancing either hint or returning a suspended mutation result.
+        self.assertTrue(
+            method("RetainedRead", "check").endswith(
+                "}trycredential.confirmReadRevision(revision);"
+                "self.validated=revision;self.validated_stamp=cut.stamp;}"
+            )
+        )
+        self.assertTrue(
+            method("RetainedMutation", "check").endswith(
+                ";trycredential.confirmReadRevision(self.revision);}"
+            )
+        )
+
     def test_inference_reuses_table_admission_through_retries_and_final_delivery(self):
         api = ROOT / "antfly/src/api"
         sources = (
