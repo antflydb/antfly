@@ -42,6 +42,98 @@ import (
 	"time"
 )
 
+// Metadata repair commits at write visibility. If publication is still
+// catching up, repeat the read from a new snapshot. Keep incomplete
+// sources, access errors and interrupted scans visible to the caller.
+func nativeGrepJSON(ctx context.Context, root, binary string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "XDG_CACHE_HOME="+filepath.Join(root, "grep-cache"))
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			return out, err
+		}
+		if exit.ExitCode() != 2 || !grepCoverageMoved(out) {
+			return append(out, exit.Stderr...), err
+		}
+		select {
+		case <-ctx.Done():
+			return append(out, exit.Stderr...), ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func grepCoverageMoved(out []byte) bool {
+	moved := false
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var event struct {
+			Type, Reason string
+			Observation  struct {
+				SourceComplete bool   `json:"source_complete"`
+				Target         uint64 `json:"target_revision"`
+				Published      uint64 `json:"published_revision"`
+				Complete       bool
+			}
+			Stats struct {
+				ScanComplete bool `json:"scan_complete"`
+				Errors       int
+			}
+		}
+		if dec.Decode(&event) != nil {
+			return false
+		}
+		switch event.Type {
+		case "error":
+			return false
+		case "coverage":
+			o := event.Observation
+			if event.Reason != "observation_changed" && event.Reason != "source_incomplete" {
+				return false
+			}
+			// These single-stream scans can start before the source is
+			// ready. Require the final observation to show complete source
+			// coverage and either publication lag or a completed transition.
+			moved = o.SourceComplete && (o.Published < o.Target ||
+				(event.Reason == "observation_changed" && o.Complete && o.Published == o.Target))
+		case "summary":
+			return moved && event.Stats.ScanComplete && event.Stats.Errors == 0 && dec.Decode(new(any)) == io.EOF
+		}
+	}
+}
+
+func TestGrepCoverageMoved(t *testing.T) {
+	const changed = `{"type":"coverage","reason":"observation_changed","observation":{"target_revision":6,"published_revision":6,"source_complete":true,"complete":true}}` + "\n"
+	const pending = `{"type":"coverage","reason":"source_incomplete","observation":{"target_revision":6,"published_revision":5,"source_complete":true,"complete":false}}` + "\n"
+	const summary = `{"type":"summary","stats":{"scan_complete":true,"errors":0}}`
+	incomplete := strings.Replace(pending, "true", "false", 1)
+	for _, out := range []string{changed + summary, pending + summary, pending + changed + summary, incomplete + changed + summary} {
+		if !grepCoverageMoved([]byte(out)) {
+			t.Fatalf("missed publication during a complete scan: %s", out)
+		}
+	}
+	for _, out := range []string{
+		changed,
+		changed + `{"type":"error"}` + "\n" + summary,
+		changed + `{"type":"summary","stats":{"scan_complete":false}}`,
+		changed + `{"type":"summary","stats":{"scan_complete":true,"errors":1}}`,
+		strings.Replace(changed, "observation_changed", "source_incomplete", 1) + summary,
+		incomplete + summary,
+		changed + incomplete + summary,
+		strings.Replace(pending, "source_incomplete", "unknown", 1) + summary,
+		changed + summary + "\ninvalid",
+	} {
+		if grepCoverageMoved([]byte(out)) {
+			t.Fatalf("would retry failed or incomplete grep: %s", out)
+		}
+	}
+}
+
 // Runs the real standalone, storage owner, GCS JSON client, PDF extractor and
 // artifact indexes. Google storage and remote inference use loopback fixtures;
 // this does not qualify GKE identity exchange or real-model output quality.
@@ -504,7 +596,6 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 			if err := atomicCorpusJSON(filepath.Join(root, "grep.json"), config); err != nil {
 				t.Fatal(err)
 			}
-			before := reads.Load()
 			if profile == "pdf" && !ocr {
 				// A native identity-only lexical hit must carry the source key
 				// needed to verify this match against the published PDF pages.
@@ -525,10 +616,7 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 					pattern = "A red vehicle"
 				}
 				args = append(args, pattern)
-				command := exec.CommandContext(ctx, grepBinary, args...)
-				command.Dir = root
-				command.Env = append(os.Environ(), "XDG_CACHE_HOME="+filepath.Join(root, "grep-cache"))
-				output, err := command.CombinedOutput()
+				output, err := nativeGrepJSON(ctx, root, grepBinary, args...)
 				if err != nil || !bytes.Contains(output, []byte(pattern)) {
 					t.Fatalf("native grep %s failed: %v\n%s", stream, err, output)
 				}
@@ -559,8 +647,8 @@ func testLocalNativeGCSExtraction(t *testing.T, options nativeCorpusSmokeOptions
 					t.Fatalf("legacy metadata repair did not enforce its private reader: %v\n%s", err, output)
 				}
 			}
-			if reads.Load() != before {
-				t.Fatal("native grep reacquired the original instead of consuming existing artifacts")
+			if reads.Load() != readsBefore+1 || ocrCalls.Load() != expectedCalls {
+				t.Fatal("metadata repair or native grep reacquired or reprocessed the original")
 			}
 			t.Log("native default extraction and explicit chunk grep passed without reacquisition")
 		}
