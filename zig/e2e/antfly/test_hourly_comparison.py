@@ -2615,6 +2615,8 @@ def check_read(
     if errors:
         return errors[0]
     profile = result.get("profile", {})
+    if not isinstance(profile, dict):
+        return "invalid_profile"
     if active != (profile.get("statement_read_time") is not None):
         return "wrong_activation"
     route = profile.get("aggregation_execution")
@@ -2637,9 +2639,9 @@ def check_read(
         if issue:
             return issue
     if proof is not None:
-        proof["route"] = route
         if not exact and route != "materialized_temporal":
             return "missing_materialization"
+        proof["route"] = route
         if active:
             proof.update(
                 revisions={
@@ -2682,6 +2684,19 @@ def timed_read(client, url, query, *args, **kwargs):
         # Response.json() can also raise RequestException, after delivery.
         status = type(exc).__name__
     return status, delivered, time.monotonic_ns()
+
+
+def probe_read(client, url, query, *args, **kwargs):
+    # A lost reply to a quiet or sentinel read invalidates the run. Keep
+    # its bounded failure status until record_workload saves the evidence.
+    status, _, _ = timed_read(client, url, query, *args, **kwargs)
+    return status
+
+
+def require_read_probes(report):
+    assert report["initial"] == "ok", report["initial"]
+    assert report["final"] == ["ok", "ok"], report["final"]
+    assert report["sentinel"] == ["ok", "ok"], report["sentinel"]
 
 
 def route_rates(counts, elapsed_ns):
@@ -4855,6 +4870,65 @@ def test_host_classification_preserves_the_workload_verdict(tmp_path):
     assert not json.loads(output.read_text())["workload_verified"]
 
 
+@pytest.mark.parametrize(
+    "arm,probe,error",
+    [
+        ("off", "initial", "ConnectionError"),
+        ("upstream", "final", "Timeout"),
+        ("v03", "sentinel", "JSONDecodeError"),
+        ("fresh", "sentinel", "Timeout"),
+    ],
+)
+def test_probe_failure_keeps_diagnostics_but_never_qualifies(
+    tmp_path, arm, probe, error
+):
+    runner, runs, _ = comparison_coverage_fixture()
+    run = runs[1] if arm == "fresh" else runs[0]
+    run["arm"] = arm
+    report = run["metrics"]
+    report.update(arm=arm, initial="ok", final=["ok", "ok"], sentinel=["ok", "ok"])
+    if arm != "fresh":
+        del report["native_phases"]
+    for samples in report["read_samples_ns"].values():
+        if arm != "fresh":
+            samples["admission"] = [None] * len(samples["client"])
+        samples["delivery"] = [wall - 1 for wall in samples["client"]]
+    report["p99_observations"] = runner["p99_observations"](report)
+    report["delivery_p99_by_route"] = runner["delivery_p99_by_route"](report)
+    assert "materialized" in runner["covered_metrics"](run)
+    require_read_probes(report)
+
+    class Client:
+        calls = 0
+
+        def post(self, url, *, json, timeout):
+            self.calls += 1
+            if error == "JSONDecodeError":
+                response = requests.Response()
+                response.status_code = 200
+                response._content = b"private response"
+                return response
+            raise getattr(requests, error)("private transport error")
+
+    client = Client()
+    status = probe_read(client, "/private", {"private": True}, {}, arm == "fresh", True)
+    assert client.calls == 1 and status == error
+    if probe == "initial":
+        report["initial"] = status
+    else:
+        report[probe][1] = status
+    output = tmp_path / "report.json"
+    with pytest.raises(AssertionError, match=error):
+        with record_workload(report, output):
+            require_read_probes(report)
+    data = json.loads(output.read_text())
+    assert "private" not in output.read_text()
+    assert data[probe] == report[probe] and data["workload_verified"] is False
+    for key in ("read_samples_ns", "delivery_p99_by_route", "receipts"):
+        assert data[key] == report[key]
+    assert not runner["covered_metrics"](dict(run, metrics=data))
+
+
 def test_convergence_only_needs_proof_and_never_qualifies_timing(tmp_path, monkeypatch):
     runner, runs, _ = comparison_coverage_fixture()
     run = runs[1]
@@ -5338,6 +5412,7 @@ def test_single_hourly_result_requires_integer_status_and_counts():
         check(result(count=bad), "h_invalid_bucket")
     check(dict(result(), hits=None), "inexact_total")
     check(dict(result(), aggregations={}), "h_invalid_buckets")
+    check(dict(result(), profile=None), "invalid_profile")
 
 
 def test_control_rejects_torn_bins_and_wrong_mode():
@@ -5375,6 +5450,20 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     b = dict(a, group_id=2)
     result["shard_reads"] = [a, b]
     assert check_read(response, expected, True, False, shards=2) == "ok"
+    # Quiet reads require a caught-up statement. The sentinel still
+    # checks the original roster and the changed bucket distribution.
+    client = SimpleNamespace(post=lambda *args, **kwargs: response)
+    proof = {}
+    args = (client, "/query", {}, expected, True, False)
+    assert probe_read(*args, proof=proof, shards=2) == "invalid_shard_proof"
+    assert not proof
+    assert (
+        probe_read(*args, shards=2, expected_groups={1, 3}) == "unexpected_shard_cover"
+    )
+    assert (
+        probe_read(client, "/query", {}, {"a": 2}, True, False, shards=2)
+        == "h_mixed_bins"
+    )
     result["profile"]["aggregation_execution"] = "scan"
     assert check_read(response, expected, True, True, shards=2) == "ok"
     for label in ("scan_stale_temporal_index", "scan_temporal_index_not_ready"):
@@ -5742,8 +5831,10 @@ def test_hourly_comparison(stateful_api):
     cuts = [{}, {}, {}]
 
     def quiet(index, exact=False):
-        return check_read(
-            api.s.post(url, json=queries[exact], timeout=180),
+        return probe_read(
+            api.s,
+            url,
+            queries[exact],
             expected,
             active,
             exact,
@@ -6027,8 +6118,10 @@ def test_hourly_comparison(stateful_api):
             changed = sentinel_counts(expected, hours, rounds)
             for exact, query in enumerate(queries):
                 sentinel.append(
-                    check_read(
-                        api.s.post(url, json=query, timeout=180),
+                    probe_read(
+                        api.s,
+                        url,
+                        query,
                         changed,
                         active,
                         bool(exact),
@@ -6250,15 +6343,11 @@ def test_hourly_comparison(stateful_api):
         convergence_only=os.getenv("ANTFLY_COMPARISON_CONVERGENCE_ONLY") == "1",
     ):
         assert startup_failure is None and stopped is None and all(route_counts), report
-        assert initial == "ok" and (
-            not reader_count
-            or any(r["materialized_temporal"] for r in route_counts[:3])
+        require_read_probes(report)
+        assert not reader_count or any(
+            r["materialized_temporal"] for r in route_counts[:3]
         ), report
-        assert set(outcomes) == ({"ok"} if reader_count else set()) and final == [
-            "ok",
-            "ok",
-        ], report
-        assert sentinel == ["ok", "ok"], report
+        assert set(outcomes) == ({"ok"} if reader_count else set()), report
         if (
             arm == "fresh"
             and diagnostic
