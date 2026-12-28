@@ -5212,6 +5212,10 @@ pub const CudaCompute = struct {
     head_norm: @import("head_norm_bf16.zig").Module = .{},
     /// Patch grid stages behind `patchTransformerStage` and `bf16Linear`'s GELU.
     patch_transformer: @import("patch_transformer_bf16.zig").Module = .{},
+    /// cuDNN fused attention behind the patch grid's bidirectional
+    /// attention stage, loaded on first use.
+    patch_attention_cudnn: ?cudnn_sdpa_mod.Module = null,
+    patch_attention_cudnn_unavailable: bool = false,
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
@@ -7855,6 +7859,8 @@ pub const CudaCompute = struct {
             std.log.info("embedding_gemma2_cudnn_stats unavailable=true", .{});
         }
         self.embedding_gemma2.cudnn = null;
+        if (self.patch_attention_cudnn) |*module| module.deinit();
+        self.patch_attention_cudnn = null;
         self.embedding_gemma2.weights_validated = false;
         if (self.training_math) |*math| math.deinit(&self.ctx);
         self.training_math = null;
@@ -32287,6 +32293,28 @@ fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlock
     return true;
 }
 
+/// Bidirectional attention of one image's rows (16 heads of 64, scale 1/8,
+/// BF16 `[rows, 1024]`, one sequence) through cuDNN's fused attention, the
+/// flash-style SDPA vLLM's vision encoder runs. False where cuDNN is absent
+/// or declines the shape; `ANTFLY_INFERENCE_CUDA_PATCH_ATTENTION_CUDNN=0`
+/// keeps the `patch_transformer_bf16` tile stage.
+fn patchAttentionCudnn(self: *CudaCompute, output: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, rows: u32) !bool {
+    if (self.patch_attention_cudnn_unavailable or self.ctx.debug_graph_capture_active or
+        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PATCH_ATTENTION_CUDNN", true)) return false;
+    if (self.patch_attention_cudnn == null) {
+        self.patch_attention_cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
+            self.patch_attention_cudnn_unavailable = true;
+            return false;
+        };
+    }
+    const cudnn = &self.patch_attention_cudnn.?;
+    const key: cudnn_sdpa_mod.Key = .{ .batch = 1, .q_heads = 16, .kv_heads = 16, .sequence = rows, .dim = 64, .scale = 0.125, .patch_grid = true, .dtype = .bf16 };
+    const workspace_bytes = (try cudnn.workspaceBytesFor(key)) orelse return false;
+    var workspace = try allocDeviceBuffer(self, @max(workspace_bytes, 256));
+    defer releaseDeviceBuffer(self, &workspace);
+    return cudnn.executeVision(key, q.ptr, k.ptr, v.ptr, output.ptr, workspace.ptr);
+}
+
 /// `bf16Linear`'s activation, in place on the projection's own output.
 fn geluInPlace(self: *CudaCompute, request: *const ops.Bf16LinearRequest, output: buffer_mod.DeviceBuffer) !void {
     switch (request.activation) {
@@ -32340,7 +32368,8 @@ fn patchTransformerStageOp(ctx: *anyopaque, request: *const ops.PatchTransformer
                 try q_copy.copyFromDevice(c, input, bytes);
                 try k_copy.copyFromDevice(c, k, bytes);
                 try module.rotary(c, q_copy, k_copy, request.rows, request.grid_x);
-                try module.attention(c, output.buffer, q_copy, k_copy, v, request.rows);
+                if (!try patchAttentionCudnn(self, output.buffer, q_copy, k_copy, v, request.rows))
+                    try module.attention(c, output.buffer, q_copy, k_copy, v, request.rows);
             }
         },
         .residual => {

@@ -25,6 +25,7 @@ const ops = @import("../ops/ops.zig");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const schema = @import("inkling2_vision.zig");
 const plan_mod = @import("../plan/root.zig");
+const Profile = @import("inkling2_ops.zig").Profile;
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
@@ -111,6 +112,7 @@ const Encode = struct {
         const cb = self.cb;
         const rows = self.rows;
         var normalized = try self.stage(.{ .stage = .norm, .input = hidden, .second = l.get(.ln1), .third = l.get(.bias1), .rows = rows, .width = width, .epsilon = schema.eps });
+        Profile.mark(cb, .vision_other);
         var q: ?CT = null;
         var k: ?CT = null;
         var v: ?CT = null;
@@ -121,7 +123,9 @@ const Encode = struct {
             k = try self.linear(normalized, l.get(.k), l.get(.k_bias), rows, width, width, .none);
             v = try self.linear(normalized, l.get(.v), l.get(.v_bias), rows, width, width, .none);
         }
+        Profile.mark(cb, .vision_projections);
         const attended = try self.stage(.{ .stage = .attention, .input = q.?, .second = k.?, .third = v.?, .rows = rows, .width = width, .grid_rotary = true });
+        Profile.mark(cb, .vision_attention);
         for ([_]*?CT{ &q, &k, &v }) |slot| {
             cb.free(slot.*.?);
             slot.* = null;
@@ -130,6 +134,7 @@ const Encode = struct {
             defer cb.free(attended);
             break :blk try self.linear(attended, l.get(.out), l.get(.out_bias), rows, width, width, .none);
         };
+        Profile.mark(cb, .vision_projections);
         const after_attention = blk: {
             defer cb.free(update);
             defer cb.free(hidden);
@@ -137,6 +142,7 @@ const Encode = struct {
         };
         errdefer cb.free(after_attention);
         normalized = try self.stage(.{ .stage = .norm, .input = after_attention, .second = l.get(.ln2), .third = l.get(.bias2), .rows = rows, .width = width, .epsilon = schema.eps });
+        Profile.mark(cb, .vision_other);
         const wide = blk: {
             defer cb.free(normalized);
             break :blk try self.linear(normalized, l.get(.up), l.get(.up_bias), rows, width, inner, .gelu);
@@ -145,8 +151,10 @@ const Encode = struct {
             defer cb.free(wide);
             break :blk try self.linear(wide, l.get(.down), l.get(.down_bias), rows, inner, width, .none);
         };
+        Profile.mark(cb, .vision_projections);
         defer cb.free(down);
         defer cb.free(after_attention);
+        defer Profile.mark(cb, .vision_other);
         return self.stage(.{ .stage = .residual, .input = after_attention, .second = down, .third = l.get(.scale2), .rows = rows, .width = width });
     }
 };
@@ -157,6 +165,8 @@ pub fn encode(cb: *const ComputeBackend, vision: *const Vision, rgb: []const u8,
     const geometry = try Geometry.fromRgb(rgb, x, y);
     const patch_rows = geometry.patchRows();
     const e: Encode = .{ .cb = cb, .geometry = geometry, .rows = patch_rows + 1 };
+    Profile.start(cb);
+    defer Profile.mark(cb, .vision_other);
     const pixels = (try cb.fromConstantBytes(rgb, .u8, &.{@intCast(rgb.len)})) orelse return error.UnsupportedTensorType;
     const patches = blk: {
         defer cb.free(pixels);

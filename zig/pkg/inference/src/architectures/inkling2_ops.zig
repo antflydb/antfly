@@ -520,7 +520,7 @@ fn attentionRowByRow() bool {
 /// charges the time since the previous mark to a stage, so stages add up
 /// to the forward (diagnostics only; a plan's forwards are not marked).
 pub const Profile = struct {
-    pub const Stage = enum { inputs, projections, attention, output, convolution, router, experts, stack, head };
+    pub const Stage = enum { inputs, projections, attention, output, convolution, router, experts, stack, head, vision_projections, vision_attention, vision_other };
     pub var ns: [@typeInfo(Stage).@"enum".field_names.len]u64 = @splat(0);
     pub var enabled: ?bool = null;
     var last: u64 = 0;
@@ -530,13 +530,13 @@ pub const Profile = struct {
         return enabled.?;
     }
 
-    fn start(cb: *const ComputeBackend) void {
+    pub fn start(cb: *const ComputeBackend) void {
         if (!on() or plan_mod.PlanCompute.fromBackend(cb) != null) return;
         cb.synchronize() catch {};
         last = @import("antfly_platform").time.monotonicNs();
     }
 
-    fn mark(cb: *const ComputeBackend, stage: Stage) void {
+    pub fn mark(cb: *const ComputeBackend, stage: Stage) void {
         if (!on() or plan_mod.PlanCompute.fromBackend(cb) != null) return;
         cb.synchronize() catch {};
         const now = @import("antfly_platform").time.monotonicNs();
