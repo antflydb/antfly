@@ -2590,7 +2590,7 @@ def statement_phase_bins(lines, *, trace_duration_ms):
     # Pair events by statement and ordinal. A scan uses its own start
     # clock per shard. Ignore truncated captures and abandoned attempts.
     pattern = re.compile(
-        r"statement_phase id=(\d+) phase=(\w+) shard=(\d+) elapsed_ms=(\d+)"
+        r"statement_phase id=(\d+) phase=(\w+) (shard|planned_width)=(\d+) elapsed_ms=(\d+)"
     )
     starts = {
         "acquire": "pinned",
@@ -2606,7 +2606,10 @@ def statement_phase_bins(lines, *, trace_duration_ms):
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
-        ident, phase, shard, elapsed = match.groups()
+        ident, phase, field, shard, elapsed = match.groups()
+        # Older traces printed the lane count as a shard on pushed events.
+        if field == "planned_width" and phase != "pushed":
+            continue
         elapsed = int(elapsed)
         # A spliced timestamp can be entirely numeric. No phase of this
         # statement can predate the start of the test that issued it.
@@ -2654,12 +2657,18 @@ def test_hourly_interleaved_phase_timings():
             event(7, "released", 807009873890593),
             event(8, "scan", 0),
             event(8, "scanned", 10000),
+            "statement_phase id=9 phase=pushed planned_width=3 elapsed_ms=10",
+            "statement_phase id=10 phase=pushed shard=2 elapsed_ms=8",
+            "statement_phase id=11 phase=scan planned_width=0 elapsed_ms=2",
+            event(11, "scanned", 17),
         ],
         trace_duration_ms=10000,
     )
     assert bins["acquire"] == {7: 1, 18: 1}
     assert bins["release"] == {1: 1}
     assert bins["scan"] == {12: 1, 10000: 1}
+    assert bins["pushdown_width_2"] == {8: 1}
+    assert bins["pushdown_width_3"] == {10: 1}
 
 
 def test_hourly_latency_bins():

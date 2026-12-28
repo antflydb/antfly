@@ -322,7 +322,8 @@ fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize)
     if (comptime trace_statement_phases) {
         if (std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null) {
             const now = clock.monotonicNs();
-            std.debug.print("statement_phase id={d} phase={s} shard={d} elapsed_ms={d}\n", .{ start, phase, ordinal, (now -| start) / std.time.ns_per_ms });
+            const field = if (std.mem.eql(u8, phase, "pushed")) "planned_width" else "shard";
+            std.debug.print("statement_phase id={d} phase={s} {s}={d} elapsed_ms={d}\n", .{ start, phase, field, ordinal, (now -| start) / std.time.ns_per_ms });
         }
     }
 }
@@ -37514,6 +37515,7 @@ fn implementationTests() type {
                 const State = struct {
                     io: std.Io,
                     traced: bool = true,
+                    all_inline_offers: ?*const usize = null,
                     reached: std.atomic.Value(bool) = .init(false),
                     running: std.atomic.Value(usize) = .init(0),
                     peak: std.atomic.Value(usize) = .init(0),
@@ -37530,7 +37532,9 @@ fn implementationTests() type {
                     _ = self.state.peak.fetchMax(n, .monotonic);
                     self.calls += 1;
                     try std.testing.expectEqual(if (self.state.traced) self.index + 1 else 0, trace.shard);
-                    if (self.index == 0) {
+                    if (self.state.all_inline_offers) |offers| {
+                        try std.testing.expectEqual(4, offers.*);
+                    } else if (self.index == 0) {
                         const until = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
                         while (!self.state.reached.load(.acquire)) {
                             if (platform_time.monotonicNs() >= until) return error.BlockedByPreviousWave;
@@ -37569,14 +37573,15 @@ fn implementationTests() type {
             // Simulate saturation on the first submission only. That owner
             // waits for the fifth range. The other lanes must be submitted
             // before the caller starts work even without profiling enabled.
-            const FirstEager = struct {
+            const Eager = struct {
                 inner: std.Io,
                 offers: usize = 0,
+                inline_count: usize = 1,
 
                 fn submit(raw: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) void {
                     const self: *@This() = @ptrCast(@alignCast(raw.?));
                     self.offers += 1;
-                    if (self.offers == 1) return start(bytes.ptr);
+                    if (self.offers <= self.inline_count) return start(bytes.ptr);
                     self.inner.vtable.groupAsync(self.inner.userdata, group, bytes, alignment, start);
                 }
 
@@ -37585,26 +37590,34 @@ fn implementationTests() type {
                     try self.inner.vtable.groupAwait(self.inner.userdata, group, token);
                 }
             };
-            var backend = FirstEager{ .inner = io.io() };
+            var backend = Eager{ .inner = io.io() };
             var vtable = backend.inner.vtable.*;
-            vtable.groupAsync = FirstEager.submit;
-            vtable.groupAwait = FirstEager.join;
+            vtable.groupAsync = Eager.submit;
+            vtable.groupAwait = Eager.join;
             const eager_io = FanoutIo{ .backend = .{ .userdata = &backend, .vtable = &vtable }, .async_limit = .limited(4) };
             shared.traced = false;
-            shared.reached.store(false, .release);
-            transfer.remaining_bytes = list.len;
-            const repeated = try pinnedTemporalPayloads(.{}, alloc, .{}, list[0..], .{}, &transfer, null, eager_io);
-            defer {
-                for (repeated) |bytes| alloc.free(bytes);
-                alloc.free(repeated);
+            for ([_]usize{ 1, 4 }, 0..) |inline_count, pass| {
+                backend.offers = 0;
+                backend.inline_count = inline_count;
+                // With every offer running inline there is no other thread
+                // to signal the first lane. Check submission order directly.
+                shared.all_inline_offers = if (inline_count == 4) &backend.offers else null;
+                shared.reached.store(false, .release);
+                transfer.remaining_bytes = list.len;
+                const repeated = try pinnedTemporalPayloads(.{}, alloc, .{}, list[0..], .{}, &transfer, null, eager_io);
+                defer {
+                    for (repeated) |bytes| alloc.free(bytes);
+                    alloc.free(repeated);
+                }
+                try std.testing.expectEqual(4, backend.offers);
+                try std.testing.expectEqual(0, shared.running.load(.acquire));
+                for (repeated, payloads, list) |actual, expected, entry| {
+                    try std.testing.expectEqualSlices(u8, expected, actual);
+                    try std.testing.expectEqual(pass + 2, entry.value.calls);
+                }
             }
+            shared.all_inline_offers = null;
             shared.traced = true;
-            try std.testing.expectEqual(4, backend.offers);
-            try std.testing.expectEqual(0, shared.running.load(.acquire));
-            for (repeated, payloads, list) |actual, expected, entry| {
-                try std.testing.expectEqualSlices(u8, expected, actual);
-                try std.testing.expectEqual(2, entry.value.calls);
-            }
             // A transfer denial drains all submitted lanes and reclaims
             // outputs already copied from their scratch arenas.
             transfer.remaining_bytes = 6;
