@@ -340,6 +340,7 @@ pub fn Prepared(comptime Witness: type) type {
         limit_bytes: u32,
         encoded: Encoded,
         witnesses: []Witness,
+        pending_rows: []const @import("artifact_producer_readiness.zig").PendingRow = &.{},
         pub fn deinit(self: *@This()) void {
             for (self.witnesses) |*witness| witness.deinit();
             self.arena.deinit();
@@ -386,6 +387,10 @@ pub fn Prepared(comptime Witness: type) type {
             };
             var probe: Probe = .{ .parent = txn };
             for (self.witnesses) |witness| try witness.requireCurrent(&probe, root);
+            // Receiver preparation captured exactly the generated requirements
+            // verified above. Commit their local counters with the checkpoint
+            // so graph visibility need not wait for a second verification.
+            for (self.pending_rows) |row| _ = try row.settleVerified(txn, self.state.observation.authority, root);
             if (self.atEnd()) {
                 if (self.state.group_producers) {
                     try txn.put(&self.selected, &self.encoded);
@@ -713,6 +718,19 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     if (!std.mem.eql(u8, &actual.before, &claim.before)) return error.EnrichmentSourceChanged;
     if (actual.visits < claim.visits) return error.ArtifactPublicationPending;
     if (actual.visits != claim.visits or !std.mem.eql(u8, &actual.after, &claim.after)) return error.EnrichmentSourceChanged;
+    // Complete-streams controls already verify these requirements using the
+    // same StreamVerifier as the background sweep. Select only real producer
+    // nodes on this page. A group-only proof can skip projection nodes.
+    const plan = if (snapshot.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    const PendingRow = @import("artifact_producer_readiness.zig").PendingRow;
+    const arena = prepared.arena.allocator();
+    var pending: std.ArrayList(PendingRow) = .empty;
+    for (plan.nodes[prepared.initial.next..prepared.state.next], prepared.witnesses) |node, witness| {
+        if (node.kind != .generated and node.kind != .unit_children) continue;
+        if (!std.mem.eql(u8, &node.id, &witness.requirement)) return error.ArtifactCatalogDrift;
+        if (try PendingRow.capture(arena, txn, active, root, node.id, prepared.document)) |row| try pending.append(arena, row);
+    }
+    prepared.pending_rows = pending.items;
     return prepared;
 }
 
@@ -890,6 +908,58 @@ fn checkProjectionCompletion(comptime adapter: type, dense: bool) !void {
     defer read.abort();
     try std.testing.expectEqual(target.root_incarnation, ((try certificates.load(&read, &certificates.key(index_name))) orelse return error.TestMissingProjectionCertificate).root);
     try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
+}
+
+test "ordered artifact inventory completion settles producer readiness only for the verified revision" {
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    const readiness = @import("artifact_producer_readiness.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/completion-readiness", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.setSchemaJson(alloc, "{}");
+    try db.addEnrichment(.{ .name = "asset", .kind = .asset, .field = "body", .producer_json = "{\"type\":\"copy\"}" });
+    var catalog = try db.artifactInventoryCommand(alloc);
+    defer catalog.catalogs.deinit(alloc);
+    catalog.binding.effect_protocol = 15;
+    try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+    var activate: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activate.publication_digest = activate.digest();
+    try adapter.applyOrdered(&db, .{ .artifact_publication = activate }, .{ .term = 1, .index = 2 });
+    const root = db.root_incarnation;
+    var pin = try db.core.index_manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    _ = try readiness.advance(alloc, db.core.store, root, pin.plan());
+    try std.testing.expect(!try readiness.pending(alloc, db.core.store, root));
+    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"text\"}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+    try adapter.applyOrdered(&db, .{ .deletes = &.{"doc"} }, .{ .term = 1, .index = 4 });
+    try std.testing.expect(try readiness.pending(alloc, db.core.store, root));
+    try std.testing.expectEqual(.closed, try @import("artifact_native_stream.zig").advance(alloc, db.core.store, root, "doc", pin.plan()));
+    var receiver = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        var proposal = (try discover(alloc, &read, root, "doc", pin.plan(), .{ .time_budget_ns = null })) orelse return error.TestExpectedCompletion;
+        defer proposal.deinit();
+        break :blk try prepareCommand(alloc, &read, root, try proposal.command(), pin.plan());
+    };
+    defer receiver.deinit();
+    try std.testing.expect(receiver.pending_rows.len > 0);
+    {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        try readiness.mark(alloc, &write, receiver.state.observation.authority, "doc");
+        _ = try receiver.stageCurrent(&write, root);
+        const pending = receiver.pending_rows[0];
+        const current = try write.get(pending.key);
+        try std.testing.expect(std.mem.readInt(u64, current[0..8], .little) > pending.revision);
+    }
+    try std.testing.expect(try readiness.pending(alloc, db.core.store, root));
+    try adapter.applyOrdered(&db, .{ .artifact_publication = try receiver.command() }, .{ .term = 1, .index = 5 });
+    try std.testing.expect(!try readiness.pending(alloc, db.core.store, root));
 }
 
 test "ordered artifact inventory completion control verifies independent roots before atomic discharge" {

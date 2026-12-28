@@ -443,7 +443,28 @@ pub fn pending(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !boo
     return false;
 }
 
-// Only advance() may call this after revalidating a native completion witness.
+/// A receiver can observe a pending row in the same snapshot as a stream
+/// witness. Its key and revision stay local to the prepared page. Neither the
+/// proposer nor a previous receiver can supply evidence for this root.
+pub const PendingRow = struct {
+    key: []const u8,
+    revision: u64,
+
+    pub fn capture(arena: std.mem.Allocator, txn: anytype, authority: publication.Authority, root: u128, requirement: [32]u8, document: []const u8) !?PendingRow {
+        const prefix = scopedPrefix(pending_prefix, authority, root);
+        const key = try std.mem.concat(arena, u8, &.{ &prefix, &requirement, document });
+        const revision = (try optionalRevision(txn, key)) orelse return null;
+        return .{ .key = key, .revision = revision };
+    }
+
+    /// The caller has checked every witness against this writer. A concurrent
+    /// enrollment leaves its new debt for the next local verification page.
+    pub fn settleVerified(self: PendingRow, txn: anytype, authority: publication.Authority, root: u128) !bool {
+        return settle(txn, authority, root, self.key, self.revision);
+    }
+};
+
+// Call only after revalidating a native completion witness.
 fn settle(txn: anytype, authority: publication.Authority, root: u128, selected: []const u8, revision: u64) !bool {
     if (try optionalRevision(txn, selected) != revision) return false;
     const prefix = scopedPrefix(pending_prefix, authority, root);
