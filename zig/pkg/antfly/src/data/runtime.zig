@@ -30685,6 +30685,22 @@ pub const DataServer = struct {
         return if (req.commit_requires == .direct_enrichments) 0 else protocol.batch_seed_preparation_protocol_version;
     }
 
+    /// Registration commits before the producer resolves its first source.
+    /// Activate row capture here, while the proposal can probe every applying
+    /// member. A later output commit cannot reconstruct the consumed image.
+    fn contextRegistrationTarget(self: *DataServer, req: antfly.db.types.BatchRequest, required: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
+        if (comptime !linked_storage) return required;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (required != protocol.batch_context_dependency_protocol_version or
+            active >= protocol.batch_context_inherited_rows_protocol_version or now_ns < probe_after_ns) return required;
+        const command = req.context_dependency orelse return required;
+        if (command.puts.len == 0) return required;
+        const api = @import("../replication/hot_standby/replication_api.zig");
+        if (self.artifactJournalStandbysSupport(api.context_inherited_rows_reader)) return protocol.batch_context_inherited_rows_protocol_version;
+        if (self.artifactJournalStandbysSupport(api.context_row_evidence_reader)) return protocol.batch_context_row_evidence_protocol_version;
+        return required;
+    }
+
     fn preferredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest, minimum: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
         if (comptime linked_storage) {
             // Prefer the binding when every member can apply it. A mixed
@@ -31695,7 +31711,20 @@ pub const DataServer = struct {
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) DataRaftBatchProtocolPreflight {
+        return self.dataRaftBatchProtocolPreflightWithRegistration(alloc, plan, required_version, required_version, deadline_ns, cancellation);
+    }
+
+    fn dataRaftBatchProtocolPreflightWithRegistration(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        plan: DataRaftProtocolProbePlan,
+        required_version: u16,
+        registration_target: u16,
+        deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) DataRaftBatchProtocolPreflight {
         if (!plan.routes_complete) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unavailable };
+        var common = registration_target;
         const minimum_peer_version = if (required_version >= data_raft_batch.merge_transition_protocol_version)
             required_version
         else
@@ -31709,10 +31738,14 @@ pub const DataServer = struct {
                 cancellation,
             );
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
+            common = @min(common, version);
         }
+        // A registration still works on older groups. Never lower the
+        // mandatory decoder of a command that already carries evidence.
+        const rows = @import("../common/data_raft_protocol.zig").batch_context_row_evidence_protocol_version;
         return .{
             .conf_state_fingerprint = plan.conf_state_fingerprint,
-            .activatable_version = required_version,
+            .activatable_version = if (common >= rows) @max(common, required_version) else required_version,
         };
     }
 
@@ -33216,7 +33249,8 @@ pub const DataServer = struct {
                 // portable native snapshots until the barrier has committed.
                 if (raft.host.http_host.server.cfg.raft_directory_transfer)
                     required_protocol_version = @max(required_protocol_version, protocol.raft_portable_native_snapshot_protocol_version);
-                if (activation_entry.protocol_version.load(.acquire) >= required_protocol_version) {
+                const probe_version = self.contextRegistrationTarget(req, required_protocol_version, active, probe_after, now);
+                if (activation_entry.protocol_version.load(.acquire) >= probe_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
                     // An in-flight capability probe is not evidence that the
@@ -33255,7 +33289,7 @@ pub const DataServer = struct {
                         }
                     };
                     activation_entry.observeDurable(durable_version);
-                    if (durable_version >= required_protocol_version) {
+                    if (durable_version >= probe_version) {
                         protocol_preflight.activatable_version = durable_version;
                     } else {
                         var protocol_plan: DataRaftProtocolProbePlan = preflight: {
@@ -33266,7 +33300,7 @@ pub const DataServer = struct {
                             // accepted barrier orders every later proposal.
                             // Its decoder floor remains available to requests
                             // ordered behind it without a second peer probe.
-                            if (activation_entry.pendingForLeader(status.hard.current_term) >= required_protocol_version)
+                            if (activation_entry.pendingForLeader(status.hard.current_term) >= probe_version)
                                 break :preflight .{};
                             break :preflight try self.dataRaftProtocolProbePlanLocked(
                                 alloc,
@@ -33277,14 +33311,16 @@ pub const DataServer = struct {
                             );
                         };
                         defer protocol_plan.deinit(alloc);
-                        protocol_preflight = self.dataRaftBatchProtocolPreflight(
+                        protocol_preflight = self.dataRaftBatchProtocolPreflightWithRegistration(
                             alloc,
                             protocol_plan,
                             required_protocol_version,
+                            probe_version,
                             deadline_ns,
                             route.cancellation,
                         );
-                        if (required_protocol_version > minimum_protocol_version and protocol_preflight.activatable_version < required_protocol_version)
+                        required_protocol_version = @max(required_protocol_version, protocol_preflight.activatable_version);
+                        if (probe_version > minimum_protocol_version and protocol_preflight.activatable_version < probe_version)
                             activation_entry.revision_probe_after_ns.store(self.dataRaftMonotonicNs() +| std.time.ns_per_s, .release);
                     }
                 }
@@ -39861,6 +39897,62 @@ pub const DataServer = struct {
         return current;
     }
 
+    fn requireNativeInitializationReceipt(metadata_group: u64, current: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, descriptor: kernel_owner_descriptor.Descriptor, scope: ?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, proof: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding) !void {
+        const persistence = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+        try proof.verify();
+        if (proof.metadata_group_id != metadata_group or proof.boot_generation != current.generation or
+            proof.reporter_incarnation != current.reporter_incarnation or !std.mem.eql(u8, &try proof.identity.digest(), &try current.identity.digest()) or
+            !proof.binding.descriptor.eql(persistence) or
+            !std.mem.eql(u8, &proof.binding.native_instance, &current.instance) or proof.binding.table_id != descriptor.identity.table_id or
+            proof.binding.shard_id != descriptor.identity.shard_id or proof.binding.range_id != descriptor.identity.range_id or
+            (scope != null and !std.meta.eql(proof.creation_scope, scope))) return error.SqlRelationRecoveryIncomplete;
+    }
+
+    /// The boot sweep, restore worker and private owner primer can all see
+    /// the same uninitialized reservation. Rejoin only its authenticated first
+    /// image. Replacement attempts and terminal jobs have separate authority.
+    fn rejoinNativeResetBinding(self: *DataServer, a: std.mem.Allocator, metadata_group: u64, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, group: u64, table: []const u8, descriptor: kernel_owner_descriptor.Descriptor, creation: @import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, permit: @import("antfly_local_sources").common_topology_records.RelationPersistence.UninitializedAdmission, context: antfly.public_api.operation.RequestContext) !void {
+        const native = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
+        const guard = descriptor.native_reset_source orelse return error.InvalidSqlRelationPersistence;
+        try context.ensureActive();
+        const fresh = try self.write_source.catalog.sqlRelationBindingForRequest(a, .{ .node = native.owner_node_id, .binding_table = descriptor.identity.table_id, .creation_scope = creation }, context);
+        const current = try nativeInitializationBoot(fresh, true);
+        try current.requireRegistration(.{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .instance = boot.instance });
+        if (current.generation != boot.generation or !std.mem.eql(u8, &current.claim_digest, &boot.claim_digest) or
+            !std.mem.eql(u8, &current.instance, &try (try self.ensureKernelOwnerSource()).nativeExecutionInstance())) return error.SqlRelationOwnerChanged;
+        if (current.phase != .recovering or fresh.uninitialized != null or fresh.image_attempt != null) return error.SqlRelationRecoveryIncomplete;
+        try guard.requireLostBoot(current);
+        try guard.requireSuccessor(native, current);
+        const proof = fresh.initialized orelse return error.SqlRelationRecoveryIncomplete;
+        try requireNativeInitializationReceipt(metadata_group, current, descriptor, creation, proof);
+        // The metadata read verified the detached signature for this image.
+        // Never rejoin a new birth under a retained classical-only receipt.
+        if (proof.version != 2 or fresh.native_restore_pq_key_id == null) return error.StoreRootEnrollmentChanged;
+        if (proof.kind != .initialized or permit.metadata_group_id != metadata_group or permit.boot_generation != boot.generation)
+            return error.SqlRelationOwnerChanged;
+        try permit.requireBinding(proof.binding);
+        const admission = fresh.empty_target orelse return error.SqlRelationRecoveryIncomplete;
+        const attempt = fresh.attempt orelse return error.SqlRelationRecoveryIncomplete;
+        if (admission.metadata_group_id != metadata_group or attempt.number != 1 or
+            !std.mem.eql(u8, &attempt.digest, &try @import("../metadata/sql/relation_lifecycle/target_images.zig").originalAttemptDigest(creation, proof)))
+            return error.SqlRelationOwnerChanged;
+
+        // Re-read the plan for the exact group, including the loss checkpoint.
+        // A valid receipt from a different scope cannot complete this call.
+        var captured = try recoverRestoreDescriptor(self, a, group, table, admission.scope_digest, creation.plan_id, .resolve, context);
+        defer captured.deinit(a);
+        const actual = captured.descriptor;
+        if (actual.restore_cancel_recovery or !actual.identity.eql(descriptor.identity) or
+            !std.meta.eql(actual.native_reset_source, descriptor.native_reset_source) or !std.meta.eql(actual.sql_persistence, descriptor.sql_persistence) or
+            !std.meta.eql(actual.table_storage, descriptor.table_storage) or !std.mem.eql(u8, actual.schema_json, descriptor.schema_json) or
+            !std.mem.eql(u8, actual.indexes_json, descriptor.indexes_json) or !std.mem.eql(u8, actual.restore_bootstrap_json, descriptor.restore_bootstrap_json))
+            return error.RestoreStagingScopeChanged;
+        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, a, actual.restore_bootstrap_json, .{});
+        defer parsed.deinit();
+        try admission.require(parsed.value.scope, native, .{ .table_id = permit.table_id, .shard_id = permit.shard_id, .range_id = permit.range_id }, fresh.attempt);
+        try context.ensureActive();
+    }
+
     const NativeInitDiagnostic = struct { stage: NativeOwnerInitStage = .boot_observation, initialized: bool = false, uninitialized: bool = false };
     fn initializeNativeDescriptor(self: *DataServer, a: std.mem.Allocator, metadata_group: u64, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, group: u64, table: []const u8, path: []const u8, descriptor: @import("../storage/kernel_owner_descriptor.zig").Descriptor, scope: ?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, context: antfly.public_api.operation.RequestContext) !void {
         return self.initializeNativeDescriptorFromObservation(a, metadata_group, boot, group, table, path, descriptor, scope, null, context);
@@ -39887,21 +39979,20 @@ pub const DataServer = struct {
             !std.mem.eql(u8, &try current.identity.digest(), &try boot.identity.digest())) return error.SqlRelationOwnerChanged;
         if (observed.initialized) |proof| {
             diagnostic.stage = .existing_binding;
-            try proof.verify();
-            if (proof.metadata_group_id != metadata_group or proof.boot_generation != current.generation or
-                proof.reporter_incarnation != current.reporter_incarnation or !std.mem.eql(u8, &try proof.identity.digest(), &try current.identity.digest()) or
-                !proof.binding.descriptor.eql(persistence) or
-                !std.mem.eql(u8, &proof.binding.native_instance, &boot.instance) or proof.binding.table_id != descriptor.identity.table_id or
-                proof.binding.shard_id != descriptor.identity.shard_id or proof.binding.range_id != descriptor.identity.range_id or
-                (scope != null and !std.meta.eql(proof.creation_scope, scope))) return error.SqlRelationRecoveryIncomplete;
-            return;
+            return requireNativeInitializationReceipt(metadata_group, current, descriptor, scope, proof);
         }
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
         diagnostic.stage = .actual_initializer;
-        const proof = try source.initializedRelationBindingForDescriptorAtRoot(a, metadata_group, group, table, path, descriptor, scope, boot, root, context);
+        const proof = source.initializedRelationBindingForDescriptorAtRoot(a, metadata_group, group, table, path, descriptor, scope, boot, root, context) catch |err| {
+            if (err != error.NativeResetBindingPublished) return err;
+            diagnostic.stage = .existing_binding;
+            const creation = scope orelse return error.SqlRelationRecoveryIncomplete;
+            const permit = observed.uninitialized orelse return error.SqlRelationRecoveryIncomplete;
+            return self.rejoinNativeResetBinding(a, metadata_group, boot, group, table, descriptor, creation, permit, context);
+        };
         diagnostic.stage = .sign_request;
         const request = try self.attestNativeBinding(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = proof } }, root, context);
         const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
@@ -59564,6 +59655,71 @@ pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "context registration activates first row evidence without downgrading mixed groups" {
+            if (comptime !linked_storage) return;
+            const t = std.testing;
+            const a = t.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const base = protocol.batch_context_dependency_protocol_version;
+            const rows = protocol.batch_context_row_evidence_protocol_version;
+            const inherited = protocol.batch_context_inherited_rows_protocol_version;
+            var server: DataServer = undefined;
+            server.hot_standby_cfg = .{};
+            server.hot_standby_state_mutex = .unlocked;
+            server.api_server_cfg = .{ .deployment_mode = .standalone };
+            server.remote_metadata = null;
+            server.data_raft = null;
+            server.quepaxa_shards = null;
+            try t.expect(try DataServer.contextRowEvidenceReady(&server, 1));
+            try t.expect(try DataServer.contextInheritedRowsReady(&server, 1));
+            server.api_server_cfg = .{};
+            try t.expect(!try DataServer.contextRowEvidenceReady(&server, 1));
+
+            const register: antfly.db.types.BatchRequest = .{ .context_dependency = .{ .puts = &.{.{ .key = "01", .value = "a0" }} } };
+            const target = server.contextRegistrationTarget(register, base, 0, 0, 100);
+            try t.expectEqual(inherited, target);
+            try t.expectEqual(base, server.contextRegistrationTarget(register, base, 0, 101, 100));
+            try t.expectEqual(base, server.contextRegistrationTarget(.{ .context_dependency = .{ .inbox = &.{"notice"} } }, base, 0, 0, 100));
+            const directory = protocol.raft_portable_native_snapshot_protocol_version;
+            try t.expectEqual(directory, server.contextRegistrationTarget(register, directory, 0, 0, 100));
+
+            const Fake = struct {
+                version: u16,
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .status = 200, .body = try std.fmt.allocPrint(alloc, "{{\"data_raft_batch_protocol_version\":{d}}}", .{self.version}) };
+                }
+            };
+            var fake: Fake = .{ .version = inherited };
+            var http_host: antfly.raft.HttpHost = undefined;
+            http_host.request_executor = .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } };
+            var raft: antfly.raft.ManagedHttpHostService = undefined;
+            raft.host.http_host = &http_host;
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.data_raft = &raft;
+            server.data_raft_protocol_capability_mutex = .unlocked;
+            server.data_raft_protocol_capabilities = .empty;
+            defer {
+                var it = server.data_raft_protocol_capabilities.valueIterator();
+                while (it.next()) |entry| a.destroy(entry.*);
+                server.data_raft_protocol_capabilities.deinit(a);
+            }
+            const deadline = std.math.maxInt(u64);
+            var plan: DataRaftProtocolProbePlan = .{ .routes_complete = true, .conf_state_fingerprint = 123 };
+            try t.expectEqual(inherited, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, base, target, deadline, null).activatable_version);
+            plan.peers = &.{.{ .node_id = 2, .raft_url = "http://peer-2" }};
+            for ([_]u16{ inherited, rows, rows - 1, base }, [_]u16{ inherited, rows, base, base }) |peer, expected| {
+                fake.version = peer;
+                const result = server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, base, target, deadline, null);
+                try t.expectEqual(expected, result.activatable_version);
+                try t.expectEqual(@as(u64, 123), result.conf_state_fingerprint);
+            }
+            try t.expectEqual(.unsupported, server.dataRaftBatchProtocolPreflight(a, plan, rows, deadline, null).failure);
+            plan.routes_complete = false;
+            try t.expectEqual(.unavailable, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, base, target, deadline, null).failure);
+        }
+
         test "raft proposal binds context artifact output only after the durable activation floor" {
             const alloc = std.testing.allocator;
             const floor = @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version;
@@ -59786,6 +59942,7 @@ fn consumerTests() type {
                 store: *antfly.metadata.RaftApplyStore,
                 scratch: std.mem.Allocator,
                 withhold_shutdown: bool = false,
+                competing_birth: enum { normal, missing_grant, missing_verifier, invalid_signature, wrong_attempt } = .normal,
                 fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
                     return .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .metrics = .{} };
                 }
@@ -59823,6 +59980,13 @@ fn consumerTests() type {
                     defer alloc.free(bytes);
                     var parsed = try std.json.parseFromSlice(boots.Observation, alloc, bytes, .{});
                     defer parsed.deinit();
+                    if (query.binding_table == 8) switch (self.competing_birth) {
+                        .normal => {},
+                        .missing_grant => parsed.value.empty_target = null,
+                        .missing_verifier => parsed.value.native_restore_pq_key_id = null,
+                        .invalid_signature => parsed.value.initialized.?.signature[0] ^= 1,
+                        .wrong_attempt => parsed.value.attempt.?.digest[0] ^= 1,
+                    };
                     return parsed.value;
                 }
                 fn catalog(self: *@This()) antfly.public_api.table_catalog.CatalogSource {
@@ -59989,7 +60153,9 @@ fn consumerTests() type {
             const identity_request: antfly.public_api.restore_owner.Request = .{ .scope = scope, .action = .status, .native_empty_identity = true };
             // This read-only projection must not initialize a missing image.
             try std.testing.expectError(error.SqlRelationRecoveryIncomplete, DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, identity_request, .{}));
-            try std.testing.expect((try Provider.boot(&provider, scratch, .{ .node = 9, .binding_table = 8, .creation_scope = .{ .plan_id = plan.id, .plan_digest = digest } }, null)).initialized == null);
+            const creation: @import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = plan.id, .plan_digest = digest };
+            const pending = try Provider.boot(&provider, scratch, .{ .node = 9, .binding_table = 8, .creation_scope = creation }, null);
+            try std.testing.expect(pending.initialized == null and pending.uninitialized != null);
             const request: antfly.public_api.restore_owner.Request = .{ .scope = scope, .action = .begin };
             // Real compiled receiver -> native context/CABI primary creation ->
             // actual signing -> real metadata submit. No synthetic owner ACK.
@@ -60010,6 +60176,32 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 43), initialized.binding.range_id);
             try std.testing.expectEqualDeep(@as(?@import("../metadata/sql/relation_lifecycle/attestation.zig").CreationScope, .{ .plan_id = plan.id, .plan_digest = digest }), initialized.creation_scope);
             try std.testing.expect(!initialized.binding.has_user_data and !initialized.binding.has_transaction_state);
+
+            // The private primer captured the permit before the restore worker
+            // committed the real image. Replay that interleaving deterministically.
+            stage = "competing initializer";
+            {
+                var recovered = try DataServer.recoverRestoreDescriptor(&restarted, scratch, 43, "rows", scope.digest(), plan.id, .read, .{});
+                defer recovered.deinit(scratch);
+                const path = try std.fmt.allocPrint(scratch, "{s}/group-43/table-db", .{replica_root});
+                try restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, pending, .{});
+                var unrelated = pending;
+                unrelated.uninitialized.?.schema_digest[0] ^= 1;
+                try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, unrelated, .{}));
+                unrelated = pending;
+                unrelated.uninitialized.?.boot_generation += 1;
+                try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, unrelated, .{}));
+                provider.competing_birth = .missing_grant;
+                try std.testing.expectError(error.SqlRelationRecoveryIncomplete, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, pending, .{}));
+                provider.competing_birth = .missing_verifier;
+                try std.testing.expectError(error.StoreRootEnrollmentChanged, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, pending, .{}));
+                provider.competing_birth = .invalid_signature;
+                try std.testing.expectError(error.InvalidSqlRelationPersistence, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, pending, .{}));
+                provider.competing_birth = .wrong_attempt;
+                try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.initializeNativeDescriptorFromObservation(scratch, group, boot, 43, "rows", path, recovered.descriptor, creation, pending, .{}));
+                provider.competing_birth = .normal;
+                try std.testing.expectEqual(after_birth.revision, (try store.standaloneRevisionState()).revision);
+            }
             stage = "status";
             const plain_status = try DataServer.restoreOwnerControl(&restarted, scratch, "rows", 43, .{ .scope = scope, .action = .status }, .{});
             try std.testing.expect(plain_status.native_empty_identity == null);

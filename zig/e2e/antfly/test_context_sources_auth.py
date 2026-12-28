@@ -609,6 +609,11 @@ def _artifact_capture_params(key: str, name: str) -> dict:
 
 
 def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
+    manifest = _artifact_publication_manifest(owner_url, key, name)
+    return manifest if manifest and manifest["format"] in (3, 4) else None
+
+
+def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
     response = requests.get(
         owner_url,
         headers=internal_service_headers(),
@@ -636,8 +641,7 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     evidence = response.json()[0]
     if not isinstance(evidence, dict) or "bound" not in evidence:
         return None
-    manifest = json.loads(evidence["bound"]["manifest"])
-    return manifest if manifest["format"] in (3, 4) else None
+    return json.loads(evidence["bound"]["manifest"])
 
 
 def _artifact_identity(key, artifact):
@@ -780,10 +784,8 @@ def test_context_asset_point_projection_requires_source_access(
     source_id = api.get("/tables/proof_sources")["table_id"]
     output_id = api.get("/tables/proof_outputs")["table_id"]
     audience_url = _artifact_owner_url(api, output_id, "out:1")
-    publication = 0
 
     def original_audience_recorded():
-        nonlocal publication
         evidence = requests.get(
             audience_url,
             headers=internal_service_headers(),
@@ -806,20 +808,7 @@ def test_context_asset_point_projection_requires_source_access(
         if evidence.status_code == 503:
             return None
         assert evidence.status_code == 200, evidence.text
-        if f"srv:{source_id}" in evidence.json():
-            return True
-        # Output binding and audience recording have separate Raft barriers.
-        # Publish again until the owner records the source audience.
-        publication += 1
-        api.batch_write(
-            "proof_sources",
-            {
-                "inserts": {
-                    "source:1": {"org": "one", "title": f"Original {publication}"}
-                }
-            },
-        )
-        return None
+        return f"srv:{source_id}" in evidence.json()
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
     capture_params = _artifact_capture_params("out:1", "brief")
@@ -874,22 +863,15 @@ def test_context_asset_point_projection_requires_source_access(
         observation = response.json()
         return observation if marker in observation["values_json"] else None
 
-    # Each publication can advance the durable protocol. Wait for its exact
-    # output before asking the next execution to capture the inherited audience.
-    manifest = None
-    for version in range(1, 9):
-        marker = f"consumer publication {version}"
-        api.batch_write(
-            "proof_consumers",
-            {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
-        )
-        downstream = _wait_until(lambda marker=marker: consumed(marker), timeout=30)
-        assert downstream is not None
-        if downstream["complete"]:
-            manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
-            if manifest is not None:
-                break
-    assert downstream["complete"], downstream
+    # The first consumer publication must already carry its dependency.
+    marker = "consumer publication 1"
+    api.batch_write(
+        "proof_consumers",
+        {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
+    )
+    downstream = _wait_until(lambda: consumed(marker), timeout=30)
+    assert downstream and downstream["complete"], downstream
+    manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
     assert manifest is not None
     assert [item["key"] for item in manifest["inputs"] if "row_digest" in item] == [
         "out:1"
@@ -1238,7 +1220,8 @@ def test_artifact_row_filter_checks_bound_source_image(
         {"term": {"org": "one"}},
     )
 
-    def publish(marker, key="out:1"):
+    def publish(marker):
+        key = "out:1"
         api.batch_write(
             "row_outputs",
             {
@@ -1266,12 +1249,6 @@ def test_artifact_row_filter_checks_bound_source_image(
             return manifest
         return None
 
-    warmup = None
-    for attempt in range(1, 9):
-        warmup = publish(f"row warmup {attempt}", key="warmup:1")
-        if warmup:
-            break
-    assert warmup is not None
     original = publish("row publication")
     assert original is not None
     assert len(original["inputs"]) == (3 if source_kind == "query" or ordered else 2)
@@ -1508,14 +1485,6 @@ def test_artifact_row_filter_checks_bound_source_image(
             assert api.request_raw("GET", report_path).status_code == 404
         return
 
-    # Activate on a different document. The document used for access checks
-    # needs its entire retained history to carry the qualified proof.
-    warmup = None
-    for attempt in range(1, 9):
-        warmup = publish_descendant("warmup:1", f"descendant warmup {attempt}")
-        if warmup and warmup["format"] == 4:
-            break
-    assert warmup and warmup["format"] == 4, warmup
     descendant = publish_descendant("descendant:1", "scoped descendant")
     assert descendant and descendant["format"] == 4, descendant
     assert {
@@ -3079,6 +3048,20 @@ def test_artifact_vector_search_requires_source_access(
             "sync_level": "enrichments",
         },
     )
+    # The very first publication must carry the source image needed by
+    # the matching row filter below, before any reader warms the indexes.
+    output_id = api.get("/tables/vector_outputs")["table_id"]
+    owner_url = _artifact_owner_url(api, output_id, "generated")
+    publication = _wait_until(
+        lambda: _artifact_publication_manifest(owner_url, "generated", "brief"),
+        timeout=30,
+    )
+    assert publication, "first vector brief lacks a bound input manifest"
+    assert any(
+        row["key"] == "source" and row.get("row_digest", "").startswith("sha256:")
+        for row in publication["inputs"]
+    ), ("missing first-publication source row digest", publication["format"])
+
     query_path = "/tables/vector_outputs/query"
     search = {
         "embeddings": {"semantic": [1.0, 0.0, 0.0]},
@@ -3474,17 +3457,24 @@ def test_artifact_vector_search_requires_source_access(
     # but must deny index-wide queries, including counts, on the warm index.
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(filter_path, {"term": {"org": "private"}})
+
+    def matching_brief():
+        response = api.request_raw(
+            "GET", "/tables/vector_outputs/documents/generated?fields=_artifacts.brief"
+        )
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, response.status_code
+        return _statement_from_row(response.json(), "brief")
+
     for restart in (False, True):
         if restart:
             _restart_artifact_cluster(api)
         _as(api, "vector_reader", "vector_reader")
-        assert _wait_until(
-            lambda: (
-                "Protected vector input"
-                in (_statement(api, "vector_outputs", "generated", "brief") or "")
-            ),
-            timeout=30,
-        ), api._server.debug_logs()
+        statement = _wait_until(matching_brief, timeout=30)
+        assert statement, ("cold" if restart else "warm", api._server.debug_logs())
+        assert statement.startswith(generated_marker)
+        assert "Protected vector input" in statement
         assert_search_denied()
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3729,30 +3719,6 @@ def test_context_sources_honor_auth_and_row_policies(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     people_id = api.get("/tables/people")["table_id"]
     owner_url = _artifact_owner_url(api, people_id, "person:1")
-    warmup_key = "person:warmup"
-    assert _artifact_owner_url(api, people_id, warmup_key) == owner_url
-    # Activate row evidence on the same shard before creating the publication
-    # whose retained history the row-filtered writer needs to read.
-    for attempt in range(1, 9):
-        body = f"writer proof warmup {attempt}"
-        api.batch_write(
-            "people",
-            {
-                "inserts": {warmup_key: {"org": "acme", "body": body}},
-                "sync_level": "enrichments",
-            },
-        )
-        assert _wait_until(
-            lambda body=body: (
-                body in (_statement(api, "people", warmup_key, "brief") or "")
-            ),
-            timeout=30,
-        ), api._server.debug_logs()
-        if _artifact_row_manifest(owner_url, warmup_key, "brief") is not None:
-            break
-    else:
-        pytest.fail("row evidence was not activated on the people shard")
-
     api.batch_write(
         "people",
         {

@@ -19835,6 +19835,10 @@ pub const ApiHttpServer = struct {
         req: *db_mod.types.SearchRequest,
         identity: *const AuthenticatedIdentity,
     ) void {
+        // Sequential hierarchy reads carry the parent's row policy and the
+        // producer audience. Their storage contract rejects graph operations
+        // and the graph-only callback, including on authenticated requests.
+        if (req.hierarchy_children != null) return;
         req.graph_table_read_authorizer = .{
             .ctx = identity,
             .authorize_table = authorizeGraphTargetTableRead,
@@ -41665,6 +41669,49 @@ test "api http plain public query preserves outer absolute request deadline" {
     );
     defer response.deinit(alloc);
     try std.testing.expectEqualStrings("{\"hits\":[],\"total\":0}", response.json);
+}
+
+test "api http authenticated hierarchy traversal keeps row and producer grants without a graph callback" {
+    const a = std.testing.allocator;
+    var permission = try usermgr.Permission.initOwned(a, .table, "unit_outputs", .read);
+    defer permission.deinit(a);
+    var permissions = [_]usermgr.Permission{permission};
+    const identity = AuthenticatedIdentity{ .username = @constCast("page_reader"), .permissions = &permissions };
+    const row_filter = "{\"term\":{\"tenant\":\"acme\"}}";
+    const bodies = [_][]const u8{
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"doc"},"level":"unit","artifact":"pages"}},"fields":["text"],"order_by":[{"field":"_hierarchy.position"}],"limit":2}
+        ,
+        \\{"hierarchy":{"children":{"parent":{"level":"source","id":"doc"},"level":"member","artifact":"pages"}},"fields":["text"],"order_by":[{"field":"_hierarchy.position"}],"limit":2}
+        ,
+    };
+    var graph: db_mod.types.SearchRequest = .{};
+    ApiHttpServer.attachGraphTableReadAuthorizer(&graph, &identity);
+    const authorizer = graph.graph_table_read_authorizer orelse return error.TestUnexpectedResult;
+    var denied = try authorizer.authorize(a, "unit_inputs");
+    defer denied.deinit(a);
+    try std.testing.expect(!denied.allowed);
+
+    for (bodies) |body| {
+        var parsed = try query_contract.parseQueryRequest(a, null, "unit_outputs", body);
+        defer parsed.deinit(a);
+        try injectRowFilterIntoSearchRequest(a, &parsed.req, row_filter);
+        parsed.req.recorded_context_audience = .{ .artifacts = &.{"pages"}, .allowed_source_ids = &.{""} };
+        ApiHttpServer.attachGraphTableReadAuthorizer(&parsed.req, &identity);
+        try std.testing.expect(parsed.req.graph_table_read_authorizer == null);
+        try std.testing.expect(db_mod.types.canonicalHierarchyExecutionWithinBudget(parsed.req));
+
+        const encoded = try table_reads.testing.encodeRemoteQueryRequestAlloc(a, parsed.req);
+        defer a.free(encoded);
+        var worker = try query_contract.parseQueryRequest(a, null, "unit_outputs", encoded);
+        defer worker.deinit(a);
+        try std.testing.expectEqualStrings(row_filter, worker.req.filter_query_json);
+        try std.testing.expectEqualDeep(parsed.req.recorded_context_audience, worker.req.recorded_context_audience);
+        try std.testing.expectEqualDeep(parsed.req.hierarchy_children, worker.req.hierarchy_children);
+
+        var invalid = parsed.req;
+        invalid.graph_table_read_authorizer = authorizer;
+        try std.testing.expect(!db_mod.types.canonicalHierarchyExecutionWithinBudget(invalid));
+    }
 }
 
 test "api http hierarchy traversal preserves policy and cursor across remote hydration seam" {

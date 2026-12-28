@@ -190,12 +190,24 @@ pub const StorageOwnerContext = struct {
         if (self.lifetime_admission_closed) return error.SqlRelationOwnerChanged;
         self.lifetime_opening = try std.math.add(u64, self.lifetime_opening, 1);
     }
-    fn finishLifetimeOpen(self: *StorageOwnerContext, success: bool) void {
+    const LifetimeStage = enum { prepare, open, configure, restore, publish, replace, unverified_close };
+
+    // The aggregate is part of the drain proof. Also record the first
+    // cause, since teardown can happen much later than the failed open.
+    fn reportIncomplete(stage: LifetimeStage, cause: ?anyerror) void {
+        std.log.warn("native SQL owner proof incomplete stage={s} err={s}", .{
+            @tagName(stage), if (cause) |err| @errorName(err) else "Unconfirmed",
+        });
+    }
+
+    fn finishLifetimeOpen(self: *StorageOwnerContext, success: bool, stage: LifetimeStage, cause: ?anyerror) void {
         self.lock();
-        defer self.mutex.unlock();
         std.debug.assert(self.lifetime_opening > 0);
         self.lifetime_opening -= 1;
+        const first = !success and self.lifetime_failed_closes == 0;
         if (!success) self.lifetime_failed_closes +|= 1;
+        self.mutex.unlock();
+        if (first) reportIncomplete(stage, cause);
     }
     fn registerLifetimeOwner(self: *StorageOwnerContext, handle: *Handle) !void {
         self.lock();
@@ -211,10 +223,11 @@ pub const StorageOwnerContext = struct {
     }
     fn removeLifetimeOwner(self: *StorageOwnerContext, handle: *Handle) void {
         self.lock();
-        defer self.mutex.unlock();
-        if (self.lifetime_owners.fetchRemove(@intFromPtr(handle))) |entry| {
-            if (!entry.value) self.lifetime_failed_closes +|= 1;
-        }
+        const dirty = if (self.lifetime_owners.fetchRemove(@intFromPtr(handle))) |entry| !entry.value else false;
+        const first = dirty and self.lifetime_failed_closes == 0;
+        if (dirty) self.lifetime_failed_closes +|= 1;
+        self.mutex.unlock();
+        if (first) reportIncomplete(.unverified_close, null);
     }
 
     pub fn lock(self: *StorageOwnerContext) void {
@@ -6580,7 +6593,9 @@ fn storageOwnerOpenImpl(
     var lifetime_boot: ?std.json.Parsed(persistence.Boot) = null;
     defer if (lifetime_boot) |*parsed| parsed.deinit();
     var lifetime_open_reserved = false;
-    defer if (lifetime_open_reserved) owner_context.?.finishLifetimeOpen(success);
+    var lifetime_stage: StorageOwnerContext.LifetimeStage = .prepare;
+    var lifetime_cause: ?anyerror = null;
+    defer if (lifetime_open_reserved) owner_context.?.finishLifetimeOpen(success, lifetime_stage, lifetime_cause);
     if (request.sql_persistence_json.len != 0) {
         if (request.sql_persistence_json.len > 2048 or request.sql_persistence_context_json.len == 0 or
             request.sql_persistence_context_json.len > 2048 or request.persistence_boot_json.len == 0 or
@@ -6747,9 +6762,11 @@ fn storageOwnerOpenImpl(
             .indexes_json = request.indexes_json.slice(),
         };
     }
+    lifetime_stage = .open;
     handle.* = .{
         .alloc = alloc,
         .db = db_mod.DB.open(alloc, path, open_options) catch |err| {
+            lifetime_cause = err;
             if (primary != null) return nativePrimaryStatus(err);
             // A descriptor captured before structural reconciliation can outlive
             // the owner that installed a newer durable schema. Reject the stale
@@ -6782,6 +6799,7 @@ fn storageOwnerOpenImpl(
         .storage_owner_target_observer = request.target_observer,
     };
     defer if (!success) handle.db.close();
+    lifetime_stage = .configure;
     if (publish_directory_enrollment) {
         handle.db.sync(true) catch |err| return storageOwnerStatusFromError(err);
         TableDirectoryKeys.publishEnrollment(owner_context.?.table_directory_keys.?.mount.keyring.io, path) catch |err| return storageOwnerStatusFromError(err);
@@ -6813,6 +6831,7 @@ fn storageOwnerOpenImpl(
         if (native_restore_plan) |plan| {
             refreshNativeRestoreCheckpoint(handle, plan) catch |err| return nativePrimaryStatus(err);
         } else if (handle.db.local_execution.restore_staging_required.load(.acquire)) {
+            lifetime_cause = error.RestoreStagingScopeChanged;
             return storageOwnerStatusFromError(error.RestoreStagingScopeChanged);
         }
         if (initial_child_bootstrap) |expected| {
@@ -6828,7 +6847,11 @@ fn storageOwnerOpenImpl(
         }
         if (request.owner_catalog_deferred_out) |out| out.* = 1;
     } else if (restore_bootstrap) |bootstrap| {
-        local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| return storageOwnerStatusFromError(err);
+        lifetime_stage = .restore;
+        local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| {
+            lifetime_cause = err;
+            return storageOwnerStatusFromError(err);
+        };
     } else {
         const deferred = local_write.configureStorageKernelOwnerDbAtOpen(
             alloc,
@@ -6843,7 +6866,10 @@ fn storageOwnerOpenImpl(
             if (owner_context) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
             request.historical_raft_apply,
-        ) catch |err| return storageOwnerStatusFromError(err);
+        ) catch |err| {
+            lifetime_cause = err;
+            return storageOwnerStatusFromError(err);
+        };
         if (request.owner_catalog_deferred_out) |out| out.* = @intFromBool(deferred);
         if (request.missing_graph_index_out) |out| out.* = @intFromBool(handle.storage_owner_managed_config.missing_graph_index);
     }
@@ -6865,6 +6891,7 @@ fn storageOwnerOpenImpl(
     // the DB and release the borrowed context exactly once, as for every
     // earlier failure. (publishHandle's close-on-failure would release the
     // context a second time.)
+    lifetime_stage = .publish;
     if (lifetime_open_reserved) owner_context.?.registerLifetimeOwner(handle) catch |err| return storageOwnerStatusFromError(err);
     defer if (!success and lifetime_open_reserved) owner_context.?.removeLifetimeOwner(handle);
     const owner_id = handleRegistry().register(handle) catch |err| return storageOwnerStatusFromError(err);
@@ -12654,7 +12681,8 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         // Both replacement and exact replay close the DB fallibly before
         // returning a binding. Keep the drain dirty on every failure path.
         var completed = false;
-        defer native.finishLifetimeOpen(completed);
+        var failure: ?anyerror = null;
+        defer native.finishLifetimeOpen(completed, .replace, failure);
         const prepared_schema = local_write.prepareOwnerSchemaBeforeIndexLoad(native.alloc, input.value.bootstrap.schema_json) catch |err| return storageOwnerStatusFromError(err);
         defer local_write.freeOwnerSchemaBeforeIndexLoad(native.alloc, prepared_schema);
         const binding = db_mod.DB.replaceUnpublishedNativeEmptyImage(native.alloc, request.path.slice(), .{
@@ -12671,7 +12699,10 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
             .start_index_workers = false,
             .start_optional_runtimes = false,
             .start_independent_maintenance = false,
-        }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| return storageOwnerStatusFromError(err);
+        }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| {
+            failure = err;
+            return storageOwnerStatusFromError(err);
+        };
         const encoded = std.json.Stringify.valueAlloc(owner_buffer_allocator, binding, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
         completed = true;
