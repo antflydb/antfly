@@ -226,19 +226,24 @@ def test_released_enrollment_and_hybrid_successor(storage, tmp_path, vector):
 
 def _check_submission(binary, tmp_path, historical, fresh, other):
     calls = []
+    reply = None
 
     class Recorder(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, payload))
-            body = _compact(payload.get("identity", payload))
-            self.send_response(200)
+            status, observed = reply or (200, payload.get("identity", payload))
+            body = b"" if status == 204 else _compact(observed)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-    def invoke(action, proof, *, reject=False):
+    def invoke(action, proof, *, reject=False, bad_reply=None):
+        nonlocal reply
+        reply = bad_reply
+        before = len(calls)
         path = tmp_path / "proof.json"
         path.write_bytes(_compact(proof))
         result = subprocess.run(
@@ -259,11 +264,26 @@ def _check_submission(binary, tmp_path, historical, fresh, other):
             timeout=20,
         )
         if reject:
+            assert len(calls) == before
             assert result.returncode > 0
             assert b"InvalidStoreRootEnrollment" in result.stderr
-        else:
-            assert result.returncode == 0, result.stderr
-            assert json.loads(result.stdout) == proof["identity"]
+            return
+        # Never replay an enrollment or silently substitute another root.
+        assert calls[before:] == [
+            ("/db/v1/store-roots/enroll", proof)
+            if action == "enroll"
+            else ("/db/v1/store-roots/enrollment-status", proof["identity"])
+        ]
+        if bad_reply is not None:
+            assert result.returncode > 0 and not result.stdout
+            if action == "enroll":
+                assert b"StoreRootEnrollmentOutcomeUnknown" in result.stderr
+                assert b"store-root status --file" in result.stderr
+            else:
+                assert b"InvalidStoreRootEnrollmentResponse" in result.stderr
+            return
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == proof["identity"]
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as server:
         worker = start_http_server(server)
@@ -282,10 +302,30 @@ def _check_submission(binary, tmp_path, historical, fresh, other):
                 reject=True,
             )
             invoke("enroll", fresh)
+            identity = fresh["identity"]
+            unpinned = dict(identity)
+            pin = unpinned.pop("pq_key_id")
+            changed = dict(identity, pq_key_id=f"{int(pin, 16) ^ 1:064x}")
+            invoke("enroll", fresh, bad_reply=(200, unpinned))
+            invoke("enroll", fresh, bad_reply=(200, changed))
+            invoke("enroll", fresh, bad_reply=(204, None))
+            # A historical read must remain exact even after PQ enrollment.
+            upgraded = dict(historical["identity"], pq_key_id=pin)
+            invoke("status", historical, bad_reply=(200, upgraded))
+            invoke("status", fresh, bad_reply=(200, unpinned))
+            for field, value in (
+                ("node_id", identity["node_id"] + 1),
+                ("store_id", identity["store_id"] + 1),
+                ("root_incarnation", fresh["replaces_root"]),
+                (
+                    "metadata_incarnation",
+                    f"{int(identity['metadata_incarnation'], 16) ^ 1:032x}",
+                ),
+                ("public_key", historical["identity"]["public_key"]),
+            ):
+                assert value != identity[field]
+                invoke("status", fresh, bad_reply=(200, {**identity, field: value}))
+            invoke("status", fresh)
         finally:
             server.shutdown()
             worker.join(timeout=5)
-    assert calls == [
-        ("/db/v1/store-roots/enrollment-status", historical["identity"]),
-        ("/db/v1/store-roots/enroll", fresh),
-    ]
