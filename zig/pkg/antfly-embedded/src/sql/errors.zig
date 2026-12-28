@@ -118,7 +118,16 @@ pub fn isRowEvaluationError(err: anyerror) bool {
 /// Errors whose identity already means "the outcome is unknown".
 pub fn isUnknownOutcome(err: anyerror) bool {
     return switch (err) {
-        error.SqlTransactionOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.OutcomeUnknown, error.WriteOutcomeUnknown, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown, error.RaftBatchWriteOutcomeUnknown => true,
+        error.SqlTransactionOutcomeUnknown,
+        error.SqlMutationOutcomeUnknown,
+        error.SessionWriteOutcomeUnknown,
+        error.MetadataMutationOutcomeUnknown,
+        error.OutcomeUnknown,
+        error.WriteOutcomeUnknown,
+        error.CommitDecisionUnknown,
+        error.DurabilityOutcomeUnknown,
+        error.RaftBatchWriteOutcomeUnknown,
+        => true,
         else => false,
     };
 }
@@ -181,6 +190,10 @@ pub fn catalogReadError(err: anyerror) anyerror {
 }
 
 pub fn describe(err: anyerror) Diagnostic {
+    // The session save, connection bind and transaction completion can also
+    // lose their replies after admission. Preserve that evidence even when a
+    // caller reaches the SQL boundary without commandAdmissionError.
+    if (isUnknownOutcome(err)) return .{ .code = "40003", .message = "The mutation outcome is unknown; it may already have committed.", .hint = "Do not replay the statement. Use its transaction receipt to reconcile the outcome.", .retryable = false };
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {
             var seen: std.atomic.Value(bool) = .init(false);
@@ -563,7 +576,6 @@ pub fn describe(err: anyerror) Diagnostic {
         error.StorageOwnerAdmissionPending, error.SqlStatementReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.TopologyChanged, error.DocIdentityNamespaceMismatch, error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout, error.EnrichmentRetryInProgress, error.CypherSnapshotNotReady, error.CypherSnapshotRequired, error.PrivacyPending, error.PrivacyStale, error.PrivacyPublicationPending, error.PrivacyInspectionFailed, error.EnrichmentSourceChanged, error.ArtifactPublicationPending, error.ArtifactCatalogDrift, error.IndexRebuilding, error.CatalogRoutingUnavailable => .{ .code = "53300", .message = "A consistent SQL statement read is temporarily unavailable.", .hint = "Retry the complete statement after a bounded delay.", .retryable = true },
         error.RestoreValidationPending => .{ .code = "53300", .message = "The source owner is not ready to admit a schema rewrite.", .hint = "No rewrite job was admitted; wait for the table owner to become ready before retrying the DDL.", .retryable = true },
         error.HAReadOnlyStandby, error.HAPromotedStandbyRequiresPrimaryOpen, error.HAFencedPrimary => .{ .code = "25006", .message = "This server is not accepting writes in its current standby or fencing state.", .hint = "Send the mutation to an active writable primary.", .retryable = false },
-        error.SqlTransactionOutcomeUnknown, error.SqlMutationOutcomeUnknown, error.OutcomeUnknown, error.WriteOutcomeUnknown, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown, error.RaftBatchWriteOutcomeUnknown => .{ .code = "40003", .message = "The mutation outcome is unknown; it may already have committed.", .hint = "Do not replay the statement. Use its transaction receipt to reconcile the outcome.", .retryable = false },
         error.OutOfMemory => .{ .code = "53200", .message = "The server could not reserve enough memory for this SQL operation.", .hint = "Reduce result size or concurrent load." },
         else => .{ .code = "XX000", .message = "The SQL operation could not be completed because of an internal error.", .hint = "Contact the operator with the request or transaction receipt; do not assume a failed mutation was rolled back." },
     };
@@ -684,6 +696,8 @@ test "SQL command admission preserves the session publication boundary" {
     }
     for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown }) |failure| {
         const uncertain = describe(commandAdmissionError(failure));
+        try std.testing.expectEqualDeep(uncertain, describe(failure));
+        try std.testing.expectEqual(error.SqlReconciliationRequired, notApplied(failure));
         try std.testing.expectEqualStrings("40003", uncertain.code);
         try std.testing.expectEqual(@as(?bool, false), uncertain.retryable);
     }
