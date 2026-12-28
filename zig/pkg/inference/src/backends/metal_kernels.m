@@ -2144,6 +2144,12 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t paged_gqa_register_stage_calls;
     uint32_t grouped_kv_append_traced_rows;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_reduce_pipeline;
+    // One sequence's one-query rows in one dispatch per stage (a speculative
+    // verify): the row form of each split stage, then of the reduce
+    // (`antfly_metal_split_rows_pipeline`). Made on first use.
+    id<MTLComputePipelineState> split_rows_pipelines[9];
+    bool split_rows_pipelines_tried[9];
+    uint64_t split_rows_batch_calls, split_rows_batch_rows;
     id<MTLComputePipelineState> lightonocr3_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_reduce_pipeline;
     id<MTLBuffer> attention_decode_gqa_split_scratch_buffer;
@@ -27320,6 +27326,107 @@ static NSString *antfly_metal_shader_source(void) {
            "        output[h * p.head_dim + d] *= inv_sum;\n"
            "    }\n"
            "}\n"
+           "kernel void antfly_paged_gqa_rows_pair_hd256_sg2(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_pair_hd256_stage(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_head_split_hd256_sg1(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_head_split_stage<256u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_head_split_hd512_sg1(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_head_split_wide_hd512_sg4(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_head_split_wide_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_shared_rows_wide_hd512_r4_sg4(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    paged_gqa_f16_shared_rows_wide_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_hd512_split32(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;\n"
+           "    antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z, 512u, 32u);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_split_stage(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;\n"
+           "    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;\n"
+           "    if (tg.z >= schedule.split_count) return;    const uint qi = 0u; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;\n"
+           "    const bool legacy_geometry = p.num_heads == 8u && (p.num_kv_heads == 1u || p.num_kv_heads == 2u) && ((hd == 256u && p.sliding_window == 512u) || (hd == 512u && p.sliding_window == 0u)); const bool a4b_geometry = p.num_heads == 16u && ((p.num_kv_heads == 8u && hd == 256u && p.sliding_window == 1024u) || (p.num_kv_heads == 2u && hd == 512u && p.sliding_window == 0u));\n"
+           "    if (p.kv_tokens == 0u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len > 2u || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || (!legacy_geometry && !a4b_geometry) || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
+           "    if (legacy_geometry && p.q_len == 1u) {\n"
+           "        if (p.num_kv_heads == 1u && hd == 256u) {\n"
+           "            antfly_paged_gqa_split_stage_body<false, 1u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 256u, split_count);\n"
+           "            return;\n"
+           "        }\n"
+           "        if (p.num_kv_heads == 1u && hd == 512u) {\n"
+           "            antfly_paged_gqa_split_stage_body<false, 1u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 512u, split_count);\n"
+           "            return;\n"
+           "        }\n"
+           "        if (p.num_kv_heads == 2u && hd == 256u) {\n"
+           "            antfly_paged_gqa_split_stage_body<true, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 256u, split_count);\n"
+           "            return;\n"
+           "        }\n"
+           "        if (p.num_kv_heads == 2u && hd == 512u) {\n"
+           "            antfly_paged_gqa_split_stage_body<true, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 512u, split_count);\n"
+           "            return;\n"
+           "        }\n"
+           "    }\n"
+           "    antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_rows_split_reduce(constant antfly_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant antfly_lighton_batch_row &row = rows[tg.x];\n"
+           "    constant antfly_metal_paged_attention_params &p = row.params;\n"
+           "    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;\n"
+           "    device const float4 *partial_o = row.partial_o; device float4 *output = row.output;\n"
+           "\n"
+           "    const uint qi = 0u; const uint h = tg.y; const uint hd = p.head_dim; const uint split_count = schedule.split_count; const bool legacy_geometry = p.num_heads == 8u && (p.num_kv_heads == 1u || p.num_kv_heads == 2u) && ((hd == 256u && p.sliding_window == 512u) || (hd == 512u && p.sliding_window == 0u)); const bool a4b_geometry = p.num_heads == 16u && ((p.num_kv_heads == 8u && hd == 256u && p.sliding_window == 1024u) || (p.num_kv_heads == 2u && hd == 512u && p.sliding_window == 0u)); if (p.kv_tokens == 0u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || h >= p.num_heads || p.q_len == 0u || p.q_len > 2u || (!legacy_geometry && !a4b_geometry)) return;\n"
+           "    antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);\n"
+           "}\n"
            // tile-codegen:end attention.gqa_split family
            // tile-codegen:begin attention.direct.abi.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_COMPRESSED_ATTENTION_SPAN(antfly_polar4_attention_span) "\n"
@@ -39128,6 +39235,9 @@ typedef struct antfly_metal_lighton_attention_record {
 } antfly_metal_lighton_attention_record;
 typedef struct antfly_metal_lighton_attention_batch {
   size_t count, scratch_bytes, block_count;
+  // Collect every one-query split row, not only LightOnOCR-3's
+  // (`split_rows_batch_begin`).
+  bool split_rows;
   // Keep the original packet's total inline-page budget. Long rows can use
   // space that a short or contiguous peer does not need.
   uint32_t blocks[ANTFLY_METAL_LIGHTON_BATCH_ROWS * 256u];
@@ -39183,6 +39293,16 @@ void antfly_metal_decode_runtime_lighton_attention_batch_abort(
   antfly_metal_lighton_attention_batch_abort(runtime);
 }
 
+// `lighton_attention_batch_begin` for any one-query split row: the rows of
+// one speculative verify layer, ended with `lighton_attention_batch_end`.
+int antfly_metal_decode_runtime_split_rows_batch_begin(
+    antfly_metal_decode_runtime *runtime) {
+  const int rc = antfly_metal_decode_runtime_lighton_attention_batch_begin(runtime);
+  if (rc != 0) return rc;
+  runtime->lighton_attention_batch->split_rows = true;
+  return 0;
+}
+
 typedef struct antfly_metal_lighton_batch_row {
   uint64_t q, k, v, blocks, partial_o, output;
   antfly_metal_paged_attention_params params;
@@ -39213,11 +39333,151 @@ static id<MTLBuffer> antfly_metal_frame_page_table(
   return table;
 }
 
+// The row form of the stage `antfly_metal_split_stage_pipeline` selects for
+// `launch`, or of the reduce (`reduce`). Nil where the row form is not built.
+static id<MTLComputePipelineState> antfly_metal_split_rows_pipeline(
+    antfly_metal_decode_runtime *runtime, const antfly_metal_decode_gqa_split_launch *launch, bool reduce) {
+  static NSString *const names[9] = {
+      @"antfly_paged_gqa_rows_pair_hd256_sg2",
+      @"antfly_paged_gqa_rows_head_split_hd256_sg1",
+      @"antfly_paged_gqa_rows_head_split_hd512_sg1",
+      @"antfly_paged_gqa_rows_head_split_wide_hd512_sg4",
+      @"antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4",
+      @"antfly_paged_gqa_rows_shared_rows_wide_hd512_r4_sg4",
+      @"antfly_paged_gqa_rows_hd512_split32",
+      @"antfly_paged_gqa_rows_split_stage",
+      @"antfly_paged_gqa_rows_split_reduce",
+  };
+  if (launch->lightonocr3) return nil;
+  size_t index;
+  if (reduce) index = 8;
+  else if (launch->fixed_global) index = 6;
+  else if (launch->paired_local) index = 0;
+  else if (launch->head_split_wide && launch->shared_heads != 0u) index = launch->shared_heads == 4u ? 5 : 4;
+  else if (launch->head_split_wide) index = 3;
+  else if (launch->head_split) index = launch->shape == ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_GLOBAL_HD512 ? 2 : 1;
+  else index = 7;
+  if (!runtime->split_rows_pipelines_tried[index]) {
+    runtime->split_rows_pipelines_tried[index] = true;
+    if (runtime->precise_library != nil) {
+      id<MTLComputePipelineState> pipeline = antfly_metal_make_pipeline(runtime->device, runtime->precise_library, names[index]);
+      if (pipeline != nil && pipeline.threadExecutionWidth == 32u) runtime->split_rows_pipelines[index] = pipeline;
+    }
+  }
+  return runtime->split_rows_pipelines[index];
+}
+
+// Every row of `batch` through its stage's row form and the row reduce: one
+// dispatch per stage. Each row keeps its own parameters, page map and split
+// schedule, so its sums are its one-row dispatch's. Zero (nothing encoded)
+// when the rows do not share one stage and geometry.
+static int antfly_metal_split_rows_encode_batch_kernel(
+    antfly_metal_decode_runtime *runtime,
+    antfly_metal_lighton_attention_batch *batch) {
+  if (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SPLIT_ROWS_KERNEL"))) return 0;
+  const antfly_metal_lighton_attention_record *first = &batch->rows[0];
+  id<MTLComputePipelineState> stage = antfly_metal_split_rows_pipeline(first->owner, &first->launch, false);
+  id<MTLComputePipelineState> reduce = antfly_metal_split_rows_pipeline(first->owner, &first->launch, true);
+  if (stage == nil || reduce == nil) return 0;
+  const antfly_metal_decode_gqa_split_launch *launch = &first->launch;
+  if (stage.maxTotalThreadsPerThreadgroup < launch->schedule.stage_threads ||
+      reduce.maxTotalThreadsPerThreadgroup < launch->schedule.reduce_threads) return 0;
+  uint32_t max_splits = 0;
+  for (size_t i = 0; i < batch->count; i++) {
+    const antfly_metal_lighton_attention_record *r = &batch->rows[i];
+    if (r->owner != first->owner || r->launch.lightonocr3 ||
+        antfly_metal_split_stage_pipeline(r->owner, &r->launch) != antfly_metal_split_stage_pipeline(first->owner, launch) ||
+        r->launch.shared_heads != launch->shared_heads || r->launch.head_split != launch->head_split ||
+        r->launch.head_split_wide != launch->head_split_wide || r->launch.paired_local != launch->paired_local ||
+        r->launch.schedule.stage_threads != launch->schedule.stage_threads ||
+        r->launch.schedule.reduce_threads != launch->schedule.reduce_threads ||
+        r->params.num_heads != first->params.num_heads || r->params.num_kv_heads != first->params.num_kv_heads ||
+        r->params.head_dim != first->params.head_dim || r->params.q_len != 1u ||
+        r->q.gpuAddress == 0 || r->k.gpuAddress == 0 || r->v.gpuAddress == 0 ||
+        r->output.gpuAddress == 0 || (r->separate_table && !r->separate_table.gpuAddress))
+      return 0;
+    if (r->launch.params.split_count > max_splits) max_splits = r->launch.params.split_count;
+  }
+  const size_t table_bytes = batch->block_count * sizeof(batch->blocks[0]);
+  id<MTLBuffer> table = table_bytes ? antfly_metal_frame_page_table(runtime, batch->blocks, table_bytes) : nil;
+  if (table_bytes && !table) return 0;
+  if (!batch->scratch.gpuAddress) return 0;
+  antfly_metal_lighton_batch_row rows[ANTFLY_METAL_LIGHTON_BATCH_ROWS];
+  id<MTLResource> resources[ANTFLY_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
+  size_t resource_count = 0;
+  if (table) resources[resource_count++] = table;
+  resources[resource_count++] = batch->scratch;
+  for (size_t i = 0; i < batch->count; i++) {
+    antfly_metal_lighton_attention_record *r = &batch->rows[i];
+    rows[i] = (antfly_metal_lighton_batch_row){
+        .q = r->q.gpuAddress + r->q_offset,
+        .k = r->k.gpuAddress,
+        .v = r->v.gpuAddress,
+        .blocks = r->params.contiguous_blocks ? r->k.gpuAddress : r->separate_table ?
+            r->separate_table.gpuAddress : table.gpuAddress + r->block_offset * sizeof(uint32_t),
+        .partial_o = batch->scratch.gpuAddress + r->scratch_offset,
+        .output = r->output.gpuAddress + r->output_offset,
+        .params = r->params,
+        .schedule = r->launch.params};
+    resources[resource_count++] = r->q;
+    resources[resource_count++] = r->k;
+    resources[resource_count++] = r->v;
+    resources[resource_count++] = r->output;
+    if (r->separate_table) resources[resource_count++] = r->separate_table;
+  }
+  id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+  const bool borrowed = runtime->active_frame_cb.retainedReferences && encoder && encoder.dispatchType == MTLDispatchTypeSerial &&
+      !antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE);
+  if (borrowed) {
+    antfly_metal_planned_encoder_range accesses[ANTFLY_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
+    size_t n = 0;
+    if (antfly_metal_planned_range_make(batch->scratch, 0, batch->scratch_bytes,
+        ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1)) return -1;
+    if (table && antfly_metal_planned_range_make(table, 0, table_bytes,
+        ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[n++], -1)) return -1;
+    for (size_t i = 0; i < batch->count; ++i) {
+      const antfly_metal_lighton_attention_record *r = &batch->rows[i];
+      const size_t row_bytes = (size_t)r->params.num_heads * r->params.head_dim * sizeof(float);
+      if (antfly_metal_planned_range_make(r->q, r->q_offset, row_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          antfly_metal_planned_range_make(r->k, 0, r->k.length, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          antfly_metal_planned_range_make(r->v, 0, r->v.length, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          antfly_metal_planned_range_make(r->output, r->output_offset, row_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1) ||
+          (r->separate_table && antfly_metal_planned_range_make(r->separate_table, 0, r->separate_table.length,
+              ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[n++], -1))) return -1;
+    }
+    if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, n, -1)) return -1;
+  } else {
+    antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+    encoder = [runtime->active_frame_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!encoder) return -1;
+  }
+  [encoder useResources:resources count:resource_count usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+  [encoder setBytes:rows length:batch->count * sizeof(rows[0]) atIndex:0];
+  antfly_metal_set_compute_pipeline(encoder, stage);
+  [encoder setThreadgroupMemoryLength:(launch->shared_heads != 0u ? ANTFLY_METAL_GQA_SHARED_ROWS_WIDE_STAGE_BYTES(launch->shared_heads) : launch->head_split_wide ? ANTFLY_METAL_GQA_HEAD_SPLIT_WIDE_STAGE_BYTES : launch->head_split ? 16u : launch->paired_local ? ANTFLY_METAL_GQA_PAIR_STAGE_BYTES : ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(first->params.head_dim)) atIndex:0];
+  const uint32_t stage_y = launch->shared_heads != 0u ? first->params.num_heads / launch->shared_heads : launch->head_split ? first->params.num_heads : first->params.num_kv_heads;
+  antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, stage_y, max_splits), MTLSizeMake(launch->schedule.stage_threads, 1, 1));
+  [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+  antfly_metal_set_compute_pipeline(encoder, reduce);
+  antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, first->params.num_heads, 1), MTLSizeMake(launch->schedule.reduce_threads, 1, 1));
+  if (borrowed) runtime->batched_paged_attention_serial_encoder_calls += 1;
+  else [encoder endEncoding];
+  for (size_t i = 0; i < batch->count; i++) {
+    antfly_metal_decode_runtime *owner = batch->rows[i].owner;
+    owner->decode_gqa_split_calls += 1;
+  }
+  runtime->split_rows_batch_calls += 1;
+  runtime->split_rows_batch_rows += batch->count;
+  return 1;
+}
+
 // Return zero only before any GPU command is encoded. Fallback never replays
 // a stage, reduction, KV seed, or recurrent state update.
 static int antfly_metal_lighton_attention_encode_batch_kernel(
     antfly_metal_decode_runtime *runtime,
     antfly_metal_lighton_attention_batch *batch) {
+  if (batch->count != 0 && !batch->rows[0].launch.lightonocr3)
+    return antfly_metal_split_rows_encode_batch_kernel(runtime, batch);
   if (runtime->lightonocr3_gqa_batch_stage_pipeline == nil ||
       runtime->lightonocr3_gqa_batch_reduce_pipeline == nil ||
       antfly_metal_env_flag_enabled(
@@ -39371,7 +39631,7 @@ int antfly_metal_decode_runtime_lighton_attention_batch_end(
   const float zero_sink = 0.0f;
   for (size_t i = 0; i < batch->count; ++i) {
     antfly_metal_lighton_attention_record *r = &batch->rows[i];
-    antfly_metal_set_compute_pipeline(encoder, (r->owner->lightonocr3_gqa_split_stage_pipeline));
+    antfly_metal_set_compute_pipeline(encoder, antfly_metal_split_stage_pipeline(r->owner, &r->launch));
     [encoder setBuffer:r->q offset:r->q_offset atIndex:0];
     [encoder setBuffer:r->k offset:0 atIndex:1];
     [encoder setBuffer:r->v offset:0 atIndex:2];
@@ -39389,19 +39649,17 @@ int antfly_metal_decode_runtime_lighton_attention_batch_end(
     [encoder setBytes:&r->launch.params
                length:sizeof(r->launch.params)
               atIndex:7];
-    [encoder setThreadgroupMemoryLength:
-                 ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(
-                     r->params.head_dim)
+    const antfly_metal_decode_gqa_split_launch *l = &r->launch;
+    [encoder setThreadgroupMemoryLength:(l->shared_heads != 0u ? ANTFLY_METAL_GQA_SHARED_ROWS_WIDE_STAGE_BYTES(l->shared_heads) : l->head_split_wide ? ANTFLY_METAL_GQA_HEAD_SPLIT_WIDE_STAGE_BYTES : l->head_split ? 16u : l->paired_local ? ANTFLY_METAL_GQA_PAIR_STAGE_BYTES : ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(r->params.head_dim))
                                 atIndex:0];
-    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, r->params.num_kv_heads,
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, l->shared_heads != 0u ? r->params.num_heads / l->shared_heads : l->head_split ? r->params.num_heads : r->params.num_kv_heads,
                                               r->launch.params.split_count), MTLSizeMake(r->launch.schedule.stage_threads,
                                               1, 1));
   }
   [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   for (size_t i = 0; i < batch->count; ++i) {
     antfly_metal_lighton_attention_record *r = &batch->rows[i];
-    antfly_metal_set_compute_pipeline(encoder, (r->owner->
-                                     lightonocr3_gqa_split_reduce_pipeline));
+    antfly_metal_set_compute_pipeline(encoder, (r->launch.lightonocr3 ? r->owner->lightonocr3_gqa_split_reduce_pipeline : r->owner->attention_decode_gqa_split_reduce_pipeline));
     [encoder setBuffer:batch->scratch offset:r->scratch_offset atIndex:0];
     [encoder setBuffer:r->output offset:r->output_offset atIndex:1];
     [encoder setBytes:&r->params length:sizeof(r->params) atIndex:2];
@@ -39410,7 +39668,8 @@ int antfly_metal_decode_runtime_lighton_attention_batch_end(
               atIndex:3];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, r->params.num_heads, 1), MTLSizeMake(r->launch.schedule.reduce_threads,
                                               1, 1));
-    r->owner->lightonocr3_gqa_split_calls += 1;
+    if (r->launch.lightonocr3) r->owner->lightonocr3_gqa_split_calls += 1;
+    else r->owner->decode_gqa_split_calls += 1;
   }
   [encoder endEncoding];
   runtime->lighton_attention_batch_calls += 1;
@@ -39431,6 +39690,14 @@ int antfly_metal_decode_runtime_lighton_attention_batch_release(
   runtime->lighton_attention_batch_scratch[0] = nil;
   runtime->lighton_attention_batch_scratch[1] = nil;
   return 0;
+}
+
+void antfly_metal_decode_runtime_split_rows_batch_stats(
+    antfly_metal_decode_runtime *runtime, uint64_t *out) {
+  if (out == NULL)
+    return;
+  out[0] = runtime != NULL ? runtime->split_rows_batch_calls : 0;
+  out[1] = runtime != NULL ? runtime->split_rows_batch_rows : 0;
 }
 
 void antfly_metal_decode_runtime_lighton_attention_batch_stats(
@@ -81510,8 +81777,8 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
         &decode_gqa_split_strict_failure);
     if (decode_gqa_split_strict_failure) return -15;
     antfly_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
-    const bool collect = batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 && q_len == 1u;
-    if (collect && extent.contiguous) {
+    const bool collect = batch != NULL && use_decode_gqa_split && (split_launch.lightonocr3 || batch->split_rows) && q_len == 1u;
+    if (collect && extent.contiguous && split_launch.lightonocr3) {
         params.contiguous_blocks = 1u;
         params.contiguous_base_token = block_table[0];
     }
@@ -81529,8 +81796,19 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
             // As with the sixteen-row packet boundary, the new encoder reuses
             // split scratch only after the previous reduction finishes. The
             // submitted page table is immutable and retained by the frame.
+            const bool split_rows = batch->split_rows;
             if (antfly_metal_decode_runtime_lighton_attention_batch_end(frame_runtime) != 0 ||
-                antfly_metal_decode_runtime_lighton_attention_batch_begin(frame_runtime) != 0) return -15;
+                (split_rows ? antfly_metal_decode_runtime_split_rows_batch_begin(frame_runtime)
+                            : antfly_metal_decode_runtime_lighton_attention_batch_begin(frame_runtime)) != 0) return -15;
+            batch = frame_runtime->lighton_attention_batch;
+        }
+        if (batch->split_rows &&
+            (batch->count >= ANTFLY_METAL_LIGHTON_BATCH_ROWS ||
+             ((batch->scratch_bytes + 255u) & ~(size_t)255u) + split_launch.scratch_bytes > batch->scratch.length)) {
+            // A verify wider than one packet continues in the next; its rows
+            // read only their own split scratch.
+            if (antfly_metal_decode_runtime_lighton_attention_batch_end(frame_runtime) != 0 ||
+                antfly_metal_decode_runtime_split_rows_batch_begin(frame_runtime) != 0) return -15;
             batch = frame_runtime->lighton_attention_batch;
         }
         const size_t scratch_offset = (batch->scratch_bytes + 255u) & ~(size_t)255u;

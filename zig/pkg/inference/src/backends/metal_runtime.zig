@@ -52205,6 +52205,86 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     try std.testing.expectApproxEqAbs(@as(f32, 7.0), actual[0], 1e-6);
 }
 
+/// One sequence's one-query decode rows `1..rows` through the split
+/// attention: each alone, then all in one `split_rows` batch. Every row of
+/// the batch must equal its one-row dispatch bit for bit.
+fn checkSplitRowsMatchSingleRows(heads: usize, kv_heads: usize, dim: usize, window: usize) !void {
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    const page = 16;
+    const pages = 160;
+    const tokens = pages * page;
+    const max_rows = 8;
+    const kv_width = kv_heads * dim;
+    const width = heads * dim;
+    const key_bytes = kv_width * @sizeOf(f16);
+    var table: [pages]u32 = undefined;
+    for (0..pages) |i| table[i] = @intCast(((i * 37) % pages) * page);
+    const values = try std.testing.allocator.alloc(f32, tokens * kv_width);
+    defer std.testing.allocator.free(values);
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    for (values) |*value| value.* = prng.random().floatNorm(f32) * 0.5;
+    var source = try testDeviceTensorFromSlice(runtime, values, &.{ tokens, kv_width });
+    defer source.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(runtime, 0, 3, source.deviceHandle(), source.deviceByteOffset(), source.deviceHandle(), source.deviceByteOffset(), tokens, tokens, kv_heads, dim, key_bytes, key_bytes, kv_width, 0, &table, pages, page));
+    const query_values = try std.testing.allocator.alloc(f32, max_rows * width);
+    defer std.testing.allocator.free(query_values);
+    for (query_values) |*value| value.* = prng.random().floatNorm(f32);
+    var query = try testDeviceTensorFromSlice(runtime, query_values, &.{ max_rows, width });
+    defer query.deinit();
+    var single = try MetalTensor.deviceAllocate(runtime, max_rows * width * @sizeOf(f32), .private, &.{ max_rows, width });
+    defer single.deinit();
+    var batched = try MetalTensor.deviceAllocate(runtime, max_rows * width * @sizeOf(f32), .private, &.{ max_rows, width });
+    defer batched.deinit();
+    const Dispatch = struct {
+        fn row(rt: *RawMetalDecodeRuntime, q: *const MetalTensor, out: *const MetalTensor, tbl: *const [pages]u32, r: usize, rows_total: usize, h: usize, kvh: usize, d: usize, kb: usize, w: usize, win: usize) !void {
+            const visible = tokens - rows_total + r + 1;
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(rt, 0, 3, q.deviceHandle(), q.deviceByteOffset() + r * w * @sizeOf(f32), tbl, pages, page, 1, visible, h, kvh, d, kb, kb, visible - 1, 0, win, 0.0, null, 0, out.deviceHandle(), out.deviceByteOffset() + r * w * @sizeOf(f32)));
+        }
+    };
+    for (1..max_rows + 1) |rows| {
+        for (0..rows) |r| {
+            try beginFrame(runtime);
+            errdefer cancelFrame(runtime) catch {};
+            try Dispatch.row(runtime, &query, &single, &table, r, rows, heads, kv_heads, dim, key_bytes, width, window);
+            try submitFrame(runtime);
+            try waitFrame(runtime);
+        }
+        var before: [2]u64 = undefined;
+        antfly_metal_decode_runtime_split_rows_batch_stats(runtime, &before);
+        try beginFrame(runtime);
+        errdefer cancelFrame(runtime) catch {};
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_split_rows_batch_begin(runtime));
+        for (0..rows) |r| try Dispatch.row(runtime, &query, &batched, &table, r, rows, heads, kv_heads, dim, key_bytes, width, window);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_lighton_attention_batch_end(runtime));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+        var after: [2]u64 = undefined;
+        antfly_metal_decode_runtime_split_rows_batch_stats(runtime, &after);
+        // The rows took the row kernels, not one dispatch each.
+        try std.testing.expectEqual(before[0] + 1, after[0]);
+        try std.testing.expectEqual(before[1] + rows, after[1]);
+        const expected = try tensorHostSlice(&single);
+        const actual = try tensorHostSlice(&batched);
+        for (0..rows * width) |i| {
+            if (@as(u32, @bitCast(expected[i])) != @as(u32, @bitCast(actual[i]))) {
+                std.debug.print("split rows heads={d} kv_heads={d} dim={d} window={d}: rows={d} row {d} value {d}: one-row {d} batched {d}\n", .{ heads, kv_heads, dim, window, rows, i / width, i % width, expected[i], actual[i] });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "Metal split attention rows 1 to 8 in one batch equal one-row dispatches bit for bit" {
+    if (!build_options.enable_metal or !metalDeviceAvailable() or !appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    // Gemma 4 E2B's local and global layers (8 query heads, 1 KV head).
+    try checkSplitRowsMatchSingleRows(8, 1, 256, 512);
+    try checkSplitRowsMatchSingleRows(8, 1, 512, 0);
+    // E4B's (8 query heads, 2 KV heads).
+    try checkSplitRowsMatchSingleRows(8, 2, 256, 512);
+    try checkSplitRowsMatchSingleRows(8, 2, 512, 0);
+}
+
 test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 tokens" {
     if (!build_options.enable_metal or !metalDeviceAvailable() or !appleSimdgroupDeviceDefault()) return error.SkipZigTest;
     const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
@@ -55068,6 +55148,8 @@ pub extern fn antfly_metal_decode_runtime_stream_frames_available(runtime: ?*Raw
 pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_begin(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_end(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_abort(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_split_rows_batch_begin(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_split_rows_batch_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
 pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
 
 pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_release(runtime: ?*RawMetalDecodeRuntime) c_int;

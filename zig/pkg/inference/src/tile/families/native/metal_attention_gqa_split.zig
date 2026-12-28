@@ -242,7 +242,57 @@ pub const source_0 =
             \\}
             \\
         , .{ .batch_stage = batchStage("antfly_lightonocr3_gqa_batch_stage", false), .register_stage = batchStage("antfly_paged_gqa_f16_hd256_register_partials", true), .global_reduce = splitBody(split_reduce, "tg.x", split_policy.global_f16_h256, false), .batch_reduce = splitBody(split_reduce, "0u", split_policy.global_f16_h256, false) })),
+        program.metal(program.render(split_rows_kernels, .{
+            .windowed_stage = splitBody(split_stage, "0u", split_policy.windowed, false),
+            .windowed_reduce = splitBody(split_reduce, "0u", split_policy.windowed, false),
+        })),
     });
+
+// One sequence's several one-query decode rows (a speculative verify) in one
+// dispatch per stage: threadgroup x is the row, and each row runs the same
+// stage and reduce bodies, with its own parameters, page map and split
+// schedule, that its one-row dispatch runs, so each row's sums are that
+// dispatch's.
+const split_rows_row =
+    \\    constant antfly_lighton_batch_row &row = rows[tg.x];
+    \\    constant antfly_metal_paged_attention_params &p = row.params;
+    \\    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;
+    \\    device const float *q = row.q; device const uchar *encoded_key = row.k; device const uchar *v_bytes = row.v;
+    \\    device const uint *block_table = row.blocks; device float4 *partial_o = row.partial_o;
+    \\    if (tg.z >= schedule.split_count) return;
+;
+
+fn splitRowsStage(comptime name: []const u8, comptime call: []const u8) []const u8 {
+    return program.render(
+        \\kernel void {{name}}(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+        \\{{row}}
+        \\    {{call}}
+        \\}
+        \\
+    , .{ .name = name, .row = split_rows_row, .call = call });
+}
+
+const split_rows_kernels =
+    splitRowsStage("antfly_paged_gqa_rows_pair_hd256_sg2", "paged_gqa_f16_pair_hd256_stage(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_head_split_hd256_sg1", "paged_gqa_f16_head_split_stage<256u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_head_split_hd512_sg1", "paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_head_split_wide_hd512_sg4", "paged_gqa_f16_head_split_wide_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_shared_rows_wide_hd512_r2_sg4", "paged_gqa_f16_shared_rows_wide_stage<512u, 2u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_shared_rows_wide_hd512_r4_sg4", "paged_gqa_f16_shared_rows_wide_stage<512u, 4u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, lane, sgitg, 0u, tg.y, tg.z);") ++
+    splitRowsStage("antfly_paged_gqa_rows_hd512_split32", "antfly_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, tg.z, 512u, 32u);") ++
+    \\kernel void antfly_paged_gqa_rows_split_stage(constant antfly_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+    \\
+    ++ split_rows_row ++
+    \\{{windowed_stage}}
+    \\kernel void antfly_paged_gqa_rows_split_reduce(constant antfly_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    \\    constant antfly_lighton_batch_row &row = rows[tg.x];
+    \\    constant antfly_metal_paged_attention_params &p = row.params;
+    \\    constant antfly_metal_decode_gqa_split_params &schedule = row.schedule;
+    \\    device const float4 *partial_o = row.partial_o; device float4 *output = row.output;
+    \\
+    \\{{windowed_reduce}}
+    \\
+    ;
 
 // Static admission policies preserve historical shader symbols and local names.
 const split_policy = .{

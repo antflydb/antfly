@@ -29838,7 +29838,57 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn cacheAppendAttentionRowsOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const cb = self.computeBackend();
+        if (try self.splitRowsAppendAttention(q, k, v, k_caches, v_caches, rows, heads, kv_heads, head_dim, window)) |out| return out;
         return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
+    }
+
+    /// The rows of `cacheAppendAttentionRowsOp` with their split attention
+    /// collected and dispatched once per stage (the row form of each split
+    /// stage and reduce, `antfly_paged_gqa_rows_*`): each row writes its key
+    /// and value row and attends as its one-row step does, so its sums are
+    /// that step's. Null where the frame cannot collect (the caller runs the
+    /// rows one by one). `ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH=1` declines.
+    fn splitRowsAppendAttention(self: *MetalCompute, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !?CT {
+        const max_rows = 32;
+        if (rows.len < 2 or rows.len > max_rows or k_caches.len != rows.len or v_caches.len != rows.len) return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH")) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (!metal_runtime.hasActiveFrame(runtime)) return null;
+        for (k_caches) |cache| if (toBuf(cache).paged_kv == null) return null;
+        if (metal_runtime.antfly_metal_decode_runtime_split_rows_batch_begin(runtime) != 0) return null;
+        var open = true;
+        defer if (open) metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_abort(runtime);
+        const cb = self.computeBackend();
+        const allocator = self.allocator;
+        const q_width = heads * head_dim;
+        const kv_width = kv_heads * head_dim;
+        // The queries and outputs stay alive until the batch is dispatched:
+        // the collected rows read and write them then.
+        var queries: [max_rows]?CT = @splat(null);
+        var outputs: [max_rows]?CT = @splat(null);
+        defer for (queries, outputs) |query, output| {
+            if (query) |t| cb.free(t);
+            if (output) |t| cb.free(t);
+        };
+        for (rows, 0..) |row, item| {
+            queries[item] = try cb.sliceRows2D(allocator, q, item, 1, q_width);
+            const k_row = try cb.sliceRows2D(allocator, k, item, 1, kv_width);
+            defer cb.free(k_row);
+            const v_row = try cb.sliceRows2D(allocator, v, item, 1, kv_width);
+            defer cb.free(v_row);
+            outputs[item] = try cb.cacheAppendAttention(allocator, queries[item].?, k_row, v_row, k_caches[item], v_caches[item], row, 1, heads, kv_heads, head_dim, window);
+        }
+        open = false;
+        if (metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_end(runtime) != 0) return error.MetalAttentionBatchFailed;
+        var joined = outputs[0].?;
+        outputs[0] = null;
+        errdefer cb.free(joined);
+        for (1..rows.len) |item| {
+            const both = try cb.concatRows2D(allocator, joined, outputs[item].?, item, 1, q_width);
+            cb.free(joined);
+            joined = both;
+        }
+        return joined;
     }
 
     fn cacheAttentionRowsOp(ctx: *anyopaque, q: CT, k_caches: []const CT, v_caches: []const CT, lengths: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
