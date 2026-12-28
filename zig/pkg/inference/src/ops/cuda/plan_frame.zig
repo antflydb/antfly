@@ -264,6 +264,23 @@ fn noteInstantiated(slots: []const Cached, nodes: usize) void {
     std.log.info("cuda plan frames: instantiated {d} nodes; {d} executables cached, {d} nodes", .{ nodes, held, held_nodes });
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first relaunchable frames
+/// that gained their own executable: its node count and how many
+/// relaunchable frames hold one.
+var verified_logged: u8 = 0;
+fn noteVerified(self: *CudaCompute, nodes: usize) void {
+    if (verified_logged >= 48) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    verified_logged += 1;
+    var held: usize = 0;
+    var it = self.plan_frame.relaunchable.valueIterator();
+    while (it.next()) |entry| if (entry.exec != null) {
+        held += 1;
+    };
+    std.log.info("cuda plan frames: relaunchable executable of {d} nodes; {d} of {d} relaunchable frames hold one", .{ nodes, held, self.plan_frame.relaunchable.count() });
+}
+
 fn compute(ctx: *anyopaque) *CudaCompute {
     return @ptrCast(@alignCast(ctx));
 }
@@ -537,6 +554,7 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
             entry.used = state.clock;
             owned.deinit(self.allocator);
             state.stats.verified += 1;
+            noteVerified(self, nodeCount(self, graph));
             return exec;
         }
         if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
