@@ -10754,8 +10754,19 @@ def test_clustered_managed_relational_range_reads(
     if wide_join:
         markers += (label_payload[:33],)
         assert not list(spill_root.iterdir())
+    # The elected leader was stopped above. Keep every other process alive
+    # through the final read, then drain writers before walking the files.
+    # Compaction can retire a WAL run between enumeration and lstat.
+    from process_lifecycle import stop_processes
+
+    for process in (*cluster.data_procs, *cluster.metadata_procs):
+        if process is not stopped:
+            assert process.poll() is None, cluster.debug_logs()
+    stop_processes(cluster.data_procs)
+    stop_processes(cluster.metadata_procs)
     encoded_markers = markers + tuple(base64.b64encode(notes) for notes in markers)
     if wide_join:
+        assert not list(spill_root.iterdir())
         assert_no_cleartext(cluster.root, encoded_markers)
         _managed_sql_check(record_property, "spill-clean")
     else:
