@@ -4946,12 +4946,12 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
             row.update(lsm_scope=item["lsm_scope"], index_name=item["index_name"])
         copies.append(row)
 
-    def reconcile():
+    def reconcile(*, manifest=False):
         inventory.write_text(json.dumps(document))
         scope["inventory_sha256"] = reports["local"]["inventory_sha256"] = (
             hashlib.sha256(inventory.read_bytes()).hexdigest()
         )
-        return evidence.reconcile(write(), lambda: now)
+        return evidence.reconcile(write(), lambda: now, dependency_manifest=manifest)
 
     assert reconcile()["status"] == evidence.CLEAR
     if change == "mirror":
@@ -5026,6 +5026,42 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "replacement"
         row["envelope_cipher"] = "aes256-gcm"
         assert reconcile()["status"] == evidence.CLEAR
+        for replica in copies[-2:]:
+            replica.update(run_ids=[7, 3], run_cipher_counts={"aes256-gcm": 2})
+
+        def verified_cuts():
+            result = reconcile(manifest=True)
+            assert result["status"] == evidence.CLEAR
+            # manifest_scopes also checks that every component is counted
+            # exactly once in the key index, even after a rewrap.
+            resources = manifest_scopes(result)["local"]["resources"]
+            assert len(resources) == len(copies)
+            by_ref = {r["resource"]["ref"]: r for r in resources}
+            assert "checkpoint" not in by_ref[live["ref"]]
+            for replica in copies[-2:]:
+                resource = by_ref[replica["ref"]]
+                assert resource["sha256"] == replica["expected_sha256"]
+                (component,) = resource["components"]
+                assert component["key_reference"] == replica["wrapping_key_id"]
+                expected = dict(
+                    store_id=replica["object_id"],
+                    envelope_sha256=replica["envelope_sha256"],
+                    manifest_sha256=replica["manifest_sha256"],
+                    run_ids=replica["run_ids"],
+                )
+                if index:
+                    expected.update(lsm_scope=index, index_name="profiles")
+                assert resource["checkpoint"] == expected
+
+        verified_cuts()
+        row["run_ids"].reverse()
+        denied = reconcile(manifest=True)
+        assert denied["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in denied
+        # A different authenticated cut can contain a different run order.
+        item["sha256"] = row["expected_sha256"] = "fc" * 32
+        item["manifest_sha256"] = row["manifest_sha256"] = "bd" * 32
+        verified_cuts()
 
 
 @pytest.mark.parametrize("index", [True, False])

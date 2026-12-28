@@ -860,6 +860,7 @@ class FleetEvidence:
         digest,
         repository=None,
         directory_policy=None,
+        checkpoint=None,
         **resource,
     ):
         if self.archive_components is not None:
@@ -886,6 +887,20 @@ class FleetEvidence:
         if self.receipts is not None:
             if directory_policy is not None:
                 row["directory_policy"] = directory_policy
+            if checkpoint is not None:
+                # A rewrap changes the envelope and aggregate digest, while the
+                # encrypted manifest still identifies the same ordered runs.
+                # Keep this binding on the verified copy, not as another key use.
+                cut = {
+                    "store_id": checkpoint["object_id"],
+                    "envelope_sha256": checkpoint["envelope_sha256"],
+                    "manifest_sha256": checkpoint["manifest_sha256"],
+                    "run_ids": checkpoint["run_ids"],
+                }
+                if checkpoint["format"] == "directory_index_checkpoint":
+                    cut["lsm_scope"] = checkpoint["lsm_scope"]
+                    cut["index_name"] = checkpoint["index_name"]
+                row["checkpoint"] = cut
             if repository is not None:
                 # A retained manifest may be re-signed under another policy.
                 # Keep each verified pair with its copy, outside the key index.
@@ -1299,6 +1314,10 @@ def local_status(report, scope, keys, ciphers, fleet):
                 digest=copy.get("expected_sha256"),
                 repository=copy if copy["format"] == "native_repository" else None,
                 directory_policy=policy,
+                checkpoint=copy
+                if copy["format"]
+                in ("directory_primary_checkpoint", "directory_index_checkpoint")
+                else None,
                 ref=copy["ref"],
                 format=copy["format"],
             )
