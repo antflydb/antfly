@@ -395,7 +395,8 @@ def sparse_probe(tmp_path, monkeypatch):
 def test_index_lsm_matches_receipt_to_physical_file(
     sparse_probe, field, other, probe_args
 ):
-    _, reports, _ = sparse_probe
+    retained, reports, _ = sparse_probe
+    shutil.copytree(retained, probe_args[1] / "indexes/terms")
     args = (*probe_args, "terms", "sparse")
     encrypted_indexes.verify_index_lsm(*args)
     for receipt in reports.values():
@@ -417,6 +418,8 @@ def test_index_lsm_matches_receipt_to_physical_file(
         "unprotected_payload",
         "missing_active_payload",
         "missing_pointer",
+        "missing_locator",
+        "empty_direct",
     ],
 )
 def test_index_lsm_follows_authenticated_active_generation(
@@ -424,15 +427,19 @@ def test_index_lsm_follows_authenticated_active_generation(
 ):
     retained, _, verify = sparse_probe
     canonical = tmp_path / "indexes/terms"
-    (canonical / "wal").mkdir(parents=True)
-    (canonical / "runs").mkdir()
+    if fault == "empty_direct":
+        shutil.copytree(retained, canonical)
+        (canonical / "runs/0004.tbl").unlink()
+    elif fault != "missing_locator":
+        (canonical / "wal").mkdir(parents=True)
+        (canonical / "runs").mkdir()
     active = tmp_path / ".repair-shadow-5/indexes/terms"
     # An unrelated, completely authenticated retained store must never
     # supply missing evidence for the selected generation.
     shutil.copytree(retained, active)
     pointer = canonical / encrypted_indexes.ROOT_POINTER
     generation = active / encrypted_indexes.GENERATION
-    if fault != "missing_pointer":
+    if fault not in ("missing_pointer", "missing_locator", "empty_direct"):
         pointer.touch()
     if fault != "missing_generation":
         generation.touch()

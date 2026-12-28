@@ -242,7 +242,7 @@ def _verify_active_store(verify, primary, pointer, name, subdir, verified):
         root = store.parent if subdir else store
         if target and generation_target(primary, root, name) == target:
             if receipt(root / GENERATION, "index_generation") == target:
-                return
+                return root
             raise ValueError(f"mismatched active index generation: {root}")
     raise ValueError(f"missing authenticated active index data: {pointer}")
 
@@ -346,8 +346,12 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     if not verified:
         raise ValueError(f"no authenticated {scope} index data: {primary}")
     if published:
-        _verify_active_store(verify, primary, pointer, name, subdir, verified)
-    return verified
+        return _verify_active_store(verify, primary, pointer, name, subdir, verified)
+    # A retained generation remains a key dependency, but cannot prove the
+    # index is usable without an authenticated locator selecting it.
+    if canonical / subdir not in verified:
+        raise ValueError(f"missing {scope} data at canonical index: {canonical}")
+    return canonical
 
 
 def _require_fields(report, path, **expected):
@@ -645,13 +649,13 @@ def verify_dense_postings(
 
 @_stable_index_scan
 def verify_graph_files(binary, primary, owner, ring, name="links"):
-    roots = []
-    for direction in ("forward", "reverse"):
-        stores = _verify_index_lsm(
+    forward, reverse = (
+        _verify_index_lsm(
             binary, primary, owner, ring, name, f"graph_{direction}", direction
         )
-        roots.append({store.parent for store in stores})
-    if roots[0].isdisjoint(roots[1]):
+        for direction in ("forward", "reverse")
+    )
+    if forward != reverse:
         raise ValueError("graph directions belong to different generations")
 
 
