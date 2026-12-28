@@ -1998,6 +1998,9 @@ pub const RaftTableApplyStateMachine = struct {
     const CompletionGroup = struct {
         references: usize = 0, // protected by applied_mutex
         retirements: u64 = 0, // distinguishes reinstallation from apply
+        published: std.atomic.Value(u32) = .init(0),
+        published_index: u64 = 0,
+        observers: usize = 0,
         writes: std.atomic.Value(u32) = .init(0),
         reads: std.atomic.Value(u32) = .init(0),
     };
@@ -2397,11 +2400,16 @@ pub const RaftTableApplyStateMachine = struct {
                 (expected != null and expected.? != position)) return null;
             const signal = sm.retainCompletionGroupLocked(group) catch return null;
             sm.progress_waiters += 1;
+            // A duplicate publication at the current cursor must not wake
+            // a fresh subscription. Older live observers still need to see
+            // a pending publication of this very position.
+            if (signal.observers == 0) signal.published_index = position;
+            signal.observers += 1;
             return .{
                 .sm = sm,
                 .group = group,
                 .signal = signal,
-                .observed = signal.writes.load(.acquire),
+                .observed = signal.published.load(.acquire),
                 .position = position,
                 .retirements = signal.retirements,
             };
@@ -2410,19 +2418,24 @@ pub const RaftTableApplyStateMachine = struct {
         /// Retirement wakes readers so they can discover their replacement.
         /// Maintenance may only take an extra turn on actual forward progress
         /// from the same mount. This never certifies a storage or leader cut.
-        fn waitForAdvance(self: ProgressWatch, end: u64) !bool {
-            if (!try self.wait(end)) return false;
-            if (!self.sm.applied_mutex.tryLock()) return false;
+        fn notified(self: ProgressWatch) bool {
+            return self.signal.published.load(.acquire) != self.observed;
+        }
+
+        // The publisher wakes waiters while holding applied_mutex. Check
+        // the position and retire the reference in the same critical section.
+        // A failed tryLock immediately after the wake is not a lost mount.
+        fn release(self: ProgressWatch, observe: bool) bool {
+            lockAtomic(&self.sm.applied_mutex);
             defer self.sm.applied_mutex.unlock();
-            return self.signal.retirements == self.retirements and
-                (self.sm.applied_indexes.get(self.group) orelse 0) > self.position;
+            defer self.sm.releaseCompletionGroupLocked(self.group);
+            self.sm.progress_waiters -= 1;
+            self.signal.observers -= 1;
+            return observe and self.signal.retirements == self.retirements and self.signal.published_index > self.position;
         }
 
         fn deinit(self: ProgressWatch) void {
-            lockAtomic(&self.sm.applied_mutex);
-            defer self.sm.applied_mutex.unlock();
-            self.sm.progress_waiters -= 1;
-            self.sm.releaseCompletionGroupLocked(self.group);
+            _ = self.release(false);
         }
 
         fn now(sm: *RaftTableApplyStateMachine) u64 {
@@ -2433,10 +2446,10 @@ pub const RaftTableApplyStateMachine = struct {
             // Ignore unrelated ReadIndex replies. Apply and mount retirement
             // both invalidate the optional shortcut. A spurious futex wake
             // cannot shorten the pacing interval.
-            while (self.signal.writes.load(.acquire) == self.observed) {
+            while (!self.notified()) {
                 const remaining = end -| now(self.sm);
                 if (remaining == 0) return false;
-                try std.Io.futexWaitTimeout(self.sm.apply_outcome_io, u32, &self.signal.writes.raw, self.observed, .{
+                try std.Io.futexWaitTimeout(self.sm.apply_outcome_io, u32, &self.signal.published.raw, self.observed, .{
                     .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(remaining)) },
                 });
             }
@@ -3070,10 +3083,37 @@ pub const RaftTableApplyStateMachine = struct {
         committed_entries: []const raft_engine.core.Entry,
         applied_index: u64,
     ) !void {
-        const visible_index = try self.publishApplyOutcomes(group_id, snapshot_index, committed_entries, applied_index);
-        // The read tracker may allocate and has its own lock. Failure here
-        // must never unlock a concurrent publisher or an awakened waiter.
-        try self.read_barriers.noteApplied(group_id, visible_index);
+        const notice = try self.publishApplyOutcomes(group_id, snapshot_index, committed_entries, applied_index);
+        // The tracker may allocate. Do not hold applied_mutex while publishing.
+        errdefer notice.finish(self, group_id, false);
+        try self.read_barriers.noteApplied(group_id, notice.position);
+        notice.finish(self, group_id, true);
+    }
+
+    // A writer can observe its durable outcome before a reader can use
+    // that position. Retain a notification only when this group has
+    // observers. The common case needs no second lock or allocation.
+    const ApplyNotice = struct {
+        position: u64,
+        signal: ?*CompletionGroup = null,
+        retirements: u64 = 0,
+
+        fn finish(notice: ApplyNotice, sm: *RaftTableApplyStateMachine, group: u64, published: bool) void {
+            const signal = notice.signal orelse return;
+            lockAtomic(&sm.applied_mutex);
+            defer sm.applied_mutex.unlock();
+            defer sm.releaseCompletionGroupLocked(group);
+            if (!published or signal.retirements != notice.retirements or
+                notice.position <= signal.published_index) return;
+            signal.published_index = notice.position;
+            sm.notifyProgressLocked(signal);
+        }
+    };
+
+    fn notifyProgressLocked(self: *RaftTableApplyStateMachine, signal: *CompletionGroup) void {
+        if (signal.observers == 0) return;
+        _ = signal.published.fetchAdd(1, .release);
+        std.Io.futexWake(self.apply_outcome_io, u32, &signal.published.raw, std.math.maxInt(u32));
     }
 
     fn publishApplyOutcomes(
@@ -3082,7 +3122,7 @@ pub const RaftTableApplyStateMachine = struct {
         snapshot_index: u64,
         committed_entries: []const raft_engine.core.Entry,
         applied_index: u64,
-    ) !u64 {
+    ) !ApplyNotice {
         lockAtomic(&self.applied_mutex);
         defer self.applied_mutex.unlock();
 
@@ -3111,7 +3151,7 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         const existing = self.applied_indexes.get(group_id) orelse 0;
-        const wake_outcomes = (self.apply_outcomes.count() != 0 or self.progress_waiters != 0) and applied_index > existing;
+        const wake_outcomes = self.apply_outcomes.count() != 0 and applied_index > existing;
         if (applied_index > existing) {
             if (@import("builtin").is_test and self.test_faults.applied_index_publication_failure_once) {
                 self.test_faults.applied_index_publication_failure_once = false;
@@ -3124,7 +3164,17 @@ pub const RaftTableApplyStateMachine = struct {
         // cannot strand confirmed progress or require another cache-lock pass.
         if (wake_outcomes) self.notifyCompletionGroupLocked(group_id, true);
         if (applied_index > existing) self.notifyCompletionGroupLocked(group_id, false);
-        return @max(existing, applied_index);
+        var notice = ApplyNotice{ .position = @max(existing, applied_index) };
+        if (self.progress_waiters != 0) {
+            if (self.completion_groups.get(group_id)) |signal| {
+                if (signal.observers != 0 and notice.position > signal.published_index) {
+                    signal.references += 1;
+                    notice.signal = signal;
+                    notice.retirements = signal.retirements;
+                }
+            }
+        }
+        return notice;
     }
 
     fn registerApplyOutcomeWaiter(
@@ -3278,7 +3328,11 @@ pub const RaftTableApplyStateMachine = struct {
         _ = self.retry_apply_checkpoints.remove(group_id);
         // Notify while the group signal is pinned by registrations. Parked
         // waiters retain their own references until they observe retirement.
-        if (self.completion_groups.get(group_id)) |signal| signal.retirements +%= 1;
+        if (self.completion_groups.get(group_id)) |signal| {
+            signal.retirements +%= 1;
+            signal.published_index = 0;
+            self.notifyProgressLocked(signal);
+        }
         self.notifyCompletionGroupLocked(group_id, true);
         self.notifyCompletionGroupLocked(group_id, false);
         var outcomes = self.apply_outcomes.iterator();
@@ -12340,8 +12394,9 @@ pub const DataServer = struct {
         // Budget actual close attempts separately from the in-memory scan.
         // Unrelated legacy ranges must not consume every dispatch slot.
         var retries: Schedule.Retries = .{};
+        var progress = CloseProgress{};
         defer {
-            const left = retries.deferRemaining(&self.statement_closes);
+            const left = retries.deferRemaining(&self.statement_closes) + progress.cancel(&self.statement_closes);
             if (left != 0) self.statement_stats.add(.close_deferred_busy, left);
         }
         var attempted: usize = 0;
@@ -12386,7 +12441,7 @@ pub const DataServer = struct {
             const table = visit.table orelse continue;
             if (table.statement_timeline == null or !self.statement_closes.includes(table.name)) continue;
             attempted += 1;
-            try self.visitStatementClose(batch, &retries, deadline, .{
+            try self.visitStatementClose(batch, &retries, &progress, deadline, .{
                 .table = table.name,
                 .table_id = table.table_id,
                 .group = visit.range.group_id,
@@ -12417,7 +12472,29 @@ pub const DataServer = struct {
 
         // No busy owner sleeps ahead of an unvisited sibling. Retry only
         // the busy groups, in rounds, retaining the original deadlines.
-        while (retries.first()) |next| {
+        while (true) {
+            if (retries.count == 0 and progress.count != 0) {
+                if (self.background_jobs_shutdown.load(.acquire)) return;
+                // All siblings have had their ordinary turns. A ready owner
+                // takes priority over parking on a different busy owner.
+                const wait_ns = progress.budget(self.dataRaftMonotonicNs(), budget.nowNs(), deadline);
+                if (wait_ns) |remaining| if (remaining > 0) {
+                    const watch = progress.pending[0].watch;
+                    const Watch = RaftTableApplyStateMachine.ProgressWatch;
+                    const waiting_since = Watch.now(watch.sm);
+                    self.statement_stats.add(.close_progress_waits, 1);
+                    defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(watch.sm) -| waiting_since);
+                    _ = try watch.wait(waiting_since +| remaining);
+                };
+                if (self.background_jobs_shutdown.load(.acquire)) return;
+                const waiting = progress.count;
+                const resumed = progress.resumeReady(&retries, &self.statement_closes, self.dataRaftMonotonicNs(), budget.nowNs(), deadline, wait_ns != null);
+                self.statement_stats.add(.close_deferred_busy, waiting - progress.count - resumed);
+                self.statement_stats.add(.close_progress_retries, resumed);
+                if (resumed != 0) batch.verified = false;
+                if (resumed == 0 and progress.count != 0) continue;
+            }
+            const next = retries.first() orelse break;
             const now = self.dataRaftMonotonicNs();
             if (self.background_jobs_shutdown.load(.acquire) or now >= deadline) return;
             if (now < next.ready_ns) {
@@ -12437,13 +12514,70 @@ pub const DataServer = struct {
                 continue;
             }
             self.statement_stats.add(.close_retries, 1);
-            try self.visitStatementClose(batch, &retries, deadline, job);
+            try self.visitStatementClose(batch, &retries, &progress, deadline, job);
         }
     }
 
     const CloseSchedule = @import("statement_close.zig").CloseSchedule;
 
-    fn visitStatementClose(self: *DataServer, batch: *StatementCloseProjection, retries: *CloseSchedule.Retries, deadline: u64, job: CloseSchedule.Visit) !void {
+    /// The final pre-proposal conflicts in one sweep share a single wait.
+    /// Every watch borrows its original visit, never a new retry budget.
+    const CloseProgress = struct {
+        const Watch = RaftTableApplyStateMachine.ProgressWatch;
+        const Pending = struct { job: CloseSchedule.Visit, watch: Watch };
+        pending: [CloseSchedule.Retries.capacity]Pending = undefined,
+        count: usize = 0,
+        cutoff: ?u64 = null,
+
+        fn postpone(self: *CloseProgress, job: CloseSchedule.Visit, goal: CloseSchedule.Target, watch: Watch) void {
+            std.debug.assert(self.count < self.pending.len);
+            self.pending[self.count] = .{ .job = job, .watch = watch };
+            self.pending[self.count].job.fallback = goal;
+            self.count += 1;
+        }
+
+        // null means process ready owners first. Time spent on those
+        // owners counts against the remaining siblings' one shared wait.
+        fn budget(self: *CloseProgress, now_ns: u64, catalog_ns: u64, end: u64) ?u64 {
+            if (self.cutoff == null) self.cutoff = @min(now_ns +| CloseSchedule.minimum_spacing, end);
+            var remaining = self.cutoff.? -| now_ns;
+            if (remaining == 0) return 0;
+            for (self.pending[0..self.count]) |item| {
+                if (item.watch.notified()) return null;
+                remaining = @min(remaining, item.job.catalog_until -| catalog_ns, item.job.deadline() -| now_ns);
+            }
+            return remaining;
+        }
+
+        fn resumeReady(self: *CloseProgress, queue: *CloseSchedule.Retries, schedule: *CloseSchedule, now_ns: u64, catalog_ns: u64, end: u64, final: bool) usize {
+            const previous = queue.count;
+            var retained: usize = 0;
+            for (self.pending[0..self.count]) |item| {
+                if (!final and !item.watch.notified()) {
+                    self.pending[retained] = item;
+                    retained += 1;
+                    continue;
+                }
+                if (item.watch.release(true) and catalog_ns < item.job.catalog_until and
+                    queue.afterProgress(item.job, item.job.fallback, now_ns, end)) continue;
+                schedule.retry(item.job.table, item.job.fallback);
+            }
+            self.count = retained;
+            return queue.count - previous;
+        }
+
+        fn cancel(self: *CloseProgress, schedule: *CloseSchedule) usize {
+            const deferred = self.count;
+            for (self.pending[0..self.count]) |item| {
+                item.watch.deinit();
+                schedule.retry(item.job.table, item.job.fallback);
+            }
+            self.count = 0;
+            return deferred;
+        }
+    };
+
+    fn visitStatementClose(self: *DataServer, batch: *StatementCloseProjection, retries: *CloseSchedule.Retries, progress: *CloseProgress, deadline: u64, job: CloseSchedule.Visit) !void {
         const route = self.statementCloseRoute(job.group);
         // The local QuePaxa mount may have retired permanently.
         // A fresh dispatch will recheck the placement.
@@ -12459,7 +12593,7 @@ pub const DataServer = struct {
         // parking cannot be lost. Never park ahead of another range or on
         // routine sampling. QuePaxa and Raft publish the same apply epoch.
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
-        const watch = if (retries.canWatch(job, goal) and self.statement_sweep.exhausted())
+        var watch = if (retries.canWatch(job, goal) and self.statement_sweep.exhausted())
             if (self.data_raft_apply) |apply| Watch.arm(apply, job.group, null) else null
         else
             null;
@@ -12485,24 +12619,10 @@ pub const DataServer = struct {
             },
             else => {
                 if (watch) |armed| {
-                    // tryCloseStatementRange has released all owner, admission
-                    // and consensus guards. Neither clocks nor retry count
-                    // can reset the original visit and dispatch budgets.
-                    const catalog_now = self.write_source.catalog.budget(null).nowNs();
-                    const remaining = @min(CloseSchedule.minimum_spacing, job.catalog_until -| catalog_now, @min(deadline, job.deadline()) -| self.dataRaftMonotonicNs());
-                    if (remaining > 0 and CloseSchedule.preProposalBusy(err) and !self.background_jobs_shutdown.load(.acquire)) {
-                        const waiting_since = Watch.now(armed.sm);
-                        self.statement_stats.add(.close_progress_waits, 1);
-                        defer self.statement_stats.add(.close_progress_wait_ns, Watch.now(armed.sm) -| waiting_since);
-                        const progressed = armed.waitForAdvance(waiting_since +| remaining) catch |failure| {
-                            self.statement_closes.retry(job.table, retry_goal);
-                            return failure;
-                        };
-                        if (progressed and retries.afterProgress(job, retry_goal, self.dataRaftMonotonicNs(), deadline)) {
-                            self.statement_stats.add(.close_progress_retries, 1);
-                            batch.verified = false;
-                            return;
-                        }
+                    if (CloseSchedule.preProposalBusy(err) and retry_goal != null and retry_goal.?.decision != null) {
+                        progress.postpone(job, retry_goal.?, armed);
+                        watch = null;
+                        return;
                     }
                 }
                 if (!try retries.busy(&self.statement_closes, job, retry_goal, err, self.dataRaftMonotonicNs(), deadline))
@@ -67745,7 +67865,6 @@ fn consumerTests() type {
             for (1..Schedule.visit_attempts) |_| {
                 try std.testing.expect(!queue.canWatch(visit, goal));
                 try std.testing.expect(try queue.busy(&schedule, visit, goal, error.ReadUnavailable, visit.ready_ns, end));
-                try std.testing.expect(!queue.canWatch(queue.first().?, goal));
                 visit = queue.pop();
             }
             try std.testing.expect(queue.canWatch(visit, goal));
@@ -67755,13 +67874,13 @@ fn consumerTests() type {
             try std.testing.expect(Schedule.preProposalBusy(error.RaftApplyWriterUnavailable));
             {
                 const watch = Watch.arm(&sm, visit.group, null).?;
-                defer watch.deinit();
                 try sm.publishAppliedReady(8, 0, &.{}, 6);
-                try std.testing.expect(!try watch.waitForAdvance(0));
+                try std.testing.expect(!try watch.wait(0));
                 // Completion raced the last pre-proposal conflict. No
                 // further user write or periodic sweep is required.
                 try sm.publishAppliedReady(7, 0, &.{}, 6);
-                try std.testing.expect(try watch.waitForAdvance(0));
+                try std.testing.expect(try watch.wait(0));
+                try std.testing.expect(watch.release(true));
                 try std.testing.expect(!queue.afterProgress(visit, goal, end, end));
                 try std.testing.expect(queue.afterProgress(visit, goal, visit.ready_ns, end));
                 const final = queue.pop();
@@ -67774,14 +67893,107 @@ fn consumerTests() type {
             }
             {
                 const old = Watch.arm(&sm, 7, null).?;
-                defer old.deinit();
                 RaftTableApplyStateMachine.retireGroup(&sm, 7);
                 try sm.publishAppliedReady(7, 0, &.{}, 9);
-                try std.testing.expect(!try old.waitForAdvance(0));
+                try std.testing.expect(!old.release(try old.wait(0)));
                 const current = Watch.arm(&sm, 7, null).?;
                 defer current.deinit();
-                try std.testing.expect(!try current.waitForAdvance(Watch.now(&sm) +| 1));
+                try std.testing.expect(!try current.wait(Watch.now(&sm) +| 1));
             }
+            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+        }
+
+        test "data raft read safety barrier wakes each busy owner only after its own prefix is ready" {
+            const Watch = RaftTableApplyStateMachine.ProgressWatch;
+            const Schedule = @import("statement_close.zig").CloseSchedule;
+            const T = @import("antfly_local_sources").storage_statement_read_fence.timeline.Time;
+            var sm = try RaftTableApplyStateMachine.init(
+                std.testing.allocator,
+                "/tmp/unused-antfly-close-wave",
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                null,
+            );
+            defer sm.deinit();
+            var schedule = Schedule{};
+            var queue = Schedule.Retries{};
+            var pending = DataServer.CloseProgress{};
+            defer _ = pending.cancel(&schedule);
+            const end = Schedule.operation_ns;
+            const goal = Schedule.Target{ .physical_ns = 1, .decision = T.tick(1) };
+            const visit = Schedule.Visit{
+                .table = "docs",
+                .table_id = 1,
+                .group = 7,
+                .started_ns = 0,
+                .catalog_until = end,
+                .attempt = Schedule.visit_attempts - 1,
+            };
+
+            for (7..11) |id| {
+                var job = visit;
+                job.group = id;
+                try sm.publishAppliedReady(id, 0, &.{}, 5);
+                try std.testing.expect(queue.canWatch(job, goal));
+                pending.postpone(job, goal, Watch.arm(&sm, id, 5).?);
+            }
+            try std.testing.expectEqual(Schedule.minimum_spacing, pending.budget(0, 0, end).?);
+            try std.testing.expectEqual(2, pending.budget(0, end - 2, end).?);
+            try std.testing.expectEqual(1, pending.budget(Schedule.minimum_spacing - 1, 0, end).?);
+
+            // Keep the readable prefix behind a durable write. The write
+            // outcome alone must not consume the sole extra close probe.
+            const delayed = try sm.publishApplyOutcomes(8, 0, &.{}, 6);
+            try std.testing.expectEqual(5, sm.read_barriers.appliedIndex(8));
+            try std.testing.expect(!pending.pending[1].watch.notified());
+            const newer = Watch.arm(&sm, 8, 6).?;
+            try sm.read_barriers.noteApplied(8, delayed.position);
+            delayed.finish(&sm, 8, true);
+            try std.testing.expect(!newer.release(true));
+            // Group 7 is stationary. A ready sibling must prevent parking.
+            try std.testing.expect(pending.budget(0, 0, end) == null);
+            try sm.publishAppliedReady(9, 0, &.{}, 6);
+            // The publisher may still own the mutex when a watch wakes.
+            {
+                lockAtomic(&sm.applied_mutex);
+                defer sm.applied_mutex.unlock();
+                try std.testing.expect(try pending.pending[2].watch.wait(0));
+            }
+            // A notification retained across unmount cannot grant credit
+            // to a replacement, even if it reuses the same group number.
+            const retired = try sm.publishApplyOutcomes(10, 0, &.{}, 6);
+            RaftTableApplyStateMachine.retireGroup(&sm, 10);
+            try sm.publishAppliedReady(10, 0, &.{}, 9);
+            retired.finish(&sm, 10, true);
+            try std.testing.expectEqual(2, pending.resumeReady(&queue, &schedule, 123, 123, end, false));
+            try std.testing.expectEqual(1, pending.count);
+            for (8..10) |group| {
+                const next = queue.pop();
+                try std.testing.expectEqual(group, next.group);
+                try std.testing.expectEqual(123, next.ready_ns);
+                try std.testing.expectEqual(visit.deadline(), next.deadline());
+                try std.testing.expect(!queue.canWatch(next, goal));
+            }
+            try std.testing.expectEqual(0, queue.count);
+            try std.testing.expectEqual(1, sm.progress_waiters);
+            try std.testing.expectEqual(1, sm.completion_groups.count());
+
+            // A sibling completing a little later still has the remainder
+            // of the original grace, even after a different owner retired.
+            try std.testing.expectEqual(Schedule.minimum_spacing - 124, pending.budget(124, 124, end).?);
+            try sm.publishAppliedReady(7, 0, &.{}, 6);
+            try std.testing.expectEqual(1, pending.resumeReady(&queue, &schedule, 125, 125, end, true));
+            try std.testing.expectEqual(7, queue.pop().group);
+            try std.testing.expectEqual(0, sm.progress_waiters);
+            try std.testing.expectEqual(0, sm.completion_groups.count());
+
+            // A failed tracker and canceled sweep must release both the
+            // observer's and the in-flight publisher's references.
+            pending.postpone(visit, goal, Watch.arm(&sm, 7, 6).?);
+            const failed = try sm.publishApplyOutcomes(7, 0, &.{}, 7);
+            failed.finish(&sm, 7, false);
+            try std.testing.expect(!pending.pending[0].watch.notified());
+            try std.testing.expectEqual(1, pending.cancel(&schedule));
             try std.testing.expectEqual(0, sm.progress_waiters);
             try std.testing.expectEqual(0, sm.completion_groups.count());
         }

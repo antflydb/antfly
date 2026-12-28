@@ -761,7 +761,7 @@ pub const CloseSchedule = struct {
     /// FIFO keeps every range's first attempt ahead of any retries.
     /// Time spent visiting siblings counts toward the cooldown.
     pub const Retries = struct {
-        const capacity = 2 * slice_attempts;
+        pub const capacity = 2 * slice_attempts;
         jobs: [capacity]Visit = undefined,
         head: usize = 0,
         count: usize = 0,
@@ -800,7 +800,7 @@ pub const CloseSchedule = struct {
         }
 
         pub fn canWatch(queue: *const Retries, job: Visit, goal: Target) bool {
-            return queue.count == 0 and job.attempt + 1 == visit_attempts and goal.decision != null;
+            return queue.count < capacity and job.attempt + 1 == visit_attempts and goal.decision != null;
         }
 
         /// A wake authorizes just one fresh probe. The regular loop checks

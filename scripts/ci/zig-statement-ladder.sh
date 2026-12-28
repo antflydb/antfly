@@ -435,6 +435,7 @@ for required in \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
     "data raft ordered history local submission confirms through real Raft and ReadIndex" \
     "data raft read safety barrier reopens the last busy close once after its own apply" \
+    "data raft read safety barrier wakes each busy owner only after its own prefix is ready" \
     "data raft read safety barrier parks a published reader only until its own applied epoch changes" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" \
