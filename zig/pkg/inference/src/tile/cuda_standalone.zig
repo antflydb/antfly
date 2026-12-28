@@ -343,6 +343,8 @@ pub const routed_block_scaled_matvec_entries = .{
     .nvfp4_routes64_cols64_band16 = "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
     .mxfp8_routes64_cols48_compact8_swiglu = "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
     .nvfp4_routes64_cols64_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
+    .nvfp4_routes64_cols128_band16 = "antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120",
+    .nvfp4_routes64_cols128_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120",
     .nvfp4_routes64_cols32 = "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
     .mxfp8_routes64_cols32 = "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120",
 };
