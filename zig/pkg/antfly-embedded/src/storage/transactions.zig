@@ -4128,17 +4128,26 @@ pub const TxnManager = struct {
 
     /// Called under the same apply fence as schema publication. A current
     /// cursor holds a short read lease, without cloning the mutable memtable.
-    pub fn hasSchemaLeases(self: *TxnManager) !bool {
+    pub const SchemaBlocker = enum { pending_intent, schema_lease };
+
+    /// Both block a storage-mode switch. Inspect one current view so a split
+    /// can distinguish a prepared write (even when it also holds a lease)
+    /// from a lease held by a read-only participant.
+    pub fn schemaBlocker(self: *TxnManager) !?SchemaBlocker {
         var scan = try self.store.beginCurrentScan();
         defer scan.abort();
         var cursor = try scan.openCursor();
         defer cursor.close();
+        // Legacy document intents can predate relational epoch binding.
+        if (try cursor.seekAtOrAfter(intents_prefix)) |entry|
+            if (std.mem.startsWith(u8, entry.key, intents_prefix)) return .pending_intent;
         if (try cursor.seekAtOrAfter(schema_leases_prefix)) |entry|
-            if (std.mem.startsWith(u8, entry.key, schema_leases_prefix)) return true;
-        // Existing document databases may have unresolved intents predating
-        // relational epoch binding. They also fence a storage-mode switch.
-        const entry = (try cursor.seekAtOrAfter(intents_prefix)) orelse return false;
-        return std.mem.startsWith(u8, entry.key, intents_prefix);
+            if (std.mem.startsWith(u8, entry.key, schema_leases_prefix)) return .schema_lease;
+        return null;
+    }
+
+    pub fn hasSchemaLeases(self: *TxnManager) !bool {
+        return (try self.schemaBlocker()) != null;
     }
 
     /// Private migration work discovery. Each page uses one read snapshot,

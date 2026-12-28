@@ -29650,10 +29650,12 @@ pub const DB = struct {
         // midway through a durable decision. Drain them before range transfer.
         var transaction_manager = try self.core.initTxnManager();
         defer transaction_manager.deinit();
-        if (try transaction_manager.hasSchemaLeases()) return error.SchemaInUse;
-        // A previously prepared participant may still owe the moved range
-        // a commit. New votes are fenced under the same apply lock.
-        if (try transaction_manager.hasPendingIntents()) return error.SplitInProgress;
+        // A prepared participant may still owe the moved range a commit.
+        // New votes are fenced under the same apply lock.
+        if (try transaction_manager.schemaBlocker()) |blocker| return switch (blocker) {
+            .pending_intent => error.SplitInProgress,
+            .schema_lease => error.SchemaInUse,
+        };
 
         const range2 = types.ByteRange{
             .start = split_key,
@@ -175407,9 +175409,21 @@ test "statement repair split rejects pending votes and restores writes after can
     defer db.close();
     const id = try db.beginTransaction(100);
     try db.writeIntents(id, &.{.{ .key = "doc:z", .value = "{}" }}, &.{});
+    var manager = try db.core.initTxnManager();
+    defer manager.deinit();
+    try std.testing.expect(try manager.hasSchemaLeases());
     try std.testing.expectError(error.SplitInProgress, db.split(db.getRange(), "doc:m", "", child.path(), true));
     try std.testing.expect(db.core.splitState() == null);
     try db.abortTransaction(id, 200);
+    try std.testing.expect(try manager.schemaBlocker() == null);
+
+    const reader = try db.beginTransaction(300);
+    try db.writeTransaction(reader, .{ .predicates = &.{.{ .key = "doc:absent", .expected_version = 0 }} });
+    try std.testing.expect(try manager.hasSchemaLeases());
+    try std.testing.expectError(error.SchemaInUse, db.split(db.getRange(), "doc:m", "", child.path(), true));
+    try std.testing.expect(db.core.splitState() == null);
+    try db.abortTransaction(reader, 400);
+    try std.testing.expect(try manager.schemaBlocker() == null);
 
     // A failed copy can be canceled before completion. The child never
     // received authority, so only this transition can restore parent writes.
