@@ -13408,6 +13408,7 @@ def test_encrypted_commit_disconnect_cold_receipt(monkeypatch, request, backend)
                         [marker.encode()],
                         backend=backend,
                         auth_roots=_session_auth_roots(cluster),
+                        auth_urls=cluster.metadata_admin_urls,
                     )
 
             survivors = tuple(node for node in range(3) if node != issuer)
@@ -13952,6 +13953,7 @@ def _metadata_rotation_plan(
     next_rings,
     *,
     auth_root=None,
+    independent_auth_root=None,
     agent_group=None,
     voter_generation=None,
     expect_open=False,
@@ -13972,7 +13974,10 @@ def _metadata_rotation_plan(
         incarnation,
     ]
     if auth_root is not None:
+        assert independent_auth_root is None
         command.extend(["--auth-root", auth_root])
+    elif independent_auth_root is not None:
+        command.extend(["--independent-auth-root", independent_auth_root])
     if agent_group is not None:
         command.extend(["--agent-group", str(agent_group)])
     if voter_generation is not None:
@@ -13986,7 +13991,9 @@ def _metadata_rotation_plan(
         ), result.stderr
         assert not result.stdout and not plan.exists()
         return
-    raw = subprocess.check_output(command, timeout=90 if auth_root is not None else 30)
+    raw = subprocess.check_output(
+        command, timeout=90 if auth_root or independent_auth_root else 30
+    )
     plan.write_bytes(raw)
     command.extend(
         ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
@@ -14013,6 +14020,52 @@ def _session_auth_roots(cluster):
     }
 
 
+def _check_reopened_catalog_account(endpoint):
+    # Read the local account from this voter, without a proxy, redirects or
+    # the bootstrap password in the server's restart environment.
+    with requests.Session() as client:
+        client.trust_env = False
+        url = endpoint + "/auth/v1/me"
+        denied = client.get(url, allow_redirects=False, timeout=5)
+        assert denied.status_code in (401, 403), denied.status_code
+        response = client.get(
+            url,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            allow_redirects=False,
+            timeout=5,
+        )
+        assert response.status_code == 200, response.status_code
+        assert response.json()["username"] == "admin"
+
+
+@pytest.mark.parametrize("change", ["anonymous", "redirect", "identity"])
+def test_cold_catalog_account_requires_direct_authenticated_read(monkeypatch, change):
+    from types import SimpleNamespace
+
+    endpoint = "http://metadata-voter-2"
+    replies = [(401, None), (200, "admin")]
+
+    def get(session, url, *, auth=None, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects and timeout > 0
+        assert url == endpoint + "/auth/v1/me"
+        index = int(auth is not None)
+        if index:
+            assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        code, user = replies[index]
+        return SimpleNamespace(status_code=code, json=lambda: dict(username=user))
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    _check_reopened_catalog_account(endpoint)
+    if change == "anonymous":
+        replies[0] = (200, "admin")
+    elif change == "redirect":
+        replies[1] = (307, "admin")
+    else:
+        replies[1] = (200, "another-user")
+    with pytest.raises(AssertionError):
+        _check_reopened_catalog_account(endpoint)
+
+
 def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     work = cluster.root
     return _rotate_stopped_metadata(
@@ -14026,6 +14079,7 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         issuer,
         markers,
         auth_roots=_session_auth_roots(cluster),
+        auth_urls=cluster.metadata_admin_urls,
     )
 
 
@@ -14046,6 +14100,7 @@ def _rotate_stopped_metadata(
     fleet_scopes=None,
     voter_generation=None,
     auth_roots=None,
+    auth_urls=None,
 ):
     """Authenticate and rewrap one stopped metadata group and a retained issuer."""
     from test_encrypted_volume_recovery import keyring
@@ -14069,6 +14124,8 @@ def _rotate_stopped_metadata(
     accounts = {}
     if auth_roots is not None:
         assert agent_group is None and auth_roots.keys() == roots.keys()
+        assert len(set(auth_urls)) == len(roots)
+        assert "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD" not in env
         auth_ring = Path(env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
         for node, path in auth_roots.items():
             auth = AuthMount.capture(path, path.stat(), "auth")
@@ -14122,7 +14179,15 @@ def _rotate_stopped_metadata(
         profiles[role] = {"keyring": str(rings[role])}
         profiles[successor] = {"keyring": str(next_rings[role])}
 
+    live_roots = list(roots.values())
+    if accounts:
+        profiles["AUTH"] = {"keyring": str(auth_ring)}
+        for auth, receipt in accounts.values():
+            live_roots.append(auth.root)
+            receipts[auth.root / "directory.key"] = receipt
+
     def plan_rotation(node, root, plan):
+        account = accounts.get(node) if root == roots[node] else None
         command, document = _metadata_rotation_plan(
             binary,
             backend,
@@ -14134,13 +14199,21 @@ def _rotate_stopped_metadata(
             next_rings,
             agent_group=agent_group,
             voter_generation=voter_generation if root != prior_root else None,
+            independent_auth_root=account[0].root if account else None,
         )
+        if account:
+            auth, receipt = account
+            assert document["auth"] == auth.document()
+            assert document["independent_auth_sha256"] == receipt["sha256"]
+            assert "auth" not in document["stores"]
+        else:
+            assert "auth" not in document and "independent_auth_sha256" not in document
         mounts[root] = document["mount_sha256"]
         return command, document["stores"]
 
     def payload_hashes():
         hashes = {}
-        for root in [*roots.values(), retained]:
+        for root in [*live_roots, retained]:
             envelopes, _, generations, _ = directory_envelope_members(
                 root, track_payloads=True
             )
@@ -14189,6 +14262,7 @@ def _rotate_stopped_metadata(
             receipts[path / "directory.key"] = row
             live_ids.add(row["store_id"])
     assert len(live_ids) == 2 * len(roots)
+    assert live_ids.isdisjoint(row["store_id"] for _, row in accounts.values())
     _assert_markers_absent(retained, markers)
     targets = stores_for(issuer)
     pending = set()
@@ -14225,7 +14299,9 @@ def _rotate_stopped_metadata(
             command.extend(
                 ["--voter", str(node), root, *(role + "-next" for role in key_roles)]
             )
-        audited = list(roots.values())
+            if node in accounts:
+                command.extend(["--auth-root", root, accounts[node][0].root, "AUTH"])
+        audited = live_roots.copy()
         if not live_only:
             audited.append(retained)
             command.extend(["--retained", str(issuer), retained])
@@ -14314,7 +14390,7 @@ def _rotate_stopped_metadata(
         expected = 1 if pending else 0
         full = audit(expected)
         dependencies = _check_voter_fleet(
-            manifest, [*roots.values(), retained], full, list(key_roles), expected
+            manifest, [*live_roots, retained], full, list(key_roles), expected
         )
         resources = dependencies["scopes"][0]["resources"]
         assert len(resources) == len(full["copies"])
@@ -14343,15 +14419,18 @@ def _rotate_stopped_metadata(
                 for role in pending
             )
         }
-        assert [
-            (row["status"], row["envelope_count"])
+        assert {
+            Path(row["path"]): (row["status"], row["envelope_count"])
             for row in full["directory_envelope_coverage"]
-        ] == [("verified", 2)] * 4
+        } == {
+            **{root: ("verified", 2) for root in [*roots.values(), retained]},
+            **{auth.root: ("verified", 1) for auth, _ in accounts.values()},
+        }
 
     # Even a clean live inventory needs an independent cold recovery receipt.
     _check_voter_fleet(
         manifest,
-        list(roots.values()),
+        live_roots,
         audit(0, live_only=True),
         list(key_roles),
         2,
@@ -14393,7 +14472,7 @@ def _rotate_stopped_metadata(
     )
     if fleet_scopes is not None:
         for name, disks in (
-            ("catalog", list(roots.values())),
+            ("catalog", live_roots),
             ("retained", [retained]),
         ):
             output = work / f"{name}-rotation-inventory.json"
@@ -14455,12 +14534,21 @@ def _rotate_stopped_metadata(
                 if paths[row["ref"]] in selected
             }
             assert len(stores) == 2
+            # Only the journal and projection encode the consensus voter ID.
+            consensus = dict.fromkeys(stores, node)
+            if node in accounts:
+                auth, receipt = accounts[node]
+                (account_ref,) = (
+                    ref
+                    for ref, path in paths.items()
+                    if path == auth.root / "directory.key"
+                )
+                assert owners[account_ref] == auth.owner
+                stores[account_ref] = receipt["wrapping_key_id"]
             member = dict(
                 cluster=incarnation, voter=str(node), scope_id="metadata", stores=stores
             )
-            assert roster.bind_member(member, paths, owners, work) == dict.fromkeys(
-                stores, node
-            )
+            assert roster.bind_member(member, paths, owners, work) == consensus
 
     preflight(roots[issuer], roots[issuer])
     if prior_root is None:
@@ -14480,6 +14568,11 @@ def _rotate_stopped_metadata(
                 path = auth.root
                 assert AuthMount.capture(path, path.stat(), "auth") == auth
                 assert file_sha256(path / "directory.key").hex() == receipt["sha256"]
+                assert (
+                    _verify_directory_key(binary, path, auth.owner, auth_ring, "AUTH")
+                    == receipt
+                )
+                _check_reopened_catalog_account(auth_urls[node - 1])
             root = roots[node]
             source = retained if prior_root is None and node == issuer else root
             stores = stores_for(node).values()

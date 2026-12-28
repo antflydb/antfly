@@ -9166,6 +9166,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
     settings["scopes"].extend(catalog_scopes)
     settings["fleet_retiring_keys"].append("METADATA")
     roster, observations, retained = [], [], []
+    auth_proofs = {}
     for scope in settings["scopes"]:
         report = json.loads((work / scope["report"]).read_bytes())
         settings["not_before"] = min(settings["not_before"], report["started_at"])
@@ -9186,17 +9187,40 @@ def _verify_tenant_fleet(c, catalog_scopes):
                 scope_id=scope["id"],
             )
             stores = {}
+            account = None
+            if scope["id"] == "catalog":
+                # The accounts are under --data-dir, outside --replica-root-dir.
+                account = (
+                    work
+                    / f"metadata-{plan['node']}"
+                    / "metadata"
+                    / "auth"
+                    / "directory.key"
+                )
+                assert Path(plan["auth"]["root"]) == account.parent
+                assert account in keys
             for path in tuple(keys):
-                if not path.is_relative_to(root):
+                if path != account and not path.is_relative_to(root):
                     continue
                 item = keys.pop(path)
                 key = item["recovery_profile"]
-                role = key.removesuffix("-next")
-                ring = c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
+                if path == account:
+                    assert key == "AUTH" and item["owner"] == plan["auth"]["owner"]
+                    assert item["sha256"] == plan["independent_auth_sha256"]
+                    ring = c.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"]
+                else:
+                    role = key.removesuffix("-next")
+                    ring = c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
                 receipt = _verify_directory_key(
                     c.cli_binary, path.parent, item["owner"], ring, key
                 )
                 assert receipt["sha256"] == item["sha256"]
+                if path == account:
+                    auth_proofs[item["ref"]] = (
+                        member["voter"],
+                        receipt["store_id"],
+                        receipt["sha256"],
+                    )
                 stores[item["ref"]] = dict(
                     store_id=receipt["store_id"],
                     wrapping_key_id=key,
@@ -9222,6 +9246,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
             )
         assert not keys
     assert len(retained) == 2 and len(roster) == 6
+    assert len(auth_proofs) == 3
     evidence = work / "tenant-recovery.json"
     evidence.write_text(json.dumps(dict(version=1, voters=observations)))
     settings.update(
@@ -9255,7 +9280,7 @@ def _verify_tenant_fleet(c, catalog_scopes):
         result.get("fleet", {}).get("voter_recovery"),
         result.get("scopes"),
     )
-    assert result["fleet"]["voter_recovery"]["store_count"] == 48
+    assert result["fleet"]["voter_recovery"]["store_count"] == 51
     assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
     live = [
         r
@@ -9263,8 +9288,26 @@ def _verify_tenant_fleet(c, catalog_scopes):
         for r in scope["resources"]
         if "voter_recovery" in r
     ]
-    assert len(live) == 48
+    assert len(live) == 51
     assert sum("rotation_plan_sha256" in r["voter_recovery"] for r in live) == 27
+    assert {
+        r["resource"]["ref"]: (
+            r["voter_recovery"]["voter"],
+            r["voter_recovery"]["store_id"],
+            r["sha256"],
+        )
+        for r in live
+        if r["resource"]["ref"] in auth_proofs
+        and "rotation_plan_sha256" not in r["voter_recovery"]
+    } == auth_proofs
+    catalog = next(row for row in observations if row["scope_id"] == "catalog")
+    (ref,) = catalog["stores"].keys() & auth_proofs.keys()
+    account = catalog["stores"].pop(ref)
+    evidence.write_text(json.dumps(dict(version=1, voters=observations)))
+    settings["voter_recovery"]["sha256"] = file_sha256(evidence).hex()
+    code, rejected = verify()
+    assert code == 2 and "dependency_manifest" not in rejected
+    catalog["stores"][ref] = account
     observations.pop()
     evidence.write_text(json.dumps(dict(version=1, voters=observations)))
     settings["voter_recovery"]["sha256"] = file_sha256(evidence).hex()
@@ -9678,6 +9721,7 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             fleet_scopes=fleet_scopes,
             voter_generation=c.voter_generation,
             auth_roots=_session_auth_roots(c),
+            auth_urls=c.metadata_admin_urls,
         )
         check_data = _rotate_tenant_consensus(c, groups, rings)
         rejected = subprocess.run(
