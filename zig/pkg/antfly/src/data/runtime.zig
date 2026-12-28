@@ -83217,31 +83217,49 @@ fn consumerTests() type {
         }
 
         test "remote graph cold snapshot affinity wait honors cancellation and deadline" {
-            const Cancel = struct {
-                calls: usize = 0,
-                fn check(raw: *const anyopaque) bool {
-                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
-                    self.calls += 1;
-                    return self.calls >= 6;
+            const Fixture = struct {
+                ns: u64 = std.time.ns_per_s,
+                stopped: std.atomic.Value(bool) = .init(false),
+                sleeps: usize = 0,
+                requests: usize = 0,
+
+                fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    return .{ .nanoseconds = self.ns };
                 }
-            };
-            const Stub = struct {
-                fn execute(_: *anyopaque, _: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+
+                fn sleep(raw: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.sleeps += 1;
+                    if (self.sleeps > 1) return error.Canceled;
+                    self.stopped.store(true, .release);
+                    self.ns += std.time.ns_per_s;
+                }
+
+                fn execute(raw: *anyopaque, _: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.requests += 1;
                     return error.TestUnexpectedResult;
                 }
             };
-            var token: Cancel = .{};
-            var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{"http://metadata.test"}, &.{.{ .ptr = &token, .vtable = &.{ .execute = Stub.execute } }}, std.testing.io);
-            defer source.deinit();
-            // Enter the cold authoritative snapshot path directly: this bypasses
-            // the generation/cache locks covered by the acquisition regression.
-            try std.testing.expect(source.cache_mutex.tryLock());
-            defer source.cache_mutex.unlock();
-            const budget: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = .{ .ptr = &token, .is_cancelled_fn = Cancel.check } };
-            try std.testing.expectError(error.Canceled, source.remoteRoutingSnapshotWithBudget(budget, true));
-            try std.testing.expectEqual(@as(usize, 6), token.calls);
-            const deadline = source.catalogSource().budget(source.awakeNs() + 5 * std.time.ns_per_ms);
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.remoteRoutingSnapshotWithBudget(deadline, true));
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = Fixture.now;
+            vtable.sleep = Fixture.sleep;
+            for ([_]bool{ false, true }) |cancel| {
+                var fixture = Fixture{};
+                const io: std.Io = .{ .userdata = &fixture, .vtable = &vtable };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{"http://metadata.test"}, &.{.{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } }}, io);
+                defer source.deinit();
+                // Affinity is atomic. Interrupt the actual wait for the cold
+                // protocol probe, independently of how often we poll the token.
+                try std.testing.expect(source.cache_mutex.tryLock());
+                defer source.cache_mutex.unlock();
+                var budget = source.catalogSource().budget(if (cancel) null else source.awakeNs() + 5 * std.time.ns_per_ms);
+                if (cancel) budget.cancellation = .fromAtomic(&fixture.stopped);
+                try std.testing.expectError(if (cancel) error.Canceled else error.CatalogRoutingSnapshotTimeout, source.remoteRoutingSnapshotWithBudget(budget, true));
+                try std.testing.expectEqual(1, fixture.sleeps);
+                try std.testing.expectEqual(0, fixture.requests);
+            }
         }
 
         test "remote graph readiness forwards cancellation and stops endpoint retries" {
