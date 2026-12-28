@@ -835,10 +835,14 @@ pub const DocStore = struct {
             errdefer owner.releasePortableImportReader();
             var fork = try parent.forkRead();
             errdefer fork.abort();
-            const payload = if (self.payload_session) |session|
-                try artifact_payload.Session.create(self.alloc, session.store)
-            else
-                null;
+            // A migration may have changed the live policy since admission.
+            // Inherit the pinned settings, with a private decoding arena.
+            const payload = if (self.payload_session) |session| blk: {
+                const child = try artifact_payload.Session.create(self.alloc, session.store);
+                child.capture_inline = session.capture_inline;
+                child.migration_allowance = session.migration_allowance;
+                break :blk child;
+            } else null;
             return .{
                 .alloc = self.alloc,
                 .read = fork,
@@ -850,16 +854,7 @@ pub const DocStore = struct {
         /// Parallel statement readers share the MVCC cut and the backing
         /// payload store, but must not share the payload decoding arena.
         pub fn forkStatementRead(self: *Txn) !Txn {
-            var child = try self.forkRead();
-            errdefer child.abort();
-            if (child.payload_session) |session| {
-                const private = try artifact_payload.Session.create(self.alloc, session.store);
-                private.capture_inline = session.capture_inline;
-                private.migration_allowance = session.migration_allowance;
-                child.payload_session = private;
-                session.release();
-            }
-            return child;
+            return self.forkRead();
         }
 
         /// Preserve the immutable visibility cut through the erased Store
@@ -9379,6 +9374,66 @@ test "primary scan skips external resolution on heap cursors without weakening l
     var logical = try txn.openCursor();
     defer logical.close();
     try std.testing.expectError(error.VectorMigrationReadEpochChanged, logical.seekAtOrAfter(key));
+}
+
+test "docstore read and statement forks each retain one private session with the pinned payload policy" {
+    const Payload = struct {
+        data: []const u8,
+        retains: usize = 0,
+        releases: usize = 0,
+
+        fn retain(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retains += 1;
+        }
+        fn release(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.releases += 1;
+        }
+        fn prepare(_: *anyopaque, _: []const artifact_payload.Prepared) !void {
+            unreachable;
+        }
+        fn resolve(raw: *anyopaque, a: Allocator, _: []const u8, _: artifact_payload.Reference) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return a.dupe(u8, self.data);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var backend = lsm_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "dense");
+    defer alloc.free(key);
+    const artifact = try @import("db/enrichment/artifact_codec.zig").encodeDenseEmbeddingAlloc(alloc, 99, &.{ 1, 0 });
+    defer alloc.free(artifact);
+    const reference = try artifact_payload.Reference.forArtifact(key, artifact);
+    try store.put(key, &reference.encode());
+    var payload = Payload{ .data = artifact };
+    store.configurePayloadPolicy(.{ .ptr = &payload, .vtable = &.{ .retain = Payload.retain, .release = Payload.release, .prepare = Payload.prepare, .resolve = Payload.resolve } }, true, 4096);
+    {
+        var statement = blk: {
+            var parent = try store.beginReadTxn();
+            defer parent.abort();
+            store.configurePayloadPolicy(null, false, null);
+            var page = try parent.forkRead();
+            defer page.abort();
+            var child = try page.forkStatementRead();
+            errdefer child.abort();
+            try std.testing.expectEqual(3, payload.retains);
+            try std.testing.expectEqual(0, payload.releases);
+            try std.testing.expect(page.payload_session.? != parent.payload_session.?);
+            try std.testing.expect(child.payload_session.? != page.payload_session.?);
+            try std.testing.expect(child.payload_session.? != parent.payload_session.?);
+            break :blk child;
+        };
+        defer statement.abort();
+        try std.testing.expectEqual(2, payload.releases);
+        try std.testing.expect(statement.payload_session.?.capture_inline);
+        try std.testing.expectEqual(@as(?u64, 4096), statement.payload_session.?.migration_allowance);
+        try std.testing.expectEqualSlices(u8, artifact, try statement.get(key));
+    }
+    try std.testing.expectEqual(payload.retains, payload.releases);
 }
 
 test "docstore scoped owned batches pin one generation and release external payloads" {

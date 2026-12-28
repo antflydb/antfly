@@ -342,6 +342,7 @@ for required in \
     "lsm writer mutations avoid backend acquisition without a cursor snapshot" \
     "lsm remaining wins writer cursors pin base and promoted overlay roots" \
     "statement repair negative algebraic exclusions preserve source scope on key-list and pinned vector paths" \
+    "docstore read and statement forks each retain one private session with the pinned payload policy" \
     "statement repair rechecks privacy before delivering exact and materialized histograms" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
     "algebraic storage accounting reuses transaction reads for updates" \
