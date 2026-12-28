@@ -2566,6 +2566,22 @@ class NativeFkRecoveryFaults:
         faults = self
 
         class Handler(BaseHTTPRequestHandler):
+            # The data nodes poll these endpoints continuously. A fresh pair
+            # of loopback connections per poll can exhaust the host's ports
+            # before the fault under test. Keep a private upstream per client.
+            protocol_version = "HTTP/1.1"
+
+            def handle(self):
+                self.connection.settimeout(15)
+                with closing(
+                    http.client.HTTPConnection(target.hostname, target.port, timeout=15)
+                ) as self.upstream:
+                    try:
+                        super().handle()
+                    except (BrokenPipeError, ConnectionResetError):
+                        # A data voter can die while waiting for another call.
+                        pass
+
             def log_message(self, *_):
                 pass
 
@@ -2606,15 +2622,15 @@ class NativeFkRecoveryFaults:
                     if key.lower() not in ("host", "connection")
                 }
                 try:
-                    with closing(
-                        http.client.HTTPConnection(
-                            target.hostname, target.port, timeout=15
-                        )
-                    ) as upstream:
-                        upstream.request(
-                            self.command, self.path, body=body, headers=headers
-                        )
-                        response = upstream.getresponse()
+                    upstream = self.upstream
+                    # The previous reply was read in full. Discard a socket
+                    # closed by a voter restart before sending anything new.
+                    if upstream.sock and select.select([upstream.sock], [], [], 0)[0]:
+                        upstream.close()
+                    upstream.request(
+                        self.command, self.path, body=body, headers=headers
+                    )
+                    with upstream.getresponse() as response:
                         payload = response.read()
                         self.send_response(response.status)
                         for key, value in response.getheaders():
@@ -2628,6 +2644,7 @@ class NativeFkRecoveryFaults:
                         self.end_headers()
                         self.wfile.write(payload)
                 except (OSError, http.client.HTTPException):
+                    # The voter might have accepted a mutation. Never replay it.
                     self.close_connection = True
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
