@@ -17,8 +17,8 @@
 //! writes both in one transaction. Readers authenticate the inputs before use.
 const std = @import("std");
 pub const version: u32 = 6;
-pub const native_backup_job_version: u32 = 7;
-pub const signed_native_backup_job_version: u32 = 8;
+// The only native encrypted restore job binds the repository policy.
+pub const native_backup_job_version: u32 = 8;
 pub const suffix = ".inputs";
 pub const max_bytes: usize = 64 * 1024 * 1024;
 
@@ -30,33 +30,13 @@ pub const NativeBackupBinding = struct {
     source: @import("../metadata/native_primary_birth.zig").RestoreSource,
     destination_policy_id: [16]u8,
     retention_owner: ?@import("../storage/backup_repository.zig").SnapshotRetentionOwner = null,
-    manifest_policy: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin = null,
-
-    pub fn formatVersion(self: NativeBackupBinding) u32 {
-        return if (self.manifest_policy == null) native_backup_job_version else signed_native_backup_job_version;
-    }
-
-    pub fn jsonStringify(self: NativeBackupBinding, writer: anytype) !void {
-        try writer.beginObject();
-        try writer.objectField("source");
-        try writer.write(self.source);
-        try writer.objectField("destination_policy_id");
-        try writer.write(self.destination_policy_id);
-        try writer.objectField("retention_owner");
-        try writer.write(self.retention_owner);
-        if (self.manifest_policy) |policy| {
-            try writer.objectField("manifest_policy");
-            try writer.write(policy);
-        }
-        try writer.endObject();
-    }
+    manifest_policy: @import("../storage/backup_manifest_attestation.zig").PolicyPin,
 
     pub fn valid(self: NativeBackupBinding) bool {
         self.source.validate() catch return false;
-        if (self.manifest_policy) |policy| {
-            if (policy.generation == 0 or std.mem.allEqual(u8, &policy.repository_id, 0) or
-                std.mem.allEqual(u8, &policy.mldsa_key_sha256, 0) or std.mem.allEqual(u8, &policy.slhdsa_key_sha256, 0)) return false;
-        }
+        const policy = self.manifest_policy;
+        if (policy.generation == 0 or std.mem.allEqual(u8, &policy.repository_id, 0) or
+            std.mem.allEqual(u8, &policy.mldsa_key_sha256, 0) or std.mem.allEqual(u8, &policy.slhdsa_key_sha256, 0)) return false;
         return self.source.job_id == null and !std.mem.allEqual(u8, &self.destination_policy_id, 0) and
             (self.retention_owner == null or self.retention_owner.?.valid());
     }
@@ -71,33 +51,26 @@ const Header = struct {
     native_backup: ?NativeBackupBinding = null,
 };
 
-pub fn nativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!?u32 {
-    // Inspect the version even when an invalid policy stops the typed reader.
+/// Recognize the native job even when the typed reader cannot decode a
+/// missing policy. Malformed native jobs must never take the generic path.
+pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
     const Probe = struct {
-        format_version: u32 = 0,
-        source_kind: ?[]const u8 = null,
-        native_backup: ?std.json.Value = null,
+        // A malformed indicator must not prevent checking its siblings.
+        format_version: std.json.Value = .null,
+        source_kind: std.json.Value = .null,
+        native_backup: std.json.Value = .null,
     };
     const parsed = std.json.parseFromSlice(Probe, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        // Do not route ambiguous admission fields to opaque storage.
+        error.DuplicateField => return true,
+        else => return false,
     };
     defer parsed.deinit();
-    if (parsed.value.format_version == signed_native_backup_job_version) return signed_native_backup_job_version;
-    if (parsed.value.native_backup) |value| {
-        if (value == .object) {
-            if (value.object.get("manifest_policy")) |policy| {
-                if (policy != .null) return signed_native_backup_job_version;
-            }
-        }
-    }
-    if (parsed.value.format_version == native_backup_job_version or parsed.value.native_backup != null or
-        std.mem.eql(u8, parsed.value.source_kind orelse "", "native_encrypted_table")) return native_backup_job_version;
-    return null;
-}
-
-pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
-    return (try nativeBackupVersion(alloc, encoded)) != null;
+    const probe = parsed.value;
+    return probe.native_backup != .null or
+        (probe.format_version == .integer and probe.format_version.integer == native_backup_job_version) or
+        (probe.source_kind == .string and std.mem.eql(u8, probe.source_kind.string, "native_encrypted_table"));
 }
 
 pub fn isCompletedNativeBackup(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
@@ -107,7 +80,8 @@ pub fn isCompletedNativeBackup(alloc: std.mem.Allocator, encoded: []const u8) er
     };
     defer parsed.deinit();
     const binding = parsed.value.native_backup orelse return false;
-    return parsed.value.format_version == binding.formatVersion() and
+    return parsed.value.format_version == native_backup_job_version and binding.valid() and
+        std.mem.eql(u8, parsed.value.source_kind orelse "", "native_encrypted_table") and
         std.mem.eql(u8, parsed.value.phase orelse "", "succeeded");
 }
 
@@ -204,6 +178,10 @@ pub fn split(alloc: std.mem.Allocator, encoded: []const u8) !Split {
     if (tree.value != .object) return .{ .record = try alloc.dupe(u8, encoded) };
     const v = tree.value.object.get("format_version") orelse return .{ .record = try alloc.dupe(u8, encoded) };
     if (v != .integer or v.integer != version) return .{ .record = try alloc.dupe(u8, encoded) };
+    if ((tree.value.object.get("native_backup") orelse .null) != .null) return error.CorruptRestoreJobStore;
+    if (tree.value.object.get("source_kind")) |kind| {
+        if (kind == .string and std.mem.eql(u8, kind.string, "native_encrypted_table")) return error.CorruptRestoreJobStore;
+    }
     if (tree.value.object.get("cluster_binding_deflate")) |compressed_input| {
         if (compressed_input != .string or tree.value.object.get("cluster_binding") != null) return error.CorruptRestoreJobStore;
         const compressed = try alloc.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(compressed_input.string));
@@ -237,6 +215,8 @@ pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?
         else => null,
     } else null;
     defer if (existing) |parsed| parsed.deinit();
+    if (existing == null and previous != null and try requiresNativeBackupVersion(alloc, previous.?))
+        return error.CorruptRestoreJobStore;
     const prior_pin = if (existing) |parsed| parsed.value.native_backup else null;
     var wanted = std.json.parseFromSlice(Header, alloc, next, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -247,17 +227,24 @@ pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?
     };
     defer wanted.deinit();
     const next_pin = wanted.value.native_backup;
-    const version_is_native = wanted.value.format_version == native_backup_job_version or wanted.value.format_version == signed_native_backup_job_version;
+    const version_is_native = wanted.value.format_version == native_backup_job_version;
+    if (wanted.value.format_version > version and !version_is_native) return error.CorruptRestoreJobStore;
     if (version_is_native != (next_pin != null) or
         std.mem.eql(u8, wanted.value.source_kind orelse "", "native_encrypted_table") != (next_pin != null))
         return error.CorruptRestoreJobStore;
     if (next_pin) |pin| {
-        if (!pin.valid() or wanted.value.format_version != pin.formatVersion() or wanted.value.cluster_binding_sha256 != null)
+        if (!pin.valid() or wanted.value.cluster_binding_sha256 != null)
             return error.CorruptRestoreJobStore;
     }
     if (previous != null and !std.meta.eql(prior_pin, next_pin)) return error.CorruptRestoreJobStore;
-    if (prior_pin != null and existing.?.value.cancel_requested and !wanted.value.cancel_requested)
-        return error.CorruptRestoreJobStore;
+    if (prior_pin != null) {
+        const prior = existing.?.value;
+        if (prior.cancel_requested and !wanted.value.cancel_requested) return error.CorruptRestoreJobStore;
+        // Completion is sealed atomically with publication. Standby replay
+        // may repeat those bytes, but it cannot restart the same job.
+        if (std.mem.eql(u8, prior.phase orelse "", "succeeded") and !std.mem.eql(u8, previous.?, next))
+            return error.CorruptRestoreJobStore;
+    }
     const hash = wanted.value.cluster_binding_sha256 orelse return;
     const current = if (existing) |parsed| parsed.value.cluster_binding_sha256 else null;
     if (!std.mem.eql(u8, hash, current orelse return error.CorruptRestoreJobStore))
@@ -321,40 +308,51 @@ test "restore runtime store persists checkpoints and requeues interrupted work r
         },
     };
     const original: Header = .{
-        .format_version = signed_native_backup_job_version,
+        .format_version = native_backup_job_version,
         .source_kind = "native_encrypted_table",
         .phase = "queued",
         .native_backup = pin,
     };
     const queued = try std.json.Stringify.valueAlloc(a, original, .{});
     defer a.free(queued);
-    try std.testing.expectEqual(@as(?u32, signed_native_backup_job_version), try nativeBackupVersion(a, queued));
+    try std.testing.expect(try requiresNativeBackupVersion(a, queued));
     try validateReference(a, queued, null);
-    const malformed = "{\"format_version\":8,\"native_backup\":\"invalid\"}";
-    try std.testing.expectEqual(@as(?u32, signed_native_backup_job_version), try nativeBackupVersion(a, malformed));
-    try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, malformed, null));
+    for ([_][]const u8{
+        "{\"format_version\":8,\"native_backup\":\"invalid\"}",
+        "{\"format_version\":false,\"source_kind\":\"native_encrypted_table\"}",
+        "{\"format_version\":8,\"source_kind\":42}",
+        "{\"format_version\":{},\"native_backup\":{}}",
+        "{\"format_version\":8,\"format_version\":6}",
+    }) |malformed| {
+        try std.testing.expect(try requiresNativeBackupVersion(a, malformed));
+        try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, malformed, null));
+        try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, "{}", malformed));
+    }
     var changed = original;
     changed.phase = "succeeded";
     const completed = try std.json.Stringify.valueAlloc(a, changed, .{});
     defer a.free(completed);
     try validateReference(a, completed, queued);
     try std.testing.expect(try isCompletedNativeBackup(a, completed));
+    try validateReference(a, completed, completed);
+    try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, queued, completed));
 
-    changed.native_backup.?.manifest_policy.?.generation += 1;
+    changed.native_backup.?.manifest_policy.generation += 1;
     const replaced = try std.json.Stringify.valueAlloc(a, changed, .{});
     defer a.free(replaced);
     try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, replaced, queued));
 
-    changed.native_backup.?.manifest_policy = null;
-    const missing = try std.json.Stringify.valueAlloc(a, changed, .{});
+    var tree = try std.json.parseFromSlice(std.json.Value, a, completed, .{});
+    defer tree.deinit();
+    try std.testing.expect(tree.value.object.getPtr("native_backup").?.object.orderedRemove("manifest_policy"));
+    const missing = try std.json.Stringify.valueAlloc(a, tree.value, .{});
     defer a.free(missing);
+    try std.testing.expect(try requiresNativeBackupVersion(a, missing));
+    try std.testing.expect(!try isCompletedNativeBackup(a, missing));
     try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, missing, null));
-
-    changed.format_version = native_backup_job_version;
+    try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, missing, queued));
+    changed.format_version = version;
     const downgraded = try std.json.Stringify.valueAlloc(a, changed, .{});
     defer a.free(downgraded);
-    try std.testing.expect(std.mem.indexOf(u8, downgraded, "manifest_policy") == null);
-    try std.testing.expectEqual(@as(?u32, native_backup_job_version), try nativeBackupVersion(a, downgraded));
-    try validateReference(a, downgraded, null);
-    try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, downgraded, queued));
+    try std.testing.expectError(error.CorruptRestoreJobStore, validateReference(a, downgraded, null));
 }

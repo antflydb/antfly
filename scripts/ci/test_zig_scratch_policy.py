@@ -3480,6 +3480,28 @@ class HybridProofPolicy(unittest.TestCase):
                     flow.index("proofs.lookupVerifier(reader,group,confirmed)"),
                 )
 
+    def test_native_publication_requires_both_signers_before_exposing_a_ref(self):
+        root = ROOT / "antfly/src"
+        writer = (root / "api/native_backup_repository.zig").read_text()
+        publish = function_flow(writer, "publish")
+        self.assertNotIn("signers: ?ManifestSigners", writer)
+        self.assertLess(
+            publish.index(".requireSigning("), publish.index("transfer.createScratch(")
+        )
+        self.assertLess(
+            publish.index("repository.attestPublication("),
+            publish.index("repository.finishPublication("),
+        )
+        self.assertNotIn("if(self.signers)", publish)
+        signers = (root / "storage/native_backup_signers.zig").read_text()
+        self.assertIn(
+            "configuredorelsereturnerror.NativeBackupManifestSigningRequired",
+            function_flow(signers, "requireSigning"),
+        )
+        inputs = (root / "api/restore_job_inputs.zig").read_text()
+        self.assertNotIn("manifest_policy: ?", inputs)
+        self.assertNotIn("signed_native_backup_job_version", inputs)
+
     def test_signed_restore_uses_the_admitted_policy_through_recovery(self):
         root = ROOT / "antfly/src"
 
@@ -3488,9 +3510,16 @@ class HybridProofPolicy(unittest.TestCase):
 
         source = "api/native_backup_recovery.zig"
         self.assertIn(
-            ".manifest_policy=snapshot.manifest_pin.policy",
+            ".manifest_policy=snapshot.manifest_pin.policyorelsereturnerror.NativeRestoreManifestRequired",
             flow(source, "pinResolvedSnapshot"),
         )
+        for operation in ("prepare", "pinSource"):
+            with self.subTest(operation=operation):
+                entry = flow(source, operation)
+                self.assertLess(
+                    entry.index("error.NativeRestoreManifestRequired"),
+                    entry.index("repository.resolveSnapshot("),
+                )
         request = flow("api/restore_jobs.zig", "requestFingerprintAlloc")
         view = flow("api/http_server.zig", "restoreJobViewFromStateAlloc")
         self.assertIn("if(state.native_backup)|pin|pin.manifest_policyelsenull", view)

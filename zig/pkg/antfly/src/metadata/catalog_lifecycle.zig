@@ -99,21 +99,16 @@ pub fn supportsDecoder(version: u16) bool {
     };
 }
 
-/// A new signed job atomically installs the group-wide manifest policy.
-/// Progress only updates a pinned job. Unsigned jobs still require the
-/// cleanup identity needed to drain an interrupted restore.
+/// All encrypted native operations require voters able to enforce
+/// the admitted repository identity through retries and restore cleanup.
 pub fn nativeRestoreJobDecoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
     const inputs = @import("../api/restore_job_inputs.zig");
     const record = switch (command) {
         .create_restore_job, .upsert_restore_job => |job| job,
         else => return null,
     };
-    const version = try inputs.nativeBackupVersion(a, record.value) orelse return null;
-    if (version != inputs.signed_native_backup_job_version) return protocol.native_primary_restore_cleanup_version;
-    return if (command == .create_restore_job)
-        proof.GroupFloor.signed_manifest.version()
-    else
-        protocol.signed_native_backup_restore_version;
+    if (!try inputs.requiresNativeBackupVersion(a, record.value)) return null;
+    return proof.GroupFloor.signed_manifest.version();
 }
 
 /// Both voter admission and conditional submission use the wire payload's

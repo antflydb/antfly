@@ -5284,12 +5284,12 @@ test "native primary preparation coordinator requires setting authority" {
         .key = "\x00\x00__api_restore_jobs__:0000000000000001",
         .value = "{\"source_kind\":\"native_encrypted_table\"}",
     } };
-    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, native_job));
-    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_cleanup_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, native_job));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = native_job.create_restore_job }));
     var signed_native_job = native_job;
     signed_native_job.create_restore_job.value = "{\"format_version\":8,\"source_kind\":\"native_encrypted_table\"}";
     try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, signed_native_job));
-    try std.testing.expectEqual(metadata_topology_protocol.signed_native_backup_restore_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_manifest_required_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .upsert_restore_job = signed_native_job.create_restore_job }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
     const restore_wire = try std.json.Stringify.valueAlloc(a, .{

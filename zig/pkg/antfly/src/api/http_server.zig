@@ -2107,10 +2107,9 @@ pub const ApiHttpServerConfig = struct {
     /// Trusted signer connections owned by this server's configuration.
     native_backup_manifest_signing: ?@import("native_backup_repository.zig").ManifestSigning = null,
     native_backup_manifest_signer_endpoints: ?*@import("native_backup_repository.zig").HostedSignerConfiguration = null,
-    require_native_backup_manifest_signing: bool = false,
     required_native_backup_publication_policy: ?@import("../storage/backup_manifest_attestation.zig").PublicationPolicy = null,
     /// Trusted recovery configuration. Its owner outlives the API server.
-    native_restore_manifest_verifier: ?*@import("../storage/backup_manifest_attestation.zig").RecoveryPolicy = null,
+    native_restore_manifest_verifier: ?@import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.Verification = null,
     native_restore_keyring_file: ?[]const u8 = null,
     session_ttl_ns: ?u64 = null,
     session_cleanup_interval_ns: ?u64 = null,
@@ -4715,30 +4714,37 @@ pub const ApiHttpServer = struct {
         return self.sharedApiFilesystemIo() orelse fallback;
     }
 
+    /// A missing native-only prerequisite must not change the result for
+    /// ordinary tables. The configured path already resolves the plan while
+    /// fencing the capture, so only probe here on configuration errors.
+    fn requireNativeBackupTable(self: *ApiHttpServer, table: []const u8, request: api_operation.RequestContext) !void {
+        const plan = try self.source.systemCatalog(self.alloc, request, .{ .native_primary_backup_plan = table });
+        defer self.alloc.free(plan);
+        if (std.mem.eql(u8, plan, "null")) return error.TableNotFound;
+    }
+
     /// Internal repository coordinator for a catalog-authorized native table.
     pub fn publishNativeBackupToRepository(self: *ApiHttpServer, table: []const u8, backup_id: []const u8, location: *backups_api.BackupLocation, keyring_path: []const u8, request: api_operation.RequestContext) ![64]u8 {
+        const context = try self.boundedBackupRequest(request);
         const inline_signing = self.cfg.native_backup_manifest_signing;
         const signer_endpoints = self.cfg.native_backup_manifest_signer_endpoints;
         if (inline_signing != null and signer_endpoints != null) return error.InvalidBackupSignerConfiguration;
-        const backup_signing = @import("../storage/native_backup_signers.zig");
-        const required = self.cfg.required_native_backup_publication_policy;
-        try backup_signing.requireSigning(
-            self.cfg.require_native_backup_manifest_signing,
-            if (required) |policy| policy.signers else null,
-            if (signer_endpoints) |configured| &configured.policy else if (inline_signing) |configured| configured.authentication.policy else null,
-        );
-        const required_cipher = try backup_signing.requiredWriteCipher(required);
-        const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
-        const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
-        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
         const native_repository = @import("native_backup_repository.zig");
         var endpoint_signers: native_repository.HostedSigners = undefined;
         const signing = if (signer_endpoints) |configured| endpoints: {
             endpoint_signers = .init(configured, self.alloc, self.sharedApiNetworkIo() orelse return error.HttpExecutorUnavailable);
             break :endpoints endpoint_signers.signing(configured);
-        } else inline_signing;
+        } else inline_signing orelse {
+            try self.requireNativeBackupTable(table, context);
+            return error.NativeBackupManifestSigningRequired;
+        };
+        const required = self.cfg.required_native_backup_publication_policy;
+        const required_cipher = try @import("../storage/native_backup_signers.zig").requiredWriteCipher(required);
+        const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
+        const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
+        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
         var backend = adapter.backend();
-        if (signing) |configured| backend.attestation = configured.authentication;
+        backend.attestation = signing.authentication;
         const publisher: native_repository.Coordinator = .{
             .source = self.source,
             .transfer_client = .{
@@ -4749,12 +4755,13 @@ pub const ApiHttpServer = struct {
             .backend = backend,
             .io = io,
             .staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable,
-            .signers = if (signing) |configured| configured.signers else null,
+            .signers = signing.signers,
+            .required_signers = if (required) |policy| policy.signers else null,
             .catalog_keyring_path = keyring_path,
             .tenant_profile = self.tenantProfile(),
             .required_cipher = required_cipher,
         };
-        return publisher.publish(self.alloc, table, backup_id, try self.boundedBackupRequest(request));
+        return publisher.publish(self.alloc, table, backup_id, context);
     }
 
     /// Authenticate the complete source backup before opening destination owners.
@@ -4762,10 +4769,10 @@ pub const ApiHttpServer = struct {
         return self.prepareNativeBackupSource(location, backup_id, null, keyrings, request);
     }
 
-    fn nativeRestoreManifestAuthentication(self: *ApiHttpServer, pinned: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin) !?@import("../storage/backup_repository.zig").ManifestAuthentication {
+    fn nativeRestoreManifestAuthentication(self: *ApiHttpServer, pinned: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin) !@import("../storage/backup_repository.zig").ManifestAuthentication {
         const recovery = self.cfg.native_restore_manifest_verifier orelse
-            return if (pinned == null) null else error.BackupAttestationPolicyUnavailable;
-        return .{ .policy = try recovery.select(pinned), .verifier = recovery.provider.verifier() };
+            return if (pinned == null) error.NativeRestoreManifestRequired else error.BackupAttestationPolicyUnavailable;
+        return .{ .policy = try recovery.select(pinned), .verifier = recovery.verifier };
     }
 
     fn prepareNativeBackupSource(self: *ApiHttpServer, location: *backups_api.BackupLocation, backup_id: []const u8, pinned: ?@import("native_backup_recovery.zig").SourcePin, keyrings: @import("native_backup_recovery.zig").Keyrings, request: api_operation.RequestContext) !@import("native_backup_recovery.zig").Prepared {
@@ -20275,10 +20282,8 @@ pub const ApiHttpServer = struct {
         if (expected_fence != null) return error.CatalogChanged;
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return error.NotLeader;
         const keyring = self.cfg.native_backup_catalog_keyring_file orelse {
-            const plan = self.source.systemCatalog(self.alloc, operation_request, .{ .native_primary_backup_plan = table_name }) catch |err|
-                return publicNativeBackupFailure(err);
-            defer self.alloc.free(plan);
-            return if (std.mem.eql(u8, plan, "null")) error.NotFound else error.NativeBackupUnavailable;
+            self.requireNativeBackupTable(table_name, operation_request) catch |err| return publicNativeBackupFailure(err);
+            return error.NativeBackupUnavailable;
         };
         if (format != .portable) return error.NativeBackupRequiresPortableFormat;
         _ = self.publishNativeBackupToRepository(table_name, backup_id, location, keyring, operation_request) catch |err|
@@ -31612,6 +31617,9 @@ pub const ApiHttpServer = struct {
             self.cfg.session_executor == null or self.cfg.internal_service_secret == null or self.cfg.internal_service_issuer == null or
             self.cfg.effectiveSettingAuthority() == null)
             return try contextualRetryableJsonErrorResponse(self.alloc, 503, "encrypted document restore requires a configured cluster recovery worker");
+        // Idempotent admission replay above needs no repository access.
+        // All new jobs require the trusted host policy before taking a lease.
+        const authentication = self.nativeRestoreManifestAuthentication(null) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         var location = backups_api.openBackupLocationWithOptions(self.alloc, request.location, .{
             .secret_store = self.cfg.secret_store,
             .node_config = self.cfg.node_config,
@@ -31627,7 +31635,7 @@ pub const ApiHttpServer = struct {
         const backup_repository = @import("../storage/backup_repository.zig");
         const recovery = @import("native_backup_recovery.zig");
         var backend = repository.backend();
-        backend.attestation = try self.nativeRestoreManifestAuthentication(null);
+        backend.attestation = authentication;
         var owner: ?backup_repository.SnapshotRetentionOwner = null;
         var retained_digest: ?[64]u8 = null;
         var may_be_admitted = false;
@@ -75507,6 +75515,7 @@ test "native backup repository publishes only complete current encrypted capture
                     }, .{});
                 },
                 .native_primary_backup_plan => |name| {
+                    if (std.mem.eql(u8, name, "ordinary")) return alloc.dupe(u8, "null");
                     try std.testing.expectEqualStrings(plan.table.name, name);
                     self.plan_reads += 1;
                     var visible = plan;
@@ -75718,6 +75727,83 @@ test "native backup repository publishes only complete current encrypted capture
     }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog } }, null, null);
     defer server.deinit();
 
+    const Attestation = repository.manifest_attestation;
+    const Dsa = std.crypto.sign.mldsa.MLDSA87;
+    const Signers = struct {
+        pair: Dsa.KeyPair,
+        mldsa_calls: usize = 0,
+        slhdsa_calls: usize = 0,
+        available: bool = false,
+
+        fn mldsa(ptr: *anyopaque, statement: *const [Attestation.statement_bytes]u8, out: *[Attestation.mldsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            self.mldsa_calls += 1;
+            out.* = (try self.pair.signWithContext(statement, null, Attestation.signature_context)).toBytes();
+        }
+
+        fn slhdsa(ptr: *anyopaque, _: *const [Attestation.statement_bytes]u8, out: *[Attestation.slhdsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            self.slhdsa_calls += 1;
+            if (!self.available) return error.BackupAttestationSignerUnavailable;
+            out.* = @splat(3);
+        }
+
+        fn verifySlh(_: *anyopaque, key: *const [64]u8, _: *const [Attestation.statement_bytes]u8, signature: *const [Attestation.slhdsa_signature_bytes]u8) callconv(.c) Attestation.SlhDsaSha2_256sVerifier.Outcome {
+            return if (key[0] == 7 and signature[0] == 3) .valid else .invalid;
+        }
+    };
+    var signers: Signers = .{ .pair = try Dsa.KeyPair.generateDeterministic(@splat(8)), .available = true };
+    const policy: Attestation.Policy = .{
+        .repository_id = @splat(6),
+        .generation = 2,
+        .mldsa_public_key = signers.pair.public_key.toBytes(),
+        .slhdsa_public_key = @splat(7),
+    };
+    const authentication: repository.ManifestAuthentication = .{
+        .policy = &policy,
+        .verifier = .{ .context = &signers, .verify = Signers.verifySlh },
+    };
+    const signing: native_repo.ManifestSigning = .{
+        .authentication = authentication,
+        .signers = .{
+            .mldsa = .{ .ptr = &signers, .sign = Signers.mldsa },
+            .slhdsa = .{ .ptr = &signers, .sign = Signers.slhdsa },
+        },
+    };
+    var strict_backend = backend;
+    strict_backend.attestation = authentication;
+
+    // A missing signer must not claim a non-native table. Native requests
+    // fail before opening a shard, even without a separate policy pin.
+    try std.testing.expectError(error.TableNotFound, server.publishNativeBackupToRepository("ordinary", "ordinary", &location, keyring_path, .{}));
+    try std.testing.expectError(error.NativeBackupManifestSigningRequired, server.publishNativeBackupToRepository("accounts", "unsigned", &location, keyring_path, .{}));
+    try std.testing.expectEqual(@as(usize, 0), fixture.streams);
+    try std.testing.expect(!try backend.contains(backend.context, "refs/unsigned"));
+
+    // Direct coordinator users also need the repository verifier. Supplying
+    // both callbacks alone must not make an unsigned backend publishable.
+    const unverified: native_repo.Coordinator = .{
+        .source = server.source,
+        .transfer_client = .{
+            .executor = server.cfg.session_executor.?,
+            .secret = server.cfg.internal_service_secret.?,
+            .issuer = server.cfg.internal_service_issuer.?,
+        },
+        .backend = backend,
+        .io = io,
+        .staging_root = root,
+        .catalog_keyring_path = keyring_path,
+        .signers = signing.signers,
+    };
+    try std.testing.expectError(error.NativeBackupManifestSigningRequired, unverified.publish(a, "accounts", "unverified", .{}));
+    try std.testing.expectEqual(@as(usize, 0), fixture.streams);
+    try std.testing.expectEqual(@as(usize, 0), signers.mldsa_calls);
+    try std.testing.expectEqual(@as(usize, 0), signers.slhdsa_calls);
+    try std.testing.expect(!try backend.contains(backend.context, "refs/unverified"));
+
+    server.cfg.native_backup_manifest_signing = signing;
     {
         node_config.tenant_isolation = .{ .tables = &.{.{ .table_id = 7, .policy_generation = 1, .catalog_epoch = 1 }} };
         defer node_config.tenant_isolation = null;
@@ -75737,8 +75823,9 @@ test "native backup repository publishes only complete current encrypted capture
     const digest = try server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{});
     try std.testing.expectEqual(@as(usize, 2), fixture.plan_reads);
     try std.testing.expectEqual(@as(usize, 2), fixture.streams);
-    var committed = try repository.resolveSnapshot(a, backend, "daily");
+    var committed = try repository.resolveSnapshot(a, strict_backend, "daily");
     defer committed.deinit();
+    try std.testing.expectEqual(policy.pin(), committed.manifest_pin.policy.?);
     const manifest = committed.manifest.value;
     try std.testing.expectEqualStrings(&digest, committed.ref.value.manifest_sha256);
     try std.testing.expectEqualStrings(native_repo.representation, manifest.compatibility.storage_engine);
@@ -75765,6 +75852,10 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectError(error.BackupAlreadyExists, server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{}));
 
     const assigned_keys = @import("native_backup_recovery.zig").Keyrings{ .catalog = keyring_path, .shards = keyring_path };
+    try std.testing.expectError(error.NativeRestoreManifestRequired, server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{}));
+    try std.testing.expectError(error.NativeRestoreManifestRequired, @import("native_backup_recovery.zig").pinSource(a, backend, "daily"));
+    const active_verifier: Attestation.RecoveryPolicy.RetainedEntry = .{ .policy = policy, .pin = policy.pin() };
+    server.cfg.native_restore_manifest_verifier = .{ .active = &active_verifier, .verifier = authentication.verifier };
     {
         var recovered = try server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{});
         defer recovered.deinit();
@@ -75778,7 +75869,11 @@ test "native backup repository publishes only complete current encrypted capture
         var manifest_digest: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&manifest_digest, &digest);
         fixture.restore_manifest = manifest_digest;
-        const pinned_source = try @import("native_backup_recovery.zig").pinSource(a, backend, "daily");
+        const pinned_source = try @import("native_backup_recovery.zig").pinSource(a, strict_backend, "daily");
+        try std.testing.expectEqual(policy.pin(), pinned_source.manifest_policy);
+        var wrong_generation = pinned_source;
+        wrong_generation.manifest_policy.generation += 1;
+        try std.testing.expectError(error.BackupAttestationPolicyChanged, server.prepareNativeBackupSource(&location, "daily", wrong_generation, assigned_keys, .{ .setting_admin = true }));
         try std.testing.expectEqual(try recovered.restoreSource(), pinned_source.source);
         var prepared_again = try server.prepareNativeBackupSource(&location, "daily", pinned_source, assigned_keys, .{ .setting_admin = true });
         defer prepared_again.deinit();
@@ -75884,56 +75979,15 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqual(@as(u16, 400), try Fixture.publicBackup(&server, public_url, physical_body));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expect(!try backend.contains(backend.context, "refs/physical"));
-    server.cfg.require_native_backup_manifest_signing = true;
+    server.cfg.native_backup_manifest_signing = null;
     try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
 
-    const Attestation = repository.manifest_attestation;
-    const Dsa = std.crypto.sign.mldsa.MLDSA87;
-    const Signers = struct {
-        pair: Dsa.KeyPair,
-        mldsa_calls: usize = 0,
-        slhdsa_calls: usize = 0,
-        available: bool = false,
-
-        fn mldsa(ptr: *anyopaque, statement: *const [Attestation.statement_bytes]u8, out: *[Attestation.mldsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try context.ensureActive();
-            self.mldsa_calls += 1;
-            out.* = (try self.pair.signWithContext(statement, null, Attestation.signature_context)).toBytes();
-        }
-
-        fn slhdsa(ptr: *anyopaque, _: *const [Attestation.statement_bytes]u8, out: *[Attestation.slhdsa_signature_bytes]u8, context: api_operation.RequestContext) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try context.ensureActive();
-            self.slhdsa_calls += 1;
-            if (!self.available) return error.BackupAttestationSignerUnavailable;
-            out.* = @splat(3);
-        }
-
-        fn verifySlh(_: *anyopaque, key: *const [64]u8, _: *const [Attestation.statement_bytes]u8, signature: *const [Attestation.slhdsa_signature_bytes]u8) callconv(.c) Attestation.SlhDsaSha2_256sVerifier.Outcome {
-            return if (key[0] == 7 and signature[0] == 3) .valid else .invalid;
-        }
-    };
-    var signers: Signers = .{ .pair = try Dsa.KeyPair.generateDeterministic(@splat(8)) };
-    const policy: Attestation.Policy = .{
-        .repository_id = @splat(6),
-        .generation = 2,
-        .mldsa_public_key = signers.pair.public_key.toBytes(),
-        .slhdsa_public_key = @splat(7),
-    };
-    const authentication: repository.ManifestAuthentication = .{
-        .policy = &policy,
-        .verifier = .{ .context = &signers, .verify = Signers.verifySlh },
-    };
-    server.cfg.native_backup_manifest_signing = .{
-        .authentication = authentication,
-        .signers = .{
-            .mldsa = .{ .ptr = &signers, .sign = Signers.mldsa },
-            .slhdsa = .{ .ptr = &signers, .sign = Signers.slhdsa },
-        },
-    };
+    server.cfg.native_backup_manifest_signing = signing;
+    signers.available = false;
+    signers.mldsa_calls = 0;
+    signers.slhdsa_calls = 0;
     var required_policy = policy.pin();
     required_policy.generation += 1;
     server.cfg.required_native_backup_publication_policy = .{ .signers = required_policy };
@@ -75950,12 +76004,17 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqual(@as(u16, 201), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expectEqual(@as(usize, 2), signers.mldsa_calls);
     try std.testing.expectEqual(@as(usize, 2), signers.slhdsa_calls);
-    var strict_backend = backend;
-    strict_backend.attestation = authentication;
     var signed = try repository.resolveSnapshot(a, strict_backend, "public");
     defer signed.deinit();
     try std.testing.expectEqual(policy.pin(), signed.manifest_pin.policy.?);
     try std.testing.expectEqual(@as(u16, 409), try Fixture.publicBackup(&server, public_url, public_body));
+    {
+        const original_pair = signers.pair;
+        defer signers.pair = original_pair;
+        signers.pair = try Dsa.KeyPair.generateDeterministic(@splat(9));
+        try std.testing.expectError(error.InvalidBackupAttestation, server.publishNativeBackupToRepository("accounts", "wrong-signer", &location, keyring_path, .{}));
+        try std.testing.expect(!try backend.contains(backend.context, "refs/wrong-signer"));
+    }
     {
         var prepared = try server.prepareNativeBackupRecovery(&location, "public", assigned_keys, .{});
         defer prepared.deinit();

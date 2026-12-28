@@ -21158,7 +21158,7 @@ test "metadata transition decoders reject unknown enum values" {
     );
 }
 
-test "native restore manifest requirement survives snapshot recovery and fences only fresh unsigned jobs" {
+test "native restore manifest requirement survives snapshot recovery and standby replay from the first job" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -21173,29 +21173,33 @@ test "native restore manifest requirement survives snapshot recovery and fences 
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
     var activation: topology_protocol.Activation = .{ .version = topology_protocol.signed_native_backup_restore_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
-    const unsigned = restore_inputs.NativeBackupBinding{
+    const signed = restore_inputs.NativeBackupBinding{
         .source = .{ .table_id = 42, .manifest_sha256 = @splat(2) },
         .destination_policy_id = @splat(3),
+        .manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) },
     };
-    var signed = unsigned;
-    signed.manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) };
     const jobs = struct {
         fn key(arena_alloc: std.mem.Allocator, id: u64) ![]const u8 {
             return std.fmt.allocPrint(arena_alloc, restore_job_logical_prefix ++ "{x:0>16}", .{id});
         }
 
         fn encode(arena_alloc: std.mem.Allocator, id: u64, backup: restore_inputs.NativeBackupBinding, phase: []const u8) ![]const u8 {
-            return std.json.Stringify.valueAlloc(arena_alloc, .{ .format_version = backup.formatVersion(), .job_id = id, .scope = "table", .table_name = "restored", .source_kind = "native_encrypted_table", .phase = phase, .native_backup = backup }, .{});
+            return std.json.Stringify.valueAlloc(arena_alloc, .{ .format_version = restore_inputs.native_backup_job_version, .job_id = id, .scope = "table", .table_name = "restored", .source_kind = "native_encrypted_table", .phase = phase, .native_backup = backup }, .{});
         }
     };
-    const legacy_job = try jobs.key(a, 1);
-    const legacy_signed_job = try jobs.key(a, 2);
-    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = legacy_job, .value = try jobs.encode(a, 1, unsigned, "queued") } });
-    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = legacy_signed_job, .value = try jobs.encode(a, 2, signed, "queued") } });
+    const first = try jobs.key(a, 3);
+    const first_record = try jobs.encode(a, 3, signed, "queued");
+    try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = first, .value = first_record } });
+    try std.testing.expect((try store.getRestoreJobRecord(a, group, first)) == null);
     try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
 
     activation.version = topology_protocol.native_restore_manifest_required_version;
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    const unadmitted = try jobs.key(a, 5);
+    const late_progress = try jobs.encode(a, 5, signed, "running");
+    try store.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = unadmitted, .value = late_progress } });
+    try std.testing.expect((try store.getRestoreJobRecord(a, group, unadmitted)) == null);
+    try std.testing.expect(!try store.nativeRestoreManifestRequired(group));
     const before = try store.snapshotBuilder().buildSnapshot(a, group);
     try store.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = try jobs.key(a, 3), .value = try jobs.encode(a, 3, signed, "queued") } });
     try std.testing.expect(try store.nativeRestoreManifestRequired(group));
@@ -21206,7 +21210,9 @@ test "native restore manifest requirement survives snapshot recovery and fences 
     try std.testing.expectError(error.InvalidMetadataSnapshot, replica.snapshotBuilder().installSnapshot(a, group, 2, before));
     try std.testing.expect(try replica.nativeRestoreManifestRequired(group));
     const fresh = try jobs.key(a, 4);
-    const unsigned_record = try jobs.encode(a, 4, unsigned, "queued");
+    var invalid = signed;
+    invalid.manifest_policy.generation = 0;
+    const invalid_record = try jobs.encode(a, 4, invalid, "queued");
     const marker = ApplyStore.metadata_hot_standby;
     var standby = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-standby", .{root}) });
     defer standby.deinit();
@@ -21237,9 +21243,9 @@ test "native restore manifest requirement survives snapshot recovery and fences 
         var key_buf: [256]u8 = undefined;
         switch (scenario) {
             0 => try txn.delete(policy_key),
-            1 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 4), unsigned_record),
-            2 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, unsigned, "running")),
-            else => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 1), try jobs.encode(a, 1, unsigned, "running")),
+            1 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 4), invalid_record),
+            2 => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, invalid, "running")),
+            else => try txn.put(try ApplyStore.nativeRestoreJobKey(&key_buf, group, 3), try jobs.encode(a, 3, signed, "running")),
         }
         txn.mutation_capture = null;
         const payload = try marker.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 2, .group_id = group, .count = 0 });
@@ -21254,8 +21260,10 @@ test "native restore manifest requirement survives snapshot recovery and fences 
     defer recovered.deinit();
     try recovered.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, seed.size_bytes);
     try std.testing.expect(try recovered.nativeRestoreManifestRequired(group));
-    try std.testing.expectEqualStrings(try jobs.encode(a, 1, unsigned, "running"), (try recovered.getRestoreJobRecord(a, group, legacy_job)).?);
-    try recovered.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = unsigned_record } });
+    try recovered.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = unadmitted, .value = late_progress } });
+    try std.testing.expect((try recovered.getRestoreJobRecord(a, group, unadmitted)) == null);
+    try std.testing.expectEqualStrings(try jobs.encode(a, 3, signed, "running"), (try recovered.getRestoreJobRecord(a, group, first)).?);
+    try recovered.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = invalid_record } });
     try std.testing.expect((try recovered.getRestoreJobRecord(a, group, fresh)) == null);
     {
         var file = try std.Io.Dir.cwd().openFile(std.testing.io, checkpoint_path, .{ .mode = .read_write });
@@ -21265,12 +21273,12 @@ test "native restore manifest requirement survives snapshot recovery and fences 
     var stale = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}-stale", .{root}) });
     defer stale.deinit();
     try std.testing.expectError(error.InvalidMetadataHACheckpoint, stale.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, seed.size_bytes));
-    try replica.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = unsigned_record } });
-    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = fresh, .value = unsigned_record } });
+    try replica.applyStandaloneCommand(group, .{ .create_restore_job = .{ .key = fresh, .value = invalid_record } });
+    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = fresh, .value = invalid_record } });
     try std.testing.expect((try replica.getRestoreJobRecord(a, group, fresh)) == null);
-    const progress = try jobs.encode(a, 1, unsigned, "running");
-    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = legacy_job, .value = progress } });
-    try std.testing.expectEqualStrings(progress, (try replica.getRestoreJobRecord(a, group, legacy_job)).?);
+    const progress = try jobs.encode(a, 3, signed, "running");
+    try replica.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = first, .value = progress } });
+    try std.testing.expectEqualStrings(progress, (try replica.getRestoreJobRecord(a, group, first)).?);
 }
 
 test "metadata raft apply store replicates restore job records with immutable inputs" {
@@ -24336,19 +24344,13 @@ pub const ApplyStore = struct {
 
     fn validateStandbyNativeJob(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8, installs_floor: bool) !void {
         const previous = try stagingGet(txn, key);
-        const version = try restore_inputs.nativeBackupVersion(self.alloc, raw);
-        if (version == null) {
+        if (!try restore_inputs.requiresNativeBackupVersion(self.alloc, raw)) {
             if (previous) |prior| if (try restore_inputs.requiresNativeBackupVersion(self.alloc, prior)) return error.InvalidMetadataHAEffect;
             return;
         }
         try restore_inputs.validateReference(self.alloc, raw, previous);
-        const signed = version.? == restore_inputs.signed_native_backup_job_version;
-        const activation = try self.requireTopologyActivationTxn(txn, group, if (signed) topology_protocol.signed_native_backup_restore_version else topology_protocol.native_primary_restore_verification_version);
-        if (previous != null) return; // Existing unsigned jobs retain their original recovery policy.
-        const pinned = try self.nativeRestoreManifestRequiredTxn(txn, group);
-        if (!signed and (pinned or installs_floor)) return error.InvalidMetadataHAEffect;
-        if (signed and activation.version >= GroupFloor.signed_manifest.version() and !pinned and !installs_floor)
-            return error.InvalidMetadataHAEffect;
+        _ = try self.requireTopologyActivationTxn(txn, group, GroupFloor.signed_manifest.version());
+        if (!installs_floor and !try self.nativeRestoreManifestRequiredTxn(txn, group)) return error.InvalidMetadataHAEffect;
     }
 
     fn hotStandbyProofPolicies(self: *ApplyStore, txn: *docstore.DocStore.Txn) !metadata_hot_standby.ProofPolicies {
@@ -31583,7 +31585,7 @@ pub const ApplyStore = struct {
         const policy_id = table.storage.primary_key_policy_id orelse return error.InvalidCatalogRecord;
         const phase_allowed = (std.mem.eql(u8, job.phase, "running") and job.attempt_id != 0) or
             (purpose == .preparation and std.mem.eql(u8, job.phase, "queued"));
-        if (job.format_version != job.native_backup.formatVersion() or job.job_id != job_id or !phase_allowed or job.cancel_requested or
+        if (job.format_version != restore_inputs.native_backup_job_version or job.job_id != job_id or !phase_allowed or job.cancel_requested or
             !std.mem.eql(u8, job.scope, "table") or !std.mem.eql(u8, job.source_kind, "native_encrypted_table") or
             !std.mem.eql(u8, job.table_name, table.name) or
             !std.meta.eql(job.native_backup.source, source) or !std.mem.eql(u8, &job.native_backup.destination_policy_id, &policy_id.bytes))
@@ -53320,26 +53322,26 @@ pub const ApplyStore = struct {
                     if (command == .create_restore_job or try restore_inputs.isCompletedNativeBackup(self.alloc, existing)) return;
                     break :blk false;
                 } else true;
-                var records_native_cleanup = false;
+                const native_job = try restore_inputs.requiresNativeBackupVersion(self.alloc, record.value);
                 var install_manifest_floor = false;
-                if (try restore_inputs.nativeBackupVersion(self.alloc, record.value)) |version| {
-                    const signed = version == restore_inputs.signed_native_backup_job_version;
-                    const floor = if (signed)
-                        topology_protocol.signed_native_backup_restore_version
-                    else
-                        topology_protocol.native_primary_restore_verification_version;
-                    const activation = self.requireTopologyActivationTxn(txn, group_id, floor) catch |err| switch (err) {
+                if (native_job) {
+                    // An out-of-order progress write cannot admit a restore
+                    // or resurrect a completed job after retention expires.
+                    if (first_admission and command != .create_restore_job) return;
+                    _ = self.requireTopologyActivationTxn(txn, group_id, GroupFloor.signed_manifest.version()) catch |err| switch (err) {
                         error.TableTopologyProtocolUpgradeRequired => return,
                         else => return err,
                     };
-                    records_native_cleanup = command == .upsert_restore_job and activation.version >= topology_protocol.native_primary_restore_cleanup_version;
-                    if (first_admission) {
-                        const required = try self.nativeRestoreManifestRequiredTxn(txn, group_id);
-                        if (!signed and required) return;
-                        install_manifest_floor = signed and !required and activation.version >= GroupFloor.signed_manifest.version();
-                    }
+                    const required = try self.nativeRestoreManifestRequiredTxn(txn, group_id);
+                    if (!first_admission and !required) return error.InvalidRestoreJobRecord;
+                    install_manifest_floor = !required;
                 }
-                try self.putRestoreJobTxn(txn, key, record.value);
+                // Malformed admissions must neither install the group policy
+                // nor leave an invalid row that blocks consensus replay.
+                self.putRestoreJobTxn(txn, key, record.value) catch |err| {
+                    if (native_job and err == error.CorruptRestoreJobStore) return;
+                    return err;
+                };
                 if (install_manifest_floor) {
                     var policy_buf: [96]u8 = undefined;
                     try txn.put(try signed_manifest_floor.key(&policy_buf, group_id), signed_manifest_floor.marker);
@@ -53350,7 +53352,7 @@ pub const ApplyStore = struct {
                 const suffix = record.key[restore_job_logical_prefix.len..];
                 const parsed_id: ?u64 = if (suffix.len == 16) std.fmt.parseInt(u64, suffix, 16) catch null else null;
                 if (parsed_id) |job_id| {
-                    if (records_native_cleanup) try self.recordCanceledNativeRestoreTxn(txn, group_id, job_id, record.value);
+                    if (native_job and command == .upsert_restore_job) try self.recordCanceledNativeRestoreTxn(txn, group_id, job_id, record.value);
                     const refs = @import("../sql/completion_references.zig");
                     var consumer_buf: [200]u8 = undefined;
                     const consumers = try stagingGet(txn, try refs.countKey(&consumer_buf, group_id, job_id));
@@ -78036,12 +78038,9 @@ fn isRestoreJobHeader(prefix: []const u8, key: []const u8) bool {
 }
 
 fn historicalNativeJobVersion(alloc: std.mem.Allocator, raw: []const u8) !u16 {
-    const version = (try restore_inputs.nativeBackupVersion(alloc, raw)) orelse return 0;
+    if (!try restore_inputs.requiresNativeBackupVersion(alloc, raw)) return 0;
     try restore_inputs.validateReference(alloc, raw, null);
-    return if (version == restore_inputs.signed_native_backup_job_version)
-        topology_protocol.signed_native_backup_restore_version
-    else
-        topology_protocol.native_primary_restore_verification_version;
+    return GroupFloor.signed_manifest.version();
 }
 
 fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: anytype, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
@@ -78151,6 +78150,11 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (isRestoreJobHeader(restore_jobs_prefix, row.key)) {
             const floor = historicalNativeJobVersion(alloc, row.value) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+            if (floor != 0) {
+                var policy_buf: [96]u8 = undefined;
+                const required = values.get(try signed_manifest_floor.key(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+                if (!std.mem.eql(u8, required, signed_manifest_floor.marker)) return error.InvalidMetadataSnapshot;
+            }
             required_version = @max(required_version, floor);
         }
         if (std.mem.startsWith(u8, row.key, managed_range_prefix)) received_managed_ranges += 1;
@@ -79277,9 +79281,19 @@ fn verifyManagedFileCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocSt
     }
     const jobs = try restoreJobPrefixForGroup(&buf, group_id);
     var job = try cursor.seekAtOrAfter(jobs);
+    var verified_manifest_marker = false;
     while (job) |row| : (job = try cursor.next()) {
         if (!std.mem.startsWith(u8, row.key, jobs)) break;
-        if (isRestoreJobHeader(jobs, row.key)) native_version = @max(native_version, try historicalNativeJobVersion(alloc, row.value));
+        if (isRestoreJobHeader(jobs, row.key)) {
+            const floor = try historicalNativeJobVersion(alloc, row.value);
+            if (floor != 0 and !verified_manifest_marker) {
+                var policy_buf: [96]u8 = undefined;
+                const required = try ApplyStore.stagingGet(txn, try signed_manifest_floor.key(&policy_buf, group_id)) orelse return error.InvalidMetadataHACheckpoint;
+                if (!std.mem.eql(u8, required, signed_manifest_floor.marker)) return error.InvalidMetadataHACheckpoint;
+                verified_manifest_marker = true;
+            }
+            native_version = @max(native_version, floor);
+        }
     }
     if (native_version != 0) _ = try ApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, native_version);
     // Scan cohorts directly, once per range instead of once per file.
@@ -80783,6 +80797,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         .native_backup = restore_inputs.NativeBackupBinding{
             .source = restore_request.source,
             .destination_policy_id = recreate_definition.storage.primary_key_policy_id.?.bytes,
+            .manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) },
         },
     };
     const native_job_key = try restore_jobs.storageKeyAlloc(a, test_restore_job_id);
@@ -80790,7 +80805,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     restore_reservation.restore_source = restore_request.source;
     const recreate_bytes = try std.json.Stringify.valueAlloc(a, restore_reservation, .{});
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, drain_restored.nativePrimaryBirthControl(group, recreate_bytes, false));
-    upgraded.version = topology_protocol.native_primary_restore_verification_version;
+    upgraded.version = GroupFloor.signed_manifest.version();
     try drain_restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
     try std.testing.expectError(error.RestoreJobFenced, drain_restored.nativePrimaryRestorePlanJson(a, group, restore_request));
     try std.testing.expectError(error.RestoreJobFenced, drain_restored.nativePrimaryBirthControl(group, recreate_bytes, false));
@@ -80850,7 +80865,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         defer never_admitted.deinit();
         try std.testing.expect(try never_admitted.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 2), released_image));
         var early_cleanup_activation = upgraded;
-        early_cleanup_activation.version = topology_protocol.native_primary_restore_cleanup_version;
+        early_cleanup_activation.version = GroupFloor.signed_manifest.version();
         try Apply.command(&never_admitted, a, group, @intCast(release_index + 3), .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, early_cleanup_activation, .{}) });
         var failed_job = running_restore_job;
         failed_job.phase = .failed;
@@ -81185,7 +81200,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     defer canceled_restore.deinit();
     try std.testing.expect(try canceled_restore.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 15), before_restore_publication_image));
     var cleanup_activation = upgraded;
-    cleanup_activation.version = topology_protocol.native_primary_restore_cleanup_version;
+    cleanup_activation.version = GroupFloor.signed_manifest.version();
     try Apply.command(&canceled_restore, a, group, @intCast(release_index + 16), .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, cleanup_activation, .{}) });
     running_restore_job.cancel_requested = true;
     const canceled_job_bytes = try std.json.Stringify.valueAlloc(a, running_restore_job, .{});
