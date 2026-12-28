@@ -65478,9 +65478,7 @@ pub const DB = struct {
 
     const AlgebraicDocFilterRequest = struct {
         req: types.SearchRequest,
-        index: ?*@import("algebraic/index.zig").Index = null,
-        filter_doc_ids: [][]u8 = &.{},
-        exclude_doc_ids: [][]u8 = &.{},
+        key_filter: ?doc_set.ResolvedDocFilter = null,
         resolved_doc_filter: ?*doc_set.ResolvedDocFilter = null,
         resolved_doc_filter_alloc: ?Allocator = null,
         graph_memory: ?*GraphFilterMemory = null,
@@ -65488,10 +65486,7 @@ pub const DB = struct {
         graph_memory_alloc: ?Allocator = null,
 
         pub fn deinit(self: *@This()) void {
-            if (self.index) |index| {
-                index.freeDocIds(self.filter_doc_ids);
-                index.freeDocIds(self.exclude_doc_ids);
-            }
+            if (self.key_filter) |*keys| keys.deinit(self.resolved_doc_filter_alloc.?);
             if (self.resolved_doc_filter) |filter| {
                 const alloc = self.resolved_doc_filter_alloc.?;
                 filter.deinit(alloc);
@@ -65619,22 +65614,19 @@ pub const DB = struct {
             return .{ .req = req };
         }
         if (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(self.core.store, req, entry.index)) |direct| return direct;
-        var filter_doc_ids: [][]u8 = &.{};
-        errdefer entry.index.freeDocIds(filter_doc_ids);
-        var exclude_doc_ids: [][]u8 = &.{};
-        errdefer entry.index.freeDocIds(exclude_doc_ids);
-        var changed = false;
+        var keys = doc_set.ResolvedDocFilter{};
+        defer keys.deinit(self.alloc);
         var filter_json_resolved = false;
         var exclusion_json_resolved = false;
-        var filter_supported = req.filter_doc_ids_positive or req.filter_doc_ids.len > 0;
         var filter_bindings = std.ArrayListUnmanaged(@import("algebraic/index.zig").Index.FilterBinding).empty;
         defer {
             for (filter_bindings.items) |*binding| binding.set.deinit(entry.index);
             filter_bindings.deinit(entry.index.alloc);
         }
 
-        if (filter_supported) filter_doc_ids = try dupeAlgebraicDocIds(entry.index.alloc, req.filter_doc_ids);
-        if (req.exclude_doc_ids.len > 0) exclude_doc_ids = try dupeAlgebraicDocIds(entry.index.alloc, req.exclude_doc_ids);
+        if (req.filter_doc_ids_positive or req.filter_doc_ids.len > 0)
+            keys.include = try doc_set.cloneDocKeysAlloc(self.alloc, req.filter_doc_ids);
+        keys.exclude = try doc_set.cloneDocKeysAlloc(self.alloc, req.exclude_doc_ids);
 
         for (req.doc_filter_bindings) |binding| {
             if (binding.name.len == 0 or binding.filter_query_json.len == 0) return error.InvalidArgument;
@@ -65660,50 +65652,27 @@ pub const DB = struct {
             set = .{};
         }
 
-        if (req.filter_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.filter_query_json, filter_bindings.items, req.parsed_filter)) |set| {
-                var owned_set = set;
-                defer owned_set.deinit(entry.index);
-                if (owned_set.include) |ids| {
-                    if (filter_supported) {
-                        const intersected = try intersectAlgebraicDocIds(entry.index.alloc, filter_doc_ids, ids);
-                        entry.index.freeDocIds(filter_doc_ids);
-                        filter_doc_ids = intersected;
-                    } else {
-                        filter_doc_ids = try dupeAlgebraicDocIds(entry.index.alloc, ids);
-                    }
-                    filter_supported = true;
-                    changed = true;
-                }
-                if (owned_set.exclude.len > 0) {
-                    const merged = try unionAlgebraicDocIds(entry.index.alloc, exclude_doc_ids, owned_set.exclude);
-                    entry.index.freeDocIds(exclude_doc_ids);
-                    exclude_doc_ids = merged;
-                    changed = true;
-                }
-                filter_json_resolved = true;
-            }
+        // Use the same filter algebra for the key-list and ordinal paths.
+        // In particular excluding a negative predicate restricts inclusion.
+        for ([_]bool{ false, true }) |negate| {
+            const json = if (negate) req.exclusion_query_json else req.filter_query_json;
+            if (json.len == 0) continue;
+            const parsed = if (negate) req.parsed_exclusion else req.parsed_filter;
+            var set = (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, json, filter_bindings.items, parsed)) orelse continue;
+            defer set.deinit(entry.index);
+            const part = doc_set.ResolvedDocFilter{
+                .include = if (set.include) |ids| if (ids.len > 0) .{ .doc_keys = ids } else .none else .all,
+                .exclude = if (set.exclude.len > 0) .{ .doc_keys = set.exclude } else .none,
+            };
+            const combined = (if (negate)
+                try doc_set.subtractFiltersAlloc(self.alloc, &keys, &part)
+            else
+                try doc_set.intersectFiltersAlloc(self.alloc, &keys, &part)) orelse return error.UnsupportedQueryRequest;
+            keys.deinit(self.alloc);
+            keys = combined;
+            if (negate) exclusion_json_resolved = true else filter_json_resolved = true;
         }
-        if (req.exclusion_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.exclusion_query_json, filter_bindings.items, req.parsed_exclusion)) |set| {
-                var owned_set = set;
-                defer owned_set.deinit(entry.index);
-                if (owned_set.include) |ids| {
-                    const merged = try unionAlgebraicDocIds(entry.index.alloc, exclude_doc_ids, ids);
-                    entry.index.freeDocIds(exclude_doc_ids);
-                    exclude_doc_ids = merged;
-                    changed = true;
-                }
-                if (owned_set.exclude.len > 0) {
-                    const merged = try unionAlgebraicDocIds(entry.index.alloc, exclude_doc_ids, owned_set.exclude);
-                    entry.index.freeDocIds(exclude_doc_ids);
-                    exclude_doc_ids = merged;
-                    changed = true;
-                }
-                exclusion_json_resolved = true;
-            }
-        }
-        if (!changed) {
+        if (!filter_json_resolved and !exclusion_json_resolved) {
             entry.index.recordVectorFilterUnsupported(req.require_algebraic_filter_resolution);
             self.recordUnsupportedDocSetFilterShape();
             if (req.require_algebraic_filter_resolution) return error.UnsupportedQueryRequest;
@@ -65711,14 +65680,12 @@ pub const DB = struct {
         }
 
         var next = req;
-        if (filter_supported) {
-            next.filter_doc_ids = filter_doc_ids;
-            next.filter_doc_ids_positive = true;
-        }
-        if (exclude_doc_ids.len > 0) next.exclude_doc_ids = exclude_doc_ids;
+        next.filter_doc_ids_positive = keys.include != .all;
+        next.filter_doc_ids = if (keys.include == .doc_keys) keys.include.doc_keys else &.{};
+        next.exclude_doc_ids = if (keys.exclude == .doc_keys) keys.exclude.doc_keys else &.{};
         if (filter_json_resolved) next.filter_query_json = "";
         if (exclusion_json_resolved) next.exclusion_query_json = "";
-        if (filter_bindings.items.len > 0) next.doc_filter_bindings = &.{};
+        if (next.filter_query_json.len == 0 and next.exclusion_query_json.len == 0) next.doc_filter_bindings = &.{};
         if (next.require_algebraic_filter_resolution and (next.filter_query_json.len > 0 or next.exclusion_query_json.len > 0)) {
             entry.index.recordVectorFilterUnsupported(true);
             self.recordUnsupportedDocSetFilterShape();
@@ -65731,15 +65698,15 @@ pub const DB = struct {
         resolved_filter.* = if (req.resolved_doc_filter != null)
             (try self.resolvedDocFilterForRequestNativeConstraintsAlloc(self.alloc, next)) orelse return error.UnsupportedQueryRequest
         else
-            try self.resolvedDocFilterForIdsAlloc(filter_supported, filter_doc_ids, exclude_doc_ids, req.identity_read_generation);
+            try self.resolvedDocFilterForIdsAlloc(next.filter_doc_ids_positive, next.filter_doc_ids, next.exclude_doc_ids, req.identity_read_generation);
         errdefer resolved_filter.deinit(self.alloc);
         next.resolved_doc_filter = resolved_filter;
-        entry.index.recordVectorFilterResolved(filter_doc_ids.len, exclude_doc_ids.len);
+        entry.index.recordVectorFilterResolved(next.filter_doc_ids.len, next.exclude_doc_ids.len);
+        const owned_keys = keys;
+        keys = .{};
         return .{
             .req = next,
-            .index = entry.index,
-            .filter_doc_ids = filter_doc_ids,
-            .exclude_doc_ids = exclude_doc_ids,
+            .key_filter = owned_keys,
             .resolved_doc_filter = resolved_filter,
             .resolved_doc_filter_alloc = self.alloc,
         };
@@ -65853,10 +65820,12 @@ pub const DB = struct {
                 return null;
             };
             defer query_filter.deinit(index.alloc);
-            if (!(try applyResolvedFilterIncludeAlloc(index.alloc, &filter, &query_filter))) {
+            const next_filter = (try doc_set.intersectFiltersAlloc(index.alloc, &filter, &query_filter)) orelse {
                 filter.deinit(index.alloc);
                 return null;
-            }
+            };
+            filter.deinit(index.alloc);
+            filter = next_filter;
             changed = true;
             filter_json_resolved = true;
         }
@@ -65881,14 +65850,12 @@ pub const DB = struct {
             };
             defer exclusion.deinit(index.alloc);
 
-            if (!(try unionResolvedFilterExcludeAlloc(index.alloc, &filter, &exclusion.include))) {
+            const next_filter = (try doc_set.subtractFiltersAlloc(index.alloc, &filter, &exclusion)) orelse {
                 filter.deinit(index.alloc);
                 return null;
-            }
-            if (!(try unionResolvedFilterExcludeAlloc(index.alloc, &filter, &exclusion.exclude))) {
-                filter.deinit(index.alloc);
-                return null;
-            }
+            };
+            filter.deinit(index.alloc);
+            filter = next_filter;
             changed = true;
             exclusion_json_resolved = true;
         }
@@ -66001,23 +65968,6 @@ pub const DB = struct {
         };
     }
 
-    fn applyResolvedFilterIncludeAlloc(
-        alloc: Allocator,
-        target: *doc_set.ResolvedDocFilter,
-        include_filter: *const doc_set.ResolvedDocFilter,
-    ) !bool {
-        var merged_include = (try doc_set.intersectAlloc(alloc, &target.include, &include_filter.include)) orelse return false;
-        errdefer merged_include.deinit(alloc);
-        var merged_exclude = (try doc_set.unionAlloc(alloc, &target.exclude, &include_filter.exclude)) orelse return false;
-        errdefer merged_exclude.deinit(alloc);
-
-        target.include.deinit(alloc);
-        target.exclude.deinit(alloc);
-        target.include = merged_include;
-        target.exclude = merged_exclude;
-        return true;
-    }
-
     fn intersectResolvedFilterIncludeAlloc(
         alloc: Allocator,
         target: *doc_set.ResolvedDocFilter,
@@ -66044,92 +65994,6 @@ pub const DB = struct {
 
     fn resolvedDocSetStatCount(set: *const doc_set.ResolvedDocSet) usize {
         return set.estimatedCardinality() orelse 0;
-    }
-
-    fn unionResolvedDocSetsAlloc(alloc: Allocator, left: *const doc_set.ResolvedDocSet, right: *const doc_set.ResolvedDocSet) !?doc_set.ResolvedDocSet {
-        return switch (left.*) {
-            .all => .all,
-            .none => try doc_set.cloneAlloc(alloc, right),
-            .doc_keys => |left_keys| switch (right.*) {
-                .all => .all,
-                .none => try doc_set.cloneAlloc(alloc, left),
-                .doc_keys => |right_keys| .{ .doc_keys = try unionAlgebraicDocIds(alloc, left_keys, right_keys) },
-                .ordinals, .ordinal_bitmap => null,
-            },
-            .ordinals, .ordinal_bitmap => switch (right.*) {
-                .all => .all,
-                .none => try doc_set.cloneAlloc(alloc, left),
-                .doc_keys => null,
-                .ordinals, .ordinal_bitmap => try unionOrdinalDocSetsAlloc(alloc, left, right),
-            },
-        };
-    }
-
-    fn unionOrdinalDocSetsAlloc(alloc: Allocator, left: *const doc_set.ResolvedDocSet, right: *const doc_set.ResolvedDocSet) !doc_set.ResolvedDocSet {
-        var ordinals = std.ArrayListUnmanaged(doc_set.DocOrdinal).empty;
-        defer ordinals.deinit(alloc);
-        try appendResolvedDocSetOrdinalsAlloc(alloc, &ordinals, left);
-        try appendResolvedDocSetOrdinalsAlloc(alloc, &ordinals, right);
-        return try doc_set.fromOrdinalsAlloc(alloc, ordinals.items);
-    }
-
-    fn appendResolvedDocSetOrdinalsAlloc(alloc: Allocator, out: *std.ArrayListUnmanaged(doc_set.DocOrdinal), set: *const doc_set.ResolvedDocSet) !void {
-        switch (set.*) {
-            .ordinals => |ordinals| try out.appendSlice(alloc, ordinals),
-            .ordinal_bitmap => |*bitmap| {
-                var iter = bitmap.iterator();
-                while (iter.next()) |ordinal| try out.append(alloc, ordinal);
-            },
-            .all, .none, .doc_keys => {},
-        }
-    }
-
-    fn dupeAlgebraicDocIds(alloc: Allocator, doc_ids: []const []const u8) ![][]u8 {
-        var out = try alloc.alloc([]u8, doc_ids.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (out[0..initialized]) |item| alloc.free(item);
-            if (out.len > 0) alloc.free(out);
-        }
-        for (doc_ids, 0..) |doc_id, i| {
-            out[i] = try alloc.dupe(u8, doc_id);
-            initialized += 1;
-        }
-        return out;
-    }
-
-    fn containsAlgebraicDocId(doc_ids: []const []const u8, candidate: []const u8) bool {
-        for (doc_ids) |doc_id| {
-            if (std.mem.eql(u8, doc_id, candidate)) return true;
-        }
-        return false;
-    }
-
-    fn intersectAlgebraicDocIds(alloc: Allocator, left: []const []const u8, right: []const []const u8) ![][]u8 {
-        var out = std.ArrayListUnmanaged([]u8).empty;
-        errdefer {
-            for (out.items) |item| alloc.free(item);
-            out.deinit(alloc);
-        }
-        for (left) |doc_id| {
-            if (!containsAlgebraicDocId(right, doc_id)) continue;
-            try out.append(alloc, try alloc.dupe(u8, doc_id));
-        }
-        return try out.toOwnedSlice(alloc);
-    }
-
-    fn unionAlgebraicDocIds(alloc: Allocator, left: []const []const u8, right: []const []const u8) ![][]u8 {
-        var out = std.ArrayListUnmanaged([]u8).empty;
-        errdefer {
-            for (out.items) |item| alloc.free(item);
-            out.deinit(alloc);
-        }
-        for (left) |doc_id| try out.append(alloc, try alloc.dupe(u8, doc_id));
-        for (right) |doc_id| {
-            if (containsAlgebraicDocId(out.items, doc_id)) continue;
-            try out.append(alloc, try alloc.dupe(u8, doc_id));
-        }
-        return try out.toOwnedSlice(alloc);
     }
 
     fn denseQueryMetricIndexName(self: *DB, req: types.SearchRequest) ?[]const u8 {
@@ -103054,6 +102918,52 @@ test "db resolved doc filter normalizes doc keys before composing native ids" {
     })) orelse return error.TestUnexpectedResult;
     defer empty.deinit();
     try std.testing.expectEqual(@as(?usize, 0), empty.resolved_doc_filter.?.include.estimatedCardinality());
+
+    // The exclusion matches (all except a), leaving only a inside the
+    // caller's scope. A pre-existing denial of a must still win.
+    var index = try algebraic_mod.index.Index.open(alloc, "predicate_keys",
+        \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],
+        \\ "materializations":[{"name":"counts","op":"count","group_by":["category"]}]}
+    );
+    defer index.close();
+    try index.applyBatch(db.core.store, .{ .documents = &.{
+        .{ .key = "doc:a", .action = .upsert, .cleaned_value = "{\"category\":\"keep\"}" },
+        .{ .key = "doc:b", .action = .upsert, .cleaned_value = "{\"category\":\"keep\"}" },
+    } });
+    const outside =
+        \\{"bool":{"must_not":[{"doc_id":["doc:a"]}]}}
+    ;
+    var inverted = (try db.searchRequestWithDirectAlgebraicDocFilterAlloc(db.core.store, .{
+        .exclusion_query_json = outside,
+        .resolved_doc_filter = &doc_key_filter,
+        .exclude_doc_ids = &.{"doc:a"},
+    }, &index)) orelse return error.TestUnexpectedResult;
+    defer inverted.deinit();
+    try std.testing.expect(inverted.resolved_doc_filter.?.include.containsOrdinal(1));
+    try std.testing.expect(!inverted.resolved_doc_filter.?.include.containsOrdinal(2));
+    try std.testing.expect(inverted.resolved_doc_filter.?.exclude.containsOrdinal(1));
+
+    var difference = (try db.searchRequestWithDirectAlgebraicDocFilterAlloc(db.core.store, .{
+        .exclusion_query_json =
+        \\{"bool":{"must":[{"doc_id":["doc:a","doc:b"]}],"must_not":[{"doc_id":["doc:a"]}]}}
+        ,
+    }, &index)) orelse return error.TestUnexpectedResult;
+    defer difference.deinit();
+    try std.testing.expect(!difference.resolved_doc_filter.?.exclude.containsOrdinal(1));
+    try std.testing.expect(difference.resolved_doc_filter.?.exclude.containsOrdinal(2));
+
+    // A failed fast path owns any sets it built before declining.
+    const denied_by_key = doc_set.ResolvedDocFilter{ .exclude = .{ .doc_keys = &.{"doc:b"} } };
+    const by_ordinal = doc_set.ResolvedDocFilter{
+        .include = .{ .ordinals = &.{ 1, 2 } },
+        .exclude = .{ .ordinals = &.{2} },
+    };
+    try std.testing.expect(try doc_set.intersectFiltersAlloc(alloc, &denied_by_key, &by_ordinal) == null);
+    const unsupported =
+        \\{"bool":{"must":[{"doc_id":["doc:a"]}],"filter":[{"doc_id":["doc:b"]},{"unknown":{}}]}}
+    ;
+    try std.testing.expect(try index.resolvedDocFilterForFilterJsonUncheckedAlloc(db.core.store, unsupported, &.{}) == null);
+    try std.testing.expect(try index.docIdSetForFilterJsonAlloc(db.core.store, unsupported) == null);
 
     var partial_doc_key_filter = doc_set.ResolvedDocFilter{
         .include = try doc_set.cloneDocKeysAlloc(alloc, &.{ "doc:a", "missing" }),

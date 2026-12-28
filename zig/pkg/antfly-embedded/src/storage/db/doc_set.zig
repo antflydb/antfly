@@ -217,13 +217,26 @@ pub fn intersectFiltersAlloc(alloc: Allocator, left: *const ResolvedDocFilter, r
     var include = (try intersectAlloc(alloc, &left.include, &right.include)) orelse return null;
     errdefer include.deinit(alloc);
 
-    var exclude = (try unionAlloc(alloc, &left.exclude, &right.exclude)) orelse return null;
-    errdefer exclude.deinit(alloc);
+    const exclude = (try unionAlloc(alloc, &left.exclude, &right.exclude)) orelse {
+        include.deinit(alloc);
+        return null;
+    };
 
     return .{
         .include = include,
         .exclude = exclude,
     };
+}
+
+/// A filter denotes include minus exclude. Subtract only its matches and
+/// never widen the left-hand scope. The complement of (all minus E) is E,
+/// so this also works when the universe is implicit in a statement reader.
+pub fn subtractFiltersAlloc(alloc: Allocator, left: *const ResolvedDocFilter, right: *const ResolvedDocFilter) !?ResolvedDocFilter {
+    if (right.include == .all) return intersectFiltersAlloc(alloc, left, &.{ .include = right.exclude });
+    if (right.exclude == .none) return intersectFiltersAlloc(alloc, left, &.{ .exclude = right.include });
+    var matches = (try differenceAlloc(alloc, &right.include, &right.exclude)) orelse return null;
+    defer matches.deinit(alloc);
+    return intersectFiltersAlloc(alloc, left, &.{ .exclude = matches });
 }
 
 fn docKeysSetAlloc(keys: []const []const u8) ResolvedDocSet {
@@ -270,7 +283,8 @@ fn differenceDocKeysAlloc(alloc: Allocator, left: []const []const u8, right: []c
 
 fn appendUniqueDocKeyAlloc(alloc: Allocator, out: *std.ArrayListUnmanaged([]const u8), key: []const u8) !void {
     if (containsDocKey(out.items, key)) return;
-    try out.append(alloc, try alloc.dupe(u8, key));
+    try out.ensureUnusedCapacity(alloc, 1);
+    out.appendAssumeCapacity(try alloc.dupe(u8, key));
 }
 
 fn containsDocKey(keys: []const []const u8, needle: []const u8) bool {

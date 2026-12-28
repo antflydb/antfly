@@ -7230,7 +7230,7 @@ pub const Index = struct {
         };
         var include_filter: ?doc_set.ResolvedDocFilter = null;
         var exclude: ?doc_set.ResolvedDocSet = null;
-        errdefer {
+        defer {
             if (include_filter) |*filter| filter.deinit(self.alloc);
             if (exclude) |*set| set.deinit(self.alloc);
         }
@@ -7273,7 +7273,10 @@ pub const Index = struct {
             var owned_set = set;
             exclude = null;
             defer owned_set.deinit(self.alloc);
-            const merged = (try doc_set.unionAlloc(self.alloc, &filter.exclude, &owned_set)) orelse return null;
+            const merged = (try doc_set.unionAlloc(self.alloc, &filter.exclude, &owned_set)) orelse {
+                filter.deinit(self.alloc);
+                return null;
+            };
             filter.exclude.deinit(self.alloc);
             filter.exclude = merged;
         }
@@ -7297,24 +7300,22 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?doc_set.ResolvedDocFilter = null;
-        errdefer if (out) |*filter| filter.deinit(self.alloc);
+        defer if (out) |*filter| filter.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_filter = (try self.resolvedDocFilterForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_filter.deinit(self.alloc);
             if (out) |*current| {
                 const maybe_next = try doc_set.intersectFiltersAlloc(self.alloc, current, &raw_item_filter);
-                const next = maybe_next orelse {
-                    current.deinit(self.alloc);
-                    out = null;
-                    return null;
-                };
+                const next = maybe_next orelse return null;
                 current.deinit(self.alloc);
                 out = next;
             } else {
                 out = try cloneResolvedDocFilterAlloc(self.alloc, &raw_item_filter);
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn resolvedDocSetForAllFilterValueAlloc(
@@ -7334,24 +7335,22 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?doc_set.ResolvedDocSet = null;
-        errdefer if (out) |*set| set.deinit(self.alloc);
+        defer if (out) |*set| set.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_set = (try self.resolvedDocSetForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_set.deinit(self.alloc);
             if (out) |*current| {
                 const maybe_next = try doc_set.intersectAlloc(self.alloc, current, &raw_item_set);
-                const next = maybe_next orelse {
-                    current.deinit(self.alloc);
-                    out = null;
-                    return null;
-                };
+                const next = maybe_next orelse return null;
                 current.deinit(self.alloc);
                 out = next;
             } else {
                 out = try doc_set.cloneAlloc(self.alloc, &raw_item_set);
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn resolvedDocSetForAnyFilterValueAlloc(
@@ -7371,20 +7370,18 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: doc_set.ResolvedDocSet = .none;
-        errdefer out.deinit(self.alloc);
+        defer out.deinit(self.alloc);
         for (array.items) |item| {
             var raw_item_set = (try self.resolvedDocSetForFilterValueAlloc(store, item, generation, bindings)) orelse return null;
             defer raw_item_set.deinit(self.alloc);
             const maybe_next = try doc_set.unionAlloc(self.alloc, &out, &raw_item_set);
-            const next = maybe_next orelse {
-                out.deinit(self.alloc);
-                out = .none;
-                return null;
-            };
+            const next = maybe_next orelse return null;
             out.deinit(self.alloc);
             out = next;
         }
-        return out;
+        const result = out;
+        out = .none;
+        return result;
     }
 
     fn resolvedDocSetForBoolFilterAlloc(
@@ -7400,7 +7397,7 @@ pub const Index = struct {
         };
         if (bool_object.get("must_not") != null) return null;
         var out: ?doc_set.ResolvedDocSet = null;
-        errdefer if (out) |*set| set.deinit(self.alloc);
+        defer if (out) |*set| set.deinit(self.alloc);
         if (bool_object.get("must")) |must_value| {
             out = (try self.resolvedDocSetForAllFilterValueAlloc(store, must_value, generation, bindings)) orelse return null;
         }
@@ -7417,16 +7414,15 @@ pub const Index = struct {
         }
         if (bool_object.get("should")) |should_value| {
             if (out != null) {
-                if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                    if (out) |*current| current.deinit(self.alloc);
-                    return null;
-                }
+                if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) return null;
             } else {
                 if (!boolMinimumShouldMatchIsSingleRequired(bool_object.get("minimum_should_match"))) return null;
                 out = (try self.resolvedDocSetForAnyFilterValueAlloc(store, should_value, generation, bindings)) orelse return null;
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn findResolvedFilterBinding(bindings: []const ResolvedFilterBinding, name: []const u8) ?ResolvedFilterBinding {
@@ -8548,30 +8544,26 @@ pub const Index = struct {
                 else => return null,
             };
             var out = FilterDocIdSet{};
-            errdefer out.deinit(self);
+            defer out.deinit(self);
             if (bool_object.get("must")) |must_value| {
                 out.include = (try self.docIdsForAllFilterValueWithBindingsAlloc(store, must_value, bindings)) orelse return null;
             }
             if (bool_object.get("filter")) |filter_value| {
                 const filter_ids = (try self.docIdsForAllFilterValueWithBindingsAlloc(store, filter_value, bindings)) orelse return null;
                 if (out.include) |current| {
-                    defer self.freeDocIds(current);
                     defer self.freeDocIds(filter_ids);
                     out.include = try self.intersectDocIdsAlloc(current, filter_ids);
+                    self.freeDocIds(current);
                 } else {
                     out.include = filter_ids;
                 }
             }
             if (bool_object.get("should")) |should_value| {
                 if (out.include != null) {
-                    if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                        out.deinit(self);
-                        return null;
-                    }
+                    if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) return null;
                 } else if (boolMinimumShouldMatchIsSingleRequired(bool_object.get("minimum_should_match"))) {
                     out.include = (try self.docIdsForAnyFilterValueWithBindingsAlloc(store, should_value, bindings)) orelse return null;
                 } else if (!boolMinimumShouldMatchIsOptional(bool_object.get("minimum_should_match"))) {
-                    out.deinit(self);
                     return null;
                 }
             }
@@ -8579,7 +8571,9 @@ pub const Index = struct {
                 out.exclude = (try self.docIdsForAnyFilterValueWithBindingsAlloc(store, must_not_value, bindings)) orelse return null;
             }
             if (out.include == null and out.exclude.len == 0) return null;
-            return out;
+            const result = out;
+            out = .{};
+            return result;
         }
 
         const include = (try self.docIdsForFilterValueWithBindingsAlloc(store, value, bindings)) orelse return null;
@@ -8763,18 +8757,20 @@ pub const Index = struct {
         };
         if (array.items.len == 0) return null;
         var out: ?[][]u8 = null;
-        errdefer if (out) |ids| self.freeDocIds(ids);
+        defer if (out) |ids| self.freeDocIds(ids);
         for (array.items) |item| {
             const item_ids = (try self.docIdsForFilterValueWithBindingsAlloc(store, item, bindings)) orelse return null;
             if (out) |current| {
-                defer self.freeDocIds(current);
                 defer self.freeDocIds(item_ids);
                 out = try self.intersectDocIdsAlloc(current, item_ids);
+                self.freeDocIds(current);
             } else {
                 out = item_ids;
             }
         }
-        return out;
+        const result = out;
+        out = null;
+        return result;
     }
 
     fn docIdsForAnyFilterValueAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
@@ -8809,7 +8805,7 @@ pub const Index = struct {
 
     fn docIdsForIdsFilterAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
         var out = std.ArrayListUnmanaged([]u8).empty;
-        errdefer freeDocIdList(self.alloc, &out);
+        defer freeDocIdList(self.alloc, &out);
 
         var txn = try store.beginReadTxn();
         defer txn.abort();
@@ -8865,7 +8861,8 @@ pub const Index = struct {
             error.NotFound => return,
             else => return err,
         };
-        try out.append(self.alloc, try self.alloc.dupe(u8, doc_id));
+        try out.ensureUnusedCapacity(self.alloc, 1);
+        out.appendAssumeCapacity(try self.alloc.dupe(u8, doc_id));
     }
 
     fn docIdsForTermFilterAlloc(self: *Index, store: *docstore_mod.DocStore, value: std.json.Value) anyerror!?[][]u8 {
