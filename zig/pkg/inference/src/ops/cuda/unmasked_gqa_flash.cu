@@ -103,8 +103,12 @@ __device__ __forceinline__ void flash_hd256(
     half* key_tiles = tiles;
     half* value_tiles = tiles + 2 * kKeyTile * kPitch;
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, g = lane >> 2u, t = lane & 3u;
-    const unsigned head = blockIdx.y, kv_head = head / (heads / kv_heads);
-    const unsigned row0 = blockIdx.x * kQueryTile + warp * 16u;
+    // CTAs of one KV head's query heads at one query tile run adjacently so
+    // they share each key tile in L2; causal tiles run longest first.
+    const unsigned group = heads / kv_heads, linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const unsigned rest = linear / group, query_tile = causal ? gridDim.x - 1u - rest % gridDim.x : rest % gridDim.x;
+    const unsigned kv_head = rest / gridDim.x, head = kv_head * group + linear % group;
+    const unsigned row0 = query_tile * kQueryTile + warp * 16u;
     const float log2_scale = scale * 1.4426950408889634f;
     unsigned query[kDim / 16][4];
 #pragma unroll
@@ -123,7 +127,7 @@ __device__ __forceinline__ void flash_hd256(
     float max_upper = -INFINITY, max_lower = -INFINITY, sum_upper = 0.0f, sum_lower = 0.0f;
     // Causal rows of this CTA see keys from the first row's window start to
     // the last row's own position.
-    const unsigned cta_first = blockIdx.x * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
+    const unsigned cta_first = query_tile * kQueryTile, cta_last = min(cta_first + kQueryTile, rows) - 1;
     const unsigned key_begin = causal && window != 0 && query_offset + cta_first + 1 > window ? query_offset + cta_first + 1 - window : 0;
     // A span holding an earlier row holds the last row too (spans are
     // disjoint runs), so the last row's visible end bounds the CTA's keys.
@@ -158,19 +162,31 @@ __device__ __forceinline__ void flash_hd256(
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
             score[j][0] = score[j][1] = score[j][2] = score[j][3] = 0.0f;
-            const half* key = key_tile + (j * 8 + g) * kPitch + 2 * t;
+            // ldmatrix.x4 gives the key operands of two 16-deep steps.
+            const half* key = key_tile + (j * 8 + (lane & 7u)) * kPitch + (lane >> 3u) * 8;
 #pragma unroll
-            for (unsigned s = 0; s < kDim / 16; ++s)
-                mma_f16_f32(score[j], query[s], *reinterpret_cast<const unsigned*>(key + s * 16), *reinterpret_cast<const unsigned*>(key + s * 16 + 8));
+            for (unsigned s = 0; s < kDim / 16; s += 2) {
+                unsigned b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"((unsigned)__cvta_generic_to_shared(key + s * 16)));
+                mma_f16_f32(score[j], query[s], b0, b1);
+                mma_f16_f32(score[j], query[s + 1], b2, b3);
+            }
         }
+        // A tile wholly inside every row's visible keys needs no mask: within
+        // the span, at or before the CTA's first position, past no window.
+        const bool masked = (tile + 1) * kKeyTile > keys || (causal && (window != 0 || (tile + 1) * kKeyTile > query_offset + cta_first + 1));
         float next_upper = max_upper, next_lower = max_lower;
 #pragma unroll
         for (unsigned j = 0; j < kKeyTile / 8; ++j) {
             const unsigned key = tile * kKeyTile + j * 8 + 2 * t;
-            if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
-            if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
-            if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
-            if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            if (masked) {
+                if (!visible(key, keys, position_upper, last_upper, window, causal)) score[j][0] = -INFINITY;
+                if (!visible(key + 1, keys, position_upper, last_upper, window, causal)) score[j][1] = -INFINITY;
+                if (!visible(key, keys, position_lower, last_lower, window, causal)) score[j][2] = -INFINITY;
+                if (!visible(key + 1, keys, position_lower, last_lower, window, causal)) score[j][3] = -INFINITY;
+            }
             next_upper = fmaxf(next_upper, fmaxf(score[j][0], score[j][1]));
             next_lower = fmaxf(next_lower, fmaxf(score[j][2], score[j][3]));
         }
@@ -197,12 +213,16 @@ __device__ __forceinline__ void flash_hd256(
         }
         sum_upper = sum_upper * alpha_upper + tile_upper;
         sum_lower = sum_lower * alpha_lower + tile_lower;
+        // Rescaling by exactly one changes nothing; skip it when no row of
+        // the warp raised its maximum.
+        if (!__all_sync(0xffffffffu, alpha_upper == 1.0f && alpha_lower == 1.0f)) {
 #pragma unroll
-        for (unsigned j = 0; j < kDim / 8; ++j) {
-            acc[j][0] *= alpha_upper;
-            acc[j][1] *= alpha_upper;
-            acc[j][2] *= alpha_lower;
-            acc[j][3] *= alpha_lower;
+            for (unsigned j = 0; j < kDim / 8; ++j) {
+                acc[j][0] *= alpha_upper;
+                acc[j][1] *= alpha_upper;
+                acc[j][2] *= alpha_lower;
+                acc[j][3] *= alpha_lower;
+            }
         }
         // ldmatrix.x4.trans gives the value operands of two 8-wide column
         // blocks: keys 0-7 and 8-15 of columns d..d+7, then of d+8..d+15.
