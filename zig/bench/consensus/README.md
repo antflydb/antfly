@@ -1368,13 +1368,38 @@ allocation in bytes from `st_blocks`. A hard link counts once per inode
 within each voter and once across the role total. Separate inodes may
 share copy-on-write extents, so these figures cannot predict free space
 after deletion. Use the sampled disk counters below for live traffic.
-Time spent in fsync needs a separate measurement.
 
 The voter resource sampler records `initial` and `final` RSS, thread counts
 and live voter counts for each role and the whole cluster. These samples
 bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
+
+#### Native append sync time
+
+Run a separate comparison with `--trace-append-sync` to measure how long
+the storage engine spends inside each native LSM append's `File.sync`.
+Use the same binary, profile, clients and workload size as the baseline.
+
+```sh
+uv run --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/antfly .zig-cache/paired-sync --trace-append-sync \
+  --rounds 2 --pairs-per-client 75 --cooldown-seconds 65
+```
+
+The sampler counts complete records written to the original voter logs
+during the resource sample, including the last records of a killed voter.
+`append_sync_calls` and `append_sync_ns` cover the cluster. The `data_`
+and `metadata_` fields give the role totals. Divide nanoseconds by calls
+within a trial for mean sync time. Concurrent waits can overlap, so the
+sum can exceed elapsed wall time. Background appends count too. These
+figures exclude directory syncs, checkpoint file syncs and other paths
+outside native LSM appends.
+
+The driver rejects a failed sync or missing measurements for an active
+role. The public data voter crash workload can leave metadata idle.
+Diagnostic logging adds disk traffic and runs after each timed call.
+Use the uninstrumented run for throughput, latency and resource comparisons.
 
 #### Buffered HTTP worker comparison on macOS arm64, December 24
 

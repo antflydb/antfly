@@ -47,6 +47,7 @@ from hosted_failover_comparison import (
     trial_medians,
     trial_metrics,
     verify,
+    verify_append_sync,
     verify_voter_counts,
 )
 
@@ -310,6 +311,24 @@ class ComparisonTests(unittest.TestCase):
         completions = (t for t in [14_000_000, 1_750_000, 19_000_000, 1_000_000])
         self.assertEqual(longest_ack_gap_ms(completions), 12.25)
 
+    def test_append_sync_requires_each_active_role_and_balanced_totals(self):
+        samples = {
+            "data": {"append_sync_calls": 4, "append_sync_ns": 100},
+            "metadata": {"append_sync_calls": 0, "append_sync_ns": 0},
+            "cluster": {"append_sync_calls": 4, "append_sync_ns": 100},
+        }
+        verify_append_sync(samples, "public_voter_crash")
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            verify_append_sync(samples, "metadata_crash")
+        samples["metadata"].update(append_sync_calls=1, append_sync_ns=10)
+        with self.assertRaisesRegex(ValueError, "cluster"):
+            verify_append_sync(samples, "steady")
+        samples["cluster"].update(append_sync_calls=5, append_sync_ns=110)
+        verify_append_sync(samples, "steady")
+        del samples["data"]["append_sync_ns"]
+        with self.assertRaisesRegex(ValueError, "data"):
+            verify_append_sync(samples, "steady")
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
@@ -321,6 +340,8 @@ class ComparisonTests(unittest.TestCase):
             "metadata": {"sampled_cpu_s": 0.5, "sampled_peak_rss_bytes": 20},
             "cluster": {
                 "sampled_disk_write_bytes": 1024,
+                "append_sync_calls": 6,
+                "append_sync_ns": 160,
                 "sampled_cpu_s": 2,
                 "sampled_peak_rss_bytes": 50,
                 "sampled_peak_threads": 20,
@@ -339,6 +360,8 @@ class ComparisonTests(unittest.TestCase):
         row["updates"]["longest_ack_gap_ms"] = 0
         row["catalog_creates"]["longest_ack_gap_ms"] = 250
         first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["append_sync_calls"], 6)
+        self.assertEqual(first["append_sync_ns"], 160)
         self.assertEqual(first["longest_catalog_ack_gap_ms"], 250)
         self.assertEqual(first["longest_update_ack_gap_ms"], 0)
         self.assertEqual(first["retained_allocated_bytes"], 48)

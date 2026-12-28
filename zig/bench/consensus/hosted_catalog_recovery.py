@@ -34,7 +34,7 @@ from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 from hosted_agent_recovery import MetadataCluster, server_command
-from voter_resources import sample_voters
+from voter_resources import APPEND_SYNC_TRACE, sample_voters
 from history_recovery import (
     audit_history_transfer,
     check_history,
@@ -1198,6 +1198,7 @@ def measure_public_voter_crash(
     *,
     indexed,
     voters=None,
+    sync_logs=None,
     payload_bytes=0,
 ):
     """Measure a writer kill during public traffic without replaying unknown writes."""
@@ -1336,7 +1337,7 @@ def measure_public_voter_crash(
                 ready_to_crash.notify()
 
     with (
-        sample_voters(voters) as resources,
+        sample_voters(voters, sync_logs=sync_logs) as resources,
         ThreadPoolExecutor(max_workers=clients) as pool,
     ):
         futures = [pool.submit(client, index) for index in range(clients)]
@@ -1604,6 +1605,7 @@ def measure_public_mixed_rows(
     catalog_crash=None,
     catalog_cluster=None,
     voters=None,
+    sync_logs=None,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -1791,7 +1793,7 @@ def measure_public_mixed_rows(
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
     with (
-        sample_voters(voters) as resources,
+        sample_voters(voters, sync_logs=sync_logs) as resources,
         ThreadPoolExecutor(max_workers=clients + catalog_workers) as pool,
     ):
         futures = [
@@ -6837,9 +6839,13 @@ def assert_initial_placement(
             flush=True,
         )
 
-    def measured_voters():
-        if mixed_resources:
-            return {"metadata": cluster.processes, "data": processes}
+    def voter_sampling():
+        if not mixed_resources:
+            return {}
+        options = {"voters": {"metadata": cluster.processes, "data": processes}}
+        if os.getenv(APPEND_SYNC_TRACE) == "1":
+            options["sync_logs"] = {"metadata": cluster.logs, "data": logs}
+        return options
 
     def assert_public_voter_crash(stores, writer_id, group):
         survivor_ids = tuple(voter for voter in ids if voter != writer_id)
@@ -6850,7 +6856,7 @@ def assert_initial_placement(
             endpoints,
             processes[writer_id],
             *mixed_rows,
-            voters=measured_voters(),
+            **voter_sampling(),
             indexed=indexed,
             payload_bytes=crash_payload_bytes,
         )
@@ -12510,7 +12516,7 @@ def assert_initial_placement(
                                 catalog_kind=mixed_catalog_kind,
                                 catalog_crash=mixed_catalog_crash,
                                 catalog_cluster=cluster,
-                                voters=measured_voters(),
+                                **voter_sampling(),
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
@@ -12713,7 +12719,7 @@ def assert_initial_placement(
                             catalog_kind=mixed_catalog_kind,
                             catalog_crash=mixed_catalog_crash,
                             catalog_cluster=cluster,
-                            voters=measured_voters(),
+                            **voter_sampling(),
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
