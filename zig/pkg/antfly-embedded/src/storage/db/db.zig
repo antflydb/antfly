@@ -30042,13 +30042,22 @@ pub const DB = struct {
         try request.validate(cut.nowMs());
         if (!request.create or request.table_id != self.core.identity_namespace.table_id) return error.CatalogGenerationChanged;
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
-        const control: cut.Control = .{ .parent = cancellation, .deadline_ns = monotonicTimeNs() +| (request.expires_ms -| cut.nowMs()) * std.time.ns_per_ms };
+        const control = cut.Control.forRequest(request, cancellation);
         var guard = try cut.lock(self.alloc, io, self.core.path, control.token());
         defer guard.deinit();
         const cache_id = try request.cacheId(self.alloc, self.core.identity_namespace);
         defer self.alloc.free(cache_id);
         try cut.admit(self.alloc, io, self.core.path, cache_id, .{}, control.token());
-        _ = try self.snapshotInternalWithStatementFence(cache_id, true, control.token(), control.deadline_ns, null, false, request, fence, null);
+        // Only this attempt's new root may need rollback (e.g. rename
+        // succeeded but directory sync failed). We still own the file guard.
+        const root = try cut.pathAlloc(self.alloc, self.core.path, cache_id);
+        defer self.alloc.free(root);
+        const existed = try snapshotPathExists(io, root);
+        errdefer if (!existed) std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        _ = self.snapshotInternalWithStatementFence(cache_id, true, control.token(), control.deadline_ns, null, false, request, fence, null) catch |err| {
+            try control.token().check();
+            return err;
+        };
     }
 
     /// Statement cuts are local, unpublished generations with no continuation
@@ -30151,14 +30160,44 @@ pub const DB = struct {
         _ = try request.namespace(self.core.identity_namespace);
         if (!request.create or request.table_id != self.core.identity_namespace.table_id) return error.CatalogGenerationChanged;
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
-        const remaining = request.expires_ms -| @import("native_query_cut.zig").nowMs();
-        const expiry_deadline = monotonicTimeNs() +| remaining * std.time.ns_per_ms;
-        const deadline = if (request.timeout_ms) |value| @min(monotonicTimeNs() +| value *| std.time.ns_per_ms, expiry_deadline) else expiry_deadline;
-        const control: @import("native_query_cut.zig").Control = .{ .parent = cancellation, .deadline_ns = deadline };
+        const control = @import("native_query_cut.zig").Control.forRequest(request, cancellation);
         const token = control.token();
-        try token.check();
         var profile = QueryCaptureProfile.init(benchQueryProfileEnabled(), "query_pin_lock");
         defer profile.finish();
+        while (true) {
+            try token.check();
+            self.captureQueryCutAttempt(io, request, token, control.deadline_ns, publish, &profile) catch |err| {
+                // A statement holding primary may need this same file guard
+                // to seal, open, or discard its cut. Only wait after unwinding
+                // both publication guards and staging. Revalidate all bindings
+                // on retry under the original deadline.
+                switch (err) {
+                    error.QueryCutPublicationBusy => {
+                        profile.next("query_publication_wait");
+                        lockAtomicWithCancellation(&self.snapshot_publication_mutex, token) catch |failure| {
+                            try token.check();
+                            return failure;
+                        };
+                        self.snapshot_publication_mutex.unlock();
+                    },
+                    error.QueryCutPrimaryBusy => {
+                        profile.next("query_primary_wait");
+                        const primary = &self.core.snapshot_admission.physical_lock;
+                        primary.lockExclusiveIo(io, @as(?types.CancellationToken, token)) catch |failure| {
+                            try token.check();
+                            return if (failure == error.Cancelled) error.Canceled else failure;
+                        };
+                        primary.unlockExclusive();
+                    },
+                    else => return err,
+                }
+                profile.next("query_pin_lock");
+                continue;
+            };
+            return;
+        }
+    }
+    fn captureQueryCutAttempt(self: *DB, io: std.Io, request: @import("native_query_cut_contract.zig").Request, token: types.CancellationToken, deadline: u64, publish: bool, profile: *QueryCaptureProfile) !void {
         var guard = try @import("native_query_cut.zig").lock(self.alloc, io, self.core.path, token);
         defer guard.deinit();
         profile.next("reuse_and_admission");
@@ -30780,7 +30819,13 @@ pub const DB = struct {
         // Serialize only snapshot construction/publication. Normal writes can
         // resume before native manifest hashing, while same-ID captures cannot
         // race the fresh-directory check or atomic rename.
-        try lockAtomicWithCancellation(&self.snapshot_publication_mutex, cancellation);
+        if (query_cut != null) {
+            // A backup may own publication while waiting for a statement's
+            // primary. Never queue behind it with the query-pin guard held.
+            try cancellation.check();
+            if (!self.snapshot_publication_mutex.tryLock())
+                return if (statement_fence != null) error.Backpressured else error.QueryCutPublicationBusy;
+        } else try lockAtomicWithCancellation(&self.snapshot_publication_mutex, cancellation);
         defer self.snapshot_publication_mutex.unlock();
         profile.next("staging");
         try ensureSnapshotActive(cancellation);
@@ -30884,7 +30929,18 @@ pub const DB = struct {
         // starve capture. Internal enrichment and resolution callbacks remain
         // admitted while maintenance drains already-committed work.
         profile.next("snapshot_admission");
-        var capture = if (statement_fence) |fence| fence.primary else self.core.snapshot_admission.acquireCaptureIo(io, @as(?types.CancellationToken, cancellation)) catch |err| switch (err) {
+        var capture: snapshot_admission_mod.SnapshotAdmission.CaptureLease = if (statement_fence) |fence| fence.primary else if (query_cut != null) acquire: {
+            // Every statement fence first owns physical. Once we own it,
+            // queue normally behind logical writers to preserve fairness.
+            const primary = self.core.snapshot_admission;
+            if (!primary.physical_lock.tryLockExclusive()) return error.QueryCutPrimaryBusy;
+            errdefer primary.physical_lock.unlockExclusive();
+            primary.lock.lockExclusiveIo(io, @as(?types.CancellationToken, cancellation)) catch |err| switch (err) {
+                error.Cancelled => return error.Canceled,
+                else => return err,
+            };
+            break :acquire .{ .admission = primary };
+        } else self.core.snapshot_admission.acquireCaptureIo(io, @as(?types.CancellationToken, cancellation)) catch |err| switch (err) {
             error.Cancelled => return error.Canceled,
             else => return err,
         };
@@ -102473,6 +102529,145 @@ test "db query capture seals outside mutation fences and retains the selected ge
         defer old_hits.deinit();
         try std.testing.expectEqual(@as(usize, 1), old_hits.hits.len);
     }
+}
+
+test "db query capture yields both guards for fenced seal open cleanup and cancellation" {
+    const alloc = std.testing.allocator;
+    const cut = @import("native_query_cut.zig");
+    var directory = try TestDirectory.init("statement-query-cut-contention");
+    defer directory.cleanup();
+    const path = std.mem.span(directory.path().ptr);
+    defer cleanupTempDir(directory.path().ptr);
+    const pins = try std.fmt.allocPrint(alloc, "{s}.query-pins", .{path});
+    defer alloc.free(pins);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, pins) catch {};
+    var db = try DB.open(alloc, path, .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .sync_level = .full_index });
+    const Probe = struct {
+        db: *DB,
+        fence: *DB.StatementReadFence,
+        failure: ?anyerror,
+        waited: bool = false,
+        fn check(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.waited) {
+                if (self.failure) |failure| return failure;
+                return;
+            }
+            // Run the other owner synchronously at writer registration.
+            // No sleeps or thread timing determine the interleaving.
+            if (self.db.core.snapshot_admission.physical_lock.exclusive_waiters.load(.acquire) == 0) return;
+            self.waited = true;
+            if (self.failure) |failure| return failure;
+            self.exercise() catch |err| {
+                self.failure = err;
+                return err;
+            };
+            self.fence.release();
+        }
+        fn exercise(self: *@This()) !void {
+            const id: [64]u8 = @splat('b');
+            var statement: cut.Request = .{ .id = &id, .table_id = 7, .expires_ms = cut.nowMs() + 60_000, .create = true, .timeout_ms = 2000 };
+            try self.db.captureQueryCutAtStatementFence(statement, self.fence, .none);
+            statement.create = false;
+            {
+                var reader = try self.db.openQueryCut(statement, .none);
+                defer reader.close();
+                try std.testing.expect(reader.hasRetainedQueryCut());
+            }
+            statement.timeout_ms = 0;
+            try std.testing.expectError(error.DeadlineExceeded, self.db.openQueryCut(statement, .none));
+            try self.db.discardStatementQueryCut(statement);
+            try std.testing.expect(self.fence.primary.active and self.fence.replay.active);
+        }
+    };
+    const id: [64]u8 = @splat('a');
+    const request: cut.Request = .{ .id = &id, .table_id = 7, .expires_ms = cut.nowMs() + 60_000, .create = true, .timeout_ms = 5000 };
+    const root = try cut.pathAlloc(alloc, path, &id);
+    defer alloc.free(root);
+    const stage = try std.fmt.allocPrint(alloc, "{s}.staging", .{root});
+    defer alloc.free(stage);
+    for ([_]?anyerror{ error.Canceled, error.DeadlineExceeded, null }) |failure| {
+        var fence = (try db.tryStatementReadFence()) orelse return error.TestExpectedStatementFence;
+        defer fence.release();
+        var probe = Probe{ .db = &db, .fence = &fence, .failure = failure };
+        const token: types.CancellationToken = .{ .ptr = &probe, .check_fn = Probe.check };
+        if (failure) |err| {
+            try std.testing.expectError(err, db.captureQueryCut(request, token));
+            try std.testing.expect(fence.primary.active and fence.replay.active);
+            try std.testing.expect(!try snapshotPathExists(std.testing.io, root));
+        } else {
+            try db.captureQueryCut(request, token);
+            try cut.validate(alloc, std.testing.io, root, request, db.core.identity_namespace, .none);
+        }
+        try std.testing.expect(probe.waited);
+        try std.testing.expect(!try snapshotPathExists(std.testing.io, stage));
+    }
+}
+
+test "db query capture yields the file guard while backup publication is busy" {
+    const alloc = std.testing.allocator;
+    const cut = @import("native_query_cut.zig");
+    var directory = try TestDirectory.init("query-publication-contention");
+    defer directory.cleanup();
+    const path = std.mem.span(directory.path().ptr);
+    defer cleanupTempDir(directory.path().ptr);
+    const pins = try std.fmt.allocPrint(alloc, "{s}.query-pins", .{path});
+    defer alloc.free(pins);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, pins) catch {};
+    var db = try DB.open(alloc, path, .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const io = db.backend_runtime.filesystemIo().?;
+    const id: [64]u8 = @splat('c');
+    const request: cut.Request = .{ .id = &id, .table_id = 7, .expires_ms = cut.nowMs() + 60_000, .create = true, .timeout_ms = 2000 };
+    const Probe = struct {
+        db: *DB,
+        io: std.Io,
+        file: std.Io.File,
+        saw_guard: bool = false,
+        released: bool = false,
+        fn check(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.released) return;
+            if (!try self.file.tryLock(self.io, .exclusive)) {
+                self.saw_guard = true;
+                return;
+            }
+            defer self.file.unlock(self.io);
+            if (self.saw_guard) {
+                self.db.snapshot_publication_mutex.unlock();
+                self.released = true;
+            }
+        }
+    };
+    {
+        var fence = (try db.tryStatementReadFence()) orelse return error.TestExpectedStatementFence;
+        defer fence.release();
+        try std.testing.expect(db.snapshot_publication_mutex.tryLock());
+        defer db.snapshot_publication_mutex.unlock();
+        try std.testing.expectError(error.Backpressured, db.captureQueryCutAtStatementFence(request, &fence, .none));
+        try std.testing.expect(fence.primary.active and fence.replay.active);
+    }
+    const lock_path = try std.fs.path.join(alloc, &.{ pins, ".lock" });
+    defer alloc.free(lock_path);
+    const file = try std.Io.Dir.cwd().openFile(io, lock_path, .{ .mode = .read_write });
+    defer file.close(io);
+    var probe = Probe{ .db = &db, .io = io, .file = file };
+    try std.testing.expect(db.snapshot_publication_mutex.tryLock());
+    defer if (!probe.released) db.snapshot_publication_mutex.unlock();
+    try db.captureQueryCut(request, .{ .ptr = &probe, .check_fn = Probe.check });
+    try std.testing.expect(probe.released);
 }
 
 test "db query capture preserves borrowed statement admission through sealing" {

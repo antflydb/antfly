@@ -8777,6 +8777,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "dense query bundle ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
             "cold algebraic schema reconciliation shares unchanged catalog",
+            "db query capture yields ",
             "db query capture per-index distances gate votes and grouped evidence before fusion",
             "db lookup includes filtered relational fields from the logical row",
             "db lookup includes primary and derived fields from one pinned revision",

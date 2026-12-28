@@ -103,6 +103,8 @@ if [[ "$stage" == release ]]; then
         "statement repair only admits named primary text fallback for unrestricted compatible reads"
         "statement repair certifies an empty managed temporal generation and recovers interrupted admission"
         "statement repair drops obsolete temporal recipes before reloading a newer schema"
+        "db query capture yields both guards for fenced seal open cleanup and cancellation"
+        "db query capture yields the file guard while backup publication is busy"
         "db query capture per-index distances gate votes and grouped evidence before fusion"
         "cold algebraic schema reconciliation shares unchanged catalog and fences changes"
         "statement repair rejects mixed or unbound replica temporal recipes"
