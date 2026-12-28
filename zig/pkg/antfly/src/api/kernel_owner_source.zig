@@ -4934,7 +4934,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (decoded.catalog_indexes) |indexes| descriptor.indexes_json = indexes;
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
-        lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
+        decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
             if (decoded.backup_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.backup_rejection = rejection;

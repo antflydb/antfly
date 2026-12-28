@@ -5307,6 +5307,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             replay_durable = true;
             types.write_stall_trace.phase(stall_batch, "replay_durable");
+            if (opts.row_commit_out) |out| {
+                if (timeline_receipt.row_time) |at| {
+                    var encoded: [16]u8 = undefined;
+                    std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+                    out.* = encoded;
+                }
+            }
             if (opts.reprocess_sequence_out) |out| out.* = staged_reprocess_sequence;
             // WS4 phase 2: the primary commit is durable now, and every
             // inline text publication's mutations rode in that SAME

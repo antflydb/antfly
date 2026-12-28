@@ -1384,6 +1384,9 @@ pub const BatchExecutionOptions = struct {
     ordered_worker: bool = false,
     // Internal ordered row commands only. Never inferred from physical time.
     timeline_clock: ?@import("../statement_range.zig").RowClock = null,
+    // Caller-local output for the successfully applied row command.
+    // Never stored on the request or passed into asynchronous replay.
+    row_commit_out: ?*?[16]u8 = null,
     timeline_assignment: ?@import("../statement_range.zig").AssignmentAt = null,
     ordered_history_commit_time_ns: i64 = 0,
     /// Use the ordered position as the optimistic version of a relational

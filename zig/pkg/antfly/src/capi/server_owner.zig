@@ -7932,6 +7932,7 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
 pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementAtRaftEntryRequest) callconv(.c) kernel_owner_abi.Status {
     const entry = request.entry;
     if (entry.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.local_row_commit) |out| out.* = @splat(0);
     const ordered = @import("../data/statement_entry.zig");
     const Stamp = @import("../data/statement_close.zig").Stamp;
     const Fence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
@@ -7966,9 +7967,12 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
     }
     var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
     defer if (rows) |*r| r.deinit(handle.alloc);
-    ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, entry._reserved0 != 0) catch |err| {
+    const committed = ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, entry._reserved0 != 0) catch |err| {
         return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
     };
+    if (request.local_row_commit) |out| {
+        if (committed) |at| out.* = at;
+    }
     return .ok;
 }
 

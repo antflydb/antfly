@@ -10193,13 +10193,15 @@ pub const DB = struct {
     /// Internal ordered row command. The caller must validate the route,
     /// writer protocol and dependency lineage before appending this entry.
     pub fn applyOrderedTimelineMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool) anyerror!void {
-        return self.applyOrderedTimelineMutationWithAdmission(request, identity, clock, bypass_write_gate, false);
+        _ = try self.applyOrderedTimelineMutationWithAdmission(request, identity, clock, bypass_write_gate, false);
     }
 
-    pub fn applyOrderedTimelineMutationWithAdmission(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool, worker: bool) anyerror!void {
+    pub fn applyOrderedTimelineMutationWithAdmission(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool, worker: bool) anyerror!?[16]u8 {
         if (request.transaction != null) return error.InvalidBatchRequest;
         if (request.graph_endpoint_cleanup and !request.graph_endpoint_cleanup_planned) return error.InvalidBatchRequest;
+        var row_commit: ?[16]u8 = null;
         var opts: BatchExecutionOptions = .{
+            .row_commit_out = &row_commit,
             .validate_range_ownership = false,
             .wait_for_sync_level = false,
             .bypass_replication_write_gate = bypass_write_gate,
@@ -10216,6 +10218,7 @@ pub const DB = struct {
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
         try self.batchInternal(request, null, opts);
+        return row_commit;
     }
 
     /// Apply a committed Raft entry and its receipt in one primary batch.
@@ -209690,18 +209693,23 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
         .writes = &.{ .{ .key = "next", .value = late }, .{ .key = "other", .value = early } },
         .sync_level = .full_index,
     };
-    const clock = apply_receipts.visibility.RowClock{ .lineage = owner.lineage, .physical = 3 };
+    const clock = apply_receipts.visibility.RowClock{ .lineage = owner.lineage, .physical = 2 };
     {
         try std.testing.expect(try db.executor.pauseWorker(name));
         defer db.executor.resumeWorker(name);
         try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
-        try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+        // Reuse the previous physical tick to force a logical suffix.
+        const committed = (try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true)) orelse return error.TestUnexpectedResult;
+        const live = (try db.probeTimeline(owner.lineage)) orelse return error.TestUnexpectedResult;
+        const assigned = std.mem.readInt(u128, &committed, .big);
+        try std.testing.expectEqual(@backingInt(live.progress.last), assigned);
+        try std.testing.expect(assigned > @backingInt(@import("../statement_timeline.zig").Time.tick(clock.physical)));
         if (reopen) {
             // A manual worker cannot race the assertion or advance during
             // resume. Acknowledging the requested barrier here is incorrect.
             try std.testing.expectError(error.DerivedWorkerPaused, db.waitForCurrentSyncLevel(.full_index));
         } else {
-            try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
         }
         try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
         const k = try internal_keys.documentKeyAlloc(a, "next");
@@ -209732,7 +209740,7 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
         db = try DB.open(a, tmp.path(), options);
         opened = true;
         try std.testing.expect(try db.orderedMutationAlreadyApplied(receipt));
-        try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true);
+        try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true) == null);
         try std.testing.expectEqual(before + 1, db.core.nextDerivedSequence());
     }
     try db.waitForCurrentSyncLevel(.full_index);

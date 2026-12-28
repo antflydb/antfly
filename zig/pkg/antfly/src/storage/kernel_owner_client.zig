@@ -996,15 +996,18 @@ pub const Owner = struct {
     }
 
     pub fn statementAtRaftEntry(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64) !void {
-        return self.statementAtRaftEntryWithAdmission(table, fence_json, stamp, rows_json, term, index, false);
+        _ = try self.statementAtRaftEntryWithAdmission(table, fence_json, stamp, rows_json, term, index, false);
     }
 
-    pub fn statementAtRaftEntryWithAdmission(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64, worker: bool) !void {
+    pub fn statementAtRaftEntryWithAdmission(self: *Owner, table: []const u8, fence_json: []const u8, stamp: [128]u8, rows_json: []const u8, term: u64, index: u64, worker: bool) !?[16]u8 {
+        var committed: [16]u8 = @splat(0);
         try statusToError(abi.antfly_storage_owner_statement_at_raft_entry(self.handle, &.{
             .entry = .{ ._reserved0 = if (worker) abi.StatementAtRaftEntryRequest.worker_flag else 0, .table_name = .fromSlice(table), .request_json = .fromSlice(rows_json), .raft_term = term, .raft_index = index },
             .fence_json = .fromSlice(fence_json),
             .stamp = stamp,
+            .local_row_commit = &committed,
         }));
+        return if (std.mem.allEqual(u8, &committed, 0)) null else committed;
     }
 
     pub fn replicatedBatchAtRaftEntryJson(

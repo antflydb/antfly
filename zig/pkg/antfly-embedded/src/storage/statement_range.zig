@@ -451,6 +451,9 @@ pub const AssignmentAt = struct {
 };
 
 pub const MetadataReceipt = struct {
+    // Provisional until the caller commits these writes. A duplicate
+    // receipt must not report the current head as its own assignment.
+    row_time: ?Time = null,
     state: [State.size]u8 = undefined,
     receipt: [16]u8 = undefined,
     writes: [2]@import("docstore.zig").KVPair = undefined,
@@ -503,6 +506,7 @@ pub const MetadataReceipt = struct {
     };
 
     pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
+        self.row_time = null;
         var read = try store.beginProbeTxn();
         defer read.abort();
         return self.prepareTxn(&read, incoming, effect, binding, null);
@@ -565,6 +569,7 @@ pub const MetadataReceipt = struct {
                 const assigned = try timeline.earliest(clock.physical, clock.dependency, head.last, head.closed);
                 if (!valid(assigned)) return error.ClockExhausted;
                 head.publishCommit(assigned);
+                self.row_time = assigned;
             },
         }
         self.state = head.encode();

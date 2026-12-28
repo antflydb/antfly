@@ -4309,11 +4309,11 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
 
 // Direct owner calls bypass the Raft dispatcher. Mirror its transient
 // writer admission retry, preserving the entry identity even on replay.
-fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, fence: []const u8, stamp: [128]u8, rows: []const u8, term: u64, index: u64) !void {
+fn applyTimelineFixtureEntry(owner: *@import("kernel_owner_client.zig").Owner, fence: []const u8, stamp: [128]u8, rows: []const u8, term: u64, index: u64) !?[16]u8 {
     const clock = @import("antfly_platform").time;
     const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
     while (true) {
-        return owner.statementAtRaftEntry("docs", fence, stamp, rows, term, index) catch |err| switch (err) {
+        return owner.statementAtRaftEntryWithAdmission("docs", fence, stamp, rows, term, index, false) catch |err| switch (err) {
             error.RaftApplyWriterUnavailable => {
                 if (clock.monotonicNs() >= deadline) return err;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -4454,7 +4454,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
             const identity: vis.Owner = .{ .lineage = timeline.lineage, .incarnation = held.binding.domain().? };
             if (phase == 0) {
                 _ = try held.applyOrderedTimelineBaseline(.{ .owner = identity, .term = 1, .index = 1, .predecessor = 0 }, T.tick(4), bounds);
-                try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 2);
+                try std.testing.expect(try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 2) == null);
                 continue;
             }
             if (phase == 1) parent = try readFixtureParent(held, timeline.lineage, bounds);
@@ -4613,10 +4613,13 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         const rows = try imports.api_internal_batch.encodeBatchRequest(a, batch);
         defer a.free(rows);
         const stamp = try Stamp.encode(&fence, .{ .rows = .{ .lineage = timeline.lineage, .physical = 6, .dependency = T.tick(8) } });
-        try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2);
-        try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2);
+        // The dependency, not the producer's physical clock, sets this
+        // timestamp. A duplicate must not announce the head again.
+        const local_assignment = (try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2)) orelse return error.ExpectedTimeline;
+        try std.testing.expect(try applyTimelineFixtureEntry(&native, route, stamp, rows, 1, 2) == null);
         const after = (try observe(held, timeline.lineage)) orelse return error.ExpectedTimeline;
         try std.testing.expectEqual(try T.tick(8).next(), after.progress.last);
+        try std.testing.expectEqual(@backingInt(after.progress.last), std.mem.readInt(u128, &local_assignment, .big));
         // Host cursor lost after INSTALL + rows reached the mounted store.
         try parsed.replayReplica(a, stale, held);
         try std.testing.expectEqualDeep(after, (try observe(held, timeline.lineage)).?);
@@ -4749,7 +4752,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(encoded);
         var decoded = try ordered.decode(a, target, encoded);
         defer decoded.deinit(a);
-        try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 4);
+        try std.testing.expect(try applyTimelineFixtureEntry(&replica, route, decoded.stamp, decoded.seal_body.?, 2, 4) == null);
     }
     const committed = @backingInt(try T.tick(8).next());
     {
@@ -4792,7 +4795,7 @@ test "compiled timeline owner survives remount and rejects obsolete apply" {
         defer a.free(abort_entry);
         var decoded = try ordered.decode(a, target, abort_entry);
         defer decoded.deinit(a);
-        for (0..2) |_| try applyTimelineFixtureEntry(&reopened, route, decoded.stamp, decoded.participant_body.?, 3, 9);
+        for (0..2) |_| try std.testing.expect(try applyTimelineFixtureEntry(&reopened, route, decoded.stamp, decoded.participant_body.?, 3, 9) == null);
     }
     var restored = try client.Owner.open(open);
     defer restored.deinit();

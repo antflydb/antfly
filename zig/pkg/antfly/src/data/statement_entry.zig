@@ -612,14 +612,14 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
 }
 
 pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool) !void {
-    return applyMutationWithAdmission(db, fence, receipt, stamp, rows, bypass, false);
+    _ = try applyMutationWithAdmission(db, fence, receipt, stamp, rows, bypass, false);
 }
 
-pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !void {
+pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !?[16]u8 {
     if (rows == null) return Stamp.applyWithAdmission(db, fence, receipt, stamp, null, bypass, worker);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
-    Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
+    return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
         if (err != error.IntentConflict) return err;
         try db.recordTimelineConflictWithAdmission(receipt, lineage, worker);
         return error.IntentConflict;
@@ -781,6 +781,8 @@ pub const Owned = struct {
     // The validated decision is also the lower bound to request from
     // other ranges. Never reconstruct it from the local receipt or clock.
     participant_commit: ?[16]u8 = null,
+    // Assigned by ordered storage apply, never decoded from a request.
+    applied_row_commit: ?[16]u8 = null,
     closes_frontier: bool = false,
 
     coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},

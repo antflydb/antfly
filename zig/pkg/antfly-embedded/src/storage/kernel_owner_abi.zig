@@ -98,7 +98,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // demand, pressure and allocation origins to storage memory telemetry.
 // Version 156 includes timeline recovery and both split endpoints with their original bounds.
 // Version 157 optionally reports the owner-local journal position for an applied participant.
-pub const abi_version: u32 = 157;
+// Version 158 returns the applied row timestamp to the local close scheduler.
+pub const abi_version: u32 = 158;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1821,6 +1822,8 @@ pub const StatementAtRaftEntryRequest = extern struct {
     entry: ReplicatedBatchAtRaftEntryRequest = .{},
     fence_json: BorrowedBytes = .{},
     stamp: [128]u8 = @splat(0),
+    /// Optional borrowed output. Zero for metadata and duplicate delivery.
+    local_row_commit: ?*[16]u8 = null,
 };
 
 pub extern fn antfly_storage_owner_statement_at_raft_entry(owner: ?*anyopaque, request: *const StatementAtRaftEntryRequest) callconv(.c) Status;

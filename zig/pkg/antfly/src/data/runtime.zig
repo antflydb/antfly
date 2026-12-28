@@ -2727,7 +2727,7 @@ pub const RaftTableApplyStateMachine = struct {
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         if (self.statement_server) |server| {
-            if (decoded.participant_commit) |commit| {
+            if (decoded.participant_commit orelse decoded.applied_row_commit) |commit| {
                 server.statement_closes.committed(table, table_id, commit, server.dataRaftRealtimeNs());
             } else if (decoded.rows != null) server.statement_closes.changed(table);
         }
@@ -31617,7 +31617,11 @@ pub const DataServer = struct {
                 else => return err,
             };
             if (req.transaction == null) {
-                self.statement_closes.changed(table);
+                // Mounted apply already notified this server with the durable
+                // assignment. A retry may refer to an earlier slot. Never
+                // infer its time from this submission's physical clock.
+                if (self.data_raft_apply == null or self.data_raft_apply.?.statement_server != self)
+                    self.statement_closes.changed(table);
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
                 if (input.decision) |*decision| confirmDecisionReceipt(decision_receipt, candidate, req, decision);
                 const logical = if (input.decision) |*decision| decision.logical else null;
