@@ -40,7 +40,15 @@ pub const State = struct {
     lock: std.atomic.Mutex = .unlocked,
     planner: ?layout.Planner = null,
     buffer: buffer_mod.DeviceBuffer = .{},
+    /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`: the op that made each recorded
+    /// allocation, by forward key and allocation index, for miss logs.
+    recorded_ops: std.AutoHashMapUnmanaged([2]u64, []const u8) = .empty,
 };
+
+fn statsLogging() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
 
 fn enabled() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_ARENA") orelse return true;
@@ -172,7 +180,12 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
             var requested: [8]usize = undefined;
             var recorded: [8]usize = undefined;
             planner.recentSizes(&requested, &recorded);
-            std.log.info("cuda plan arena: allocation {d} asked {any}, recorded {any}", .{ planner.cursor -| 1, requested, recorded });
+            var ops: [8][]const u8 = @splat("?");
+            for (0..8) |back| {
+                const position = planner.cursor -| (8 - back);
+                if (state.recorded_ops.get(.{ planner.key, position })) |name| ops[back] = name;
+            }
+            std.log.info("cuda plan arena: allocation {d} in {s} asked {any}, recorded {any} by {s} {s} {s} {s} {s} {s} {s} {s}", .{ planner.cursor -| 1, @import("../../plan/compute.zig").runningOpName(), requested, recorded, ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], ops[6], ops[7] });
         };
         return null;
     };
@@ -188,6 +201,7 @@ pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) v
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
+    if (statsLogging()) state.recorded_ops.put(self.allocator, .{ planner.key, planner.recorded.items.len }, @import("../../plan/compute.zig").runningOpName()) catch {};
     planner.record(buffer.ptr, len, buffer_mod.DeviceBuffer.allocation_alignment);
 }
 
@@ -263,6 +277,7 @@ pub fn replayRelease(self: *CudaCompute, address: u64) bool {
 
 pub fn deinit(self: *CudaCompute) void {
     const state = &self.plan_arena;
+    state.recorded_ops.deinit(self.allocator);
     var busy = false;
     if (state.planner) |*planner| {
         busy = planner.busy();
