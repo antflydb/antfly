@@ -4621,6 +4621,24 @@ pub const DurableSessionStore = struct {
         return self.scanPrefixFromWithContextMode(prefix, start_after, true, ctx, callback, false);
     }
 
+    /// Issuer work follows the same journal as the connection's foreground
+    /// commands. Recovery and drain scans intentionally retain local authority.
+    pub fn scanIssuerPrefix(
+        self: *DurableSessionStore,
+        context: RoutingContext,
+        prefix: []const u8,
+        start_after: ?[]const u8,
+        ctx: *anyopaque,
+        callback: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool,
+    ) !void {
+        try context.ensureActive();
+        if (self.backend != .runtime or self.routing_access == null)
+            return self.scanPrefixFromWithContext(prefix, start_after, ctx, callback);
+        var txn = try self.beginRoutingRead(self.backend.runtime, context);
+        defer txn.abort();
+        return scanRuntimePrefix(&txn, prefix, start_after, true, ctx, callback, false);
+    }
+
     fn scanPrefixFromWithContextMode(
         self: *DurableSessionStore,
         prefix: []const u8,
@@ -4667,18 +4685,30 @@ pub const DurableSessionStore = struct {
             .runtime => |store| {
                 var txn = try store.beginCurrentScan();
                 defer txn.abort();
-                var cursor = try txn.openCursor();
-                defer cursor.close();
-                if (keys_only) cursor.setKeysOnly();
-                var entry = try cursor.seekAtOrAfter(start_after orelse prefix);
-                while (entry) |row| : (entry = try cursor.next()) {
-                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
-                    if (exclusive) if (start_after) |start| {
-                        if (std.mem.eql(u8, row.key, start)) continue;
-                    };
-                    if (!(try callback(ctx, row.key, row.value))) break;
-                }
+                return scanRuntimePrefix(&txn, prefix, start_after, exclusive, ctx, callback, keys_only);
             },
+        }
+    }
+
+    fn scanRuntimePrefix(
+        txn: anytype,
+        prefix: []const u8,
+        start_after: ?[]const u8,
+        exclusive: bool,
+        ctx: *anyopaque,
+        callback: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool,
+        keys_only: bool,
+    ) !void {
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        if (keys_only) cursor.setKeysOnly();
+        var entry = try cursor.seekAtOrAfter(start_after orelse prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            if (exclusive) if (start_after) |start| {
+                if (std.mem.eql(u8, row.key, start)) continue;
+            };
+            if (!(try callback(ctx, row.key, row.value))) break;
         }
     }
 

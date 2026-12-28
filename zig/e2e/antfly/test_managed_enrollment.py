@@ -5878,6 +5878,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 pending_ticket = json.loads(pending.fetchone()[0])["ticket"]
                 assert pending_ticket != pg_ticket
                 successor = cluster.transfer_receipt_owner(origin)
+                # A command lease lasts 60 seconds. Keep using these same
+                # sockets past the last lease the former owner could issue
+                # locally, overlapping the wait with the data voter outage.
+                past_original_lease = time.monotonic() + 61
             pg_receipt = json.loads(
                 select(
                     writer_conn, pg_observe, (pg_managed_key,), prepare=True
@@ -6177,6 +6181,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             verify_http_retry()
             verify_http_prepared_retry()
             verify_pgwire_retry()
+            if cluster.receipt_handoff:
+                time.sleep(max(0, past_original_lease - time.monotonic()))
+                assert cluster.wait_for_metadata_work_owner() == successor
+                # Check admission before changing grants so a lost renewal
+                # cannot masquerade as a successful revocation.
+                verify_writer_receipt(writer_conn)
             admin_conn = sql_connections.enter_context(connect(origin))
             assert (
                 admin_conn.execute(

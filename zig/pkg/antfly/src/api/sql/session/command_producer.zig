@@ -1459,16 +1459,17 @@ fn expired(request: authority.Request, head: u64) bool {
 
 pub const WorkPage = struct { ids: [][32]u8, next_after: ?[32]u8 };
 pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
-    return scanPage(store, a, after, limit, false);
+    return scanPage(store, a, after, limit, null);
 }
 
-// The upkeep queue carries hints only. advanceConnection reloads the source
-// and validates ownership before acting. Keep strict scans for drain callers.
-pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
-    return scanPage(store, a, after, limit, true);
+// The socket's issuer can outlive its local catalog assignment. Follow the
+// current journal for hints only. advanceConnection reloads each record and
+// checks the issuing node and execution instance before renewing anything.
+pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize, context: RequestContext) !WorkPage {
+    return scanPage(store, a, after, limit, context);
 }
 
-fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_partial: bool) !WorkPage {
+fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, issuer: ?RequestContext) !WorkPage {
     if (limit > 128) return error.SqlProgramLimitExceeded;
     var ids: std.ArrayListUnmanaged([32]u8) = .empty;
     errdefer ids.deinit(a);
@@ -1488,8 +1489,20 @@ fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_p
     var visitor: Visitor = .{ .a = a, .ids = &ids, .limit = limit };
     const start = if (after) |id| key(work_prefix, id) else null;
     var interrupted = false;
-    store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run) catch |err| {
-        if (!allow_partial or err != error.SessionLeaseLost or ids.items.len == 0) return err;
+    const bound: ?[]const u8 = if (start) |*address| address else null;
+    const scan = if (issuer) |context|
+        store.scanIssuerPrefix(context, work_prefix, bound, &visitor, Visitor.run)
+    else
+        store.scanPrefixFromWithContext(work_prefix, bound, &visitor, Visitor.run);
+    scan catch |err| {
+        // A remote cursor may cost one round trip per hint. Discarding a
+        // partial page on its time limit can starve the same tail forever.
+        // Only upkeep reloads every candidate under a fresh authority check.
+        if (issuer == null or ids.items.len == 0) return err;
+        switch (err) {
+            error.SessionLeaseLost, error.DeadlineExceeded, error.Timeout => try issuer.?.cancellation.check(),
+            else => return err,
+        }
         interrupted = true;
     };
     const next_after = if (interrupted or ids.items.len == limit) ids.items[ids.items.len - 1] else null;
@@ -1591,6 +1604,10 @@ test "SQL command producer native upkeep resumes after a changed session cut" {
     const Mock = struct {
         failure: anyerror = error.SessionLeaseLost,
         empty: bool = false,
+        fn scanIssuerPrefix(self: *@This(), context: RequestContext, prefix_bytes: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) !void {
+            try context.ensureActive();
+            return self.scanPrefixFromWithContext(prefix_bytes, after, ctx, visit);
+        }
         fn scanPrefixFromWithContext(self: *@This(), work_keys: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) anyerror!void {
             try std.testing.expectEqualStrings(work_prefix, work_keys);
             const first = key(work_prefix, @splat(1));
@@ -1605,22 +1622,26 @@ test "SQL command producer native upkeep resumes after a changed session cut" {
     };
     var mock = Mock{};
     const a = std.testing.allocator;
-    const page = try scanPage(&mock, a, null, 128, true);
-    defer a.free(page.ids);
-    try std.testing.expectEqual(@as(usize, 1), page.ids.len);
-    try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
-    try std.testing.expectEqual(page.ids[0], page.next_after.?);
-    const rest = try scanPage(&mock, a, page.next_after, 128, true);
-    defer a.free(rest.ids);
-    try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
-    try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
-    try std.testing.expect(rest.next_after == null);
-    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, false));
-    mock.empty = true;
-    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, true));
-    mock.empty = false;
-    mock.failure = error.InvalidSqlConnection;
-    try std.testing.expectError(error.InvalidSqlConnection, scanPage(&mock, a, null, 128, true));
+    for ([_]anyerror{ error.SessionLeaseLost, error.DeadlineExceeded, error.Timeout }) |err| {
+        mock = .{ .failure = err };
+        const page = try scanPage(&mock, a, null, 128, .{});
+        defer a.free(page.ids);
+        try std.testing.expectEqual(@as(usize, 1), page.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
+        try std.testing.expectEqual(page.ids[0], page.next_after.?);
+        const rest = try scanPage(&mock, a, page.next_after, 128, .{});
+        defer a.free(rest.ids);
+        try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
+        try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
+        try std.testing.expect(rest.next_after == null);
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, null));
+        mock.empty = true;
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, .{}));
+    }
+    for ([_]anyerror{ error.InvalidSqlConnection, error.Canceled, error.Forbidden }) |err| {
+        mock = .{ .failure = err };
+        try std.testing.expectError(err, scanPage(&mock, a, null, 128, .{}));
+    }
 }
 
 /// Both standalone and routed metadata use the existing authenticated catalog
