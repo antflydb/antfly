@@ -299,6 +299,8 @@ for required in \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
+    "time series pinned pending delta reuses document descriptors over a full window of replacements" \
+    "time series pinned pending delta accepts legacy rows and rejects corrupt skipped artifacts" \
     "storage.db snapshot admission VOPR ranked captures yield to queued primary and replay writers" \
     "time series pinned pending ordered row recovers its assignment after a lost apply acknowledgment" \
     "time series pinned pending ordered rows preserve replay until the full index barrier" \
@@ -325,6 +327,7 @@ for required in \
     "distributed txn acknowledgement windows restrict local projection waits to matching deliveries" \
     "distributed txn acknowledgement windows drain followers before projection and sealing" \
     "distributed txn acknowledgement windows project delivered owners beyond a stalled lane" \
+    "distributed txn acknowledgement windows keep terminal lease checks on the submitting task" \
     "distributed txn acknowledgement windows join owner checks before BEGIN" \
     "distributed txn acknowledgement windows require exact metadata admission for cached placement" \
     "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" \

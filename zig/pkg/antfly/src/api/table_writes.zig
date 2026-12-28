@@ -23609,7 +23609,7 @@ pub const ProvisionedTableWriteSource = struct {
                 // work. Leave the runtime's control lane available for
                 // supervision, recovery and status, even during overload.
                 .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else self.tableActivityIo(),
-                .post_commit_cancellation = context.deadlineCancellation(),
+                .post_commit_cancellation = distributed_txn.terminalCancellation(&context),
             },
         );
     }
@@ -28407,7 +28407,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .fresh_retained_id = attempt == .first,
                 .report_post_commit_failure = false,
                 .fanout_io = if (self.backend_runtime) |runtime| runtime.apiIo() else null,
-                .post_commit_cancellation = context.deadlineCancellation(),
+                .post_commit_cancellation = distributed_txn.terminalCancellation(&context),
             },
         );
     }

@@ -2071,6 +2071,35 @@ fn ensureDecisionRecoveryDeadline(deadline_ns: u64) !void {
     if (platform_time.monotonicNs() >= deadline_ns) return error.CommitDecisionUnknown;
 }
 
+/// Keep the request's full checkpoint on the coordinator. A transport may
+/// poll a deadline adapter from another task even during serial dispatch.
+/// RequestContext.isCancellationRequested would otherwise fall back to the
+/// caller-only check_fn when that underlying token has no explicit probe.
+pub fn terminalCancellation(context: *const @import("antfly_local_sources").api_operation.RequestContext) db_mod.types.CancellationToken {
+    var token = context.deadlineCancellation();
+    if (TerminalPass.requiresCaller(context.cancellation)) {
+        // Without a deadline, the returned token still points at the
+        // original caller. There is no safe asynchronous poll in this case.
+        // The full check continues to run on the submitting task.
+        if (context.deadline_ns == null) {
+            token.is_cancelled_fn = struct {
+                fn pending(_: *const anyopaque) bool {
+                    return false;
+                }
+            }.pending;
+            return token;
+        }
+        token.is_cancelled_fn = struct {
+            fn expired(raw: *const anyopaque) bool {
+                const request: *const @import("antfly_local_sources").api_operation.RequestContext = @ptrCast(@alignCast(raw));
+                request.ensureDeadlineActive() catch return true;
+                return false;
+            }
+        }.expired;
+    }
+    return token;
+}
+
 fn terminalDeadline(options: ExecuteOptions) ?u64 {
     const request = options.completion_context;
     const deadline = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
@@ -5619,6 +5648,47 @@ fn awaitParticipantProjection(
 const TerminalPass = union(enum) {
     deliver: struct { deadline_ns: ?u64, resume_committed: bool },
     project,
+
+    fn canProject(slot: *const ParticipantFanoutSlot, index: usize) bool {
+        return slot.err == null and !slot.propagation_pending and (index == 0 or slot.acknowledgement_ready);
+    }
+
+    // Never erase a missing participant or a permanent repair error. A
+    // completed write remains acknowledged even if its projection expires.
+    fn interrupted(pass: @This(), slots: []ParticipantFanoutSlot, level: db_mod.types.SyncLevel, err: anyerror) void {
+        for (slots, 0..) |*slot, i| {
+            if (slot.err != null or slot.propagation_pending) continue;
+            if (pass == .project) {
+                if (canProject(slot, i)) slot.failProjection(err);
+            } else if (!slot.acknowledgement_ready) {
+                slot.err = err;
+                slot.propagation_pending = true;
+            } else if (level != .write and level != .propose) {
+                // A combined delivery has no separate projection receipt.
+                slot.err = if (isPostCommitVisibilityError(err)) err else error.CommitVisibilityNotSatisfied;
+            }
+        }
+    }
+
+    fn requiresCaller(signal: db_mod.types.CancellationToken) bool {
+        return signal.check_fn != null and signal.is_cancelled_fn == null;
+    }
+
+    // Only explicit probes are safe on another task. In particular,
+    // CancellationToken.isCancelled() falls back to check() without one.
+    fn lanes(options: ExecuteOptions) !ExecuteOptions {
+        var child = options;
+        child.completion_context = try options.completion_context.platformDeadline();
+        try options.post_commit_cancellation.check();
+        if (options.external_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+        if (requiresCaller(options.completion_context.cancellation) or requiresCaller(options.post_commit_cancellation)) {
+            child.fanout_io = null;
+        } else {
+            child.completion_context.cancellation.check_fn = null;
+            child.post_commit_cancellation.check_fn = null;
+        }
+        return child;
+    }
 };
 
 // The durable decision makes every follower runnable. The projection pass
@@ -5674,7 +5744,7 @@ fn runTerminalFanout(
                     ),
                     .project => {
                         slot.delivery = null;
-                        if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) continue;
+                        if (!TerminalPass.canProject(slot, i)) continue;
                         var req = owner.commitRequest(self.txn_id, self.version, self.level, false);
                         if (self.delivered) if (owner.route_fence) |*fence| {
                             req.delivered_route = fence;
@@ -5687,9 +5757,20 @@ fn runTerminalFanout(
     };
     // Only fully acknowledged delivery can use the local visibility
     // path. A partial roster must retain ordinary decision recovery.
-    const delivered = pass == .project and for (slots, 0..) |slot, i| {
-        if (slot.err != null or slot.propagation_pending or (i != 0 and !slot.acknowledgement_ready)) break false;
+    const delivered = pass == .project and for (slots, 0..) |*slot, i| {
+        if (!TerminalPass.canProject(slot, i)) break false;
     } else true;
+    // Check scoped leases on the initiating task, before dispatch and
+    // after every lane has joined. A hidden restore can require one final
+    // synchronous delivery even after cancellation (deliverFollowerDecision).
+    const scoped = pass == .deliver and for (participants) |owner| {
+        if (owner.restore_staging_scope != null) break true;
+    } else false;
+    const lanes = if (scoped) blk: {
+        var local = options;
+        local.fanout_io = null;
+        break :blk local;
+    } else TerminalPass.lanes(options) catch |err| return pass.interrupted(slots, level, err);
     var work: Work = .{
         .pass = pass,
         .delivered = delivered,
@@ -5699,12 +5780,12 @@ fn runTerminalFanout(
         .txn_id = txn_id,
         .version = commit_version,
         .level = level,
-        .options = options,
+        .options = lanes,
         .submitted = if (telemetry != null) platform_time.monotonicNs() else 0,
     };
     var group: std.Io.Group = .init;
-    if (options.fanout_io) |io| {
-        const width = fanoutWidth(options, participants.len);
+    if (lanes.fanout_io) |io| {
+        const width = fanoutWidth(lanes, participants.len);
         for (1..width) |_| {
             // The caller owns one lane and drains any work that could not
             // be dispatched, even if the executor refused the first task.
@@ -5712,8 +5793,9 @@ fn runTerminalFanout(
         }
     }
     work.drain();
-    if (options.fanout_io) |io| awaitFanout(&group, io);
+    if (lanes.fanout_io) |io| awaitFanout(&group, io);
     if (telemetry) |stats| observeDeliveryWindow(stats, slots[0..participants.len], work.submitted);
+    if (!scoped) allowStatementRediscovery(options) catch |err| pass.interrupted(slots, level, err);
 }
 
 fn runResolveFollowerFanout(
@@ -9326,6 +9408,131 @@ fn implementationTests() type {
                 try std.testing.expectEqual(available, f.resumed.isSet());
                 try std.testing.expect(telemetry.delivery_tail != null);
             }
+        }
+
+        test "distributed txn acknowledgement windows keep terminal lease checks on the submitting task" {
+            const Mode = enum { parallel, check_only, expire_on_join };
+            const Token = db_mod.types.CancellationToken;
+            const Fixture = struct {
+                io: std.Io,
+                mode: Mode,
+                caller: std.Thread.Id,
+                deadline: u64,
+                off_task: std.atomic.Value(bool) = .init(false),
+                checks: std.atomic.Value(usize) = .init(0),
+                probes: std.atomic.Value(usize) = .init(0),
+                writes: std.atomic.Value(u8) = .init(0),
+                projections: std.atomic.Value(u8) = .init(0),
+                released: std.Io.Event = .unset,
+
+                fn checkpoint(ptr: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    _ = self.checks.fetchAdd(1, .monotonic);
+                    if (std.Thread.getCurrentId() != self.caller) {
+                        self.off_task.store(true, .release);
+                        return error.Canceled;
+                    }
+                    // A successful probe does not guarantee a renewed lease.
+                    if (self.mode == .expire_on_join and self.projections.load(.acquire) == 3) return error.DeadlineExceeded;
+                }
+
+                fn probe(ptr: *const anyopaque) bool {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    _ = self.probes.fetchAdd(1, .monotonic);
+                    return false;
+                }
+
+                fn resolve(raw: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnResolveRequest, cancel: Token) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try cancel.check();
+                    try std.testing.expectEqual(self.deadline, req.admission_deadline_ns.?);
+                    if (self.mode == .check_only) {
+                        try std.testing.expect(std.Thread.getCurrentId() == self.caller and cancel.check_fn != null);
+                    } else try std.testing.expect(cancel.check_fn == null and cancel.is_cancelled_fn != null);
+                    if (req.sync_level == .write) {
+                        if (self.mode != .check_only) {
+                            const bound: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+                            if (group == 2) try self.released.waitTimeout(self.io, bound);
+                            if (group == 3) self.released.set(self.io);
+                        }
+                        _ = self.writes.fetchAdd(1, .release);
+                        return;
+                    }
+                    try std.testing.expectEqual(.full_index, req.sync_level);
+                    try std.testing.expectEqual(2, self.writes.load(.acquire));
+                    _ = self.projections.fetchAdd(1, .release);
+                    if (self.mode == .expire_on_join and group == 3) return error.EnrichmentWorkerFailed;
+                }
+
+                fn until(raw: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancel: Token) !void {
+                    try std.testing.expectEqual(req.admission_deadline_ns.?, deadline_ns);
+                    return resolve(raw, alloc, group, table, req, cancel);
+                }
+            };
+            var members: [3]ParticipantTxn = undefined;
+            for (&members, 1..) |*owner, group| owner.* = .{ .table_name = "docs", .group_id = group, .topology_epoch = 1 };
+            for ([_]Mode{ .parallel, .check_only, .expire_on_join }) |mode| {
+                var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+                defer threaded.deinit();
+                var fixture = Fixture{
+                    .io = threaded.io(),
+                    .mode = mode,
+                    .caller = std.Thread.getCurrentId(),
+                    .deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s,
+                };
+                const context: @import("antfly_local_sources").api_operation.RequestContext = .{
+                    .deadline_ns = fixture.deadline,
+                    .cancellation = .{ .ptr = &fixture, .check_fn = Fixture.checkpoint, .is_cancelled_fn = if (mode == .check_only) null else Fixture.probe },
+                };
+                const options = ExecuteOptions{
+                    .completion_context = context,
+                    .post_commit_cancellation = terminalCancellation(&context),
+                    .fanout_io = fixture.io,
+                    .max_parallel_participants = 2,
+                };
+                try std.testing.expect(!options.post_commit_cancellation.isCancelled());
+                try std.testing.expectEqual(0, fixture.checks.load(.acquire));
+                var unbounded = context;
+                unbounded.deadline_ns = null;
+                try std.testing.expect(!terminalCancellation(&unbounded).isCancelled());
+                var expired = context;
+                expired.deadline_ns = 1;
+                try std.testing.expect(terminalCancellation(&expired).isCancelled());
+                try std.testing.expectEqual(0, fixture.checks.load(.acquire));
+                const worker: ParticipantWorker = .{ .ptr = &fixture, .vtable = &.{
+                    .begin_group = undefined,
+                    .prepare_group = undefined,
+                    .resolve_group = undefined,
+                    .status_group = undefined,
+                    .resolve_group_with_cancellation = Fixture.resolve,
+                    .resolve_group_until = Fixture.until,
+                } };
+                var slots: [3]ParticipantFanoutSlot = @splat(.{});
+                runTerminalFanout(.{ .deliver = .{ .deadline_ns = fixture.deadline, .resume_committed = false } }, worker, members[1..], @splat(1), 100, .write, slots[1..], options, null);
+                try std.testing.expectEqual(2, fixture.writes.load(.acquire));
+                runTerminalFanout(.project, worker, &members, @splat(1), 100, .full_index, &slots, options, null);
+                try std.testing.expectEqual(3, fixture.projections.load(.acquire));
+                try std.testing.expect(!fixture.off_task.load(.acquire));
+                try std.testing.expect(fixture.checks.load(.acquire) >= 4);
+                if (mode != .check_only) try std.testing.expect(fixture.probes.load(.acquire) >= 5);
+                for (slots, 0..) |slot, i| {
+                    try std.testing.expectEqual(i != 0, slot.acknowledgement_ready);
+                    try std.testing.expect(!slot.propagation_pending);
+                    try std.testing.expectEqual(mode == .expire_on_join and i != 2, slot.projection_pending_after_delivery);
+                    const expected: ?anyerror = if (mode != .expire_on_join) null else if (i == 2) error.EnrichmentWorkerFailed else error.CommitVisibilityNotSatisfied;
+                    try std.testing.expectEqual(expected, slot.err);
+                }
+            }
+            // The combined legacy path may lose its lease after delivery.
+            // Keep the receipt without granting asynchronous retirement.
+            const delivery: TerminalPass = .{ .deliver = .{ .deadline_ns = null, .resume_committed = false } };
+            var combined = [_]ParticipantFanoutSlot{ .{ .acknowledgement_ready = true }, .{} };
+            delivery.interrupted(&combined, .full_index, error.DeadlineExceeded);
+            try std.testing.expect(combined[0].acknowledgement_ready and !combined[0].propagation_pending);
+            try std.testing.expectEqual(error.CommitVisibilityNotSatisfied, combined[0].err.?);
+            try std.testing.expect(!combined[0].projection_pending_after_delivery);
+            try std.testing.expect(!combined[1].acknowledgement_ready and combined[1].propagation_pending);
+            try std.testing.expectEqual(error.DeadlineExceeded, combined[1].err.?);
         }
 
         test "distributed txn acknowledgement windows join owner checks before BEGIN" {
