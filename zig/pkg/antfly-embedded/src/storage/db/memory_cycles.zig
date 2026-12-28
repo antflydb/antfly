@@ -628,6 +628,12 @@ const OrdinalWork = struct {
     projection_ns: u64 = 0,
     request_ns: u64 = 0,
     admission_ns: u64 = 0,
+    prepare_ns: u64 = 0,
+    search_ns: u64 = 0,
+    hydration_ordinals_ns: u64 = 0,
+    postprocess_ns: u64 = 0,
+    finalize_ns: u64 = 0,
+    request_arena_bytes: u64 = 0,
 };
 
 const Search = struct {
@@ -736,6 +742,8 @@ const Transition = struct {
         var times: [512]u64 = undefined;
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
         var work: OrdinalWork = .{};
+        const primary = if (self.mixed) db.core.primary_store_owner.lsmBackend() else null;
+        const before = if (primary) |lsm| lsm.snapshotReadStats() else null;
         const window = try Interval.start();
         for (self.reference, 0..) |*ref, q| {
             const result = try fixture.runQuery(db, cycle, fixture.rows + q, 0.50) orelse return error.NoDenseFixtureHits;
@@ -769,6 +777,17 @@ const Transition = struct {
         if (self.mixed) std.debug.print("memory_filtered {f}\n", .{std.json.fmt(.{
             .phase = @tagName(phase),
             .work = work,
+            // Whole backend totals over the interval, including concurrent work.
+            .primary = if (primary) |lsm| blk: {
+                const after = lsm.snapshotReadStats();
+                break :blk .{
+                    .loads = after.table_block_loads -| before.?.table_block_loads,
+                    .bytes = after.table_block_bytes -| before.?.table_block_bytes,
+                    .decodes = after.table_index_decodes -| before.?.table_index_decodes,
+                    .hits = after.shared_block_cache_hits -| before.?.shared_block_cache_hits,
+                    .misses = after.shared_block_cache_misses -| before.?.shared_block_cache_misses,
+                };
+            } else null,
         }, .{})});
         std.debug.print("memory_transition {f}\n", .{std.json.fmt(.{
             .phase = @tagName(phase),
@@ -1190,11 +1209,17 @@ const Fixture = struct {
                 .projection_ns = p.load_projected_document_ns,
                 .request_ns = p.db_request_ns,
                 .admission_ns = p.db_access_wait_ns,
+                .prepare_ns = p.request_prepare_ns,
+                .search_ns = p.total_ns,
+                .hydration_ordinals_ns = p.doc_ordinal_lookup_ns,
+                .postprocess_ns = p.postprocess_ns,
+                .finalize_ns = p.result_finalize_ns,
             };
             break :blk profiled.result;
         } else try db.search(if (filtered) arena.allocator() else a, req);
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
+        if (group != null) work.request_arena_bytes = arena.queryCapacity();
         const route = execution.passage_selected orelse return error.MissingRouteDecision;
         if (self.search_mode == .filtered_hbc) try std.testing.expectEqualStrings("hbc", route);
         if (result.hits.len == 0) return error.NoDenseFixtureHits;
@@ -1304,7 +1329,27 @@ fn initCycleManager(observer: Allocator) Manager {
     return manager;
 }
 
+// This fixture bypasses the CLI. Only emulate its allocator setup when
+// explicitly requested, once in a fresh benchmark process per policy.
+fn configureFixtureAllocator() !void {
+    const policy = platform.env.getenv("ANTFLY_BENCH_MEMORY_GLIBC_POLICY") orelse return;
+    if (comptime builtin.os.tag != .linux or !builtin.link_libc or !builtin.abi.isGnu())
+        return error.GlibcFixtureRequired;
+    const off = std.mem.eql(u8, policy, "off");
+    if (!off and !std.mem.eql(u8, policy, "startup")) return error.InvalidFixture;
+    var env = try std.testing.environ.createMap(std.heap.page_allocator);
+    defer env.deinit();
+    // A process launched with threshold overrides cannot serve as the
+    // adaptive control, even if the variables are later removed.
+    try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "1");
+    if (!platform.allocator.shouldTuneGlibc(&env)) return error.GlibcThresholdOverride;
+    if (off) try env.put("ANTFLY_GLIBC_MALLOC_TUNING", "off");
+    try platform.allocator.configureProcessAllocator(&env);
+    std.debug.print("memory_glibc_policy {s}\n", .{policy});
+}
+
 pub fn run(comptime DB: type, temporary_path: []const u8) !void {
+    try configureFixtureAllocator();
     const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CACHE_MIB") orelse 16;
     if (cache_mib == 0 or cache_mib > 2048) return error.InvalidFixture;
     const release = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RELEASE_BLOCKS");

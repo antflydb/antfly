@@ -548,6 +548,14 @@ def transition_summary(
             ):
                 raise ValueError("inconsistent interleaved work")
             sample["ordinal_work"] = work
+            primary = item.get("primary")
+            if primary is not None:
+                if not isinstance(primary, dict) or any(
+                    type(primary.get(k)) is not int or primary[k] < 0
+                    for k in ("loads", "bytes", "decodes", "hits", "misses")
+                ):
+                    raise ValueError("invalid primary read counters")
+                sample["primary"] = primary
         if not truth:
             raise ValueError("missing filtered exhaustive reference")
     elif filters:
@@ -861,6 +869,26 @@ def effort_sweep(lines, count):
     return result
 
 
+def glibc_summary(lines, samples, policy):
+    markers = [
+        line.split("memory_glibc_policy ", 1)[1]
+        for line in lines
+        if "memory_glibc_policy " in line
+    ]
+    if markers != [policy]:
+        raise ValueError("expected exactly one matching glibc startup policy marker")
+    return {
+        "policy": policy,
+        "samples": [
+            {
+                k: row[k]
+                for k in ("phase", "cycle", "anon", "malloc_used", "malloc_reserved")
+            }
+            for row in samples
+        ],
+    }
+
+
 def check_capacity(total, free):
     # ResourceManager's default reserve. The fixture uses std.testing.tmpDir
     # and no override. A permanently full device otherwise leaves replay
@@ -875,7 +903,19 @@ def check_capacity(total, free):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--glibc-policy",
+        choices=("startup", "off"),
+        nargs="+",
+        help="Compare Antfly CLI malloc settings and libc defaults, one fresh GNU/Linux process per policy",
+    )
     parser.add_argument("--rows", type=int, default=1024)
+    parser.add_argument(
+        "--cache-mib",
+        type=int,
+        default=16,
+        help="LSM cache size for the fixture, including reopen",
+    )
     parser.add_argument(
         "--effort-queries",
         type=int,
@@ -980,6 +1020,8 @@ def main():
         help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
     )
     args = parser.parse_args()
+    if not 1 <= args.cache_mib <= 2048:
+        parser.error("expected an LSM cache size from 1 to 2048 MiB")
     if not 10 <= args.rows <= 1_000_000:
         parser.error("expected 10-1000000 rows")
     if args.check_order and all("NO_VECTOR" in CASES[c] for c in args.cases):
@@ -1084,13 +1126,17 @@ def main():
     orders = {}
     sweep_orders = {}
     cases = (
-        (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
+        (arm, name, policy)
+        for arm in (args.scratch_arms or [None])
+        for name in args.cases
+        for policy in (args.glibc_policy or [None])
     )
-    for arm, name in cases:
+    for arm, name, policy in cases:
         compare_order = ordinal_comparison or args.check_order or arm is not None
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
+            CACHE_MIB=str(args.cache_mib),
             CYCLES=str(args.cycles),
             SEED_OFFSET=str(args.seed_offset),
             READ_REPEATS=str(args.read_repeats),
@@ -1098,6 +1144,8 @@ def main():
             TRANSITION_QUERIES=str(args.transition_queries),
             IDLE_MS=str(args.idle_ms),
         )
+        if policy is not None:
+            config["GLIBC_POLICY"] = policy
         if args.interleaved:
             config["INTERLEAVED"] = "1"
             if args.mapping_slots is not None:
@@ -1245,6 +1293,8 @@ def main():
                         "LSM_MERGE_READS",
                         "LSM_MERGE_PACING",
                         "LSM_MERGE_SCRATCH",
+                        "DEFER_SERVING_REWRITE",
+                        "POST_INGEST_RECLAIM",
                         "COMPACT_METADATA_READS",
                         "ORDERED_POSTING_READS",
                         "KEEP_SMALL_POSTINGS",
@@ -1270,6 +1320,10 @@ def main():
             summary["scratch_coverage"] = scratch_coverage(arm, scratch)
         if arm in PRESSURE_ARMS:
             summary["synthetic_pressure"] = pressure_counts(samples)
+        if policy is not None:
+            summary["glibc"] = glibc_summary(
+                result.stdout.splitlines(), samples, policy
+            )
         summary["elapsed_ms"] = elapsed_ms
         if name in ("capture", "capture_pool"):
             rows, blocks, current = samples[-1]["capture_blocks"]

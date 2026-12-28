@@ -1071,6 +1071,59 @@ p95 ranged from 5.3 to 12.9 ms despite zero warm device reads. These
 are diagnostic runs with profiling enabled. They do not isolate each
 flag or establish a steady-state win.
 
+#### Compare glibc startup policies
+
+The embedded test binary bypasses the CLI. The optional policy setting
+applies the executable's allocator setup before opening the fixture.
+Each entry starts a fresh process, since turning tuning off cannot undo
+an earlier call to `mallopt`. The default fixture leaves libc untouched.
+An explicit policy requires a GNU/Linux build. An inherited glibc mmap
+or trim threshold invalidates the comparison and fails the run.
+
+```sh
+(cd zig && zig build install-memory-cycle-bench -Dtarget=aarch64-linux-gnu.2.36 \
+  -Doptimize=fast -Dstrip=true)
+ANTFLY_EXPERIMENT_DEFER_SERVING_REWRITE=1 ANTFLY_EXPERIMENT_ORDINAL_COMPACTION=1 \
+  python3 scripts/bench/passage_memory_cycles.py zig/zig-out/bin/memory-cycle-bench \
+  --cases keep_vector_pair_reserved_directory --rows 204800 --cycles 1 \
+  --idle-ms 2000 --transition-queries 96 --filtered --interleaved \
+  --check-order --cycle-truth --glibc-policy off startup startup off
+```
+
+Use the appropriate CPU target for the test host. Compare anonymous
+residency with allocator usage and reservation at the same phase. The
+three quantities overlap. Missing allocator totals mean that the runtime
+cannot report them. A null sample must never be treated as zero.
+The primary counters cover the whole backend during the pass. Request
+arena capacity sums the individual query capacities. Neither measure
+represents resident memory. Compare the warm pass with the first and
+post-idle passes, including minor page faults even when reads are zero.
+The fixture uses a 16 MiB LSM cache by default. Repeat with
+`--cache-mib 64` to test whether that limit drives repeated block loads.
+This setting applies to both the initial open and the in-process reopen.
+
+In a Linux arm64 diagnostic with glibc 2.41, four cores, 8 GiB and 300 read
+IOPS, the 204,800-row runs with the directory reservation and 16 MiB cache
+gave the following results. Each pair shows individual runs in execution
+order within the policy. These observations use stage tracing and fresh
+ingestion. They do not fix flush boundaries.
+
+| Policy | Indexed anonymous MiB | Closed anonymous MiB | Searchable seconds | First p95 ms | Warm p95 ms |
+| --- | --- | --- | --- | --- | --- |
+| Off | 1,107 / 1,101 | 351 / 509 | 44.17 / 60.71 | 26.7 / 28.3 | 5.2 / 11.2 |
+| Startup | 981 / 968 | 347 / 323 | 44.50 / 46.76 | 34.5 / 31.3 | 6.0 / 11.5 |
+
+All four closed with zero tracked live database allocations. The slow
+warm pass in each pair had no hits in the primary shared block cache.
+With the cache raised to 64 MiB and startup tuning on, both storage
+controls and both directory-reservation runs had zero warm block loads.
+All four had warm p95 between 4.7 and 5.8 ms. The first pass after idle
+still cost 91–96 ms p95 in the reservation runs, with 789–886 device reads
+after 49–89 MB of leveled output. Compare this phase separately before
+promoting a storage policy. Every arm preserved the original ordered
+digest and 86.56% synthetic recall at ten. These results do not describe
+the static musl server or a full-corpus run.
+
 For a diagnostic that omits explicit sync, collection
 and reclamation, set the final three switches above to zero in both arms.
 Preserve normal sync in qualification. Check the sum of reads across
