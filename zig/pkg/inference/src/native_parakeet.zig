@@ -1467,7 +1467,9 @@ pub const Model = struct {
         // The caller's next audio (`TranscribeOptions.next`) encodes while
         // this call's windows decode on the lane.
         const ahead: ?[]const f32 = if (next_windows.len != 0) null else if (self.encodeAhead(options.encode_ahead)) if (next_one) |next|
-            (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner)) next else null)
+            // A window an earlier call already prepared (encoded and
+            // decoded in its batch) is not encoded again.
+            (if (next.len >= min_piece and next.len <= max_piece and self.aheadFree(options.ahead_owner) and !self.holdsPrepared(options.ahead_owner, next)) next else null)
         else
             null else null;
         const Waiter = struct {
