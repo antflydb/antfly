@@ -213,6 +213,64 @@ test "Inkling 2 ops appends prompt rows at once as it steps them one at a time" 
     }
 }
 
+test "Inkling 2 ops prompt lookup verification after a wide append agrees with one-row steps" {
+    // The ops session's prompt lookup: a sequence of 8-row steps whose
+    // prompt goes in as one planned wide append, a several-row
+    // verification step of which only a prefix is kept, then one-row
+    // steps from the kept position.
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    var prompt: [40]u32 = undefined;
+    promptIds(&prompt);
+    const forced = [_]u32{ 72, 1883, 13, 42, 600, 9, 311, 2048 };
+    const kept = 5;
+    const capacity: u32 = prompt.len + forced.len + 1;
+
+    // Reference: one-row steps of the prompt, then of the forced tokens.
+    var serial: [forced.len][]f32 = undefined;
+    var serial_count: usize = 0;
+    defer for (serial[0..serial_count]) |values| allocator.free(values);
+    {
+        var seq = try inkling2.Sequence.initRows(cb, allocator, &h.model, capacity, 1);
+        defer seq.deinit(cb);
+        for (prompt) |id| allocator.free(try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab));
+        for (forced) |id| {
+            serial[serial_count] = try hostLogits(cb, allocator, try inkling2.step(cb, allocator, &h.model, &seq, id), vocab);
+            serial_count += 1;
+        }
+    }
+
+    var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, inkling2.max_step_rows, prompt.len);
+    defer seq.deinit(cb);
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    cb.free(try inkling2.appendPlanned(cb, plan, allocator, &h.model, &seq, .{ .tokens = &prompt }));
+    {
+        var rows = try inkling2.stepRowsPlanned(cb, plan, allocator, &h.model, &seq, &forced, null);
+        defer rows.deinit();
+        const values = try cb.toFloat32(rows.logits.?, allocator);
+        defer allocator.free(values);
+        for (0..forced.len) |row| {
+            var label_buffer: [64]u8 = undefined;
+            const label = try std.fmt.bufPrint(&label_buffer, "8-row verification row {d}", .{row});
+            try expectAgreement(label, serial[row], values[row * vocab ..][0..vocab], vocab, 4);
+        }
+        try rows.commit(kept);
+    }
+    try std.testing.expectEqual(@as(usize, prompt.len + kept), seq.position());
+    for (forced[kept..], kept..) |id, row| {
+        const values = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, id), vocab);
+        defer allocator.free(values);
+        try expectAgreement("one-row step after a partly kept verification", serial[row], values, vocab, 4);
+    }
+}
+
 test "Inkling 2 ops wide appends past the local window agree with narrower ones" {
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;

@@ -21,7 +21,9 @@
 //! Opt-in while it is qualified against the resident sessions
 //! (`inkling2_session.zig`, `inkling2_session_metal.zig`):
 //! `ANTFLY_INKLING2_OPS_SESSION=1` loads it in their place. One request
-//! runs at a time; no speculative decoding, prompt lookup or KV matching.
+//! runs at a time. Greedy requests may draft from the prompt
+//! (`prompt_lookup`): a several-row step verifies each proposal. No DSpark
+//! speculation or KV matching yet.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -39,6 +41,7 @@ const Manifest = @import("../models/manifest.zig").ModelManifest;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const opener = @import("../native_inkling2_ops.zig");
+const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
 const sync = platform.sync;
 const clock = platform.time;
 
@@ -184,13 +187,14 @@ pub const Pipeline = struct {
         if (config.grammar != null or config.cache_dtype != null or
             config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or
             config.prompt_cache_enabled or config.draft_model != null or config.token_observer != null or
-            config.prompt_lookup or (config.speculation_requested and config.speculation_policy == .force))
+            (config.speculation_requested and config.speculation_policy == .force))
             return error.UnsupportedInkling2Request;
         try control.check();
         const options = try chat_options.withRequestEffort(config.reasoning_effort);
         const prompt = try chat.Prompt.init(allocator, tokenizer, messages, options, config.enable_thinking);
         errdefer prompt.deinit(allocator);
         if (input_limit) |limit| if (prompt.count() > limit) return error.InferenceInputTokensExceeded;
+        if (config.prompt_lookup and config.speculation_requested) return error.ConflictingDraftSources;
         const context = try chat.contextCapacity(prompt.count(), config.max_tokens, model.model.text.model_max_length);
         return .{
             .allocator = allocator,
@@ -246,6 +250,31 @@ pub const Pipeline = struct {
             inkling2.step(model.cb(), self.allocator, &model.model, seq, token);
     }
 
+    /// One several-row step of `last` and the proposed tokens, keeping the
+    /// rows up to the first disagreement: each kept row's greedy choice is
+    /// the next token. Returns those choices, the last of them the bonus or
+    /// correction.
+    fn verify(self: *Pipeline, seq: *inkling2.Sequence, last: u32, proposed: []const u32, choices: *[inkling2.max_step_rows]u32) ![]const u32 {
+        const model = self.model;
+        const cb = model.cb();
+        var tokens: [inkling2.max_step_rows]u32 = undefined;
+        tokens[0] = last;
+        @memcpy(tokens[1..][0..proposed.len], proposed);
+        const rows = proposed.len + 1;
+        var pending = if (model.plan) |plan|
+            try inkling2.stepRowsPlanned(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], null)
+        else
+            try inkling2.stepRows(cb, self.allocator, &model.model, seq, tokens[0..rows], null);
+        defer pending.deinit();
+        const ids = (try cb.argmaxRows(pending.logits.?, 0, rows, model.model.text.unpadded_vocab_size, self.allocator)) orelse return error.UnsupportedOperation;
+        defer self.allocator.free(ids);
+        var kept: usize = 1;
+        while (kept < rows and ids[kept - 1] == tokens[kept]) kept += 1;
+        try pending.commit(@intCast(kept));
+        @memcpy(choices[0..kept], ids[0..kept]);
+        return choices[0..kept];
+    }
+
     fn decode(self: *Pipeline, config: generation.GenerationConfig, callback_ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
         const started = clock.monotonicNs();
@@ -253,8 +282,11 @@ pub const Pipeline = struct {
         sync.lockYielding(&model.gate);
         defer model.gate.unlock();
         const cb = model.cb();
+        var lookup = try Lookup.init(config, inkling2.max_step_rows - 1, if (!chat.usesUnpenalizedGreedy(config)) "non_greedy" else null);
+        defer lookup.deinit(self.allocator);
         const tower: ?*const vision_ops.Vision = if (self.prompt.media.len != 0) try model.loadTower() else null;
-        var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, self.context_tokens, 1, @min(prefill_rows, self.context_tokens));
+        const step_rows: u32 = if (lookup.enabled()) @min(inkling2.max_step_rows, self.context_tokens) else 1;
+        var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, self.context_tokens, step_rows, @max(step_rows, @min(prefill_rows, self.context_tokens)));
         defer seq.deinit(cb);
         var history: std.ArrayList(i64) = .empty;
         defer history.deinit(self.allocator);
@@ -262,6 +294,7 @@ pub const Pipeline = struct {
             for (self.prompt.media) |item| for (item.prefix) |id| try history.append(self.allocator, id);
             for (self.prompt.suffix) |id| try history.append(self.allocator, id);
         }
+        try lookup.start(self.allocator, self.prompt.suffix, @intCast(config.max_tokens));
         var timing: prompt_ops.Timing = .{};
         const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &seq, self.prompt, prefill_rows, &timing);
         var last = try self.choose(config, &history, prefill_logits);
@@ -285,12 +318,26 @@ pub const Pipeline = struct {
             try self.check();
             if (!config.ignore_eos and (last == model.eos or (channels == null and last == turn_end))) break;
             try output.append(last);
+            lookup.commit(last);
             if (output.tokens.items.len == limit) break;
             if (!chat.usesUnpenalizedGreedy(config)) try history.append(self.allocator, last);
+            if (lookup.pending()) |next| {
+                last = next;
+                continue;
+            }
+            if (lookup.propose(limit - output.tokens.items.len)) |proposed| {
+                var choices: [inkling2.max_step_rows]u32 = undefined;
+                try lookup.verified(proposed, try self.verify(&seq, last, proposed, &choices));
+                last = lookup.pending().?;
+                continue;
+            }
+            const before = lookup.ordinaryStart(output.tokens.items.len);
             last = try self.choose(config, &history, try self.step(&seq, last));
+            lookup.ordinaryEnd(before);
         }
         var result = try output.finalize(self.options, self.prompt.count(), limit);
         result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
+        result.speculative = lookup.stats;
         return result;
     }
 };
