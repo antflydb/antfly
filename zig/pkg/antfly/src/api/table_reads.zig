@@ -315,8 +315,7 @@ const algebraic_ir = local_query_contract.algebraic_ir;
 // A timed-out request never reaches the completion timer. In a local
 // qualification build, pair monotonic phase boundaries without recording
 // query values, tenant identifiers or document keys.
-// Diagnostic builds can exercise automatic migration without overriding
-// table activation. The runtime environment still opts in to phase logs.
+// Qualification binaries log phases only when explicitly requested.
 const trace_statement_phases = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
 fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize) void {
@@ -329,8 +328,7 @@ fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize)
     }
 }
 
-// Keep the pre-normalization failure visible even in a trace-disabled
-// control run. These fields contain neither query data nor owner IDs.
+// Diagnostic builds record the underlying failure before normalization.
 fn statementFailure(phase: []const u8, err: anyerror) void {
     if (comptime trace_statement_phases) {
         std.log.warn("statement_failure phase={s} cause={s}", .{ phase, @errorName(err) });
@@ -6757,8 +6755,8 @@ pub const ProvisionedTableReadSource = struct {
         if (req.hierarchy_group_level == .unit or
             (req.hierarchy_grouped_matches and (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
-            (req.field_projection_json.len != 0 and !query_contract.fieldProjectionStorageEligible(req)) or
-            req.include_stored != (req.include_all_fields or req.fields.len != 0 or req.field_projection_json.len != 0)) return null;
+            (req.field_projection_json.len != 0 and req.return_mode != .parent and req.return_mode != .member) or
+            req.include_stored != (req.include_all_fields or req.fields.len != 0 or statementNeedsSource(req))) return null;
         const reachable = try distributed_reachable.hasPredicate(alloc, req);
         var temporary = std.heap.ArenaAllocator.init(alloc);
         defer temporary.deinit();
@@ -6785,7 +6783,7 @@ pub const ProvisionedTableReadSource = struct {
             reservation = try distributed_reachable.reserveScope(alloc, &input);
         }
         const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
-        const projected = statementProjectionInput(input);
+        const projected = statementRetrievalInput(input);
         const primary = tables_api.activePrimaryRows(span.statement_timeline != null, projected);
         const page = (reachable or joining) and local_query_contract.primaryMembershipPage(projected);
         const text_count = !primary and requiresStatementCount(span.statement_timeline != null, projected);
@@ -6844,7 +6842,7 @@ pub const ProvisionedTableReadSource = struct {
         if (reachable) {
             var graph = RankedGraphReader{ .pins = &statement.pins, .ranges = ranges };
             resolved = try distributed_reachable.resolvePinned(alloc, &graph, table, &req);
-            var resolved_input = statementProjectionInput(req);
+            var resolved_input = statementRetrievalInput(req);
             resolved_input.graph_table_read_authorizer = null;
             const bound = if (text_count)
                 try textCountShardRequest(scratch, resolved_input)
@@ -6857,22 +6855,22 @@ pub const ProvisionedTableReadSource = struct {
         }
         // Ordinary field lists are already projected. Scalar dependencies
         // still need the full winner until the public encoder runs.
-        var output = req;
-        output.defer_stored_projection = req.field_projection_json.len != 0;
-        return try finishRankedQuery(origin, alloc, table, output, span.group_ids, &statement, start_ns, delivery);
+        return try finishRankedQuery(origin, alloc, table, req, span.group_ids, &statement, start_ns, delivery);
     }
 
     fn finishRankedQuery(
         self: anytype,
         alloc: std.mem.Allocator,
         table: []const u8,
-        req: db_mod.types.SearchRequest,
+        request: db_mod.types.SearchRequest,
         groups: []const u64,
         pins: anytype,
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
-        if (req.field_projection_json.len == 0 and req.aggregations_json.len == 0 and !statement_fusion.enabled(req) and !statementRelations(req))
+        var req = request;
+        req.defer_stored_projection = statementNeedsSource(req);
+        if (!req.defer_stored_projection and req.aggregations_json.len == 0 and !statement_fusion.enabled(req) and !statementRelations(req))
             return executeRankedPage(self, alloc, alloc, table, req, groups, pins, start_ns, delivery);
 
         // Scalar projections, reductions and fusion retain whole shard windows.
@@ -6916,7 +6914,7 @@ pub const ProvisionedTableReadSource = struct {
         const pins = &handle.pins;
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
         defer meta.deinit(alloc);
-        const ranked = try statementWindow(statementProjectionInput(req));
+        const ranked = try statementWindow(statementRetrievalInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
         const relation: ?StatementRelations = if (statementRelations(req)) .{ .original = req, .runtime = runtime } else null;
         const before_execution_ns = (self.monotonicNs() -| start_ns) +| req.telemetry_preparation.elapsed();
@@ -6930,6 +6928,11 @@ pub const ProvisionedTableReadSource = struct {
             return failure;
         };
         defer merged.deinit();
+        // A receipt for the private candidate is not a receipt for the public
+        // field mask. Never stream the unprojected bytes to the response.
+        if (req.defer_stored_projection) for (merged.hits) |*hit| {
+            hit.finalized_source = null;
+        };
         if (relation == null) applyQueryPostProcessing(alloc, req, &merged, &meta, runtime) catch |failure| {
             telemetry.failure = failure;
             return failure;
@@ -7024,8 +7027,9 @@ pub const ProvisionedTableReadSource = struct {
             break :blk platform_time.monotonicNs() -| started;
         } else null;
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
-        const routed_statement = if (routed.local_read_source) |local_owner| local_owner.remote_statement_fences_safe else false;
-        const pinned_reachable = (routed_statement or group_ids.len > 1) and try distributed_reachable.hasPredicate(alloc, req);
+        const must_pin = req.hasDistributedFloor() or tables_api.liveDocumentStatement(prepared.statement_timeline != null, req);
+        const routed_statement = must_pin or group_ids.len > 1 or (routed.local_read_source != null and routed.local_read_source.?.remote_statement_fences_safe);
+        const pinned_reachable = routed_statement and try distributed_reachable.hasPredicate(alloc, req);
         timing.record(&req, identity_ns);
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
@@ -7035,13 +7039,13 @@ pub const ProvisionedTableReadSource = struct {
         // A single routed owner still crosses the storage boundary. Use
         // the same proof and delivery validation as a multi-group read.
         if (pinned_reachable and !prepared.full_ranked_span) return error.UnsupportedQueryRequest;
-        if ((routed_statement or group_ids.len > 1 or req.hasDistributedFloor() or statementRelations(req)) and prepared.full_ranked_span) {
+        if ((routed_statement or statementRelations(req)) and prepared.full_ranked_span) {
             prepared.allow_single_publication = permitsPublishedCut(req, consistency);
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), req, consistency, start_ns, delivery)) |page| return page;
             if (pinned_reachable) return error.UnsupportedQueryRequest;
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
-                    if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
+                    if (try rankedShardRequest(alloc, statementRetrievalInput(req))) |shard| capture: {
                         statementPhase(self, start_ns, "acquire", 0);
                         defer statementPhase(self, start_ns, "released", 0);
                         errdefer statementPhase(self, start_ns, "failed", 0);
@@ -7052,14 +7056,12 @@ pub const ProvisionedTableReadSource = struct {
                         statementPhase(self, start_ns, "pinned", 0);
                         defer ranked.deinit();
                         defer statementPhase(self, start_ns, "release", 0);
-                        var output = req;
-                        if (query_contract.fieldProjectionStorageEligible(req)) output.defer_stored_projection = true;
-                        return try routed.finishRankedQuery(alloc, table_name, output, group_ids, &ranked, start_ns, delivery);
+                        return try routed.finishRankedQuery(alloc, table_name, req, group_ids, &ranked, start_ns, delivery);
                     }
                 }
             }
         }
-        if (req.hasDistributedFloor() or requiresStatementCount(prepared.statement_timeline != null, req)) return error.UnsupportedQueryRequest;
+        if (must_pin) return error.UnsupportedQueryRequest;
         if (defer_barrier) {
             // The owner planner declined this shape. Restore the original
             // admission guarantee before any fallback can touch storage.
@@ -10051,8 +10053,8 @@ pub const HostedProvisionedTableReadSource = struct {
         if (!keyed_lookup)
             try requireStatementRoute(alloc, req, &routing_session, table_name, &route_snapshot, self.catalog.budget(queryRoutingDeadline(self.catalog, req)));
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), req, consistency, start_ns, delivery)) |page| return page;
-        if (pinned_reachable) return error.UnsupportedQueryRequest;
-        if (req.hasDistributedFloor() or requiresStatementCount(route_snapshot.statement_timeline != null, req)) return error.UnsupportedQueryRequest;
+        if (pinned_reachable or req.hasDistributedFloor() or tables_api.liveDocumentStatement(route_snapshot.statement_timeline != null, req))
+            return error.UnsupportedQueryRequest;
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -11997,6 +11999,23 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
     }
 }
 
+// Candidate selection is shard-local. Model calls, hit evaluation, pruning and
+// pagination run once, on the globally merged scores, with the public request.
+fn prepareRetrievalWindow(copy: *db_mod.types.SearchRequest, req: db_mod.types.SearchRequest) void {
+    copy.offset = 0;
+    copy.limit = distributedSearchShardLimit(req);
+    copy.evaluation_json = "";
+    copy.evaluation_limit = 0;
+    copy.evaluation_matches = false;
+    copy.evaluation_graph = false;
+    copy.reranker = null;
+    copy.reranker_query_text = "";
+    copy.inference_binding = null;
+    copy.pruner = null;
+    // Graph metrics live on the owning shard. Keep their expanded window.
+    if (copy.graph_metric_rerank) |*rerank| rerank.candidate_count = copy.limit;
+}
+
 fn distributedSearchShardRequest(
     req: db_mod.types.SearchRequest,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats,
@@ -12013,28 +12032,8 @@ fn distributedSearchShardRequest(
     // Source-dependent stages retain full afterimages. Pure select runs only
     // during hydration of the globally selected page, never on discarded hits.
     if (!canDeferDistributedDocuments(req) or !@import("antfly_local_sources").api_query_contract.fieldProjectionStorageEligible(req)) copy.field_projection_json = "";
-    copy.offset = 0;
-    copy.limit = distributedSearchShardLimit(req);
     copy.distributed_text_stats = distributed_text_stats;
-    // Provider calls are coordinator-owned. In particular, a remote shard
-    // must never rerank independently and then be reranked a second time after
-    // the global merge.
-    copy.evaluation_json = "";
-    copy.evaluation_limit = 0;
-    copy.evaluation_matches = false;
-    copy.evaluation_graph = false;
-    copy.reranker = null;
-    copy.reranker_query_text = "";
-    copy.inference_binding = null;
-    // Graph-metric scoring remains shard-local because its published vector is
-    // shard-local. Pin the already-expanded global candidate window explicitly
-    // so each shard neither applies the caller offset nor expands it a second
-    // time; the coordinator merges final scores and applies the public page.
-    if (copy.graph_metric_rerank) |*rerank| rerank.candidate_count = copy.limit;
-    // Pruning is score-domain-sensitive. Applying it independently on shards
-    // would produce topology-dependent results and, with a reranker, would use
-    // retrieval scores instead of the provider's final scores.
-    copy.pruner = null;
+    prepareRetrievalWindow(&copy, req);
     // Unit payloads and their parent-owned navigation state may belong to
     // independent child ranges. Shards select identities from local state; the
     // coordinator hydrates the globally selected unit page through routed
@@ -12554,8 +12553,8 @@ fn requireStatementRoute(alloc: std.mem.Allocator, req: db_mod.types.SearchReque
     if (req.native_query_cut != null) return;
     // Classify the same request used to capture the shard readers. A
     // coordinator-only select must not weaken keyspace coverage.
-    const input = statementProjectionInput(req);
-    if (tables_api.activePrimaryRows(span.statement_timeline != null, input) or
+    const input = statementRetrievalInput(req);
+    if (tables_api.liveDocumentStatement(span.statement_timeline != null, input) or
         queryNeedsDistributedTextStats(input) or statement_fusion.vectorOnly(input) or primaryReduction(input) or try distributed_reachable.hasPredicate(alloc, input) or try temporalReduction(alloc, input))
         try session.requireFullRoute(table_name, span, budget);
 }
@@ -12563,16 +12562,31 @@ fn requireStatementRoute(alloc: std.mem.Allocator, req: db_mod.types.SearchReque
 // Admission and ranking must agree on the exact private row shape. Keep
 // output expressions off the worker wire and evaluate only global winners
 // from retained afterimages, including fields hidden by the public mask.
-fn statementProjectionInput(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
-    if (!query_contract.fieldProjectionStorageEligible(req)) return req;
+fn coordinatorScoresHits(req: db_mod.types.SearchRequest) bool {
+    return req.reranker != null or req.pruner != null or req.hasHitEvaluation();
+}
+
+fn statementNeedsSource(req: db_mod.types.SearchRequest) bool {
+    return req.field_projection_json.len != 0 or req.reranker != null or req.hasHitEvaluation();
+}
+
+// Use the same input for route checks, pin capture, scope binding and reduction.
+// A source needed for scoring belongs to this statement, even for fields: [].
+// Only the coordinator holds the presentation plan and inference credentials.
+fn statementRetrievalInput(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var input = req;
-    input.field_projection_json = "";
-    input.field_projection_plan = null;
-    input.field_projection_transport = false;
-    input.fields = &.{};
-    input.include_all_fields = true;
-    input.include_stored = true;
-    input.defer_stored_projection = false;
+    if (coordinatorScoresHits(req) and req.graph_metric_rerank == null and !req.evaluation_graph and
+        req.relation_aggregations_json.len == 0 and !req.count_only and req.limit != 0)
+        prepareRetrievalWindow(&input, req);
+    if (statementNeedsSource(req)) {
+        input.field_projection_json = "";
+        input.field_projection_plan = null;
+        input.field_projection_transport = false;
+        input.fields = &.{};
+        input.include_all_fields = true;
+        input.include_stored = true;
+        input.defer_stored_projection = false;
+    }
     return input;
 }
 
@@ -12623,10 +12637,8 @@ fn prepareInlineAuthority(a: std.mem.Allocator, req: *db_mod.types.SearchRequest
 // the owner planner cannot execute its predicate. Never fall through to
 // a per-group read. Explicit retained snapshots own their original cover.
 fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
-    if (!active or (!req.count_only and req.limit != 0) or req.aggregations_json.len != 0 or
-        req.relation_aggregations_json.len != 0 or req.document_authority_mode != .none or
-        req.read_mode == .snapshot or req.remote_snapshot != null or req.native_query_cut != null or req.lake_read != null or
-        req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or req.graph_metric_queries.len != 0 or
+    if (!tables_api.liveDocumentStatement(active, req) or (!req.count_only and req.limit != 0) or
+        req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or
         req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0) return false;
     return local_query_contract.primaryStatementRows(req) or queryNeedsDistributedTextStats(req);
 }
@@ -37903,7 +37915,7 @@ fn implementationTests() type {
             dense.field_projection_json = selected.req.field_projection_json;
             dense.field_projection_plan = selected.req.field_projection_plan;
             try std.testing.expect(!statement_fusion.vectorOnly(dense));
-            try std.testing.expect(statement_fusion.vectorOnly(statementProjectionInput(dense)));
+            try std.testing.expect(statement_fusion.vectorOnly(statementRetrievalInput(dense)));
             var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs" }};
             var ranges = [_]metadata_table_manager.RangeRecord{
                 .{ .table_id = 1, .group_id = 32, .range_id = 32, .start_key = "", .end_key = "m" },
@@ -37977,6 +37989,55 @@ fn implementationTests() type {
                 }
 
                 pub const Statement = ProvisionedTableReadSource.RankedRead(false);
+                pub fn verifyScoringWindow(source: *ProvisionedTableReadSource, a: std.mem.Allocator, original: db_mod.types.SearchRequest, statement: *Statement) !void {
+                    const ids = [_]u64{ 21, 34 };
+                    var public = original;
+                    public.limit = 1;
+                    public.offset = 1;
+                    public.fields = &.{};
+                    public.include_all_fields = false;
+                    public.reranker = .{ .provider = .antfly, .field = "body", .candidate_count = original.limit };
+                    const ranked = (try ownerRankedShardRequest(a, statementRetrievalInput(public))) orelse return error.MissingRankedPage;
+                    try std.testing.expectEqual(original.limit, ranked.limit);
+                    try std.testing.expectEqual(0, ranked.offset);
+                    try std.testing.expect(ranked.reranker == null and ranked.include_all_fields and ranked.include_stored);
+                    try std.testing.expectEqualStrings("y", ranked.exclude_doc_ids[0]);
+                    // No model query text. Fail locally after the global merge, without
+                    // contacting a provider, releasing the caller's pins or leaking a page.
+                    try std.testing.expectError(error.UnsupportedQueryRequest, ProvisionedTableReadSource.finishRankedQuery(source, a, "docs", public, &ids, statement, source.monotonicNs(), null));
+                    try std.testing.expectEqual(2, statement.pins.readers.len);
+
+                    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+                        \\{"fields":["n"],"select":{"original":{"field":"body"}}}
+                    );
+                    defer parsed.deinit(a);
+                    public.reranker = null;
+                    public.pruner = .{ .min_score_ratio = 0.01 };
+                    public.fields = parsed.req.fields;
+                    public.field_projection_json = parsed.req.field_projection_json;
+                    public.field_projection_plan = parsed.req.field_projection_plan;
+                    const window = statementRetrievalInput(public);
+                    try std.testing.expect(window.pruner == null and window.field_projection_json.len == 0);
+                    try std.testing.expectEqual(2, window.limit);
+                    try std.testing.expectEqual(0, window.offset);
+                    var response = try ProvisionedTableReadSource.finishRankedQuery(source, a, "docs", public, &ids, statement, source.monotonicNs(), null);
+                    defer response.deinit(a);
+                    try std.testing.expectEqual(0, statement.pins.readers.len);
+                    var body = try std.json.parseFromSlice(std.json.Value, a, response.json, .{});
+                    defer body.deinit();
+                    const object = body.value.object.get("responses").?.array.items[0].object;
+                    try std.testing.expectEqual(2, object.get("shard_reads").?.array.items.len);
+                    const hits = object.get("hits").?.object.get("hits").?.array.items;
+                    try std.testing.expectEqual(1, hits.len);
+                    const hit = hits[0].object;
+                    const row = hit.get("_source").?.object;
+                    try std.testing.expectEqual(1, row.count());
+                    const key = hit.get("_id").?.string;
+                    try std.testing.expect(std.mem.eql(u8, key, "x") or std.mem.eql(u8, key, "a"));
+                    try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, key, "x")) 3 else 2), row.get("n").?.integer);
+                    try std.testing.expectEqualStrings("archive", hit.get("_computed").?.object.get("original").?.string);
+                }
+
                 pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, statement: *Statement, validations: *usize) !void {
                     const before = validations.*;
                     var response = try ProvisionedTableReadSource.executeRankedPage(source, a, a, "docs", req, &.{ 34, 21 }, statement, source.monotonicNs(), null);
@@ -38038,7 +38099,7 @@ fn implementationTests() type {
                             routed.catalog = session.catalog();
                             var withheld = req;
                             withheld.privacy_policy_version = @splat(0);
-                            const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
+                            const collect = (try ownerRankedShardRequest(a, statementRetrievalInput(req))).?;
                             var held = Statement{ .pins = try acquire(source, a, collect, false), .direct = {} };
                             defer held.deinit();
                             try std.testing.expectError(error.IndexRebuilding, ProvisionedTableReadSource.finishRankedQuery(&routed, a, "docs", withheld, &ids, &held, reader.monotonicNs(), .{ .ptr = &started, .start_fn = Sink.start, .write_fn = Sink.write }));
@@ -38091,7 +38152,7 @@ fn implementationTests() type {
                         try std.testing.expect(!started);
                         revoke.* = false;
                         if (req.aggregations_json.len != 0 or req.field_projection_json.len != 0) {
-                            const collect = (try ownerRankedShardRequest(a, statementProjectionInput(req))).?;
+                            const collect = (try ownerRankedShardRequest(a, statementRetrievalInput(req))).?;
                             var statement = Statement{ .pins = try acquire(source, a, collect, false), .direct = {} };
                             defer statement.deinit();
                             var output = req;

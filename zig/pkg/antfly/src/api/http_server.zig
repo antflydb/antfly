@@ -20558,14 +20558,11 @@ pub const ApiHttpServer = struct {
         retry_io: ?std.Io,
         source: table_reads.TableReadSource,
         table_name: []const u8,
-        requested: db_mod.types.SearchRequest,
+        req: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         missing_index_lifecycle: MissingIndexLifecycle,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
-        var req = requested;
-        const source_only = if (req.field_projection_plan) |shared| (if (shared.get(req.field_projection_json)) |plan| plan.bindings.len == 0 else false) else false;
-        var source_fallback = false;
         const retry_timeout_ns = 5 * std.time.ns_per_s;
         const retry_poll_ns = 25 * std.time.ns_per_ms;
         const start_ns = retryMonotonicNs(retry_io);
@@ -20576,18 +20573,9 @@ pub const ApiHttpServer = struct {
             try ensureRequestActive(req.cancellation);
             if (retryDeadlineExpired(retry_deadline_ns, retryMonotonicNs(retry_io))) return error.Timeout;
             return source.queryWithDelivery(alloc, table_name, req, consistency, delivery) catch |err| switch (err) {
-                error.UnsupportedQueryRequest, error.InvalidQueryRequest, error.InvalidArgument => {
-                    if (!source_only or source_fallback) return err;
-                    // Source-only preparation is an optimization, never a
-                    // requirement imposed on older workers. Keep all filters,
-                    // authority, cut, consistency and deadlines on one retry.
-                    source_fallback = true;
-                    req.field_projection_json = &.{};
-                    req.field_projection_plan = null;
-                    req.field_projection_transport = false;
-                    req.defer_stored_projection = false;
-                    continue;
-                },
+                // An execution rejection is not permission to replan a different
+                // projection or to issue a second delivery with another cut.
+                error.UnsupportedQueryRequest, error.InvalidQueryRequest, error.InvalidArgument => return err,
                 error.GraphMaintenanceInProgress, error.IndexGenerationMismatch, error.IntegrityTopologyBusy => {
                     // Redirects can temporarily close graph admission on a
                     // recovering voter. Preserve the topology fence and report
@@ -74022,14 +74010,14 @@ test "staged restore worker query population materialized refresh sql-0356 and s
 test "staged restore worker query population materialized WITH NO DATA rejects reads without opening the source" {
     for ([_]bool{ false, true }) |document| try @import("restore_worker_fixture.zig").runPopulationPublicEmpty(RestoreWorkerTestDriver, document);
 }
-test "httpx inference gateway native delivery preserves retries and source only compatibility" {
+test "httpx inference gateway native delivery never drops a projection after rejection" {
     const a = std.testing.allocator;
     var parsed = try query_contract.parsePublicQueryRequest(a, null, "docs", "{\"query\":{\"match_all\":{}},\"fields\":[\"images.preview\"]}");
     defer parsed.deinit(a);
     try parsed.prepareEncodedDelivery(a);
     const Fake = struct {
         attempts: usize = 0,
-        legacy: bool = false,
+        rejection: ?anyerror = null,
         expected_prefix: []const u8 = "tenant/",
         require_prepared: bool = false,
         allow_wire: bool = false,
@@ -74060,11 +74048,7 @@ test "httpx inference gateway native delivery preserves retries and source only 
                 try std.testing.expect(req.field_projection_plan != null);
                 try std.testing.expect(req.field_projection_json.len != 0);
             }
-            if (self.legacy and req.field_projection_json.len != 0) return error.InvalidQueryRequest;
-            if (self.legacy) {
-                try std.testing.expect(req.field_projection_plan == null);
-                try std.testing.expect(!req.defer_stored_projection);
-            }
+            if (self.rejection) |failure| return failure;
             return try query_contract.encodeQueryResponsesWithDelivery(alloc, table, req, .{}, .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 }, delivery);
         }
     };
@@ -74094,13 +74078,14 @@ test "httpx inference gateway native delivery preserves retries and source only 
     try std.testing.expectEqual(@as(usize, 1), native.attempts);
     try std.testing.expectEqual(@as(usize, 1), sink.count);
     try std.testing.expectEqual(@as(?usize, 0), direct.delivered_bytes);
-    var older: Fake = .{ .legacy = true };
-    sink = .{};
-    var compatible = (try ApiHttpServer.queryWithTransientReadRetryAndDelivery(a, null, older.source(), "docs", req, .read_index, .none, delivery)).?;
-    defer compatible.deinit(a);
-    try std.testing.expectEqual(@as(usize, 2), older.attempts);
-    try std.testing.expectEqual(@as(usize, 1), sink.count);
-    // A consumer failure must not be mistaken for an older worker and replayed.
+    for ([_]anyerror{ error.UnsupportedQueryRequest, error.InvalidQueryRequest, error.InvalidArgument }) |failure| {
+        var rejected: Fake = .{ .rejection = failure, .require_prepared = true };
+        sink = .{};
+        try std.testing.expectError(failure, ApiHttpServer.queryWithTransientReadRetryAndDelivery(a, null, rejected.source(), "docs", req, .read_index, .none, delivery));
+        try std.testing.expectEqual(@as(usize, 1), rejected.attempts);
+        try std.testing.expectEqual(@as(usize, 0), sink.count);
+    }
+    // A consumer failure must not cause a second execution either.
     native = .{};
     sink = .{ .reject = true };
     try std.testing.expectError(error.QueryDeliveryFailed, ApiHttpServer.queryWithTransientReadRetryAndDelivery(a, null, native.source(), "docs", req, .read_index, .none, delivery));
@@ -74111,10 +74096,10 @@ test "httpx inference gateway native delivery preserves retries and source only 
     defer named.deinit(a);
     var named_req = named.req;
     named_req.filter_prefix = "tenant/";
-    older = .{ .legacy = true };
+    var rejected: Fake = .{ .rejection = error.InvalidQueryRequest, .require_prepared = true };
     sink = .{};
-    try std.testing.expectError(error.InvalidQueryRequest, ApiHttpServer.queryWithTransientReadRetryAndDelivery(a, null, older.source(), "docs", named_req, .read_index, .none, delivery));
-    try std.testing.expectEqual(@as(usize, 1), older.attempts);
+    try std.testing.expectError(error.InvalidQueryRequest, ApiHttpServer.queryWithTransientReadRetryAndDelivery(a, null, rejected.source(), "docs", named_req, .read_index, .none, delivery));
+    try std.testing.expectEqual(@as(usize, 1), rejected.attempts);
     try std.testing.expectEqual(@as(usize, 0), sink.count);
 
     const Status = struct {

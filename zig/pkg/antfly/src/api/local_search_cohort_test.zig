@@ -1803,7 +1803,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var pinned_hours = Owner.Statement{ .pins = try Owner.acquire(&coordinator, alloc, hour_req, true), .direct = {} };
     var hours_live = true;
     defer if (hours_live) pinned_hours.deinit();
-    var mixed = try Owner.acquire(&coordinator, alloc, shard, false);
+    var mixed = Owner.Statement{ .pins = try Owner.acquire(&coordinator, alloc, shard, false), .direct = {} };
     defer mixed.deinit();
     try std.testing.expect(peer.held == null);
     const retained = blk: {
@@ -1907,9 +1907,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     var observed = query_api.QueryResponseMeta{};
     defer observed.deinit(alloc);
     const routes = @import("table_reads.zig");
-    try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed, &observed, 1));
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed.pins, &observed, 1));
     try std.testing.expectEqual(0, observed.shard_reads.len);
-    var wire_page = try routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed, &observed, 2);
+    var wire_page = try routes.executeRankedCohortBounded(alloc, &ids, shard, &mixed.pins, &observed, 2);
     defer wire_page.deinit();
     try std.testing.expectEqual(2, wire_page.hits.len);
     try std.testing.expectEqual(2, observed.shard_reads.len);
@@ -1931,7 +1931,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         ;
         var stats_meta = query_api.QueryResponseMeta{};
         defer stats_meta.deinit(alloc);
-        var with_stats = try routes.executeRankedCohortBounded(alloc, &ids, scoped_bg, &mixed, &stats_meta, 2);
+        var with_stats = try routes.executeRankedCohortBounded(alloc, &ids, scoped_bg, &mixed.pins, &stats_meta, 2);
         defer with_stats.deinit();
         try std.testing.expectEqual(2, stats_meta.aggregation_results.len);
         for (stats_meta.aggregation_results) |metric| {
@@ -1950,7 +1950,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         ;
         var nested_meta = query_api.QueryResponseMeta{};
         defer nested_meta.deinit(alloc);
-        var nested_result = try routes.executeRankedCohortBounded(alloc, &ids, nested_request, &mixed, &nested_meta, 2);
+        var nested_result = try routes.executeRankedCohortBounded(alloc, &ids, nested_request, &mixed.pins, &nested_meta, 2);
         defer nested_result.deinit();
         try std.testing.expectEqual(2, nested_meta.aggregation_results.len);
         for (nested_meta.aggregation_results) |parent| {
@@ -1963,6 +1963,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, parent.name, "first")) 4 else 2), parsed_bg.value.object.get("bg_doc_count").?.integer);
         }
     }
+    // Both owners have changed since capture. Neither post-processing nor
+    // a failed scoring stage may reopen storage to obtain candidate bodies.
+    try Owner.verifyScoringWindow(&coordinator, alloc, shard, &mixed);
     const held_stats = try retained.componentStats(alloc, 0);
     defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, held_stats);
     try std.testing.expectEqual(1, held_stats.len);

@@ -2312,10 +2312,19 @@ pub fn timelinePrimaryRows(table: *const metadata_table_manager.TableRecord, req
     return activePrimaryRows(table.statement_timeline != null and table.storage.engine == .local, req);
 }
 
-pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
+/// The catalog selects the owner before planning. A planner declining a live
+/// document request does not give permission to execute it as independent
+/// group reads. Retained carriers, Lake, graph traversal and hierarchy
+/// navigation already enter through their own owners.
+pub fn liveDocumentStatement(active: bool, req: db_mod.types.SearchRequest) bool {
     return active and req.document_authority_mode == .none and req.read_mode != .snapshot and
         req.remote_snapshot == null and req.native_query_cut == null and req.lake_read == null and
-        @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
+        req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_metric_rerank == null and req.hierarchy_children == null and req.hierarchy_group_level != .unit;
+}
+
+pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
+    return liveDocumentStatement(active, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
 }
 
 pub fn routeQueryRequestToActiveReadIndex(

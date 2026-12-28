@@ -45,6 +45,7 @@ if [[ "$stage" == release ]]; then
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test
+        antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
         history-control-entry-test changefeed-http-test antfly-usermgr-test
@@ -52,6 +53,8 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "httpx inference gateway native delivery never drops a projection after rejection"
+        "metadata http client preserves unrecognized server outcomes for forwarded table mutations"
         "graph expand remote rejects downgrade in one RPC"
         "graph hydrate and edges remote reject downgrade in one RPC"
         "graph expansion wire requires a pinned clock and physical scan budget"
@@ -824,6 +827,16 @@ run_case test_public_changefeed_multiple_tables_use_independent_row_filters owne
     # Every scoped predicate, join and projected field must stay on the
     # same cut through replacement, interrupted admission and revocation.
     run_case test_hourly_ranked_reachable_replacements scoped-replacement test_hourly_reachable
+    for backend in raft quepaxa; do
+        for shards in 1 2; do
+            ANTFLY_E2E_QUEPAXA=1 run_case "test_retained_query_finalizes_capture_replay_and_cursor_windows[$shards-$backend]" \
+                "finalize-cursor-$shards-$backend" test_distributed_query_finalization
+            for stage_name in reranker pruner; do
+                ANTFLY_E2E_QUEPAXA=1 run_case "test_distributed_query_applies_$stage_name[$shards-$backend]" \
+                    "finalize-$stage_name-$shards-$backend" test_distributed_query_finalization
+            done
+        done
+    done
     for relation in self distinct; do
         run_case "test_hourly_pinned_ranked_join[$relation]" "join-$relation" test_pinned_joins
     done

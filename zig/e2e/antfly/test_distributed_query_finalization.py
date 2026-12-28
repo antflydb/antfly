@@ -15,9 +15,8 @@
 
 """Coordinator-side result transforms on distributed tables.
 
-A one-shard table on a metadata + data cluster takes a single-group fast path.
-Reranking and pruning must still apply there, exactly as they do when the
-coordinator merges two shards.
+One and two shard tables use the same statement owner. Capture one proof per
+shard and finish scoring before applying the caller's field mask and offset.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ import time
 import pytest
 import requests
 from helpers import wait_until
+from test_hourly_statement import statement_read_time
 from test_backup_restore import (
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
@@ -83,23 +83,35 @@ def test_distributed_query_applies_reranker(
     cluster = three_by_three_backup_cluster
     distributed_api_url = cluster.data_api_urls[0]
     table = _table_with_two_hits(cluster, num_shards)
-    hits = _hits(
-        distributed_api_url,
-        table,
-        {
-            **QUERY,
-            "limit": 2,
-            "reranker": {
-                "provider": "antfly",
-                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                "url": inference_reranker,
-                "field": "text",
-            },
+    request = {
+        **QUERY,
+        "profile": True,
+        "limit": 2,
+        "reranker": {
+            "provider": "antfly",
+            "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "url": inference_reranker,
+            "field": "text",
         },
-    )
+    }
+    page = _query(distributed_api_url, table, request)
+    statement_read_time(page, num_shards, "published")
+    hits = page["hits"]["hits"]
     assert [hit["_id"] for hit in hits] == ["doc-beta", "doc-alpha"]
     assert hits[0]["_score"] == pytest.approx(0.95)
     assert hits[1]["_score"] == pytest.approx(0.6)
+
+    # Scoring still needs text. The caller only receives identity and score.
+    hidden = _query(
+        distributed_api_url,
+        table,
+        {**request, "fields": [], "offset": 1, "limit": 1},
+    )
+    statement_read_time(hidden, num_shards, "published")
+    (hit,) = hidden["hits"]["hits"]
+    assert hit["_id"] == "doc-alpha"
+    assert hit["_score"] == pytest.approx(0.6)
+    assert not hit.get("_source")
 
 
 @shared_snapshot_backends
@@ -108,10 +120,13 @@ def test_distributed_query_applies_pruner(three_by_three_backup_cluster, num_sha
     cluster = three_by_three_backup_cluster
     distributed_api_url = cluster.data_api_urls[0]
     table = _table_with_two_hits(cluster, num_shards)
-    hits = _hits(
-        distributed_api_url, table, {**QUERY, "pruner": {"min_absolute_score": 1.0}}
+    page = _query(
+        distributed_api_url,
+        table,
+        {**QUERY, "profile": True, "pruner": {"min_absolute_score": 1.0}},
     )
-    assert hits == []
+    statement_read_time(page, num_shards, "published")
+    assert page["hits"]["hits"] == []
 
 
 @shared_snapshot_backends
