@@ -365,8 +365,8 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				}
 				if advisor, ok := configuredAdvisor(); ok && artifact == correctedUnits && !pending && !head.matches(candidate) {
 					response["advisor_model"] = advisor.model
-					if raw, err := (advisorPage{binding: candidate}).load(); err == nil {
-						response["advisor_page_sha256"] = reviewHash(raw)
+					if digest, err := (advisorPage{binding: candidate}).read(nil); err == nil {
+						response["advisor_page_sha256"] = digest
 					}
 				}
 				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment

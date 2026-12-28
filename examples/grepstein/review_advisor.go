@@ -18,9 +18,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
 	"image/png"
 	"io"
 	"net/http"
@@ -62,36 +66,73 @@ type advisorPage struct {
 	digest  string
 }
 
-func (p advisorPage) load() ([]byte, error) {
+// Inspect the file through one bounded stream. A review GET needs just the
+// digest. Only an explicit image comparison keeps the checked bytes to decode.
+func (p advisorPage) read(raw *bytes.Buffer) (string, error) {
 	root := os.Getenv("GREPSTEIN_ADVISOR_PAGE_DIR")
 	b := p.binding
 	if !filepath.IsAbs(root) || b == nil || b.Artifact != correctedUnits || !reviewDigest.MatchString(b.PDF) || b.First < 1 || b.Page < b.First || b.Page-b.First >= 100 {
-		return nil, errAdvisor
+		return "", errAdvisor
 	}
 	dir, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, errAdvisor
+		return "", errAdvisor
 	}
 	defer dir.Close()
 	f, err := dir.Open(b.PDF + "/" + strconv.Itoa(b.Page-b.First+1) + ".png")
 	if err != nil {
-		return nil, errAdvisor
+		return "", errAdvisor
 	}
 	defer f.Close()
 	const maxBytes = 3 << 20
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxBytes {
-		return nil, errAdvisor
+		return "", errAdvisor
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || int64(len(raw)) != st.Size() || (p.digest != "" && reviewHash(raw) != p.digest) {
-		return nil, errAdvisor
+	hash := sha256.New()
+	var dst io.Writer = hash
+	if raw != nil {
+		raw.Grow(int(st.Size()))
+		dst = io.MultiWriter(hash, raw)
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	limited := &io.LimitedReader{R: f, N: st.Size() + 1}
+	stream := io.TeeReader(limited, dst)
+	cfg, err := png.DecodeConfig(stream)
 	if err != nil || cfg.Width > 4096 || cfg.Height > 4096 || cfg.Width*cfg.Height > 4_000_000 {
-		return nil, errAdvisor
+		return "", errAdvisor
 	}
-	return raw, nil
+	if _, err := io.Copy(io.Discard, stream); err != nil || limited.N != 1 {
+		return "", errAdvisor
+	}
+	digest := hex.EncodeToString(hash.Sum(nil))
+	if p.digest != "" && digest != p.digest {
+		return "", errAdvisor
+	}
+	return digest, nil
+}
+
+// png.Encode copies the entire source palette, even unused entries and
+// transparent colors that Opaque correctly ignores. Renumber the decoded
+// pixels in first-use order, merging duplicate colors. Keep indexed images
+// indexed so a 4 MP page doesn't require another full-size RGB buffer.
+func compactAdvisorPalette(img *image.Paletted) {
+	var remap [256]uint16 // one-based, zero means unseen
+	colors := make(map[color.RGBA]uint8)
+	palette := make(color.Palette, 0, len(img.Palette))
+	for i, src := range img.Pix {
+		if remap[src] == 0 {
+			c := color.RGBAModel.Convert(img.Palette[src]).(color.RGBA)
+			dst, seen := colors[c]
+			if !seen {
+				dst = uint8(len(palette))
+				colors[c] = dst
+				palette = append(palette, c)
+			}
+			remap[src] = uint16(dst) + 1
+		}
+		img.Pix[i] = uint8(remap[src] - 1)
+	}
+	img.Palette = palette
 }
 
 func (a reviewAdvisor) compare(ctx context.Context, client *http.Client, text string, comparison reviewComparison) (string, error) {
@@ -120,12 +161,12 @@ func (a reviewAdvisor) checklist(ctx context.Context, client *http.Client, text 
 		if !reviewDigest.MatchString(page.digest) {
 			return "", errAdvisor
 		}
-		raw, err := page.load()
-		if err != nil || ctx.Err() != nil {
+		var raw bytes.Buffer
+		if _, err := page.read(&raw); err != nil || ctx.Err() != nil {
 			return "", errAdvisor
 		}
 		// Decode and re-encode to exclude ancillary chunks and trailing data.
-		img, err := png.Decode(bytes.NewReader(raw))
+		img, err := png.Decode(&raw)
 		if err != nil {
 			return "", errAdvisor
 		}
@@ -134,6 +175,9 @@ func (a reviewAdvisor) checklist(ctx context.Context, client *http.Client, text 
 		opacity, ok := img.(interface{ Opaque() bool })
 		if !ok || !opacity.Opaque() {
 			return "", errAdvisor
+		}
+		if indexed, ok := img.(*image.Paletted); ok {
+			compactAdvisorPalette(indexed)
 		}
 		var clean bytes.Buffer
 		if png.Encode(&clean, img) != nil || clean.Len() > 3<<20 || ctx.Err() != nil {
