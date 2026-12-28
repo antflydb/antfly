@@ -12750,7 +12750,19 @@ const TemporalWork = struct {
     }
 };
 
-fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
+const TemporalSelection = struct {
+    indices: ?[]const usize = null,
+
+    fn count(self: @This(), total: usize) usize {
+        return if (self.indices) |indices| indices.len else total;
+    }
+
+    fn at(self: @This(), i: usize) usize {
+        return if (self.indices) |indices| indices[i] else i;
+    }
+};
+
+fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, selection: TemporalSelection, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
     const Slot = struct {
         trace: TemporalWork = .{},
         attempted_bytes: usize = 0,
@@ -12758,6 +12770,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
     };
     const Work = struct {
         entries: @TypeOf(readers),
+        selection: TemporalSelection,
         slots: []Slot,
         output: [][]const u8,
         next: std.atomic.Value(usize),
@@ -12782,7 +12795,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             try checkQueryDeadline(work.request.*);
             var arena = std.heap.ArenaAllocator.init(work.scratch.allocator());
             defer arena.deinit();
-            const entry = &work.entries[i];
+            const entry = &work.entries[work.selection.at(i)];
             const ctx: query_contract.operation_trace.Context = if (work.trace_id) |id|
                 .{ .statement_id = id, .shard = entry.proof.group_id }
             else
@@ -12808,7 +12821,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             const record = lane.submitted != 0;
             const inline_run = record and std.Thread.getCurrentId() == lane.submitter;
             var i = first;
-            while (i < work.entries.len) {
+            while (i < work.slots.len) {
                 const slot = &work.slots[i];
                 const begin = if (record) platform_time.threadCpuNs() else null;
                 if (record) {
@@ -12821,7 +12834,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
                 work.reduce(i) catch |err| {
                     slot.failure = err;
                     // Drain already claimed readers before any owner releases.
-                    work.next.store(work.entries.len, .monotonic);
+                    work.next.store(work.slots.len, .monotonic);
                 };
                 if (record) {
                     slot.trace.finish(begin);
@@ -12837,6 +12850,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             }
         }
     };
+    const selected_count = selection.count(readers.len);
     const verbose = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
     const timed = verbose or statement_id.stats != null;
     const started = if (timed) platform_time.monotonicNs() else 0;
@@ -12851,18 +12865,18 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
     var finished: usize = 0;
     defer if (verbose) {
         const elapsed = platform_time.monotonicNs() -| started;
-        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id.id });
+        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), selected_count, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id.id });
     };
     try checkQueryDeadline(req);
-    const plan = planFanout(.query, io_impl, readers.len);
-    const payloads = try a.alloc([]const u8, readers.len);
+    const plan = planFanout(.query, io_impl, selected_count);
+    const payloads = try a.alloc([]const u8, selected_count);
     @memset(payloads, "");
     errdefer {
         for (payloads) |bytes| if (bytes.len != 0) a.free(bytes);
         a.free(payloads);
     }
-    if (readers.len == 0) return payloads;
-    const slots = try a.alloc(Slot, readers.len);
+    if (selected_count == 0) return payloads;
+    const slots = try a.alloc(Slot, selected_count);
     defer a.free(slots);
     @memset(slots, .{});
     const lanes = try a.alloc(Lane, plan.width);
@@ -12870,6 +12884,7 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
     @memset(lanes, .{});
     var work = Work{
         .entries = readers,
+        .selection = selection,
         .slots = slots,
         .output = payloads,
         .next = .init(plan.width),
@@ -12900,9 +12915,10 @@ fn pinnedTemporalPayloads(statement_id: StatementTrace, a: std.mem.Allocator, re
             for (lanes[1..]) |*lane| {
                 if (lane.finished_at > tail.finished_at) tail = lane;
             }
-            stats.observeWave(platform_time.monotonicNs() -| dispatch, readers[tail.last].proof.group_id, tail.service_ns, tail.cpu_ns, tail.lock_ns);
+            stats.observeWave(platform_time.monotonicNs() -| dispatch, readers[selection.at(tail.last)].proof.group_id, tail.service_ns, tail.cpu_ns, tail.lock_ns);
         }
-        for (slots, readers) |slot, entry| {
+        for (slots, 0..) |slot, i| {
+            const entry = &readers[selection.at(i)];
             if (slot.trace.start == 0) continue;
             if (statement_id.stats) |stats| {
                 query_contract.operation_trace.worker(stats.statement_id, entry.proof.group_id, slot.trace.start, slot.trace.start -| slot.trace.submitted, slot.trace.elapsed, slot.trace.cpu, slot.failure != null);
@@ -12943,10 +12959,12 @@ const PinnedHistogram = struct {
     histograms: []const []const struct { instant: i128, count: u64 },
 };
 
-fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo) ![]PinnedHistogram {
+fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, selection: TemporalSelection, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo) ![]PinnedHistogram {
+    try checkQueryDeadline(req);
+    if (transfer.remaining_bytes == 0) return error.StatementTransferLimit;
     const body = try std.json.Stringify.valueAlloc(a, .{ .exact_histograms = req.aggregations_json }, .{});
-    const data = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, body, io_impl);
-    const parts = try a.alloc(PinnedHistogram, readers.len);
+    const data = try pinnedTemporalPayloads(statement_id, a, req, readers, selection, transfer, body, io_impl);
+    const parts = try a.alloc(PinnedHistogram, data.len);
     var last: []const u8 = "";
     for (parts, data) |*part, bytes| {
         try checkQueryDeadline(req);
@@ -12967,24 +12985,27 @@ fn pinnedExactHistograms(statement_id: StatementTrace, a: std.mem.Allocator, req
 }
 
 // A missing accelerator on one owner does not invalidate its neighbors.
-// Run contiguous uncovered ranges through the same bounded native fanout.
-// Never copy a pin or start a second statement. If the route lacks range
-// proofs, the single all-owner pushdown retains its ordered-key check.
+// Run every uncovered owner in one bounded wave. Keep original range
+// order for the overlap check even across gaps. The map stores indices,
+// never copies of the pins or their cancellation and authority state.
 fn exactHistogramCoverage(statement_id: StatementTrace, a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo, covered: ?[]const bool) ![]?PinnedHistogram {
     const parts = try a.alloc(?PinnedHistogram, readers.len);
     @memset(parts, null);
-    var first: usize = 0;
-    while (first < readers.len) {
-        if (covered != null and covered.?[first]) {
-            first += 1;
-            continue;
+    var selection = TemporalSelection{};
+    if (covered) |mask| {
+        std.debug.assert(mask.len == readers.len);
+        const indices = try a.alloc(usize, mask.len);
+        var len: usize = 0;
+        for (mask, 0..) |done, i| {
+            if (done) continue;
+            indices[len] = i;
+            len += 1;
         }
-        var end = first + 1;
-        while (end < readers.len and (covered == null or !covered.?[end])) end += 1;
-        const run = try pinnedExactHistograms(statement_id, a, req, readers[first..end], transfer, io_impl);
-        for (parts[first..end], run) |*dest, part| dest.* = part;
-        first = end;
+        if (len == 0) return parts;
+        selection.indices = indices[0..len];
     }
+    const run = try pinnedExactHistograms(statement_id, a, req, readers, selection, transfer, io_impl);
+    for (run, 0..) |part, i| parts[selection.at(i)] = part;
     return parts;
 }
 
@@ -13051,7 +13072,7 @@ fn reducePinnedTemporal(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const grouped_only = !unfiltered and aggregation_contract.needsTemporalMatchCount(requests);
     var coverage = query_contract.operation_trace.TemporalCoverage{};
     var proved_total: u64 = 0;
-    const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, transfer, null, io_impl);
+    const payloads = try pinnedTemporalPayloads(statement_id, a, req, readers, .{}, transfer, null, io_impl);
     for (payloads, 0..) |data, i| {
         try checkQueryDeadline(req);
         checkPinnedTemporalPayload(a, data) catch |err| switch (err) {
@@ -13204,7 +13225,13 @@ fn scanPinnedHistograms(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc:
     const pushed: ?[]?PinnedHistogram = if (@TypeOf(readers[0].value) == RoutedRankedPin or @hasDecl(@TypeOf(readers[0].value), "exactHistograms")) blk: {
         const start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
         const parts = exactHistogramCoverage(statement_id, reduction.allocator(), req, readers, transfer, io_impl, covered) catch |err| switch (err) {
-            error.StatementScanRequired, error.StatementTransferLimit => break :blk null,
+            error.StatementScanRequired, error.StatementTransferLimit => {
+                // No partial escapes a rejected pushdown. Retain the charges
+                // against the shared transfer cap but free transient payloads
+                // before the pinned row fallback needs its working set.
+                _ = reduction.reset(.free_all);
+                break :blk null;
+            },
             else => return err,
         };
         statementPhase(platform_time, start, "pushed", planFanout(.query, io_impl, readers.len).width);
@@ -37520,7 +37547,7 @@ fn implementationTests() type {
             for (&list, 0..) |*entry, i| entry.* = .{ .value = .{ .state = &shared, .index = i }, .proof = .{ .group_id = i + 1 } };
             var stats: query_contract.operation_trace.Execution = .{ .statement_id = 99 };
             var transfer: local_query_contract.TemporalTransferBudget = .{ .remaining_bytes = list.len };
-            const payloads = try pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], &transfer, "{}", FanoutIo.fromThreaded(&io));
+            const payloads = try pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], .{}, &transfer, "{}", FanoutIo.fromThreaded(&io));
             defer {
                 for (payloads) |bytes| alloc.free(bytes);
                 alloc.free(payloads);
@@ -37536,7 +37563,7 @@ fn implementationTests() type {
             // A transfer denial drains all submitted lanes and reclaims
             // outputs already copied from their scratch arenas.
             transfer.remaining_bytes = 6;
-            try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], &transfer, null, FanoutIo.fromThreaded(&io)));
+            try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, list[0..], .{}, &transfer, null, FanoutIo.fromThreaded(&io)));
             try std.testing.expectEqual(0, shared.running.load(.acquire));
             try std.testing.expectEqual(0, transfer.remaining_bytes);
             // Either response may reserve first. Fallback always receives
@@ -37546,14 +37573,14 @@ fn implementationTests() type {
             const pair: []Reader = list[0..2];
             for (0..8) |_| {
                 transfer.remaining_bytes = 10;
-                try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, &transfer, null, FanoutIo.fromThreaded(&io)));
+                try std.testing.expectError(error.StatementTransferLimit, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, .{}, &transfer, null, FanoutIo.fromThreaded(&io)));
                 try std.testing.expectEqual(4, transfer.remaining_bytes);
             }
             // A lower-index budget failure must not conceal an authorization
             // failure on a concurrently dispatched sibling.
             list[1].value.denied = true;
             transfer.remaining_bytes = 1;
-            try std.testing.expectError(error.AccessDenied, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, &transfer, null, FanoutIo.fromThreaded(&io)));
+            try std.testing.expectError(error.AccessDenied, pinnedTemporalPayloads(.{ .stats = &stats }, alloc, .{}, pair, .{}, &transfer, null, FanoutIo.fromThreaded(&io)));
         }
 
         test "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" {
@@ -37735,6 +37762,9 @@ fn implementationTests() type {
                 var result = (try scanPinnedHistograms(statement, null, a, req, &ids, &readers, 100, &transfer, &fold, fold.reason, &meta)) orelse return error.MissingHistogram;
                 defer result.deinit();
                 try std.testing.expectEqual(6, result.total_hits);
+                // One probe wave, then one residual wave across both gaps.
+                try std.testing.expectEqual(2, stats.waves);
+                try std.testing.expectEqual(6, stats.worker_calls);
                 try std.testing.expectEqualDeep(query_contract.operation_trace.TemporalCoverage{
                     .materialized_shards = 2,
                     .exact_shards = 2,
@@ -37765,6 +37795,16 @@ fn implementationTests() type {
                 try std.testing.expectError(expected, reducePinnedTemporal(statement, null, a, req, &ids, &readers, &transfer, &meta));
                 try std.testing.expect(stats.temporal == null);
                 try std.testing.expectEqual(1, readers[1].value.folds);
+
+                // The overlap guard spans gaps. A second exact owner cannot
+                // repeat the first one's key just because a fold separates them.
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                readers[2].value.key = readers[0].value.key;
+                try std.testing.expectError(error.StatementScanRequired, exactHistogramCoverage(.{}, scratch.allocator(), req, &readers, &transfer, null, fold.covered));
+                transfer.remaining_bytes = 0;
+                try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, scratch.allocator(), req, &readers, &transfer, null, fold.covered));
+                for (readers, 0..) |reader, i| try std.testing.expectEqual(@as(usize, if (i % 2 == 0) 2 else 0), reader.value.scans);
             }
         }
 
@@ -37828,7 +37868,7 @@ fn implementationTests() type {
             const Runner = struct {
                 pub fn fold(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, io: *std.Io.Threaded) ![]PinnedHistogram {
                     var transfer = local_query_contract.TemporalTransferBudget{};
-                    return pinnedExactHistograms(.{}, a, req, readers, &transfer, FanoutIo.fromThreaded(io));
+                    return pinnedExactHistograms(.{}, a, req, readers, .{}, &transfer, FanoutIo.fromThreaded(io));
                 }
             };
             for ([_]usize{ 1, 16 }) |n| try @import("hourly_statement_bench.zig").run(Runner, n);
