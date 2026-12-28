@@ -8306,6 +8306,23 @@ class StorageKeyPolicy(unittest.TestCase):
             drain.index("self.server.deinit()"), drain.index("mount.deinit()")
         )
 
+    def test_gateway_job_ids_share_the_distributed_allocator(self):
+        api = ROOT / "antfly/src/api"
+        server = (api / "http_server.zig").read_text()
+        init = function_flow(server, "initWithRequestAllocatorAndOwners")
+        for name in ("artifact_reprocess", "repair"):
+            config = init.split(f".{name}_job_store={name}_jobs.Store.init(", 1)[1]
+            self.assertIn(
+                ".issuer_seed=if(cfg.deployment_mode==.distributed)"
+                '@import("workflow_storage.zig").issuerSeed(api_io)elsenull',
+                config.split("}),", 1)[0],
+            )
+            jobs = (api / f"{name}_jobs.zig").read_text()
+            self.assertIn(
+                "workflow.reserveJobId(&self.next_job_id,self.cfg.issuer_seed)",
+                function_flow(jobs, "reserveJobId"),
+            )
+
     def test_api_workflow_paths_inherit_session_mount(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
@@ -8330,10 +8347,22 @@ class StorageKeyPolicy(unittest.TestCase):
             "artifact_reprocess_job_store.configureNodeDirectory(dir,cfg.workflowStorage())",
             init,
         )
-        jobs = (api / "artifact_reprocess_jobs.zig").read_text()
-        lazy = function_flow(jobs, "ensureStoreLocked")
         self.assertIn(
-            "node.storage.open(self.alloc,.artifact_reprocess,node.path)", lazy
+            "repair_job_store.borrowIssuer(server.artifact_reprocess_job_store.node.?)",
+            init,
+        )
+        jobs = (api / "artifact_reprocess_jobs.zig").read_text()
+        repairs = (api / "repair_jobs.zig").read_text()
+        storage = (api / "workflow_storage.zig").read_text()
+        lazy = function_flow(jobs, "ensureStoreLocked")
+        self.assertIn("node.ensureOpen()", lazy)
+        self.assertIn("issuer.ensureOpen()", function_flow(repairs, "reserveJobId"))
+        self.assertIn(
+            "self.attachLocked(opened)", function_flow(repairs, "borrowIssuer")
+        )
+        self.assertIn(
+            "self.storage.open(self.alloc,.artifact_reprocess,self.path)",
+            function_flow(storage, "ensureOpen"),
         )
         self.assertNotIn("OpenedStore.open(", lazy)
         self.assertIn("cfg.workflowStorage().documents(alloc,path)", init)
@@ -8343,9 +8372,12 @@ class StorageKeyPolicy(unittest.TestCase):
         )
         self.assertNotIn("OpenedStore.open(", init)
         self.assertNotIn("FsStore.init(", init)
-        storage = (api / "workflow_storage.zig").read_text()
         cold = function_flow(jobs, "configureNodeDirectory")
-        self.assertIn("storage.reopenIfPresent(self.alloc,.artifact_reprocess,", cold)
+        self.assertIn("workflow.IssuerJournal.create(self.alloc,dir,storage)", cold)
+        self.assertIn(
+            "storage.reopenIfPresent(a,.artifact_reprocess,path)",
+            function_flow(storage, "create"),
+        )
         self.assertIn(
             "self.openDirectory(a,role,path,true)", function_flow(storage, "open")
         )

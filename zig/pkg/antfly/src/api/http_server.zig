@@ -3515,11 +3515,7 @@ pub const ApiHttpServer = struct {
                 .join_job_retention_ms = cfg.join_job_retention_ms,
             }),
             .artifact_reprocess_job_store = artifact_reprocess_jobs.Store.init(owner_alloc, .{
-                .issuer_seed = if (cfg.deployment_mode == .distributed) blk: {
-                    var seed: u64 = undefined;
-                    api_io.random(std.mem.asBytes(&seed));
-                    break :blk @as(u52, @truncate(seed));
-                } else null,
+                .issuer_seed = if (cfg.deployment_mode == .distributed) @import("workflow_storage.zig").issuerSeed(api_io) else null,
                 .artifact_reprocess_job_store_path = cfg.artifact_reprocess_job_store_path,
                 .artifact_reprocess_job_retention_ms = cfg.artifact_reprocess_job_retention_ms,
             }),
@@ -3533,6 +3529,7 @@ pub const ApiHttpServer = struct {
                 .retention_ms = cfg.research_job_retention_ms,
             }),
             .repair_job_store = repair_jobs.Store.init(owner_alloc, .{
+                .issuer_seed = if (cfg.deployment_mode == .distributed) @import("workflow_storage.zig").issuerSeed(api_io) else null,
                 .repair_job_store_path = cfg.repair_job_store_path,
                 .repair_job_retention_ms = cfg.repair_job_retention_ms,
             }),
@@ -4141,6 +4138,7 @@ pub const ApiHttpServer = struct {
                 try server.artifact_reprocess_job_store.attachBorrowedStore(owner.docstore);
             } else if (cfg.artifact_reprocess_job_directory) |dir| {
                 try server.artifact_reprocess_job_store.configureNodeDirectory(dir, cfg.workflowStorage());
+                try server.repair_job_store.borrowIssuer(server.artifact_reprocess_job_store.node.?);
             }
         }
         if (cfg.restore_job_store) |store| {

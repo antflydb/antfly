@@ -38,6 +38,7 @@ fn attachOpenedTestStore(store: *Store, alloc: std.mem.Allocator, path: []const 
 }
 
 pub const StoreConfig = struct {
+    issuer_seed: ?u52 = null,
     repair_job_store_path: ?[]const u8 = null,
     repair_job_retention_ms: ?u64 = null,
 };
@@ -213,6 +214,9 @@ pub const Store = struct {
 
     alloc: std.mem.Allocator,
     cfg: StoreConfig,
+    // Standalone stores own their handle. A distributed issuer lends the
+    // same journal to both job families, each with its own key prefixes.
+    issuer: ?*workflow.IssuerJournal = null,
     opened_store: ?*OpenedStore = null,
     memory_parked_pages: ?*MemoryParkedPages = null,
     parked_page_cleanup_cursor: ?ParkedPageKey.Key = null,
@@ -254,9 +258,11 @@ pub const Store = struct {
             self.alloc.destroy(memory);
         }
         if (self.durable_cleanup_cursor) |cursor| self.alloc.free(cursor);
-        if (self.opened_store) |store| {
-            store.deinit();
-            self.alloc.destroy(store);
+        if (self.issuer == null) {
+            if (self.opened_store) |store| {
+                store.deinit();
+                self.alloc.destroy(store);
+            }
         }
         self.* = undefined;
     }
@@ -374,6 +380,21 @@ pub const Store = struct {
     pub fn attachOpenedStore(self: *Store, opened: *OpenedStore) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        if (self.issuer != null) return error.AlreadyInitialized;
+        try self.attachLocked(opened);
+    }
+
+    // Called during startup, before either store accepts requests. Recover
+    // previously issued work now. A fresh voter needs no new files yet.
+    pub fn borrowIssuer(self: *Store, issuer: *workflow.IssuerJournal) !void {
+        if (self.issuer != null or self.opened_store != null or self.jobs.count() != 0) return error.AlreadyInitialized;
+        self.issuer = issuer;
+        errdefer self.issuer = null;
+        if (issuer.opened) |*opened| try self.attachLocked(opened);
+    }
+
+    fn attachLocked(self: *Store, opened: *OpenedStore) !void {
+        if (self.opened_store != null or self.jobs.count() != 0) return error.AlreadyInitialized;
         self.opened_store = opened;
         errdefer self.opened_store = null;
         try self.recoverPersistedJobsLocked(opened);
@@ -397,7 +418,7 @@ pub const Store = struct {
     ) ![]u8 {
         try validateStartRequest(req);
         const now_ms = nowMillis();
-        const reserved = self.reserveJobId();
+        const reserved = try self.reserveJobId();
         const limit = if (req.limit == 0) @as(u32, 100) else req.limit;
         const encoded = try encodeState(alloc, .{
             .job_id = reserved.job_id,
@@ -1200,20 +1221,13 @@ pub const Store = struct {
         try self.storeEncoded(job_id, encoded, null);
     }
 
-    const ReservedJobId = struct {
-        job_id: u64,
-        next_job_id: u64,
-    };
-
-    fn reserveJobId(self: *Store) ReservedJobId {
+    fn reserveJobId(self: *Store) !workflow.ReservedJobId {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        const job_id = self.next_job_id;
-        self.next_job_id += 1;
-        return .{
-            .job_id = job_id,
-            .next_job_id = self.next_job_id,
-        };
+        if (self.issuer) |issuer| {
+            if (self.opened_store == null) try self.attachLocked(try issuer.ensureOpen());
+        }
+        return workflow.reserveJobId(&self.next_job_id, self.cfg.issuer_seed);
     }
 
     fn storeEncoded(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64) !void {
@@ -1379,6 +1393,12 @@ pub const Store = struct {
     }
 
     fn recoverPersistedJobsLocked(self: *Store, opened: *OpenedStore) !void {
+        const persisted_next = loadPersistedNextJobId(self.alloc, opened.docstore) catch |err| switch (err) {
+            error.NotFound => 1,
+            error.InvalidRepairJobMetadata => if (self.issuer != null) return error.CorruptInput else 1,
+            else => return err,
+        };
+        if (self.issuer != null) try self.verifyIssuerCounter(opened.docstore, persisted_next);
         var recovered_max_job_id: u64 = 0;
         const quarantine_count = opened.docstore.get(self.alloc, quarantine_job_count_key) catch |err| switch (err) {
             error.NotFound => null,
@@ -1399,7 +1419,10 @@ pub const Store = struct {
                 try self.quarantineRepairJobRecordLocked(opened, kv.key, kv.value, &.{kv.key});
                 continue;
             };
-            recovered_max_job_id = @max(recovered_max_job_id, marker_job_id);
+            // Standalone stores can predate the durable counter. An issuer
+            // already validated every primary against its committed counter.
+            // An orphan secondary must never advance it or exhaust its IDs.
+            if (self.issuer == null) recovered_max_job_id = @max(recovered_max_job_id, marker_job_id);
             const primary_key = try jobKey(self.alloc, marker_job_id);
             defer self.alloc.free(primary_key);
             const primary = opened.docstore.get(self.alloc, primary_key) catch |err| switch (err) {
@@ -1412,23 +1435,14 @@ pub const Store = struct {
                 else => return err,
             };
             defer self.alloc.free(primary);
-            if (primary.len > max_job_record_bytes) {
-                try self.quarantineRepairJobRecordLocked(opened, primary_key, primary, &.{ primary_key, kv.key });
-                continue;
-            }
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, primary, .{ .ignore_unknown_fields = true }) catch {
-                try self.quarantineRepairJobRecordLocked(opened, primary_key, primary, &.{ primary_key, kv.key });
-                continue;
+            const parsed = parseRecoveryJob(self.alloc, primary, marker_job_id) catch |err| switch (err) {
+                error.InvalidRepairJobState => {
+                    try self.quarantineRepairJobRecordLocked(opened, primary_key, primary, &.{ primary_key, kv.key });
+                    continue;
+                },
+                else => return err,
             };
             defer parsed.deinit();
-            if (parsed.value.job_id != marker_job_id) {
-                try self.quarantineRepairJobRecordLocked(opened, primary_key, primary, &.{ primary_key, kv.key });
-                continue;
-            }
-            validateJobState(parsed.value) catch {
-                try self.quarantineRepairJobRecordLocked(opened, primary_key, primary, &.{ primary_key, kv.key });
-                continue;
-            };
             const now_ms = nowMillis();
             const was_running = std.mem.eql(u8, parsed.value.phase, phaseString(.running));
             const durable_cancel = requiresDurableCancel(parsed.value);
@@ -1505,14 +1519,39 @@ pub const Store = struct {
                 errdefer if (enqueued) self.removePendingMaintenanceLocked(parsed.value.job_id);
             }
             if (try self.jobs.fetchPut(self.alloc, parsed.value.job_id, cached)) |old| self.alloc.free(old.value);
-            recovered_max_job_id = @max(recovered_max_job_id, parsed.value.job_id);
         }
-        var recovered_next_job_id = recovered_max_job_id +| 1;
-        if (loadPersistedNextJobId(self.alloc, opened.docstore)) |persisted_next| {
-            recovered_next_job_id = @max(recovered_next_job_id, persisted_next);
-        } else |_| {}
-        self.next_job_id = @max(self.next_job_id, recovered_next_job_id);
+        if (self.issuer != null) {
+            self.next_job_id = persisted_next;
+            return;
+        }
+        self.next_job_id = @max(self.next_job_id, recovered_max_job_id +| 1, persisted_next);
         try persistNextJobId(opened.docstore, self.alloc, self.next_job_id);
+    }
+
+    // Terminal jobs have no active marker. Check their primary IDs too, so
+    // a missing or stale counter cannot turn an old URL into a different job.
+    // Scan only keys and bound the memory independently of history length.
+    fn verifyIssuerCounter(self: *Store, store: *docstore_mod.DocStore, next: u64) !void {
+        if (next == 0 or next > @as(u64, std.math.maxInt(u53)) + 1) return error.CorruptInput;
+        var after: ?[]u8 = null;
+        defer if (after) |cursor| self.alloc.free(cursor);
+        while (true) {
+            const keys = try store.scanPrefixKeysPage(self.alloc, job_key_prefix, after, durable_cleanup_scan_limit);
+            defer {
+                for (keys) |key| self.alloc.free(key);
+                self.alloc.free(keys);
+            }
+            var previous: ?[]const u8 = after;
+            for (keys) |key| {
+                if (previous) |prior| if (std.mem.order(u8, key, prior) != .gt) return error.CorruptInput;
+                if (try issuerJobIdFromKey(key) >= next) return error.CorruptInput;
+                previous = key;
+            }
+            if (keys.len < durable_cleanup_scan_limit) return;
+            const last = try self.alloc.dupe(u8, keys[keys.len - 1]);
+            if (after) |cursor| self.alloc.free(cursor);
+            after = last;
+        }
     }
 
     fn quarantineRepairJobRecordLocked(
@@ -1620,6 +1659,20 @@ fn jobPhaseFromString(phase: []const u8) ?JobPhase {
     return null;
 }
 
+// Quarantine only malformed records. A temporary allocation failure must
+// leave both the primary and its scheduler marker available for a retry.
+fn parseRecoveryJob(alloc: std.mem.Allocator, primary: []const u8, marker_job_id: u64) !std.json.Parsed(JobState) {
+    if (primary.len > max_job_record_bytes) return error.InvalidRepairJobState;
+    const parsed = std.json.parseFromSlice(JobState, alloc, primary, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidRepairJobState,
+    };
+    errdefer parsed.deinit();
+    if (parsed.value.job_id != marker_job_id) return error.InvalidRepairJobState;
+    try validateJobState(parsed.value);
+    return parsed;
+}
+
 fn validateJobState(state: JobState) !void {
     if (state.job_id == 0 or state.table_name.len == 0 or
         state.table_name.len > max_job_string_bytes or state.target.len > max_job_string_bytes or
@@ -1717,6 +1770,16 @@ fn lockAtomic(mutex: *std.atomic.Mutex) void {
 
 fn jobKey(alloc: std.mem.Allocator, job_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "{s}{d}", .{ job_key_prefix, job_id });
+}
+
+fn issuerJobIdFromKey(key: []const u8) !u64 {
+    if (!std.mem.startsWith(u8, key, job_key_prefix)) return error.CorruptInput;
+    const suffix = key[job_key_prefix.len..];
+    // jobKey emits a canonical positive decimal. In particular, numeric
+    // parsers can accept separators that would alias a different primary.
+    if (suffix.len == 0 or suffix[0] == '0') return error.CorruptInput;
+    for (suffix) |byte| if (!std.ascii.isDigit(byte)) return error.CorruptInput;
+    return std.fmt.parseUnsigned(u53, suffix, 10) catch return error.CorruptInput;
 }
 
 fn activeJobKey(alloc: std.mem.Allocator, job_id: u64) ![]u8 {
@@ -2395,6 +2458,139 @@ test "active repair job recovery quarantines malformed secondary entries" {
     try std.testing.expectEqual(@as(usize, 0), active.len);
 }
 
+test "table repair job recovery propagates parser allocation failures before quarantine" {
+    const a = std.testing.allocator;
+    const primary = try encodeState(a, .{
+        .job_id = 17,
+        .owner_table_id = 42,
+        .table_name = "docs",
+        .phase = "running",
+        .repair_status = "in_progress",
+        .target = "artifact",
+        .cursor = "private\ncursor",
+        .limit = 1,
+        .created_at_millis = 1,
+        .last_updated_at_millis = 2,
+        .expires_at_millis = 3,
+    });
+    defer a.free(primary);
+    const Check = struct {
+        fn read(alloc: std.mem.Allocator, body: []const u8) !void {
+            const parsed = try parseRecoveryJob(alloc, body, 17);
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(?u64, 42), parsed.value.owner_table_id);
+            try std.testing.expectEqualStrings("private\ncursor", parsed.value.cursor.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.read, .{primary});
+    try Check.read(a, primary);
+    try std.testing.expectError(error.InvalidRepairJobState, parseRecoveryJob(a, primary, 18));
+}
+
+test "table repair job issuer ignores orphan scheduler IDs across cold reopens" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const dir = workflow.NodeDirectory{ .root = root, .issuer = .data };
+    const next: u64 = (1 << 51) + 17;
+    {
+        const issuer = try workflow.IssuerJournal.create(a, dir, .{ .session = null });
+        defer issuer.destroy();
+        const docs = (try issuer.ensureOpen()).docstore;
+        try persistNextJobId(docs, a, next);
+        for ([_]u64{ next + 10, std.math.maxInt(u64) }) |orphan| {
+            const key = try activeJobKey(a, orphan);
+            defer a.free(key);
+            try docs.put(key, active_job_marker_value);
+        }
+    }
+    for ([_]u64{ next, next + 1 }) |expected| {
+        const issuer = try workflow.IssuerJournal.create(a, dir, .{ .session = null });
+        defer issuer.destroy();
+        var store = Store.init(a, .{ .issuer_seed = 77 });
+        defer store.deinit();
+        try store.borrowIssuer(issuer);
+        const docs = issuer.opened.?.docstore;
+        try std.testing.expectEqual(expected, try loadPersistedNextJobId(a, docs));
+        if (expected == next) {
+            const active = try docs.scanPrefix(a, active_job_key_prefix);
+            defer docstore_mod.DocStore.freeResults(a, active);
+            try std.testing.expectEqual(@as(usize, 0), active.len);
+        }
+        const bytes = try store.startJobForTable(a, "docs", 42, .{ .advance = false });
+        defer a.free(bytes);
+        const job = try parseRecoveryJob(a, bytes, expected);
+        defer job.deinit();
+        try std.testing.expectEqual(expected, job.value.job_id);
+    }
+}
+
+test "table repair job issuer requires canonical primary IDs on every key page" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", job_key_prefix, job_key_prefix ++ "0", job_key_prefix ++ "01", job_key_prefix ++ "+1", job_key_prefix ++ "9007199254740992" }) |key|
+        try std.testing.expectError(error.CorruptInput, issuerJobIdFromKey(key));
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{});
+    defer runtime.deinit();
+    var docs = try docstore_mod.DocStore.openRuntime(a, &runtime);
+    defer docs.close();
+    var store = Store.init(a, .{});
+    defer store.deinit();
+    for (0..durable_cleanup_scan_limit) |index| {
+        const key = try jobKey(a, @intCast(index + 1));
+        defer a.free(key);
+        try docs.put(key, "opaque");
+    }
+    const next = durable_cleanup_scan_limit + 1;
+    try store.verifyIssuerCounter(&docs, next);
+    // This alias for 99 sorts after every canonical decimal on the first page.
+    try docs.put(job_key_prefix ++ "9_9", "opaque");
+    try std.testing.expectError(error.CorruptInput, store.verifyIssuerCounter(&docs, next));
+}
+
+test "table repair job issuer refuses a stale counter after terminal cleanup of the active index" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const issuer = try workflow.IssuerJournal.create(a, .{ .root = root, .issuer = .data }, .{ .session = null });
+    defer issuer.destroy();
+    const id: u64 = (1 << 51) + 1;
+    {
+        var store = Store.init(a, .{ .issuer_seed = 1 });
+        defer store.deinit();
+        try store.borrowIssuer(issuer);
+        const bytes = try store.startJobForTable(a, "docs", 9, .{ .target = "artifact", .advance = false });
+        defer a.free(bytes);
+        const job = try std.json.parseFromSlice(JobState, a, bytes, .{});
+        defer job.deinit();
+        try std.testing.expectEqual(id, job.value.job_id);
+        a.free(try store.requestCancel(a, job.value));
+    }
+    const docs = issuer.opened.?.docstore;
+    const active = try docs.scanPrefix(a, active_job_key_prefix);
+    defer docstore_mod.DocStore.freeResults(a, active);
+    try std.testing.expectEqual(@as(usize, 0), active.len);
+    var reopened = Store.init(a, .{ .issuer_seed = 77 });
+    defer reopened.deinit();
+    try persistNextJobId(docs, a, id);
+    try std.testing.expectError(error.CorruptInput, reopened.borrowIssuer(issuer));
+    try docs.put(next_job_id_key, "broken");
+    try std.testing.expectError(error.CorruptInput, reopened.borrowIssuer(issuer));
+    try docs.putBatch(&.{}, &.{next_job_id_key});
+    try std.testing.expectError(error.CorruptInput, reopened.borrowIssuer(issuer));
+    try persistNextJobId(docs, a, id + 1);
+    try reopened.borrowIssuer(issuer);
+    try std.testing.expectEqual(id + 1, (try reopened.reserveJobId()).job_id);
+    reopened.next_job_id = std.math.maxInt(u53);
+    try std.testing.expectEqual(std.math.maxInt(u53), (try reopened.reserveJobId()).job_id);
+    try std.testing.expectError(error.JobIdExhausted, reopened.reserveJobId());
+}
+
 test "table repair job store persists monotonic next id across stale durable writes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2407,8 +2603,8 @@ test "table repair job store persists monotonic next id across stale durable wri
         defer store.deinit();
         try attachOpenedTestStore(&store, alloc, path);
 
-        const first = store.reserveJobId();
-        const second = store.reserveJobId();
+        const first = try store.reserveJobId();
+        const second = try store.reserveJobId();
         try std.testing.expectEqual(@as(u64, 1), first.job_id);
         try std.testing.expectEqual(@as(u64, 2), second.job_id);
 
