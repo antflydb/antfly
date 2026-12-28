@@ -432,6 +432,7 @@ for required in \
     "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
     "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
+    "data raft read safety barrier queues registered timeline status only after coverage" \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
     "data raft ordered history local submission confirms through real Raft and ReadIndex" \
     "data raft read safety barrier reopens the last busy close once after its own apply" \

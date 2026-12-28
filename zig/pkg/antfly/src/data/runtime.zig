@@ -35937,6 +35937,18 @@ pub const DataServer = struct {
         try self.finishAppliedVisibility(alloc, group_id, table_name, level, @import("visibility_wait.zig").VisibilityWait.afterApply(clock, route.visibility_cancellation), expected);
     }
 
+    // waitAppliedOwner has already proved the requested index coverage.
+    // Registered timeline writers have a live owner sampler in the runtime
+    // status worker. Notify it as QuePaxa does, so a slow metadata observation
+    // cannot hold the caller's acknowledgement behind a second owner lease.
+    fn reportAppliedCoverage(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, expected: ?AppliedTarget) void {
+        if (expected != null and self.store_registration != null and self.write_source.local_change_hook != null) {
+            self.write_source.scheduleStorageOwnerRuntimeStatusRefresh(table_name);
+        } else {
+            self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
+        }
+    }
+
     // A terminal receipt proves application, not the caller's requested
     // projection coverage. Recovery may have delivered at write level.
     fn finishAppliedVisibility(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, level: antfly.db.types.SyncLevel, visibility: @import("visibility_wait.zig").VisibilityWait, expected: ?AppliedTarget) !void {
@@ -35960,7 +35972,7 @@ pub const DataServer = struct {
             // Remote registration and catalog I/O belong to the control loop.
             const status_timer = Timer.begin();
             defer status_timer.end(.index_status_ns);
-            self.write_source.publishStorageOwnerRuntimeStatusChange(alloc, group_id, table_name);
+            self.reportAppliedCoverage(alloc, group_id, table_name, expected);
         } else {
             const sync_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
             sync_source.syncReplicatedBatchGroupLocalWithCancellation(alloc, group_id, table_name, level, visibility.token()) catch |err| return visibility.classify(err);
@@ -67744,6 +67756,58 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftTableApplyStateMachine.captureNativeSnapshot(&apply_sm, 7002, 7));
             try apply_sm.applied_indexes.put(alloc, 7002, 6);
             try std.testing.expectError(error.AppliedSnapshotIndexMismatch, RaftTableApplyStateMachine.captureNativeSnapshot(&apply_sm, 7002, 7));
+        }
+
+        test "data raft read safety barrier queues registered timeline status only after coverage" {
+            const Probe = struct {
+                samples: usize = 0,
+                notifications: usize = 0,
+                fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: antfly.db.types.BatchRequest) !?void {
+                    return error.UnexpectedBatch;
+                }
+                fn observe(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8) !?runtime_status.LocalTableRuntimeStatus {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.samples += 1;
+                    return null;
+                }
+                fn onChange(ptr: *anyopaque, name: []const u8, kind: antfly.public_api.ProvisionedTableWriteSource.LocalChangeKind) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (kind == .runtime_status and std.mem.eql(u8, name, "docs")) self.notifications += 1;
+                }
+            };
+            var probe = Probe{};
+            var server: DataServer = .{
+                .alloc = std.testing.allocator,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(std.testing.allocator),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init(
+                    ".",
+                    antfly.public_api.table_catalog.emptyCatalogSource(),
+                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
+                ),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init(".", antfly.public_api.table_catalog.emptyCatalogSource()),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            _ = server.write_source.withLocalWriteSource(.{
+                .ptr = &probe,
+                .vtable = &.{ .batch = Probe.batch, .local_runtime_status_group_local = Probe.observe },
+            });
+            server.write_source.runtime_status_cache = &server.provisioned_storage.runtime_status_cache;
+            server.write_source.setLocalChangeHook(.{ .ptr = &probe, .on_change = Probe.onChange });
+            const cut = DataServer.AppliedTarget{ .root = 7, .sequence = 21 };
+            server.reportAppliedCoverage(server.alloc, 77, "docs", cut);
+            try std.testing.expectEqual(@as(usize, 1), probe.samples);
+            server.store_registration = .{ .node_id = 9, .store_id = 19, .role = "data", .failure_domain = "test" };
+            defer server.store_registration = null;
+            server.reportAppliedCoverage(server.alloc, 77, "docs", cut);
+            try std.testing.expectEqual(@as(usize, 1), probe.samples);
+            try std.testing.expectEqual(@as(usize, 2), probe.notifications);
+            server.reportAppliedCoverage(server.alloc, 77, "docs", null);
+            try std.testing.expectEqual(@as(usize, 2), probe.samples);
+            try std.testing.expectEqual(@as(usize, 3), probe.notifications);
         }
 
         test "data raft read safety barrier tracker failure cannot unlock the next publication owner" {
