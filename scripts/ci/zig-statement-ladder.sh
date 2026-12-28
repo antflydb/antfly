@@ -57,6 +57,7 @@ if [[ "$stage" == release ]]; then
         "time series pinned numeric minimum drops signed zero support on replay"
         "time series pinned numeric timestamps share signed nanosecond projection across replay"
         "metadata table topology protocol requires timeline decoding before fresh CREATE"
+        "metadata table topology protocol requires timeline decoding for system catalog reservations"
         "statement recovery drains only completed fresh activations and yields on a bounded budget"
         "dense query bundle preserves serving owners on denied replacement until slow readers release"
         "selected owner readiness compiled statement base owns the whole route"

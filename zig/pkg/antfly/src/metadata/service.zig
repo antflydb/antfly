@@ -5629,7 +5629,7 @@ fn mayReuseSplitActivation(decoders: metadata_api.StatementDecoders, completing:
 
 fn requireCommandDecoders(a: std.mem.Allocator, decoders: *metadata_api.StatementDecoders, command: metadata_storage.TransitionCommand) !void {
     requireStatementDecoder(decoders, std.meta.activeTag(command));
-    if (command.reservesStatementTimeline()) decoders.timeline = true;
+    if (try command.reservesStatementTimeline(a)) decoders.timeline = true;
     if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
         if (command.advance_statement_split.parents.len == 0) return error.InvalidTableTransitionFence;
         decoders.parents = true;
@@ -5654,11 +5654,54 @@ test "metadata table topology protocol requires timeline decoding before fresh C
     command.apply_table_topology.create.table.requires_statement_timeline = true;
     try requireCommandDecoders(a, &required, command);
     const direct = metadata_storage.TransitionCommand{ .upsert_table = command.apply_table_topology.create.table };
-    try std.testing.expect(direct.reservesStatementTimeline());
+    try std.testing.expect(try direct.reservesStatementTimeline(a));
     var peer = metadata_api.TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
     try std.testing.expect(!required.accepts(peer));
     peer.statement_timeline_decoder = true;
     try std.testing.expect(required.accepts(peer));
+}
+
+test "metadata table topology protocol requires timeline decoding for system catalog reservations" {
+    const a = std.testing.allocator;
+    const legacy = metadata_api.TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535 };
+    var ready = legacy;
+    ready.statement_timeline_decoder = true;
+    const ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 301, .range_id = 301, .start_key = "" }};
+    for ([_]bool{ false, true }) |marked| {
+        const topology = metadata_storage.raft_apply_store.TableTopologyMutation{ .create = .{
+            .expected_transition_generation = 0,
+            .table = .{ .table_id = 7, .name = "events", .requires_statement_timeline = marked },
+            .ranges = &ranges,
+        } };
+        const bytes = try std.json.Stringify.valueAlloc(a, .{ .topology = topology }, .{});
+        defer a.free(bytes);
+        const command = metadata_storage.TransitionCommand{ .apply_system_catalog = bytes };
+        var required: metadata_api.StatementDecoders = .{};
+        try requireCommandDecoders(a, &required, command);
+        try std.testing.expectEqual(marked, required.timeline);
+        try std.testing.expectEqual(!marked, required.accepts(legacy));
+        try std.testing.expect(required.accepts(ready));
+    }
+    const Command = metadata_storage.TransitionCommand;
+    for ([_][]const u8{
+        \\{"topology":{"create":{"table":{"name":"events"}}}}
+        ,
+        \\{"topology":{"drop":{"table_id":7}},"mutation":{"requires_statement_timeline":true}}
+        ,
+        \\{"topology":null,"description":"requires_statement_timeline"}
+        ,
+    }) |bytes| {
+        const command = Command{ .apply_system_catalog = bytes };
+        try std.testing.expect(!try command.reservesStatementTimeline(a));
+    }
+    const escaped = Command{ .apply_system_catalog =
+        \\{"topology":{"cr\u0065ate":{"table":{"requires_statement_timeline":true}}}}
+    };
+    try std.testing.expect(try escaped.reservesStatementTimeline(a));
+    const invalid = Command{ .apply_system_catalog =
+        \\{"topology":{"create":{"table":{"requires_statement_timeline":"true"}}}}
+    };
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, invalid.reservesStatementTimeline(a));
 }
 
 test "statement split decisions require both timeline and exact membership after election" {

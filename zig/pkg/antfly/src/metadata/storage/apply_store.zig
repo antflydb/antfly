@@ -15548,8 +15548,29 @@ pub const TransitionCommand = union(enum) {
     /// obligation must be able to deliver the timeline even if no client
     /// sends a second request. Ordinary updates to active tables are not
     /// new reservations. CAS cannot change the requirement of an existing ID.
-    pub fn reservesStatementTimeline(self: TransitionCommand) bool {
+    pub fn reservesStatementTimeline(self: TransitionCommand, allocator: std.mem.Allocator) !bool {
         switch (self) {
+            .apply_system_catalog => |bytes| {
+                // Catalog CREATE carries the same topology mutation as the
+                // direct path. Inspect only that field. A string, schema or
+                // comment can contain the marker without reserving a table.
+                if (bytes.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
+                const Header = struct {
+                    topology: ?struct {
+                        create: ?struct {
+                            table: struct { requires_statement_timeline: bool = false },
+                        } = null,
+                    } = null,
+                };
+                var header = std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidMetadataTransitionEncoding,
+                };
+                defer header.deinit();
+                const topology = header.value.topology orelse return false;
+                const create = topology.create orelse return false;
+                return create.table.requires_statement_timeline;
+            },
             .apply_table_topology => |op| return op == .create and op.create.table.requires_statement_timeline,
             .upsert_table => |table| return table.requires_statement_timeline and table.statement_timeline == null,
             .apply_extension_lifecycle, .apply_extension_lifecycle_v2 => |delta| {

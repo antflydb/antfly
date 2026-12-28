@@ -920,7 +920,7 @@ pub fn Group(comptime Peer: type) type {
             // Enroll before the first irreversible reservation. The enrollment
             // consumes a slot, so the caller must rederive the create against
             // the new prefix. No user request has been submitted in that case.
-            if (command.reservesStatementTimeline() and try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
+            if (try command.reservesStatementTimeline(self.peer.alloc) and try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.quepaxa_statement_activation_version))
                 return error.PrefixChanged;
             if (command == .apply_transaction_sessions and owner == null) {
                 // Remote compares must match the exact observed projection.
@@ -1326,7 +1326,7 @@ pub fn Group(comptime Peer: type) type {
             }
             const needs_timeline = switch (command) {
                 .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => true,
-                else => command.reservesStatementTimeline(),
+                else => try command.reservesStatementTimeline(self.peer.alloc),
             };
             if (needs_timeline) {
                 const version = topology_protocol.quepaxa_statement_activation_version;
