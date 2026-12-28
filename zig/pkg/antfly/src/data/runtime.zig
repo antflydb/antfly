@@ -13791,7 +13791,7 @@ pub const DataServer = struct {
         return batch.current();
     }
 
-    fn tryCloseStatementRange(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: @import("statement_close.zig").CloseSchedule.Target, retry_goal: ?*@import("statement_close.zig").CloseSchedule.Target) !void {
+    fn tryCloseStatementRange(self: *DataServer, batch: *StatementCloseProjection, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64, close_route: StatementCloseRoute, goal: CloseSchedule.Target, retry_goal: ?*?CloseSchedule.Target) !void {
         const owner = self.kernel_owner_source orelse return;
         // No apply fence, write admission or owner lease is held yet. Join
         // a nearby Raft turn rather than repeatedly losing the same try-lock.
@@ -13857,12 +13857,12 @@ pub const DataServer = struct {
             self.statement_closes.rangeVisit(table, goal, &fence, ordinal, snapshot.ranges.len)
         else
             RangeVisit{ .target = goal };
-        if (scheduled.bounded) {
-            // Retrying the original speculative clock for one busy range
-            // would reopen work on every already-current participant.
+        // Once routed, retain the actual periodic plan for retry. An exact
+        // decision raised mid-pass still belongs to the next sweep.
+        if (scheduled.bounded or scheduled.target.decision == null) {
             if (retry_goal) |retry| retry.* = scheduled.target;
-            self.statement_stats.add(.close_periodic_bounded, 1);
         }
+        if (scheduled.bounded) self.statement_stats.add(.close_periodic_bounded, 1);
         if (mounted) |host| {
             visit.enter(.observe, self.dataRaftMonotonicNs());
             const read = @import("quepaxa_table.zig").TableHost.StatementRead{

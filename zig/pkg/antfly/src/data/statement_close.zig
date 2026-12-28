@@ -683,7 +683,11 @@ pub const CloseSchedule = struct {
         _ = self.deferred.fetchOr(@as(u64, 1) << i, .release);
     }
 
-    pub fn retry(self: *CloseSchedule, table: []const u8, goal: Target) void {
+    pub fn retry(self: *CloseSchedule, table: []const u8, planned: ?Target) void {
+        // The sampled wall clock is only a candidate until routing has
+        // selected a range target. Charging it to attempted on a preflight
+        // miss suppresses new, lower decisions for a full control tick.
+        const goal = planned orelse return self.changed(table);
         // A contended owner must not advance healthy siblings on each retry.
         const at = goal.decision orelse Time.tick(goal.physical_ns);
         if (@backingInt(at) == 0) return self.changed(table);
@@ -694,7 +698,7 @@ pub const CloseSchedule = struct {
 
     /// A visit has already consumed its cursor position. Retry a busy
     /// owner briefly, then retain the same target for the next sweep.
-    pub fn retryBusy(self: *CloseSchedule, table: []const u8, goal: Target, err: anyerror, attempt: usize, remaining_ns: u64) !bool {
+    pub fn retryBusy(self: *CloseSchedule, table: []const u8, goal: ?Target, err: anyerror, attempt: usize, remaining_ns: u64) !bool {
         switch (err) {
             // A remount invalidates this visit's proof. Even the last
             // range must keep its exact floor for the next sweep. Never
@@ -721,13 +725,14 @@ pub const CloseSchedule = struct {
         started_ns: u64,
         attempt: u8 = 0,
         ready_ns: u64 = 0,
-        fallback: Target = undefined,
+        fallback: ?Target = null,
 
         // A preflight failure can precede rangeVisit on a later attempt.
         // Carry the last validated retry target through that failure. The
         // current route and any higher commit are still sampled independently.
-        pub fn retryTarget(v: Visit, initial: Target) Target {
-            return if (v.attempt == 0) initial else v.fallback;
+        pub fn retryTarget(v: Visit, initial: Target) ?Target {
+            if (v.fallback) |planned| return planned;
+            return if (initial.decision != null) initial else null;
         }
 
         // Recheck after each cooldown. Another commit may now be eligible,
@@ -761,7 +766,7 @@ pub const CloseSchedule = struct {
             return visit;
         }
 
-        pub fn busy(queue: *Retries, schedule: *CloseSchedule, job: Visit, goal: Target, err: anyerror, now: u64, end: u64) !bool {
+        pub fn busy(queue: *Retries, schedule: *CloseSchedule, job: Visit, goal: ?Target, err: anyerror, now: u64, end: u64) !bool {
             const limit = @min(job.deadline(), end);
             if (!try schedule.retryBusy(job.table, goal, err, job.attempt, limit -| now)) return false;
             var next = job;
@@ -1388,7 +1393,7 @@ fn checkPendingVisits(progress: visibility.Progress, mounted: bool, same_tick: b
         try std.testing.expectEqual(if (index < 6) first else second, item.closed);
     }
     const retry = retries.pop();
-    try std.testing.expectEqual(@as(?Time, first), retry.fallback.decision);
+    try std.testing.expectEqual(@as(?Time, first), retry.fallback.?.decision);
     try std.testing.expect(retry.raised(&schedule, second_clock - 1) == null);
     const latest = retry.raised(&schedule, second_clock) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(?Time, second), try latest.through(ranges[5]));
@@ -1988,7 +1993,8 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
 
     // Only the last owner missed the previous decision. A busy proposal
     // followed by a failed preflight must not advance all sixteen owners.
-    {
+    // If *all* preflights failed there is no planned target to credit.
+    for ([_]bool{ false, true }) |planned| {
         var busy = table;
         busy.owners[15] = seed;
         const due = now + period;
@@ -1997,13 +2003,17 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
         for (0..15) |i| try busy.visit(fence, i, mounted, true);
         const goal = busy.schedule.target("docs", mounted);
         try std.testing.expect(goal.decision == null);
-        const plan = busy.schedule.rangeVisit("docs", goal, fence, 15, 16);
-        try std.testing.expect(plan.bounded);
-        plan.observe(&busy.schedule, "docs", busy.owners[15]);
         var job = CloseSchedule.Visit{ .table = "docs", .table_id = 1, .group = 16, .catalog_until = due + quantum, .started_ns = due };
         var queue: CloseSchedule.Retries = .{};
-        try std.testing.expectEqual(goal, job.retryTarget(goal));
-        try std.testing.expect(try queue.busy(&busy.schedule, job, plan.target, error.StorageBusy, due, due + quantum));
+        var retry_target = job.retryTarget(goal);
+        try std.testing.expect(retry_target == null);
+        if (planned) {
+            const plan = busy.schedule.rangeVisit("docs", goal, fence, 15, 16);
+            try std.testing.expect(plan.bounded);
+            plan.observe(&busy.schedule, "docs", busy.owners[15]);
+            retry_target = plan.target;
+        }
+        try std.testing.expect(try queue.busy(&busy.schedule, job, retry_target, error.StorageBusy, due, due + quantum));
         while (queue.count > 0) {
             job = queue.pop();
             _ = try queue.busy(&busy.schedule, job, job.retryTarget(goal), error.ReadUnavailable, job.ready_ns, due + quantum);
@@ -2015,10 +2025,15 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
         std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(clock + quantum)), .big);
         promoted.committed("docs", 1, encoded, sample);
         try std.testing.expect(promoted.due(due + CloseSchedule.minimum_spacing));
+        promoted.dispatch(due + CloseSchedule.minimum_spacing);
+        _ = promoted.sweepTime(sample);
+        try std.testing.expectEqual(@as(?Time, Time.tick(clock + quantum)), promoted.target("docs", mounted).decision);
+        // Without a new decision, an unvisited owner still gets ordinary
+        // wall repair. A validated exact retry only repairs that one owner.
         busy.start(due + quantum, sample + quantum);
-        try std.testing.expectEqual(plan.target.decision, busy.schedule.target("docs", mounted).decision);
+        try std.testing.expectEqual(if (retry_target) |t| t.decision else null, busy.schedule.target("docs", mounted).decision);
         for (0..16) |i| try busy.visit(fence, i, mounted, false);
-        try std.testing.expectEqual(1, busy.closes);
+        try std.testing.expectEqual(@as(usize, if (planned) 1 else 16), busy.closes);
         busy.schedule.finish(due + quantum);
     }
 
