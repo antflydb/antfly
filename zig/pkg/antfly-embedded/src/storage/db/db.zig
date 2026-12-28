@@ -209755,7 +209755,7 @@ fn checkOrderedTemporalBarrier(reopen: bool) !void {
         try std.testing.expectEqual(before, db.executor.appliedSequence(name).?);
         // Reuse the previous physical tick to force a logical suffix.
         const committed = (try db.applyOrderedTimelineMutationWithAdmission(mutation, receipt, clock, false, true)) orelse return error.TestUnexpectedResult;
-        const live = (try db.probeTimeline(owner.lineage)) orelse return error.TestUnexpectedResult;
+        const live = (try db.probeMountedTimeline(owner.lineage, bounds)) orelse return error.TestUnexpectedResult;
         const assigned = std.mem.readInt(u128, &committed, .big);
         try std.testing.expectEqual(@backingInt(live.progress.last), assigned);
         try std.testing.expect(assigned > @backingInt(@import("../statement_timeline.zig").Time.tick(clock.physical)));
