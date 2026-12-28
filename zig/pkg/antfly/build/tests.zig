@@ -1601,10 +1601,19 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_common_http_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, common_http_tests, &.{});
     const common_http_test_step = b.step("common-http-test", "Run common HTTP listener and client tests");
     common_http_test_step.dependOn(&run_common_http_tests.step);
-    const retained_http_io = addFilteredTestRunArtifactWithRuntimeFilters(b, common_http_tests, &.{
+    // Select this small transport contract at compile time as well as at
+    // execution. The listener integration tests have a separate runtime root.
+    const retained_http_filters = &.{
         "std http executor exports request Io",
         "std http executor prefers an idle pool member",
+    };
+    const retained_http_tests = b.addTest(.{
+        .name = "retained-http-io-tests",
+        .root_module = common_http_test_mod,
+        .filters = retained_http_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    const retained_http_io = addFilteredTestRunArtifactWithRuntimeFilters(b, retained_http_tests, retained_http_filters);
     retained_http_io.addArg("--require-no-skips");
     b.step("common-http-retained-io-test", "Verify HTTP executor pool selection and retained std.Io capabilities")
         .dependOn(&retained_http_io.step);
