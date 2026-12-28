@@ -295,7 +295,11 @@ pub const PrimaryStoreOwner = union(enum) {
             .none, .mem => false,
             .lsm => |owner| blk: {
                 if (owner.split_options == null) break :blk false;
-                break :blk try owner.handle.backend.rewriteLeftInPlace(split_key);
+                // Only the encoded document interval migrates. The replay log,
+                // identity directory and split intent sort above it and must
+                // survive even if the process stops at manifest publication.
+                if (!internal_keys.isInternalUserKey(split_key)) return error.InvalidInternalUserKey;
+                break :blk try owner.handle.backend.removeRangeInPlace(split_key, &.{internal_keys.user_namespace + 1});
             },
         };
     }

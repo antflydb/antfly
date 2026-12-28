@@ -5639,6 +5639,13 @@ pub const Backend = struct {
     }
 
     pub fn rewriteLeftInPlace(self: *Backend, split_key: []const u8) !bool {
+        return self.removeRangeInPlace(split_key, null);
+    }
+
+    /// Prune [lower, upper) at one manifest cut. Both flanks of the
+    /// excluded interval retain the original runs' visibility precedence.
+    pub fn removeRangeInPlace(self: *Backend, lower: []const u8, upper: ?[]const u8) !bool {
+        if (upper) |end| if (std.mem.order(u8, lower, end) != .lt) return error.InvalidRange;
         if (self.root_dir == null) return false;
         if (self.options.backend.read_only) return error.ReadOnly;
 
@@ -5690,19 +5697,16 @@ pub const Backend = struct {
             source_index -= 1;
             const i = source_index;
             const run = &old_runs.items[i];
-            switch (classifyRun(run.*, split_key)) {
-                .left => {
-                    // Physical file IDs do not define precedence. Retain every
-                    // left-only file; straddling replacements inherit their
-                    // source's logical visibility generation below.
-                    actions[i] = .keep;
-                },
-                .right => {
+            switch (classifyRemoval(run.*, lower, upper)) {
+                .keep => actions[i] = .keep,
+                .drop => {
                     actions[i] = .drop;
                     changed = true;
                 },
-                .overlap => {
-                    var replacements = try compaction_mod.copySplitRun(self, run_reads.storage(self).?, run, .{ .left = split_key });
+                .rewrite => {
+                    var replacements = try compaction_mod.copySplitRun(self, run_reads.storage(self).?, run, .{
+                        .outside = .{ .lower = lower, .upper = upper },
+                    });
                     if (replacements.items.len == 0) {
                         replacements.deinit(allocator);
                         actions[i] = .drop;
@@ -11183,6 +11187,19 @@ const SplitSide = enum {
     right,
     overlap,
 };
+
+fn classifyRemoval(run: Run, lower: []const u8, upper: ?[]const u8) enum { keep, drop, rewrite } {
+    switch (classifyRun(run, lower)) {
+        .left => return .keep,
+        .overlap => return .rewrite,
+        .right => {},
+    }
+    return if (upper) |end| switch (classifyRun(run, end)) {
+        .left => .drop,
+        .overlap => .rewrite,
+        .right => .keep,
+    } else .drop;
+}
 
 fn classifyRun(run: Run, split_key: []const u8) SplitSide {
     // File bounds sort by namespace first. Across namespaces the endpoint

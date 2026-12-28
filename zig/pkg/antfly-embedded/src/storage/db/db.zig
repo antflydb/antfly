@@ -84693,17 +84693,12 @@ fn finalizePrimarySplitPreservingMetadata(
     retained_range: types.ByteRange,
 ) !void {
     try self.core.store.put(graph_edge_ttl_due_rebuild_marker, "1");
-    const range = identityMetadataRange();
-    const identity_rows = try self.core.store.scanRange(self.alloc, range.lower[0..], range.upper[0..]);
-    defer docstore_mod.DocStore.freeResults(self.alloc, identity_rows);
-
     try merge_state_mod.protectForSplit(self.alloc, self.core.store);
     // Persist invalidation before the physical rewrite. A crash after pruning
     // must leave a resumable rebuild, never a ready directory for the old range.
     try self.core.store.invalidateGraphDirectories();
     _ = try tryFinalizePrimarySplitFast(self, split_lower);
     try self.core.store.ensureGraphIncomingDirectory();
-    try putIdentityMetadataRows(self.alloc, self.core.store, identity_rows);
     try reconcileRelationalIndexRange(self, self.core.store, retained_range);
     try @import("relational/integrity/range.zig").pruneOutside(self.alloc, self.backend_runtime.io(), self.core.store, retained_range.start, retained_range.end);
     try rebaseRangeCoverageMetadata(
@@ -173624,6 +173619,75 @@ test "statement repair split rejects missing and stale registrations at an uncha
     try db.executor.waitForAll(target);
     var ready = try db.acquireSplitWorkers(target) orelse return error.TestUnexpectedResult;
     ready.deinit();
+}
+
+test "statement repair split preserves the complete replay suffix at parent manifest publication" {
+    const a = std.testing.allocator;
+    const moved = try internal_keys.documentKeyAlloc(a, "doc:m");
+    defer a.free(moved);
+    const keep = try internal_keys.documentKeyAlloc(a, "doc:a");
+    defer a.free(keep);
+    const lower = try documentRangeLowerAlloc(a, "doc:m");
+    defer a.free(lower);
+    for ([_]bool{ false, true }) |indexed| {
+        var parent = try TestDirectory.init("split-manifest");
+        defer parent.cleanup();
+        var child = try TestDirectory.init("split-manifest-child");
+        defer child.cleanup();
+        const opts: OpenOptions = .{
+            .primary_backend = .{ .lsm = .{ .flush_threshold = if (indexed) 1 else 1024 * 1024 } },
+            .start_index_workers = false,
+            .start_optional_runtime_workers = false,
+            .ttl_cleanup = .{ .enabled = false },
+        };
+        var tip: u64 = undefined;
+        {
+            var db = try DB.open(a, parent.path(), opts);
+            defer db.close();
+            if (indexed) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"field\":\"title\"}" });
+            try db.batch(.{ .writes = &.{
+                .{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" },
+                .{ .key = "doc:m", .value = "{\"title\":\"zeta\"}" },
+            } });
+            try db.split(db.getRange(), "doc:m", "", child.path(), true);
+
+            // A consumer checkpoint cannot reconstruct the journal tail.
+            tip = db.core.nextDerivedSequence() + 1;
+            const payload = try change_journal_mod.encodeRecord(a, .{ .sequence = tip, .changed_doc_keys = &.{"doc:a"}, .target_hints = &.{.enrichment} });
+            defer a.free(payload);
+            try db.core.store.appendReplayOpaque(a, tip, payload);
+            if (indexed) try std.testing.expect(try db.core.loadAppliedSequence(a, "text") < tip);
+
+            var old = try db.core.store.beginReadTxn();
+            defer old.abort();
+            _ = try old.get(moved);
+            // Stop at the durable manifest cut. No floor repair, range
+            // publication or in-memory metadata restoration may be required.
+            try std.testing.expect(try tryFinalizePrimarySplitFast(&db, lower));
+            var cut = try db.core.store.beginReadTxn();
+            defer cut.abort();
+            _ = try old.get(moved);
+            _ = try cut.get(keep);
+            try std.testing.expectError(error.NotFound, cut.get(moved));
+            try std.testing.expectEqual(tip, try db.core.store.lastReplaySequenceFromTxn(&cut, 0));
+            try std.testing.expectEqualSlices(u8, payload, try cut.get(&internal_keys.replayEntryKey(internal_keys.replay_all_kind, tip)));
+            try std.testing.expectEqualSlices(u8, try old.get(&internal_keys.identity_next_ordinal_key), try cut.get(&internal_keys.identity_next_ordinal_key));
+        }
+        var db = try DB.open(a, parent.path(), opts);
+        defer db.close();
+        const intent = db.core.splitState() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("doc:m", intent.split_key);
+        try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
+        try std.testing.expectEqual(tip + 1, db.core.nextDerivedAppendSequence());
+        try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
+        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }} });
+        try std.testing.expect(db.core.nextDerivedSequence() > tip);
+        if (indexed) {
+            var result = try db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = "beta" } } });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        }
+    }
 }
 
 test "statement repair split checks the durable replay lane without background workers" {
