@@ -7795,6 +7795,8 @@ def test_native_lifecycle_resumes_after_lost_publication(
 
     def run(plan, stop=None, *, cancel=False, reclaim=False):
         name = plan.get("operation_id", plan["operation"]) + plan.get("scope", "")
+        if plan["operation"] == "retire" and plan["version"] is not None:
+            name += "-" + plan["version"]
         path = tmp_path / (name + ".checkpoint")
         spec = tmp_path / (name + ".plan")
         if not spec.exists():
@@ -7885,36 +7887,45 @@ def test_native_lifecycle_resumes_after_lost_publication(
     assert run(retire, reclaim=True)["phase"] == "complete"
     assert run(retire)["phase"] == "complete"
 
-    # Cold-reopen with only the successor file and field keys. The root
-    # directory has its own keyring and was never part of this rotation.
-    for role in ("file", "field"):
-        ring = Path(options[role + "_keyring"])
-        successor = json.loads(ring.read_text())["keys"][1]
-        assert successor["id"] == "new"
-        ring.write_text(json.dumps(dict(active="new", keys=[successor])))
-    assert run(plan) == final
-    with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
-        table = db.protected_table("reports")
-        policy = table.policy()["policy"]
-        for i in range(count):
-            if i % 128 == 0:
-                read = _proof(secret, policy, roles[:1], "read", relational=relational)
-                decrypt = _proof(
-                    secret, policy, [roles[0], roles[2]], "read", relational=relational
-                )
-            key = f"row-{i:05d}" if relational else str(i)
-            assert table.get(read, key) == ({"visits": i}, None)
-            if relational:
-                value = (
-                    b"binary-private-legacy-\x00\xff"
-                    + i.to_bytes(4, "little")
-                    + b"x" * 1024
-                )
-                expected = ({"visits": i}, value)
-            else:
-                expected = ({"visits": i, "notes": f"treatment-{i}"}, None)
-            assert table.get(decrypt, key, decrypt=True) == expected
+    def check_successor(key_id, operation, receipt):
+        # Cold-reopen with only the successor file and field keys. The root
+        # directory has its own keyring and was never part of this rotation.
+        for role in ("file", "field"):
+            ring = Path(options[role + "_keyring"])
+            successor = json.loads(ring.read_text())["keys"][1]
+            assert successor["id"] == key_id
+            ring.write_text(json.dumps(dict(active=key_id, keys=[successor])))
+        assert run(operation) == receipt
+        with af.open(root, storage=af.Storage.DIRECTORY, **mount) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            policy = table.policy()["policy"]
+            for i in range(count):
+                if i % 128 == 0:
+                    read = _proof(
+                        secret, policy, roles[:1], "read", relational=relational
+                    )
+                    decrypt = _proof(
+                        secret,
+                        policy,
+                        [roles[0], roles[2]],
+                        "read",
+                        relational=relational,
+                    )
+                key = f"row-{i:05d}" if relational else str(i)
+                assert table.get(read, key) == ({"visits": i}, None)
+                if relational:
+                    value = (
+                        b"binary-private-legacy-\x00\xff"
+                        + i.to_bytes(4, "little")
+                        + b"x" * 1024
+                    )
+                    expected = ({"visits": i}, value)
+                else:
+                    expected = ({"visits": i, "notes": f"treatment-{i}"}, None)
+                assert table.get(decrypt, key, decrypt=True) == expected
+
+    check_successor("new", plan, final)
 
     for scope in ("field", "file"):
         ring = Path(options[scope + "_keyring"])
@@ -7929,6 +7940,19 @@ def test_native_lifecycle_resumes_after_lost_publication(
         confirmed = run(wrap)
         assert confirmed["phase"] == "complete"
         assert run(wrap) == confirmed
+
+    # The file rewrap retained the rotated version under the same file ID.
+    # Verify and reclaim that exact predecessor before dropping its keys.
+    assert wrap["scope"] == "file"
+    assert wrap["version"] == wrap["expected_file_id"] == final["file_id"]
+    predecessor = dict(
+        retire,
+        version=wrap["version"],
+        envelope_sha256=wrap["file_envelope_sha256"],
+    )
+    assert run(predecessor)["phase"] == "verified"
+    assert run(predecessor, reclaim=True)["phase"] == "complete"
+    check_successor("next", wrap, confirmed)
 
 
 def _run_managed_cli(args, *, stop, fleet=False):
