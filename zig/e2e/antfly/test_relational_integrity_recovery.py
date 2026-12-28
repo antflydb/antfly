@@ -168,31 +168,44 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
                 cluster.debug_logs(),
             )
 
-        def observed_policy(*, enabled=True):
+        def require_policy(*, enabled=True, after_restart=False):
             readable = visible if enabled else visible | hidden
-            for endpoint in cluster.data_api_urls:
-                for key in (*visible, *hidden, "z:denied"):
-                    response = user.get(
-                        f"{endpoint}/tables/{table}/documents/{key}",
-                        params={"consistency": "read_index"},
-                        timeout=5,
-                    )
-                    assert response.status_code in (200, 404, 409, 503, 504), (
-                        response.text
-                    )
-                    if key in readable:
-                        if (
-                            response.status_code != 200
-                            or response.json() != readable[key]
-                        ):
-                            return False
-                    elif response.status_code != 404:
-                        return False
-            return True
+            deadline = time.monotonic() + 60
 
-        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
-            cluster.debug_logs()
-        )
+            def observed_policy():
+                for endpoint in cluster.data_api_urls:
+                    for key in (*visible, *hidden, "z:denied"):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        response = _poll_visibility_read(
+                            user,
+                            f"{endpoint}/tables/{table}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=min(5, remaining),
+                        )
+                        if response is None or response.status_code == 409:
+                            return False
+                        assert response.status_code in (200, 404), response.text
+                        if key in readable:
+                            if response.status_code != 200:
+                                return False
+                            assert response.json() == readable[key]
+                        elif response.status_code != 404:
+                            # Once enforcement has been observed on every
+                            # shard, even one stale disclosure is a failure.
+                            assert not after_restart and key != "z:denied", (
+                                endpoint,
+                                key,
+                            )
+                            return False
+                return True
+
+            assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
+                cluster.debug_logs()
+            )
+
+        require_policy()
         created = user.post(
             f"{base}/tables/{table}/batch",
             json={"inserts": {"z:new": {"tenant": "visible"}}, "sync_level": "write"},
@@ -212,18 +225,14 @@ def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
             process.wait(timeout=10)
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
-        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
-            cluster.debug_logs()
-        )
+        require_policy(after_restart=True)
         response = user.post(
             f"{base}/sql",
             json={"statement": f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"},
             timeout=30,
         )
         assert response.status_code in (200, 202), (response.text, cluster.debug_logs())
-        assert wait_until(
-            lambda: observed_policy(enabled=False), timeout_s=60, interval_s=0.25
-        ), cluster.debug_logs()
+        require_policy(enabled=False)
 
 
 @pytest.mark.parametrize(
@@ -1201,11 +1210,13 @@ def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
             )
 
 
-def _poll_fk_read(session, path, *, params=None):
+def _poll_visibility_read(session, path, *, params=None, timeout=5):
     """One GET within a caller's existing visibility wait. Preserve a real 404."""
     try:
-        response = session.get(path, params=params, timeout=5)
-    except requests.Timeout:
+        response = session.get(path, params=params, timeout=timeout)
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.Timeout, requests.ConnectionError):
         return None
     if response.status_code in (503, 504):
         return None
@@ -1221,18 +1232,22 @@ def test_fk_visibility_timeout_never_proves_absence():
             attempts.append((path, params, timeout))
             if len(attempts) == 1:
                 raise requests.ReadTimeout()
+            if len(attempts) == 2:
+                raise requests.ConnectionError()
             response = requests.Response()
-            response.status_code = [503, 504, 404, 403][len(attempts) - 2]
+            response.status_code = [503, 504, 404, 403][len(attempts) - 3]
             return response
 
     def read():
-        return _poll_fk_read(Observer(), "/child", params={"consistency": "read_index"})
+        return _poll_visibility_read(
+            Observer(), "/child", params={"consistency": "read_index"}
+        )
 
-    for _ in range(3):
+    for _ in range(4):
         assert read() is None
     assert read().status_code == 404
     assert read().status_code == 403
-    assert attempts == [("/child", {"consistency": "read_index"}, 5)] * 5
+    assert attempts == [("/child", {"consistency": "read_index"}, 5)] * 6
 
 
 @pytest.mark.parametrize(
@@ -1284,7 +1299,7 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def child_schema_visible():
-            response = _poll_fk_read(
+            response = _poll_visibility_read(
                 session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
             if response is None or response.status_code == 404:
@@ -1297,7 +1312,7 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def original_rows_recovered():
             for table, key in ((parent, "0:parent"), (child, "z:child")):
-                observed = _poll_fk_read(
+                observed = _poll_visibility_read(
                     session,
                     f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
                     params={"consistency": "read_index"},
@@ -1353,7 +1368,7 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def validated():
-            response = _poll_fk_read(
+            response = _poll_visibility_read(
                 session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
             if response is None:
@@ -1369,7 +1384,7 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def children_absent():
             for key in ("z:child", "8:new-child"):
-                response = _poll_fk_read(
+                response = _poll_visibility_read(
                     session,
                     f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
                     params={"consistency": "read_index"},
@@ -1431,7 +1446,7 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         child_path = f"{cluster.data_api_urls[0]}/tables/{child}"
 
         def child_published():
-            response = _poll_fk_read(session, child_path)
+            response = _poll_visibility_read(session, child_path)
             if response is None or response.status_code == 404:
                 return False
             schema = backups._check_response(response)["schema"]
@@ -1500,7 +1515,7 @@ def test_initial_fk_publishes_sql_identity_counter(
             )
 
         def child_published():
-            response = _poll_fk_read(session, f"{base}/tables/{child}")
+            response = _poll_visibility_read(session, f"{base}/tables/{child}")
             if response is None:
                 return False
             assert response.status_code in (200, 404), response.text
@@ -2067,7 +2082,7 @@ def test_publish_not_valid_fk_with_existing_rows(
             assert accepted["fk_generation_publication_id"]
 
         def published():
-            observed = _poll_fk_read(session, child_url)
+            observed = _poll_visibility_read(session, child_url)
             if observed is None:
                 return False
             schema = backups._check_response(observed)["schema"]
