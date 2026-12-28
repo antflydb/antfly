@@ -309,6 +309,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_document_query;
     _ = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;
     _ = @import("antfly_local_sources").storage_db_enrichment_asset_producer;
+    _ = @import("antfly_local_sources").storage_db_enrichment_asset_submissions;
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker;
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker_stub;
     _ = @import("antfly_local_sources").storage_db_enrichment_config_validation;

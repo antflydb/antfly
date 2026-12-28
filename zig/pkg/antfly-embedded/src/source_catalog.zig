@@ -461,6 +461,7 @@ pub const storage_db_native_empty_origin = @import("storage/db/native_empty_orig
 pub const storage_db_native_empty_generation = @import("storage/db/native_empty_generation.zig");
 pub const storage_db_enrichment_artifact_codec = @import("storage/db/enrichment/artifact_codec.zig");
 pub const storage_db_enrichment_asset_producer = @import("storage/db/enrichment/asset_producer.zig");
+pub const storage_db_enrichment_asset_submissions = @import("storage/db/enrichment/asset_submissions.zig");
 pub const storage_db_enrichment_chunker = @import("storage/db/enrichment/chunker.zig");
 pub const storage_db_enrichment_chunker_stub = @import("storage/db/enrichment/chunker_stub.zig");
 pub const storage_db_enrichment_config_validation = @import("storage/db/enrichment/config_validation.zig");
