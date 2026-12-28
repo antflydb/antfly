@@ -81,6 +81,75 @@ pub const Address = struct {
     }
 };
 
+/// Address-only cross-check for a single data group in byte order. Each
+/// predecessor owns its outgoing edge. The initial predecessor has no
+/// index of its own, and the terminal publication has no outgoing edge.
+/// Only the metadata owner replays the private values and signed history.
+pub const AddressSequence = struct {
+    phase: enum { empty, origin, predecessor, indexed } = .empty,
+    revision: u64 = 0,
+    part: u16 = 0,
+    outgoing: bool = false,
+    prior_slots: u16 = 0,
+
+    pub const Tip = struct { revision: u64, slots: u16 };
+
+    pub fn present(self: *const AddressSequence) bool {
+        return self.phase != .empty;
+    }
+
+    fn slots(self: *const AddressSequence) !u16 {
+        // A replacement preserves the number of replicas. Every index
+        // names a surviving donor and a different incoming voter.
+        if (self.part < first_slot + 1) return error.InvalidCheckpointActivation;
+        const count = self.part - first_slot + 1;
+        if (self.prior_slots != 0 and self.prior_slots != count) return error.InvalidCheckpointActivation;
+        return count;
+    }
+
+    /// The caller decodes canonical addresses and associates them by group.
+    pub fn observe(self: *AddressSequence, address: Address) !void {
+        switch (self.phase) {
+            .empty => {
+                if (address.revision != 0 or address.part != index_part) return error.InvalidCheckpointActivation;
+                self.phase = .origin;
+            },
+            .origin => {
+                if (address.revision == 0 or address.part != edge_part) return error.InvalidCheckpointActivation;
+                self.phase = .predecessor;
+            },
+            .predecessor => {
+                if (address.revision <= self.revision or address.part != index_part) return error.InvalidCheckpointActivation;
+                self.phase = .indexed;
+            },
+            .indexed => {
+                if (address.revision != self.revision) {
+                    if (address.revision < self.revision or address.part != index_part or !self.outgoing)
+                        return error.InvalidCheckpointActivation;
+                    self.prior_slots = try self.slots();
+                    self.outgoing = false;
+                } else {
+                    // The terminal index skips its edge. A contiguous
+                    // history of one or more pages precedes the file slots.
+                    const terminal_roster = self.part == index_part and address.part == roster_part;
+                    const first_file = self.part >= record_part and self.part < first_slot and address.part == first_slot;
+                    if (!terminal_roster and !first_file and address.part != self.part + 1)
+                        return error.InvalidCheckpointActivation;
+                    if (address.part == edge_part) self.outgoing = true;
+                }
+            },
+        }
+        self.revision = address.revision;
+        self.part = address.part;
+    }
+
+    pub fn terminal(self: *const AddressSequence) !?Tip {
+        if (!self.present()) return null;
+        if (self.phase != .indexed or self.outgoing) return error.InvalidCheckpointActivation;
+        return .{ .revision = self.revision, .slots = try self.slots() };
+    }
+};
+
 pub fn decodeKey(group: u64, key: []const u8) !?Address {
     var buf: [max_key_bytes]u8 = undefined;
     const head = try prefix(&buf, group);
@@ -1237,6 +1306,31 @@ test "managed checkpoint activation archive keys are canonical and bounded" {
 }
 
 pub const testing = if (@import("builtin").is_test) struct {
+    fn lessKey(_: void, left: []const u8, right: []const u8) bool {
+        return std.mem.lessThan(u8, left, right);
+    }
+
+    /// Exercise the public address check on the private writer's actual
+    /// output, including an edge-only initial predecessor and a later rejoin.
+    fn checkAddresses(a: A, txn: anytype, terminal: Terminal, expected_slots: usize) !void {
+        var keys: std.ArrayList([]const u8) = .empty;
+        defer keys.deinit(a);
+        var it = txn.rows.keyIterator();
+        while (it.next()) |key| {
+            if (try decodeKey(terminal.metadata_group, key.*) != null) try keys.append(a, key.*);
+        }
+        std.mem.sort([]const u8, keys.items, {}, lessKey);
+        var sequence: AddressSequence = .{};
+        for (keys.items) |key| {
+            const address = (try decodeKey(terminal.metadata_group, key)).?;
+            try std.testing.expectEqual(terminal.published.scope.data_group, address.data);
+            try sequence.observe(address);
+        }
+        const tip = (try sequence.terminal()).?;
+        try std.testing.expectEqual(terminal.published.revision, tip.revision);
+        try std.testing.expectEqual(expected_slots, @as(usize, tip.slots));
+    }
+
     /// The signed successor fixture supplies genuine installations, a
     /// completed predecessor rotation and both encrypted manifests.
     pub fn testArchive(a: A, base: anytype, commit: Commit, authority: anytype, roots: []const signing.State, pq: []const signing.PqIdentity) !void {
@@ -1322,6 +1416,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         const recovered = try lineage.recover(a, authority, &.{verified.archive}, .{});
         try t.expectEqual(commit.published, recovered.published);
         try t.expectEqual(count, try verifyChain(a, &txn, terminal));
+        try checkAddresses(a, &txn, terminal, publication.plan.slots.len);
         var wrong = terminal;
         wrong.snapshot_index = commit.published.revision - 1;
         try t.expectError(error.CheckpointActivationChanged, read(a, &txn, wrong));
@@ -1497,6 +1592,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectError(error.CheckpointActivationChanged, requireAncestor(txn, terminal.metadata_group, request));
         try t.expectEqual(@as(u64, 2), second.plan.replacement_slot);
         try t.expectEqual(1 + previous.row_count + second.row_count, try verifyChain(a, txn, terminal));
+        try checkAddresses(a, txn, terminal, result.plan.slots.len);
         try t.expectError(error.CheckpointActivationChanged, verifyChain(a, txn, earlier));
         const cold = try lineage.recover(a, authority, &.{ previous.archive, second.archive }, .{});
         try t.expectEqual(published, cold.published);

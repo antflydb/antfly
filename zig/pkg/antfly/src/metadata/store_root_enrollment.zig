@@ -365,13 +365,35 @@ pub const Authority = struct {
     successor: ?Identity = null,
 };
 
+const authority_kind = ":store-root-enrollment:authority:";
+
 /// Under the enrollment projection prefix so snapshots carry the fence.
 pub fn authorityKey(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
-    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:authority:{x:0>16}:{x:0>32}", .{ group_id, store_id, root });
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}" ++ authority_kind ++ "{x:0>16}:{x:0>32}", .{ group_id, store_id, root });
 }
 
 pub fn authorityPrefix(buf: []u8, group_id: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:authority:", .{group_id});
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}" ++ authority_kind, .{group_id});
+}
+
+pub const AuthorityAddress = struct { group: u64, store: u64, root: u128 };
+
+/// A replacement edge is private checkpoint state, even when either endpoint
+/// has a released classical enrollment. Share its address with offline repair.
+pub fn authorityAddress(address: []const u8) !?AuthorityAddress {
+    const start = "metadata:".len;
+    const end = start + 16;
+    if (address.len < end or !std.mem.startsWith(u8, address, "metadata:") or
+        !std.mem.startsWith(u8, address[end..], authority_kind)) return null;
+    const tail = address[end + authority_kind.len ..];
+    if (tail.len != 49 or tail[16] != ':') return error.InvalidStoreRootEnrollment;
+    const group = try std.fmt.parseInt(u64, address[start..end], 16);
+    const store = try std.fmt.parseInt(u64, tail[0..16], 16);
+    const root = try std.fmt.parseInt(u128, tail[17..], 16);
+    var buf: [128]u8 = undefined;
+    if (group == 0 or store == 0 or root == 0 or !std.mem.eql(u8, address, try authorityKey(&buf, group, store, root)))
+        return error.InvalidStoreRootEnrollment;
+    return .{ .group = group, .store = store, .root = root };
 }
 
 test "store root enrollment proof binds cluster node store root and verifier" {

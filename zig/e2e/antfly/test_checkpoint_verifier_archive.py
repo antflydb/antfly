@@ -310,7 +310,63 @@ def test_checkpoint_verifier_archive_rejects_invalid_pairs(storage, tmp_path):
         storage(source, output, hashlib.sha256(data).hexdigest(), reject=True)
 
 
+def _replacement_authority(storage, tmp_path):
+    # Replacement predates PQ enrollment. Both classical verifiers must
+    # remain repairable, but their authority links stay in the checkpoint.
+    previous, successor = _enrollment(99), _enrollment(100)
+    records = (previous, successor)
+    links = [
+        (
+            f"metadata:{21:016x}:store-root-enrollment:authority:{8:016x}:{root:032x}".encode(),
+            json.dumps(
+                {
+                    "origin": 99,
+                    "generation": root - 99,
+                    "successor": json.loads(successor[1]) if root == 99 else None,
+                }
+            ).encode(),
+        )
+        for root in (99, 100)
+    ]
+    activation = _activation(version=304)
+    checkpoint = tmp_path / "classical"
+    archive = tmp_path / "classical.afver"
+    original = _checkpoint([activation, *links, *records])
+    pin = hashlib.sha256(original).hexdigest()
+    checkpoint.write_bytes(original)
+    storage(checkpoint, archive, pin)
+    assert b":authority:" not in archive.read_bytes()
+    checkpoint.write_bytes(_checkpoint([activation, *links]))
+    output = tmp_path / "classical-restored"
+    assert storage(checkpoint, output, pin, archive=archive)["restored_rows"] == 2
+    assert output.read_bytes() == original
+
+    # Reproduce each input's digest to distinguish policy checks from
+    # ordinary file integrity checks, including when using an old sidecar.
+    key, value = links[0]
+    for private in (
+        links,
+        [_activation(version=303), *links],
+        [
+            activation,
+            (key.replace(b":0000000000000015:", b":0000000000000016:"), value),
+            links[1],
+        ],
+        [activation, (key + b"0", value), links[1]],
+    ):
+        raw = _checkpoint([*private, *records])
+        pin = hashlib.sha256(raw).hexdigest()
+        checkpoint.write_bytes(raw)
+        storage(checkpoint, tmp_path / "invalid-replacement", pin, reject=True)
+        archive.write_bytes(b"AFVER001" + bytes.fromhex(pin) + _checkpoint(records)[8:])
+        checkpoint.write_bytes(_checkpoint(private))
+        storage(
+            checkpoint, tmp_path / "invalid-repair", pin, archive=archive, reject=True
+        )
+
+
 def test_checkpoint_verifier_archive_retains_both_root_generations(storage, tmp_path):
+    _replacement_authority(storage, tmp_path)
     previous = _hybrid_rows(99)
     successor = _hybrid_rows(100)
     records = (*previous[:2], *successor[:2])
@@ -540,6 +596,33 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     archive = tmp_path / "archive"
     recovered = tmp_path / "recovered"
     old = tmp_path / "old.afver"
+
+    def history(group, revision, part=0, metadata=21):
+        return (
+            f"metadata:{metadata:016x}:managed-checkpoint-archive:v1:"
+            f"{group:016x}:{revision:016x}:{part:04x}".encode(),
+            b"private-history-" + bytes([group]) * (70001 if part == 2 else 64),
+        )
+
+    def publications(group, *revisions, metadata=21):
+        # The initial floor has only an outgoing edge at its revision.
+        # A later outgoing edge sorts between that index and its roster.
+        rows = [history(group, 0, metadata=metadata)]
+        for previous, current in zip(revisions[:-1], revisions[1:], strict=True):
+            rows.append(history(group, previous, 1, metadata))
+            rows.extend(
+                history(group, current, part, metadata)
+                for part in (0, 2, 3, 4, 5, 0x100, 0x101, 0x102)
+            )
+        return rows
+
+    def change(group, slot="start:00", metadata=21):
+        return (
+            f"metadata:{metadata:016x}:managed-checkpoint-change:"
+            f"{group:016x}:{slot}".encode(),
+            b"private-change",
+        )
+
     invalid = (
         [floor(1, owner=foreign)],
         [floor(1, revision=0)],
@@ -556,6 +639,62 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [(approval(1, 7)[0], b"short"), intent(1)],
         [(prefix + b"floor:garbage", b"x"), floor(2)],
         [(prefix + b"rollout:bad", b"x"), intent(2)],
+    )
+    first = publications(1, 4, 17)
+    repeated = publications(1, 4, 11, 17)
+    transitions = (first, [change(1)])
+    for rows in transitions:
+        # A checkpoint with no proof flag must not silently accept private
+        # successor rows even when the independent pin covers those bytes.
+        policy = [_activation(version=390), roster(1), *rows]
+        data = _checkpoint([*records, *policy], flags=0)
+        pin = hashlib.sha256(data).hexdigest()
+        source.write_bytes(data)
+        storage(source, archive, pin, reject=True)
+        old.write_bytes(b"AFVER001" + bytes.fromhex(pin) + _checkpoint(records)[8:])
+        source.write_bytes(_checkpoint(policy, flags=0))
+        storage(source, recovered, pin, archive=old, reject=True)
+
+    invalid_transitions = (
+        first[1:],  # No origin.
+        first[:2],  # The first edge has no successor.
+        [row for row in first if row != history(1, 4, 1)],
+        [*first, history(1, 4)],  # The initial predecessor has no index.
+        [*first, history(1, 17, 1)],  # Dangling terminal edge.
+        [*first, history(1, 17)],  # Duplicate index.
+        [row for row in repeated if row != history(1, 11, 1)],
+        [row for row in repeated if row != history(1, 11, 4)],
+        [row for row in repeated if row != history(1, 11, 0x101)],
+        repeated[:-1],  # A replacement cannot silently shrink the roster.
+        publications(1, 4, 16),  # The live floor is at revision 17.
+        publications(1, 4, 17, metadata=22),
+        publications(2, 4, 17),
+        publications(3, 4, 17),
+        [change(1, metadata=22)],
+        [change(1, "file:00"), change(1)],
+        [change(1, "approval:01"), change(1)],
+        [change(1, "ballot:00"), change(1)],
+        [change(1, "ballot:00"), change(1, "file:02"), change(1)],
+        [
+            change(1, "approval:03"),
+            change(1, "ballot:00"),
+            change(1, "file:01"),
+            change(1, "file:02"),
+            change(1),
+        ],
+        [*first, change(1, "file:04"), change(1)],
+        [
+            *first,
+            change(1, "ballot:00"),
+            change(1, "file:01"),
+            change(1, "file:02"),
+            change(1),
+        ],
+        [change(1, "file:01")],
+        [change(1), change(1)],
+        [(change(1)[0], b"")],
+        [change(2)],
+        [change(3)],
     )
     for policy in (
         [roster(1), floor(1)],
@@ -577,6 +716,18 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
         [_activation(), _activation(), roster(1), floor(1)],
         [(_activation()[0], b"x" * 1025), intent(1)],
         *([_activation(), roster(1), roster(2), *rows] for rows in invalid),
+        *(
+            [_activation(version=389), roster(1), floor(1), *rows]
+            for rows in transitions
+        ),
+        *(
+            [_activation(version=390), roster(1), roster(2), floor(2), *rows]
+            for rows in transitions
+        ),
+        *(
+            [_activation(version=390), roster(1), roster(2), floor(1), *rows]
+            for rows in invalid_transitions
+        ),
     ):
         data = _checkpoint([*records, *policy], flags=8)
         pin = hashlib.sha256(data).hexdigest()
@@ -610,3 +761,38 @@ def test_checkpoint_verifier_archive_validates_managed_rollouts(storage, tmp_pat
     source.write_bytes(_checkpoint(policy, flags=8))
     storage(source, recovered, pin, archive=archive)
     assert recovered.read_bytes() == data
+
+    # Cover the first publication, then a rejoin followed by a sparse
+    # pending vote. A different group can stage files in any order before
+    # collecting a ballot. Only enrollments belong in the public archive.
+    policy[0] = _activation(version=390)
+    for name, private in (
+        ("first", first),
+        (
+            "rejoin",
+            [
+                *repeated,
+                change(1, "approval:03"),
+                change(1, "ballot:00"),
+                change(1, "file:01"),
+                change(1, "file:02"),
+                change(1, "file:03"),
+                change(1),
+                change(3, "file:02"),
+                change(3),
+            ],
+        ),
+    ):
+        rows = [*policy, *private]
+        data = _checkpoint([*records, *rows], flags=8)
+        pin = hashlib.sha256(data).hexdigest()
+        source.write_bytes(data)
+        archive = tmp_path / f"{name}.afver"
+        recovered = tmp_path / f"{name}-recovered"
+        storage(source, archive, pin)
+        assert archive.read_bytes() == (
+            b"AFVER001" + bytes.fromhex(pin) + _checkpoint(records)[8:]
+        )
+        source.write_bytes(_checkpoint(rows, flags=8))
+        storage(source, recovered, pin, archive=archive)
+        assert recovered.read_bytes() == data

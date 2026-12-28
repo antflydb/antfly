@@ -20,6 +20,8 @@ const std = @import("std");
 const checkpoint = @import("../storage/hot_standby/metadata_effects.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const managed_policy = @import("managed_checkpoint_policy.zig");
+const checkpoint_change = @import("managed_checkpoint_change.zig");
+const successor_archive = @import("managed_successor_archive.zig");
 const managed_cohort = @import("managed_replica_cohort.zig");
 const rollout = @import("managed_checkpoint_rollout.zig");
 const topology = @import("topology_protocol.zig");
@@ -75,7 +77,16 @@ const Row = struct {
 };
 
 const PublicRows = struct {
-    const Commitment = struct { group: u64, digest: [32]u8 };
+    const Commitment = struct {
+        group: u64,
+        digest: [32]u8,
+        archive: successor_archive.AddressSequence = .{},
+        has_change: bool = false,
+
+        fn requiresFloor(self: *const Commitment) bool {
+            return self.archive.present() or self.has_change;
+        }
+    };
 
     previous: [128]u8 = undefined,
     len: usize = 0,
@@ -85,9 +96,14 @@ const PublicRows = struct {
     required_version: u16,
     active_version: u16 = 0,
     cluster: ?[32]u8 = null,
-    // Private cohorts sort before floors, and floors before rollouts.
-    // Merge the three ordered streams without retaining the signed rosters.
+    // Cohorts, successor archives, pending changes, floors and rollouts
+    // sort in that order. Keep only one commitment per private cohort.
     cohorts: std.ArrayList(Commitment) = .empty,
+    archive_index: usize = 0,
+    change_index: usize = 0,
+    waiting_for_start: ?u64 = null,
+    last_approval: u64 = 0,
+    ballot_files: ?u64 = null,
     cohort_index: usize = 0,
     floor_count: usize = 0,
     floor_index: usize = 0,
@@ -131,20 +147,78 @@ const PublicRows = struct {
         return managed_cohort.durableHasher();
     }
 
+    fn managedKey(self: *PublicRows, row: *const Row, group: u64, version: u16, limit: usize) !void {
+        const key = row.key();
+        if (!self.policies.managed_checkpoint or self.active_version < version or row.key_len != key.len or
+            row.value_len == 0 or row.value_len > limit or
+            !std.mem.lessThan(u8, self.managed_key[0..self.managed_len], key)) return invalid;
+        try self.bindGroup(group);
+        self.managed_len = key.len;
+        @memcpy(self.managed_key[0..key.len], key);
+    }
+
+    fn transitionCohort(self: *PublicRows, index: *usize, data: u64) !*Commitment {
+        const rows = self.cohorts.items;
+        while (index.* < rows.len and rows[index.*].group < data) index.* += 1;
+        if (index.* == rows.len or rows[index.*].group != data) return invalid;
+        return &rows[index.*];
+    }
+
     fn managedValue(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, buffer: []u8) !?[]const u8 {
         const key = row.key();
         const head = "metadata:";
         const start = head.len + 16;
         if (key.len <= start or !std.mem.startsWith(u8, key, head) or
-            !std.mem.startsWith(u8, key[start..], ":managed-checkpoint-proof-")) return null;
+            !std.mem.startsWith(u8, key[start..], ":managed-checkpoint-")) return null;
+
+        // Only check the ordered addresses and their policy dependencies
+        // here. The metadata owner authenticates the private chain and votes
+        // at installation. Stream their values through the bounded copy loop.
+        if (successor_archive.recordGroup(key) catch return invalid) |owner| {
+            try self.managedKey(row, owner, topology.managed_checkpoint_successor_version, successor_archive.max_value_bytes);
+            const address = (try successor_archive.decodeKey(owner, key)).?;
+            const roster = try self.transitionCohort(&self.archive_index, address.data);
+            roster.archive.observe(address) catch return invalid;
+            return null;
+        }
+        if (checkpoint_change.recordGroup(key) catch return invalid) |owner| {
+            try self.managedKey(row, owner, topology.managed_checkpoint_successor_version, checkpoint_change.max_command_bytes);
+            const address = (try checkpoint_change.decodeKey(owner, key)).?;
+            const roster = try self.transitionCohort(&self.change_index, address.data);
+            roster.has_change = true;
+            // Both files and approvals use the successor's one-based
+            // replica slots. Before collection, files may arrive in any
+            // subset. A ballot requires the complete contiguous roster.
+            if (self.waiting_for_start) |prior| if (prior != address.data) return invalid;
+            self.waiting_for_start = address.data;
+            const tip = roster.archive.terminal() catch return invalid;
+            if (tip) |published| if (address.slot > published.slots) return invalid;
+            switch (address.part) {
+                .approval => self.last_approval = address.slot,
+                .ballot => self.ballot_files = 0,
+                .file => if (self.ballot_files) |*count| {
+                    if (address.slot != count.* + 1) return invalid;
+                    count.* = address.slot;
+                },
+                .start => {
+                    if (self.ballot_files) |count| {
+                        if (count < 2 or self.last_approval > count) return invalid;
+                        if (tip) |published| if (published.slots != count) return invalid;
+                    } else if (self.last_approval != 0) return invalid;
+                    self.waiting_for_start = null;
+                    self.last_approval = 0;
+                    self.ballot_files = null;
+                },
+            }
+            return null;
+        }
+        if (!std.mem.startsWith(u8, key[start..], ":managed-checkpoint-proof-")) return null;
         const group = std.fmt.parseInt(u64, key[head.len..start], 16) catch return invalid;
         var buf: [144]u8 = undefined;
         const floor_prefix = try managed_policy.keyPrefix(&buf, group);
         const floor = std.mem.startsWith(u8, key, floor_prefix);
         if (!floor and !std.mem.startsWith(u8, key, try rollout.prefix(&buf, group))) return null;
-        if (!self.policies.managed_checkpoint or self.active_version == 0 or row.key_len != key.len or row.value_len > buffer.len or
-            !std.mem.lessThan(u8, self.managed_key[0..self.managed_len], key)) return invalid;
-        try self.bindGroup(group);
+        try self.managedKey(row, group, topology.managed_checkpoint_pq_version, buffer.len);
         const value = buffer[0..@intCast(row.value_len)];
         try input.readSliceAll(value);
         if (floor) {
@@ -152,10 +226,13 @@ const PublicRows = struct {
             try self.bindCluster(current.scope.metadata_incarnation);
             const rows = self.cohorts.items;
             const data_group = current.scope.data_group;
-            while (self.cohort_index < rows.len and rows[self.cohort_index].group < data_group)
-                self.cohort_index += 1;
+            while (self.cohort_index < rows.len and rows[self.cohort_index].group < data_group) : (self.cohort_index += 1) {
+                if (rows[self.cohort_index].requiresFloor()) return invalid;
+            }
             if (self.cohort_index == rows.len or rows[self.cohort_index].group != data_group or
                 !std.mem.eql(u8, &rows[self.cohort_index].digest, &current.cohort)) return invalid;
+            const tip = rows[self.cohort_index].archive.terminal() catch return invalid;
+            if (tip) |published| if (published.revision != current.revision) return invalid;
             // Reuse the consumed prefix to index just the activated groups.
             rows[self.floor_count] = rows[self.cohort_index];
             self.floor_count += 1;
@@ -174,8 +251,6 @@ const PublicRows = struct {
                 self.waiting_for_intent = null;
             } else self.waiting_for_intent = decoded.group;
         }
-        self.managed_len = key.len;
-        @memcpy(self.managed_key[0..key.len], key);
         self.seen.managed_checkpoint = true;
         return value;
     }
@@ -200,6 +275,14 @@ const PublicRows = struct {
             try self.bindCluster(active.incarnation);
             self.active_version = active.version;
             return value;
+        }
+        // The metadata owner validates the private chain. Repair must still
+        // require the activated replacement decoder before copying an edge.
+        if (enrollment.authorityAddress(key) catch return invalid) |address| {
+            if (self.active_version < topology.store_root_replacement_version or row.key_len != key.len or row.value_len == 0)
+                return invalid;
+            try self.bindGroup(address.group);
+            return null;
         }
         if (try self.managedValue(a, input, row, buffer)) |value| return value;
         if (key.len != row.key_len) return null;
@@ -338,7 +421,9 @@ fn transform(a: std.mem.Allocator, input: *std.Io.Reader, archive: ?*std.Io.Read
         }
         current = try Row.read(input);
     }
-    if (public.pending != null or public.waiting_for_intent != null or report.enrollments == 0 or !std.meta.eql(policies, public.seen)) return invalid;
+    if (public.pending != null or public.waiting_for_intent != null or public.waiting_for_start != null or
+        report.enrollments == 0 or !std.meta.eql(policies, public.seen)) return invalid;
+    for (public.cohorts.items[public.cohort_index..]) |*roster| if (roster.requiresFloor()) return invalid;
     const output = try writer.finish();
     const actual = if (archive == null) hash.finalResult() else output.sha256;
     if (!std.mem.eql(u8, &actual, &expected)) return error.CheckpointDigestMismatch;
