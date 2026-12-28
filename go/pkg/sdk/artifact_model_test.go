@@ -100,6 +100,31 @@ func (d *artifactModelTransport) DoArtifactModelNoReplay(r *http.Request) (*http
 	return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader("{\"job_id\":42}"))}, nil
 }
 
+func TestReplaceArtifactModelEditorFailureClosesBody(t *testing.T) {
+	transport := new(artifactModelTransport)
+	client, err := oapi.NewClient("http://localhost", oapi.WithHTTPClient(transport))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(context.Context, *http.Request) error { return io.ErrUnexpectedEOF }
+	body := &artifactModelBody{Reader: strings.NewReader("{}")}
+	_, err = client.ReplaceArtifactModelWithBody(t.Context(), "docs", "pages", "application/json", body, reject)
+	if err != io.ErrUnexpectedEOF || !body.closed {
+		t.Errorf("raw body: %v, closed %t", err, body.closed)
+	}
+	// The caller never receives a stream installed by a successful editor.
+	stream := &artifactModelBody{Reader: strings.NewReader("{}")}
+	install := func(_ context.Context, r *http.Request) error {
+		_ = r.Body.Close()
+		r.Body = stream
+		return nil
+	}
+	_, err = client.ReplaceArtifactModel(t.Context(), "docs", "pages", oapi.ArtifactModelReplacement{}, install, reject)
+	if err != io.ErrUnexpectedEOF || !stream.closed || transport.ordinary+transport.guarded != 0 {
+		t.Errorf("edited body: %v, closed %t, transport %#v", err, stream.closed, transport)
+	}
+}
+
 func TestReplaceArtifactModelCustomTransport(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
