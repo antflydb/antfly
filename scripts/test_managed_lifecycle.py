@@ -2134,6 +2134,9 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         {"file_sha256": None},
         {"file_sha256": "ab"},
         {"file_sha256": "aa" * 32},
+        "table_id",
+        "file_id",
+        "stage_id",
     ],
 )
 def test_migration_resume_requires_verified_native_stage(tmp_path, change):
@@ -2183,13 +2186,22 @@ def test_migration_resume_requires_verified_native_stage(tmp_path, change):
     assert staged["table_id"] == verified["table_id"]
     original = cursor.read_bytes()
     db.migrate_plaintext_table.reset_mock()
-    db.pending_plaintext_migrations.return_value = [dict(verified, **change)]
+    sibling = dict(
+        verified, table="other", table_id=5, file_id="21" * 16, stage_id="31" * 16
+    )
+    if isinstance(change, str):
+        # A different import can read the same export, but cannot own the
+        # approved file, private stage or destination table of this one.
+        jobs = [verified, dict(sibling, **{change: verified[change]})]
+    else:
+        jobs = [dict(verified, **change)]
+    db.pending_plaintext_migrations.return_value = jobs
     with pytest.raises(ValueError):
         advance(db, plan, cursor, operator_secret=secret)
     db.migrate_plaintext_table.assert_not_called()
     assert cursor.read_bytes() == original
 
-    db.pending_plaintext_migrations.return_value = [verified]
+    db.pending_plaintext_migrations.return_value = [verified, sibling]
     db.list_tables.side_effect = [[], ["docs"]]
     assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "complete"
     db.migrate_plaintext_table.assert_called_once()
@@ -3889,13 +3901,32 @@ def test_pending_migrations_cli_requires_the_native_stage_id(tmp_path, monkeypat
     )
     db.pending_plaintext_migrations.return_value = [job]
     assert managed_lifecycle.run(command) == {"pending_migrations": [job]}
+    for invalid in (
+        dict(table_id=1),
+        dict(table_id=2**64 - 1),
+        dict(file_id="00" * 16),
+    ):
+        db.pending_plaintext_migrations.return_value = [dict(job, **invalid)]
+        with pytest.raises(ValueError):
+            managed_lifecycle.run(command)
+    db.pending_plaintext_migrations.return_value = [job]
     del job["stage_id"]
     with pytest.raises(ValueError, match="migration stage ID"):
         managed_lifecycle.run(command)
 
 
 @pytest.mark.parametrize("phase", ["cancelling", "cancelled"])
-def test_fleet_rejects_cancel_checkpoint_missing_stage_id(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize(
+    "identity,reason",
+    [
+        (dict(table_id=4), "invalid lifecycle checkpoint phase"),
+        (dict(table_id=1, stage_id="ab" * 16), "invalid migration table ID"),
+        (dict(table_id=2**64 - 1, stage_id="ab" * 16), "invalid migration table ID"),
+    ],
+)
+def test_fleet_rejects_cancel_checkpoint_invalid_identity(
+    tmp_path, monkeypatch, phase, identity, reason
+):
     import managed_fleet
 
     call, state, _ = mock_migration_fleet(tmp_path)
@@ -3905,7 +3936,7 @@ def test_fleet_rejects_cancel_checkpoint_missing_stage_id(tmp_path, monkeypatch,
         # The member signature alone cannot establish which private stage
         # must be absent before the coordinator acknowledges cleanup.
         publish_member_receipt(
-            member, checkpoint_pin, phase=phase, table_id=4, file_id=file_id
+            member, checkpoint_pin, phase=phase, file_id=file_id, **identity
         )
         raise OSError("lost reply")
 
@@ -3915,7 +3946,7 @@ def test_fleet_rejects_cancel_checkpoint_missing_stage_id(tmp_path, monkeypatch,
     previous = (state / "fleet.json").read_bytes()
     opened = Mock(side_effect=AssertionError("unexpected SDK call"))
     monkeypatch.setattr(managed_fleet.Member, "step", opened)
-    with pytest.raises(ValueError, match="invalid lifecycle checkpoint phase"):
+    with pytest.raises(ValueError, match=reason):
         call("--cancel", "--copy-file-id", file_id)
     assert (state / "fleet.json").read_bytes() == previous
     opened.assert_not_called()
@@ -4143,7 +4174,9 @@ def test_migration_retry_requires_identity_on_both_checkpoints(
     opened = Mock(side_effect=AssertionError("unexpected SDK call"))
     monkeypatch.setattr(managed_fleet.Member, "step", opened)
     for args in [("--dry-run",), ()]:
-        with pytest.raises(ValueError, match="migration table ID|identifier or digest"):
+        with pytest.raises(
+            ValueError, match=f"migration {field.removesuffix('_id')} ID"
+        ):
             call(*args)
         assert path.read_bytes() == incomplete
     opened.assert_not_called()
@@ -6074,6 +6107,8 @@ def interrupted_migration(tmp_path):
         "file_id",
         "table",
         "table_id",
+        "default_id",
+        "exhausted_id",
         "duplicate",
         "changed_before_cleanup",
         "stage_changed_before_cleanup",
@@ -6111,6 +6146,8 @@ def test_cancel_copy_requires_exact_unverified_reservation(
                 "file_id": {"file_id": "cd" * 16},
                 "table": {"table": "other"},
                 "table_id": {"table_id": True},
+                "default_id": {"table_id": 1},
+                "exhausted_id": {"table_id": 2**64 - 1},
             }[fault]
         )
     with pytest.raises(ValueError):

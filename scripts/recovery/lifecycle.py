@@ -192,7 +192,10 @@ def _require_stage_identity(table_id, stage_id):
         type(table_id) is int and 2 <= table_id < 2**64 - 1,
         "invalid migration table ID",
     )
-    _hex(stage_id, 32)
+    _require(
+        isinstance(stage_id, str) and re.fullmatch("[0-9a-f]{32}", stage_id),
+        "missing or invalid migration stage ID",
+    )
 
 
 def _validate_member(state, initial):
@@ -228,13 +231,9 @@ def _validate_member(state, initial):
         )
     elif kind == "migrate" and phase in ("cancelling", "cancelled"):
         # There is no active table or dependency receipt on cancellation.
-        valid = (
-            extras == {"file_id", "table_id", "stage_id"}
-            and _hex(state["stage_id"], 32)
-            and state["file_id"] != "00" * 16
-            and type(state["table_id"]) is int
-            and 0 < state["table_id"] < 2**64
-        )
+        if extras == {"file_id", "table_id", "stage_id"}:
+            _require_stage_identity(state["table_id"], state["stage_id"])
+            valid = state["file_id"] != "00" * 16
     elif kind == "rotate":
         if phase in ("copying", "complete"):
             valid = extras == {"file_id", "rows"}
@@ -899,16 +898,25 @@ def _active_inventory(
 
 
 def migration_reservations(db, secret):
-    """Require the native stage identity even on discovery and publication retries."""
+    """Use the same reservation identities for discovery, publication and cleanup."""
     jobs = db.pending_plaintext_migrations(operator_secret=secret)
     _require(isinstance(jobs, list), "missing native migration inventory")
+    seen = set()
     for job in jobs:
+        _require(isinstance(job, dict), "invalid migration reservation")
+        _require_stage_identity(job.get("table_id"), job.get("stage_id"))
         _require(
-            isinstance(job, dict)
-            and isinstance(job.get("stage_id"), str)
-            and re.fullmatch("[0-9a-f]{32}", job["stage_id"]),
-            "missing or invalid migration stage ID",
+            valid_name(job.get("table"))
+            and job["table"] != "default"
+            and _hex(job.get("file_id"), 32) != "00" * 16,
+            "invalid migration target or file ID",
         )
+        # The stage directory is shared by the catalog and named by stage_id
+        # alone. Check every claim before selecting one import by table name.
+        for field in ("table", "table_id", "stage_id", "file_id"):
+            identity = (field, job[field])
+            _require(identity not in seen, "ambiguous migration reservation")
+            seen.add(identity)
     return jobs
 
 
@@ -930,7 +938,6 @@ def _verified_stage(db, plan, receipt, secret, pin_stage=None):
         and job["rows"] == receipt["rows"],
         "migration reservation changed",
     )
-    _require_stage_identity(job.get("table_id"), job["stage_id"])
     _require(valid_nonempty_pin(job.get("file_sha256")), "invalid staged file digest")
     if pin_stage is not None:
         # Discovery authenticates the reservation without opening its file.
@@ -1033,8 +1040,6 @@ def _copy_reservation(db, plan, secret, file_id, check, table_id=None, stage_id=
         job["table"] == plan["table"]
         and job["file_id"] == file_id
         and job["source_sha256"] == plan["source_sha256"]
-        and type(job["table_id"]) is int
-        and 0 < job["table_id"] < 2**64
         and (table_id is None or job["table_id"] == table_id)
         and (stage_id is None or job["stage_id"] == stage_id)
         and job["state"] in ("copying", "cancelling")
