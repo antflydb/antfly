@@ -991,33 +991,29 @@ pub const Port = struct {
         }
         return parsed;
     }
-    pub fn submit(self: Port, a: A, request: authority.Request) !authority.outcomes.Result {
-        const bytes = try self.call(self.ptr, a, .{ .sql_lock_mutate = request });
+    fn readOutcome(self: Port, a: A, input: Call) !?authority.outcomes.Outcome {
+        const bytes = try self.call(self.ptr, a, input);
         defer a.free(bytes);
         if (bytes.len > authority.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
         var parsed = try std.json.parseFromSlice(?authority.outcomes.Outcome, a, bytes, .{});
         defer parsed.deinit();
-        const result = try (parsed.value orelse return error.MetadataMutationOutcomeUnknown).result();
-        try result.validate();
-        return result;
+        if (parsed.value) |outcome| switch (outcome) {
+            .success => |result| try result.validate(),
+            .pending => return error.CatalogPublicationProofPending,
+            .rejected => {},
+        };
+        return parsed.value;
+    }
+    pub fn submit(self: Port, a: A, request: authority.Request) !authority.outcomes.Result {
+        const outcome = try self.readOutcome(a, .{ .sql_lock_mutate = request }) orelse return error.MetadataMutationOutcomeUnknown;
+        return outcome.result();
+    }
+    fn deliverOutcome(self: Port, a: A, request: authority.Request) !authority.outcomes.Outcome {
+        if (try self.readOutcome(a, .{ .sql_lock_outcome = request })) |outcome| return outcome;
+        return try self.readOutcome(a, .{ .sql_lock_mutate = request }) orelse error.MetadataMutationOutcomeUnknown;
     }
     pub fn deliver(self: Port, a: A, request: authority.Request) !?authority.outcomes.Rejection {
-        const observed = try self.call(self.ptr, a, .{ .sql_lock_outcome = request });
-        defer a.free(observed);
-        if (observed.len > authority.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        var receipt = try std.json.parseFromSlice(?authority.outcomes.Outcome, a, observed, .{});
-        defer receipt.deinit();
-        if (receipt.value) |outcome| {
-            if (outcome == .rejected) return outcome.rejected;
-            _ = try outcome.result();
-            return null;
-        }
-        const submitted = try self.call(self.ptr, a, .{ .sql_lock_mutate = request });
-        defer a.free(submitted);
-        if (submitted.len > authority.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        var outcome = try std.json.parseFromSlice(?authority.outcomes.Outcome, a, submitted, .{});
-        defer outcome.deinit();
-        const found = outcome.value orelse return error.MetadataMutationOutcomeUnknown;
+        const found = try self.deliverOutcome(a, request);
         if (found == .rejected) return found.rejected;
         _ = try found.result();
         return null;
@@ -1043,6 +1039,24 @@ fn advanceTemporary(store: *transactions.DurableSessionStore, a: A, principal: [
         .complete => next.temporary_retirement = null,
     }
     try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .temporary_progress = .{ .revision = prior.revision, .prior_digest = try digest(a, prior), .retirement = next.temporary_retirement } });
+}
+
+/// Both a retained outcome and the immediate mutation result carry the
+/// ledger's receipt. Bind it to this exact effect before advancing the
+/// outbox. A pending control has already installed a ledger job.
+fn acceptControlReceipt(next: *Record, receipt: authority.scopes.ledger.Receipt, head: u64, nonce: Id) !void {
+    const effect = next.control_effect orelse return error.InvalidSqlConnection;
+    const command = next.ticket.?.command;
+    try receipt.requireFor(.{ .home = .metadata, .group = next.registration.group, .incarnation = next.registration.lease.backend.incarnation }, effect);
+    switch (receipt.outcome) {
+        .pending => next.pending = next.controlRequest(head, nonce, .{ .step = .{ .command = command, .effect = effect } }),
+        .completed => {
+            next.control_effect = null;
+            next.failure_control = null;
+            next.pending = if (next.phase == .finishing) next.controlRequest(head, nonce, .{ .finish = command }) else null;
+        },
+        else => return error.InvalidSqlBackendResponse,
+    }
 }
 
 pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []const u8, prior: Record, instance: Id, now_ms: u64, nonce: Id, port: Port) !void {
@@ -1114,14 +1128,12 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
             if (!std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command))) return error.InvalidSqlBackendResponse;
             const owner = cut.owner orelse return error.InvalidSqlBackendResponse;
             if (cut.receipt) |receipt| {
-                try receipt.requireFor(.{ .home = .metadata, .group = prior.registration.group, .incarnation = cut.incarnation }, effect);
                 if (receipt.outcome == .completed) {
-                    next.control_effect = null;
-                    next.failure_control = null;
-                    next.pending = if (prior.phase == .finishing) next.controlRequest(cut.head, nonce, .{ .finish = prior.ticket.?.command }) else null;
+                    try acceptControlReceipt(&next, receipt, cut.head, nonce);
                     try replace(store, principal, prior, next);
                     return;
                 }
+                try receipt.requireFor(.{ .home = .metadata, .group = prior.registration.group, .incarnation = cut.incarnation }, effect);
                 if (receipt.outcome != .pending) return error.InvalidSqlBackendResponse;
             }
             if (owner.next_effect != effect.sequence or owner.waiting != null) return error.InvalidSqlBackendResponse;
@@ -1131,11 +1143,19 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
             else
                 .{ .effect = .{ .command = prior.ticket.?.command, .effect = effect } };
             if (std.meta.eql(prior.pending.?.operation, operation) and !expired(prior.pending.?, cut.head)) {
-                if (try port.deliver(a, prior.pending.?)) |failure| {
-                    if (failure != .CatalogPublicationProofPending) {
-                        next.failure = failure;
+                const delivered = try port.deliverOutcome(a, prior.pending.?);
+                if (delivered == .rejected) {
+                    if (delivered.rejected != .CatalogPublicationProofPending) {
+                        next.failure = delivered.rejected;
                         next.recovery = true;
                     }
+                } else {
+                    const proof = (try delivered.result()).lock_effect orelse return error.InvalidSqlBackendResponse;
+                    if (proof.wait_resource != null) return error.InvalidSqlBackendResponse;
+                    try acceptControlReceipt(&next, proof.receipt, cut.head, nonce);
+                    // Commit the next step or the acknowledgement in this CAS.
+                    // On a lost reply the old outbox still names the same effect.
+                    return replace(store, principal, prior, next);
                 }
             }
             next.pending = next.controlRequest(cut.head, nonce, operation);
@@ -1316,6 +1336,97 @@ fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_p
     };
     const next_after = if (interrupted or ids.items.len == limit) ids.items[ids.items.len - 1] else null;
     return .{ .ids = try ids.toOwnedSlice(a), .next_after = next_after };
+}
+
+test "SQL command producer native failure control advances only from the exact rollback receipt" {
+    const storage = @import("../../../metadata/storage/apply_store.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/rollback-receipt", .{tmp.sub_path});
+    defer a.free(path);
+    var metadata = try storage.ApplyStore.init(a, .{ .root_dir = path });
+    defer metadata.deinit();
+    var store = transactions.DurableSessionStore.init(a, &metadata.store);
+    const connection: connections.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const transaction: Id = @splat(8);
+    var prior: Record = .{
+        .principal = connection.principal,
+        .instance = @splat(1),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .registration = .{ .connection = connection.id, .nonce = @splat(2), .standalone = true, .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 0, .database = 1, .principal = try authority.principalDigest(a, .bootstrap), .expires_at_ms = 1000 } },
+        .phase = .executing,
+        .ticket = .{ .instance = @splat(1), .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(1) }, .body = @splat(6) },
+        .failure_control = transaction,
+    };
+    const effect: authority.scopes.ledger.Effect = .{ .backend = prior.registration.lease.backend, .sequence = 1, .nonce = @splat(7), .action = .{ .control = .{ .rollback = .{ .transaction = transaction, .first_aborted = 0 } } } };
+    prior.control_effect = effect;
+    prior.pending = prior.controlRequest(0, @splat(9), .{ .effect = .{ .command = prior.ticket.?.command, .effect = effect } });
+    {
+        var writer = try metadata.store.beginWriteTxn();
+        errdefer writer.abort();
+        try connections.putTxn(&writer, a, connection);
+        try putTxn(a, &writer, prior);
+        try writer.commit();
+    }
+    const Ledger = struct {
+        snapshot: authority.Snapshot,
+        proof: authority.scopes.ledger.Receipt,
+        submitted: ?authority.Request = null,
+        submissions: usize = 0,
+        fn call(ptr: *anyopaque, alloc: A, input: Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (input) {
+                .sql_lock_read => return std.json.Stringify.valueAlloc(alloc, self.snapshot, .{}),
+                .sql_lock_outcome => |request| if (!std.meta.eql(self.submitted, @as(?authority.Request, request))) return alloc.dupe(u8, "null"),
+                .sql_lock_mutate => |request| {
+                    self.submissions += 1;
+                    self.submitted = request;
+                    if (self.submissions == 1) return error.MetadataMutationOutcomeUnknown;
+                    try std.testing.expect(request.operation == .step);
+                },
+                else => return error.UnexpectedCall,
+            }
+            const outcome: authority.outcomes.Outcome = .{ .success = .{ .revision = 1, .identity = null, .removed = 0, .lock_effect = .{ .receipt = self.proof } } };
+            return std.json.Stringify.valueAlloc(alloc, outcome, .{});
+        }
+    };
+    var ledger: Ledger = .{
+        .snapshot = .{
+            .incarnation = effect.backend.incarnation,
+            .standalone = true,
+            .head = 0,
+            .scope = .{ .registration = prior.registration, .command = prior.ticket.?.command, .transaction = .{ .id = transaction } },
+            .owner = .{ .lease = prior.registration.lease },
+            .next_work = null,
+        },
+        .proof = .{
+            .sequence = effect.sequence,
+            .nonce = effect.nonce,
+            .digest = try effect.digest(.{ .home = .metadata, .group = prior.registration.group, .incarnation = effect.backend.incarnation }),
+            .outcome = .pending,
+        },
+    };
+    const port: Port = .{ .ptr = &ledger, .call = Ledger.call };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, advance(&store, a, prior.principal, prior, prior.instance, 1, @splat(10), port));
+    ledger.proof.nonce = @splat(12);
+    try std.testing.expectError(error.LockEffectChanged, advance(&store, a, prior.principal, prior, prior.instance, 2, @splat(11), port));
+    ledger.proof.nonce = effect.nonce;
+    try advance(&store, a, prior.principal, prior, prior.instance, 3, @splat(13), port);
+    try std.testing.expectEqual(@as(usize, 1), ledger.submissions);
+    var pending = (try load(&store, a, connection.id)).?;
+    defer pending.deinit();
+    try std.testing.expect(pending.value.pending.?.operation == .step);
+    try std.testing.expectEqual(transaction, pending.value.failure_control.?);
+    ledger.snapshot.owner.?.job = .{ .effect = effect, .total = 0 };
+    ledger.proof.outcome = .completed;
+    try advance(&store, a, prior.principal, pending.value, prior.instance, 4, @splat(14), port);
+    var done = (try load(&store, a, connection.id)).?;
+    defer done.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ledger.submissions);
+    try std.testing.expectEqual(prior.revision + 2, done.value.revision);
+    try std.testing.expect(done.value.pending == null and done.value.control_effect == null and done.value.failure_control == null);
+    try std.testing.expectEqualDeep(prior.ticket, done.value.ticket);
 }
 
 test "SQL command producer native upkeep resumes after a changed session cut" {

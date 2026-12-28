@@ -339,7 +339,8 @@ fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: 
     return std.json.parseFromSliceLeaky(native.Snapshot, a, response.json, .{ .allocate = .alloc_always });
 }
 
-/// One native mutation or one metadata acknowledgement per pass. This is also
+/// At most one native mutation per pass. A terminal control can be
+/// acknowledged immediately after proving the last receipt. This is also
 /// called by the existing source supervisor after a lost client; no SQL body,
 /// selected row image, or in-memory participant cache is needed for recovery.
 pub fn beforeMetadataMutation(server: *Server, backing: A, context: operation.RequestContext, request: authority.Request) !bool {
@@ -716,6 +717,61 @@ fn submitLostDirectory(server: *Server, a: A, context: operation.RequestContext,
 
 const SavepointDeliveryPhase = enum { metadata, routing, pin, enroll, observe, begin, cancel_wait, receipt, control };
 
+const ControlLedger = authority.scopes.ledger;
+
+fn controlComplete(
+    namespace: ControlLedger.Namespace,
+    participant: authority.locks.Backend,
+    requested: ControlLedger.Effect,
+    assigned: ControlLedger.Effect,
+    proof: ControlLedger.Receipt,
+) !bool {
+    // The data participant assigns its own sequence. The metadata nonce,
+    // exact rollback boundary and participant generation must all agree.
+    if (!std.meta.eql(assigned.backend, participant) or !std.mem.eql(u8, &assigned.nonce, &requested.nonce) or
+        requested.action != .control or assigned.action != .control or !std.meta.eql(assigned.action.control, requested.action.control))
+        return error.LockEffectChanged;
+    try proof.requireFor(namespace, assigned);
+    return switch (proof.outcome) {
+        .completed => true,
+        .pending => false,
+        else => error.InvalidSqlBackendResponse,
+    };
+}
+
+test "SQL command producer native failure cleanup requires the exact participant control receipt" {
+    const ns: ControlLedger.Namespace = .{ .group = 41, .incarnation = @splat(7) };
+    const command: ControlLedger.Effect = .{
+        .backend = .{ .incarnation = ns.incarnation, .id = @splat(1), .fence = 4 },
+        .nonce = @splat(5),
+        .sequence = 6,
+        .action = .{ .control = .{ .rollback = .{ .transaction = @splat(8), .first_aborted = 0 } } },
+    };
+    var assigned = command;
+    assigned.backend.id = @splat(2);
+    assigned.sequence = 3;
+    var proof: ControlLedger.Receipt = .{
+        .sequence = assigned.sequence,
+        .nonce = assigned.nonce,
+        .digest = try assigned.digest(ns),
+        .outcome = .pending,
+    };
+    try std.testing.expect(!try controlComplete(ns, assigned.backend, command, assigned, proof));
+    proof.outcome = .completed;
+    try std.testing.expect(try controlComplete(ns, assigned.backend, command, assigned, proof));
+    var replaced = assigned.backend;
+    replaced.fence += 1;
+    try std.testing.expectError(error.LockEffectChanged, controlComplete(ns, replaced, command, assigned, proof));
+    var other = command;
+    other.action.control.rollback.first_aborted = 1;
+    try std.testing.expectError(error.LockEffectChanged, controlComplete(ns, assigned.backend, other, assigned, proof));
+    other = command;
+    other.nonce[0] ^= 1;
+    try std.testing.expectError(error.LockEffectChanged, controlComplete(ns, assigned.backend, other, assigned, proof));
+    proof.digest[0] ^= 1;
+    try std.testing.expectError(error.LockEffectChanged, controlComplete(ns, assigned.backend, command, assigned, proof));
+}
+
 fn savepointQuantum(server: *Server, a: A, context: operation.RequestContext, parent: authority.Request, query: authority.Query, directory: authority.scopes.Data.Header, effect: authority.scopes.ledger.Effect) !bool {
     var phase: SavepointDeliveryPhase = .metadata;
     return savepointQuantumChecked(server, a, context, parent, query, directory, effect, &phase) catch |err| {
@@ -736,8 +792,10 @@ fn savepointQuantumChecked(server: *Server, a: A, context: operation.RequestCont
         .effect, .step => |value| value.command,
         else => return error.InvalidLockEffect,
     };
+    var remaining = directory.count();
     for (directory.slots) |generation| {
         if (generation == 0) continue;
+        remaining -= 1;
         var selection = query;
         selection.participant = .{ .generation = generation };
         phase.* = .metadata;
@@ -790,19 +848,32 @@ fn savepointQuantumChecked(server: *Server, a: A, context: operation.RequestCont
             try submit(server, a, private, part.spec.table_name, .{ .admission = part.admission, .operation = .{ .cancel_wait = waiting } });
             return false;
         };
+        const participant = (try part.admission.registration()).lease.backend;
         if (cut.bound_control) |known| {
-            if (!std.mem.eql(u8, &known.nonce, &effect.nonce) or known.action != .control or !std.meta.eql(known.action.control, effect.action.control)) return error.LockEffectChanged;
             phase.* = .receipt;
             // Older participants report only the assignment. Fall back to
             // their exact-effect lookup without issuing another mutation.
             const receipt = cut.receipt orelse (try observe(server, a, private, part.spec.table_name, .{ .admission = part.admission, .effect = known })).receipt orelse return error.InvalidSqlBackendResponse;
-            try receipt.requireFor(part.admission.binding.namespace, known);
-            if (receipt.outcome == .completed) continue;
-            if (receipt.outcome != .pending) return error.InvalidSqlBackendResponse;
+            if (try controlComplete(part.admission.binding.namespace, participant, effect, known, receipt)) continue;
         }
         phase.* = .control;
-        try submit(server, a, private, part.spec.table_name, .{ .admission = part.admission, .operation = .{ .bound_control = .{ .nonce = effect.nonce, .control = effect.action.control, .failed_root = effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0 } } });
-        return false;
+        submit(server, a, private, part.spec.table_name, .{ .admission = part.admission, .operation = .{ .bound_control = .{ .nonce = effect.nonce, .control = effect.action.control, .failed_root = effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0 } } }) catch |err| switch (err) {
+            // A lost data reply leaves the original control in the durable
+            // outbox. Only its receipt can authorize the metadata step.
+            error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown => {},
+            else => return err,
+        };
+        if (remaining != 0) return false;
+        // Avoid reloading the session, metadata scope, outcome and every
+        // participant just to confirm the last one. A missing proof returns
+        // to the normal recovery loop with the same ticket and nonce.
+        phase.* = .receipt;
+        const after = try observe(server, a, private, part.spec.table_name, .{ .admission = part.admission, .command_control = true });
+        const scope = after.scope orelse return false;
+        if (!std.meta.eql(scope.command, @as(?authority.scopes.Command, try part.admission.command()))) return false;
+        const assigned = after.bound_control orelse return false;
+        const receipt = after.receipt orelse return false;
+        return controlComplete(part.admission.binding.namespace, participant, effect, assigned, receipt);
     }
     return true;
 }

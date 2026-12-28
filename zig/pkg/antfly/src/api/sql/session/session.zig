@@ -26,15 +26,35 @@ const platform_time = @import("antfly_platform").time;
 
 // A timed-out statement may still need a quorum publication, a native
 // lock observation and release, and a durable acknowledgement. Give the
-// entire cleanup one budget, independent of the expired statement clock.
+// entire cleanup one budget, even when the statement clock has expired.
 pub const cleanup_timeout_ns = 10 * std.time.ns_per_s;
 
+fn cleanupDeadline(now: u64, live_deadline: ?u64) u64 {
+    const fallback = now +| cleanup_timeout_ns;
+    const deadline = live_deadline orelse return fallback;
+    // A NOWAIT conflict can arrive early in a statement. Don't shorten a
+    // still-live request to the emergency cleanup window mid-transaction.
+    // Cap borrowed time at one normal statement and leave room for delivery.
+    const cap = (@import("../../../pgwire/protocol.zig").Limits{}).statement_timeout_ms;
+    return @max(fallback, @min(deadline, now +| @as(u64, cap) * std.time.ns_per_ms) -| std.time.ns_per_s);
+}
+
 pub fn cleanupContext(original: operation.RequestContext) operation.RequestContext {
+    const live = original.platformDeadline() catch null;
     var result = original;
     result.cancellation = .none;
     result.deadline_io = null;
-    result.deadline_ns = platform_time.monotonicNs() +| cleanup_timeout_ns;
+    result.deadline_ns = cleanupDeadline(platform_time.monotonicNs(), if (live) |valid| valid.deadline_ns else null);
     return result;
+}
+
+test "SQL command producer native cleanup preserves one bounded live budget and an expired fallback" {
+    const now: u64 = 200 * std.time.ns_per_s;
+    for ([_]?u64{ null, now - 1, now, now + std.time.ns_per_s }) |deadline| {
+        try std.testing.expectEqual(now + cleanup_timeout_ns, cleanupDeadline(now, deadline));
+    }
+    try std.testing.expectEqual(now + 18 * std.time.ns_per_s, cleanupDeadline(now, now + 19 * std.time.ns_per_s));
+    try std.testing.expectEqual(now + 29 * std.time.ns_per_s, cleanupDeadline(now, std.math.maxInt(u64)));
 }
 
 pub const Coordinator = struct {
@@ -174,16 +194,12 @@ pub const Coordinator = struct {
             stage = .command;
             try self.context.ensureActive();
             const now = platform_time.realtimeNs() / std.time.ns_per_ms;
-            try frame.requireExecuting(self.server.alloc, now);
-            var owned = (try producer.loadControlled(store, self.server.alloc, connection, self.context)) orelse return error.SqlConnectionNotFound;
+            // Authorize the exact command revision that we will compare in
+            // failSqlWithControl. A second load can cross a ticket change.
+            var owned = try frame.loadExecuting(self.server.alloc, now, self.context);
             defer owned.deinit();
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
-            if (owned.value.control_effect != null) {
-                stage = .drain;
-                try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
-                continue;
-            }
             if (owned.value.pending != null and owned.value.pending.?.operation == .renew) {
                 producer.advance(store, self.server.alloc, scope.principal, owned.value, instance, now, nonce, native.port()) catch |err| switch (err) {
                     error.MetadataMutationOutcomeUnknown, error.SqlConnectionChanged => {},
@@ -214,6 +230,9 @@ pub const Coordinator = struct {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };
+            // stageSavepointTxn atomically marks the transaction failed and
+            // stages rollback only for a bound native lock transaction.
+            if (plan.transaction == null) return;
             stage = .drain;
             try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
             return;
