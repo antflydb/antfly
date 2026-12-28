@@ -21,6 +21,7 @@ const std = @import("std");
 const authority = @import("../../../system_catalog/lock_authority.zig");
 const connections = @import("connection_record.zig");
 const transactions = @import("../../transactions.zig");
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const Call = @import("../../../system_catalog/server_call.zig").Call;
 const A = std.mem.Allocator;
 pub const execution_lease_ms: u64 = 60000;
@@ -346,7 +347,7 @@ pub const FailedRootProof = struct {
             .runtime => |backend| blk: {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    var txn = try backend.beginRead();
+                    var txn = try store.beginRoutingRead(backend, .{});
                     defer txn.abort();
                     break :blk self.verifyTxn(a, &txn) catch |err| {
                         if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -509,7 +510,7 @@ fn uncertainConnectionTxn(store: *transactions.DurableSessionStore, a: A, txn: a
     // admission. The compact fact and connection share this native read cut.
     return store.connectionExecutionPendingTxn(txn, transaction, id, found.value.principal, found.value.owner_node_id);
 }
-fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u8) !bool {
+fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: RequestContext) !bool {
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -519,7 +520,9 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
         .runtime => |backend| blk: {
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginRead();
+                // The issuing connection can survive a catalog handoff.
+                // Keep its state and execution fact on one journal cut.
+                var txn = try store.beginRoutingRead(backend, context);
                 defer txn.abort();
                 break :blk uncertainConnectionTxn(store, a, &txn, id) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -529,6 +532,59 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
         },
     };
 }
+test "SQL command producer native scoped rollback checks the routed connection before releasing the command" {
+    const local = @import("antfly_local_sources");
+    const Erased = local.storage_backend_erased;
+    const Route = struct {
+        current: *Erased.Store,
+        reads: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, ctx: RequestContext) !Erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
+            self.reads += 1;
+            return self.current.beginRead();
+        }
+
+        fn write(_: *anyopaque, _: A, _: RequestContext) !Erased.WriteTxn {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var previous = try backend.runtimeStore(a, .{ .name = "former" });
+    defer previous.deinit();
+    var current = try backend.runtimeStore(a, .{ .name = "successor" });
+    defer current.deinit();
+    var routed: Route = .{ .current = &current };
+    var store = transactions.DurableSessionStore.initRuntime(a, &previous);
+    defer store.deinitVolatilePayloads();
+    store.routing_access = .{ .ptr = &routed, .vtable = &.{ .read = Route.read, .write = Route.write } };
+    const id: [32]u8 = @splat('a');
+    const ctx: RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    // The former journal has no connection. A pending successor must
+    // prevent FINISH even when no command can be found on this replica.
+    {
+        var txn = try current.beginWrite();
+        errdefer txn.abort();
+        try connections.putTxn(&txn, a, .{
+            .id = id,
+            .owner_node_id = 1,
+            .principal = "alice",
+            .database = "default",
+            .namespace = "public",
+            .expires_at_ms = 1000,
+            .state = .uncertain,
+            .active_txn = @splat(7),
+        });
+        try txn.commit();
+    }
+    try std.testing.expect(try uncertainConnection(&store, a, id, ctx));
+    try std.testing.expectError(error.DeadlineExceeded, uncertainConnection(&store, a, id, .{ .deadline_ns = 1 }));
+    try std.testing.expectEqual(1, routed.reads);
+}
+
 fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool) !?std.json.Parsed(Record) {
     return loadModeControlled(store, a, id, indexed, .{});
 }
@@ -555,7 +611,7 @@ fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8
                     defer a.free(raw);
                     return try parseRecord(a, raw, id);
                 };
-                var txn = try backend.beginRead();
+                var txn = try store.beginRoutingRead(backend, context);
                 defer txn.abort();
                 const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
                 break :blk loaded catch |err| {
@@ -594,7 +650,7 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
             // ticket and predecessor without executing the SQL command.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginWrite();
+                var txn = try store.beginRoutingWrite(backend, .{});
                 errdefer txn.abort();
                 changeTxn(store, &txn, id, principal, node, action) catch |err| {
                     if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, action != .create, attempt, err)) continue;
@@ -955,6 +1011,7 @@ pub fn requestRecovery(store: *transactions.DurableSessionStore, principal: []co
 pub const Port = struct {
     ptr: *anyopaque,
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
+    journal_context: ?*const RequestContext = null,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
         return self.snapshotMode(a, value, .strict);
@@ -1184,7 +1241,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 // A returned SQL body may still await an independent durable
                 // decision. Do not complete its command and admit a new body
                 // merely because no native decision has been installed yet.
-                if (try uncertainConnection(store, a, prior.registration.connection)) return;
+                if (try uncertainConnection(store, a, prior.registration.connection, if (port.journal_context) |ctx| ctx.* else .{})) return;
                 if (!std.meta.eql(scope.completed, @as(?authority.scopes.Command, prior.ticket.?.command))) {
                     // A terminal SQL receipt can precede native lock cleanup.
                     // Deliver one decision-gated release quantum through this
@@ -1474,7 +1531,7 @@ pub fn settleCompletion(server: *@import("../../http_server.zig").ApiHttpServer,
     const instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io);
     for (0..16) |_| {
         try context.ensureActive();
-        var source = (try load(store, a, connection)) orelse return null;
+        var source = (try loadControlled(store, a, connection, context)) orelse return null;
         if (!std.mem.eql(u8, source.value.principal, principal)) {
             source.deinit();
             return error.Forbidden;
@@ -1496,7 +1553,7 @@ pub const NativePort = struct {
     server: *@import("../../http_server.zig").ApiHttpServer,
     context: @import("antfly_local_sources").api_operation.RequestContext,
     pub fn port(self: *NativePort) Port {
-        return .{ .ptr = self, .call = call, .retire_temporary = retireTemporary };
+        return .{ .ptr = self, .call = call, .journal_context = &self.context, .retire_temporary = retireTemporary };
     }
     fn retireTemporary(raw: *anyopaque, a: A, prior: Record) anyerror!TemporaryProgress {
         const self: *NativePort = @ptrCast(@alignCast(raw));
@@ -1713,7 +1770,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
     const store = server.txn_sessions.durable orelse return;
     // The index scan and record read can straddle legitimate retirement. Read
     // the record and its index membership together before calling it corrupt.
-    var owned = (try loadMode(store, a, connection_id, true)) orelse return;
+    var owned = (try loadModeControlled(store, a, connection_id, true, context)) orelse return;
     defer owned.deinit();
     const prior = owned.value;
     const io_for_signal = server.embedding_provider_runtime.io;
@@ -1747,7 +1804,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
         }
     }
     const time = @import("antfly_platform").time;
-    if (prior.phase == .finishing and try uncertainConnection(store, a, prior.registration.connection)) {
+    if (prior.phase == .finishing and try uncertainConnection(store, a, prior.registration.connection, context)) {
         var reconciled = try @import("connections.zig").loadReconciled(store, &server.txn_sessions, a, prior.registration.connection, prior.principal, prior.registration.lease.node, time.realtimeNs() / std.time.ns_per_ms);
         reconciled.deinit();
     }

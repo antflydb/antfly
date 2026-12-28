@@ -122,12 +122,19 @@ pub const Store = struct {
 
     pub fn writeControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.WriteTxn {
         const self = cast(ptr);
+        return self.writeThrough(self, a, context);
+    }
+
+    /// A hosted issuer and its maintenance tasks share one namespace.
+    /// Routing a fresh compare to a different journal must not change the
+    /// serialization gate advertised by the issuer's erased Store.
+    pub fn writeThrough(self: *Store, journal: *Store, a: A, context: RoutingContext) !erased.WriteTxn {
         while (!self.gate.tryLock()) {
             try context.ensureActive();
             @import("antfly_platform").time.yieldBriefly();
         }
         errdefer self.gate.unlock();
-        var txn = try beginWriteControlled(a, self, context);
+        var txn = try beginWriteControlled(a, journal, context);
         txn.write_gate = &self.gate;
         return txn;
     }
@@ -135,6 +142,11 @@ pub const Store = struct {
     fn beginWriteControlled(a: A, self: *Store, context: RoutingContext) !erased.WriteTxn {
         try context.ensureActive();
         const term: ?u64 = if (self.host.term) |get| (try get(self.host.ptr, context)) orelse return error.NotLeader else null;
+        // Ownership may have moved after the caller validated the full
+        // assignment. Never attach its edit to a later local generation.
+        if (context.metadata_work) |owner| {
+            if (owner.group != self.group or owner.generation != term) return error.NotLeader;
+        }
         const write = try a.create(Write);
         errdefer a.destroy(write);
         const read = try Read.createControlled(a, self, context);

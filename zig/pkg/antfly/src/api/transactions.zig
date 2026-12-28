@@ -1684,6 +1684,12 @@ pub const DurableSessionStore = struct {
         return store.beginRead();
     }
 
+    pub fn beginRoutingWrite(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext) !backend_erased.WriteTxn {
+        try context.ensureActive();
+        if (self.routing_access) |access| return access.write(store.allocator, context);
+        return store.beginWrite();
+    }
+
     pub fn deinitVolatilePayloads(self: *DurableSessionStore) void {
         self.volatile_payloads.deinit();
     }
@@ -1937,7 +1943,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try options.context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, options.context);
                     const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
                     if (result) |_| {
                         options.context.ensureActive() catch |err| {
@@ -2096,7 +2102,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
                     context.ensureActive() catch |err| {
                         txn.abort();
@@ -3026,7 +3032,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     errdefer txn.abort();
                     const reference = self.registrationMutationTxn(&txn, action, context) catch |err| {
                         if (retryRejectedSessionEdit(&txn, allocating, attempt, err)) continue;
@@ -3316,7 +3322,7 @@ pub const DurableSessionStore = struct {
                 break :blk result;
             },
             .runtime => |store| blk: {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                var txn = try self.beginRoutingWrite(store, context);
                 errdefer txn.abort();
                 const result = try self.completionReferenceTxn(&txn, id, reference, acknowledge, retired_through, mode);
                 try context.ensureActive();
@@ -3477,7 +3483,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try context.ensureActive();
-                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    var txn = try self.beginRoutingWrite(store, context);
                     errdefer txn.abort();
                     self.deleteSessionAndExpiryTxn(&txn, key, txn_id, expected, cutoff, guard, sql_commit) catch |err| {
                         if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;

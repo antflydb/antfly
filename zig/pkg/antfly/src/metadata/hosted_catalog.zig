@@ -225,7 +225,7 @@ pub const Application = struct {
         if (cfg.session_router == null) cfg.session_router = options.session_router;
         if (options.session_host) |host| {
             if (useCatalogSessions(&cfg)) {
-                self.session_store = try sessions.Owned.create(a, options.group, host);
+                self.session_store = try sessions.Owned.create(a, options.group, host, options.status, options.workers.catalog);
                 self.session_store.?.attach(&cfg);
             }
         }

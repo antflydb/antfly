@@ -49,7 +49,7 @@ pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.
             // The supplied command fence must still match on the new cut.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginRead();
+                var txn = try store.beginRoutingRead(backend, .{});
                 defer txn.abort();
                 break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -324,7 +324,7 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
         .runtime => |backend| blk: {
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try backend.beginWrite();
+                var txn = if (reconciliation) try backend.beginWrite() else try store.beginRoutingWrite(backend, .{});
                 errdefer txn.abort();
                 const guarded = action == .begin or action == .bind or action == .terminal;
                 const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation) catch |err| {

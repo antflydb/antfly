@@ -306,7 +306,7 @@ pub const Registry = struct {
             action.commit.commit_time_unix_us = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_us;
         if (action == .handoff) {
             if (try self.acknowledgeCatalogTarget(a, record)) return error.MetadataMutationOutcomeUnknown;
-            if (!try self.releaseScopeQuantum(a, record.identity)) return error.MetadataMutationOutcomeUnknown;
+            if (!try self.releaseScopeQuantum(a, record.identity, null)) return error.MetadataMutationOutcomeUnknown;
         }
         const owner = try record.identity.owner(a);
         const publication_receipt = switch (action) {
@@ -923,7 +923,7 @@ pub const Registry = struct {
         var nonce: [16]u8 = undefined;
         try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
         const request: types.Request = .{ .admission = .{ .head = before.head, .nonce = nonce }, .incarnation = before.incarnation, .standalone = before.standalone, .actor = query.actor, .database = query.database, .backend = ref.backend, .operation = .{ .release_unadmitted = try seal.admissionRequest() } };
-        if (!try @import("data_locks.zig").beforeMetadataMutation(self.server, a, context, request)) return false;
+        if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
         const bytes = try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
         const result = (try std.json.parseFromSliceLeaky(?types.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try result.result();
@@ -933,13 +933,25 @@ pub const Registry = struct {
         return after.superseded == true or after.scope != null and after.scope.?.transaction == null;
     }
 
+    const ReleaseObservation = struct {
+        cut: *const registry.Snapshot,
+        supersession_ready: bool,
+    };
+
     /// One journal quantum per recovery pass. Scope cleanup shares the same
     /// native decision registry and retains its terminal receipt until done.
-    fn releaseScopeQuantum(self: *@This(), a: A, identity: registry.Identity) !bool {
+    fn releaseScopeQuantum(self: *@This(), a: A, identity: registry.Identity, observed: ?ReleaseObservation) !bool {
         const ref = identity.lock_scope orelse return true;
         const types = @import("../../../system_catalog/lock_authority.zig");
         var ready = false;
-        const anchor = try self.snapshotWithScopeCapability(a, .{ .operation = identity.operation_id }, &ready);
+        // Session recovery already read the immutable realm and the optional
+        // supersession capability. Named preparations need fresh receipt state.
+        // Always observe the actual lock scope and fence release at that head.
+        const anchor = if (observed != null and identity.kind == .session_commit) blk: {
+            ready = observed.?.supersession_ready;
+            break :blk observed.?.cut.*;
+        } else try self.snapshotWithScopeCapability(a, .{ .operation = identity.operation_id }, &ready);
+        try checkRealm(anchor, identity);
         var proof: ScopeProof = if (ready) .ready else .unknown;
         if (identity.kind == .named) for (anchor.receipts) |receipt| {
             if (receipt.status == .prepared and receipt.owner.eql(try identity.owner(a))) return true;
@@ -961,7 +973,7 @@ pub const Registry = struct {
         var nonce: [16]u8 = undefined;
         try self.server.embedding_provider_runtime.io.randomSecure(&nonce);
         const request: types.Request = .{ .admission = .{ .nonce = nonce, .head = before.head }, .incarnation = anchor.incarnation, .standalone = anchor.standalone, .actor = query.actor, .database = identity.database_id, .backend = ref.backend, .operation = .{ .release = expected } };
-        if (!try @import("data_locks.zig").beforeMetadataMutation(self.server, a, context, request)) return false;
+        if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
         const result = try std.json.parseFromSliceLeaky(types.outcomes.Outcome, a, try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
         _ = try result.result();
         self.server.sql_lock_work_pending.store(true, .release);
@@ -970,7 +982,11 @@ pub const Registry = struct {
         return after.superseded == true or after.scope != null and after.scope.?.transaction == null and std.meta.eql(after.scope.?.released_transaction, @as(?types.scopes.Transaction, expected));
     }
     pub fn acknowledgeReceipt(self: *@This(), a: A, identity: registry.Identity) !void {
-        const scope_released = self.releaseScopeQuantum(a, identity) catch |err| {
+        return self.acknowledgeObservedReceipt(a, identity, null);
+    }
+
+    fn acknowledgeObservedReceipt(self: *@This(), a: A, identity: registry.Identity, observed: ?ReleaseObservation) !void {
+        const scope_released = self.releaseScopeQuantum(a, identity, observed) catch |err| {
             diagnoseScopedFailure(.session_scope, err, @errorReturnTrace());
             return err;
         };
@@ -1067,8 +1083,10 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     if (!std.mem.eql(u8, &txn_id, &seal.identity.txn_id)) return error.InvalidTransactionSessionRecord;
     var source: Registry = .{ .server = server, .context = context, .database_id = seal.identity.database_id };
     source.actor = seal.actor;
-    const cut = try source.snapshot(a, .{ .operation = seal.identity.operation_id });
+    var supersession_ready = false;
+    const cut = try source.snapshotWithScopeCapability(a, .{ .operation = seal.identity.operation_id }, &supersession_ready);
     try Registry.checkRealm(cut, seal.identity);
+    const observed: Registry.ReleaseObservation = .{ .cut = &cut, .supersession_ready = supersession_ready };
     if (cut.receipts.len == 0) {
         if (!prepared and !aborted and !committed) {
             if (seal.identity.catalog_participant) |participant| {
@@ -1162,7 +1180,7 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
             if (cut.receipts[0].progress == .indexing) {
                 // Row intents have resolved: release transactional locks while
                 // the independent index barrier remains durable recovery debt.
-                _ = source.releaseScopeQuantum(a, seal.identity) catch |err| {
+                _ = source.releaseScopeQuantum(a, seal.identity, observed) catch |err| {
                     diagnoseScopedFailure(.session_index_scope, err, @errorReturnTrace());
                     return err;
                 };
@@ -1171,7 +1189,7 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
         } else {
             _ = (try server.txn_sessions.recordExternalPreparationReceipt(server.alloc, txn_id, cut.receipts[0])) orelse return error.SqlTransactionNotActive;
         }
-        try source.acknowledgeReceipt(a, seal.identity);
+        try source.acknowledgeObservedReceipt(a, seal.identity, observed);
     }
     _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
 }

@@ -825,12 +825,20 @@ retirement. Recovery applies the same rule, so permanently rejected plans stop
 retrying while their consumer evidence remains available for acknowledgement.
 A failed abort write leaves the transaction unresolved for a later recovery pass.
 
-Metadata API nodes bind a persistent node-local session store before opening SQL
-listeners. Every issuer runs bounded local recovery regardless of metadata
-leadership. On restart, recovery scans only references allocated by earlier
-store instances. Unpublished subscriptions are discarded without claiming the
-underlying transaction or DDL completed; published receipts still require a
-terminal witness and Cloud acknowledgement. Discard markers reject late pins.
+Metadata API nodes attach their durable session store before opening SQL
+listeners. With the hosted catalog journal, a connection remains bound to
+its authenticated issuer across a metadata handoff. Each new connection
+or command record transaction selects the local journal or the catalog's
+replicated session protocol. A transaction opened on the former worker
+retains its original fence. A lost compare reply requires reconciliation
+against the same journal entry. A managed write client can use the original
+ticket and parameters to observe its receipt on the same socket.
+
+Each issuer runs bounded local recovery. On restart, recovery scans only
+references allocated by earlier store instances. Recovery discards unpublished
+subscriptions without claiming the transaction or DDL completed. Published
+receipts still require a terminal witness and Cloud acknowledgement. Discard
+markers reject late pins.
 
 Schema rewrite and TRUNCATE admission report the actual persistence boundary.
 Failures before submission retire their prepared consumer; failures after a

@@ -932,6 +932,33 @@ test "SQL command producer native scoped rollback retains its durable abort and 
         try native.submit(source.value, .{ .effect = .{ .command = ticket.command, .effect = .{ .backend = fence.backend, .sequence = 1, .nonce = id(71), .action = .{ .try_acquire = .{ .resource = @splat(7), .mode = .{ .advisory = .exclusive }, .scope = .session } } } } });
         try native.submit(source.value, .{ .effect = .{ .command = ticket.command, .effect = .{ .backend = fence.backend, .sequence = 2, .nonce = id(72), .action = .{ .try_acquire = .{ .resource = @splat(8), .mode = .{ .advisory = .exclusive }, .scope = .{ .transaction = .{ .id = transaction.id, .subtransaction = 0 } } } } } } });
         if (failed) try server.txn_sessions.setSqlFailed(a, try server.txn_sessions.mutation(a, transaction.id, server.localSessionNodeId()), true);
+        // A release may reuse this quantum's directory, never one belonging
+        // to another admission head, lease, or metadata incarnation.
+        {
+            const locks = @import("../session/data_locks.zig");
+            var seen = try native.port().snapshot(a, source.value);
+            defer seen.deinit();
+            const prior_reads = native.lock_reads;
+            var release: authority.Request = .{
+                .admission = .{ .nonce = id(73), .head = seen.value.head },
+                .incarnation = seen.value.incarnation,
+                .standalone = seen.value.standalone,
+                .actor = actor,
+                .database = 1,
+                .backend = fence.backend,
+                .operation = .{ .release = seen.value.scope.?.transaction.? },
+            };
+            try std.testing.expect(try locks.beforeScopeRelease(&server, a, .{}, release, &seen.value));
+            release.admission.head += 1;
+            try std.testing.expectError(error.CatalogGenerationChanged, locks.beforeScopeRelease(&server, a, .{}, release, &seen.value));
+            release.admission.head -= 1;
+            release.database += 1;
+            try std.testing.expectError(error.CatalogGenerationChanged, locks.beforeScopeRelease(&server, a, .{}, release, &seen.value));
+            release.database -= 1;
+            release.incarnation[0] ^= 1;
+            try std.testing.expectError(error.CatalogGenerationChanged, locks.beforeScopeRelease(&server, a, .{}, release, &seen.value));
+            try std.testing.expectEqual(prior_reads, native.lock_reads);
+        }
         if (rejected) {
             native.failure = .admit;
             native.fail_before = true;

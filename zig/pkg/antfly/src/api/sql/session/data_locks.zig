@@ -344,6 +344,23 @@ fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: 
 /// called by the existing source supervisor after a lost client; no SQL body,
 /// selected row image, or in-memory participant cache is needed for recovery.
 pub fn beforeMetadataMutation(server: *Server, backing: A, context: operation.RequestContext, request: authority.Request) !bool {
+    return beforeMetadataMutationAt(server, backing, context, request, null);
+}
+
+/// The coordinator has just validated this scope against the transaction
+/// decision. Use its directory for this quantum only. Participant reads and
+/// the conditional metadata mutation still check their own durable fences.
+pub fn beforeScopeRelease(server: *Server, backing: A, context: operation.RequestContext, request: authority.Request, observed: *const authority.Snapshot) !bool {
+    if (request.operation != .release and request.operation != .release_unadmitted) return error.InvalidSqlBackendResponse;
+    const scope = observed.scope orelse return error.InvalidSqlBackendResponse;
+    if (observed.head != request.admission.head or observed.standalone != request.standalone or
+        !std.mem.eql(u8, &observed.incarnation, &request.incarnation) or
+        scope.registration.lease.database != request.database or !scope.registration.lease.backend.eql(request.backend))
+        return error.CatalogGenerationChanged;
+    return beforeMetadataMutationAt(server, backing, context, request, observed);
+}
+
+fn beforeMetadataMutationAt(server: *Server, backing: A, context: operation.RequestContext, request: authority.Request, observed: ?*const authority.Snapshot) !bool {
     var region = std.heap.ArenaAllocator.init(backing);
     defer region.deinit();
     const a = region.allocator();
@@ -360,9 +377,11 @@ pub fn beforeMetadataMutation(server: *Server, backing: A, context: operation.Re
     private.sql_completion = null;
     private.sql_completion_submission = null;
     const query: authority.Query = .{ .incarnation = request.incarnation, .standalone = request.standalone, .actor = .{ .session_user = .bootstrap, .credential = "" }, .database = request.database, .backend = request.backend };
-    const raw = try server.source.systemCatalog(a, private, .{ .sql_lock_read = query });
-    defer a.free(raw);
-    const root = try std.json.parseFromSliceLeaky(authority.Snapshot, a, raw, .{ .allocate = .alloc_always });
+    const root = if (observed) |cut| cut.* else blk: {
+        const raw = try server.source.systemCatalog(a, private, .{ .sql_lock_read = query });
+        defer a.free(raw);
+        break :blk try std.json.parseFromSliceLeaky(authority.Snapshot, a, raw, .{ .allocate = .alloc_always });
+    };
     const scope = root.scope orelse return true;
     const directory = scope.data orelse return true;
     if (control_effect) |effect| return savepointQuantum(server, a, context, request, query, directory, effect);
