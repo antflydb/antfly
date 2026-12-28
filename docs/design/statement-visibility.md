@@ -1677,7 +1677,11 @@ placement.
    and verify their installed cuts against the logical cover. SSP2
    publishes both quorums and the statement cover atomically. Until
    then the private daughter cannot serve public reads.
-4. Recover a rollback using the matching ordered release and SSR2
+4. If the selected signer disappears before SSD2, rediscover the
+   enrolled parent on the original activation. A verified alternate
+   can initiate a rollback. Recheck the attempt, generation and absence
+   of a decision at apply. A timeout alone grants no authority.
+   Recover a rollback using the matching ordered release and SSR2
    receipt. Late receipts from another attempt cannot publish a child
    or undo a newer freeze.
 

@@ -203,6 +203,17 @@ pub const Intent = struct {
 
     /// Build an installation receipt from the local voter and primary.
     /// The placement is physical. The group and keyspace stay on this cut.
+    /// Discovery verifies the signature and current enrollment first.
+    /// A different live voter can drive rollback through its ordered
+    /// group, but cannot certify a freeze on the absent voter's behalf.
+    pub fn alternateParent(self: Intent, group: u64, observation: OwnerProof) !bool {
+        if (observation.drained or observation.replacement) return error.InvalidTimelineOwner;
+        const config = observation.config() orelse return error.InvalidTimelineOwner;
+        const mounted = try self.mountedRange(group, observation.placement, observation.primary_root, config);
+        const original = try self.validateMountedRange(mounted);
+        return original.placement.node != mounted.placement.node;
+    }
+
     pub fn mountedRange(self: Intent, group: u64, placement: Placement, primary_root: u128, config: QuePaxaConfig) !Range {
         var mounted = for (self.ranges) |candidate| {
             if (candidate.group == group) break candidate;
@@ -2079,6 +2090,18 @@ test "metadata raft apply store statement frontier binds mounted split copies an
     const route = Range{ .group = 8, .shard = 4, .range = 5, .bounds = @splat(6), .primary_root = 11, .placement = placement, .quepaxa = config };
     const prior = Intent{ .metadata_group = 1, .incarnation = @splat('1'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{route} };
     const alternate = Placement{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 8 };
+    const round = prior.logicalDigest();
+    const inspected = try OwnerProof.signPrefix(round, 9, 8, placement, 11, prefix, signer, false);
+    try std.testing.expect(!try prior.alternateParent(8, inspected));
+    const other_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(10));
+    const voter = root_signing.State{ .root_incarnation = alternate.root, .seed = @splat(10), .public_key = other_pair.public_key.toBytes() };
+    const inspection = try OwnerProof.signPrefix(round, 9, 8, alternate, 12, prefix, voter, false);
+    try inspection.verifyPrefix(round, 9, 8, voter.public_key, config);
+    try std.testing.expect(try prior.alternateParent(8, inspection));
+    var stale_inspection = inspection;
+    stale_inspection.quepaxa.?.config = other;
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.alternateParent(8, stale_inspection));
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.alternateParent(8, try OwnerProof.signReplacement(round, 9, 8, alternate, 12, prefix, voter)));
     const recovered = try prior.mountedRange(8, alternate, 12, config);
     try std.testing.expectEqualDeep(alternate, recovered.placement);
     try std.testing.expectEqual(@as(u128, 12), recovered.primary_root);

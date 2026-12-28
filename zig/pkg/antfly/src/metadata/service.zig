@@ -12064,16 +12064,24 @@ pub const MetadataHttpService = struct {
                         if (route.quepaxa != null or reply.moved.drained or std.meta.eql(actual, route.placement)) return error.InvalidTimelineOwner;
                         try reply.moved.verify(id, table, route.group, key);
                     }
-                    var aborting = row;
-                    aborting.phase = .rolling_back;
-                    return advanceStatementSplit(self, term, .{ .activation = prior.logicalDigest(), .generation = descriptor.generation(), .previous = row.phase, .record = aborting }, request);
+                    return beginParentRollback(self, term, descriptor, row, request);
                 } else {
                     if (reply != .frozen) return error.InvalidTimelineOwner;
                     try reply.frozen.verify(&plan.?, ordinal, descriptor.frozen.sequence, key);
                     proofs[ordinal] = reply.frozen;
                 }
                 break;
-            } else return failure;
+            } else {
+                if (retire or route.quepaxa == null) return failure;
+                // SSF2 pins the original signer. Reinspect it first, then
+                // try the other enrolled voters. A missing reply alone
+                // cannot replace a freeze or certify an ordered release.
+                delivery.next(&request, platform_time.monotonicNs());
+                const driver = ActivationDriverFor(@TypeOf(self.*)){ .service = self, .term = term, .installer = inspector, .request = try request.platformDeadline() };
+                const observed = try driver.discoverOwner(name, table, route.group, prior.logicalDigest(), placements, stores, false, .{ .selected = route }) orelse return failure;
+                if (!try prior.alternateParent(route.group, observed)) return failure;
+                return beginParentRollback(self, term, descriptor, row, request);
+            }
         }
         if (!retire) return decideStatementSplit(self, term, .{ .prior = prior, .split = descriptor.frozen.split, .sequence = descriptor.frozen.sequence, .proofs = proofs }, request);
         var recovered = prior;
@@ -12084,6 +12092,15 @@ pub const MetadataHttpService = struct {
         var terminal = row;
         terminal.phase = .rolled_back;
         try advanceStatementSplit(self, term, .{ .activation = prior.logicalDigest(), .generation = descriptor.generation(), .previous = row.phase, .record = terminal, .retirement = evidence }, request);
+    }
+
+    fn beginParentRollback(self: anytype, term: u64, descriptor: TimelineActivation.Split.ParentDescriptor, row: transition_state.SplitTransitionRecord, request: api_operation.RequestContext) !void {
+        // Apply rechecks the generation, active attempt and absence of
+        // a decision. Retirement requires a new grant after this CAS.
+        if (row.phase != .cutover_pending or descriptor != .frozen) return error.InvalidTableTransitionFence;
+        var aborting = row;
+        aborting.phase = .rolling_back;
+        return advanceStatementSplit(self, term, .{ .activation = descriptor.cover().logicalDigest(), .generation = descriptor.generation(), .previous = row.phase, .record = aborting }, request);
     }
 
     pub const SplitInstaller = struct {
