@@ -11884,6 +11884,28 @@ def _prepare_rotated_recovery(cluster, copies, roots, successor):
     return _check_voter_fleet(manifest, roots, report, [prior], 2, rotated=True)
 
 
+def _rewrap_retained_store(binary, directory, copies, profiles, successor, old, new):
+    """Change only the detached envelope and its dependents' envelope pins."""
+    path = str(directory / "directory.key")
+    (envelope,) = (row for row in copies if row["path"] == path)
+    owner = envelope["owner"]
+    profile = envelope["recovery_profile"]
+    current = Path(profiles[profile]["keyring"])
+    before = envelope_rotation.verify(binary, directory, owner, current, (old,))
+    assert before["sha256"] == envelope["sha256"]
+    envelope_rotation.rewrap(binary, directory, owner, current, successor)
+    after = envelope_rotation.verified_successor(
+        binary, directory, owner, current, successor, {"id": old}, {"id": new}, before
+    )
+    envelope["sha256"] = after["sha256"]
+    profiles[profile] = {"keyring": str(successor)}
+    for row in copies:
+        if row.get("envelope") == path:
+            assert row["envelope_sha256"] == before["sha256"]
+            assert row["recovery_profile"] == profile
+            row["envelope_sha256"] = after["sha256"]
+
+
 def _verify_rotated_recovery(
     cluster, plan, successor, voters, lost_scope, retained_primary, markers
 ):
@@ -12003,51 +12025,106 @@ def _verify_rotated_recovery(
     assert "dependency_manifest" not in rejected
     assert "approved voter rotation" in rejected["fleet"]["voter_recovery"]["reason"]
 
-    if retained_primary is not None:
-        # The new quorum has advanced both indexes and can recover without
-        # the old key. Its clearance must not extend to the pre-loss image.
-        root, copies, rings = retained_primary
-        _assert_markers_absent(root, markers)
-        envelopes = [row for row in copies if row["format"] == "directory_key"]
-        assert {Path(row["path"]).parent for row in envelopes} == {
-            root,
-            root / "change_journal",
-        }
-        for row in envelopes:
-            _verify_directory_key(
-                cluster.cli_binary,
-                Path(row["path"]).parent,
-                row["owner"],
-                successor,
-                None,
-                require_unavailable=True,
+    def verify_lost(prior=None):
+        # Even a fully rewrapped table cannot attest to the rest of the lost disk.
+        started, lost = lost_scope
+        complete = dict(
+            settings,
+            not_before=min(started, settings["not_before"]),
+            scopes=[*settings["scopes"], lost],
+            fleet_retiring_keys=sorted(
+                set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
+            ),
+        )
+        blocked = verify(complete, 2)
+        assert blocked["status"] == "unverified"
+        assert "dependency_manifest" not in blocked
+        assert blocked["fleet"]["unverified_scopes"] == ["lost"]
+        if prior is not None:
+            decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
+            assert decisions[prior["key"]]["status"] == "unverified"
+            assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+
+    if retained_primary is None:
+        verify_lost()
+        return
+
+    # The quorum can recover without the predecessor. The detached table and
+    # its independent change journal still require it until each is rewrapped.
+    root, copies, rings = retained_primary
+    journal = root / "change_journal"
+    envelopes = [row for row in copies if row["format"] == "directory_key"]
+    assert {Path(row["path"]).parent for row in envelopes} == {root, journal}
+    for row in envelopes:
+        _verify_directory_key(
+            cluster.cli_binary,
+            Path(row["path"]).parent,
+            row["owner"],
+            successor,
+            None,
+            require_unavailable=True,
+        )
+    supplied = json.loads(rings.read_bytes())
+    profile_names = {row["recovery_profile"] for row in envelopes}
+    profiles = {name: supplied[name] for name in profile_names}
+    rings = plan.parent / "retained-mixed-profiles.json"
+    inventory = plan.parent / "retained-mixed.json"
+    retiring = settings["fleet_retiring_keys"]
+    (old,) = retiring
+    new = json.loads(successor.read_bytes())["active"]
+    # Derive the expected dependencies from the physical layout, independently
+    # of the envelope and profile links being checked.
+    all_refs = {row["ref"] for row in copies}
+    journal_refs = {
+        row["ref"] for row in copies if Path(row["path"]).is_relative_to(journal)
+    }
+    assert journal_refs and journal_refs < all_refs
+    for directory, required in (
+        (None, all_refs),
+        (root, journal_refs),
+        (journal, set()),
+    ):
+        if directory is not None:
+            _rewrap_retained_store(
+                cluster.cli_binary, directory, copies, profiles, successor, old, new
             )
-        inventory = plan.parent / "retained-mixed.json"
+        _assert_markers_absent(root, markers)
+        rings.write_text(json.dumps(profiles))
         inventory.write_text(json.dumps(dict(version=1, copies=copies)))
-        retiring = settings["fleet_retiring_keys"]
         coverage, report = _audit_stopped_volume(
-            cluster, root, inventory, rings, retiring, copies, lost=False
+            cluster,
+            root,
+            inventory,
+            rings,
+            retiring,
+            copies,
+            lost=False,
+            required=required,
         )
         assert coverage["envelope_count"] == 2 and coverage["secondary_index_sha256"]
         _assert_independent_journals(
             copies, {row["ref"]: row for row in report["copies"]}
         )
-        settings["scopes"].append(
-            _stopped_volume_scope("retained", root, inventory, report, retiring)
+        settings["scopes"] = [
+            scope,
+            _stopped_volume_scope("retained", root, inventory, report, retiring),
+        ]
+        if directory is None:
+            # A complete live roster still leaves the offline envelopes unaccounted for.
+            unclassified = verify(settings, 2)
+            assert "dependency_manifest" not in unclassified
+            assert unclassified["fleet"]["unverified_scopes"] == []
+            assert (
+                "directory envelope missing"
+                in unclassified["fleet"]["voter_recovery"]["reason"]
+            )
+            settings["voter_recovery"]["retained_directories"] = {
+                "retained": [row["ref"] for row in envelopes]
+            }
+        retained = verify(settings, 1 if required else 0)
+        assert retained["status"] == (
+            "retirement_dependency" if required else "verified_clear"
         )
-        # A complete live roster still leaves the offline envelopes unaccounted for.
-        unclassified = verify(settings, 2)
-        assert "dependency_manifest" not in unclassified
-        assert unclassified["fleet"]["unverified_scopes"] == []
-        assert (
-            "directory envelope missing"
-            in unclassified["fleet"]["voter_recovery"]["reason"]
-        )
-        settings["voter_recovery"]["retained_directories"] = {
-            "retained": [row["ref"] for row in envelopes]
-        }
-        retained = verify(settings, 1)
-        assert retained["status"] == "retirement_dependency"
         recovery = retained["fleet"]["voter_recovery"]
         assert recovery["status"] == "verified"
         assert recovery["store_count"] == len(expected)
@@ -12061,25 +12138,18 @@ def _verify_rotated_recovery(
             item["resource"]["ref"]: item["sha256"] for item in archive["resources"]
         } == {row["ref"]: row["sha256"] for row in copies}
         (prior,) = retained["fleet"]["keys"]
+        assert prior["key"] == old and prior["status"] == retained["status"]
         assert {(dep["scope_id"], dep["ref"]) for dep in prior["dependencies"]} == {
-            ("retained", row["ref"]) for row in copies
+            ("retained", ref) for ref in required
         }
-
-    # A retained table cannot attest to the rest of the lost voter disk.
-    started, lost = lost_scope
-    settings["not_before"] = min(started, settings["not_before"])
-    settings["scopes"].append(lost)
-    settings["fleet_retiring_keys"] = sorted(
-        set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
-    )
-    blocked = verify(settings, 2)
-    assert blocked["status"] == "unverified"
-    assert "dependency_manifest" not in blocked
-    assert blocked["fleet"]["unverified_scopes"] == ["lost"]
-    if retained_primary is not None:
-        decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
-        assert decisions[prior["key"]]["status"] == "unverified"
-        assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+        refs = [item["resource"]["ref"] for item in archive["resources"]]
+        assert {
+            (refs[use["resource_index"]], key["key_reference"])
+            for key in retained["dependency_manifest"]["key_index"]
+            for use in key["resources"]
+            if use["scope_id"] == "retained"
+        } == {(ref, old if ref in required else new) for ref in all_refs}
+        verify_lost(prior)
 
 
 def _exercise_raft_replacement(
@@ -23959,7 +24029,9 @@ def _lose_voter_volume(
     return (lost["started_at"], scope), retained
 
 
-def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *, lost):
+def _audit_stopped_volume(
+    cluster, replica, inventory, rings, key_ids, copies, *, lost, required=None
+):
     result = subprocess.run(
         [
             sys.executable,
@@ -23978,15 +24050,22 @@ def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *
         capture_output=True,
         timeout=60,
     )
-    assert result.returncode == (2 if lost else 1), (
+    if required is None:
+        required = {row["ref"] for row in copies}
+    code = 2 if lost else int(bool(required))
+    assert result.returncode == code, (
         result.stderr,
         result.stdout[:1024],
     )
     report = json.loads(result.stdout)
-    assert report["status"] == ("unverified" if lost else "retirement_dependency")
-    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (item["ref"] for item in copies), "unverified" if lost else "requires_key"
+    statuses = ("verified_clear", "retirement_dependency", "unverified")
+    assert report["status"] == statuses[code]
+    expected = dict.fromkeys(
+        (row["ref"] for row in copies), "unverified" if lost else "verified_other_key"
     )
+    if not lost:
+        expected.update(dict.fromkeys(required, "requires_key"))
+    assert {row["ref"]: row["status"] for row in report["copies"]} == expected
     (coverage,) = report["directory_envelope_coverage"]
     assert coverage["path"] == str(replica)
     assert coverage["status"] == ("unverified" if lost else "verified")
