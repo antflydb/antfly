@@ -603,54 +603,52 @@ export async function readLimitedResponseBytes(
   }
 
   const reader = response.body.getReader();
-  const onAbort = () => {
+  const cancel = () => {
     void reader.cancel().catch(() => {});
   };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) onAbort();
-  const chunks: Uint8Array[] = [];
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) cancel();
+  // Store bytes as they arrive. Small views can pin large transport buffers,
+  // and a streaming adapter may reuse a buffer on its next pull.
+  let bytes = new Uint8Array(0);
+  const limit = Math.floor(maxBytes) || 0;
   let total = 0;
-  let truncated = false;
+  let finished = false;
 
   try {
     while (true) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
       signal?.throwIfAborted();
-      if (done) break;
-      const remaining = maxBytes - total;
-      if (remaining <= 0) {
-        truncated = true;
+      if (done) {
+        finished = true;
         break;
       }
-      if (value.byteLength > remaining) {
-        chunks.push(value.slice(0, remaining));
-        total += remaining;
-        truncated = true;
-        break;
+      if (value.byteLength === 0) continue;
+      const take = Math.min(value.byteLength, limit - total);
+      if (take <= 0) break;
+      const required = total + take;
+      if (required > bytes.byteLength) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(required, bytes.byteLength * 2)));
+        grown.set(bytes);
+        bytes = grown;
       }
-      chunks.push(value);
-      total += value.byteLength;
+      bytes.set(take === value.byteLength ? value : value.subarray(0, take), total);
+      total = required;
+      if (take < value.byteLength) break;
     }
   } finally {
-    signal?.removeEventListener("abort", onAbort);
-    if (truncated) {
-      try {
-        await reader.cancel();
-      } catch {
-        // Preserve the response limit result when cancellation itself fails.
-      }
-    }
+    signal?.removeEventListener("abort", cancel);
+    // A tee's cancellation can wait for another consumer indefinitely.
+    // Start cleanup here and let the transport hold any lease until it settles.
+    if (!finished && !signal?.aborted) cancel();
     reader.releaseLock();
   }
 
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { bytes, truncated };
+  return {
+    bytes: total === bytes.byteLength ? bytes : bytes.subarray(0, total),
+    truncated: !finished,
+  };
 }
 
 export async function readLimitedResponseText(
