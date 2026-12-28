@@ -1546,7 +1546,7 @@ test "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a liv
     const catalog = antfly.metadata.quepaxa_catalog;
     const version = antfly.metadata.topology_protocol.quepaxa_statement_activation_version;
     const group = 41;
-    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('v');
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('a');
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
     defer cluster.deinit();
