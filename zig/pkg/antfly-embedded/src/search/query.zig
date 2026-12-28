@@ -157,9 +157,7 @@ pub const Filter = union(enum) {
     fn matchAll(alloc: Allocator, seg: *const index_mod.SegmentEntry) FilterError!roaring.RoaringBitmap {
         var bm = roaring.RoaringBitmap.init(alloc);
         errdefer bm.deinit();
-        for (0..seg.reader.doc_count) |i| {
-            try bm.add(@intCast(i));
-        }
+        try bm.addRange(0, seg.reader.doc_count);
         return bm;
     }
 };

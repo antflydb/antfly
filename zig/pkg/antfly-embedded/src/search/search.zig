@@ -667,24 +667,57 @@ pub const CountCandidateOptions = struct {
     materialize: bool = true,
 };
 
-const DocNumberCollector = struct {
-    docs: ?*roaring.RoaringBitmap,
-    limit: u32 = std.math.maxInt(u32),
-    count: u32 = 0,
+/// Own one segment of live matches at a time. Storage predicates and
+/// tie resolution may re-enter storage, so consume documents only after
+/// releasing the segment lease and deletion lock.
+const LiveFilterScan = struct {
+    snap: *const index_mod.IndexSnapshot,
+    filter: query_mod.Filter,
+    control: query_mod.ExecutionControl,
+    predicate: ?DocNumPredicate,
+    index: usize = 0,
+    offset: u32 = 0,
+    end: u32 = 0,
+    matches: ?roaring.RoaringBitmap = null,
+    iterator: roaring.Iterator = undefined,
+    visited: usize = 0,
 
-    /// Only an additional eligible match proves the window was truncated.
-    fn appendSegment(self: *@This(), local: *const roaring.RoaringBitmap, offset: u32, predicate: ?DocNumPredicate, control: query_mod.ExecutionControl) !bool {
-        var it = local.iterator();
-        var visited: usize = 0;
-        while (it.next()) |id| : (visited += 1) {
-            if (visited % 256 == 0) try control.check();
-            const doc = offset + id;
-            if (predicate) |p| if (!try p.allows(p.ptr, doc)) continue;
-            if (self.count == self.limit) return false;
-            if (self.docs) |docs| try docs.add(doc);
-            self.count += 1;
+    fn init(snap: *const index_mod.IndexSnapshot, filter: query_mod.Filter, control: query_mod.ExecutionControl, predicate: ?DocNumPredicate) @This() {
+        return .{ .snap = snap, .filter = filter.withControl(control), .control = control, .predicate = predicate };
+    }
+
+    fn deinit(self: *@This()) void {
+        if (self.matches) |*matches| matches.deinit();
+        self.matches = null;
+    }
+
+    fn nextSegment(self: *@This(), scratch: Allocator) !bool {
+        self.deinit();
+        while (self.index < self.snap.segments.len) {
+            try self.control.check();
+            const i = self.index;
+            self.index += 1;
+            const physical = &self.snap.segments[i];
+            self.offset = self.end;
+            self.end = std.math.add(u32, self.offset, physical.reader.doc_count) catch return error.CountOverflow;
+            if (physical.liveDocCount() == 0) continue;
+            self.matches = try query_mod.liveSegmentMatches(scratch, self.snap, self.filter, i, self.offset);
+            self.iterator = self.matches.?.iterator();
+            return true;
         }
-        return true;
+        try self.control.check();
+        return false;
+    }
+
+    fn nextDoc(self: *@This()) !?u32 {
+        while (self.iterator.next()) |id| {
+            if (self.visited % 256 == 0) try self.control.check();
+            self.visited += 1;
+            const doc = self.offset + id;
+            if (self.predicate) |p| if (!try p.allows(p.ptr, doc)) continue;
+            return doc;
+        }
+        return null;
     }
 };
 
@@ -705,38 +738,50 @@ pub fn executeCountCandidateWindow(
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const prepared = if (options.prepared) |plan| if (plan.stats.count == snap.scoringDocCount()) plan else null else null;
-    const filter = (try searchQueryToFilterWithPreparation(arena.allocator(), query, prepared)).withControl(control);
+    const filter = try searchQueryToFilterWithPreparation(arena.allocator(), query, prepared);
     if (!options.materialize and options.predicate == null and options.limit == std.math.maxInt(u32)) {
-        const count = std.math.cast(u32, try snap.countFilter(scratch, filter)) orelse return error.CountOverflow;
+        const count = std.math.cast(u32, try snap.countFilter(scratch, filter.withControl(control))) orelse return error.CountOverflow;
         return .{ .alloc = alloc, .hits = &.{}, .total_hits = count };
     }
 
     var docs = roaring.RoaringBitmap.init(scratch);
     defer docs.deinit();
-    var collector: DocNumberCollector = .{ .docs = if (options.materialize) &docs else null, .limit = options.limit };
-    var offset: u32 = 0;
+    var scan = LiveFilterScan.init(snap, filter, control, options.predicate);
+    defer scan.deinit();
+    // IDs are strictly increasing across segments. Append a tile at a
+    // time so a dense window needs one container lookup per tile.
+    var batch: [256]u32 = undefined;
+    var used: usize = 0;
+    var count: u32 = 0;
     var exhausted = true;
-    for (snap.segments, 0..) |*physical, idx| {
-        try control.check();
-        const next = std.math.add(u32, offset, physical.reader.doc_count) catch return error.CountOverflow;
-        defer offset = next;
-        if (physical.liveDocCount() == 0) continue;
-        var local = try query_mod.liveSegmentMatches(scratch, snap, filter, idx, offset);
-        defer local.deinit();
-        if (!try collector.appendSegment(&local, offset, options.predicate, control)) {
-            exhausted = false;
-            break;
+    segments: while (try scan.nextSegment(scratch)) {
+        while (try scan.nextDoc()) |doc| {
+            // Only an additional eligible match proves truncation.
+            if (count == options.limit) {
+                exhausted = false;
+                break :segments;
+            }
+            if (options.materialize) {
+                batch[used] = doc;
+                used += 1;
+                if (used == batch.len) {
+                    try docs.addSortedAscending(&batch);
+                    used = 0;
+                }
+            }
+            count += 1;
         }
     }
     try control.check();
-    const hits = try alloc.alloc(ScoredHit, if (options.materialize) collector.count else 0);
+    if (used != 0) try docs.addSortedAscending(batch[0..used]);
+    const hits = try alloc.alloc(ScoredHit, if (options.materialize) count else 0);
     errdefer alloc.free(hits);
     var it = docs.iterator();
     for (hits, 0..) |*hit, i| {
         if (i % 256 == 0) try control.check();
         hit.* = .{ .doc_id = it.next().?, .score = 0, .id = null, .stored_data = null };
     }
-    return .{ .alloc = alloc, .hits = hits, .total_hits = collector.count, .total_hits_relation = if (exhausted) .exact else .gte };
+    return .{ .alloc = alloc, .hits = hits, .total_hits = count, .total_hits_relation = if (exhausted) .exact else .gte };
 }
 
 fn executeGraphSearches(alloc: Allocator, result: *SearchResult, request: SearchRequest) !void {
@@ -1046,6 +1091,8 @@ fn filterWithDocNumConstraints(filter: query_mod.Filter, request: SearchRequest,
         excluded[x] = .{ .doc_num = .{ .doc_nums = request.exclude_doc_nums } };
         x += 1;
     }
+    // External predicates need a global identity and run outside segment leases.
+    if (n == 0 and x == 0) return filter;
     stages[0] = .{ .bool_filter = .{
         .must = if (n == 0) &.{.{ .match_all = {} }} else must[0..n],
         .should = &.{},
@@ -1068,12 +1115,15 @@ fn executeFilterQuery(
     var stages: [2]query_mod.Filter = undefined;
     var excluded: [2]query_mod.Filter = undefined;
     const filter = filterWithDocNumConstraints(unscoped_filter, request, &required, &excluded, &stages);
-    if (request.tie_rank == null and request.sort == null and request.aggregations.len == 0 and !requestHasDocNumConstraints(request)) {
+    if (request.tie_rank == null and request.aggregations.len == 0 and request.doc_num_predicate == null) {
+        // The filter already includes all numeric constraints.
         // Count each leased segment directly and seek only its requested page.
         // Complete producer facts never become a copied/rebased global bitmap.
+        const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
         var scored = std.ArrayListUnmanaged(scorer_mod.ScoredHit).empty;
-        defer scored.deinit(alloc);
-        const keep = @min(snap.liveDocCount(), request.k +| request.offset);
+        defer scored.deinit(scratch);
+        var skip = request.offset;
+        const keep = if (request.minimum_competitive_score != null and boost < request.minimum_competitive_score.?) 0 else request.k;
         var total: usize = 0;
         var offset: u32 = 0;
         for (snap.segments, 0..) |_, index| {
@@ -1082,113 +1132,99 @@ fn executeFilterQuery(
             defer lease.deinit();
             const segment = lease.entry;
             const end = try std.math.add(u32, offset, segment.reader.doc_count);
-            var matches = try query_mod.SegmentMembership.execute(alloc, filter.withControl(request.control), segment, offset);
+            var matches = try query_mod.SegmentMembership.execute(scratch, filter.withControl(request.control), segment, offset);
             defer matches.deinit();
             // Capture deletions once; no deletion lock is held while output
             // allocation, producer work or cancellation callbacks can run.
-            var deleted = try segment.cloneDeleted(alloc);
+            var deleted = try segment.cloneDeleted(scratch);
             defer if (deleted) |*d| d.deinit();
             const removed = if (deleted) |*d| matches.bitmap().intersectionCardinality(d) else 0;
-            total = try std.math.add(usize, total, matches.cardinality() - removed);
+            const live = matches.cardinality() - removed;
+            total = try std.math.add(usize, total, live);
             var iterator = matches.bitmap().liveIterator(if (deleted) |*d| d else null, segment.reader.doc_count);
             var scan_page = scored.items.len < keep;
             if (request.search_after) |cursor| {
                 if (boost == cursor.score) {
                     if (cursor.doc_id >= end -| 1) scan_page = false else if (cursor.doc_id >= offset) iterator.seek(cursor.doc_id - offset + 1);
                 } else scan_page = scan_page and boost < cursor.score;
+            } else if (skip >= live) {
+                skip -= @intCast(live);
+                scan_page = false;
             }
             var visited: usize = 0;
             while (scan_page and scored.items.len < keep) {
                 const local = try iterator.nextWithControl(request.control) orelse break;
                 if (visited % 256 == 0) try request.control.check();
                 visited += 1;
-                try scored.append(alloc, .{ .doc_id = try std.math.add(u32, offset, local), .score = boost });
+                if (skip != 0) {
+                    skip -= 1;
+                    continue;
+                }
+                try scored.append(scratch, .{ .doc_id = try std.math.add(u32, offset, local), .score = boost });
             }
             offset = end;
         }
-        var bounded = request;
+        var bounded = afterDocNumConstraints(request);
+        bounded.offset = 0;
         bounded.search_after = null;
         return buildResult(alloc, snap, scored.items, std.math.cast(u32, total) orelse return error.CountOverflow, .exact, bounded);
     }
-    if (request.tie_rank == null and request.sort == null and request.aggregations.len == 0) {
-        // Expansion queries have constant scores. Keep exact membership in a
-        // bitmap and retain only the requested page prefix, rather than one
-        // document-ID array plus one ScoredHit for every matching document.
-        var matches = try snap.executeFilterBitmap(alloc, filter.withControl(request.control));
-        defer matches.deinit();
-        try applyDocNumConstraintsToBitmap(alloc, &matches, request);
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var scan = LiveFilterScan.init(snap, filter, request.control, request.doc_num_predicate);
+    defer scan.deinit();
+    var bounded = afterDocNumConstraints(request);
+    if (request.aggregations.len != 0 or request.tie_rank == null) {
+        // In physical order only the selected page needs scores. An exact
+        // total still requires visiting every match when a predicate applies.
+        // Aggregations consume the complete eligible set, including prior pages.
+        const page_only = request.aggregations.len == 0;
         var scored = std.ArrayListUnmanaged(scorer_mod.ScoredHit).empty;
-        defer scored.deinit(alloc);
-        const keep = @min(snap.liveDocCount(), request.k +| request.offset);
-        const total = std.math.cast(u32, matches.cardinality()) orelse return error.CountOverflow;
-        var visited: usize = 0;
-        var iterator = matches.iterator();
-        var scan_page = true;
-        if (request.search_after) |cursor| {
-            if (boost == cursor.score) {
-                if (cursor.doc_id == std.math.maxInt(u32)) scan_page = false else iterator.seek(cursor.doc_id + 1);
-            } else scan_page = boost < cursor.score;
-        }
-        while (scan_page) {
-            if (scored.items.len >= keep) break;
-            const doc_id = iterator.next() orelse break;
-            if (visited % 256 == 0) try request.control.check();
-            visited += 1;
-            if (request.search_after) |cursor| {
-                if (!(boost < cursor.score or (boost == cursor.score and doc_id > cursor.doc_id))) continue;
+        defer scored.deinit(scratch);
+        var total: u32 = 0;
+        var skip = request.offset;
+        while (try scan.nextSegment(scratch)) {
+            if (!page_only and scan.predicate == null) try scored.ensureUnusedCapacity(scratch, scan.matches.?.cardinality());
+            while (try scan.nextDoc()) |doc| {
+                total += 1;
+                if (page_only) {
+                    if (scored.items.len >= request.k) continue;
+                    if (request.minimum_competitive_score) |floor| if (boost < floor) continue;
+                    if (request.search_after) |cursor| {
+                        if (boost > cursor.score or (boost == cursor.score and doc <= cursor.doc_id)) continue;
+                    }
+                    if (skip != 0) {
+                        skip -= 1;
+                        continue;
+                    }
+                }
+                try scored.append(scratch, .{ .doc_id = doc, .score = boost });
             }
-            if (scored.items.len < keep) try scored.append(alloc, .{ .doc_id = doc_id, .score = boost });
         }
-        var bounded = request;
-        bounded.search_after = null;
-        bounded.filter_doc_bitmap = null;
-        bounded.exclude_doc_bitmap = null;
-        bounded.filter_doc_nums = &.{};
-        bounded.filter_doc_nums_positive = false;
-        bounded.exclude_doc_nums = &.{};
+        if (page_only) {
+            bounded.offset = 0;
+            bounded.search_after = null;
+        }
         return buildResult(alloc, snap, scored.items, total, .exact, bounded);
     }
-    // Keep pattern membership and score state bounded to one leased segment.
-    // Aggregations and explicit sorting still require the ordinary full input.
-    if (request.aggregations.len == 0 and request.sort == null) {
-        var collector: FastTopK = .{ .alloc = alloc, .k = request.k +| request.offset, .tie_rank = request.tie_rank, .after = request.search_after, .minimum_competitive_score = request.minimum_competitive_score, .filter_doc_bitmap = request.filter_doc_bitmap, .exclude_doc_bitmap = request.exclude_doc_bitmap, .filter_doc_nums = request.filter_doc_nums, .filter_doc_nums_positive = request.filter_doc_nums_positive, .exclude_doc_nums = request.exclude_doc_nums };
-        defer collector.deinit();
-        var offset: u32 = 0;
-        for (snap.segments, 0..) |_, i| {
-            try request.control.check();
-            var lease = try snap.leaseSegment(i);
-            defer lease.deinit();
-            const segment = lease.entry;
-            var matches = try query_mod.SegmentMembership.execute(alloc, filter.withControl(request.control), segment, offset);
-            defer matches.deinit();
-            var deleted = try segment.cloneDeleted(alloc);
-            defer if (deleted) |*d| d.deinit();
-            var iterator = matches.bitmap().liveIterator(if (deleted) |*d| d else null, segment.reader.doc_count);
-            var visited: usize = 0;
-            while (try iterator.nextWithControl(request.control)) |doc| : (visited += 1) {
-                if (visited % 256 == 0) try request.control.check();
-                try collector.collect(try std.math.add(u32, offset, doc), boost);
-            }
-            offset = try std.math.add(u32, offset, segment.reader.doc_count);
-        }
-        const hits = try collector.finish();
-        defer alloc.free(hits);
-        return buildResult(alloc, snap, hits, collector.total_count, .exact, request);
+
+    // A native key predicate can discard the first K matches. Admit each
+    // identity once, before top-K selection in public order.
+    var collector: FastTopK = .{
+        .alloc = scratch,
+        .k = @min(snap.liveDocCount(), request.k +| request.offset),
+        .tie_rank = request.tie_rank,
+        .after = request.search_after,
+        .minimum_competitive_score = request.minimum_competitive_score,
+    };
+    defer collector.deinit();
+    while (try scan.nextSegment(scratch)) {
+        while (try scan.nextDoc()) |doc| try collector.collect(doc, boost);
     }
-    const doc_ids = try snap.executeFilter(alloc, filter.withControl(request.control));
-
-    defer alloc.free(doc_ids);
-
-    var all_scored = try alloc.alloc(scorer_mod.ScoredHit, doc_ids.len);
-    defer alloc.free(all_scored);
-    for (doc_ids, 0..) |doc_id, i| {
-        all_scored[i] = .{
-            .doc_id = doc_id,
-            .score = boost,
-        };
-    }
-
-    return buildResult(alloc, snap, all_scored, @intCast(all_scored.len), .exact, request);
+    const hits = try collector.finishBorrowed();
+    try request.control.check();
+    bounded.search_after = null;
+    bounded.tie_rank = null;
+    return buildResult(alloc, snap, hits, collector.total_count, .exact, bounded);
 }
 
 /// Exact positional verification plus bounded Tantivy-compatible phrase BM25
@@ -1639,68 +1675,10 @@ fn executeMatchAll(
     snap: *const index_mod.IndexSnapshot,
     request: SearchRequest,
 ) !SearchResult {
-    // Stream the ordinary constant-score page. Legacy match_all callers
-    // expect no score cursor, including when this is a Boolean subquery.
-    if (request.tie_rank == null and request.aggregations.len == 0 and request.doc_num_predicate == null) {
-        var result = try executeFilterQuery(alloc, snap, .{ .match_all = {} }, request, 1.0);
-        result.cursor = null;
-        return result;
-    }
-
-    var required: [2]query_mod.Filter = undefined;
-    var stages: [2]query_mod.Filter = undefined;
-    var excluded: [2]query_mod.Filter = undefined;
-    const filter = filterWithDocNumConstraints(.{ .match_all = {} }, request, &required, &excluded, &stages);
-    const raw_doc_ids = try snap.executeFilter(alloc, filter.withControl(request.control));
-    defer alloc.free(raw_doc_ids);
-    // Predicates can re-enter storage and must run outside segment locks.
-    var n: usize = 0;
-    const doc_ids = if (request.doc_num_predicate) |predicate| blk: {
-        for (raw_doc_ids, 0..) |id, i| {
-            if (i % 256 == 0) try request.control.check();
-            if (try predicate.allows(predicate.ptr, id)) {
-                raw_doc_ids[n] = id;
-                n += 1;
-            }
-        }
-        break :blk raw_doc_ids[0..n];
-    } else raw_doc_ids;
-
-    // Build hits (no scoring, all score 1.0)
-    const total: u32 = @intCast(doc_ids.len);
-    const start = @min(request.offset, total);
-    const end = @min(start + request.k, total);
-
-    var hits = try alloc.alloc(ScoredHit, end - start);
-    errdefer alloc.free(hits);
-
-    for (start..end) |i| {
-        const global_id = doc_ids[i];
-        const hit = ScoredHit{
-            .doc_id = global_id,
-            .score = 1.0,
-            .id = null,
-            .stored_data = null,
-        };
-
-        hits[i - start] = hit;
-    }
-
-    errdefer freeStoredBodies(alloc, hits);
-    if (request.include_stored) try populateStoredHits(alloc, snap, hits, request.diagnostics);
-
-    // Collect aggregations over ALL matching docs (not just the page)
-    var agg_results: []NamedAggResult = &.{};
-    if (request.aggregations.len > 0) {
-        var all_scored = try alloc.alloc(scorer_mod.ScoredHit, doc_ids.len);
-        defer alloc.free(all_scored);
-        for (doc_ids, 0..) |did, i| {
-            all_scored[i] = .{ .doc_id = did, .score = 1.0 };
-        }
-        agg_results = try collectAggregations(alloc, snap, all_scored, request.aggregations);
-    }
-
-    return .{ .alloc = alloc, .hits = hits, .total_hits = total, .aggregations = agg_results };
+    var result = try executeFilterQuery(alloc, snap, .{ .match_all = {} }, request, 1.0);
+    // Preserve the existing match_all response contract.
+    result.cursor = null;
+    return result;
 }
 
 fn executeMatchNone(
@@ -1731,6 +1709,10 @@ fn executeQueryAllScored(
     sub_request.aggregations = &.{};
     sub_request.sort = null;
     sub_request.search_after = null;
+    // This clause supplies every score to its parent. Neither the final
+    // threshold nor tie order applies until clause scores are combined.
+    sub_request.minimum_competitive_score = null;
+    sub_request.tie_rank = null;
     sub_request.graph_queries = &.{};
 
     var result = try execute(alloc, snap, sub_request);
@@ -1773,16 +1755,18 @@ fn buildBaselineScoreMap(
     var stages: [2]query_mod.Filter = undefined;
     var excluded: [2]query_mod.Filter = undefined;
     const filter = filterWithDocNumConstraints(.{ .match_all = {} }, request, &required, &excluded, &stages);
-    var matches = try snap.executeFilterBitmap(alloc, filter.withControl(request.control));
-    defer matches.deinit();
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     var map: ScoreMap = .{};
     errdefer map.deinit(alloc);
-    try request.control.check();
-    try map.ensureTotalCapacity(alloc, @intCast(matches.cardinality()));
-    var it = matches.iterator();
-    while (it.next()) |doc_id| {
-        if (map.count() % 256 == 0) try request.control.check();
-        map.putAssumeCapacity(doc_id, score);
+    var scan = LiveFilterScan.init(snap, filter, request.control, request.doc_num_predicate);
+    defer scan.deinit();
+    while (try scan.nextSegment(scratch)) {
+        if (scan.predicate == null) {
+            try map.ensureUnusedCapacity(alloc, @intCast(scan.matches.?.cardinality()));
+            while (try scan.nextDoc()) |doc| map.putAssumeCapacity(doc, score);
+        } else {
+            while (try scan.nextDoc()) |doc| try map.put(alloc, doc, score);
+        }
     }
     return map;
 }
@@ -1854,67 +1838,15 @@ fn requestHasDocNumConstraints(request: SearchRequest) bool {
     return request.doc_num_predicate != null or request.filter_doc_bitmap != null or request.exclude_doc_bitmap != null or request.filter_doc_nums_positive or request.exclude_doc_nums.len > 0;
 }
 
-fn applyDocNumConstraintsToBitmap(alloc: Allocator, matches: *roaring.RoaringBitmap, request: SearchRequest) !void {
-    try request.control.check();
-    if (request.filter_doc_bitmap) |bitmap| matches.andWith(bitmap);
-    if (request.exclude_doc_bitmap) |bitmap| matches.andNotWith(bitmap);
-    if (request.filter_doc_nums_positive) {
-        var allowed = roaring.RoaringBitmap.init(alloc);
-        errdefer allowed.deinit();
-        // Enumerate the smaller side. A small positive filter must not scan
-        // millions of matches, and a small match set must not scan a huge filter.
-        if (request.filter_doc_nums.len <= matches.cardinality()) {
-            for (request.filter_doc_nums, 0..) |doc_id, visited| {
-                if (visited % 256 == 0) try request.control.check();
-                if (matches.contains(doc_id) and !containsSortedU32(request.exclude_doc_nums, doc_id)) try allowed.add(doc_id);
-            }
-        } else {
-            var iterator = matches.iterator();
-            var visited: usize = 0;
-            while (iterator.next()) |doc_id| : (visited += 1) {
-                if (visited % 256 == 0) try request.control.check();
-                // Bitmaps are already applied. Run the external predicate
-                // exactly once, after all number constraints below.
-                if (containsSortedU32(request.filter_doc_nums, doc_id) and !containsSortedU32(request.exclude_doc_nums, doc_id)) try allowed.add(doc_id);
-            }
-        }
-        matches.deinit();
-        matches.* = allowed;
-    } else if (request.exclude_doc_nums.len <= 64) {
-        for (request.exclude_doc_nums, 0..) |doc_id, visited| {
-            if (visited % 256 == 0) try request.control.check();
-            matches.removeRetainingStorage(doc_id);
-        }
-    } else if (request.exclude_doc_nums.len <= matches.cardinality()) {
-        // Bulk exclusion avoids repeatedly shifting sparse array containers.
-        var excluded = roaring.RoaringBitmap.init(alloc);
-        defer excluded.deinit();
-        for (request.exclude_doc_nums, 0..) |doc_id, visited| {
-            if (visited % 256 == 0) try request.control.check();
-            try excluded.add(doc_id);
-        }
-        matches.andNotWith(&excluded);
-    } else {
-        var allowed = roaring.RoaringBitmap.init(alloc);
-        errdefer allowed.deinit();
-        var iterator = matches.iterator();
-        var visited: usize = 0;
-        while (iterator.next()) |doc_id| : (visited += 1) {
-            if (visited % 256 == 0) try request.control.check();
-            if (!containsSortedU32(request.exclude_doc_nums, doc_id)) try allowed.add(doc_id);
-        }
-        matches.deinit();
-        matches.* = allowed;
-    }
-    if (request.doc_num_predicate) |predicate| {
-        var allowed = roaring.RoaringBitmap.init(alloc);
-        errdefer allowed.deinit();
-        var collector: DocNumberCollector = .{ .docs = &allowed };
-        _ = try collector.appendSegment(matches, 0, predicate, request.control);
-        matches.deinit();
-        matches.* = allowed;
-    }
-    try request.control.check();
+fn afterDocNumConstraints(request: SearchRequest) SearchRequest {
+    var next = request;
+    next.doc_num_predicate = null;
+    next.filter_doc_bitmap = null;
+    next.exclude_doc_bitmap = null;
+    next.filter_doc_nums = &.{};
+    next.filter_doc_nums_positive = false;
+    next.exclude_doc_nums = &.{};
+    return next;
 }
 
 fn requestAllowsDocNum(request: SearchRequest, doc_id: u32) !bool {
@@ -2206,11 +2138,15 @@ const FastTopK = struct {
     }
 
     fn finish(self: *FastTopK) ![]scorer_mod.ScoredHit {
+        return self.alloc.dupe(scorer_mod.ScoredHit, try self.finishBorrowed());
+    }
+
+    fn finishBorrowed(self: *FastTopK) ![]const scorer_mod.ScoredHit {
         try self.flushPending();
         if (self.minimum_competitive_score == null and self.k > 0 and self.hits.items.len < self.k) self.pruned = false;
         try scorer_mod.prepareHits(self.alloc, self.hits.items, self.tie_rank);
         scorer_mod.sortScoredHitsWithRank(self.hits.items, self.tie_rank);
-        return try self.alloc.dupe(scorer_mod.ScoredHit, self.hits.items);
+        return self.hits.items;
     }
 
     fn minCompetitiveScore(self: *const FastTopK) f32 {
@@ -5677,15 +5613,14 @@ fn executeBoolAllHit(
         }
     }
 
-    if (bq.pure_should_optional and bq.must.len == 0) {
-        combined = try buildBaselineScoreMap(alloc, snap, request, 0.0);
+    const uses_baseline = bq.must.len == 0 and (bq.pure_should_optional or bq.should.len == 0);
+    if (uses_baseline) {
+        combined = try buildBaselineScoreMap(alloc, snap, request, if (bq.pure_should_optional) 0.0 else 1.0);
         initialized = true;
     }
 
     if (bq.should.len > 0) {
         if (!initialized) {
-            combined = ScoreMap{};
-            initialized = true;
             var should_counts = std.AutoHashMap(u64, u32).init(alloc);
             defer should_counts.deinit();
             for (bq.should) |sub_query| {
@@ -5748,20 +5683,20 @@ fn executeBoolAllHit(
         }
     }
 
-    if (!initialized) combined = try buildBaselineScoreMap(alloc, snap, request, 1.0);
-
     for (bq.must_not) |sub_query| {
         const sub_hits = try executeQueryAllScored(alloc, snap, sub_query, request);
         defer alloc.free(sub_hits);
         try subtractScoresFromHits(alloc, &combined, sub_hits);
     }
 
-    try applyDocNumConstraintsToScoreMap(alloc, &combined, request);
+    // Both baseline variants already applied the constraints. Optional
+    // clauses and subtraction cannot add keys outside that baseline.
+    if (!uses_baseline) try applyDocNumConstraintsToScoreMap(alloc, &combined, request);
 
     const all_scored = try scoreMapToSortedHits(alloc, combined, bq.boost);
     defer alloc.free(all_scored);
 
-    return buildResult(alloc, snap, all_scored, @intCast(all_scored.len), .exact, request);
+    return buildResult(alloc, snap, all_scored, @intCast(all_scored.len), .exact, afterDocNumConstraints(request));
 }
 
 pub fn searchQueryToFilterArena(alloc: Allocator, sq: SearchQuery) anyerror!query_mod.Filter {
@@ -6317,13 +6252,7 @@ fn buildResult(
         for (scored) |hit| if (try requestAllowsDocNum(request, hit.doc_id)) {
             try filtered.append(alloc, hit);
         };
-        var next = request;
-        next.doc_num_predicate = null;
-        next.filter_doc_bitmap = null;
-        next.exclude_doc_bitmap = null;
-        next.filter_doc_nums = &.{};
-        next.filter_doc_nums_positive = false;
-        next.exclude_doc_nums = &.{};
+        const next = afterDocNumConstraints(request);
         const count = if (filtered.items.len == scored.len) total_count else @as(u32, @intCast(filtered.items.len));
         return buildResult(alloc, snap, filtered.items, count, total_relation, next);
     }
@@ -6344,7 +6273,10 @@ fn buildResult(
         var next = request;
         next.tie_rank = null;
         next.search_after = null;
-        return buildResult(alloc, snap, sorted[start..], total_count, total_relation, next);
+        // Skip cursor predecessors only for the page. Aggregations operate
+        // on the complete set of eligible hits in either tie order.
+        next.offset +|= @intCast(start);
+        return buildResult(alloc, snap, sorted, total_count, total_relation, next);
     }
     // Apply cursor filter: skip all results at or before the cursor position.
     // Scored results are sorted by (score desc, doc_id asc).
@@ -6363,7 +6295,7 @@ fn buildResult(
     const after_cursor = scored[filtered_start..];
     const total: u32 = @intCast(after_cursor.len);
     const start = @min(request.offset, total);
-    const end = @min(start + request.k, total);
+    const end = @min(start +| request.k, total);
     const result_slice = after_cursor[start..end];
 
     var hits = try alloc.alloc(ScoredHit, result_slice.len);
@@ -7083,6 +7015,74 @@ test "bool fallback applies native doc number constraints before allocating base
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     try Check.run(fixed.allocator(), writer.snapshot(), &selected);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ writer.snapshot(), &selected });
+
+    // A storage predicate alone must also narrow the baseline before it
+    // enters the score map, even without an indexed include set.
+    const Gate = struct {
+        visits: usize = 0,
+        fn allows(ctx: *anyopaque, doc: u32) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.visits += 1;
+            return doc == 4095;
+        }
+    };
+    fixed.reset();
+    var gate: Gate = .{};
+    const negative: BoolQuery = .{ .must_not = &.{.{ .match_none = {} }} };
+    var filtered = try executeBoolAllHit(fixed.allocator(), writer.snapshot(), negative, .{
+        .query = .{ .bool_query = negative },
+        .k = 1,
+        .doc_num_predicate = .{ .ptr = &gate, .allows = Gate.allows },
+        .include_stored = false,
+    });
+    defer filtered.deinit();
+    try std.testing.expectEqual(1, filtered.total_hits);
+    try std.testing.expectEqual(1, filtered.hits.len);
+    try std.testing.expectEqual(4095, filtered.hits[0].doc_id);
+    try std.testing.expectEqual(4096, gate.visits);
+}
+
+test "match_all applies native doc number constraints before a deep page without retaining its prefix" {
+    const a = std.testing.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    for (0..2) |part| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var segment = segment_mod.SegmentWriter.init(arena.allocator());
+        defer segment.deinit();
+        for (0..2048) |i| {
+            var id: [32]u8 = undefined;
+            try segment.addStoredDoc(try std.fmt.bufPrint(&id, "row-{d}-{d}", .{ part, i }), "{}");
+        }
+        try writer.addSegment(try segment.build());
+    }
+    const Gate = struct {
+        visits: usize = 0,
+        fn allows(ctx: *anyopaque, doc: u32) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.visits += 1;
+            return doc != 2048;
+        }
+    };
+    for ([_]bool{ false, true }) |gated| {
+        var gate: Gate = .{};
+        var buffer: [64 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+        var page = try execute(fixed.allocator(), writer.snapshot(), .{
+            .query = .{ .match_all = {} },
+            .offset = if (gated) 4093 else 4094,
+            .k = 1,
+            .doc_num_predicate = if (gated) .{ .ptr = &gate, .allows = Gate.allows } else null,
+            .exclude_doc_nums = &.{2047},
+            .include_stored = false,
+        });
+        defer page.deinit();
+        try std.testing.expectEqual(@as(u32, if (gated) 4094 else 4095), page.total_hits);
+        try std.testing.expectEqual(1, page.hits.len);
+        try std.testing.expectEqual(4095, page.hits[0].doc_id);
+        try std.testing.expectEqual(@as(usize, if (gated) 4095 else 0), gate.visits);
+    }
 }
 
 test "bool fallback applies native doc number constraints" {
@@ -8016,6 +8016,17 @@ test "count candidate scan applies live key predicates before its bounded window
     try std.testing.expectEqual(2048, exact.total_hits);
     try std.testing.expectEqual(TotalHitsRelation.exact, exact.total_hits_relation);
 
+    // Cross both a segment and a bitmap append boundary. The window
+    // includes the first ID after the complete tile, exactly once.
+    var tiled = try executeCountCandidateWindow(a, writer.snapshot(), .{ .match_all = {} }, .{
+        .limit = 257,
+        .predicate = predicate,
+    });
+    defer tiled.deinit();
+    try std.testing.expectEqual(257, tiled.hits.len);
+    try std.testing.expectEqual(TotalHitsRelation.gte, tiled.total_hits_relation);
+    for (tiled.hits, 0..) |hit, i| try std.testing.expectEqual(2 * i + 1, hit.doc_id);
+
     var stop = std.atomic.Value(bool).init(false);
     check = .{ .stop = &stop };
     try std.testing.expectError(error.Cancelled, executeCountCandidateWindow(a, writer.snapshot(), .{ .match_all = {} }, .{
@@ -8450,6 +8461,26 @@ test "search with stats aggregation" {
     try std.testing.expectApproxEqAbs(@as(f64, 30.0), stats.max, 0.001);
     try std.testing.expectApproxEqAbs(@as(f64, 60.0), stats.sum, 0.001);
     try std.testing.expectApproxEqAbs(@as(f64, 20.0), stats.avg(), 0.001);
+
+    // Public tie order and cursors affect the page, never the aggregation.
+    const Order = struct {
+        fn rank(_: *const anyopaque, doc: u32) u64 {
+            return 2 - doc;
+        }
+    };
+    var page = try execute(alloc, snap, .{
+        .query = .{ .match_all = {} },
+        .k = 1,
+        .search_after = .{ .doc_id = 2, .score = 1 },
+        .tie_rank = .{ .ptr = snap, .rank = Order.rank },
+        .aggregations = &.{.{ .name = "price_stats", .field = "price", .agg_type = .{ .stats = {} } }},
+    });
+    defer page.deinit();
+    try std.testing.expectEqual(3, page.total_hits);
+    try std.testing.expectEqual(1, page.hits.len);
+    try std.testing.expectEqual(1, page.hits[0].doc_id);
+    try std.testing.expectEqual(3, page.aggregations[0].result.stats.count);
+    try std.testing.expectEqual(60.0, page.aggregations[0].result.stats.sum);
 }
 
 test "search with histogram aggregation" {
@@ -11332,6 +11363,70 @@ test "streaming boolean inherited publication cutoff prunes before payload admis
     try std.testing.expectEqual(TotalHitsRelation.gte, result.total_hits_relation);
     try std.testing.expectEqual(@as(u64, 20), diagnostics.segments_pruned);
     try std.testing.expectEqual(@as(u64, 0), diagnostics.segments_searched);
+}
+
+test "candidate predicates run before constant-score page selection and tie ranking" {
+    const a = std.testing.allocator;
+    const bytes = try buildTestSegmentWithStoredDocs(a, &.{
+        .{ .id = "z", .data = "{}", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+        .{ .id = "b", .data = "{}", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+        .{ .id = "a", .data = "{}", .terms = &.{.{ .term = "hello", .freq = 1, .norm = 10 }} },
+    });
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const Gate = struct {
+        visits: usize = 0,
+        fn allows(ptr: *anyopaque, doc: u32) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.visits += 1;
+            return doc != 2;
+        }
+        fn rank(_: *const anyopaque, doc: u32) u64 {
+            return 2 - doc;
+        }
+    };
+    // The hidden document would win a public-ID tie. The first physical
+    // document is the last eligible one in public order.
+    for ([_]SearchQuery{ .{ .match_all = {} }, .{ .prefix = .{ .field = "title", .prefix = "hel" } } }) |query| {
+        for ([_]bool{ true, false }) |ranked| {
+            var gate: Gate = .{};
+            var page = try execute(a, writer.snapshot(), .{
+                .query = query,
+                .k = 1,
+                .include_stored = false,
+                .doc_num_predicate = .{ .ptr = &gate, .allows = Gate.allows },
+                .tie_rank = if (ranked) .{ .ptr = &gate, .rank = Gate.rank } else null,
+            });
+            defer page.deinit();
+            try std.testing.expectEqual(1, page.hits.len);
+            try std.testing.expectEqual(@as(u32, @intFromBool(ranked)), page.hits[0].doc_id);
+            try std.testing.expectEqual(2, page.total_hits);
+            try std.testing.expectEqual(3, gate.visits);
+            if (query == .match_all) try std.testing.expectEqual(null, page.cursor);
+        }
+    }
+
+    // The competitive threshold applies to the combined score, never to
+    // an individual required clause in the Boolean fallback.
+    const both: BoolQuery = .{ .must = &.{
+        .{ .match_all = {} },
+        .{ .prefix = .{ .field = "title", .prefix = "hel" } },
+    } };
+    var gate: Gate = .{};
+    var combined = try executeBoolAllHit(a, writer.snapshot(), both, .{
+        .query = .{ .bool_query = both },
+        .k = 1,
+        .include_stored = false,
+        .tie_rank = .{ .ptr = &gate, .rank = Gate.rank },
+        .minimum_competitive_score = 1.5,
+    });
+    defer combined.deinit();
+    try std.testing.expectEqual(3, combined.total_hits);
+    try std.testing.expectEqual(1, combined.hits.len);
+    try std.testing.expectEqual(2, combined.hits[0].doc_id);
+    try std.testing.expectEqual(2.0, combined.hits[0].score);
 }
 
 test "candidate predicates run before text top-k in native and fallback scorers" {
