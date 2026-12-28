@@ -280,20 +280,27 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var cut = try core.store.beginReadTxn();
             defer cut.abort();
             const tip = try core.store.lastReplaySequenceFromTxn(&cut, 0);
-            if (tip < through) return true;
+            // Deferring inline work is enough for an older prefix. A
+            // future cursor would become indistinguishable from a valid
+            // one after this append. Check every selected consumer, even
+            // when an earlier consumer already needs ordered replay.
+            var replay = tip != through;
             for (names) |name| {
                 const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
-                    error.ArtifactRepairRequired => return true,
+                    error.ArtifactRepairRequired => {
+                        replay = true;
+                        continue;
+                    },
                     else => return err,
                 };
                 const applied = checkpoint.applied_sequence;
-                if (applied > tip) return true;
-                if (applied >= through) continue;
-                const cfg = core.index_manager.get(name) orelse return true;
+                if (applied > tip) return error.ArtifactRepairRequired;
+                if (replay or applied >= through) continue;
+                const cfg = core.index_manager.get(name) orelse return error.ArtifactRepairRequired;
                 const hint = @import("derived/derived_worker.zig").targetHintForManagedIndex(.{ .name = name, .kind = cfg.kind });
-                if (try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, hint, applied, through) orelse true) return true;
+                replay = try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, hint, applied, through) orelse true;
             }
-            return false;
+            return replay;
         }
 
         pub fn batchInternalPrepared(

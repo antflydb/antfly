@@ -174750,6 +174750,15 @@ test "statement repair no worker graph suffix cannot certify an untrusted checkp
         try std.testing.expectError(error.ArtifactRepairRequired, db.runDerivedUntilTargets(target, &.{"g"}));
         try std.testing.expectEqualDeep(damaged, try apply_state.loadProjectionCheckpoint(a, db.core.store, "g"));
 
+        if (reason == .future) {
+            // A synchronous append must not make N+1 look current simply by
+            // advancing the primary. Fail before the journal can catch up.
+            try std.testing.expectError(error.ArtifactRepairRequired, db.batch(.{ .graph_writes = &.{
+                .{ .index_name = "g", .source = "last", .target = "three", .edge_type = "links" },
+            }, .sync_level = .full_index }));
+            try std.testing.expectEqual(target, db.core.nextDerivedSequence());
+        }
+
         // Restoring the authoritative prefix makes that same tail usable.
         try apply_state.saveProjectionCheckpoint(db.core.store, "g", trusted);
         try runDerivedUntilContext(&ctx, target);
