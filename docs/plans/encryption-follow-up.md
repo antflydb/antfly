@@ -111,6 +111,42 @@ suite membership.
 
 ## Follow-up evidence
 
+### Authorization when a row moves during a read
+
+At `055ad321d1`, [artifact reads](../../zig/pkg/antfly/src/api/http_server.zig)
+use one deadline and check table identity, the current subject row and
+the caller's grants again before returning a dependency report.
+All 41 stripped Debug artifact HTTP tests passed on macOS arm64.
+The [Raft tenant-change case](../../zig/e2e/antfly/test_context_sources_auth.py)
+passed in 10.74 seconds with CLI `112e68edabfa`. Moving the row while
+keeping the same credential and row filter turned both a completed
+report and a wait timeout into HTTP 404. Neither returned source IDs.
+An administrator could read the updated report after processing resumed.
+This run covered dependency reports. Manifest checks have separate tests.
+
+### Retirement across overlapping inventory scopes
+
+At `01c91e4dff`, the [fleet verifier](../../scripts/verify_key_retirement_evidence.py)
+withholds the recovery transport receipt for a scope that fails final
+reconciliation. The tests exercise conflicting current S3 versions and
+a GCS inventory missing a generation listed under a nested prefix.
+Known key dependencies remain visible. The retirement, transport and
+frozen-inventory suites passed all 2,993 tests in 507 seconds with
+macOS arm64 CLI `50a1b7ccd337` and SDK `56a54f87d386`. This includes
+the four mounted handoffs below. Provider responses were simulated.
+
+### Restore measurement checks
+
+At `f242ac9a8b`, [the SDK comparison](../../scripts/bench/embedded_archive_restore.py)
+checks both search passes and every requested graph direction, including
+in the separate cold reader. All 232 offline benchmark tests passed.
+Two macOS arm64 Debug runs with SDK `56a54f87d386` read all 33 and
+65 rows respectively after encrypted restore and again after reopening.
+Both readers verified one incoming and one outgoing edge per row. The
+65-row fixture also ran eight probes per search pass and matched all
+eight dense self-queries at source, restore and reopen. These small
+runs validate the checks only.
+
 ### QuePaxa restore admission and index mutation results
 
 Repeated runs on macOS arm64 exposed a truncated reply to a decoder
