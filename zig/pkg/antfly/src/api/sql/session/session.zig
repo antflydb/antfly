@@ -48,6 +48,20 @@ pub fn cleanupContext(original: operation.RequestContext) operation.RequestConte
     return result;
 }
 
+/// A client's sealed transaction can own multiple lock-release steps.
+/// Use the remaining statement budget for this work, with time to report
+/// its outcome. Unlike emergency cleanup, never disregard cancellation or
+/// extend a short client deadline.
+pub fn completionContext(original: operation.RequestContext) !operation.RequestContext {
+    var bounded = try original.platformDeadline();
+    const limit = cleanupDeadline(platform_time.monotonicNs(), bounded.deadline_ns);
+    // A caller can supply an I/O clock without a deadline. The fallback
+    // is always measured on the platform clock, even in that case.
+    bounded.deadline_io = null;
+    bounded.deadline_ns = @min(bounded.deadline_ns orelse limit, limit);
+    return bounded;
+}
+
 test "SQL command producer native cleanup preserves one bounded live budget and an expired fallback" {
     const now: u64 = 200 * std.time.ns_per_s;
     for ([_]?u64{ null, now - 1, now, now + std.time.ns_per_s }) |deadline| {
@@ -55,6 +69,18 @@ test "SQL command producer native cleanup preserves one bounded live budget and 
     }
     try std.testing.expectEqual(now + 18 * std.time.ns_per_s, cleanupDeadline(now, now + 19 * std.time.ns_per_s));
     try std.testing.expectEqual(now + 29 * std.time.ns_per_s, cleanupDeadline(now, std.math.maxInt(u64)));
+
+    const start = platform_time.monotonicNs();
+    const short = start + 2 * std.time.ns_per_s;
+    const live = start + 20 * std.time.ns_per_s;
+    try std.testing.expectEqual(short, (try completionContext(.{ .deadline_ns = short })).deadline_ns.?);
+    try std.testing.expectEqual(live - std.time.ns_per_s, (try completionContext(.{ .deadline_ns = live })).deadline_ns.?);
+    const fallback = (try completionContext(.{})).deadline_ns.?;
+    try std.testing.expect(fallback >= start + cleanup_timeout_ns);
+    try std.testing.expect(fallback <= platform_time.monotonicNs() + cleanup_timeout_ns);
+    try std.testing.expectError(error.DeadlineExceeded, completionContext(.{ .deadline_ns = start }));
+    var canceled: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Canceled, completionContext(.{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) }));
 }
 
 pub const Coordinator = struct {
@@ -506,11 +532,13 @@ pub const Adapter = struct {
         if (options.isolation != .read_committed and !self.supports_range_guards) return error.SqlRangeTrackingRequired;
         if (options.deferrable and options.isolation == .serializable and options.mode == .read_only) return error.UnsupportedSqlShape;
         const txn_id = transactions.newSessionTxnId(self.node_id);
-        if (self.connection_id) |connection| try self.connectionMutation(scope, .{ .begin = .{
+        // The connection fence is admission. A failed read here has not
+        // started a transaction, but a missing compare reply is ambiguous.
+        if (self.connection_id) |connection| self.connectionMutation(scope, .{ .begin = .{
             .id = connection,
             .expected_revision = self.connection_revision orelse return error.SqlConnectionChanged,
             .txn_id = txn_id,
-        } });
+        } }) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
         const info = self.registry.beginForPrincipalWithSettingsAndId(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
             .database = scope.database,
             .namespace = scope.namespace,

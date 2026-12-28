@@ -13413,22 +13413,58 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 admissions = []
 
                 def begin_if_available(db):
+                    attempt = time.monotonic_ns()
                     try:
                         db.execute("BEGIN")
-                    except psycopg.errors.TooManyConnections:
+                    except psycopg.errors.TooManyConnections as exc:
+                        # Quorum read and command admission failures also use
+                        # 53300. Neither proves the occupied slot survived.
+                        primary = exc.diag.message_primary or ""
+                        detail = json.loads(exc.diag.message_detail or "{}")
+                        if (
+                            not primary.startswith(
+                                "SQL execution capacity is temporarily exhausted."
+                            )
+                            or detail.get("retryable") is not True
+                        ):
+                            exc.add_note(cluster.debug_logs())
+                            raise
                         denials.append(time.monotonic_ns() - started)
                         return False
+                    except psycopg.Error as exc:
+                        elapsed_ms = (time.monotonic_ns() - attempt) // 1_000_000
+                        exc.add_note(f"{backend=} {owner=} {admissions=} {elapsed_ms=}")
+                        exc.add_note(cluster.debug_logs())
+                        raise
                     admissions.append(
                         (
                             time.monotonic_ns() - started,
                             cluster.pgwire_ports.index(db.info.port),
                         )
                     )
-                    db.execute("ROLLBACK")
+                    try:
+                        db.execute("ROLLBACK")
+                    except psycopg.Error as exc:
+                        # The encrypted volume disappears at teardown. Preserve
+                        # the admitting voter and its recovery diagnostics.
+                        rollback_ms = (
+                            time.monotonic_ns() - started - admissions[-1][0]
+                        ) // 1_000_000
+                        exc.add_note(
+                            f"{backend=} {owner=} {admissions=} {rollback_ms=}"
+                        )
+                        exc.add_note(cluster.debug_logs())
+                        raise
                     return True
 
                 def begin_on_new_connection():
-                    with cluster.connect() as db:
+                    try:
+                        connection = cluster.connect()
+                    except psycopg.Error as exc:
+                        exc.add_note(f"startup {backend=} {owner=} {admissions=}")
+                        exc.add_note(cluster.debug_logs())
+                        raise
+                    with connection as db:
                         return begin_if_available(db)
 
                 assert not begin_on_new_connection(), "session limit was ignored"
