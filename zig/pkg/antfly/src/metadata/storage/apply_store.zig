@@ -43755,13 +43755,13 @@ pub const ApplyStore = struct {
     }
 
     fn statementPlacementKey(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, item: anytype) !?[32]u8 {
-        return self.statementSignerTxn(txn, group, incarnation, item, null);
+        return self.statementSignerTxn(txn, group, incarnation, item, null, .apply);
     }
 
     const VoterBinding = struct { table: u64, config: statement_activation.QuePaxaConfig };
 
     fn statementPreparationKey(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, table: u64, route: statement_activation.Range) !?[32]u8 {
-        return self.statementSignerTxn(txn, group, incarnation, route, if (route.quepaxa) |config| .{ .table = table, .config = config } else null);
+        return self.statementSignerTxn(txn, group, incarnation, route, if (route.quepaxa) |config| .{ .table = table, .config = config } else null, .apply);
     }
 
     // Resolve the application and ordered voter roster from replicated
@@ -43820,7 +43820,7 @@ pub const ApplyStore = struct {
         return std.meta.eql(binding.config, try statement_activation.QuePaxaConfig.init(epoch, application, placement.peer_node_ids));
     }
 
-    fn statementSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, item: anytype, binding: ?VoterBinding) !?[32]u8 {
+    fn statementSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, item: anytype, binding: ?VoterBinding, comptime phase: enum { apply, discovery }) !?[32]u8 {
         const expected = item.placement;
         var buf: [192]u8 = undefined;
         const key = try placementKeyForGroup(&buf, group, item.group, expected.node);
@@ -43852,6 +43852,9 @@ pub const ApplyStore = struct {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => false,
             else => return err,
         };
+        // Missing trust is actionable on discovery. Replicated application
+        // must still reject a stale proposal deterministically as a no-op.
+        if (phase == .discovery and !enrolled) return error.StatementStoreRootEnrollmentRequired;
         return if (enrolled) current.replica_root_public_key else null;
     }
 
@@ -43859,16 +43862,20 @@ pub const ApplyStore = struct {
 
     /// Authenticate the responder and voter configuration in one catalog
     /// read. The serving list used to contact a node can already be stale.
-    pub fn verifyMountedStatementOwner(self: *ApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: statement_activation.OwnerProof, budget: StatementBudget) !void {
+    pub fn verifyStatementOwner(self: *ApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: statement_activation.OwnerProof, budget: StatementBudget) !void {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var buf: [160]u8 = undefined;
         const raw = try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group)) orelse return error.InvalidTimelineOwner;
         const identity = try decodeMetadataIncarnationRecord(raw);
-        const config = proof.config() orelse return error.InvalidTimelineOwner;
-        const key = try self.statementSignerTxn(&txn, group, identity.incarnation, .{ .group = shard, .placement = proof.placement }, .{ .table = table, .config = config }) orelse return error.InvalidTimelineOwner;
-        try proof.verifyPrefix(challenge, table, shard, key, config);
+        const binding: ?VoterBinding = if (proof.config()) |config| .{ .table = table, .config = config } else null;
+        const key = try self.statementSignerTxn(&txn, group, identity.incarnation, .{ .group = shard, .placement = proof.placement }, binding, .discovery) orelse return error.InvalidTimelineOwner;
+        if (binding) |mounted| {
+            try proof.verifyPrefix(challenge, table, shard, key, mounted.config);
+        } else {
+            try proof.verify(challenge, table, shard, key);
+        }
         try budget.checkpoint();
     }
 
@@ -73023,9 +73030,9 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         .hash = @splat(42),
         .config = candidate.quepaxa.?,
     }, roots[0], false);
-    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
+    try std.testing.expectError(error.StatementStoreRootEnrollmentRequired, store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
-    try store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{});
+    try store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{});
     // Exercise statement enrollment against a staged split image. The
     // original voter roots and roster are unchanged. Neither the original
     // routed identity nor a private or stale reservation can authorize it.
@@ -73103,11 +73110,11 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         cover[1].range = group;
         try std.testing.expect(try RaftApplyStore.statementCoverTxn(a, &txn, metadata_group, incarnation, table_id, &cover, &.{}, .{}, false, null, null) == null);
     }
-    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, @splat(48), observation, .{}));
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyStatementOwner(metadata_group, table_id, group, @splat(48), observation, .{}));
     var stale_prefix = observation.quepaxa.?;
     stale_prefix.config.roster[0] ^= 1;
     const stale_observation = try statement_activation.OwnerProof.signPrefix(challenge, table_id, group, candidate.placement, candidate.primary_root, stale_prefix, roots[0], false);
-    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, stale_observation, .{}));
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyStatementOwner(metadata_group, table_id, group, challenge, stale_observation, .{}));
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
@@ -73305,7 +73312,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         defer txn.abort();
         try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
     }
-    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
+    try std.testing.expectError(error.InvalidTimelineOwner, store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     const previous_source = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{ .group_id = group, .node_id = 1, .store_id = 101 });
     defer a.free(previous_source);
     try std.testing.expectEqualStrings("null", previous_source);

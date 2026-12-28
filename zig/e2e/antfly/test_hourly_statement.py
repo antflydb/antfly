@@ -4545,6 +4545,48 @@ def parked_worker_recorded(evidence, operation, group, position):
 
 @pytest.mark.skipif(
     os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") != "1",
+    reason="requires a disposable Raft fixture without an enrolled store root",
+)
+def test_statement_late_enrollment(stateful_api):
+    """Registration cannot activate a table. Enrollment resumes the same CREATE."""
+    assert not os.getenv("ANTFLY_STATEFUL_URL")
+    assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+    assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+    api = stateful_api
+    name = "hourly_late_enrollment"
+    path = f"/tables/{name}"
+    config, _ = hourly_config(2, "distributed")
+    pending = api.s.post(api.url + path, json=config, timeout=60)
+    assert pending.status_code == 202, pending.status_code
+    assert pending.json()["status"] == "committed_visibility_pending"
+    api._created_tables.add(name)
+
+    def observe_pending():
+        table = api._check(api._request("GET", path))
+        assert table["statement_ready"] is False
+        assert int(table["table_id"]) > 0
+        return table["table_id"]
+
+    identity = observe_pending()
+    with api._server.metadata_log_path.open("rb") as log:
+        assert any(b"err=StatementStoreRootEnrollmentRequired" in line for line in log)
+    with api._server.data_log_path.open("rb") as log:
+        assert not any(b"operation=runLeannReplicationJob" in line for line in log)
+    api.restart_server()
+    assert observe_pending() == identity
+    enroll_local_owner(api)
+    ready = finish_create_table(api, name, pending)
+    assert ready["table_id"] == identity and ready["statement_ready"] is True
+    hours, _ = hourly_fields()
+    query = hourly_query(hours, "h", 0, False, False)
+    response = api._request("POST", path + "/query", query)
+    fresh_roster(response, 2)
+    result, issue = hourly_query_result(api._check(response))
+    assert issue is None and exact_hourly_total(result, 0)
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") != "1",
     reason="requires a disposable enrolled Raft fixture",
 )
 @pytest.mark.parametrize("create_late", [False, True], ids=["initial", "late"])

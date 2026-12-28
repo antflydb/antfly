@@ -1,10 +1,20 @@
 # Physical store-root enrollment
 
-Hosted initial foreign-key publication, journal-backed logical replication,
-and replica retirement bind owner receipts to an administrator-approved
-physical store root. Ordinary node
-registration advertises the root's public key; it does not approve that key.
-Enroll each participating data store before using these workflows.
+Distributed statement activation, hosted initial foreign-key publication,
+journal-backed logical replication and replica retirement bind owner receipts
+to an administrator-approved physical store root. Registration advertises a
+key. An administrator must enroll each participating data store.
+
+For fresh Raft and QuePaxa tables, enroll the stores **before CREATE**.
+An unenrolled owner prevents the metadata leader from preparing the table.
+The activation log reports `StatementStoreRootEnrollmentRequired`. A committed
+CREATE can return HTTP 202 with `committed_visibility_pending`. Read the
+existing table by name and record its table ID. Complete enrollment below
+and wait for `statement_ready` to become true on that same ID. The leader
+resumes activation from durable state, even after restart. Do not repeat
+the CREATE. A pending table can also indicate other placement or recovery
+work. Check the activation log before changing any enrollment.
+Standalone Lite needs no distributed enrollment for ordinary table creation.
 
 ## Enroll a store
 

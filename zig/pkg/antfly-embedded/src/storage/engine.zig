@@ -714,7 +714,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 101 keeps model replay selection and ordered admission in the storage owner.
 /// Version 102 adds the synchronous failed-prefix cursor to RankedInput.
 /// Version 103 carries per-request catalog timing in the native SearchRequest.
-pub const descriptor_version: u32 = 103;
+/// Version 104 distinguishes missing enrollment during owner proof validation.
+pub const descriptor_version: u32 = 104;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

@@ -228,6 +228,7 @@ flags=(--prefix "$prefix" -Dstatement-timeline=fresh -Dstatement-terminal-trace=
     -Dtest-filter="data runtime repair " \
     -Dtest-filter="data runtime preserves causal repair handoff" \
     -Dtest-filter="graph endpoint cleanup routing" \
+    -Dtest-filter="leann replication skips" \
     -Dtest-filter="data runtime ordered artifact upload handoff retains cursor and admission under pressure" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="published Raft prefix survives driver contention" \
@@ -330,6 +331,7 @@ for required in \
     "data runtime repair backoff allows discovery alongside parked debt" \
     "data runtime repair queue rotates a retained head and resumes only interrupted debt" \
     "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" \
+    "leann replication skips both pending shards and resumes after timeline activation" \
     "metadata runtime repair status downgrade clears state and serviceability proof together" \
     "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" \
     "data runtime ordered artifact upload handoff retains cursor and admission under pressure" \
@@ -689,6 +691,7 @@ for profile in tagged-960-16-10 empty_ranges-960-4-0 backfill-8192-4-0 \
     indexed-8192-4-40 bounded_scan-8192-4-40 plain-8192-4-40; do
     run_profile "$profile"
 done
+ANTFLY_HOURLY_ENROLL_LOCAL=1 run_case test_statement_late_enrollment late-enrollment
 for phase in initial late; do
     ANTFLY_HOURLY_ENROLL_LOCAL=1 run_case "test_hourly_index_activation_write[$phase]" "index-$phase"
 done

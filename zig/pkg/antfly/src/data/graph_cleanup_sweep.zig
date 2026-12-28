@@ -33,6 +33,40 @@ const implementation_tests = if (@hasDecl(@import("antfly_source_root"), "consum
     test "graph endpoint cleanup defers bounded read pressure without hiding corruption or mutation uncertainty" {
         try checkDeferredReads();
     }
+    test "leann replication skips both pending shards and resumes after timeline activation" {
+        const alloc = std.testing.allocator;
+        const realm: [32]u8 = @splat('a');
+        var tables = [_]topology.TableRecord{
+            .{ .table_id = 7, .name = "events", .requires_statement_timeline = true },
+            .{ .table_id = 8, .name = "legacy", .indexes_json = "{\"v\":{\"type\":\"embeddings\",\"algorithm\":\"leann\"}}" },
+        };
+        var ranges = [_]topology.RangeRecord{
+            .{ .table_id = 7, .group_id = 11, .start_key = "", .end_key = "m" },
+            .{ .table_id = 7, .group_id = 12, .start_key = "m" },
+            .{ .table_id = 8, .group_id = 13, .start_key = "" },
+        };
+        var sweep: Sweep = .{};
+        defer sweep.deinit();
+        for ([_]bool{ false, true }) |active| {
+            if (active) tables[0].statement_timeline = try topology.TableRecord.StatementTimeline.derive(realm, 7, 1);
+            sweep.generation = try catalog.RoutingGeneration.create(alloc, .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = if (active) 2 else 1,
+                .tables = &tables,
+                .ranges = &ranges,
+            }, .{});
+            var jobs: usize = 0;
+            while (try sweep.next(alloc, catalog.emptyCatalogSource(), null)) |visit| {
+                try std.testing.expectEqual(0, visit.table.?.indexes_json.len);
+                const eligible = visit.leannTable() != null;
+                try std.testing.expectEqual(active or visit.range.table_id == 8, eligible);
+                if (eligible) jobs += 1;
+            }
+            try std.testing.expectEqual(@as(usize, if (active) 3 else 1), jobs);
+            try std.testing.expect(sweep.generation == null);
+        }
+    }
     test "graph endpoint cleanup routing retains one capture for ten thousand groups and refreshes topology" {
         try checkRoutingSweep();
     }
@@ -63,6 +97,16 @@ pub const Sweep = struct {
     pub const Visit = struct {
         range: topology.RangeRecord,
         table: ?topology.TableRecord,
+
+        // The compact projection omits indexes, but preserves the CREATE
+        // activation gate. A planner cannot read an unactivated owner.
+        // The next generation revisits it without changing other sweeps.
+        pub fn leannTable(visit: *const Visit) ?*const topology.TableRecord {
+            if (visit.table) |*record| {
+                if (!record.awaitingStatementTimeline()) return record;
+            }
+            return null;
+        }
     };
 
     pub fn deinit(self: *Sweep) void {

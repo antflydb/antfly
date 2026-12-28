@@ -16429,7 +16429,7 @@ pub const DataServer = struct {
                 if (self.quepaxa_shards != null) self.leann_replication_sweep.retry_at_ns = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
                 return;
             };
-            const table = visit.table orelse continue;
+            const table = visit.leannTable() orelse continue;
             const route = if (self.quepaxa_shards) |host| host.route(visit.range.group_id) else .raft;
             switch (route) {
                 .unavailable => continue,

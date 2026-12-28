@@ -447,6 +447,8 @@ pub const TableIndexMutationValidation = @import("index_mutation_validation.zig"
 
 /// One native metadata transaction. Missing identity alone proves nothing
 /// about whether a prospective learner has prior application history.
+pub const StatementOwnerStatus = enum { verified, invalid, enrollment_required };
+
 pub const StatementProtocolObservation = struct {
     state: enum { empty, unidentified, initialized },
     checkpoint: ?u64,
@@ -761,7 +763,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_matches: StatementSplitStepCheck,
     statement_split_published: struct { table: u64, decision: [32]u8 },
     statement_activation_matches: struct { table: u64, receipt: [124]u8 },
-    statement_mounted_owner: struct {
+    statement_owner_proof: struct {
         table: u64,
         shard: u64,
         challenge: [32]u8,

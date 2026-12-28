@@ -12461,25 +12461,23 @@ pub const MetadataHttpService = struct {
                             return error.InvalidTimelineOwner;
                         if (copying) {
                             try result.verify(probe.role, probe.signed, table_id, group_id, candidate.replica_root_public_key);
-                        } else if (probe) |signed| {
-                            if (member.record.bootstrap_mode == .quepaxa_genesis) {
-                                if (proof.replacement or selection != .selected or !std.meta.eql(selection.selected.quepaxa, proof.config()))
-                                    return error.InvalidTimelineOwner;
-                                const catalog = svc.projectedStore() orelse return error.MissingMetadataStore;
-                                try catalog.verifyMountedStatementOwner(svc.metadata_group_id, table_id, group_id, signed, proof, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation });
-                            } else try proof.verify(signed, table_id, group_id, candidate.replica_root_public_key);
                         } else {
-                            if (member.record.bootstrap_mode == .quepaxa_genesis) {
-                                if (proof.replacement) {
+                            // Registration selects the contact. Check the current
+                            // placement and enrolled signing identity together
+                            // before proposing PREPARE on either protocol.
+                            const mounted = member.record.bootstrap_mode == .quepaxa_genesis;
+                            if (mounted != (proof.quepaxa != null)) return error.InvalidTimelineOwner;
+                            if (probe != null) {
+                                if (mounted and (proof.replacement or selection != .selected or !std.meta.eql(selection.selected.quepaxa, proof.config())))
+                                    return error.InvalidTimelineOwner;
+                            } else {
+                                if (mounted and proof.replacement) {
                                     if (!drain or proof.drained or preferred == 0 or position.node == preferred) return error.InvalidTimelineOwner;
                                 } else if (proof.drained != drain) return error.InvalidTimelineOwner;
                                 if (selection == .selected and !std.meta.eql(selection.selected.quepaxa, proof.config())) return error.InvalidTimelineOwner;
-                                const catalog = svc.projectedStore() orelse return error.MissingMetadataStore;
-                                try catalog.verifyMountedStatementOwner(svc.metadata_group_id, table_id, group_id, challenge, proof, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation });
-                            } else {
-                                if (proof.drained != drain) return error.InvalidTimelineOwner;
-                                try proof.verify(challenge, table_id, group_id, candidate.replica_root_public_key);
                             }
+                            const catalog = svc.projectedStore() orelse return error.MissingMetadataStore;
+                            try catalog.verifyStatementOwner(svc.metadata_group_id, table_id, group_id, probe orelse challenge, proof, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation });
                         }
                         try self.checkpoint();
                         return result;

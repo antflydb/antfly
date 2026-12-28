@@ -1276,6 +1276,17 @@ compare-and-swap on the table definition.
    the baseline, recovery must roll forward or explicitly restore to a
    new lineage. Never clear the fence on timeout.
 
+### Enrolling the owners
+
+[Enroll each physical store root](../operations/store-root-enrollment.md)
+before creating distributed tables. A registered address tells the leader
+where to ask for a proof. The metadata owner verifies that proof against
+the current placement, root enrollment and, for QuePaxa, the voter roster
+in one read transaction. A missing enrollment stops an activation attempt
+before PREPARE. Replicated application still checks the signer and placement
+independently. A missing or displaced signer there leaves the durable state
+unchanged. Retry the marked table after enrollment, including after a restart.
+
 ### Recovering the activation plan
 
 The Raft prepare and activate operations reserve tags 117 and 118. A

@@ -457,14 +457,18 @@ pub const RaftApplyStore = struct {
         return base;
     }
 
-    pub fn verifyMountedStatementOwner(self: *RaftApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: @import("../metadata/storage/statement_activation.zig").OwnerProof, budget: ProjectionBudget) !void {
-        const matched = try self.controlledProjection(bool, self.alloc, group, .{ .statement_mounted_owner = .{
+    pub fn verifyStatementOwner(self: *RaftApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: @import("../metadata/storage/statement_activation.zig").OwnerProof, budget: ProjectionBudget) !void {
+        const status = try self.controlledProjection(contract.StatementOwnerStatus, self.alloc, group, .{ .statement_owner_proof = .{
             .table = table,
             .shard = shard,
             .challenge = challenge,
             .proof = proof,
         } }, budget);
-        if (!matched) return error.InvalidTimelineOwner;
+        switch (status) {
+            .verified => {},
+            .invalid => return error.InvalidTimelineOwner,
+            .enrollment_required => return error.StatementStoreRootEnrollmentRequired,
+        }
     }
 
     pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: @import("../metadata/storage/statement_activation.zig").Intent, budget: ProjectionBudget) !void {

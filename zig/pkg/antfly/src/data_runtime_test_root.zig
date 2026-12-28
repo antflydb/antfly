@@ -6288,7 +6288,7 @@ const QuePaxaWorkHandoff = struct {
             const proof = try successor.proveDrainedOwner(request, plan, digest, signer);
             {
                 const Projection = @import("metadata/storage/raft_apply_contract.zig").CatalogProjectionRequest;
-                const check = Projection{ .statement_mounted_owner = .{
+                const check = Projection{ .statement_owner_proof = .{
                     .table = plan.table,
                     .shard = group,
                     .challenge = digest,
@@ -6299,7 +6299,7 @@ const QuePaxaWorkHandoff = struct {
                 var decoded = try std.json.parseFromSlice(Projection, a, wire, .{});
                 defer decoded.deinit();
                 try std.testing.expectEqualDeep(check, decoded.value);
-                const received = decoded.value.statement_mounted_owner;
+                const received = decoded.value.statement_owner_proof;
                 try received.proof.verifyPrefix(received.challenge, received.table, received.shard, signer.public_key, proof.config().?);
             }
             try std.testing.expectEqualDeep(recovered.hash, proof.quepaxa.?.hash);
