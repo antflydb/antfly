@@ -3635,7 +3635,7 @@ pub const HealthSource = struct {
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_table_count", "gauge", "Tables present in the most recent runtime-status refresh snapshot", self.data_server.runtime_status_refresh_last_table_count.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_group_count", "gauge", "Local groups present in the most recent runtime-status refresh snapshot", self.data_server.runtime_status_refresh_last_group_count.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_db_opens", "gauge", "DB opens performed by the most recent runtime-status refresh run", self.data_server.runtime_status_refresh_last_db_opens.load(.monotonic));
-        try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_skipped_db_opens", "gauge", "DB opens skipped by the most recent runtime-status refresh run because the refresh budget was exhausted", self.data_server.runtime_status_refresh_last_skipped_db_opens.load(.monotonic));
+        try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_skipped_db_opens", "gauge", "Learner DB opens deferred by the most recent bounded runtime-status refresh", self.data_server.runtime_status_refresh_last_skipped_db_opens.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_placeholder_group_count", "gauge", "Placeholder group statuses published by the most recent runtime-status refresh run", self.data_server.runtime_status_refresh_last_placeholder_group_count.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_data_runtime_status_refresh_last_duration_ns", "gauge", "Duration of the most recent runtime-status refresh run in monotonic nanoseconds", self.data_server.runtime_status_refresh_last_duration_ns.load(.monotonic));
         try health_metrics.appendPromMetric(writer, "antfly_data_provisioned_root_refresh_active", "gauge", "Whether provisioned replica-root refresh is currently active", if (self.data_server.provisioned_root_refresh_active.load(.acquire)) 1 else 0);
@@ -11052,6 +11052,7 @@ pub const DataServer = struct {
     runtime_status_refresh_last_group_count: std.atomic.Value(u64) = .init(0),
     runtime_status_refresh_last_db_opens: std.atomic.Value(u64) = .init(0),
     runtime_status_refresh_last_skipped_db_opens: std.atomic.Value(u64) = .init(0),
+    runtime_status_refresh_resume_group: std.atomic.Value(u64) = .init(0),
     runtime_status_refresh_last_placeholder_group_count: std.atomic.Value(u64) = .init(0),
     runtime_status_refresh_last_duration_ns: std.atomic.Value(u64) = .init(0),
     local_split_key_generation: std.atomic.Value(u64) = .init(1),
@@ -11539,17 +11540,40 @@ pub const DataServer = struct {
         skipped_db_opens: usize = 0,
         placeholder_group_count: usize = 0,
         deferred_group_count: usize = 0,
+        resume_group: u64 = 0,
+        next_group: u64 = 0,
+
+        // Resume only the cold learner probes. Group order, resident
+        // observations and placement checks remain unchanged. A removed
+        // learner must not cost the remaining groups a whole refresh.
+        fn resumeLearnerOpens(self: *@This(), cursor: u64, groups: []const RuntimeStatusGroupIndex.Group) void {
+            if (cursor == 0 or self.max_db_opens == 0) return;
+            for (groups) |group| {
+                if (group.group_id != cursor) continue;
+                if (group.replay_target != null) self.resume_group = cursor;
+                return;
+            }
+        }
+
+        fn visitGroup(self: *@This(), group_id: u64) void {
+            // Advance even if this group is now resident, blocked or no
+            // longer eligible to open at its replay barrier.
+            if (self.resume_group == group_id) self.resume_group = 0;
+        }
 
         fn canOpenDb(self: *const @This()) bool {
             return self.db_opens < self.max_db_opens;
         }
 
-        fn recordOpen(self: *@This()) void {
+        fn takeLearnerOpen(self: *@This(), group_id: u64) bool {
+            if (self.resume_group != 0 or !self.canOpenDb()) {
+                self.skipped_db_opens += 1;
+                if (self.resume_group == 0 and self.next_group == 0 and self.max_db_opens != 0)
+                    self.next_group = group_id;
+                return false;
+            }
             self.db_opens += 1;
-        }
-
-        fn recordSkippedOpen(self: *@This()) void {
-            self.skipped_db_opens += 1;
+            return true;
         }
 
         fn recordPlaceholder(self: *@This()) void {
@@ -47463,6 +47487,9 @@ pub const DataServer = struct {
             return stats;
         };
         defer collection.deinit(self.alloc);
+        // A rejected-table retry shares the remaining budget, but only
+        // the complete catalog walk can select the next window.
+        if (max_db_opens != 0) self.runtime_status_refresh_resume_group.store(budget.next_group, .monotonic);
         const snapshots = collection.snapshots;
         stats.db_opens = @intCast(budget.db_opens);
         stats.skipped_db_opens = @intCast(budget.skipped_db_opens);
@@ -47617,6 +47644,8 @@ pub const DataServer = struct {
             snapshot.ranges,
         );
         defer groups.deinit(self.alloc);
+        if (table_filter == null)
+            budget.resumeLearnerOpens(self.runtime_status_refresh_resume_group.load(.monotonic), groups.groups);
 
         var snapshots = std.ArrayListUnmanaged(runtime_status.TableRuntimeSnapshot).empty;
         errdefer {
@@ -47682,6 +47711,7 @@ pub const DataServer = struct {
         }
         for (local_groups) |group| {
             const group_id = group.group_id;
+            budget.visitGroup(group_id);
 
             // Startup catch-up owns a managed writer before it advertises its
             // target. Snapshot that existing owner first: this is an O(1)
@@ -47697,31 +47727,23 @@ pub const DataServer = struct {
                 try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 continue;
             }
-            if (try self.snapshotCachedActiveStartupGroupStatus(table.name, group_id, active_target)) |cached| {
-                var status = cached;
-                self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try appendOwnedRuntimeStatus(self.alloc, &items, status);
-                continue;
-            }
-            if (self.shouldSkipActiveStartupGroupStatusOpen(table.name, group_id, active_target)) {
-                // Never consume the only runtime-status wake merely because a
-                // lifecycle owner is active. Publish a schema-derived stale
-                // observation now so remote control planes retain the group,
-                // and force a later pass to obtain authoritative facts after
-                // the exclusive operation drains.
+            const startup_active = self.shouldSkipActiveStartupGroupStatusOpen(table.name, group_id, active_target);
+            if (startup_active or self.hasReadBlockingActivityBestEffort(table.name, group_id)) {
+                // A second poll may find the first poll's placeholder, or
+                // settled counters fenced by a newer target. Neither is a
+                // fresh owner observation. Retain the wake until the active
+                // group can be sampled without competing for its writer.
                 budget.recordDeferred();
-                try self.appendCachedOrSyntheticRuntimeStatus(&items, table, group_id, .stale, budget);
-                continue;
-            }
-            if (self.hasReadBlockingActivityBestEffort(table.name, group_id)) {
                 if (try self.provisioned_storage.runtime_status_cache.snapshotGroupStatus(self.alloc, table.name, group_id)) |cached| {
                     var status = cached;
-                    self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
+                    if (status.metadata.source != .synthetic_config)
+                        status.relabel(.cached_snapshot, status.metadata.freshness, status.metadata.updated_at_ns);
+                    if (!startup_active) self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
                     try appendOwnedRuntimeStatus(self.alloc, &items, status);
-                    continue;
-                }
-                if (try self.syntheticConfiguredRuntimeStatus(self.alloc, table, group_id)) |synthetic| {
+                } else if (startup_active) {
+                    try self.appendCachedOrSyntheticRuntimeStatus(&items, table, group_id, .stale, budget);
+                } else if (try self.syntheticConfiguredRuntimeStatus(self.alloc, table, group_id)) |synthetic| {
                     var status = synthetic;
                     self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
@@ -47735,8 +47757,7 @@ pub const DataServer = struct {
             // under the refresh budget only after Raft has applied the barrier.
             if (group.replay_target) |target| {
                 if (self.data_raft != null and (self.localDataRaftAppliedIndex(group_id) orelse 0) >= target) {
-                    if (budget.canOpenDb()) {
-                        budget.recordOpen();
+                    if (budget.takeLearnerOpen(group_id)) {
                         const source = try self.ensureKernelOwnerSource();
                         const observed = source.runtimeStatusGroupAtRoot(self.alloc, group_id, table.name, .{
                             .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
@@ -47752,7 +47773,7 @@ pub const DataServer = struct {
                             try appendOwnedRuntimeStatus(self.alloc, &items, status);
                             continue;
                         }
-                    } else budget.recordSkippedOpen();
+                    }
                     budget.recordDeferred();
                 }
             }
@@ -48034,16 +48055,6 @@ pub const DataServer = struct {
         const target = active_target orelse return false;
         if (target.group_id != group_id) return false;
         return std.mem.eql(u8, target.table_name, table_name);
-    }
-
-    fn snapshotCachedActiveStartupGroupStatus(
-        self: *DataServer,
-        table_name: []const u8,
-        group_id: u64,
-        active_target: ?ActiveStartupCatchUpTarget,
-    ) !?runtime_status.LocalTableRuntimeStatus {
-        if (!self.shouldSkipActiveStartupGroupStatusOpen(table_name, group_id, active_target)) return null;
-        return try self.provisioned_storage.runtime_status_cache.snapshotGroupStatus(self.alloc, table_name, group_id);
     }
 
     fn requestLocalGroupStatusRefreshWithSources(
@@ -67943,6 +67954,64 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_last_group_count.load(.monotonic));
         }
 
+        test "data runtime rotates bounded learner status opens past unavailable owners" {
+            const limit = runtime_status_refresh_max_db_opens_per_run;
+            const count = 2 * limit + 1;
+            var groups: [count]RuntimeStatusGroupIndex.Group = undefined;
+            for (&groups, 0..) |*group, i| group.* = .{
+                .table_id = if (i < limit) 1 else 2,
+                .group_id = @intCast(i + 1),
+                .replay_target = 7,
+            };
+            // All probes fail and every owner stays cold, including the
+            // first full budget of learners. Every group still gets a turn.
+            var attempted: [count]bool = @splat(false);
+            var cursor: u64 = 0;
+            for (0..3) |pass| {
+                var budget = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = limit };
+                budget.resumeLearnerOpens(cursor, &groups);
+                for (groups, 0..) |group, i| {
+                    budget.visitGroup(group.group_id);
+                    if (budget.takeLearnerOpen(group.group_id)) {
+                        try std.testing.expectEqual(pass, i / limit);
+                        try std.testing.expect(!attempted[i]);
+                        attempted[i] = true;
+                    }
+                    budget.recordDeferred();
+                }
+                try std.testing.expectEqual(@min(limit, count - pass * limit), budget.db_opens);
+                try std.testing.expectEqual(count - budget.db_opens, budget.skipped_db_opens);
+                cursor = budget.next_group;
+            }
+            for (attempted) |opened| try std.testing.expect(opened);
+            try std.testing.expectEqual(0, cursor);
+
+            // A resident cursor group consumes no open. Its next eligible
+            // sibling inherits the slot even if the first owner still fails.
+            var warm = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 1 };
+            warm.resumeLearnerOpens(2, &groups);
+            warm.visitGroup(1);
+            try std.testing.expect(!warm.takeLearnerOpen(1));
+            warm.visitGroup(2);
+            warm.visitGroup(3);
+            try std.testing.expect(warm.takeLearnerOpen(3));
+            warm.visitGroup(4);
+            try std.testing.expect(!warm.takeLearnerOpen(4));
+            try std.testing.expectEqual(4, warm.next_group);
+
+            var removed = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 1 };
+            removed.resumeLearnerOpens(4, groups[0..3]);
+            removed.visitGroup(1);
+            try std.testing.expect(removed.takeLearnerOpen(1));
+
+            var disabled = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 0 };
+            disabled.resumeLearnerOpens(1, &groups);
+            disabled.visitGroup(1);
+            try std.testing.expect(!disabled.takeLearnerOpen(1));
+            try std.testing.expectEqual(0, disabled.db_opens);
+            try std.testing.expectEqual(0, disabled.next_group);
+        }
+
         test "data runtime keeps status refresh dirty for non-startup async index work" {
             var catch_up_indexes = [_]antfly.db.types.DBIndexStats{.{
                 .name = "full_text_index_v0",
@@ -84751,6 +84820,74 @@ fn implementationTests() type {
             try std.testing.expectEqual(runtime_status.RuntimeStatusSource.synthetic_config, docs_cached.items[0].metadata.source);
             try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.stale, docs_cached.items[0].metadata.freshness);
             try std.testing.expect((try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "logs")) == null);
+
+            // An unchanged placeholder must not consume the pending refresh.
+            _ = server.runRuntimeStatusRefreshWithBudget(0);
+            try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+
+            // Retain idle counts across a blocked observation without
+            // advertising the cached snapshot as a new writer publication.
+            const cache = &server.provisioned_storage.runtime_status_cache;
+            var published: runtime_status.LocalTableRuntimeStatus = .{
+                .group_id = 77,
+                .metadata = .{ .source = .startup_catch_up, .freshness = .fresh, .target_observation_revision = 4 },
+                .stats = .{ .doc_count = 1, .source_doc_count = 18 },
+            };
+            try publishRuntimeStatusGroupForTest(cache, "docs", published);
+            cache.markGroupTargetObservationPending("docs", 77, 5);
+            {
+                // One deferred parent must not spend a sibling's open
+                // budget or prevent collection of its independent facts.
+                var sibling = published;
+                sibling.group_id = 78;
+                sibling.metadata.source = .live_writer_publish;
+                sibling.stats.source_doc_count = 12;
+                try publishRuntimeStatusGroupForTest(cache, "docs", sibling);
+                var budget = DataServer.RuntimeStatusRefreshBudget{ .max_db_opens = 1 };
+                var target = (try server.snapshotProvisionedStartupCatchUpTarget()).?;
+                defer target.deinit(alloc);
+                var snapshot = (try server.collectOwnedRuntimeSnapshotForTable(
+                    &.{ .{ .table_id = 7, .group_id = 77 }, .{ .table_id = 7, .group_id = 78 } },
+                    .{ .table_id = 7, .name = "docs" },
+                    target,
+                    &budget,
+                )).?;
+                defer snapshot.deinit(alloc);
+                try std.testing.expectEqual(1, budget.deferred_group_count);
+                try std.testing.expect(budget.canOpenDb());
+                try std.testing.expectEqual(0, budget.skipped_db_opens);
+                try std.testing.expectEqual(2, snapshot.statuses.items.len);
+                const parent = snapshot.statuses.items[0];
+                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.cached_snapshot, parent.metadata.source);
+                try std.testing.expect(!parent.metadata.target_observation_complete);
+                const child = snapshot.statuses.items[1];
+                try std.testing.expectEqual(78, child.group_id);
+                try std.testing.expectEqual(12, child.stats.source_doc_count);
+                try std.testing.expect(child.metadata.target_observation_complete);
+            }
+            published.metadata.source = .live_writer_publish;
+            try publishRuntimeStatusGroupForTest(cache, "docs", published);
+            server.provisioned_startup_catch_up_active.store(false, .release);
+            {
+                var activity = server.write_source.tryBeginGroupRefreshActivity("docs", 77) orelse return error.TestUnexpectedResult;
+                defer activity.deinit();
+                _ = server.runRuntimeStatusRefreshWithBudget(0);
+                try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+                var pending = (try cache.snapshotGroupStatus(alloc, "docs", 77)).?;
+                defer pending.deinit(alloc);
+                try std.testing.expectEqual(18, pending.stats.source_doc_count);
+                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.cached_snapshot, pending.metadata.source);
+                try std.testing.expect(!pending.metadata.target_observation_complete);
+            }
+            published.metadata.target_observation_revision = 5;
+            try publishRuntimeStatusGroupForTest(cache, "docs", published);
+            _ = server.runRuntimeStatusRefreshWithBudget(0);
+            try std.testing.expect(!server.runtime_status_dirty.load(.acquire));
+            try std.testing.expectEqual(0, server.runtime_status_refresh_failed.load(.monotonic));
+            try std.testing.expectEqual(0, server.runtime_status_refresh_last_db_opens.load(.monotonic));
+            var final = (try cache.snapshotGroupStatus(alloc, "docs", 77)).?;
+            defer final.deinit(alloc);
+            try std.testing.expect(final.metadata.target_observation_complete);
         }
 
         test "data runtime status refresh reuses managed writer snapshot instead of reopening table db" {
