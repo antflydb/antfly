@@ -3722,21 +3722,18 @@ pub const ProvisionedTableReadSource = struct {
             return @ptrCast(@alignCast(raw));
         }
 
-        fn publishedRemote(self: *@This()) bool {
-            const remote = self.prepared_remote orelse return false;
+        fn independentPublication(self: *const @This()) bool {
             return self.published_admission and !self.needs_primary and self.graph_indexes.len == 0 and
-                self.catalog_fence.route.execution == .replicated and self.catalog_fence.statement_timeline != null and
-                remote.published_supported;
+                self.catalog_fence.route.execution == .replicated and self.catalog_fence.statement_timeline != null;
         }
 
-        fn publishedLocal(self: *@This()) bool {
-            // Only the independent ranked reader owns a native visibility
-            // window. A join companion or a graph snapshot still needs
-            // the stronger admission path until it shares that window.
-            return self.route == .local and !self.needs_primary and self.graph_indexes.len == 0 and
-                self.catalog_fence.route.execution == .replicated and self.catalog_fence.statement_timeline != null and
-                self.source.read_safety_barrier.vtable.published_prefix != null and
-                self.published_admission;
+        fn publishedRemote(self: *const @This()) bool {
+            return self.route == .remote and self.independentPublication();
+        }
+
+        fn publishedLocal(self: *const @This()) bool {
+            return self.route == .local and self.independentPublication() and
+                self.source.read_safety_barrier.vtable.published_prefix != null;
         }
 
         fn waitPosition(raw: *anyopaque, applied: u64, duration: u64) !?sc.ProgressWake {
@@ -3801,9 +3798,11 @@ pub const ProvisionedTableReadSource = struct {
                     // preparation. A successful pin transferred ownership.
                     self.releasePreparation();
                     self.prepared_remote = try Client.Ranked.prepareTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, self.graph_indexes.len != 0, self.telemetry_statement_id);
-                    // Preparation negotiates capabilities and holds no reader.
-                    // Older owners still need quorum admission before capture.
-                    if (self.consistency != .stale and !self.publishedRemote()) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
+                    // An independent publication never falls back to an exported
+                    // fence. Joins and graph reads acquire their companion proof.
+                    if (self.publishedRemote()) {
+                        if (!self.prepared_remote.?.local_pin_supported) return error.UnsupportedQueryRequest;
+                    } else if (self.consistency != .stale) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
                 },
             }
         }
@@ -3830,8 +3829,7 @@ pub const ProvisionedTableReadSource = struct {
         fn pinPublished(raw: *anyopaque) !?sc.Reader(RoutedRankedPin) {
             const self = get(raw);
             if (!self.publishedRemote()) return null;
-            const remote = &self.prepared_remote.?;
-            if (!remote.local_pin_supported) return null;
+            const remote = if (self.prepared_remote) |*prepared| prepared else return error.SqlStatementSnapshotRequired;
             try remote.pinPublished();
             const entry = sc.Reader(RoutedRankedPin){
                 .proof = remote.proof,

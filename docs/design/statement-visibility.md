@@ -1256,15 +1256,16 @@ new activation. Never infer these transitions from a wall clock.
 
 For readers already bound to the exact primary revision by native
 statement admission, carry the owner's closed suffix in the internal
-ranked-read reply. The prepare response advertises support and the pin
-request echoes the capability. An unmigrated owner omits the field for strict
-legacy decoders. A migrated owner declines a pin from a coordinator
-that did not negotiate the window, including when the history is empty.
-Encode endpoints as fixed-width, big-endian logical
-instants. Bind the reply to the range incarnation, routing and table
-lineage. An absent field denotes legacy capability. An empty suffix
-denotes a migrated owner without admissible history. Neither permits
-interpolating history across a gap. A future reader that does its own
+ranked-read reply. Every timeline-bound prepare and pin
+requires a logical window. An independent remote published read must
+also support pinning at the owner's applied prefix. Reject incomplete
+proofs before acquiring readers. A combined graph or join capture still
+needs the matching companion fence.
+
+Encode endpoints as fixed-width, big-endian logical instants. Bind each
+window to the range incarnation, routing and table lineage. Missing
+evidence is a protocol error. An empty suffix supplies no usable instant.
+Never interpolate history across a gap. A future reader that does its own
 delta evaluation must first prove complete coverage at that revision.
 
 After releasing acquisition fences, intersect the pinned intervals.
@@ -1321,7 +1322,7 @@ ordered entry format in `common/data_raft_protocol.zig`. A numeric version
 alone is insufficient because the release branches can assign different
 meanings to it. Raft requires the matching `statement_v1` profile and
 batch floor. QuePaxa requires the mounted profile and its own floor.
-Both must support drain, installation, resolution and retirement before
+Both must support installation, resolution and retirement before
 the first transaction. Check the profile, floor and authoritative lineage
 at admission, apply and snapshot import. An unsupported process advertises
 zero. Reject a missing clock proof even if all replacement replicas omit it.
@@ -1330,8 +1331,8 @@ Fresh groups may lack a numeric native snapshot floor. Keep inspection
 read-only. After verifying the durable preparation, placement and replica
 capabilities, serialize a protocol barrier with the existing group upgrade
 owner. Wait for application outside the Raft mutex. Reacquire the mount,
-position, signed plan and membership evidence before draining. On a follower
-the barrier, drain and install can share a Ready. Check the floor in log
+position, signed plan and membership evidence before installing. On a
+follower the barrier and install can share a Ready. Check the floor in log
 order inside the projection transaction. A later barrier cannot admit an
 earlier command.
 
@@ -1353,9 +1354,9 @@ compare-and-swap on the table definition.
 2. Reserve a nonreusable epoch under the expected metadata incarnation,
    table generation and definition fingerprint. Replicate a pending fence
    with the ordered contiguous range cover, owner placements and baseline
-   instant. Stop new legacy admissions. Allow decisions already owed to
-   drain. A successor must resume this intent after a lost reply.
-3. Each owner rechecks legacy transaction debt in the same primary write
+   instant. CREATE keeps public work fenced throughout preparation.
+   A successor must resume this intent after a lost reply.
+3. Each owner rechecks outstanding transaction debt in the same primary write
    transaction that installs the baseline and ordered apply receipt.
    A pending BEGIN is debt even without any rows. A duplicate baseline
    must match the applied term, index and instant. Later progress cannot
@@ -1490,11 +1491,12 @@ The maintenance caller identifies a table by metadata incarnation,
 table ID, expected transition generation and definition fingerprint.
 The metadata leader obtains the sorted range cover and validates it
 against the durable membership in a single storage read. A new lineage
-starts at tick one. This is a logical floor for the sealed legacy state,
-independent of the local Raft positions. No query starts a migration.
+starts at tick one independently of the local consensus positions.
+Hidden restore rows belong to this initial baseline. No ordinary query
+can initialize an unmarked table.
 
 Before reserving a table, probe each serving data leader. Check all
-applying peers, the current configuration and legacy transaction debt.
+applying peers, the current configuration and outstanding transactions.
 A probe signs the logical cut, table, group, term, placement and primary
 root. It cannot certify installation. The leader repeats admission at
 installation because writes and configuration changes can race discovery.
@@ -1504,20 +1506,22 @@ for a new receipt.
 
 ### Fencing writes before activation
 
-A metadata preparation alone cannot stop a forwarded BEGIN racing an
-installation. Before installing any range, append a separate drain command
-on every data group. Require an empty unapplied suffix, the exact append
-permit, a current leader and a verified pending digest. Persist the logical
-cut with the raw apply watermark. Block new transaction enrollment from
-the moment the barrier enters the log, including after elections. Continue
-to admit resolution and cleanup. A signed drain response binds its own
-phase. Never substitute a discovery response or an installation receipt.
+The CREATE reservation rejects ordinary reads and writes until every
+owner attests the same installation. The metadata leader dispatches the
+prepared cover directly. There is no separate cluster-wide drain round.
 
-After the last group drains, recheck the mounted predecessor and outstanding
-debt at install. The drain alone has no native position. Native snapshots
-include its digest even before installation. Reject snapshots dropping
-that digest or installing another cut. When the installed route is present,
-it supersedes the temporary admission rule and must match the drain.
+Raft accepts only a local exact-slot install with a matching permit,
+a current leader, an empty unapplied suffix and the required decoder
+floor. An install in the suffix immediately fences forwarded writers.
+Projection stages the logical digest, route, head and apply watermark
+together. A conflicting marker or missing predecessor rejects the cut.
+
+A QuePaxa voter first seals its work-token prefix under the accepted
+intent. It rechecks the mounted prefix at install. A retry can recover
+a sealed prefix or an applied receipt, including after owner replacement.
+A replacement needs the current signed placement before it can install.
+Both engines reject snapshots that drop the digest or change its cut.
+A discovery response cannot substitute for an installation receipt.
 
 Host recovery can revisit an install after native rows or idle closes
 already committed. Require exact agreement with the projected install,

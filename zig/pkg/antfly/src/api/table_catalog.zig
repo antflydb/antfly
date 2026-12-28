@@ -2238,7 +2238,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     /// Installation precedes the metadata CAS. Derive exactly the epoch
     /// ordinary writers will see from the same complete sorted ranges.
     pub fn preparedFence(self: *const @This(), name: []const u8, route: CatalogGroupRoute, timeline: @FieldType(metadata_api.CatalogRouteFence, "statement_timeline"), budget: RoutingBudget) !metadata_api.CatalogRouteFence {
-        if (self.statement_timeline != null or timeline == null or !self.coversKeyspace()) return error.InvalidTableTransitionFence;
+        if (!self.requires_statement_timeline or self.statement_timeline != null or timeline == null or !self.coversKeyspace()) return error.InvalidTableTransitionFence;
         const current = findTableByName(self.snapshot.value.tables, name) orelse return error.TableNotFound;
         if (current.table_id != self.table_id or current.requires_statement_timeline != self.requires_statement_timeline or current.statement_timeline != null) return error.InvalidTableTransitionFence;
         var projected = current.*;
@@ -5109,12 +5109,17 @@ fn consumerTests() type {
                 const unmarked = routing.fenceForRoute(left);
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(unmarked, .{}));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(pending.fenceForRoute(left), .{}));
-                const install = try routing.preparedFence("docs", left, timeline, .{});
+                try std.testing.expectError(error.InvalidTableTransitionFence, routing.preparedFence("docs", left, timeline, .{}));
+                try std.testing.expectError(error.InvalidTableTransitionFence, pending.preparedFence("docs", left, timeline, .{}));
+                var reserved = State.tables;
+                reserved[0].requires_statement_timeline = true;
+                pending.snapshot.value.tables = &reserved;
+                const install = try pending.preparedFence("docs", left, timeline, .{});
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(install, .{}));
                 var stripped = install;
                 stripped.topology_epoch = routing.topology_epoch;
                 try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(stripped, .{}));
-                var published = State.tables[0];
+                var published = reserved[0];
                 published.statement_timeline = timeline;
                 try std.testing.expect(install.topology_epoch != routing.topology_epoch);
                 try std.testing.expectEqual(topologyEpochFromSortedRanges(published, routing.ranges), install.topology_epoch);

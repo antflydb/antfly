@@ -19,7 +19,7 @@ to look up prior results and superseded designs.
 
 | Capability | Main implementation | Evidence still required |
 | --- | --- | --- |
-| Simplification | Main uses one decoder vote, durable format and decision path. The query publication archive is removed. | Test both consensus engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
+| Simplification | Main uses one decoder vote, durable format and decision path. There is no query publication archive or cross-shard migration round. CREATE publishes one complete, signed cover. | Test direct Raft install, QuePaxa prefix handoff and both engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
 | Native visibility | Raft and QuePaxa initialize a durable timeline on CREATE. Lite keeps its existing native path. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
 | Statement execution | Primary, index and temporal readers belong to one statement. Exact fallback keeps the same cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |

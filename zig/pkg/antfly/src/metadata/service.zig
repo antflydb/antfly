@@ -12523,29 +12523,6 @@ pub const MetadataHttpService = struct {
                 return null;
             }
 
-            /// Every leader must commit the same admission barrier before
-            /// any primary installs. Once drained, failover cannot reopen BEGIN.
-            fn drainOwners(self: *const @This(), a: std.mem.Allocator, plan: TimelineActivation.Intent) !void {
-                const svc = self.service;
-                const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-                const group = svc.metadata_group_id;
-                const digest = try plan.digest(a);
-                const table = try store.getTable(a, group, plan.table) orelse return error.TableNotFound;
-                const placements = try store.listPlacementIntents(a, group);
-                defer store.freePlacementIntents(a, placements);
-                const stores = try store.listStores(a, group);
-                defer store.freeStores(a, stores);
-                for (plan.ranges) |route| {
-                    const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, true, .{ .selected = route });
-                    if (found) |proof| {
-                        if (proof.drained and !proof.replacement and std.meta.eql(proof.placement, route.placement) and proof.primary_root == route.primary_root) continue;
-                    }
-                    try self.checkpoint();
-                    if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
-                    return error.ReadUnavailable;
-                }
-            }
-
             fn captureOwners(self: *const @This(), a: std.mem.Allocator, table_id: u64, name: []const u8, expected: [32]u8, budget: anytype, pending: ?*u64) !TimelineActivation.Intent {
                 const svc = self.service;
                 const group = svc.metadata_group_id;
@@ -13040,7 +13017,7 @@ pub const MetadataHttpService = struct {
     /// Only the CREATE queue starts new work. A replacement leader resumes
     /// by table id alone. Do not hold a catalog lock across RPCs.
     fn activateStatementFor(self: anytype, table_id: u64, initial: ?ActivationRequest, installer: StatementInstaller, context: api_operation.RequestContext) !void {
-        var phase: enum { admission, capture, validate, prepare, confirm_prepare, drain, collect, activate, confirm_activation } = .admission;
+        var phase: enum { admission, capture, validate, prepare, confirm_prepare, collect, activate, confirm_activation } = .admission;
         errdefer std.log.debug("statement activation deferred phase={s}", .{@tagName(phase)});
         const Driver = ActivationDriverFor(@TypeOf(self.*));
         const request = try context.platformDeadline();
@@ -13091,8 +13068,6 @@ pub const MetadataHttpService = struct {
         const bytes = pending orelse return error.MissingStatementPreparation;
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (initial) |expected| try expected.check(plan);
-        phase = .drain;
-        try driver.drainOwners(a, plan);
         phase = .collect;
         const command = try TimelineActivation.collect(a, group, table_id, bytes, &driver);
         phase = .activate;
@@ -24034,6 +24009,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
             fn inspect(ptr: *anyopaque, node: u64, group_id: u64, _: []const u8, table_id: u64, challenge: [32]u8, _: u64, drain: bool) !?activation.OwnerProof {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 if (node != 1 or group_id != 100 or table_id != 99) return error.InvalidTimelineOwner;
+                if (drain and std.mem.allEqual(u8, &self.active, 0)) return error.UnexpectedEnrollmentRound;
                 return try activation.OwnerProof.signPhase(challenge, table_id, group_id, .{ .node = 1, .store = 1, .root = 1, .replica = 1, .version = 1 }, 42, 3, self.signer, drain);
             }
 

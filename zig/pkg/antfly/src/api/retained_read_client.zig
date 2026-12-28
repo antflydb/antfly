@@ -234,16 +234,21 @@ pub const Client = struct {
             var parsed = try std.json.parseFromSlice(rpc.Response, a, response.body, .{});
             defer parsed.deinit();
             client.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-            if (reserve_scope and parsed.value.sequence & rpc.ranked_scope_capability == 0) return error.UnsupportedQueryRequest;
-            value.scope_pending = reserve_scope;
-            value.graph_keys_supported = parsed.value.sequence & rpc.ranked_graph_keys_capability != 0;
-            value.published_supported = parsed.value.sequence & rpc.ranked_published_capability != 0;
-            const required = rpc.ranked_local_pin_capability | rpc.ranked_window_capability | rpc.ranked_published_capability;
-            value.local_pin_supported = !reserve_scope and (parsed.value.sequence & required) == required;
-            value.placement_supported = (parsed.value.sequence & rpc.ranked_placement_capability) != 0;
-            value.window_capability = parsed.value.sequence & rpc.ranked_window_capability;
-            value.background_supported = (parsed.value.sequence & rpc.ranked_background_capability) != 0;
+            try value.acceptCapabilities(parsed.value.sequence, route.statement_timeline != null, reserve_scope);
             return value;
+        }
+
+        fn acceptCapabilities(self: *@This(), offered: u64, timeline: bool, reserve_scope: bool) !void {
+            const required = (if (timeline) rpc.ranked_window_capability else 0) | (if (reserve_scope) rpc.ranked_scope_capability else 0);
+            if (offered & required != required) return error.UnsupportedQueryRequest;
+            self.scope_pending = reserve_scope;
+            self.graph_keys_supported = offered & rpc.ranked_graph_keys_capability != 0;
+            self.published_supported = offered & rpc.ranked_published_capability != 0;
+            const published = rpc.ranked_local_pin_capability | rpc.ranked_window_capability | rpc.ranked_published_capability;
+            self.local_pin_supported = timeline and !reserve_scope and (offered & published) == published;
+            self.placement_supported = offered & rpc.ranked_placement_capability != 0;
+            self.window_capability = offered & rpc.ranked_window_capability;
+            self.background_supported = offered & rpc.ranked_background_capability != 0;
         }
 
         pub fn pin(self: *@This(), fence: reads.StatementReadFence) !void {
@@ -1117,6 +1122,27 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
+        test "retained read client search cohort requires advertised windows on timeline routes" {
+            const window = rpc.ranked_window_capability;
+            const published = rpc.ranked_published_capability | rpc.ranked_local_pin_capability;
+            var ranked = Client.Ranked{ .client = undefined, .proof = undefined };
+            try ranked.acceptCapabilities(0, false, false);
+            try std.testing.expectEqual(0, ranked.window_capability);
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.acceptCapabilities(0, true, false));
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.acceptCapabilities(published, true, false));
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.acceptCapabilities(rpc.ranked_scope_capability, true, true));
+            try std.testing.expectError(error.UnsupportedQueryRequest, ranked.acceptCapabilities(window, true, true));
+            try ranked.acceptCapabilities(window | rpc.ranked_scope_capability, true, true);
+            try std.testing.expect(ranked.scope_pending and !ranked.local_pin_supported);
+            for ([_]u64{ window, window | rpc.ranked_published_capability, window | rpc.ranked_local_pin_capability }) |offer| {
+                try ranked.acceptCapabilities(offer, true, false);
+                try std.testing.expectEqual(window, ranked.window_capability);
+                try std.testing.expect(!ranked.local_pin_supported);
+            }
+            try ranked.acceptCapabilities(window | published, true, false);
+            try std.testing.expect(ranked.local_pin_supported);
+        }
+
         test "retained read client rejects graph decisions from another pin or with a missing key" {
             const Peer = struct {
                 reply: rpc.GraphDecisions,

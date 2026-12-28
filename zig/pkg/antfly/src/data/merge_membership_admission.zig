@@ -100,9 +100,8 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
         installs(context.proposed_entries[0].data))) return error.MembershipChangeFenced;
     var installing = false;
     var changing_seal = false;
-    // A retained drain fences immediately, even across leader change. It
-    // becomes eligible for installation only after both apply watermarks
-    // cover it and the local owner has issued the exact installation permit.
+    // A standalone work-prefix seal belongs to a mounted voter. Even if
+    // observed after a handoff, it cannot authorize a Raft install.
     var draining = observed.statement_drain != null;
     var fenced = observed.source_scope != null or observed.receiver != null;
     var pending_configuration = context.pending_conf_index > context.applied_index;
@@ -151,21 +150,23 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
             pending_configuration = true;
         } else if (entry.data.len != 0 and changing_seal) {
             return error.MembershipChangeFenced;
-        } else if (@import("statement_route.zig").changesRoute(entry.data) or drains(entry.data)) {
+        } else if (drains(entry.data)) {
+            // A mounted work-prefix seal has no authority on a Raft group.
+            return error.MembershipChangeFenced;
+        } else if (@import("statement_route.zig").changesRoute(entry.data)) {
             if (context.origin != .local or uncertain or installing or fenced)
                 return error.MembershipChangeFenced;
             if (pending_configuration) return error.PendingConfChange;
             if (context.conf_state.voters_outgoing.len != 0) return error.MustLeaveJointFirst;
-            if (installs(entry.data) or drains(entry.data)) {
-                // Only the ordered pair drain -> install is legal here.
-                if (observed.installed() or drains(entry.data) == draining) return error.MembershipChangeFenced;
+            if (installs(entry.data)) {
+                if (observed.installed() or draining) return error.MembershipChangeFenced;
             } else {
                 const retained = (successor orelse return error.MembershipChangeFenced) == .retained;
                 if (draining or retained != observed.installed() or retained != observed.isSealed() or
                     retained != (observed.statement_target != null)) return error.MembershipChangeFenced;
             }
             // Each transition is its own append. A legacy row in the
-            // unapplied suffix could otherwise invalidate the drained cut.
+            // unapplied suffix could otherwise move the reserved position.
             if (context.proposed_entries.len != 1 or lower != context.retained_entries.len or
                 observed.applied_index != context.applied_index) return error.MembershipChangeFenced;
             if (comptime @hasField(raft.ProposalAdmission.Context, "request_id")) {
@@ -392,9 +393,12 @@ fn checkConfigurationOrder() !void {
     try std.testing.expect(needsObservation(context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, "other"));
+    try checkWithInstall(alloc, plain, context, install);
+    context.origin = .forwarded;
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
+    context.origin = .local;
     const drained: Observation = .{ .applied_index = 3, .statement_drain = @as([32]u8, @splat(1)) };
-    try checkWithInstall(alloc, drained, context, install);
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, drained, context, install));
     context.proposed_entries = &.{ config, pending };
     try std.testing.expectError(error.PendingConfChange, checkWithInstall(alloc, plain, context, install));
     for ([_]raft.Entry{ config, merge, pending }) |other| {
@@ -501,7 +505,7 @@ fn checkStatementDrain() !void {
     try std.testing.expect(needsObservation(context.proposed_entries));
     try std.testing.expectError(error.MembershipChangeFenced, check(alloc, plain, context));
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, install));
-    try checkWithInstall(alloc, plain, context, drain);
+    try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, drain));
     context.origin = .forwarded;
     try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, plain, context, drain));
     context.origin = .local;
@@ -523,11 +527,7 @@ fn checkStatementDrain() !void {
             context.proposed_entries = &.{barrier};
             try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, observed, context, drain));
             context.proposed_entries = &.{activation};
-            if (forwarded or observed.statement_drain == null) {
-                try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, observed, context, install));
-            } else {
-                try checkWithInstall(alloc, observed, context, install);
-            }
+            try std.testing.expectError(error.MembershipChangeFenced, checkWithInstall(alloc, observed, context, install));
         }
     }
     // Compaction dropped the drain entry. The applied marker alone fences.

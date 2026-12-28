@@ -3722,6 +3722,16 @@ pub const ApplyStore = struct {
                                 if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
                                     try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
                             }
+                        } else {
+                            // Raft seals CREATE at the exact install slot. A mounted
+                            // voter must already hold its ordered work-prefix seal.
+                            const selected = for (installation.?.intent.ranges) |range| {
+                                if (range.group == owner.group) break range;
+                            } else return error.InvalidTimelineOwner;
+                            if (selected.quepaxa == null) {
+                                if (drain != null) return error.InvalidTimelinePosition;
+                                drain = installation.?.record.logical_digest;
+                            }
                         }
                         statement_effect = installation.?.record.installed;
                         continue;
@@ -5827,7 +5837,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         defer alloc.free(stop);
         try std.testing.expectError(error.InvalidTimelineRecord, control.decodeDrain(alloc, 92, stop));
         const gate = @TypeOf(first){ .term = 1, .index = 29, .entry_type = .normal, .data = stop };
-        const together = [_]replication_apply.DecodedCommittedEntry{ gate, first, entries[0], entries[1] };
+        const together = [_]replication_apply.DecodedCommittedEntry{ first, entries[0], entries[1] };
         // Use a fresh root with no committed route. Even a duplicate
         // installation in this Ready must unwind the owned decode.
         var scratch = std.testing.tmpDir(.{});
@@ -5837,20 +5847,21 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         var empty = try docstore.DocStore.open(alloc, path.ptr, .{});
         defer empty.close();
         const fresh = ApplyStore.StatementPrefix{ .store = &empty, .group = 91 };
-        const fold = try ApplyStore.describeDecodedEntries(fresh, alloc, &together, 28, true, null);
+        try std.testing.expectError(error.InvalidTimelinePosition, ApplyStore.describeDecodedEntries(fresh, alloc, &.{ gate, first }, 28, true, null));
+        const fold = try ApplyStore.describeDecodedEntries(fresh, alloc, &together, 29, true, null);
         defer ApplyStore.freeEntryMetadata(alloc, fold);
         try std.testing.expectEqualDeep(intent.logicalDigest(), fold.drain.?);
         try std.testing.expectEqualDeep(route.*, fold.install.?.record);
-        try std.testing.expectEqualDeep(metadata.operations, fold.operations[2..]);
-        // A follower can apply the floor and both controls in a single
+        try std.testing.expectEqualDeep(metadata.operations, fold.operations[1..]);
+        // A follower can apply the floor and the install in a single
         // Ready. A later floor must never authorize an earlier control.
         const floor = @import("../../common/data_raft_protocol.zig").statement_v1_batch_floor;
         const wire_floor = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
         defer alloc.free(wire_floor);
-        const upgrade = @TypeOf(first){ .term = 1, .index = 28, .entry_type = .normal, .data = @constCast(wire_floor) };
-        const upgraded = try ApplyStore.describeDecodedEntries(fresh, alloc, &.{ upgrade, gate, first }, 27, true, null);
+        const upgrade = @TypeOf(first){ .term = 1, .index = 29, .entry_type = .normal, .data = @constCast(wire_floor) };
+        const upgraded = try ApplyStore.describeDecodedEntries(fresh, alloc, &.{ upgrade, first }, 28, true, null);
         defer ApplyStore.freeEntryMetadata(alloc, upgraded);
-        try std.testing.expectEqual(3, upgraded.operations.len);
+        try std.testing.expectEqual(2, upgraded.operations.len);
         var projection = std.heap.ArenaAllocator.init(alloc);
         defer projection.deinit();
         const a = projection.allocator();

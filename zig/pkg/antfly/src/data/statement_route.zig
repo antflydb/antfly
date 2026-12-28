@@ -225,7 +225,7 @@ const Install = struct {
     descriptor: Descriptor,
 };
 
-/// Durable legacy admission barrier. No primary position is assigned.
+/// QuePaxa work-prefix seal. No primary position is assigned.
 pub const Drain = struct {
     statement_v1: []const u8 = "drain",
     decoder: u16 = install_format,

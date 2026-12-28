@@ -6023,8 +6023,12 @@ const QuePaxaWorkHandoff = struct {
         stage = "drain";
         for (&reads, 0..) |*read, i| cuts[i] = try host.drainBaseline(read.*, cuts[i], plan, digest);
         stage = "install";
+        // The fixture seeds hidden rows before exposing the CREATE reservation.
+        tables[0].requires_statement_timeline = true;
+        var prepared = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer prepared.deinit(a);
         for (&reads, 0..) |*read, i| {
-            read.fence = try routing.preparedFence(binding.table, routing.resolveRouteForKey(keys[i]).?, try plan.timeline(), .{});
+            read.fence = try prepared.preparedFence(binding.table, prepared.resolveRouteForKey(keys[i]).?, try plan.timeline(), .{});
             _ = try host.installBaseline(read.*, cuts[i], plan, digest);
         }
         tables[0].statement_timeline = try plan.timeline();
@@ -6405,7 +6409,7 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.ShardWorkChanged, original.acquireWork(group, .none));
             const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
             const signer = local.storage_db_root_signing_identity.State{ .root_incarnation = members[0].root_incarnation, .seed = @splat(16), .public_key = keys.public_key.toBytes() };
-            const proof = try original.inspectLegacyOwner(cold, @splat(42), signer);
+            const proof = try original.inspectInitialOwner(cold, @splat(42), signer);
             const current = try original.observeBaseline(cold);
             try proof.verifyPrefix(@splat(42), binding.table_id, group, signer.public_key, current.config);
             try std.testing.expectEqual(current.index, proof.quepaxa.?.index);
@@ -6470,8 +6474,8 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(cut.index, try voters[0].replica.appliedIndex());
             const initial_keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
             const initial_signer = local.storage_db_root_signing_identity.State{ .root_incarnation = cut.placement.root, .seed = @splat(16), .public_key = initial_keys.public_key.toBytes() };
-            try std.testing.expectEqual(.legacy, try original.baselinePhase(group));
-            const probe = try original.inspectLegacyOwner(request, plan.logicalDigest(), initial_signer);
+            try std.testing.expectEqual(.uninstalled, try original.baselinePhase(group));
+            const probe = try original.inspectInitialOwner(request, plan.logicalDigest(), initial_signer);
             try probe.verifyPrefix(plan.logicalDigest(), plan.table, group, initial_signer.public_key, cut.config);
             try std.testing.expect(!probe.drained);
             try std.testing.expectError(error.InvalidTableTransitionFence, original.prepareDrain(request, plan, @splat(42), initial_signer));
@@ -6486,7 +6490,7 @@ const QuePaxaWorkHandoff = struct {
             const abandoned_digest = try abandoned.digest(a);
             const alternate = try original.prepareDrain(request, abandoned, abandoned_digest, initial_signer);
             try std.testing.expect(alternate.replacement and !alternate.drained);
-            try std.testing.expectEqual(.legacy, try original.baselinePhase(group));
+            try std.testing.expectEqual(.uninstalled, try original.baselinePhase(group));
             try std.testing.expectEqual(cut.index, try voters[0].replica.appliedIndex());
             const rebound_plan = try alternate.successor(a, abandoned, group, initial_signer.public_key);
             defer a.free(rebound_plan.ranges);
@@ -6548,7 +6552,10 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expect(rebound.sameCut(plan));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());
             const accepted = try rebound.digest(a);
-            request.fence = try routing.preparedFence(binding.table, routing.resolveRouteForKey("doc").?, try rebound.timeline(), .{});
+            tables[0].requires_statement_timeline = true;
+            var reserved = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+            defer reserved.deinit(a);
+            request.fence = try reserved.preparedFence(binding.table, reserved.resolveRouteForKey("doc").?, try rebound.timeline(), .{});
             try std.testing.expectError(error.InvalidTimelineOwner, successor.installBaseline(request, recovered, plan, digest));
             try std.testing.expectError(error.ApplicationDecoderUnavailable, successor.installBaseline(request, recovered, rebound, accepted));
             try std.testing.expectEqual(committed.index, try voters[1].replica.appliedIndex());

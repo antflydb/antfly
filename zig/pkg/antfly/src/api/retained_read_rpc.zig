@@ -220,10 +220,8 @@ pub const Request = struct {
 
 const native_page = @import("retained_read_page.zig");
 
-// ranked_prepare has no page sequence. Its sequence slot carries a
-// capability mask so a strict legacy JSON decoder can still parse the
-// reply. Legacy owners send zero. Never probe an unadvertised operation
-// on a retained token, since a protocol error invalidates that pin.
+// ranked_prepare has no page sequence. Its sequence slot advertises
+// available operations. Timeline routes require a logical window.
 pub const ranked_placement_capability: u64 = 1;
 pub const ranked_background_capability: u64 = 2;
 pub const ranked_window_capability: u64 = 4;
@@ -250,6 +248,8 @@ fn localPublishedPin(input: Request) !bool {
         return true;
     }
     if ((input.operation == .ranked_pin) != (input.ranked_capture != null)) return error.InvalidRetainedReadQuery;
+    if (input.operation == .ranked_pin and input.sequence != 0 and input.sequence != ranked_window_capability)
+        return error.InvalidRetainedReadQuery;
     return false;
 }
 
@@ -269,6 +269,34 @@ test "retained read client search cohort disambiguates published pins from expor
     try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
     request.sequence = ranked_window_capability;
     try std.testing.expect(!try localPublishedPin(request));
+    request.sequence |= ranked_scope_capability;
+    try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
+    request.sequence = 0;
+    try std.testing.expect(!try localPublishedPin(request));
+
+    // An incompatible coordinator must fail before borrowing either token.
+    const a = std.testing.allocator;
+    var resources = try registry.Registry.init(a, std.testing.io, 1, 2, 2, std.time.ns_per_s);
+    defer resources.deinit();
+    const realm: [32]u8 = @splat('a');
+    const owner: owner_mod.Owner = .{ .registry = &resources, .source = .{
+        .ptr = &resources,
+        .route_fence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = realm,
+            .catalog_revision = 1,
+            .table_id = 2,
+            .topology_epoch = 4,
+            .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } },
+            .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 2, 1),
+        },
+        .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined },
+    } };
+    const scope: registry.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = request.schema_version };
+    request.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+    try std.testing.expectError(error.RetainedReadScopeChanged, execute(a, owner, scope, "rows", request));
+    request.sequence = ranked_window_capability;
+    try std.testing.expectError(error.RetainedReadNotFound, execute(a, owner, scope, "rows", request));
     request.ranked_capture = null;
     try std.testing.expectError(error.InvalidRetainedReadQuery, localPublishedPin(request));
 }
@@ -278,15 +306,17 @@ pub const GraphDecisions = struct {
     allowed: []const bool,
 };
 
-fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
-    // A migrated owner cannot let an older coordinator certify this pin
-    // using only its physical revision, even when every replica is current.
-    if (revision.visibility_window != null and capabilities & ranked_window_capability == 0)
-        return error.RetainedReadScopeChanged;
-    return encode(alloc, .{ .ranked_revision = revision, .sequence = capabilities & ranked_local_pin_capability });
+fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, lineage: ?[16]u8, local_pin: bool) ![]u8 {
+    // pinPublished verifies its own timeline before releasing the short
+    // fence. An exported fence must prove the same route at handoff.
+    if (!local_pin) {
+        const observed: ?[16]u8 = if (revision.visibility_window) |window| window.lineage else null;
+        if (!std.meta.eql(lineage, observed)) return error.RetainedReadScopeChanged;
+    }
+    return encode(alloc, .{ .ranked_revision = revision, .sequence = if (local_pin) ranked_local_pin_capability else 0 });
 }
 
-test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
+test "retained read client search cohort binds exported ranked windows to the catalog lineage" {
     const a = std.testing.allocator;
     const clock = @import("antfly_local_sources").storage_statement_read_fence.timeline;
     const rev = owner_mod.Owner.RankedRevision{
@@ -298,21 +328,26 @@ test "retained read client search cohort negotiates logical intervals with stric
         .sequence_domain = @splat(2),
         .visibility_window = clock.Window.init(@splat(1), @splat(2), try clock.Interval.point(try clock.Time.tick(100).next()), 2, 3),
     };
-    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, 0));
+    const lineage = rev.visibility_window.?.lineage;
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, null, false));
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, @as([16]u8, @splat(3)), false));
+    var physical = rev;
+    physical.visibility_window = null;
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, physical, lineage, false));
+    const bytes = try rankedReply(a, physical, null, false);
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "visibility_window") == null);
+
     var empty = rev;
     empty.visibility_window.?.since = @splat(0);
     empty.visibility_window.?.upper = @splat(0);
-    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, empty, ranked_placement_capability));
-    var old = rev;
-    old.visibility_window = null;
-    const legacy = try rankedReply(a, old, 0);
-    defer a.free(legacy);
-    try std.testing.expect(std.mem.indexOf(u8, legacy, "visibility_window") == null);
-    const modern = try rankedReply(a, rev, ranked_window_capability);
-    defer a.free(modern);
-    var parsed = try std.json.parseFromSlice(Response, a, modern, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualDeep(rev, parsed.value.ranked_revision.?);
+    for ([_]owner_mod.Owner.RankedRevision{ rev, empty }) |expected| {
+        const encoded = try rankedReply(a, expected, lineage, false);
+        defer a.free(encoded);
+        var parsed = try std.json.parseFromSlice(Response, a, encoded, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(expected, parsed.value.ranked_revision.?);
+    }
 }
 
 pub const Response = struct {
@@ -459,12 +494,15 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
         },
         .ranked_pin => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
+            const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
+            const lineage: ?[16]u8 = if (route.statement_timeline) |timeline| timeline.lineage else null;
+            if (lineage != null and input.sequence == 0) return error.RetainedReadScopeChanged;
             const revision = if (local_pin)
                 try owner.pinPublished(scope, token, input.connection, deadline)
             else
                 try owner.pinRanked(scope, token, input.ranked_capture.?);
             errdefer owner.registry.close(token, scope) catch {};
-            return rankedReply(alloc, revision, input.sequence);
+            return rankedReply(alloc, revision, lineage, local_pin);
         },
         .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {
             const token = input.token orelse return error.InvalidRetainedReadToken;

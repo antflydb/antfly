@@ -26999,7 +26999,7 @@ pub const DataServer = struct {
     }
 
     fn inspectStatementOwner(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool) anyerror!ActivationControl.OwnerProof {
-        return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, drain, true, false) catch |err| {
+        return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, drain, false) catch |err| {
             if (trace_statement_rounds)
                 std.log.warn("statement discovery owner group={d} deadline={d} drain={} err={s}", .{ group, deadline, drain, @errorName(err) });
             return err;
@@ -27007,7 +27007,7 @@ pub const DataServer = struct {
     }
 
     fn inspectStatementBarrier(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, nonce: [32]u8, deadline: u64) anyerror!ActivationControl.OwnerProof {
-        return inspectStatementPhase(ptr, group, table, table_id, nonce, deadline, false, false, true);
+        return inspectStatementPhase(ptr, group, table, table_id, nonce, deadline, false, true);
     }
 
     fn authorizeMountedBarrier(ptr: *anyopaque, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) anyerror!antfly.metadata_http_routes.StatementBarrierGrant {
@@ -27015,9 +27015,9 @@ pub const DataServer = struct {
         return self.barrierAuthority(a, input, request);
     }
 
-    fn inspectStatementPhase(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool, allow_upgrade: bool, barrier: bool) anyerror!ActivationControl.OwnerProof {
+    fn inspectStatementPhase(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool, barrier: bool) anyerror!ActivationControl.OwnerProof {
         var challenge = digest;
-        var ready = drain;
+        var ready = false;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -27026,7 +27026,8 @@ pub const DataServer = struct {
         const fence = try self.statementGroupFence(a, table, group, deadline);
         // A signed discovery on an activated route is read-only. Never
         // permit a legacy drain or protocol raise through this path.
-        if (fence.table_id != table_id or (barrier and fence.statement_timeline == null) or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
+        if ((!fence.requires_statement_timeline and fence.statement_timeline == null) or
+            fence.table_id != table_id or (barrier and fence.statement_timeline == null) or (drain and fence.statement_timeline != null)) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
             .unavailable => return error.ReadUnavailable,
@@ -27058,13 +27059,13 @@ pub const DataServer = struct {
                         .round = digest,
                         .signer = identity,
                     });
-                } else if (stage == .legacy and !drain)
-                    try mounted.inspectLegacyOwner(read, digest, identity)
+                } else if (stage == .uninstalled and !drain)
+                    try mounted.inspectInitialOwner(read, digest, identity)
                 else blk: {
                     const prepared = try self.loadDrainPreparation(a, table, table_id, digest, deadline);
                     if (prepared.table != table_id) return error.InvalidTimelineOwner;
                     switch (stage) {
-                        .legacy => break :blk try mounted.prepareDrain(read, prepared, digest, identity),
+                        .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, identity),
                         .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, identity),
                         .installed => {
                             read.fence = try self.projectStatementGroupFence(a, table, group, deadline, try prepared.timeline());
@@ -27080,6 +27081,9 @@ pub const DataServer = struct {
                 return result;
             },
         };
+        // Only a mounted voter can attest a sealed work prefix. Raft
+        // installs the CREATE marker and route at a single log position.
+        if (drain) return error.InvalidTimelineOwner;
         const before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
@@ -27103,46 +27107,6 @@ pub const DataServer = struct {
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const ns = fence.route.identity_namespace;
         if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelineOwner;
-        if (drain) {
-            const intent = try self.loadDrainPreparation(a, table, table_id, digest, deadline);
-            const range = for (intent.ranges) |r| {
-                if (r.group == group) break r;
-            } else return error.InvalidTimelineOwner;
-            if (!std.meta.eql(range.placement, placement) or range.primary_root != binding.root or
-                range.shard != ns.shard_id or range.range != ns.range_id or
-                !std.meta.eql(try intent.digest(a), digest)) return error.InvalidTimelineOwner;
-            if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor) {
-                if (!allow_upgrade) return error.NativeSnapshotRequired;
-                try self.raiseStatementFloor(a, group, table, before, preflight, deadline);
-                // The barrier advanced the applied position. Reacquire the
-                // descriptor, owner proof, placement and decoder evidence.
-                return inspectStatementPhase(ptr, group, table, table_id, digest, deadline, true, false, false);
-            }
-            const logical = intent.logicalDigest();
-            var observed = try store.observeMergeMembership(a, group);
-            if (!observed.installed() and observed.statement_drain == null) {
-                const bytes = try std.json.Stringify.valueAlloc(a, @import("statement_route.zig").Drain{
-                    .group = group,
-                    .table_id = table_id,
-                    .logical = logical,
-                    .preparation = digest,
-                }, .{});
-                const local_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
-                const token = proposed: {
-                    if (!try statementLock(&self.data_raft_mutex, deadline)) return error.ReadUnavailable;
-                    defer self.data_raft_mutex.unlock();
-                    var accepted: ?u64 = null;
-                    try self.appendStatementInstallLocked(group, before, preflight, digest, bytes, local_deadline, &accepted);
-                    break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
-                };
-                defer apply.cancelRegisteredApplyOutcome(token);
-                try self.waitForLocalRaftBatchApply(token, local_deadline, null);
-                if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
-                observed = try store.observeMergeMembership(a, group);
-            }
-            if (!observed.installed() and !std.meta.eql(observed.statement_drain orelse return error.ReadUnavailable, logical))
-                return error.InvalidTableTransitionFence;
-        }
         if (store.installedStatementRoute(a, group)) |record| {
             defer record.deinit();
             // Before activation reconstruct the prepared epoch. Afterwards
@@ -27475,7 +27439,9 @@ pub const DataServer = struct {
             .mounted => |mounted| {
                 if (range.quepaxa == null) return error.InvalidTimelineOwner;
                 phase = .route;
-                const prepared = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
+                var snapshot = try self.statementRouting(alloc, table, deadline, .none);
+                defer snapshot.deinit(alloc);
+                const prepared = try statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, try intent.timeline());
                 const source = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
                 const expires = source.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
                 phase = .descriptor;
@@ -27484,14 +27450,24 @@ pub const DataServer = struct {
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
                 const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, runtime_io, self.write_source.replica_root_dir);
                 phase = .apply;
-                const receipt = try mounted.deliverBaseline(.{
+                var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = source,
                     .table = table,
                     .descriptor = descriptor,
                     .fence = prepared,
                     .participant = null,
                     .deadline_ns = deadline,
-                }, intent, digest, identity);
+                };
+                // Hand off work-token authority to the durable ordered prefix
+                // at this voter. A retry resumes from the prefix or receipt.
+                if (try mounted.baselinePhase(group) == .uninstalled) {
+                    read.fence = try statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, null);
+                    const proof = try mounted.prepareDrain(read, intent, digest, identity);
+                    if (!proof.drained or proof.replacement or !std.meta.eql(proof.placement, range.placement) or
+                        proof.primary_root != range.primary_root) return error.InvalidTimelineOwner;
+                    read.fence = prepared;
+                }
+                const receipt = try mounted.deliverBaseline(read, intent, digest, identity);
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
                     else => return error.ReadUnavailable,
@@ -27504,10 +27480,21 @@ pub const DataServer = struct {
         phase = .route;
         const fence = try self.projectStatementGroupFence(alloc, table, group, deadline, try intent.timeline());
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const before = try self.captureStatementProof(group, deadline);
+        var before = try self.captureStatementProof(group, deadline);
         const apply = try self.readTransactionBarrier(group, deadline);
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         const store = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        // The durable decoder floor belongs to the group. A new group
+        // starts without one, even though all voters speak the current
+        // protocol. Recapture the apply proof after its ordered barrier.
+        if (try store.raftBatchProtocolVersionForRequest(group) < @import("../common/data_raft_protocol.zig").statement_v1_batch_floor) {
+            const selected = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(selected, range.placement)) return error.InvalidTimelineOwner;
+            const preflight = try self.preflightStatementInstall(alloc, group, deadline);
+            try self.raiseStatementFloor(alloc, group, table, before, preflight, deadline);
+            before = try self.captureStatementProof(group, deadline);
+            if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
+        }
         const placement = try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(placement, range.placement)) return error.InvalidTimelineOwner;
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
@@ -28190,9 +28177,6 @@ pub const DataServer = struct {
                 .source => if (authorized.previous == null or !entries.sourceStep(bytes)) return error.InvalidTableTransitionFence,
                 .close => if (authorized.previous == null or entries.sourceStep(bytes) or !entries.looksLikeEntry(bytes) or entries.sealAction(bytes) != null) return error.InvalidTableTransitionFence,
             }
-        } else if (control.isDrain(bytes)) {
-            const marker = try control.decodeDrain(self.alloc, group, bytes);
-            if (!std.meta.eql(marker.preparation, prepared_digest)) return error.InvalidTableTransitionFence;
         } else {
             const install = try @import("statement_route.zig").decodeInstall(self.alloc, group, .{
                 .term = proof.term,
@@ -28201,7 +28185,7 @@ pub const DataServer = struct {
             defer install.deinit();
             if (install.replacement != null or !std.meta.eql(install.authorization, prepared_digest)) return error.InvalidTableTransitionFence;
             const observed = try apply.topology_apply_store.?.observeMergeMembership(self.alloc, group);
-            if (!std.meta.eql(observed.statement_drain orelse return error.InvalidTableTransitionFence, install.record.logical_digest)) return error.InvalidTableTransitionFence;
+            if (observed.installed() or observed.statement_drain != null) return error.InvalidTableTransitionFence;
         }
         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
         apply.statement_permit = .{

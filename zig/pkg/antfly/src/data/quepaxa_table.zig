@@ -551,7 +551,7 @@ pub const TableHost = struct {
         mount_generation: u64 = 0,
     };
 
-    pub const BaselinePhase = enum { legacy, drained, installed };
+    pub const BaselinePhase = enum { uninstalled, drained, installed };
 
     // This is only a routing hint. Each operation verifies the durable
     // cut again against a live quorum on its own mount.
@@ -562,7 +562,7 @@ pub const TableHost = struct {
         return phase(entry.work.ptr, self.alloc, group);
     }
 
-    pub fn inspectLegacyOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: signing.State) !Activation.OwnerProof {
+    pub fn inspectInitialOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: signing.State) !Activation.OwnerProof {
         const cut = try self.observeBaselineAt(read, .discover);
         if (cut.authority != .work) return error.InvalidTimelineOwner;
         return Activation.OwnerProof.signPrefix(challenge, read.fence.table_id, read.fence.route.group_id, cut.placement, cut.primary_root, .{
@@ -2183,7 +2183,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const held = try projection.observeMergeMembership(alloc, group);
             if (held.installed()) return .installed;
-            return if (held.statement_drain != null) .drained else .legacy;
+            return if (held.statement_drain != null) .drained else .uninstalled;
         }
 
         // A copy can precede the destination's first installed statement
