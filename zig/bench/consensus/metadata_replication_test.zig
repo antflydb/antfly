@@ -7,6 +7,26 @@ const Cluster = @import("http_cluster.zig").Cluster;
 const a = std.testing.allocator;
 const MetadataStore = antfly.metadata.ApplyStore;
 
+// Unconstrained relational rows use the native range protocol. Keep the
+// stored definition and transition contracts identical in the voter tests.
+const relational_row_schema =
+    \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+;
+
+fn advertiseStatementDecoder(cluster: *Cluster) void {
+    for (&cluster.peers) |*peer| CatalogProbe.decoder(peer, antfly.metadata.topology_protocol.quepaxa_statement_activation_version);
+}
+
+fn proposeFirstDocumentUpsert(catalog: anytype, request_id: u128, table: antfly.metadata.TableRecord) !antfly.metadata.quepaxa_catalog.CommittedReceipt {
+    try std.testing.expect(table.awaitingStatementTimeline());
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = table };
+    const before = try catalog.readCut();
+    try std.testing.expectError(error.PrefixChanged, catalog.proposeAfter(before, request_id, command));
+    const enrolled = try catalog.readCut();
+    try std.testing.expectEqual(before.index + 1, enrolled.index);
+    return catalog.proposeAfter(enrolled, request_id, command);
+}
+
 fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     const store: *MetadataStore = @ptrCast(@alignCast(ctx));
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
@@ -635,9 +655,10 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectEqual(before_retry.index, (try second.readCut()).index);
     try std.testing.expectEqual(null, try cluster.logs[1].committedRequest(payload.request));
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum" } };
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "after_enum", .schema_json = relational_row_schema } };
     const later = try second.proposeAfter(before_retry, 2, command);
     _ = try second.waitForApplied(later);
+    try std.testing.expect((try second_store.getTable(tmp, group, command.upsert_table.table_id)) != null);
     // Another local writer won while our preflight waited for the catalog
     // gate. This invocation has never reached consensus.
     submitted = false;
@@ -853,7 +874,7 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const Call = adapter.TestDriver.catalogCall;
     const publication = adapter.TestDriver.indexPublication;
     const group = 41;
-    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}" };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .requires_statement_timeline = true };
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, "11111111111111111111111111111111".*);
     defer cluster.deinit();
@@ -872,11 +893,22 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
     const cut = try first.readCut();
     try std.testing.expectError(error.WrongCatalogCut, first.propose(3, .{ .complete_relational_index_source = "{}" }));
     try std.testing.expectError(error.ApplicationDecoderUnavailable, first.proposeAfter(cut, 3, .{ .complete_relational_index_source = "{}" }));
-    const created = try first.proposeAfter(cut, 1, .{ .apply_table_topology = .{ .create = .{
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
         .table = table,
         .ranges = &.{.{ .group_id = 302, .range_id = 302, .table_id = table.table_id, .start_key = "" }},
-    } } });
+    } } };
+    // A committed command without the requirement advances the prefix but
+    // cannot install a table or any of its ranges.
+    var unmarked = create;
+    unmarked.apply_table_topology.create.table.requires_statement_timeline = false;
+    const declined = try first.proposeAfter(cut, 4, unmarked);
+    _ = try first.waitForApplied(declined);
+    try std.testing.expectEqual(null, try first_store.getTable(tmp, group, table.table_id));
+    try std.testing.expectEqual(null, try first_store.getRange(tmp, group, 302));
+    advertiseStatementDecoder(&cluster);
+    try std.testing.expectError(error.PrefixChanged, first.proposeAfter(try first.readCut(), 1, create));
+    const created = try first.proposeAfter(try first.readCut(), 1, create);
     _ = try first.waitForApplied(created);
     var schema_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(table.schema_json, &schema_digest, .{});
@@ -1429,7 +1461,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     const Catalog = catalog.Group(fixture.Group);
     const group = 41;
     const incarnation: antfly.metadata.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
-    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .min_ranges = 1 };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true };
     const range_id = 301;
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
@@ -1445,19 +1477,31 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         .table = table,
         .ranges = &.{.{ .group_id = range_id, .range_id = range_id, .table_id = table.table_id, .start_key = "" }},
     } } };
+    // A valid object CREATE exercises proposals without a cut. Document
+    // creation also requires enrollment of the current decoder cohort.
+    const object_create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 8, .name = "lake", .storage = .{ .engine = .object }, .min_ranges = 0, .desired_replica_count = 0 },
+        .ranges = &.{},
+    } } };
     const created_at = blk: {
         var store = try MetadataStore.init(a, .{ .root_dir = source_path });
         defer store.deinit();
         const proposer = &cluster.peers[0];
         try std.testing.expectError(error.MissingMetadataCheckpoint, Catalog.open(proposer, &store, .recover));
         var mounted = try Catalog.open(proposer, &store, .enroll);
-        try std.testing.expectError(error.CatalogGenerationChanged, mounted.propose(1, create));
+        try std.testing.expectError(error.CatalogGenerationChanged, mounted.propose(1, object_create));
         try mounted.activate();
         try mounted.activate();
-        try std.testing.expectError(error.ReservedCatalogActivation, mounted.propose(0, create));
+        try std.testing.expectError(error.ReservedCatalogActivation, mounted.propose(0, object_create));
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.propose(1, create));
+        advertiseStatementDecoder(&cluster);
+        const before = try mounted.readCut();
+        try std.testing.expectError(error.PrefixChanged, mounted.proposeAfter(before, 1, create));
         const cut = try mounted.readCut();
+        try std.testing.expectEqual(before.index + 1, cut.index);
         const receipt = try mounted.proposeAfter(cut, 1, create);
-        try std.testing.expectEqual(2, receipt.index);
+        try std.testing.expectEqual(3, receipt.index);
         try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
         break :blk .{ .cut = cut, .receipt = receipt };
     };
@@ -1470,12 +1514,13 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         var store = try MetadataStore.init(a, .{ .root_dir = path });
         defer store.deinit();
         var mounted = try Catalog.open(peer, &store, .enroll);
-        try std.testing.expectEqual(2, (try mounted.waitForApplied(created_at.receipt)).applied_index);
+        try std.testing.expectEqual(created_at.receipt.index, (try mounted.waitForApplied(created_at.receipt)).applied_index);
         const cut = try mounted.readCut();
-        try std.testing.expectEqual(2, cut.index);
+        try std.testing.expectEqual(created_at.receipt.index, cut.index);
         try std.testing.expectEqualDeep(incarnation, (try store.getMetadataIncarnation(group)).?);
         const created = (try store.getTable(tmp, group, table.table_id)) orelse return error.MissingTable;
         try std.testing.expectEqualStrings(table.name, created.name);
+        try std.testing.expect(created.awaitingStatementTimeline());
 
         // The surviving quorum serves lake ownership and cleanup reads. A
         // denied or stale write must leave the cut usable for the DROP below.
@@ -1555,7 +1600,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         crossed_cut.prefix[0] ^= 1;
         try std.testing.expectError(error.WrongCatalogCut, mounted.proposeAfter(crossed_cut, 2, drop));
         const receipt = try mounted.proposeAfter(cut, 2, drop);
-        try std.testing.expectEqual(3, (try mounted.waitForApplied(receipt)).applied_index);
+        try std.testing.expectEqual(4, (try mounted.waitForApplied(receipt)).applied_index);
         const change = try source.waitForRoutingChange(observed, antfly.platform_time.monotonicNs() + std.time.ns_per_s, false);
         try std.testing.expectEqual(.advanced, change.disposition.?);
         try std.testing.expect(change.changed and change.token.revision > observed.revision);
@@ -1572,15 +1617,15 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     defer store.deinit();
     var mounted = try Catalog.open(peer, &store, .recover);
     try std.testing.expectEqualDeep(drop_receipt, try mounted.propose(2, drop));
-    try std.testing.expectEqual(3, (try mounted.waitForApplied(drop_receipt)).applied_index);
-    try std.testing.expectError(error.RequestConflict, mounted.propose(2, create));
+    try std.testing.expectEqual(drop_receipt.index, (try mounted.waitForApplied(drop_receipt)).applied_index);
+    try std.testing.expectError(error.RequestConflict, mounted.propose(2, object_create));
     var crossed = drop_receipt;
     crossed.prefix[0] ^= 1;
     try std.testing.expectError(error.WrongCatalogReceipt, mounted.waitForApplied(crossed));
     crossed = drop_receipt;
     crossed.incarnation[0] = '2';
     try std.testing.expectError(error.WrongCatalogReceipt, mounted.waitForApplied(crossed));
-    try std.testing.expectEqual(3, (try store.latestCheckpoint(group)).?.commit_index);
+    try std.testing.expectEqual(drop_receipt.index, (try store.latestCheckpoint(group)).?.commit_index);
     try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
@@ -2171,7 +2216,14 @@ test "QuePaxa HTTP restore progress shares validation, application and removal w
     };
     var second = first;
     second.node_id = 3;
-    _ = try mounted.waitForApplied(try mounted.propose(40, .{ .upsert_table = .{ .table_id = 7, .name = "restoring" } }));
+    advertiseStatementDecoder(&cluster);
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "restoring", .requires_statement_timeline = true };
+    var unmarked = table;
+    unmarked.requires_statement_timeline = false;
+    const rejected = try mounted.proposeAfter(try mounted.readCut(), 39, .{ .upsert_table = unmarked });
+    _ = try mounted.waitForApplied(rejected);
+    try std.testing.expectEqual(null, try store.getTable(a, group, table.table_id));
+    _ = try mounted.waitForApplied(try proposeFirstDocumentUpsert(&mounted, 40, table));
     _ = try mounted.waitForApplied(try mounted.propose(41, .{ .upsert_range = .{
         .table_id = 7,
         .group_id = 71,
@@ -2210,6 +2262,35 @@ test "QuePaxa HTTP restore progress shares validation, application and removal w
     const after = try store.listRestoreProgress(a, group);
     defer store.freeRestoreProgress(a, after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
+
+    // Finishing the restore leaves the document table waiting for its first
+    // cut. Reject a fresh split both at planning and on replay of a stale plan.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const split: antfly.metadata.SplitTransitionRecord = .{
+        .transition_id = 101,
+        .attempt_epoch = 1,
+        .source_group_id = first.group_id,
+        .destination_group_id = 72,
+        .split_key = "doc:m",
+        .table_contract = .{
+            .table_id = table.table_id,
+            .table_name = table.name,
+            .schema_json = table.schema_json,
+            .indexes_json = table.indexes_json,
+            .source_identity = .{ .shard_id = first.group_id, .range_id = first.group_id },
+            .target_identity = .{ .shard_id = first.group_id, .range_id = first.group_id },
+        },
+    };
+    try std.testing.expectError(error.InvalidTableTransitionFence, mounted.planSplitReservation(tmp, split, 0, .{}));
+    const stale_split = try mounted.proposeAfter(try mounted.readCut(), 43, .{ .admit_split_transition = .{ .expected_source_epoch = 0, .record = split } });
+    _ = try mounted.waitForApplied(stale_split);
+    try std.testing.expectEqual(null, try store.nextActiveSplitTransition(tmp, group, 0));
+    const restored = (try store.getRange(tmp, group, first.group_id)) orelse return error.MissingRange;
+    try std.testing.expectEqual(0, restored.split_attempt_epoch);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, table.table_id), try store.nextFreshStatement(group, &cursor, .{}));
 }
 
 test "QuePaxa HTTP retirement retry fences delayed failures and requires every decoder" {
@@ -2570,7 +2651,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
         mounted.initial_placement_backend = .quepaxa;
         try mounted.activate();
-        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table_id, .start_key = "" } });
         var reports = [_]metadata.table_manager.GroupStatusReport{.{ .group_id = source, .raft_term = 1 }};
         for (data_voters) |node| {
@@ -2967,7 +3048,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         defer store.deinit();
         var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
         try mounted.activate();
-        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+        try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table, .start_key = "" } });
 
         const source_receipts = try temp.alloc(protocol.Receipt, 2);
@@ -3048,7 +3129,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             .table_contract = .{
                 .table_id = table,
                 .table_name = "docs",
-                .schema_json = "{}",
+                .schema_json = relational_row_schema,
                 .indexes_json = "{}",
                 .source_identity = .{ .shard_id = source, .range_id = source },
                 .target_identity = .{ .shard_id = source, .range_id = source },
@@ -3250,7 +3331,7 @@ test "QuePaxa HTTP catalog publishes a native return through the authenticated c
             peer.config.decoder_version = version;
         }
     };
-    try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
+    try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = relational_row_schema, .desired_replica_count = 3 } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
     const cutover = metadata.native_return_cutover;
     const evidence = metadata.consensus_proof_fixture;
@@ -3384,6 +3465,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try Fixture.apply(&mounted, .{ .upsert_table = .{
         .table_id = table_id,
         .name = table_name,
+        .schema_json = relational_row_schema,
         .desired_replica_count = 3,
     } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
@@ -3967,13 +4049,13 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
         .table_contract = .{
             .table_id = 7,
             .table_name = "docs",
-            .schema_json = "{}",
+            .schema_json = relational_row_schema,
             .indexes_json = "{}",
             .source_identity = .{ .shard_id = 72, .range_id = 72 },
             .target_identity = .{ .shard_id = 71, .range_id = 71 },
         },
     };
-    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .indexes_json = "{}", .desired_replica_count = 3 } });
+    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = relational_row_schema, .indexes_json = "{}", .desired_replica_count = 3 } });
     try Fixture.apply(&first, .{ .upsert_range = .{ .group_id = 71, .range_id = 71, .table_id = 7, .start_key = "doc:a", .end_key = "doc:m" } });
     try Fixture.apply(&first, .{ .upsert_range = .{ .group_id = 72, .range_id = 72, .table_id = 7, .start_key = "doc:m", .end_key = "doc:z" } });
     for (fixture.members) |node| {
@@ -4044,7 +4126,7 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     var first_adapter: Adapter = .{ .group = &first, .work = original_work, .routing = routing };
     const first_port = first_adapter.port();
     const stale = try first_port.vtable.admission(first_port.ptr, temp, record, .{});
-    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 8, .name = "unrelated" } });
+    try Fixture.apply(&first, .{ .upsert_table = .{ .table_id = 8, .name = "unrelated", .schema_json = relational_row_schema } });
     try std.testing.expectError(error.PrefixChanged, first_port.vtable.admit(first_port.ptr, stale, initial.admit_online_merge.next, .{}));
     const queued = try first_port.vtable.admission(first_port.ptr, temp, record, .{});
     try first_port.vtable.admit(first_port.ptr, queued, initial.admit_online_merge.next, .{});
@@ -4243,7 +4325,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
     try first.activate();
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "owned" } };
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "owned", .requires_statement_timeline = true } };
     try std.testing.expectError(error.NotLeader, first.acquireWork());
     var first_coordinator: catalog.WorkCoordinator = .{};
     var second_coordinator: catalog.WorkCoordinator = .{};
@@ -4263,10 +4345,12 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const queued = "{\"format_version\":6,\"job_id\":42,\"phase\":\"queued\"}";
     const running = "{\"format_version\":6,\"job_id\":42,\"phase\":\"running\"}";
     try std.testing.expectEqualStrings(queued, try first_jobs.create(tmp, key, queued, initial.generation));
-    const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source" };
-    const table_receipt = try first.propose(2, .{ .upsert_table = feed_table });
+    advertiseStatementDecoder(&cluster);
+    const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source", .requires_statement_timeline = true };
+    const table_receipt = try proposeFirstDocumentUpsert(&first, 2, feed_table);
     _ = try first.waitForApplied(table_receipt);
     const stored_table = (try first_store.getTable(tmp, group, feed_table.table_id)).?;
+    try std.testing.expect(stored_table.awaitingStatementTimeline());
     const feed_binding = (try antfly.metadata.table_manager.cloneRoutingTable(tmp, stored_table)).routing_storage_binding.?;
     const routing = try antfly.metadata.quepaxa_catalog_http.catalogSource(&first).routingSource();
     var routing_cut = try routing.linearizableSnapshot(null);
@@ -4362,7 +4446,7 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const published = (try second_store.getTable(tmp, group, 7)) orelse return error.MissingTable;
     try std.testing.expectEqualStrings("owned", published.name);
 
-    const observed_command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "observed_work" } };
+    const observed_command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 9, .name = "observed_work", .requires_statement_timeline = true } };
     const work_cut = try first.readWorkCut(handback);
     const request_count = first.peer.log.indexedRequestCount();
     try first.applyObservedWork(handback, work_cut, observed_command);
@@ -4436,7 +4520,7 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         try std.testing.expectError(error.InvalidReplicaEnrollment, Voter.openDirectory(io, dir.dir, "alias", cfg, mode));
     }
 
-    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "durable" } };
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "durable", .requires_statement_timeline = true };
     var receipt: catalog.CommittedReceipt = undefined;
     for ([_]Voter.Genesis.Mode{ .provision, .recover }) |mode| {
         var genesis = try Voter.openDirectory(io, dir.dir, "replica", cfg, mode);
@@ -4446,7 +4530,7 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         defer journal.close();
         var log = try genesis.openLog(a, &journal);
         defer log.deinit();
-        const peer_cfg: Peer.Config = .{ .key = @splat(71), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
+        const peer_cfg: Peer.Config = .{ .key = @splat(71), .decoder_version = antfly.metadata.topology_protocol.quepaxa_statement_activation_version, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
         var voter: Voter = undefined;
         if (mode == .recover) {
             var other = try MetadataStore.init(a, .{ .root_dir = crossed });
@@ -4461,12 +4545,13 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         try std.testing.expect(!genesis.pending);
         if (mode == .provision) {
             try voter.catalog.activate();
-            receipt = try voter.catalog.propose(1, command);
+            receipt = try proposeFirstDocumentUpsert(&voter.catalog, 1, table);
             try std.testing.expectEqual(null, try store.getTable(tmp, group, 7));
         } else {
             try std.testing.expectEqual(receipt.index, (try voter.catalog.waitForApplied(receipt)).applied_index);
             const row = (try store.getTable(tmp, group, 7)) orelse return error.MissingTable;
             try std.testing.expectEqualStrings("durable", row.name);
+            try std.testing.expect(row.awaitingStatementTimeline());
         }
     }
 }

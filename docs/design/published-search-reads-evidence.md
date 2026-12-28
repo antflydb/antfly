@@ -7,6 +7,17 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m12
+
+The stripped serial build at `9b6affe399` includes upstream
+`5f8050c0bc`. It used terminal diagnostics and test fault injection,
+with no activation or ordered-apply flag. The twelve component groups
+reported 1,058 passes, two failures, no skips and no leaks. This includes
+78 Lite, 73 graph, 71 statement and 157 join checks. Both failures were
+`MissingStatementBase` on unmarked compiled-owner fixture tables.
+The preceding graph failure and stale writer selection did not recur.
+The totals count test invocations across groups, including overlap.
+
 ## Main runs 2127m6 through 2127m9
 
 These are pre-cutover measurements on the dedicated validation worktree

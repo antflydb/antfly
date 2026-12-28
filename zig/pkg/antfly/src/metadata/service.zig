@@ -22912,7 +22912,7 @@ test "metadata service proposes split transitions into the metadata group" {
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    try svc.upsertTable(.{ .table_id = 20, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 20, .requires_statement_timeline = true, .name = "docs" });
     try svc.upsertRange(.{
         .group_id = 2001,
         .range_id = 2001,
@@ -23309,7 +23309,7 @@ test "metadata service can apply reconciliation plan proposals" {
 
     var manager = metadata_table_manager.TableManager.init(std.testing.allocator);
     defer manager.deinit();
-    try manager.upsertTable(.{ .table_id = 10, .name = "docs" });
+    try manager.upsertTable(.{ .table_id = 10, .requires_statement_timeline = true, .name = "docs" });
     try manager.upsertRange(.{
         .group_id = 2101,
         .range_id = 2101,
@@ -23456,7 +23456,7 @@ test "metadata control loop preserves prepared state while renewing its lease" {
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    try svc.upsertTable(.{ .table_id = 20, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 20, .requires_statement_timeline = true, .name = "docs" });
     try svc.upsertRange(.{ .group_id = 2201, .table_id = 20, .start_key = "doc:a", .end_key = "doc:m" });
     try svc.upsertRange(.{ .group_id = 2202, .table_id = 20, .start_key = "doc:m", .end_key = "doc:z" });
     try runServiceRounds(&svc, 8);
@@ -24604,6 +24604,7 @@ test "metadata service projects committed table and range topology" {
 
     try svc.upsertTable(.{
         .table_id = 77,
+        .requires_statement_timeline = true,
         .name = "docs",
         .description = "docs table",
         .schema_json = "{\"kind\":\"demo\"}",
@@ -24722,6 +24723,7 @@ test "table workflow can drive real metadata service topology and split setup" {
 
     const create_summary = try workflow.createTable(&svc, .{
         .table_id = 88,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -24999,6 +25001,7 @@ test "table workflow can drive placement intents through the real metadata contr
 
     const create_summary = try workflow.createTable(&svc, .{
         .table_id = 99,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -25509,7 +25512,7 @@ test "metadata service auto-reports local store backfill status during runRound"
     try svc.runRound();
 
     try svc.upsertStore(.{ .store_id = 51, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
-    try svc.upsertTable(.{ .table_id = 88, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 88, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 8801, .table_id = 88, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.runRound();
 
@@ -25628,7 +25631,7 @@ test "metadata service reports automatic store status across shared multi-store 
 
     try svc.upsertStore(.{ .store_id = 61, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 62, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
-    try svc.upsertTable(.{ .table_id = 89, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 89, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 8901, .table_id = 89, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.runRound();
 
@@ -25757,7 +25760,7 @@ test "metadata service reports automatic store status across explicit multi-stor
 
     try svc.upsertStore(.{ .store_id = 71, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 72, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
-    try svc.upsertTable(.{ .table_id = 90, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 90, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 9001, .table_id = 90, .start_key = "doc:a", .end_key = "doc:m" });
     try svc.upsertRange(.{ .group_id = 9002, .table_id = 90, .start_key = "doc:m", .end_key = "doc:z" });
     try svc.runRound();
@@ -25892,7 +25895,7 @@ test "metadata service prefers placement-role-compatible store affinity in share
 
     try svc.upsertStore(.{ .store_id = 81, .node_id = 1, .role = "hot", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 82, .node_id = 1, .role = "cold", .live = true, .capacity_bytes = 1024, .available_bytes = 880 });
-    try svc.upsertTable(.{ .table_id = 91, .name = "docs", .placement_role = "cold", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 91, .requires_statement_timeline = true, .name = "docs", .placement_role = "cold", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 9101, .table_id = 91, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.runRound();
 
@@ -26115,7 +26118,7 @@ test "metadata service lifecycle round uses cached backfill markers" {
     try svc.runRound();
 
     try svc.upsertStore(.{ .store_id = 101, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
-    try svc.upsertTable(.{ .table_id = 101, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 101, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 10101, .table_id = 101, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.runRound();
 
@@ -26238,7 +26241,7 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
     try svc.runRound();
 
     try svc.upsertStore(.{ .store_id = 102, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
-    try svc.upsertTable(.{ .table_id = 102, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 102, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 10201, .table_id = 102, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.runRound();
 
@@ -26772,6 +26775,7 @@ test "metadata service status reports repair and rebalance counts" {
 
     try svc.upsertTable(.{
         .table_id = 88,
+        .requires_statement_timeline = true,
         .name = "docs",
         .replication_sources_json = "[{\"type\":\"postgres\",\"dsn\":\"postgres://db\",\"postgres_table\":\"users\"}]",
         .desired_replica_count = 3,
@@ -27027,7 +27031,7 @@ test "metadata service admin snapshot captures projected topology and status" {
 
     try svc.upsertStore(.{ .store_id = 41, .node_id = 1, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 900 });
     try svc.upsertStore(.{ .store_id = 42, .node_id = 2, .role = "data", .live = true, .capacity_bytes = 1024, .available_bytes = 850 });
-    try svc.upsertTable(.{ .table_id = 89, .name = "docs", .desired_replica_count = 3, .min_ranges = 1 });
+    try svc.upsertTable(.{ .table_id = 89, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 3, .min_ranges = 1 });
     try svc.upsertRange(.{ .group_id = 8901, .table_id = 89, .start_key = "doc:a", .end_key = "doc:z" });
     try svc.upsertReplicationSourceStatus(.{
         .table_id = 89,
@@ -27184,7 +27188,7 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
     try std.testing.expect(capture.calls >= 1);
 
     capture.calls = 0;
-    try svc.upsertTable(.{ .table_id = 99, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "docs" });
     try svc.upsertRange(.{ .group_id = 9901, .table_id = 99, .start_key = "", .end_key = null });
     try runServiceRounds(&svc, 8);
     try std.testing.expect(capture.calls >= 1);
@@ -27841,7 +27845,7 @@ test "metadata http service catalog cache is independent from volatile projectio
     var large_schema: [65536]u8 = @splat(' ');
     large_schema[0] = '{';
     large_schema[1] = '}';
-    const table_receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 777, .name = "compact-view", .schema_json = &large_schema } });
+    const table_receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 777, .requires_statement_timeline = true, .name = "compact-view", .schema_json = &large_schema } });
     try svc.waitForTransitionApplied(table_receipt);
     const range_receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_range = .{ .group_id = 77701, .table_id = 777, .start_key = "" } });
     try svc.waitForTransitionApplied(range_receipt);
@@ -28075,7 +28079,7 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
     try svc.ensureCatalogWorkflowLease();
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
-    try svc.upsertTable(.{ .table_id = 99, .name = "cadence_contract" });
+    try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "cadence_contract" });
     try svc.runRaftProgressOnly();
     // The topology decoder gate requires the cluster incarnation normally
     // established by the lifecycle driver. Initialize it through progress-only
@@ -28222,7 +28226,7 @@ test "metadata http service linearizable reads leave elections to the cadence dr
         try std.testing.expectEqual(before + 1, wake_probe.calls);
     }
     const applied_before = svc.raft.host.http_host.host.raftStatus(2910).?.applied_index;
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 100, .name = "owned_progress" } });
+    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 100, .requires_statement_timeline = true, .name = "owned_progress" } });
     try svc.runRaftProgressOnly();
     try std.testing.expect(wake_probe.calls > 0);
     // No managed driver has drained the notification yet. A request must not
@@ -28491,7 +28495,7 @@ test "metadata service local replica root reconcile permit hook defers reconcile
     });
     try svc.campaignMetadataGroup();
 
-    try svc.upsertTable(.{ .table_id = 99, .name = "docs" });
+    try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "docs" });
     try svc.upsertRange(.{ .group_id = 9901, .table_id = 99, .start_key = "", .end_key = null });
     try svc.upsertNode(.{ .node_id = 1 });
     try svc.upsertReplicaIntent(.{

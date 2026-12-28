@@ -1992,7 +1992,7 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     const guard = try api.txn_sessions.mutation(std.heap.page_allocator, durable_session.txn_id, public_cfg.session_router.?.localNodeId());
     try std.testing.expect(try api.txn_sessions.retireBeforeExecution(std.heap.page_allocator, guard, durable_session.version, false));
 
-    try server.svc.upsertTable(.{ .table_id = 77, .name = "docs" });
+    try server.svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs" });
 
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) try server.runRound();

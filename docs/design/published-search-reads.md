@@ -45,6 +45,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
+[Run 2127m12](published-search-reads-evidence.md#main-run-2127m12)
+passed the Lite, graph, hourly, ranked, recovery and join groups. Two
+compiled storage-owner fixtures still created an unmarked table and then
+asked for its timeline. Recheck those fixtures alongside rejection of
+unmarked creates, split admission before PREPARE, rewrites, and grouped
+unit reads on different posting and payload owners.
+
 The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
 are reference results. Requalify the native build with the standard test
 runner, including cold replacement of a voting majority, recovery between

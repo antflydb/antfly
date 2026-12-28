@@ -7239,7 +7239,7 @@ test "selected owner readiness compiled statement base owns the whole route" {
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows" } });
+    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
     try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
     try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
     var ranges: [2]@import("../metadata/storage/statement_activation.zig").Base.Range = undefined;
@@ -7276,7 +7276,7 @@ test "selected owner readiness compiled timeline preparation survives store repl
         try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
         try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = key, .live = true, .role = "data" } });
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = registration });
-        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows" } });
+        try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
         // Creation submits version zero. Apply assigns fence one, which

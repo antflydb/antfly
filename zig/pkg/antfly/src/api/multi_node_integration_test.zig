@@ -465,7 +465,8 @@ const PublicApiStatusSource = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
-        const table = api_tables.deriveTableRecord(table_name, req);
+        var table = api_tables.deriveTableRecord(table_name, req);
+        table.requires_statement_timeline = table.eligibleForFreshTimeline();
         _ = try workflow.createTable(&self.node, table, api_tables.deriveInitialRange(table));
     }
 

@@ -3111,6 +3111,7 @@ test "metadata runtime memory soak diagnostic" {
         defer soak_alloc.free(table_name);
         try svc.upsertTable(.{
             .table_id = table_id,
+            .requires_statement_timeline = true,
             .name = table_name,
             .desired_replica_count = 3,
             .min_ranges = @intCast(ranges_per_table),
@@ -3366,6 +3367,7 @@ test "metadata runtime preserves projected tables across restart" {
 
         try server.metadataHttpService().upsertTable(.{
             .table_id = 77,
+            .requires_statement_timeline = true,
             .name = "docs",
         });
 
@@ -3594,7 +3596,7 @@ test "metadata ownership excludes colliding data placements across control round
                 .capacity_bytes = 1024,
                 .available_bytes = 900,
             });
-            try svc.upsertTable(.{ .table_id = 77, .name = "seeded", .desired_replica_count = 1 });
+            try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "seeded", .desired_replica_count = 1 });
             try svc.upsertRange(.{ .group_id = 1951, .table_id = 77, .start_key = "" });
             try svc.upsertReplicaIntent(.{
                 .record = .{ .group_id = 1951, .replica_id = 1, .local_node_id = 3, .bootstrap_mode = .empty },
@@ -3621,7 +3623,7 @@ test "metadata ownership excludes colliding data placements across control round
         try std.testing.expect(svc.reconcileLeaseStats().held_by_local);
         std.debug.print("OWNERSHIP_ASSERT placements boot={d} placement_epoch\n", .{boot});
         try std.testing.expectEqual(svc.placement_epoch.load(.monotonic), svc.local_placement_epoch.?);
-        try svc.upsertTable(.{ .table_id = 77, .name = if (boot == 0) "first" else "restarted" });
+        try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = if (boot == 0) "first" else "restarted" });
         for (0..8) |_| try server.runRound();
         try awaitMetadataTestPrefix(&server);
         const tables = try svc.listProjectedTables(alloc);
@@ -3747,7 +3749,7 @@ fn exerciseMetadataOwnershipProjection(case: MetadataOwnershipProjectionCase) !v
                 .active_backfills = 7,
                 .backfill_progress_millis = 250,
             });
-            try svc.upsertTable(.{ .table_id = 77, .name = "docs", .desired_replica_count = 1 });
+            try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1 });
             try svc.upsertRange(.{
                 .group_id = data_group_id,
                 .table_id = 77,

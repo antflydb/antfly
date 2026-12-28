@@ -65,7 +65,7 @@ pub fn run(a: A) !void {
     const query: capture.Query = .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .actor_table_id = source.table_id, .source_id = source.source_id, .minimum_applied_index = 1 };
     try std.testing.expectError(error.ReadUnavailable, store.captureSourceScope(a, query));
     try driver.apply(.{ .initialize_metadata_incarnation = incarnation });
-    try driver.apply(.{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = "{}", .replication_sources_json = sources } });
+    try driver.apply(.{ .upsert_table = .{ .table_id = 7, .requires_statement_timeline = true, .name = "docs", .schema_json = "{}", .replication_sources_json = sources } });
     try driver.mutate(.{ .configure = source });
     const authority: control.checkpoint_authority.Spec = .{ .binding = source.identity(), .table_name = "checkpoint", .owner = .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .namespace = @splat(1), .table_binding = @splat(4), .root_generation = 0, .group_id = 17, .topology_epoch = 1 } };
     try driver.mutate(.{ .bind_checkpoint = authority });

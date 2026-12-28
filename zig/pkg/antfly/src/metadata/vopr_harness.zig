@@ -2914,7 +2914,9 @@ fn createActiveTableRangesWithSummary(
     ranges: []const metadata_table_manager.RangeRecord,
     wait_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
-    const summary = try workflow.createTableWithRanges(&cluster.node(leader_index), table, ranges);
+    var desired = table;
+    desired.requires_statement_timeline = desired.eligibleForFreshTimeline();
+    const summary = try workflow.createTableWithRanges(&cluster.node(leader_index), desired, ranges);
     const expected_active = blk: {
         if (ranges.len > 0 and summary.placement_upserts > 0) {
             break :blk @max(@as(usize, 1), summary.placement_upserts / ranges.len);
@@ -6314,7 +6316,8 @@ fn applyCreateTableMutation(
     const target = currentMetadataMutationNode(node);
     var workflow = metadata_table_workflow.TableWorkflow.init(node.cluster.alloc);
     defer workflow.deinit();
-    const table = api_tables.deriveTableRecord(table_name, req);
+    var table = api_tables.deriveTableRecord(table_name, req);
+    table.requires_statement_timeline = table.eligibleForFreshTimeline();
     _ = try workflow.createTable(&target, table, api_tables.deriveInitialRange(table));
     try target.runRound();
 }
@@ -8520,6 +8523,7 @@ pub const VoprPublicClusterFixture = struct {
         // admission does not install a different projection provenance.
         const docs_summary = try workflow.createTableWithRanges(&self.cluster.node(self.metadata_leader_index), .{
             .table_id = table_id,
+            .requires_statement_timeline = true,
             .name = "docs",
             .description = "full cluster VOPR documents",
             .schema_json = api_tables.default_schema_json,
@@ -8548,6 +8552,7 @@ pub const VoprPublicClusterFixture = struct {
         }};
         const tenant_summary = try workflow.createTableWithRanges(&self.cluster.node(self.metadata_leader_index), .{
             .table_id = tenant_table_id,
+            .requires_statement_timeline = true,
             .name = "tenant_b_docs",
             .description = "full cluster VOPR tenant-isolation documents",
             .schema_json = api_tables.default_schema_json,
@@ -10903,10 +10908,12 @@ fn metadataVoprCreateTableWithRanges(
     ranges: []const metadata_table_manager.RangeRecord,
     max_rounds: usize,
 ) !metadata_control_loop.ReconcileSummary {
+    var desired = table;
+    desired.requires_statement_timeline = desired.eligibleForFreshTimeline();
     var rounds: usize = 0;
     while (rounds < max_rounds) : (rounds += 1) {
         const leader_index = try metadataVoprLeaderIndex(cluster);
-        return workflow.createTableWithRanges(&cluster.node(leader_index), table, ranges) catch |err| switch (err) {
+        return workflow.createTableWithRanges(&cluster.node(leader_index), desired, ranges) catch |err| switch (err) {
             error.NotLeader => {
                 try cluster.stepAll();
                 continue;
@@ -11628,6 +11635,7 @@ test "metadata VOPR http cluster drives table placement convergence" {
     defer workflow.deinit();
     const summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 41,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -11704,6 +11712,7 @@ test "metadata-only cluster preserves external data placements without shadow re
     defer workflow.deinit();
     const summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 46,
+        .requires_statement_timeline = true,
         .name = "external_docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12502,6 +12511,7 @@ test "metadata VOPR http cluster survives metadata leader restart during placeme
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 42,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12575,6 +12585,7 @@ test "metadata VOPR http cluster drops table topology across leader restart" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 43,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12717,6 +12728,7 @@ test "metadata VOPR http cluster converges placement after candidate churn" {
     try workflow.setPlacementCandidates(&.{ 1, 2 });
     const create_summary = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 44,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 2,
         .min_ranges = 1,
@@ -12817,6 +12829,7 @@ test "metadata VOPR http cluster drives split intent through the control loop" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 45,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 1,
@@ -12905,6 +12918,7 @@ test "metadata VOPR http cluster drives merge intent through the control loop" {
     defer workflow.deinit();
     _ = try workflow.createTable(&cluster.node(leader_index), .{
         .table_id = 46,
+        .requires_statement_timeline = true,
         .name = "docs",
         .desired_replica_count = 3,
         .min_ranges = 2,
@@ -17380,6 +17394,7 @@ test "metadata VOPR http cluster load balanced backup retries a real election" {
 
     try cluster.node(initial_leader).upsertTable(.{
         .table_id = 398,
+        .requires_statement_timeline = true,
         .name = "docs",
         .description = "backup election integration",
         .indexes_json = api_tables.default_indexes_json,

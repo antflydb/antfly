@@ -44,7 +44,7 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
-        antfly-api-restore-jobs-test antfly-metadata-restore-staging-test
+        antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
@@ -53,6 +53,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "distributed txn rewrite admission closes current and historical dependencies before any pin"
         "httpx inference gateway native delivery never drops a projection after rejection"
         "metadata http client preserves unrecognized server outcomes for forwarded table mutations"
         "graph expand remote rejects downgrade in one RPC"
@@ -301,6 +302,7 @@ for required in \
     "data raft row protocol preflight never strips producer identity to satisfy an older decoder" \
     "data server registered data raft uses wal state backend by default" \
     "table topology mutation rejects obsolete unfenced create and explicit-list drop" \
+    "metadata raft apply store rejects unmarked document CREATE before topology or catalog publication" \
     "metadata raft apply store statement frontier rejects new split before initial timeline preparation" \
     "metadata raft apply store statement frontier fresh queue survives PREPARE snapshot until activation" \
     "metadata raft apply store statement frontier reserves a marked restore before owner work" \

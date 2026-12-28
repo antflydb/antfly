@@ -1493,11 +1493,11 @@ test "catalog retained WAL replay preserves durable metadata while applied water
     });
     defer alloc.free(initialize);
     const old_table = try metadata_storage.encodeTransitionCommand(alloc, .{
-        .upsert_table = .{ .table_id = 7, .name = "retained-old", .schema_json = "{}", .indexes_json = "{}" },
+        .upsert_table = .{ .table_id = 7, .requires_statement_timeline = true, .name = "retained-old", .schema_json = "{}", .indexes_json = "{}" },
     });
     defer alloc.free(old_table);
     const new_table = try metadata_storage.encodeTransitionCommand(alloc, .{
-        .upsert_table = .{ .table_id = 7, .name = "retained-new", .schema_json = "{}", .indexes_json = "{}" },
+        .upsert_table = .{ .table_id = 7, .requires_statement_timeline = true, .name = "retained-new", .schema_json = "{}", .indexes_json = "{}" },
     });
     defer alloc.free(new_table);
     const entries = [_]raft.core.Entry{

@@ -698,7 +698,7 @@ test "system catalog relation namespace transaction bulk resolution requires a l
     defer store.deinit();
 
     const description: [256 * 1024]u8 = @splat('x');
-    var table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .description = &description, .schema_json = "{\"version\":1,\"relational_indexes\":[{\"name\":\"old_idx\"}],\"checks\":[{\"name\":\"new_idx\"}]}" };
+    var table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .requires_statement_timeline = true, .description = &description, .schema_json = "{\"version\":1,\"relational_indexes\":[{\"name\":\"old_idx\"}],\"checks\":[{\"name\":\"new_idx\"}]}" };
     // Hosted name allocation requires a durable Raft cursor for its source
     // cut. Exercise production apply rather than a standalone-only fixture.
     const initialize = try encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* });
@@ -2824,7 +2824,7 @@ test "system catalog relation namespace transaction admits standalone and raft c
     ;
     const first: metadata.TableRecord = .{ .table_id = 7, .name = "first", .schema_json = schema };
     const rejected: metadata.TableRecord = .{ .table_id = 8, .name = "rejected", .schema_json = schema };
-    const last: metadata.TableRecord = .{ .table_id = 9, .name = "last", .schema_json = "{}" };
+    const last: metadata.TableRecord = .{ .table_id = 9, .name = "last", .requires_statement_timeline = true, .schema_json = "{}" };
     {
         var store = try ApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
@@ -2844,7 +2844,7 @@ test "system catalog relation namespace transaction admits standalone and raft c
         defer a.free(duplicate);
         const accepted = try encodeTransitionCommand(a, .{ .upsert_table = last });
         defer a.free(accepted);
-        const earlier = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 10, .name = "earlier", .schema_json = "{}" } });
+        const earlier = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 10, .name = "earlier", .requires_statement_timeline = true, .schema_json = "{}" } });
         defer a.free(earlier);
         var outcome = try MetadataReplayTest.apply(&store, group, &.{
             .{ .term = 1, .index = 1, .data = earlier },
@@ -18025,6 +18025,18 @@ fn testTransitionTableRecord() metadata.TableRecord {
     };
 }
 
+fn testFreshTransitionTableRecord() metadata.TableRecord {
+    var table = testTransitionTableRecord();
+    table.requires_statement_timeline = true;
+    return table;
+}
+
+fn seedLegacySplitTable(store: *ApplyStore, group: u64) !void {
+    // Replay the original log over a pre-timeline table. A fresh table
+    // would fence ordinary split admission until initialization completes.
+    try store.applyStandaloneCommand(group, .{ .upsert_table = testTransitionTableRecord() });
+}
+
 fn testTransitionRangeRecord(
     group_id: u64,
     identity: transition_state.TransitionIdentity,
@@ -18612,7 +18624,7 @@ test "table topology recreate is fenced by the durable transition generation" {
     defer store.deinit();
 
     const metadata_group_id: u64 = 21;
-    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 1 };
+    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 1, .requires_statement_timeline = true };
     const original_range = metadata.RangeRecord{
         .group_id = 301,
         .range_id = 301,
@@ -18720,7 +18732,7 @@ test "table topology create rejects ranges orphaned by an interrupted legacy dro
     defer store.deinit();
 
     const metadata_group_id: u64 = 21;
-    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 1 };
+    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .min_ranges = 1 };
     const range = metadata.RangeRecord{
         .group_id = 301,
         .range_id = 301,
@@ -18845,7 +18857,7 @@ test "table topology mutation atomically creates and drops catalog ranges" {
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
     const metadata_group_id: u64 = 21;
-    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 2 };
+    const table = metadata.TableRecord{ .table_id = 7, .name = "docs", .min_ranges = 2, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{
         .{
             .group_id = 301,
@@ -18858,7 +18870,17 @@ test "table topology mutation atomically creates and drops catalog ranges" {
             .restore_location = "file:///backup",
             .restore_snapshot_path = "backup-1/groups/301",
         },
-        .{ .group_id = 302, .range_id = 302, .table_id = 7, .start_key = "doc:m", .end_key = null },
+        .{
+            .group_id = 302,
+            .range_id = 302,
+            .table_id = 7,
+            .start_key = "doc:m",
+            .end_key = null,
+            .restore_backup_id = "backup-1",
+            .restore_artifact_backup_id = "artifacts-1",
+            .restore_location = "file:///backup",
+            .restore_snapshot_path = "backup-1/groups/302",
+        },
     };
     const create = try encodeTransitionCommand(std.testing.allocator, .{
         .apply_table_topology = .{ .create = .{
@@ -18890,8 +18912,9 @@ test "table topology mutation atomically creates and drops catalog ranges" {
         try std.testing.expectEqual(@as(usize, 2), projected_ranges.len);
         const active_restores = try store.listActiveRestoreRanges(std.testing.allocator, metadata_group_id);
         defer store.freeRanges(std.testing.allocator, active_restores);
-        try std.testing.expectEqual(@as(usize, 1), active_restores.len);
+        try std.testing.expectEqual(ranges.len, active_restores.len);
         try std.testing.expectEqual(@as(u64, 301), active_restores[0].group_id);
+        try std.testing.expectEqual(@as(u64, 302), active_restores[1].group_id);
     }
 
     const create_fence = try store.getTableTransitionFence(metadata_group_id, table.table_id);
@@ -19093,7 +19116,7 @@ test "table topology mutation atomically creates and drops catalog ranges" {
         ));
         const restored_active = try restored.listActiveRestoreRanges(std.testing.allocator, metadata_group_id);
         defer restored.freeRanges(std.testing.allocator, restored_active);
-        try std.testing.expectEqual(@as(usize, 1), restored_active.len);
+        try std.testing.expectEqual(ranges.len, restored_active.len);
     }
 
     const drop = try encodeTransitionCommand(std.testing.allocator, .{
@@ -23341,7 +23364,7 @@ test "metadata raft apply store catalog revision ignores unrelated batch suffixe
         });
         defer prefix.deinit();
     }
-    const table = try encodeTransitionCommand(a, .{ .upsert_table = testTransitionTableRecord() });
+    const table = try encodeTransitionCommand(a, .{ .upsert_table = testFreshTransitionTableRecord() });
     defer a.free(table);
     const job = try encodeTransitionCommand(a, .{
         .upsert_restore_job = .{ .key = "\x00\x00__api_restore_jobs__:0000000000000001", .value = "retained" },
@@ -23424,6 +23447,7 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
 
     var source = try ApplyStore.init(std.testing.allocator, .{ .root_dir = source_root });
     defer source.deinit();
+    try seedLegacySplitTable(&source, group_id);
     try source.snapshotBuilder().applyBatch(.{
         .group_id = group_id,
         .commit_index = 4,
@@ -44246,6 +44270,11 @@ pub const ApplyStore = struct {
         }
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group_id, .meta = meta } };
         validateCatalogTopology(command) catch return .{ .rejected = .CatalogGenerationChanged };
+        if (command.topology) |topology| {
+            if (topology == .create and command.mutation.sql_owner == null and
+                command.mutation.sql_temporary_owner == null and command.mutation.native_service == null and
+                try self.missingCreateTimeline(topology.create.table)) return .{ .rejected = .CatalogGenerationChanged };
+        }
         validateSqlDropNameMutation(reader, command) catch |err| switch (err) {
             error.TableTransitionActive, error.SqlDatabaseInUse => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
             else => return err,
@@ -55765,6 +55794,7 @@ pub const ApplyStore = struct {
                 };
             },
             .apply_table_topology => |mutation| {
+                if (mutation == .create and try self.missingCreateTimeline(mutation.create.table)) return;
                 try self.applyTableTopologyMutationTxn(txn, group_id, mutation);
             },
             .upsert_schema_progress_batch => |records| {
@@ -56891,8 +56921,13 @@ pub const ApplyStore = struct {
             if (!std.mem.eql(u8, existing.name, admission.name) and
                 try self.relationalDropBlockedTxn(txn, group_id, existing)) return .rejected;
             if (!try self.relationalDefinitionsRetainedForMutationTxn(txn, group_id, existing, admission)) return .rejected;
-        } else if (record.relational_retirement_json.len != 0 or record.lake_index_catalog_json.len != 0) return .rejected;
-        if (retained == null and !try self.sourceDefinitionAllowedTxn(txn, group_id, record, true)) return .rejected;
+        } else {
+            // Raw upserts and extension lifecycles share this admission.
+            // Reconciliation of an existing descriptor keeps its identity.
+            if (record.relational_retirement_json.len != 0 or record.lake_index_catalog_json.len != 0 or
+                try self.missingCreateTimeline(record) or
+                !try self.sourceDefinitionAllowedTxn(txn, group_id, record, true)) return .rejected;
+        }
         if ((try self.loadTableTransitionFenceTxn(txn, group_id, record.table_id)).active()) return .rejected;
         var prepared = (try self.prepareTableRecordTxnMode(txn, group_id, key, admission, false)) orelse return .rejected;
         errdefer prepared.deinit(self.alloc);
@@ -59740,6 +59775,21 @@ pub const ApplyStore = struct {
         }
         self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = job_key });
         self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
+    }
+
+    /// Both consensus engines set the log position during projection. Lite
+    /// uses the same writer without one. Decoder admission and the command
+    /// digest depend on the marker, so replay cannot supply a missing one.
+    fn missingCreateTimeline(self: *ApplyStore, table: metadata.TableRecord) !bool {
+        if (self.active_resolver_apply_position.index == 0 or table.requires_statement_timeline or
+            table.storage.engine == .object or table.sql_persistence != null or table.sql_materialized_view_id != null) return false;
+        if (table.schema_json.len == 0) return true;
+        var schema = @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(self.alloc, table.schema_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return true,
+        };
+        defer schema.deinit(self.alloc);
+        return schema.storage_mode == .document and schema.sql_triggers == null;
     }
 
     fn applyTableTopologyMutationTxn(
@@ -84567,7 +84617,7 @@ test "SQL scope retirement logical relation directory snapshots retain exact OID
     defer store.deinit();
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = seed });
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.sql_table_triggers_version, .incarnation = seed, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
-    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 };
+    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
     try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .table, .name = "events", .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
     const oid = blk: {
@@ -87729,6 +87779,7 @@ test "metadata raft apply store fences transition identity and active removal" {
     {
         var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
+        try seedLegacySplitTable(&store, 21);
         try store.snapshotBuilder().applyBatch(.{
             .group_id = 21,
             .commit_index = 8,
@@ -88015,6 +88066,7 @@ test "metadata raft apply store returns only durable transition deltas" {
         },
     );
     defer std.testing.allocator.free(setup_entries);
+    try seedLegacySplitTable(&store, 41);
     var setup = try store.applyCommittedBatch(41, 4, setup_entries);
     setup.deinit();
 
@@ -88131,6 +88183,7 @@ test "metadata raft apply store publishes listeners only after commit" {
     const table = try encodeTransitionCommand(std.testing.allocator, .{ .upsert_table = .{
         .table_id = 91,
         .name = "docs",
+        .requires_statement_timeline = true,
     } });
     defer std.testing.allocator.free(table);
     const invalid_split = try encodeTransitionCommand(std.testing.allocator, .{ .upsert_split_transition = .{
@@ -88168,7 +88221,7 @@ test "metadata raft apply store catalog projection uses storage snapshot indepen
     defer store.deinit();
 
     const table = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = testTransitionTableRecord(),
+        .upsert_table = testFreshTransitionTableRecord(),
     });
     defer std.testing.allocator.free(table);
     const range = try encodeTransitionCommand(std.testing.allocator, .{
@@ -88196,7 +88249,7 @@ test "metadata raft apply store catalog projection uses storage snapshot indepen
         const before_tables = try store.listTablesTxn(std.testing.allocator, &txn, 41);
         defer store.freeTables(std.testing.allocator, before_tables);
 
-        var updated_table = testTransitionTableRecord();
+        var updated_table = testFreshTransitionTableRecord();
         updated_table.schema_json = "{\"title\":{\"type\":\"text\"}}";
         const table_update = try encodeTransitionCommand(std.testing.allocator, .{
             .upsert_table = updated_table,
@@ -88472,6 +88525,7 @@ test "metadata raft apply store admits one split epoch atomically and retries id
 
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
+    try seedLegacySplitTable(&store, 21);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
         .commit_index = 5,
@@ -88549,6 +88603,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
 
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
+    try seedLegacySplitTable(&store, 21);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
         .commit_index = 4,
@@ -88754,6 +88809,7 @@ test "metadata raft apply store table removal requires the observed inactive tra
 
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
+    try seedLegacySplitTable(&store, 22);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 22,
         .commit_index = 4,
@@ -89363,6 +89419,7 @@ test "metadata raft apply store projects table and range records from committed 
         .upsert_table = .{
             .table_id = 41,
             .name = "docs",
+            .requires_statement_timeline = true,
             .description = "docs table",
             .schema_json = "{\"kind\":\"demo\"}",
             .indexes_json = "{\"default\":{}}",
@@ -89558,7 +89615,7 @@ test "metadata raft apply store completes only the matching restore intent and p
     const new_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     const table_cmd = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = .{ .table_id = 41, .name = "docs" },
+        .upsert_table = .{ .table_id = 41, .name = "docs", .requires_statement_timeline = true },
     });
     defer std.testing.allocator.free(table_cmd);
     const old_range_cmd = try encodeTransitionCommand(std.testing.allocator, .{
@@ -89797,6 +89854,7 @@ test "metadata raft apply store notifies projection listeners for committed tabl
         .upsert_table = .{
             .table_id = 77,
             .name = "docs",
+            .requires_statement_timeline = true,
             .schema_json = "{}",
             .indexes_json = "{}",
         },
@@ -90151,6 +90209,7 @@ test "atomic table topology lifecycle notifications stay constant at the initial
         .table_id = 77,
         .name = "docs",
         .min_ranges = @intCast(range_count),
+        .requires_statement_timeline = true,
     };
     const create = try encodeTransitionCommand(std.testing.allocator, .{
         .apply_table_topology = .{ .create = .{
@@ -90268,6 +90327,7 @@ test "metadata raft apply store preserves projected tables and ranges across reo
         .upsert_table = .{
             .table_id = 61,
             .name = "docs",
+            .requires_statement_timeline = true,
             .description = "docs table",
         },
     });
@@ -90359,6 +90419,7 @@ test "metadata raft apply store notifies committed key listeners for matched met
         .upsert_table = .{
             .table_id = 88,
             .name = "docs",
+            .requires_statement_timeline = true,
             .schema_json = "{}",
             .indexes_json = "{}",
         },
@@ -91690,9 +91751,9 @@ test "metadata extension lifecycle table precondition prevents stale replacement
     var store = try ApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
     const metadata_group_id: u64 = 21;
-    const original = metadata.TableRecord{ .table_id = 7, .name = "docs", .indexes_json = "{}" };
-    const concurrent = metadata.TableRecord{ .table_id = 7, .name = "docs", .indexes_json = "{\"search\":{\"type\":\"full_text\"}}" };
-    const stale_replacement = metadata.TableRecord{ .table_id = 7, .name = "docs", .indexes_json = "{\"extension_idx\":{\"type\":\"full_text\"}}" };
+    const original = metadata.TableRecord{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .indexes_json = "{}" };
+    const concurrent = metadata.TableRecord{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .indexes_json = "{\"search\":{\"type\":\"full_text\"}}" };
+    const stale_replacement = metadata.TableRecord{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .indexes_json = "{\"extension_idx\":{\"type\":\"full_text\"}}" };
     const installed_record = extension_domain.InstalledExtension{
         .name = "docaf",
         .package_name = "docaf",
@@ -91742,7 +91803,7 @@ test "metadata extension lifecycle table precondition prevents stale replacement
     ));
 
     const exact_delta = ExtensionLifecycleDelta{
-        .upsert_tables = &.{concurrent},
+        .upsert_tables = &.{ concurrent, .{ .table_id = 8, .name = "extension_docs", .requires_statement_timeline = true } },
         .upsert_installed_extensions = &.{installed_record},
     };
     const exact_lifecycle = try encodeTransitionCommand(std.testing.allocator, .{
@@ -92107,7 +92168,7 @@ test "metadata raft apply store restore completion retires progress and rejects 
     sibling_progress.group_id = sibling.group_id;
     sibling_progress.snapshot_path = sibling.restore_snapshot_path;
     const cases = [_]struct { command: TransitionCommand, count: usize }{
-        .{ .command = .{ .upsert_table = .{ .table_id = 41, .name = "docs" } }, .count = 0 },
+        .{ .command = .{ .upsert_table = .{ .table_id = 41, .name = "docs", .requires_statement_timeline = true } }, .count = 0 },
         .{ .command = .{ .upsert_range = original }, .count = 0 },
         .{ .command = .{ .upsert_range = sibling }, .count = 0 },
         .{ .command = .{ .upsert_restore_progress = old_progress }, .count = 1 },
@@ -92260,7 +92321,7 @@ test "metadata raft apply store projects restore progress records from committed
     defer std.testing.allocator.free(root);
 
     const table_cmd = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = .{ .table_id = 41, .name = "docs" },
+        .upsert_table = .{ .table_id = 41, .name = "docs", .requires_statement_timeline = true },
     });
     defer std.testing.allocator.free(table_cmd);
     const range_cmd = try encodeTransitionCommand(std.testing.allocator, .{
@@ -92332,6 +92393,7 @@ test "metadata raft apply store projects replication source status records from 
         .upsert_table = .{
             .table_id = 41,
             .name = "docs",
+            .requires_statement_timeline = true,
             .replication_sources_json = replication_sources_json,
         },
     });
@@ -92539,6 +92601,7 @@ test "metadata raft apply store fences exact cutover authority and retirement" {
         .upsert_table = .{
             .table_id = 41,
             .name = "docs",
+            .requires_statement_timeline = true,
             .replication_sources_json = replication_sources_json,
         },
     });
@@ -93173,6 +93236,7 @@ test "metadata state machine projects transitions through metadata apply store" 
         },
     );
     defer std.testing.allocator.free(setup_entries);
+    try seedLegacySplitTable(&store, 41);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 41,
         .commit_index = 11,
@@ -95271,7 +95335,7 @@ test "metadata apply store replay is idempotent when applied watermark lags WAL 
     defer layout.deinit(std.testing.allocator);
 
     const cmd = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = testTransitionTableRecord(),
+        .upsert_table = testFreshTransitionTableRecord(),
     });
     defer std.testing.allocator.free(cmd);
 
@@ -95369,6 +95433,62 @@ fn applySystemCatalogTestCommand(store: *ApplyStore, index: u64, command: System
     try store.snapshotBuilder().applyBatch(.{ .group_id = 21, .commit_index = index, .entries_bytes = entries });
 }
 
+test "metadata raft apply store rejects unmarked document CREATE before topology or catalog publication" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/reject-unmarked-create", .{tmp.sub_path});
+    defer alloc.free(root);
+    var store = try ApplyStore.init(alloc, .{ .root_dir = root });
+    defer store.deinit();
+    const group = 21;
+    const create: TableTopologyMutation = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 42, .name = "table:42" },
+        .ranges = &.{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }},
+    } };
+    const direct = try encodeTransitionCommand(alloc, .{ .apply_table_topology = create });
+    defer alloc.free(direct);
+    const upsert = try encodeTransitionCommand(alloc, .{ .upsert_table = create.create.table });
+    defer alloc.free(upsert);
+    const extension = try encodeTransitionCommand(alloc, .{ .apply_extension_lifecycle = .{
+        .upsert_tables = &.{create.create.table},
+    } });
+    defer alloc.free(extension);
+    const entries = try replication_apply.encodeCommittedEntries(alloc, &.{
+        .{ .term = 1, .index = 1, .entry_type = .normal, .data = direct },
+        .{ .term = 1, .index = 2, .entry_type = .normal, .data = upsert },
+        .{ .term = 1, .index = 3, .entry_type = .normal, .data = extension },
+    });
+    defer alloc.free(entries);
+    try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 3, .entries_bytes = entries });
+
+    var catalog: SystemCatalogCommand = .{
+        .expected_revision = 0,
+        .mutation = .{ .action = .create, .kind = .table, .name = "events", .table_id = 42, .storage_name = "table:42" },
+        .topology = create,
+    };
+    catalog.topology.?.create.table.schema_json = "{\"storage_mode\":\"document\"}";
+    try applySystemCatalogTestCommand(&store, 4, catalog);
+    try std.testing.expectEqual(4, (try store.latestCheckpoint(group)).?.commit_index);
+    try std.testing.expectEqual(null, try store.getTable(alloc, group, 42));
+    try std.testing.expectEqual(null, try store.getRange(alloc, group, 301));
+    try std.testing.expectEqual(0, (try store.getTableTransitionFence(group, 42)).generation);
+    try std.testing.expectEqual(0, (try store.systemCatalogMeta(alloc, group)).revision);
+    try std.testing.expectEqual(null, try store.resolveSystemCatalogTable(alloc, group, .{ .table = "events" }));
+    var after: u64 = 0;
+    try std.testing.expectEqual(null, try store.nextFreshStatement(group, &after, .{}));
+
+    // Lite accepts the identical catalog payload without a replicated timeline.
+    const bytes = try std.json.Stringify.valueAlloc(alloc, catalog, .{});
+    defer alloc.free(bytes);
+    try store.applyStandaloneCommand(group, .{ .apply_system_catalog = bytes });
+    const local = (try store.resolveSystemCatalogTable(alloc, group, .{ .table = "events" })) orelse return error.MissingTable;
+    defer metadata_table_manager.freeTable(alloc, local);
+    try std.testing.expect(!local.requires_statement_timeline and local.statement_timeline == null);
+    try std.testing.expectEqual(null, try store.nextFreshStatement(group, &after, .{}));
+}
+
 test "system catalog qualified DROP removes topology atomically and rejects stale identity" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -95377,7 +95497,7 @@ test "system catalog qualified DROP removes topology atomically and rejects stal
     defer alloc.free(root);
     var store = try ApplyStore.init(alloc, .{ .root_dir = root });
     defer store.deinit();
-    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 };
+    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
     try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .table, .name = "events", .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
     var membership: topology_protocol.RangeMembershipAccumulator = .{};
@@ -95418,7 +95538,7 @@ test "system catalog qualified DROP journals one explicit logical OID removal an
     defer store.deinit();
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = seed });
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(arena, topology_protocol.Activation{ .version = topology_protocol.sql_table_triggers_version, .incarnation = seed, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
-    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 };
+    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
     try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .table, .name = "events", .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
     const logical_id = blk: {
@@ -95476,7 +95596,7 @@ test "system catalog publishes names and table topology atomically and fences st
     defer store.deinit();
     try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .database, .name = "analytics" } });
     const large_description = @as([(256 * 1024)]u8, @splat('x'));
-    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .description = &large_description, .min_ranges = 1 };
+    const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .description = &large_description, .min_ranges = 1, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
     try applySystemCatalogTestCommand(&store, 2, .{ .expected_revision = 1, .mutation = .{ .action = .create, .kind = .table, .name = "events", .database = "analytics", .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
     {
@@ -96283,7 +96403,7 @@ test "metadata raft apply store snapshot installation receipts fence retries and
         .applied_sink = .{ .ptr = &capture, .vtable = &.{ .set_applied_index = Capture.applied } },
         .delegate = .{ .ptr = &host, .vtable = &.{ .apply_ready = Host.delegate } },
     };
-    const command = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 8, .name = "after", .schema_json = "{}" } });
+    const command = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 8, .name = "after", .requires_statement_timeline = true, .schema_json = "{}" } });
     defer a.free(command);
     const incoming: raft_engine.core.types.Snapshot = .{ .metadata = .{ .index = 10, .term = 1 }, .data = @constCast(snapshot) };
     const entries = [_]raft_engine.core.Entry{.{ .index = 11, .term = 1, .data = command }};
@@ -97483,7 +97603,7 @@ test "system catalog write validation is indexed bounded and invalidates extensi
         }
     };
     const large = @as([(256 * 1024)]u8, @splat(' ')) ++ "{}";
-    try Apply.run(&store, 1, .{ .upsert_table = .{ .table_id = 42, .name = "docs", .schema_json = "{}", .indexes_json = large } });
+    try Apply.run(&store, 1, .{ .upsert_table = .{ .table_id = 42, .name = "docs", .requires_statement_timeline = true, .schema_json = "{}", .indexes_json = large } });
     var member: extension_domain.ExtensionMember = .{
         .extension_name = "ext",
         .object_kind = .data_shape,
@@ -97528,9 +97648,9 @@ const MetadataReplayTest = struct {
     fn seed(store: *ApplyStore) !void {
         const initialize = try encodeTransitionCommand(alloc, .{ .initialize_metadata_incarnation = incarnation });
         defer alloc.free(initialize);
-        const old_table = try encodeTransitionCommand(alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-old" } });
+        const old_table = try encodeTransitionCommand(alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-old", .requires_statement_timeline = true } });
         defer alloc.free(old_table);
-        const new_table = try encodeTransitionCommand(alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-new" } });
+        const new_table = try encodeTransitionCommand(alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-new", .requires_statement_timeline = true } });
         defer alloc.free(new_table);
         var prefix = try apply(store, group_id, &.{
             .{ .index = 1, .term = 1, .data = initialize },
@@ -97663,7 +97783,7 @@ test "metadata replay catalog revision is independent of relation control delive
             }
             try log.control(&leader, .{ .advance = state });
         } else return error.TestExpectedBoundedProgress;
-        try log.append(&leader, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .schema_json = "{}" } });
+        try log.append(&leader, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .schema_json = "{}" } });
         var read = try leader.store.beginReadTxn();
         defer read.abort();
         expected = (try r.LiveStore(docstore.DocStore.Txn).open(&read, group)).?.root;
@@ -97741,7 +97861,7 @@ test "metadata replay catalog revision is independent of replica batch boundarie
     defer T.alloc.free(proof);
     const activate = try encodeTransitionCommand(T.alloc, .{ .activate_topology_protocol = proof });
     defer T.alloc.free(activate);
-    const table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "docs" } });
+    const table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true } });
     defer T.alloc.free(table);
     const job = try encodeTransitionCommand(T.alloc, .{ .upsert_restore_job = .{ .key = "\x00\x00__api_restore_jobs__:000000000000002a", .value = "retained" } });
     defer T.alloc.free(job);
@@ -97813,7 +97933,7 @@ test "metadata replay checks revision fences inside a batch and rolls back the e
     var init = try T.apply(&store, group, &.{
         .{ .term = 1, .index = 1, .data = try encodeTransitionCommand(a, .{ .initialize_metadata_incarnation = T.incarnation }) },
         .{ .term = 1, .index = 2, .data = try encodeTransitionCommand(a, .{ .activate_topology_protocol = proof }) },
-        .{ .term = 1, .index = 3, .data = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .indexes_json = "{}" } }) },
+        .{ .term = 1, .index = 3, .data = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .indexes_json = "{}" } }) },
     });
     defer init.deinit();
     const before = (try store.getTable(a, group, 7)).?;
@@ -97877,7 +97997,7 @@ test "metadata replay skips durable stale and equal batches after reopen" {
         try capture.register(&store);
         const before = try store.snapshotBuilder().buildSnapshot(T.alloc, T.group_id);
         defer T.alloc.free(before);
-        const old_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-old" } });
+        const old_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-old", .requires_statement_timeline = true } });
         defer T.alloc.free(old_table);
         var stale = try T.apply(&store, T.group_id, &.{.{ .index = 2, .term = 1, .data = old_table }});
         defer stale.deinit();
@@ -97923,7 +98043,7 @@ test "metadata replay skips only the durable prefix of mixed batches" {
     try T.seed(&store);
     var capture = T.Capture{};
     try capture.register(&store);
-    const next_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-next" } });
+    const next_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "replay-next", .requires_statement_timeline = true } });
     defer T.alloc.free(next_table);
     std.debug.print("metadata-replay-mixed durable=5 obsolete_index=2 new_index=6 terminal_index=7\n", .{});
     var outcome = try T.apply(&store, T.group_id, &.{
@@ -97990,7 +98110,7 @@ test "metadata replay advances new noops without changing catalog authority or o
     const cursor = try store.captureCatalogCursor(T.group_id);
     try std.testing.expectEqual(@as(u64, 4), cursor.revision);
     try std.testing.expectEqual(T.incarnation, cursor.metadata_incarnation.?);
-    const other_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "other-group" } });
+    const other_table = try encodeTransitionCommand(T.alloc, .{ .upsert_table = .{ .table_id = 7, .name = "other-group", .requires_statement_timeline = true } });
     defer T.alloc.free(other_table);
     var other = try T.apply(&store, 42, &.{.{ .index = 1, .term = 1, .data = other_table }});
     defer other.deinit();
@@ -98585,8 +98705,10 @@ test "resolver curation namespace propagation rejects alias cycles without poiso
         try txn.put(try ApplyStore.relationWriterKeyForGroup(&buf, group), "AFRW01");
         try txn.commit();
     }
-    const bad_command = try encodeTransitionCommand(a, .{ .upsert_table = bad });
-    const healthy_command = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 53, .name = "committed-healthy" } });
+    var replicated_bad = bad;
+    replicated_bad.requires_statement_timeline = true;
+    const bad_command = try encodeTransitionCommand(a, .{ .upsert_table = replicated_bad });
+    const healthy_command = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 53, .name = "committed-healthy", .requires_statement_timeline = true } });
     var committed_outcome = try MetadataReplayTest.apply(&store, group, &.{
         .{ .term = 7, .index = 3, .entry_type = .normal, .data = bad_command },
         .{ .term = 7, .index = 4, .entry_type = .normal, .data = healthy_command },
@@ -104024,7 +104146,7 @@ test "incoming FK directory replay is identical across source writes and chained
             }
             try txn.commit();
         }
-        const source = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 1, .name = "new_doc", .schema_json = "{}" } });
+        const source = try encodeTransitionCommand(a, .{ .upsert_table = .{ .table_id = 1, .name = "new_doc", .requires_statement_timeline = true, .schema_json = "{}" } });
         defer a.free(source);
         const first = try T.frame(.{});
         defer a.free(first);
@@ -106784,7 +106906,7 @@ test "SQL command fence ordinary catalog DDL journals exact topology outcomes ac
                 create.mutation.table_id = id;
                 create.mutation.storage_name = "table:journal_rows";
                 const generation = try store.captureTableCreateGeneration(a, T.group, id);
-                create.topology = .{ .create = .{ .expected_transition_generation = generation, .table = .{ .table_id = id, .name = create.mutation.storage_name }, .ranges = &.{.{ .table_id = id, .group_id = 7017, .range_id = 7017, .start_key = "" }} } };
+                create.topology = .{ .create = .{ .expected_transition_generation = generation, .table = .{ .table_id = id, .name = create.mutation.storage_name, .requires_statement_timeline = replicated }, .ranges = &.{.{ .table_id = id, .group_id = 7017, .range_id = 7017, .start_key = "" }} } };
                 create_result = try H.success(&store, a, create, 8, replicated);
                 // Physical table IDs are hash-derived, outside the catalog
                 // allocator. Their identity is bound by the prepared topology,
@@ -106994,7 +107116,7 @@ test "SQL scope retirement capture pins native scoped membership overloads range
             try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.current_version, .incarnation = @splat('1'), .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
             try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .database, .name = "tenant_ops" } });
             try applySystemCatalogTestCommand(&store, 2, .{ .expected_revision = 1, .mutation = .{ .action = .create, .kind = .namespace, .database = "tenant_ops", .name = "serving" } });
-            const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1 };
+            const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .min_ranges = 1, .requires_statement_timeline = true };
             const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
             try applySystemCatalogTestCommand(&store, 3, .{ .expected_revision = 2, .mutation = .{ .action = .create, .kind = .table, .database = "tenant_ops", .namespace = "serving", .name = "events", .table_id = 42, .storage_name = "table:42" }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } });
             // Create both overloads through real routine admission, rather
@@ -107089,7 +107211,7 @@ test "SQL GIN invalid incoming schema is a deterministic refusal without blockin
             try std.testing.expectEqualDeep(before, (try store.getTable(scratch, group, 101)).?);
             const commands = [_]TransitionCommand{
                 .{ .upsert_table = bad },
-                .{ .upsert_table = .{ .table_id = 999, .name = "disjoint" } },
+                .{ .upsert_table = .{ .table_id = 999, .name = "disjoint", .requires_statement_timeline = true } },
             };
             var entries: [commands.len]replication_apply.DecodedCommittedEntry = undefined;
             for (commands, &entries, 0..) |command, *entry, i| entry.* = .{ .term = 1, .index = 1 + i, .entry_type = .normal, .data = try encodeTransitionCommand(scratch, command) };
@@ -108031,10 +108153,10 @@ test "SQL relation OID committed replay keeps predecessor tables readable and ac
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
-        const before: metadata.TableRecord = .{ .table_id = before_id, .name = "legacy-physical", .min_ranges = 1 };
+        const before: metadata.TableRecord = .{ .table_id = before_id, .name = "legacy-physical", .min_ranges = 1, .requires_statement_timeline = true };
         const ranges = [_]metadata.RangeRecord{.{ .table_id = before_id, .group_id = 301, .range_id = 301, .start_key = "" }};
-        // Unchanged real committed command, including its original lack of
-        // an OID marker, must replay before any feature activation exists.
+        // The statement marker is independent of logical OID activation.
+        // The CREATE must still replay without an OID marker.
         try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .table, .name = "legacy", .table_id = before_id, .storage_name = before.name }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = before, .ranges = &ranges } } });
         const old = (try store.resolveSystemCatalogIdentity(a, group, .{ .table = "legacy" })).?;
         defer old.deinit(a);
@@ -108053,7 +108175,7 @@ test "SQL relation OID committed replay keeps predecessor tables readable and ac
         const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.sql_table_triggers_version, .incarnation = oid_metadata_seed, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
         defer a.free(activation);
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
-        const after: metadata.TableRecord = .{ .table_id = after_id, .name = "fresh-physical", .min_ranges = 1 };
+        const after: metadata.TableRecord = .{ .table_id = after_id, .name = "fresh-physical", .min_ranges = 1, .requires_statement_timeline = true };
         const ranges = [_]metadata.RangeRecord{.{ .table_id = after_id, .group_id = 302, .range_id = 302, .start_key = "" }};
         try applySystemCatalogTestCommand(&store, 2, .{ .expected_revision = 1, .mutation = .{ .action = .create, .kind = .table, .name = "fresh", .table_id = after_id, .storage_name = after.name }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = after, .ranges = &ranges } } });
         const created = (try store.resolveSystemCatalogIdentity(a, group, .{ .table = "fresh" })).?;
@@ -111007,6 +111129,7 @@ test "metadata source control snapshot installs pending source authority and ret
     const table: metadata.TableRecord = .{
         .table_id = 19,
         .name = "source-snapshot",
+        .requires_statement_timeline = true,
         .schema_json = "{}",
         .replication_sources_json = "[{\"type\":\"postgres\",\"postgres_table\":\"orders\"}]",
     };
@@ -111265,7 +111388,7 @@ test "metadata changefeed control snapshot preserves enrollment authority and pe
     var target = try ApplyStore.init(a, .{ .root_dir = target_path });
     defer target.deinit();
     const group = group_ids.main_metadata_group_id;
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .schema_json = "{}" };
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .schema_json = "{}" };
     const definition: changefeed_control.Definition = .{ .owner = @splat(1), .authorization = @splat(2), .tables = &.{.{ .table_id = 7, .binding = changefeed_control.tableBinding(table), .policy_revision = 1, .contract = .native_document }} };
     var write: changefeed_control.Write = .{ .id = @splat(4), .authority = @splat(9), .owner = definition.owner, .authorization = definition.authorization, .expected_revision = 0, .expected_epoch = 0, .mutation = .{ .create = .{ .id = @splat(4), .definition = definition, .now = 100, .expires_at = 1000 } } };
     const table_command = try encodeTransitionCommand(scratch, .{ .upsert_table = table });
@@ -111387,7 +111510,7 @@ test "metadata changefeed control logical slot survives reopen snapshot failover
     const group = group_ids.main_metadata_group_id;
     const slot = changefeed_control.pg_slot;
     const id = slot.feedId(@splat(1), "qualified_slot");
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = "{}" };
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "rows", .requires_statement_timeline = true, .schema_json = "{}" };
     const definition: changefeed_control.Definition = .{ .owner = @splat(1), .authorization = @splat(2), .projection = .rows, .tables = &.{.{ .table_id = 7, .binding = changefeed_control.tableBinding(table), .policy_revision = 1, .contract = .native_relational }} };
     const Harness = struct {
         store: *ApplyStore,
@@ -111773,7 +111896,7 @@ test "metadata alias committed graph race rejects durably and advances the Raft 
             defer outcome.deinit();
         }
     };
-    const before: metadata.TableRecord = .{ .table_id = 42, .name = "docs", .indexes_json = "{\"g1\":{\"type\":\"graph\",\"_index_incarnation\":1},\"g2\":{\"type\":\"graph\",\"_index_incarnation\":2},\"_index_aliases\":{\"left\":{\"index\":\"g1\"},\"right\":{\"index\":\"g2\"}}}" };
+    const before: metadata.TableRecord = .{ .table_id = 42, .name = "docs", .requires_statement_timeline = true, .indexes_json = "{\"g1\":{\"type\":\"graph\",\"_index_incarnation\":1},\"g2\":{\"type\":\"graph\",\"_index_incarnation\":2},\"_index_aliases\":{\"left\":{\"index\":\"g1\"},\"right\":{\"index\":\"g2\"}}}" };
     var after = before;
     after.indexes_json = "{\"g1\":{\"type\":\"graph\",\"_index_incarnation\":1},\"g2\":{\"type\":\"graph\",\"_index_incarnation\":2},\"_index_aliases\":{\"left\":{\"index\":\"g2\"},\"right\":{\"index\":\"g2\"}}}";
     try Apply.run(&store, 1, .{ .upsert_table = before });
@@ -111792,7 +111915,7 @@ test "metadata alias committed graph race rejects durably and advances the Raft 
     try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(before, current));
     // Replaying the losing command and applying its successor both succeed.
     try Apply.run(&store, 3, command);
-    try Apply.run(&store, 4, .{ .upsert_table = .{ .table_id = 43, .name = "next" } });
+    try Apply.run(&store, 4, .{ .upsert_table = .{ .table_id = 43, .name = "next", .requires_statement_timeline = true } });
     try std.testing.expectEqual(@as(u64, 4), try store.durableAppliedIndex(21));
     // The common writer also rejects uncoupled upserts without poisoning apply.
     try Apply.run(&store, 5, .{ .upsert_table = after });

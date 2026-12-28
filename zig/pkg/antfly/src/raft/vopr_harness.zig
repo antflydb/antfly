@@ -97,6 +97,7 @@ fn seedSimulationSplitTransition(
     return try applySimulationMetadataCommands(store, metadata_group_id, start_index, &.{
         .{ .upsert_table = .{
             .table_id = record.table_contract.table_id,
+            .requires_statement_timeline = true,
             .name = record.table_contract.table_name,
             .schema_json = record.table_contract.schema_json,
             .indexes_json = record.table_contract.indexes_json,
@@ -127,6 +128,7 @@ fn seedSimulationMergeTransition(
     return try applySimulationMetadataCommands(store, metadata_group_id, start_index, &.{
         .{ .upsert_table = .{
             .table_id = record.table_contract.table_id,
+            .requires_statement_timeline = true,
             .name = record.table_contract.table_name,
             .schema_json = record.table_contract.schema_json,
             .indexes_json = record.table_contract.indexes_json,

@@ -24,6 +24,23 @@ table activation policy. The same executable handles both initial
 creation and recovery. Rollback to a decoder unable to verify the
 persisted protocol is unsupported.
 
+A replicated document CREATE requires a generation fence and a timeline
+reservation. Apply checks the same invariant for new tables submitted
+through the system catalog, raw upsert and extension commands. DROP
+attests to the exact range membership with a fixed-size digest and count.
+The retired unfenced CREATE and explicit-list DROP encodings are invalid.
+Standalone databases keep their native ownership. Object storage and SQL
+use their own visibility rules.
+
+Admission waits until the initial timeline is installed before starting
+a split. Replicated apply also rejects an obsolete split plan that arrives
+during initialization. Bootstrap placement and recovery of an admitted
+split must still progress. A restore or schema rewrite reserves the fresh
+identity for every replacement document table before any owner work.
+This includes document dependencies of a SQL rewrite. The predecessor
+keeps its old identity and the full reservation shares the catalog
+incarnation checked at admission.
+
 Linked Raft WAL storage dispatches ordered work through bounded workers.
 The Raft driver still owns placement installation and snapshots. File-image
 hosts and QuePaxa retain their storage-specific application contracts.
@@ -50,12 +67,11 @@ be able to read a previously unseen cut from the participants alone.
 | What advances safety? | Replicated admission floors, applied prefixes, resolved transactions and gap-free replay. A leader's wall clock, a local replay high-water mark or a decision ACK alone is insufficient. |
 | Must queries write metadata? | No. Owners advance floors on writes and idle heartbeats. Read admission inspects existing state and takes bounded native references. Explicitly requested retained snapshots have their own lifetime. |
 
-On activated tables the data owners establish visibility at commit and
+Data owners establish distributed document visibility at commit and
 apply. A new coordinator needs the descriptor and current owner proofs.
 No remembered combination of local revisions or read-triggered metadata
-write can establish this proof. An inactive control can still use
-overlapping primary fences for comparison. Never fall back to that
-protocol when an activated owner has a missing or foreign lineage.
+write can establish this proof. Missing or foreign lineage fails admission.
+Only the separately built historical control measures the previous path.
 
 ## Write protocol
 
@@ -1019,8 +1035,8 @@ delivery everywhere, persist a coordinator seal. A follower can then
 retire its own recovery debt. The coordinator requires evidence of each
 follower's retirement before it can release its own record. A lost reply
 between follower cleanup and coordinator retirement still requires a
-durable retirement proof or coordinated retention. Keep activation off
-until the recovery worker can finish that case after a fresh election.
+durable retirement proof or coordinated retention. Before release, verify
+that a newly elected recovery worker can finish this case.
 
 The maintenance worker admits eight range visits per turn within
 100 ms. A fast batch can use a second slice with the same projection.
@@ -1649,8 +1665,8 @@ can check a supplied activation but still needs authenticated snapshot
 provenance to detect an omitted one. The decoder floor alone cannot prove
 which tables were activated.
 
-Fence admission while draining legacy intents, invalidating pre-baseline
-publications and installing matching owner receipts. Keep an interrupted
+Fence admission while installing matching owner receipts at the first
+baseline. Reject pre-baseline publications. Keep an interrupted
 transition fenced until recovery verifies every receipt against the
 committed descriptor. Reject old freshness tokens and retained snapshots
 across this boundary, even when the physical sequence numbers coincide.

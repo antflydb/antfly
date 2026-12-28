@@ -1580,6 +1580,7 @@ test "managed host service seeds queued transitions from projected metadata stor
         const seed_commands = [_]metadata.TransitionCommand{
             .{ .upsert_table = .{
                 .table_id = 13,
+                .requires_statement_timeline = true,
                 .name = "docs",
                 .indexes_json = "{}",
             } },
@@ -1728,6 +1729,7 @@ test "managed host service resumes real split transition after restart" {
         const seed_commands = [_]metadata.TransitionCommand{
             .{ .upsert_table = .{
                 .table_id = test_transition_table_contract.table_id,
+                .requires_statement_timeline = true,
                 .name = test_transition_table_contract.table_name,
                 .schema_json = test_transition_table_contract.schema_json,
                 .indexes_json = test_transition_table_contract.indexes_json,
@@ -1912,6 +1914,7 @@ test "managed host service resumes real merge transition after restart" {
         const seed_commands = [_]metadata.TransitionCommand{
             .{ .upsert_table = .{
                 .table_id = test_transition_table_contract.table_id,
+                .requires_statement_timeline = true,
                 .name = test_transition_table_contract.table_name,
                 .schema_json = test_transition_table_contract.schema_json,
                 .indexes_json = test_transition_table_contract.indexes_json,
