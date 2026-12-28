@@ -7882,11 +7882,43 @@ while the per-entry host times of the entries stay small. Parakeet's
 segments stay uncaptured; the next step is a profile of a captured
 forward (a symbolized build, since the stripped binaries carry none).
 
+**CUDA graph capture at depth, root cause (2026-12-28).** An Nsight
+Systems node trace of the second 60 min request
+(`--cuda-graph-trace=node`) shows the captured projections running the
+portable `antfly_linear_f32`: 6,992 launches at 6.9 ms, 48.6 s of the
+request, where the uncaptured forward runs them through cuBLASLt at 0.1 to
+0.3 ms. A captured segment cannot discover a cuBLASLt plan, and each
+window's length is a new row count for every projection, so once the
+256-plan cache is full of earlier windows' plans the captured forwards fall
+back. Raising the cache to 4,096 for Parakeet does not help (60 min
+requests in turn: encoder 14.9, 60.9 and 219 s, device memory flat at
+4.1 GB), so it is not kept. The fix belongs to the plan frame: a capture
+that misses a library plan fails its frame and the segment runs
+uncaptured, where the plan is found (the CUDA plan memory work). Parakeet's
+segments stay uncaptured by default until that lands and is measured.
+
+**Cold first request (CUDA, 2026-12-28).** The tensor stores advise their
+mappings random, which is right for sparse reads, but a resident upload
+reads every tensor. With the checkpoint out of the page cache
+(`POSIX_FADV_DONTNEED` before start) Parakeet's CUDA loader had the
+driver's pageable copies fault the mapping one page at a time: the 2.5 GB
+load took 176.5 s and the first 5 s request 177.6 s. The model session's
+CUDA loader already reads every artifact once, in order, before host
+prepare (`models/cuda_weights.zig`), so the models it opens never paid
+this. Cold, on the same host: Whisper large-v3-turbo's first 5 s request
+took 2.0 s (read-ahead of 1.6 GB, 687 ms) and EmbeddingGemma 2's first
+embed 2.65 s (read-ahead 696 ms, load 1.45 s). Parakeet's and Nemotron 3
+diarization's native loaders bypass the session, and now make the same
+read (`readAheadCheckpoint`) before their CUDA upload loops. Parakeet
+cold, with the earlier whole-file sequential advice: load 7.8 s, first
+request 8.6 s (warm load about 5 s).
+
 **Not done.**
 
 - CUDA trails PyTorch's batched encode with four and eight requests at once
   (F32 encoder against bfloat16 tensor cores).
-- The capture slowdown at depth (above) is not root-caused.
+- Captured Parakeet segments wait on the plan frame failing a capture that
+  misses a cuBLASLt plan.
 
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
