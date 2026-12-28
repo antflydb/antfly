@@ -21,9 +21,16 @@ test "GLiDE CUDA focused test closure" {
     _ = @import("pipelines/glide_images.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
+}
+
+// The suite's filters drop the closure above, and with it the imports'
+// tests; this closure's name passes the LightOnOCR-3 suite's filter.
+test "LightOnOCR3 focused test closure" {
     _ = @import("architectures/qwen3vl_projector.zig");
+    _ = @import("architectures/gpt.zig");
     _ = @import("execution/planned_batch.zig");
     _ = @import("plan/root.zig");
+    _ = @import("ops/cuda/cuda_compute.zig");
 }
 
 test "GLiDE CUDA decoder training row sums retain the small residual in the reference warp order" {
