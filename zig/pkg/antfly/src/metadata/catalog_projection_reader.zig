@@ -125,11 +125,17 @@ pub const CatalogProjectionReader = struct {
                 .ranges = value.ranges,
             }, budget);
             errdefer routing.release();
-            const planning = try @import("../api/join_planning.zig").Generation.create(alloc, .{
+            const planning = @import("../api/join_planning.zig").Generation.create(alloc, .{
                 .tables = value.tables,
                 .ranges = value.ranges,
                 .merged_group_statuses = @as([]const @import("reconciler.zig").MergedGroupStatus, &.{}),
-            }, .{ .clock = budget, .cancellation = budget.cancellation });
+            }, .{ .clock = budget, .cancellation = budget.cancellation }) catch |err| switch (err) {
+                // Planning uses RouteBudget. Publish the same cancellation and
+                // timeout signals as the rest of the projection builder.
+                error.Cancelled => return error.Canceled,
+                error.Timeout => return error.CatalogRoutingSnapshotTimeout,
+                else => return err,
+            };
             shared.* = .{ .alloc = alloc, .value = value, .routing = routing, .planning = planning };
             return shared;
         }
@@ -331,7 +337,7 @@ pub const CatalogProjectionReader = struct {
                     // A coalesced builder may have had a shorter deadline than
                     // this waiter. Retry under the waiter's own budget instead
                     // of leaking another request's timeout semantics.
-                    error.CatalogRoutingSnapshotTimeout, error.Canceled => {
+                    error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded, error.Canceled => {
                         try budget.checkpoint();
                         continue;
                     },
@@ -499,21 +505,26 @@ pub const CatalogProjectionReader = struct {
         };
     }
 
-    /// Clone only one table and its ranges from the shared immutable cache.
-    /// Indexed lookup is constant-time and allocation/copy cost scales with
-    /// the selected table rather than total tenant count.
     pub fn privacyPolicyBinding(self: *CatalogProjectionReader, alloc: std.mem.Allocator, metadata_group_id: u64, source: Source, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
-        var lease = try self.snapshotLease(alloc, metadata_group_id, source, deadline_ns);
+        return self.privacyPolicyBindingWithBudget(alloc, metadata_group_id, source, table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    /// Copy only the binding while its immutable projection is retained.
+    pub fn privacyPolicyBindingWithBudget(self: *CatalogProjectionReader, alloc: std.mem.Allocator, metadata_group_id: u64, source: Source, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.PrivacyPolicyBinding {
+        var lease = try self.snapshotLeaseWithBudget(alloc, metadata_group_id, source, budget);
         defer lease.deinit();
         const snapshot = lease.snapshot();
         const version = if (snapshot.table_name_indexes.get(table_name)) |index|
             snapshot.privacy_policy_versions[index] orelse return error.InvalidPrivacyCatalog
         else
             @as([64]u8, @splat(0));
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         return .{ .metadata_group_id = metadata_group_id, .metadata_incarnation = snapshot.metadata_incarnation, .catalog_revision = snapshot.catalog_revision, .policy_version = version };
     }
 
+    /// Clone only one table and its ranges from the shared immutable cache.
+    /// Indexed lookup is constant-time and allocation/copy cost scales with
+    /// the selected table rather than total tenant count.
     pub fn tableRoutingSnapshot(
         self: *CatalogProjectionReader,
         alloc: std.mem.Allocator,
@@ -1600,6 +1611,24 @@ test "privacy compact bindings exclude retained job bytes and refresh at semanti
     const first = try reader.privacyPolicyBinding(a, 9, source, "docs", null);
     try std.testing.expectEqual(resource.policy_version, first.policy_version);
     try std.testing.expectEqual(@as(u64, 1), first.catalog_revision);
+
+    // Cancel only after the warm lease is retained. It must be released
+    // without delivering the result or disturbing later policy checks.
+    const AfterPin = struct {
+        reader: *const CatalogProjectionReader,
+        hits: u64,
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.reader.cache_hits.load(.monotonic) != self.hits;
+        }
+    };
+    const stop = AfterPin{ .reader = &reader, .hits = reader.cache_hits.load(.monotonic) };
+    try std.testing.expectError(error.Canceled, reader.privacyPolicyBindingWithBudget(a, 9, source, "docs", .{
+        .cancellation = .{ .ptr = &stop, .is_cancelled_fn = AfterPin.canceled },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), reader.cache.snapshot.?.refs.load(.acquire));
+
     var budget = @import("antfly_inference_work").BoundedInvocationAllocator.init(a, 0);
     for (0..100) |_| {
         const result = try reader.privacyPolicyBinding(budget.allocator(), 9, source, "docs", null);
@@ -1662,6 +1691,17 @@ test "catalog projection routing generation cancellation preserves shared flight
     flight.* = .{ .alloc = a };
     reader.build_flight = flight;
     try std.testing.expectError(error.Canceled, reader.acquireRoutingGenerationWithBudget(a, 91, fake.source(), budget));
+    try std.testing.expectEqual(@as(usize, 1), flight.refs.load(.acquire));
+    const OnJoin = struct {
+        fn canceled(raw: *const anyopaque) bool {
+            const joined: *const CatalogProjectionReader.BuildFlight = @ptrCast(@alignCast(raw));
+            return joined.refs.load(.acquire) > 1;
+        }
+    };
+    try std.testing.expectError(error.Canceled, reader.privacyPolicyBindingWithBudget(a, 91, fake.source(), "docs", .{
+        .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        .cancellation = .{ .ptr = flight, .is_cancelled_fn = OnJoin.canceled },
+    }));
     try std.testing.expectEqual(@as(usize, 1), flight.refs.load(.acquire));
     try std.testing.expect(flight.failure == null and !flight.ready.isSet());
     reader.build_flight = null;

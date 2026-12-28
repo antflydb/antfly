@@ -1131,7 +1131,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const system_catalog_projection_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "catalog projection", "catalog retained WAL replay", "system catalog forwarding retains" },
+        .filters = &.{ "catalog projection", "catalog retained WAL replay", "system catalog forwarding retains", "privacy compact bindings" },
     });
     b.step("antfly-system-catalog-projection-test", "Run immutable catalog generation publication and retention regressions").dependOn(&b.addRunArtifact(system_catalog_projection_tests).step);
     const schema_finalization_tests = b.addTest(.{

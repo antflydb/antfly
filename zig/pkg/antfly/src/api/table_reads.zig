@@ -13488,7 +13488,7 @@ fn requireLiveStatementPolicy(a: std.mem.Allocator, catalog: table_catalog.Catal
     const expected = req.privacy_policy_version orelse return;
     try checkQueryDeadline(req);
     const live = table_catalog.decisionCatalog(catalog);
-    const current = try capturePrivacyPolicyVersion(a, live, table, table_router.RouteBudget.fromRequest(req).clock);
+    const current = try capturePrivacyPolicyVersion(a, live, table, table_catalog.RoutingBudget.fromRequest(req));
     if (!std.mem.eql(u8, &current, &expected)) return error.IndexRebuilding;
     try checkQueryDeadline(req);
 }
@@ -22963,6 +22963,7 @@ fn consumerTests() type {
             const Fixture = struct {
                 now: u64,
                 last: ?u64 = null,
+                interrupt: ?*std.atomic.Value(bool) = null,
                 fn check(self: *@This(), deadline: ?u64) !void {
                     self.last = deadline;
                     if (deadline) |end| {
@@ -22970,9 +22971,13 @@ fn consumerTests() type {
                         try std.testing.expect(end <= self.now + 5 * ns);
                     }
                 }
-                fn binding(raw: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.PrivacyPolicyBinding {
+                fn binding(raw: *anyopaque, _: []const u8, budget: table_catalog.RoutingBudget) !metadata_api.PrivacyPolicyBinding {
                     const self: *@This() = @ptrCast(@alignCast(raw));
-                    try self.check(deadline);
+                    try self.check(budget.deadline_ns);
+                    if (self.interrupt) |stop| {
+                        stop.store(true, .release);
+                        try std.testing.expect(budget.cancellation.isCancelled());
+                    }
                     return .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 1, .policy_version = @splat('a') };
                 }
                 fn snapshot(raw: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -23000,6 +23005,15 @@ fn consumerTests() type {
             try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.privacyPolicyVersion(std.testing.allocator, "docs", 0));
             _ = try source.privacyPolicyVersion(std.testing.allocator, "docs", null);
             try std.testing.expect(fixture.last == null);
+            var stop = std.atomic.Value(bool).init(false);
+            fixture.interrupt = &stop;
+            try std.testing.expectError(error.Canceled, source.privacyPolicyVersionWithBudget(std.testing.allocator, "docs", .{
+                .deadline_ns = deadline,
+                .cancellation = .fromAtomic(&stop),
+            }));
+            try std.testing.expect(stop.load(.acquire));
+            try std.testing.expect(fixture.last.? > fixture.now);
+            fixture.interrupt = null;
             const compatibility: table_catalog.CatalogSource = .{ .ptr = &fixture, .io = catalog.io, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .linearizable_table_routing_snapshot = Fixture.snapshot, .free_routing_snapshot = Fixture.free } };
             _ = try capturePrivacyPolicyVersion(std.testing.allocator, compatibility, "docs", .init(deadline));
             try std.testing.expect(fixture.last.? > fixture.now);
@@ -25369,7 +25383,7 @@ fn consumerTests() type {
 
         test "distributed query transport failures become one retryable availability condition" {
             const Unavailable = struct {
-                fn policy(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                fn policy(_: *anyopaque, _: []const u8, _: table_catalog.RoutingBudget) !metadata_api.PrivacyPolicyBinding {
                     return error.AddressUnavailable;
                 }
 
@@ -37463,7 +37477,7 @@ fn implementationTests() type {
                         // must not allow even the response header through.
                         if (req.aggregations_json.len == 0 and req.field_projection_json.len == 0 and req.include_stored) {
                             const Policy = struct {
-                                fn binding(raw: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                                fn binding(raw: *anyopaque, _: []const u8, _: table_catalog.RoutingBudget) !metadata_api.PrivacyPolicyBinding {
                                     const checked: *bool = @ptrCast(raw);
                                     checked.* = true;
                                     return .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 2, .policy_version = @splat('b') };
@@ -37989,7 +38003,7 @@ fn implementationTests() type {
                 version: [64]u8 = @splat(0),
                 checks: usize = 0,
                 unavailable: bool = false,
-                fn binding(raw: *anyopaque, name: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                fn binding(raw: *anyopaque, name: []const u8, _: table_catalog.RoutingBudget) !metadata_api.PrivacyPolicyBinding {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     try std.testing.expectEqualStrings("docs", name);
                     self.checks += 1;
@@ -38030,10 +38044,15 @@ fn implementationTests() type {
                 releases: usize = 0,
                 unavailable: bool = false,
 
-                fn policy(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: table_catalog.RoutingBudget) ![64]u8 {
+                interrupt: ?*std.atomic.Value(bool) = null,
+                fn policy(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.checks += 1;
                     if (self.unavailable) return error.CatalogRoutingSnapshotTimeout;
+                    if (self.interrupt) |signal| {
+                        signal.store(true, .release);
+                        try std.testing.expect(budget.cancellation.isCancelled());
+                    }
                     return self.version;
                 }
                 fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.ScanOptions, _: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
@@ -38072,7 +38091,7 @@ fn implementationTests() type {
                 try std.testing.expectError(error.TopologyChanged, source.tryStatementReadFenceWithDescriptors(a, 21, "other", opts, .stale, descriptors));
                 try std.testing.expectError(error.IndexRebuilding, source.tryStatementReadFenceWithDescriptors(a, 21, "docs", .{}, .stale, descriptors));
                 f.version = @splat('b');
-                try std.testing.expectError(error.IndexRebuilding, source.requireStatementPolicy(a, "docs", opts.privacy_policy_version.?, null));
+                try std.testing.expectError(error.IndexRebuilding, source.requireStatementPolicy(a, "docs", opts.privacy_policy_version.?, .fromRequest(opts)));
             }
             try std.testing.expectError(error.IndexRebuilding, source.statementDescriptorsAt(a, "docs", opts, null, &timing));
             f.unavailable = true;
@@ -38080,6 +38099,19 @@ fn implementationTests() type {
             try std.testing.expectEqual(3, timing.checks);
             try std.testing.expect(timing.elapsed_ns <= @import("antfly_platform").time.monotonicNs() -| started);
             try std.testing.expectEqual(3, f.releases);
+
+            // Cancellation after opening descriptors owns the same teardown
+            // as a policy change. A matching version must not escape.
+            var signal = std.atomic.Value(bool).init(false);
+            f.unavailable = false;
+            f.interrupt = &signal;
+            var pending = opts;
+            pending.privacy_policy_version = f.version;
+            pending.cancellation = .fromAtomic(&signal);
+            try std.testing.expectError(error.Canceled, source.statementDescriptorsAt(a, "docs", pending, null, &timing));
+            try std.testing.expect(signal.load(.acquire));
+            try std.testing.expectEqual(4, timing.checks);
+            try std.testing.expectEqual(4, f.releases);
             try std.testing.expectEqual(16, f.captures);
         }
 
@@ -44155,17 +44187,20 @@ fn capturePrivacyPolicyVersion(a: std.mem.Allocator, catalog: table_catalog.Cata
 
 fn capturePrivacyPolicyVersionRaw(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
     // Translate directly between the request and catalog clocks.
-    const routing_deadline = catalog.deadlineFrom(budget);
+    try budget.checkpoint();
+    const translated = catalog.translateBudget(budget);
     if (catalog.vtable.privacy_policy_binding) |capture| {
-        const binding = try capture(catalog.ptr, table_name, routing_deadline);
+        const binding = try capture(catalog.ptr, table_name, translated);
+        try budget.checkpoint();
         try binding.validate();
         return binding.policy_version;
     }
     // Foreign/test catalog adapters may only provide the older owned snapshot.
     // First-party adapters use the compact capability above, including remotely.
     const capture = catalog.vtable.linearizable_table_routing_snapshot orelse return error.PrivacyReadFenceUnavailable;
-    var snapshot = try capture(catalog.ptr, table_name, routing_deadline);
+    var snapshot = try capture(catalog.ptr, table_name, translated.deadline_ns);
     defer catalog.vtable.free_routing_snapshot(catalog.ptr, &snapshot);
+    try budget.checkpoint();
     const table = for (snapshot.tables) |*entry| {
         if (std.mem.eql(u8, entry.name, table_name)) break entry;
     } else return @splat(0);

@@ -2396,24 +2396,28 @@ const LocalStandaloneMetadata = struct {
         return .{ .status = .ready, .metadata_group_id = group_ids.main_metadata_group_id, .metadata_incarnation = generation.indexed.snapshot.value.metadata_incarnation };
     }
 
-    fn catalogPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.PrivacyPolicyBinding {
+    fn catalogPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.PrivacyPolicyBinding {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        if (!lockAtomicUntil(&self.mutex, deadline_ns)) return error.CatalogRoutingSnapshotTimeout;
-        defer self.mutex.unlock();
-        if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
-        if (self.lifecycle_store != null and self.durable_revision == 0) try self.reloadLifecycleProjectionLocked();
-        if (self.privacy_binding_epoch != self.epoch) {
-            self.privacy_binding_versions.clearRetainingCapacity();
-            self.privacy_binding_epoch = self.epoch;
-        }
-        const version: [64]u8 = if (self.manager.findTableByName(table_name)) |table| blk: {
-            if (self.privacy_binding_versions.get(table.table_id)) |version| break :blk version;
-            const version = try @import("antfly_local_sources").privacy_catalog.policyBinding(self.alloc, table.indexes_json);
-            try self.privacy_binding_versions.put(self.alloc, table.table_id, version);
-            break :blk version;
-        } else @splat(0);
-        try (antfly.public_api.table_catalog.RoutingBudget{ .deadline_ns = deadline_ns }).checkpoint();
-        return .{ .metadata_group_id = group_ids.main_metadata_group_id, .metadata_incarnation = self.metadata_incarnation, .catalog_revision = self.epoch, .policy_version = version };
+        const binding: antfly.metadata_api.PrivacyPolicyBinding = capture: {
+            try lockRoutingBudget(&self.mutex, budget);
+            defer self.mutex.unlock();
+            if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
+            if (self.lifecycle_store != null and self.durable_revision == 0) try self.reloadLifecycleProjectionLocked();
+            if (self.privacy_binding_epoch != self.epoch) {
+                self.privacy_binding_versions.clearRetainingCapacity();
+                self.privacy_binding_epoch = self.epoch;
+            }
+            const version: [64]u8 = if (self.manager.findTableByName(table_name)) |table| blk: {
+                if (self.privacy_binding_versions.get(table.table_id)) |version| break :blk version;
+                const version = try @import("antfly_local_sources").privacy_catalog.policyBinding(self.alloc, table.indexes_json);
+                try self.privacy_binding_versions.put(self.alloc, table.table_id, version);
+                break :blk version;
+            } else @splat(0);
+            break :capture .{ .metadata_group_id = group_ids.main_metadata_group_id, .metadata_incarnation = self.metadata_incarnation, .catalog_revision = self.epoch, .policy_version = version };
+        };
+        // A renewable policy check may itself call the metadata owner.
+        try budget.checkpoint();
+        return binding;
     }
 
     fn catalogTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
@@ -21360,7 +21364,7 @@ test "privacy standalone compact bindings refresh on policy publication and surv
     defer metadata.deinit();
     try LocalStandaloneMetadata.createTable(&metadata, alloc, "private", .{});
     const privacy = @import("antfly_local_sources").privacy_catalog;
-    const absent = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const absent = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     try std.testing.expect(std.mem.allEqual(u8, &absent.policy_version, 0));
     var resource = try privacy.next(a, null, .{ .mode = .redact_for_search_and_ai, .fields = &.{"body"} }, null);
     var before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("private").?.*);
@@ -21370,7 +21374,7 @@ test "privacy standalone compact bindings refresh on policy publication and surv
     const authority = (try source.privacyAuthority()).?;
     try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(.{ .standalone = authority.standalone + 1 }, before, installed));
     try source.replacePrivacyDefinition(authority, before, installed);
-    const protected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const protected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     try std.testing.expectEqual(resource.policy_version, protected.policy_version);
     const epoch = metadata.privacy_binding_epoch;
     before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("private").?.*);
@@ -21381,20 +21385,20 @@ test "privacy standalone compact bindings refresh on policy publication and surv
     resource.coverage.retry_after_millis = 200;
     installed.indexes_json = try privacy.replaceResource(a, before.indexes_json, resource);
     try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
-    const current = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const current = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     try std.testing.expectEqual(epoch, metadata.privacy_binding_epoch);
     try std.testing.expectEqual(protected.policy_version, current.policy_version);
     const prior_alloc = metadata.alloc;
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0, .resize_fail_index = 0 });
     metadata.alloc = failing.allocator();
-    const warm = LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const warm = LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     metadata.alloc = prior_alloc;
     try std.testing.expectEqual(current.policy_version, (try warm).policy_version);
     before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("private").?.*);
     const monitor = try privacy.next(a, resource, .{ .mode = .monitor, .fields = &.{"body"} }, try privacy.etag(a, resource));
     installed.indexes_json = try privacy.install(a, before.indexes_json, monitor);
     try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
-    const unprotected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const unprotected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     try std.testing.expect(std.mem.allEqual(u8, &unprotected.policy_version, 0));
     // Restore/HA replacement may reuse the semantic epoch and table identity.
     // Its old "unprotected" cache entry must not survive the new catalog cut.
@@ -21403,12 +21407,18 @@ test "privacy standalone compact bindings refresh on policy publication and surv
         .tables = &.{.{ .table_id = before.table_id, .name = "private", .indexes_json = try privacy.install(a, "{}", resource) }},
     }, .{});
     try metadata.loadCatalogBytes(restored);
-    const restored_binding = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
+    const restored_binding = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{});
     try std.testing.expectEqual(resource.policy_version, restored_binding.policy_version);
     try std.testing.expectEqual(unprotected.catalog_revision, restored_binding.catalog_revision);
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", 1));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{ .deadline_ns = 1 }));
+    {
+        var stopped = std.atomic.Value(bool).init(true);
+        try std.testing.expect(metadata.mutex.tryLock());
+        defer metadata.mutex.unlock();
+        try std.testing.expectError(error.Canceled, LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{ .cancellation = .fromAtomic(&stopped) }));
+    }
     metadata.catalog_durability_failed = true;
-    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", .{}));
     metadata.catalog_durability_failed = false;
 }
 

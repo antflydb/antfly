@@ -9863,7 +9863,11 @@ pub const MetadataService = struct {
     }
 
     pub fn privacyPolicyBinding(self: *MetadataService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
-        return self.catalog_projection_reader.privacyPolicyBinding(self.alloc, self.metadata_group_id, self.catalogProjectionSource(), table_name, deadline_ns);
+        return self.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn privacyPolicyBindingWithBudget(self: *MetadataService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.PrivacyPolicyBinding {
+        return self.catalog_projection_reader.privacyPolicyBindingWithBudget(self.alloc, self.metadata_group_id, self.catalogProjectionSource(), table_name, budget);
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -16064,7 +16068,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn privacyPolicyBinding(self: *MetadataHttpService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
-        return self.catalog_projection_reader.privacyPolicyBinding(self.alloc, self.metadata_group_id, self.catalogProjectionSource(), table_name, deadline_ns);
+        return self.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn privacyPolicyBindingWithBudget(self: *MetadataHttpService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.PrivacyPolicyBinding {
+        return self.catalog_projection_reader.privacyPolicyBindingWithBudget(self.alloc, self.metadata_group_id, self.catalogProjectionSource(), table_name, budget);
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataHttpService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {

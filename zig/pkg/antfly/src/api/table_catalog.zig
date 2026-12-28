@@ -181,10 +181,14 @@ pub const CatalogSource = struct {
         return self.budget(null).deadlineFrom(source);
     }
 
+    pub fn translateBudget(self: CatalogSource, source: RoutingBudget) RoutingBudget {
+        var translated = self.budget(self.deadlineFrom(source));
+        translated.cancellation = source.cancellation;
+        return translated;
+    }
+
     pub fn requestBudget(self: CatalogSource, context: @import("antfly_local_sources").api_operation.RequestContext) RoutingBudget {
-        var result = self.budget(self.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
-        result.cancellation = context.cancellation;
-        return result;
+        return self.translateBudget(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation });
     }
 
     pub fn routeFenceDeadline(self: CatalogSource, fence: metadata_api.CatalogRouteFence) ?u64 {
@@ -239,7 +243,7 @@ pub const CatalogSource = struct {
         validate_identity_snapshot: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, bool, RoutingBudget) anyerror!void = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, RoutingBudget) anyerror!metadata_api.OwnerReadiness = null,
         decision_admission: ?*const fn (*anyopaque, metadata_api.DecisionAdmissionRequest, RoutingBudget) anyerror!metadata_api.DecisionAdmission = null,
-        privacy_policy_binding: ?*const fn (*anyopaque, []const u8, ?u64) anyerror!metadata_api.PrivacyPolicyBinding = null,
+        privacy_policy_binding: ?*const fn (*anyopaque, []const u8, RoutingBudget) anyerror!metadata_api.PrivacyPolicyBinding = null,
         free_routing_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = unsupportedFreeRoutingSnapshot,
         /// Request-scoped route capabilities may pin DB identity through this
         /// callback. When present, consumers must not re-derive identity from
@@ -4416,11 +4420,16 @@ fn metadataServiceRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_
     return try svc.catalogRoutingSnapshot(deadline_ns);
 }
 
-fn serviceTableRoutingWithBudget(svc: anytype, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
-    if (authoritative) svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation }) catch |err| switch (err) {
+fn ensureCatalogRead(svc: anytype, budget: RoutingBudget) !void {
+    try budget.checkpoint();
+    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation }) catch |err| switch (err) {
         error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
         else => return err,
     };
+}
+
+fn serviceTableRoutingWithBudget(svc: anytype, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    if (authoritative) try ensureCatalogRead(svc, budget);
     return svc.catalogTableRoutingWithBudget(table, budget);
 }
 
@@ -4462,13 +4471,10 @@ fn metadataServiceDecisionAdmission(ptr: *anyopaque, request: metadata_api.Decis
     return svc.decisionAdmission(request, budget);
 }
 
-fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(svc, budget);
+    return svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -4582,13 +4588,10 @@ fn metadataHttpServiceDecisionAdmission(ptr: *anyopaque, request: metadata_api.D
     return svc.decisionAdmission(request, budget);
 }
 
-fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(svc, budget);
+    return svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataHttpServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -4703,13 +4706,10 @@ fn metadataServerDecisionAdmission(ptr: *anyopaque, request: metadata_api.Decisi
     return srv.svc.decisionAdmission(request, budget);
 }
 
-fn metadataServerPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.PrivacyPolicyBinding {
+fn metadataServerPrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: RoutingBudget) !metadata_api.PrivacyPolicyBinding {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    srv.svc.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline_ns }) catch |err| switch (err) {
-        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
-        else => return err,
-    };
-    return srv.svc.privacyPolicyBinding(table_name, deadline_ns);
+    try ensureCatalogRead(srv.svc, budget);
+    return srv.svc.privacyPolicyBindingWithBudget(table_name, budget);
 }
 
 fn metadataServerFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {

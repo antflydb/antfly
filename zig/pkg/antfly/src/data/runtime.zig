@@ -55595,18 +55595,22 @@ const RemoteMetadataSource = struct {
         return remoteAdmission(antfly.metadata_api.DecisionAdmission, ptr, input, routing_budget);
     }
 
+    fn remotePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.PrivacyPolicyBinding {
+        return remoteAdmission(antfly.metadata_api.PrivacyPolicyBinding, ptr, table_name, budget);
+    }
+
     fn remoteAdmission(comptime Result: type, ptr: *anyopaque, input: anytype, routing_budget: antfly.public_api.table_catalog.RoutingBudget) !Result {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         try routing_budget.checkpoint();
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
         const deadline_ns = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
-        const endpoints = try self.metadataReadOrderWithBudget(outer_budget);
+        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         var last_err: anyerror = error.MissingMetadataApi;
         var unsupported: usize = 0;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
-            ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             const index = endpoints.index(attempt);
             const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline_ns, self.base_uris.len - attempt), .io = self.io, .cancellation = &signal };
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -55614,6 +55618,7 @@ const RemoteMetadataSource = struct {
             var client = self.metadataClient(arena.allocator());
             var parsed = (switch (Result) {
                 antfly.metadata_api.RaftSnapshotPolicy => client.fetchRaftSnapshotPolicy(self.base_uris[index], input, budget),
+                antfly.metadata_api.PrivacyPolicyBinding => client.fetchPrivacyPolicyBinding(self.base_uris[index], input, budget),
                 antfly.metadata_api.OwnerReadiness => client.fetchOwnerReadiness(self.base_uris[index], input, budget),
                 antfly.metadata_api.DecisionAdmission => client.fetchDecisionAdmission(self.base_uris[index], input, budget),
                 else => @compileError("unknown scoped metadata read"),
@@ -55632,7 +55637,7 @@ const RemoteMetadataSource = struct {
             };
             defer parsed.deinit();
             try routing_budget.checkpoint();
-            ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             self.acceptMetadataIdentityWithBudget(parsed.value.metadata_group_id, parsed.value.metadata_incarnation, budget) catch |err| {
                 if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                 last_err = err;
@@ -55642,7 +55647,7 @@ const RemoteMetadataSource = struct {
             return parsed.value;
         }
         try routing_budget.checkpoint();
-        ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
+        ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         if (comptime Result == antfly.metadata_api.RaftSnapshotPolicy) {
             if (unsupported == self.base_uris.len) return error.UnsupportedOperation;
         }
@@ -55778,35 +55783,6 @@ const RemoteMetadataSource = struct {
         var result: @import("../metadata/changefeed_control.zig").MaintenanceScan = .{ .count = page.ids.len, .next = page.next };
         @memcpy(result.ids[0..result.count], page.ids);
         return result;
-    }
-
-    fn remotePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.PrivacyPolicyBinding {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = deadline, .io = self.io } else null;
-        var last_err: anyerror = error.MissingMetadataApi;
-        const endpoints = self.metadataReadOrderWithBudget(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-        for (0..self.base_uris.len) |attempt| {
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            const index = endpoints.index(attempt);
-            const budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt), .io = self.io } else null;
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            var client = self.metadataClient(arena.allocator());
-            var parsed = client.fetchPrivacyPolicyBinding(self.base_uris[index], table_name, budget) catch |err| {
-                last_err = if (err == error.UnsupportedOperation) error.StorageReadTemporarilyUnavailable else normalizeCatalogRoutingSnapshotError(err);
-                continue;
-            };
-            defer parsed.deinit();
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            self.acceptMetadataIdentityWithBudget(parsed.value.metadata_group_id, parsed.value.metadata_incarnation, budget) catch |err| {
-                last_err = err;
-                continue;
-            };
-            self.noteMetadataReadSuccess(index);
-            return parsed.value;
-        }
-        ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-        return last_err;
     }
 
     fn remoteLinearizableTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
@@ -81762,9 +81738,17 @@ fn consumerTests() type {
                 wrong_identity: bool = false,
                 wrong_endpoint: bool = false,
                 malformed: bool = false,
+                cancel: ?*std.atomic.Value(bool) = null,
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
+                    if (self.cancel) |stop| {
+                        const token = request.cancellation orelse return error.TestUnexpectedResult;
+                        try std.testing.expect(!token.isCancelled());
+                        stop.store(true, .release);
+                        try std.testing.expect(token.isCancelled());
+                        return error.Cancelled;
+                    }
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/catalog/privacy-policy-binding"));
                     try std.testing.expectEqual(@as(?usize, 4096), request.max_response_bytes);
                     if (self.reject_first and std.mem.startsWith(u8, request.uri, "http://old")) return .{ .status = 404, .body = try alloc.dupe(u8, "unsupported") };
@@ -81777,37 +81761,50 @@ fn consumerTests() type {
             var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{ "http://old", "http://new" }, &.{ executor, executor }, std.testing.io);
             defer source.deinit();
             const capture = source.catalogSource().vtable.privacy_policy_binding.?;
-            const result = try capture(&source, "docs", null);
+            const result = try capture(&source, "docs", .{});
             try std.testing.expectEqual(@as([64]u8, @splat('a')), result.policy_version);
             try std.testing.expectEqual(@as(usize, 2), fake.calls);
             try std.testing.expectEqual(1, source.metadataReadOrder().first);
             fake.wrong_identity = true;
             fake.reject_first = false;
-            try std.testing.expectError(error.MetadataIncarnationMismatch, capture(&source, "docs", null));
+            try std.testing.expectError(error.MetadataIncarnationMismatch, capture(&source, "docs", .{}));
             try std.testing.expectEqual(1, source.metadataReadOrder().first);
             fake.wrong_identity = false;
             fake.wrong_endpoint = true;
-            _ = try capture(&source, "docs", null);
+            _ = try capture(&source, "docs", .{});
             try std.testing.expectEqual(6, fake.calls);
             try std.testing.expectEqual(0, source.metadataReadOrder().first);
             fake.wrong_endpoint = false;
             fake.malformed = true;
-            try std.testing.expectError(error.MissingField, capture(&source, "docs", null));
+            try std.testing.expectError(error.MissingField, capture(&source, "docs", .{}));
             fake.malformed = false;
             const calls = fake.calls;
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", 1));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", .{ .deadline_ns = 1 }));
             try std.testing.expectEqual(calls, fake.calls);
 
             // Catalog activity cannot block hints. It must still block
             // admission of a new identity until verified or timed out.
             try std.testing.expect(source.cache_mutex.tryLock());
             defer source.cache_mutex.unlock();
+            var stop = std.atomic.Value(bool).init(false);
+            fake.cancel = &stop;
+            const canceled: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = .fromAtomic(&stop) };
+            // Interrupt the first attempt in flight. No retry or identity
+            // publication is allowed, even without an explicit deadline.
+            try std.testing.expectError(error.Canceled, capture(&source, "docs", canceled));
+            try std.testing.expectEqual(calls + 1, fake.calls);
+            var interrupted = source.catalogSource().budget(source.awakeNs() + std.time.ns_per_s);
+            interrupted.cancellation = canceled.cancellation;
+            try std.testing.expectError(error.Canceled, capture(&source, "docs", interrupted));
+            try std.testing.expectEqual(calls + 1, fake.calls);
+            try std.testing.expectEqual(0, source.metadataReadOrder().first);
+            fake.cancel = null;
             const limit: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = source.awakeNs() + std.time.ns_per_s, .io = source.io };
             const order = try source.metadataReadOrderWithBudget(limit);
             try source.noteMetadataReadSuccessWithBudget(1, limit);
             source.noteMetadataReadProbeMiss(order.first);
             try std.testing.expectEqual(1, source.metadataReadOrder().first);
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", source.awakeNs() + 5 * std.time.ns_per_ms));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, capture(&source, "docs", source.catalogSource().budget(source.awakeNs() + 5 * std.time.ns_per_ms)));
             try std.testing.expectEqual(1, source.metadataReadOrder().first);
         }
 

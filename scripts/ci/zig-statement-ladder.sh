@@ -42,9 +42,14 @@ fi
 release_checks=()
 if [[ "$stage" == release ]]; then
     targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+        antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "privacy compact bindings exclude retained job bytes and refresh at semantic publication"
+        "catalog projection routing generation cancellation preserves shared flights and recovers builders"
+        "privacy standalone compact bindings refresh on policy publication and survive progress"
+        "certified graph point cohorts translate privacy deadlines before retained capture"
         "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a live decoder quorum"
         "time series pinned replay preserves contributions and progress on unreadable prior facts"
         "algebraic index rebuilds materialized expression cache from aggregate materialization"

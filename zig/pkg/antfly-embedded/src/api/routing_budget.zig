@@ -32,6 +32,15 @@ pub const RoutingBudget = struct {
         return .{ .deadline_ns = deadline_ns };
     }
 
+    /// Preserve both the deadline clock and the cancellation signal when
+    /// crossing from a request to the catalog.
+    pub fn fromRequest(request: anytype) RoutingBudget {
+        const route = RouteBudget.fromRequest(request);
+        var result = route.clock;
+        result.cancellation = route.cancellation orelse .none;
+        return result;
+    }
+
     pub fn initIo(deadline_ns: ?u64, io: ?std.Io) RoutingBudget {
         return .{ .deadline_ns = deadline_ns, .io = if (io) |value| runtime_io_abi.Borrow.init(&value) else null };
     }

@@ -1156,7 +1156,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         const native = try request.platformDeadline();
-        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
+        return svc.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = native.deadline_ns, .cancellation = native.cancellation });
     }
 
     fn metadataServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -1415,7 +1415,7 @@ pub const AdminSource = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
         const native = try request.platformDeadline();
-        return svc.privacyPolicyBinding(table_name, native.deadline_ns);
+        return svc.privacyPolicyBindingWithBudget(table_name, .{ .deadline_ns = native.deadline_ns, .cancellation = native.cancellation });
     }
 
     fn metadataHttpServiceFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
