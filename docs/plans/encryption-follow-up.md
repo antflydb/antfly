@@ -3448,3 +3448,53 @@ refused at signature selection. The runner and transport suites passed
 
 The measured connection ends at the proxy. Its local MinIO backend uses
 HTTP. No AWS deployment, hosted storage or Colony endpoint participated.
+
+### December 28 UTC offline workload identities and managed recovery
+
+At `6343d20554`, a storage request needs both a nonempty principal
+and a nonempty resource in its workload evidence. A zero pin or a
+digest of empty input is invalid even if the plan and both observers
+agree. The [transport verifier](../../scripts/recovery/transport.py) and
+the retained snapshot and rolling checks share the digest rule.
+
+The transport, GCS recovery, retirement, rolling recovery and AWS storage
+suites passed 3,135 tests and 323 subtests in 534.01 seconds. The
+[packaged managed restore](../../py/packages/embedded/tests/test_protected_archives.py)
+passed separately in 25.05 seconds on macOS arm64 with `d2abce32926e`
+and native library `2abe8d0851a4`. The fixture restored local managed
+tables, matched the read to the selected GCS generation and workload,
+and kept the retained field key in the inventory. The generation audit
+and TLS observations were synthetic. The run cannot authorize a
+production key retirement.
+
+### December 28 UTC authentication and PostgreSQL wire checks
+
+On macOS arm64, the stripped Debug build `ce1e61f45a96` included the
+response ownership fix in `aadc4c8fa4`. The package and authentication
+targets finished 138 of 138 build steps. Their four suites passed
+25, 30, 71 and 32 tests without skips or leaks. On the earlier build
+one test leaked 80 bytes while returning the account policy stamp.
+
+The [pgcrypto wire fixture](../../zig/e2e/antfly/test_pgcrypto.py)
+at `6b77c60b0b` passed against PostgreSQL 18.7 in 93.39 seconds on
+the same executable. It checked text and binary results for the four
+fixed-width SHA-2 functions, the provider's `fips_mode()` type and
+arity, and digest, HMAC, symmetric and password compatibility. A separate
+diagnostic run completed 219 digest and HMAC combinations. Two earlier
+attempts returned internal errors at different operations on a busy host.
+The final run recorded catalog routing timeouts in the server log.
+The cause of the earlier errors is unresolved.
+
+### December 28 UTC retained index files and handoff storage
+
+The [backup inspector](../../zig/pkg/antfly-embedded/src/storage/db/native_backup.zig)
+at `3607715c6a` resolves the protected posting authority, base, deltas
+and vector blocks named by each retained index in its own manifest. The
+fixture omits individual entries while leaving their files present. It
+also checks owner identity and encrypted block lengths. Both backup
+preflight and Raft handoff storage passed in 47 of 47 stripped Debug build
+steps on macOS arm64. The preflight runner reported 156 passing cases,
+including the protected WAL commitment test. The three Raft storage
+cases covered the source seal, staged return and replay across leader
+loss. The native transfer still uses an approved clear application image.
+Cross-engine encrypted restores use a rewrapped portable archive.
