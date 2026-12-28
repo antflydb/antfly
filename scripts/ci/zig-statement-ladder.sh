@@ -337,6 +337,7 @@ for required in \
     "distributed txn acknowledgement windows bind writes and rediscover an unavailable abort follower" \
     "retained read client search cohort intersects native primary pins after coordinator loss" \
     "retained read client search cohort binds the first projection wait to the terminal owner" \
+    "retained read client search cohort binds primary attachments before graph traversal" \
     "retained read client search cohort resumes the committed replay cut after a publication yield" \
     "graph admission reserves SQL cursor cleanup storage before opening an owner" \
     "relational statement retries unavailable capture and releases fences before pages or deadline" \

@@ -879,6 +879,14 @@ pub const Proof = struct {
     publication: ?[16]u8 = null,
     sequence_domain: ?[16]u8 = null,
     visibility_window: ?visibility_clock.Window = null,
+    // Set by the coordinator when a second operator pins the primary at
+    // this fence. A prior ranked publication alone cannot cover that pin.
+    primary_attached: bool = false,
+
+    fn coversReaders(self: Proof) bool {
+        if (self.primary_attached) return self.read_revision == self.target_revision;
+        return self.target_revision - self.read_revision <= max_statement_lag;
+    }
 
     // Only a reader at the primary cut can attest to its ordinal domain
     // without a separate observation. Replay can cross an identity reset.
@@ -1277,7 +1285,7 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
         // Validate later owners even if this component rules out a cut.
         const span = window.interval(domain) catch return error.CatalogGenerationChanged;
         if (proof.publication == null or proof.range_digest == null) return error.CatalogGenerationChanged;
-        const usable = span != null and proof.target_revision - proof.read_revision <= max_statement_lag;
+        const usable = span != null and proof.coversReaders();
         if (span) |value| spans[i] = value;
         components[i] = .{
             .lineage = window.lineage,
@@ -1654,7 +1662,7 @@ fn validateReplacement(comptime Pin: type, prior: Proof, replacement: *Reader(Pi
     if (!std.meta.eql(next.sequence_domain, prior.sequence_domain) or
         !std.meta.eql(next.range_digest, prior.range_digest) or
         !std.meta.eql(next.publication, prior.publication) or
-        next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
+        next.primary_attached != prior.primary_attached or next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
         return error.CatalogGenerationChanged;
     if (next.read_revision < prior.read_revision) return error.IndexRebuilding;
 }
@@ -1683,7 +1691,7 @@ const Alignment = struct {
             if (upper == 0) {
                 result.empty += 1;
                 if (result.empty > 1) continue;
-            } else if (lag > max_statement_lag) {
+            } else if (!proof.coversReaders()) {
                 result.replay += 1;
                 if (result.empty != 0 or lag <= result.lag) continue;
             } else {
@@ -1847,7 +1855,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             const prior = entry.proof;
             const upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
             const lag = prior.target_revision - prior.read_revision;
-            if (lag <= max_statement_lag and upper > round.lower) continue;
+            if (prior.coversReaders() and upper > round.lower) continue;
             try opts.check();
             try budget.checkpoint();
             // A disjoint, caught-up primary cannot close further without
@@ -1872,7 +1880,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 turn.window_retries +|= 1;
                 if (upper == 0) {
                     turn.alignment_empty +|= 1;
-                } else if (lag > max_statement_lag) {
+                } else if (!prior.coversReaders()) {
                     turn.alignment_replay_lag +|= 1;
                 } else if (upper <= floor) {
                     turn.alignment_floor +|= 1;
@@ -1910,7 +1918,7 @@ fn requiresPhysicalAlignment(readers: anytype, opts: Options) !bool {
         if (p.read_revision == p.target_revision) continue;
         if (readers.len == 1 and opts.allow_single_publication and opts.companion == null and
             p.publication != null and p.range_digest != null and p.read_revision >= floor and
-            p.target_revision - p.read_revision <= max_statement_lag) continue;
+            p.coversReaders()) continue;
         lagging = true;
     }
     return lagging;
@@ -1965,11 +1973,12 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 !std.meta.eql(next.sequence_domain, prior.sequence_domain) or
                 !std.mem.eql(u8, &next.publication.?, &prior.publication.?) or
                 !std.mem.eql(u8, &next.range_digest.?, &prior.range_digest.?) or
-                next.schema_version != prior.schema_version or next.target_revision < target)
+                next.primary_attached != prior.primary_attached or next.schema_version != prior.schema_version or next.target_revision < target)
                 return error.IndexRebuilding;
-            if (next.read_revision > target) {
-                // Publication can race the poll above. Once a later view is
-                // visible, only the original reservation can supply this cut.
+            // Reaching the old target is insufficient if the replacement
+            // brought a newer primary attachment. Only the reservation on
+            // the original pair may still complete that cut.
+            if (next.read_revision > target or (next.read_revision == target and !next.coversReaders())) {
                 if (!try consumeReservation(Pin, entry, target)) return error.IndexRebuilding;
                 pending -= 1;
                 continue;
@@ -2103,6 +2112,7 @@ const Fixture = struct {
         initial: ?u64 = null,
         expected_allocator: ?std.mem.Allocator = null,
         lag: u64 = 1,
+        primary_attached: bool = false,
         delayed: usize = 0,
         hint: PositionHint = .{ .load = currentPosition },
         stationary: usize = 0,
@@ -2192,6 +2202,7 @@ const Fixture = struct {
             }
             const revision = owner.initial orelse owner.id * 123;
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
+            proof.primary_attached = owner.primary_attached;
             proof.publication = @splat(@intCast(owner.id));
             proof.sequence_domain = @splat(@intCast(owner.id));
             if (state.interval_check and state.pinned == state.width) {
@@ -2600,6 +2611,48 @@ test "retained read client search cohort releases all owners when selective alig
     var ready = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
     defer ready.deinit();
     try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(ready.read_time.?));
+}
+
+test "retained read client search cohort binds primary attachments before graph traversal" {
+    const T = visibility_clock.Time;
+    const W = visibility_clock.Window;
+    const a = std.testing.allocator;
+    // These published windows *already* overlap. The second owner's graph
+    // snapshot is at 105, so only the ranked-only request may use 103.
+    for ([_]bool{ false, true }) |attached| {
+        var state = Fixture{ .independent = true, .alignment = .overtake, .windows = .{
+            W.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            W.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 40, 41),
+        }, .next_idle = W.init(@splat(1), @splat(4), .{ .since = T.tick(9), .upper = T.tick(11) }, 42, 42) };
+        var left = Fixture.Owner{ .state = &state, .id = 10, .lag = 0, .primary_attached = attached };
+        var right = Fixture.Owner{ .state = &state, .id = 4, .initial = 103, .lag = 2, .primary_attached = attached };
+        const parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+        var turn: CaptureQueue.Turn = .{};
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        opts.capture_turn = &turn;
+        {
+            var pins = try acquire(Fixture.Pin, a, &parts, opts);
+            defer pins.deinit();
+            try std.testing.expectEqual(1230, (try pins.reader(10)).revision);
+            try std.testing.expectEqual(@as(u64, if (attached) 106 else 103), (try pins.reader(4)).revision);
+            try std.testing.expectEqual(@as(u64, if (attached) 106 else 105), pins.readers[1].proof.target_revision);
+            try std.testing.expectEqual(@as(usize, @intFromBool(attached)), turn.alignment_repins);
+        }
+        try std.testing.expectEqual(0, state.pinned + state.held);
+    }
+
+    // A physical singleton cannot use the lag exemption either. A later
+    // pair with text at 105 and graph at 106 still cannot serve the cut.
+    var state = Fixture{ .width = 1, .alignment = .recover };
+    var owner = Fixture.Owner{ .state = &state, .id = 4, .initial = 103, .lag = 2, .primary_attached = true };
+    const parts = [_]Participant(Fixture.Pin){owner.participant("", null)};
+    var opts = Fixture.options;
+    opts.allow_single_publication = true;
+    opts.replay_budget = .init(null);
+    try std.testing.expectError(error.IndexRebuilding, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(0, state.pinned + state.held);
 }
 
 test "retained read client search cohort keeps a hot pin while an idle range closes" {

@@ -3820,7 +3820,8 @@ pub const ProvisionedTableReadSource = struct {
                     self.failed_graph = graph;
                     return err;
                 };
-                const reader = sc.Reader(RoutedRankedPin){ .proof = remote.proof, .value = .{ .request = req, .graph = graph, .owner = .{ .remote = remote.* } } };
+                var reader = sc.Reader(RoutedRankedPin){ .proof = remote.proof, .value = .{ .request = req, .graph = graph, .owner = .{ .remote = remote.* } } };
+                reader.proof.primary_attached = graph != null;
                 self.prepared_remote = null;
                 return reader;
             }
@@ -3831,6 +3832,7 @@ pub const ProvisionedTableReadSource = struct {
                 .table_id = f.table_id,
                 .group_id = f.route.group_id,
                 .topology_epoch = f.topology_epoch,
+                .primary_attached = graph != null,
                 .read_revision = native.read_revision,
                 .target_revision = native.target_revision,
                 .schema_version = native.schema_version,
