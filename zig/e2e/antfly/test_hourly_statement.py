@@ -340,6 +340,62 @@ def sample_hourly_read(read, session, counts, routes, *, exact, compound, on_fai
     return started, elapsed_ms, outcome, diagnostics
 
 
+def temporal_backfill_status(session, url):
+    # A failed coverage check should keep its original outcome even if
+    # status is unavailable. Never print arbitrary repair errors or rows.
+    try:
+        response = session.get(url, timeout=3)
+        evidence = {"http": response.status_code}
+        if response.status_code == 200:
+            status = response.json().get("status", {})
+            for key in (
+                "planner_lifecycle_ready",
+                "replay_catch_up_required",
+                "replay_applied_sequence",
+                "replay_target_sequence",
+                "index_repair_target_sequence",
+                "index_repair_action_required",
+                "repair_degraded",
+                "repair_issue_count",
+                "source_doc_count",
+                "doc_count",
+            ):
+                value = status.get(key)
+                if type(value) in (int, bool):
+                    evidence[key] = value
+        return evidence
+    except (requests.RequestException, AttributeError, ValueError):
+        return {"status_unavailable": True}
+
+
+def test_temporal_backfill_status_limits_failure_fields():
+    class Session:
+        status_code = 200
+
+        def get(self, url, timeout):
+            assert timeout == 3
+            if not url:
+                raise requests.Timeout("private")
+            return self
+
+        def json(self):
+            return {
+                "status": {
+                    "planner_lifecycle_ready": False,
+                    "replay_target_sequence": 23,
+                    "replay_applied_sequence": "private",
+                    "index_repair_last_error": "private",
+                }
+            }
+
+    assert temporal_backfill_status(Session(), "/index") == {
+        "http": 200,
+        "planner_lifecycle_ready": False,
+        "replay_target_sequence": 23,
+    }
+    assert temporal_backfill_status(Session(), "") == {"status_unavailable": True}
+
+
 def report_hourly_read_failure(api, outcome):
     # Only the local fixture can supply evidence. A missing log or server
     # must not turn a counted HTTP failure into an exception in the reader.
@@ -3097,15 +3153,24 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
             assert absent == ("scan_missing_temporal_index",), absent
             api._request("POST", table + "/indexes/counts", recipe).raise_for_status()
             routes = Counter()
+            root = api._server.root
+            min_free = shutil.disk_usage(root).free
             for _ in range(180):
                 sample = read(api.s, restrict=True)
-                assert successful(sample), sample
+                min_free = min(min_free, shutil.disk_usage(root).free)
+                assert successful(sample), (sample, cycle, min_free)
                 routes.update(sample)
                 if sample == ("materialized_temporal",):
                     break
                 time.sleep(0.25)
             else:
-                pytest.fail(f"distributed backfill did not converge ({routes})")
+                status = temporal_backfill_status(
+                    api.s, api.url + table + "/indexes/counts"
+                )
+                pytest.fail(
+                    f"distributed backfill did not converge cycle={cycle} "
+                    f"minimum_free_bytes={min_free} routes={routes} status={status}"
+                )
             materialized = {}
             assert read(api.s, restrict=True, proof=materialized) == (
                 "materialized_temporal",
