@@ -169,6 +169,7 @@ pub fn entry(comptime op: Op) Entry {
         .transducerGreedyAdvance => .{ .behavior = .write },
         .lstmStepMasked => .{ .behavior = .write },
         .transducerJointInput => .{ .behavior = .pure },
+        .transducerJointHead => .{ .behavior = .pure },
         // `ElementViewRequest` holds a tensor and three scalars, nothing
         // host-borrowed; Metal and CUDA both answer a device view that
         // retains its own reference to the parent's backing (metal_tensor's

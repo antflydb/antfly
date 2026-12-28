@@ -39737,6 +39737,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .transducerJointInput = &@import("transducer_core.zig").jointInputOp,
     .transducerGreedyAdvance = &@import("transducer_core.zig").greedyAdvanceOp,
     .lstmStepMasked = &@import("transducer_core.zig").lstmStepMaskedOp,
+    .transducerJointHead = &@import("transducer_core.zig").jointHeadOp,
     .embeddingLookupTensorScaled = &embeddingLookupTensorScaled,
     .addWeightedEmbeddingTensor = &addWeightedEmbeddingTensor,
     .rmsNormAddWeightedEmbeddingTensor = &rmsNormAddWeightedEmbeddingTensor,

@@ -51,6 +51,12 @@
 //! | lstm step | input, input weight, state weight, bias, cell, hidden in, hidden out, state, params | `width * batch` workgroups | 32 |
 //! | joint input | projected, hidden, projector weight, projector bias, state, output, params | `width * batch` workgroups | 32 |
 //! | greedy advance | logits, table, state, log, input, params | `batch` workgroups | `advance_threads` |
+//! | joint head (F16) | joint, weight, bias, logits, params | `outputs / head_outputs_per_group` workgroups | `head_threads` |
+//!
+//! Each of the first three has an F16 variant (`*_f16w`, `*_f16t`) that
+//! reads F16 weights (and an F16 label table) with F32 activations and sums;
+//! its rows are groups of four weights (`halfShapes`). The joint head is
+//! F16 only (F32 heads run the backend's linear).
 //!
 //! `StepParams` is `{ width, input_width, projected_input, batch }`;
 //! `JointParams` is `{ window, width, batch, frame_stride }`;
@@ -120,6 +126,33 @@ pub const joint_kernel = "antfly_transducer_joint_input_f32";
 pub const advance_kernel = "antfly_transducer_greedy_advance_f32";
 pub const step_kernel = "antfly_lstm_step_masked_f32";
 
+/// The same programs over F16 weights (and an F16 label table), F32
+/// activations and sums, and the joint head over F16 weights.
+pub const joint_kernel_f16 = "antfly_transducer_joint_input_f16w";
+pub const advance_kernel_f16 = "antfly_transducer_greedy_advance_f16t";
+pub const step_kernel_f16 = "antfly_lstm_step_masked_f16w";
+pub const head_kernel_f16 = "antfly_transducer_joint_head_f16w";
+
+/// `HeadParams` is `{ rows, width, outputs }`: `logits[r, o] = bias[o] +
+/// weight[o] . joint[r]` for `rows` joint rows.
+pub const HeadParams = extern struct { rows: u32, width: u32, outputs: u32 };
+
+/// Joint head workgroup: `head_threads` threads, each SIMD group of 32
+/// computing `head_outputs_per_group` outputs for every row, the rows
+/// staged in `head_shared_floats` floats of workgroup memory.
+pub const head_threads = 128;
+pub const head_outputs_per_simd = 2;
+pub const head_outputs_per_group = head_outputs_per_simd * head_threads / 32;
+pub const head_shared_floats = 5120;
+/// Joint rows the head takes at once.
+pub const max_head_rows = 8;
+
+/// Whether the F16 programs take these widths: rows of four weights, and
+/// the head's rows within its workgroup memory.
+pub fn halfShapes(width: usize, input_width: usize, head_rows: usize) bool {
+    return width % 4 == 0 and input_width % 4 == 0 and head_rows != 0 and head_rows <= max_head_rows and head_rows * width <= head_shared_floats;
+}
+
 // ---------------------------------------------------------------------------
 // CPU lowering: the reference the device programs follow.
 
@@ -134,22 +167,26 @@ pub fn firstMaximum(values: []const f32) u32 {
     return @intCast(best);
 }
 
-/// `a . b` in eight lanes, then the lanes and the tail in order.
-fn dot(a: []const f32, b: []const f32) f32 {
+/// `a . b` in eight lanes, then the lanes and the tail in order; `a` is F32
+/// or F16 (widened to F32 before the product).
+fn dot(comptime W: type, a: []const W, b: []const f32) f32 {
     const V = @Vector(8, f32);
     var acc: V = @splat(0);
     var i: usize = 0;
-    while (i + 8 <= a.len) : (i += 8) acc += @as(V, a[i..][0..8].*) * @as(V, b[i..][0..8].*);
+    while (i + 8 <= a.len) : (i += 8) {
+        const x: V = if (W == f32) a[i..][0..8].* else @floatCast(@as(@Vector(8, W), a[i..][0..8].*));
+        acc += x * @as(V, b[i..][0..8].*);
+    }
     var sum = @reduce(.Add, acc);
-    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    while (i < a.len) : (i += 1) sum += @as(f32, @floatCast(a[i])) * b[i];
     return sum;
 }
 
-pub fn jointInput(projected: []const f32, hidden: []const f32, projector_weight: []const f32, projector_bias: []const f32, state: []const f32, output: []f32, window: usize, width: usize) void {
+pub fn jointInput(comptime W: type, projected: []const f32, hidden: []const f32, projector_weight: []const W, projector_bias: []const f32, state: []const f32, output: []f32, window: usize, width: usize) void {
     const frame: usize = @intFromFloat(state[State.frame]);
     const frames: usize = @intFromFloat(state[State.frames]);
     for (0..width) |j| {
-        const prediction = dot(projector_weight[j * width ..][0..width], hidden[0..width]) + projector_bias[j];
+        const prediction = dot(W, projector_weight[j * width ..][0..width], hidden[0..width]) + projector_bias[j];
         for (0..window) |r| {
             if (frames == 0) {
                 output[r * width + j] = 0;
@@ -161,7 +198,7 @@ pub fn jointInput(projected: []const f32, hidden: []const f32, projector_weight:
     }
 }
 
-pub fn greedyAdvance(logits: []const f32, table: []const f32, state: []f32, log: []f32, input: []f32, p: AdvanceParams) void {
+pub fn greedyAdvance(comptime T: type, logits: []const f32, table: []const T, state: []f32, log: []f32, input: []f32, p: AdvanceParams) void {
     var frame: u32 = @intFromFloat(state[State.frame]);
     var symbols: u32 = @intFromFloat(state[State.symbols]);
     const frames: u32 = @intFromFloat(state[State.frames]);
@@ -199,22 +236,32 @@ pub fn greedyAdvance(logits: []const f32, table: []const f32, state: []f32, log:
     state[State.count] = @floatFromInt(count);
     state[State.emitted] = if (emitted != null) 1 else 0;
     state[State.steps] = @floatFromInt(steps);
-    if (emitted) |id| @memcpy(input[0..p.width], table[id * p.width ..][0..p.width]);
+    if (emitted) |id| for (input[0..p.width], table[id * p.width ..][0..p.width]) |*x, y| {
+        x.* = @floatCast(y);
+    };
 }
 
-pub fn jointInputBatch(projected: []const f32, hidden: []const f32, projector_weight: []const f32, projector_bias: []const f32, state: []const f32, output: []f32, p: JointParams) void {
+pub fn jointInputBatch(comptime W: type, projected: []const f32, hidden: []const f32, projector_weight: []const W, projector_bias: []const f32, state: []const f32, output: []f32, p: JointParams) void {
     const w: usize = p.width;
-    for (0..p.batch) |b| jointInput(projected[b * p.frame_stride * w ..], hidden[b * w ..], projector_weight, projector_bias, state[b * State.len ..], output[b * p.window * w ..], p.window, w);
+    for (0..p.batch) |b| jointInput(W, projected[b * p.frame_stride * w ..], hidden[b * w ..], projector_weight, projector_bias, state[b * State.len ..], output[b * p.window * w ..], p.window, w);
 }
 
-pub fn greedyAdvanceBatch(logits: []const f32, table: []const f32, state: []f32, log: []f32, input: []f32, p: AdvanceParams) void {
-    for (0..p.batch) |b| greedyAdvance(logits[b * p.window * p.outputs ..], table, state[b * State.len ..], log[b * p.log_capacity * log_stride ..], input[b * p.width ..], p);
+pub fn greedyAdvanceBatch(comptime T: type, logits: []const f32, table: []const T, state: []f32, log: []f32, input: []f32, p: AdvanceParams) void {
+    for (0..p.batch) |b| greedyAdvance(T, logits[b * p.window * p.outputs ..], table, state[b * State.len ..], log[b * p.log_capacity * log_stride ..], input[b * p.width ..], p);
 }
 
-pub fn lstmStepBatch(input: []const f32, input_weight: []const f32, state_weight: []const f32, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
+pub fn lstmStepBatch(comptime W: type, input: []const f32, input_weight: []const W, state_weight: []const W, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
     const h: usize = p.width;
     const n: usize = if (p.projected_input != 0) 4 * h else p.input_width;
-    for (0..p.batch) |b| lstmStep(input[b * n ..], input_weight, state_weight, bias, cell[b * h ..], hidden_in[b * h ..], hidden_out[b * h ..], state[b * State.len ..], p);
+    for (0..p.batch) |b| lstmStep(W, input[b * n ..], input_weight, state_weight, bias, cell[b * h ..], hidden_in[b * h ..], hidden_out[b * h ..], state[b * State.len ..], p);
+}
+
+/// The joint head: `logits[r, o] = bias[o] + weight[o] . joint[r]`.
+pub fn jointHead(comptime W: type, joint: []const f32, weight: []const W, bias: []const f32, logits: []f32, p: HeadParams) void {
+    const w: usize = p.width;
+    for (0..p.rows) |r| for (0..p.outputs) |o| {
+        logits[r * p.outputs + o] = dot(W, weight[o * w ..][0..w], joint[r * w ..][0..w]) + bias[o];
+    };
 }
 
 fn sigmoid(x: f32) f32 {
@@ -224,7 +271,7 @@ fn sigmoid(x: f32) f32 {
 /// One LSTM layer step, PyTorch gate order (input, forget, cell, output):
 /// `hidden_out` and `cell` advance from `hidden_in` when the last iteration
 /// emitted a label, else `hidden_out` is `hidden_in`.
-pub fn lstmStep(input: []const f32, input_weight: []const f32, state_weight: []const f32, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
+pub fn lstmStep(comptime W: type, input: []const f32, input_weight: []const W, state_weight: []const W, bias: []const f32, cell: []f32, hidden_in: []const f32, hidden_out: []f32, state: []const f32, p: StepParams) void {
     const h: usize = p.width;
     const n: usize = p.input_width;
     if (state[State.emitted] == 0) {
@@ -236,8 +283,8 @@ pub fn lstmStep(input: []const f32, input_weight: []const f32, state_weight: []c
         for (&pre, 0..) |*gate, g| {
             const row = g * h + j;
             var sum: f32 = 0;
-            if (p.projected_input == 0) sum += dot(input_weight[row * n ..][0..n], input[0..n]);
-            sum += dot(state_weight[row * h ..][0..h], hidden_in[0..h]);
+            if (p.projected_input == 0) sum += dot(W, input_weight[row * n ..][0..n], input[0..n]);
+            sum += dot(W, state_weight[row * h ..][0..h], hidden_in[0..h]);
             if (p.projected_input != 0) sum += input[row];
             gate.* = sum + bias[row];
         }
@@ -270,7 +317,34 @@ fn Dialect(comptime lang: Lang) type {
         const shared_float_ptr = if (metal) "threadgroup float" else "float";
         const shared_uint_ptr = if (metal) "threadgroup uint" else "unsigned int";
         const lane_sum = if (metal) "simd_sum" else "antfly_transducer_warp_sum";
+        const in_half = if (metal) "device const half *" else "const __half *__restrict__ ";
+        /// Four F16 weights from `p` at group `k` as a float4.
+        const load_h4 = if (metal) "antfly_transducer_h4" else "antfly_transducer_h4";
+        const load_f4 = if (metal) "antfly_transducer_f4" else "antfly_transducer_f4";
+        const half_to_float = if (metal) "(float)" else "__half2float";
+        const dot4 = if (metal) "dot" else "antfly_transducer_dot4";
     };
+}
+
+/// Helpers of the F16 programs: four F16 or F32 values as a float4, and a
+/// float4 dot product in lane order.
+fn halfHelpers(comptime lang: Lang) []const u8 {
+    return if (lang == .metal)
+        \\static inline float4 antfly_transducer_h4(device const half *p, uint k) { return float4(((device const half4 *)p)[k]); }
+        \\static inline float4 antfly_transducer_f4(device const float *p, uint k) { return ((device const float4 *)p)[k]; }
+        \\static inline float4 antfly_transducer_f4(threadgroup const float *p, uint k) { return ((threadgroup const float4 *)p)[k]; }
+        \\
+    else
+        \\static __device__ __forceinline__ float4 antfly_transducer_h4(const __half *__restrict__ p, unsigned int k) {
+        \\    const uint2 raw = reinterpret_cast<const uint2 *>(p)[k];
+        \\    const float2 lo = __half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
+        \\    const float2 hi = __half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
+        \\    return make_float4(lo.x, lo.y, hi.x, hi.y);
+        \\}
+        \\static __device__ __forceinline__ float4 antfly_transducer_f4(const float *p, unsigned int k) { return reinterpret_cast<const float4 *>(p)[k]; }
+        \\static __device__ __forceinline__ float antfly_transducer_dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+        \\
+    ;
 }
 
 fn bind(comptime lang: Lang, comptime i: u32) []const u8 {
@@ -282,6 +356,7 @@ fn structs() []const u8 {
         \\struct AntflyTransducerJointParams {{ unsigned int window; unsigned int width; unsigned int batch; unsigned int frame_stride; }};
         \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[{d}]; }};
         \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; }};
+        \\struct AntflyTransducerHeadParams {{ unsigned int rows; unsigned int width; unsigned int outputs; }};
         \\
     , .{max_durations});
 }
@@ -364,14 +439,126 @@ fn stepSource(comptime lang: Lang) []const u8 {
     , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum, State.len });
 }
 
-fn advanceSource(comptime lang: Lang) []const u8 {
+/// The joint input over an F16 projector: rows of four weights.
+fn jointSourceHalf(comptime lang: Lang) []const u8 {
+    const D = Dialect(lang);
+    const signature = if (lang == .metal) fmt(
+        \\kernel void {s}({s}projected{s}, {s}hidden{s}, {s}projector_weight{s}, {s}projector_bias{s}, {s}state{s}, {s}output{s}, constant AntflyTransducerJointParams &p{s}, uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+    , .{ joint_kernel_f16, D.in, bind(lang, 0), D.in, bind(lang, 1), D.in_half, bind(lang, 2), D.in, bind(lang, 3), D.in, bind(lang, 4), D.out, bind(lang, 5), bind(lang, 6) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__(32) {s}({s}projected, {s}hidden, {s}projector_weight, {s}projector_bias, {s}state, {s}output, const AntflyTransducerJointParams p)
+    , .{ joint_kernel_f16, D.in, D.in, D.in_half, D.in, D.in, D.out });
+    const prologue = if (lang == .metal) "" else "    const unsigned int group = blockIdx.x, lane = threadIdx.x;\n";
+    return signature ++ " {\n" ++ prologue ++ fmt(
+        \\    const {0s} w = p.width, j = group / p.batch, b = group - j * p.batch;
+        \\    if (j >= w) return;
+        \\    float sum = 0.0f;
+        \\    for ({0s} k = lane; k < w / 4u; k += 32u) sum += {6s}({7s}(projector_weight + j * w, k), {8s}(hidden + b * w, k));
+        \\    const float prediction = {4s}(sum) + projector_bias[j];
+        \\    const {0s} frame = ({0s})state[b * {5d}u + {1d}u], frames = ({0s})state[b * {5d}u + {2d}u];
+        \\    for ({0s} r = lane; r < p.window; r += 32u) {{
+        \\        const {0s} out = (b * p.window + r) * w + j;
+        \\        if (frames == 0u) {{ output[out] = 0.0f; continue; }}
+        \\        const {0s} row = b * p.frame_stride + min(frame + r, frames - 1u);
+        \\        output[out] = {3s}(projected[row * w + j] + prediction, 0.0f);
+        \\    }}
+        \\}}
+        \\
+    , .{ D.uint_t, State.frame, State.frames, D.fmax, D.lane_sum, State.len, D.dot4, D.load_h4, D.load_f4 });
+}
+
+/// The LSTM layer step over F16 input and state weights: rows of four.
+fn stepSourceHalf(comptime lang: Lang) []const u8 {
+    const D = Dialect(lang);
+    const signature = if (lang == .metal) fmt(
+        \\kernel void {s}({s}input{s}, {s}input_weight{s}, {s}state_weight{s}, {s}bias{s}, {s}cell{s}, {s}hidden_in{s}, {s}hidden_out{s}, {s}state{s}, constant AntflyLstmStepParams &p{s}, uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+    , .{ step_kernel_f16, D.in, bind(lang, 0), D.in_half, bind(lang, 1), D.in_half, bind(lang, 2), D.in, bind(lang, 3), D.out, bind(lang, 4), D.in, bind(lang, 5), D.out, bind(lang, 6), D.in, bind(lang, 7), bind(lang, 8) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__(32) {s}({s}input, {s}input_weight, {s}state_weight, {s}bias, {s}cell, {s}hidden_in, {s}hidden_out, {s}state, const AntflyLstmStepParams p)
+    , .{ step_kernel_f16, D.in, D.in_half, D.in_half, D.in, D.out, D.in, D.out, D.in });
+    const prologue = if (lang == .metal) "" else "    const unsigned int group = blockIdx.x, lane = threadIdx.x;\n";
+    return signature ++ " {\n" ++ prologue ++ fmt(
+        \\    const {0s} h = p.width, n = p.input_width, j = group / p.batch, b = group - j * p.batch;
+        \\    if (j >= h) return;
+        \\    if (state[b * {5d}u + {1d}u] == 0.0f) {{
+        \\        if (lane == 0u) hidden_out[b * h + j] = hidden_in[b * h + j];
+        \\        return;
+        \\    }}
+        \\    const {0s} input_stride = p.projected_input != 0u ? 4u * h : n;
+        \\    float acc[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+        \\    if (p.projected_input == 0u) {{
+        \\        for ({0s} k = lane; k < n / 4u; k += 32u) {{
+        \\            const float4 x = {7s}(input + b * input_stride, k);
+        \\            for ({0s} g = 0u; g < 4u; ++g) acc[g] += {8s}({6s}(input_weight + (g * h + j) * n, k), x);
+        \\        }}
+        \\    }}
+        \\    for ({0s} k = lane; k < h / 4u; k += 32u) {{
+        \\        const float4 x = {7s}(hidden_in + b * h, k);
+        \\        for ({0s} g = 0u; g < 4u; ++g) acc[g] += {8s}({6s}(state_weight + (g * h + j) * h, k), x);
+        \\    }}
+        \\    float pre[4];
+        \\    for ({0s} g = 0u; g < 4u; ++g) {{
+        \\        float sum = {4s}(acc[g]);
+        \\        if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];
+        \\        pre[g] = sum + bias[g * h + j];
+        \\    }}
+        \\    if (lane != 0u) return;
+        \\    const float i_gate = 1.0f / (1.0f + {2s}(-pre[0]));
+        \\    const float f_gate = 1.0f / (1.0f + {2s}(-pre[1]));
+        \\    const float g_gate = {3s}(pre[2]);
+        \\    const float o_gate = 1.0f / (1.0f + {2s}(-pre[3]));
+        \\    const float kept = f_gate * cell[b * h + j];
+        \\    const float added = i_gate * g_gate;
+        \\    const float c = kept + added;
+        \\    cell[b * h + j] = c;
+        \\    hidden_out[b * h + j] = o_gate * {3s}(c);
+        \\}}
+        \\
+    , .{ D.uint_t, State.emitted, D.exp, D.tanh, D.lane_sum, State.len, D.load_h4, D.load_f4, D.dot4 });
+}
+
+/// The joint head over F16 weights: each workgroup stages the joint rows,
+/// each SIMD group computes `head_outputs_per_simd` outputs for every row.
+fn headSource(comptime lang: Lang) []const u8 {
+    const D = Dialect(lang);
+    const signature = if (lang == .metal) fmt(
+        \\kernel void {s}({s}joint{s}, {s}weight{s}, {s}bias{s}, {s}logits{s}, constant AntflyTransducerHeadParams &p{s}, uint tid [[thread_position_in_threadgroup]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]])
+    , .{ head_kernel_f16, D.in, bind(lang, 0), D.in_half, bind(lang, 1), D.in, bind(lang, 2), D.out, bind(lang, 3), bind(lang, 4) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__({d}) {s}({s}joint, {s}weight, {s}bias, {s}logits, const AntflyTransducerHeadParams p)
+    , .{ head_threads, head_kernel_f16, D.in, D.in_half, D.in, D.out });
+    const prologue = if (lang == .metal) "" else "    const unsigned int tid = threadIdx.x, group = blockIdx.x, lane = tid & 31u, simd = tid >> 5u;\n";
+    const shared_decl = if (lang == .metal) fmt("    threadgroup float x[{d}];\n", .{head_shared_floats}) else fmt("    __shared__ __align__(16) float x[{d}];\n", .{head_shared_floats});
+    return signature ++ " {\n" ++ prologue ++ shared_decl ++ fmt(
+        \\    const {0s} w = p.width, rows = p.rows;
+        \\    for ({0s} i = tid; i < rows * w; i += {1d}u) x[i] = joint[i];
+        \\    {2s}
+        \\    for ({0s} q = 0u; q < {3d}u; ++q) {{
+        \\        const {0s} o = (group * {4d}u + simd) * {3d}u + q;
+        \\        if (o >= p.outputs) return;
+        \\        float acc[{5d}];
+        \\        for ({0s} r = 0u; r < {5d}u; ++r) acc[r] = 0.0f;
+        \\        for ({0s} k = lane; k < w / 4u; k += 32u) {{
+        \\            const float4 wv = {6s}(weight + o * w, k);
+        \\            for ({0s} r = 0u; r < rows; ++r) acc[r] += {7s}(wv, {8s}(x + r * w, k));
+        \\        }}
+        \\        for ({0s} r = 0u; r < rows; ++r) {{
+        \\            const float sum = {9s}(acc[r]);
+        \\            if (lane == 0u) logits[r * p.outputs + o] = sum + bias[o];
+        \\        }}
+        \\    }}
+        \\}}
+        \\
+    , .{ D.uint_t, head_threads, D.barrier, head_outputs_per_simd, head_threads / 32, max_head_rows, D.load_h4, D.dot4, D.load_f4, D.lane_sum });
+}
+
+fn advanceSource(comptime lang: Lang, comptime half_table: bool) []const u8 {
     const D = Dialect(lang);
     const n = advance_threads;
+    const name = if (half_table) advance_kernel_f16 else advance_kernel;
+    const table_t = if (half_table) D.in_half else D.in;
     const signature = if (lang == .metal) fmt(
         \\kernel void {s}({s}logits{s}, {s}table{s}, {s}state{s}, {s}log{s}, {s}input{s}, constant AntflyTransducerAdvanceParams &p{s}, uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]])
-    , .{ advance_kernel, D.in, bind(lang, 0), D.in, bind(lang, 1), D.out, bind(lang, 2), D.out, bind(lang, 3), D.out, bind(lang, 4), bind(lang, 5) }) else fmt(
+    , .{ name, D.in, bind(lang, 0), table_t, bind(lang, 1), D.out, bind(lang, 2), D.out, bind(lang, 3), D.out, bind(lang, 4), bind(lang, 5) }) else fmt(
         \\extern "C" __global__ void __launch_bounds__({d}) {s}({s}logits, {s}table, {s}state, {s}log, {s}input, const AntflyTransducerAdvanceParams p)
-    , .{ n, advance_kernel, D.in, D.in, D.out, D.out, D.out });
+    , .{ n, name, D.in, table_t, D.out, D.out, D.out });
     const prologue = (if (lang == .metal) "" else "    const unsigned int tid = threadIdx.x, sequence = blockIdx.x;\n") ++
         \\    if (sequence >= p.batch) return;
         \\    logits += sequence * p.window * p.outputs;
@@ -386,7 +573,8 @@ fn advanceSource(comptime lang: Lang) []const u8 {
     // share with `>` (so the lowest index of its share wins), then the paired
     // tree keeps the larger value, else the lower index. NaN is never larger;
     // index 0 wins when it is NaN, as in the in-order scan.
-    const argmax = fmt(
+    // The helper is emitted once, with the F32 program.
+    const argmax = if (half_table) "" else fmt(
         \\{0s} {1s} antfly_transducer_first_max({2s}values, {1s} count, {3s} *vals, {4s} *ids, {1s} tid) {{
         \\    float best = -INFINITY;
         \\    {1s} best_idx = 0xffffffffu;
@@ -462,16 +650,17 @@ fn advanceSource(comptime lang: Lang) []const u8 {
         \\        state[{11d}] = (float)emitted;
         \\        state[{8d}] = (float)steps;
         \\    }}
-        \\    if (emitted != 0u) for ({3s} j = tid; j < p.width; j += {1d}u) input[j] = table[token * p.width + j];
+        \\    if (emitted != 0u) for ({3s} j = tid; j < p.width; j += {1d}u) input[j] = {12s}(table[token * p.width + j]);
         \\}}
         \\
-    , .{ D.shared_float, n, D.shared_uint, D.uint_t, State.frame, State.symbols, State.frames, State.count, State.steps, D.in, log_stride, State.emitted });
+    , .{ D.shared_float, n, D.shared_uint, D.uint_t, State.frame, State.symbols, State.frames, State.count, State.steps, D.in, log_stride, State.emitted, if (half_table) D.half_to_float else "" });
 }
 
 pub fn render(comptime lang: Lang) []const u8 {
     comptime {
         @setEvalBranchQuota(400_000);
         const prelude = if (lang == .cuda)
+            \\#include <cuda_fp16.h>
             \\#ifndef INFINITY
             \\#define INFINITY __int_as_float(0x7f800000)
             \\#endif
@@ -482,7 +671,8 @@ pub fn render(comptime lang: Lang) []const u8 {
             \\
         else
             "";
-        return prelude ++ structs() ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang);
+        return prelude ++ structs() ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang, false) ++
+            halfHelpers(lang) ++ stepSourceHalf(lang) ++ jointSourceHalf(lang) ++ advanceSource(lang, true) ++ headSource(lang);
     }
 }
 
@@ -511,7 +701,7 @@ pub fn renderMetalEncoded() []const u8 {
 test "transducer step renders both dialects" {
     const metal = comptime render(.metal);
     const cuda = comptime render(.cuda);
-    inline for (.{ joint_kernel, advance_kernel, step_kernel }) |name| {
+    inline for (.{ joint_kernel, advance_kernel, step_kernel, joint_kernel_f16, advance_kernel_f16, step_kernel_f16, head_kernel_f16 }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, metal, "kernel void " ++ name ++ "(") != null);
         try std.testing.expect(std.mem.indexOf(u8, cuda, name ++ "(") != null);
     }
@@ -548,7 +738,7 @@ test "greedy advance walks a window as the step loop does" {
     state[State.frames] = 10;
     var log = @as([8 * log_stride]f32, @splat(0));
     var input = [_]f32{ 0, 0 };
-    greedyAdvance(&logits, &table, &state, &log, &input, p);
+    greedyAdvance(f32, &logits, &table, &state, &log, &input, p);
     try std.testing.expectEqual(@as(f32, 2), state[State.frame]);
     try std.testing.expectEqual(@as(f32, 1), state[State.count]);
     try std.testing.expectEqual(@as(f32, 1), state[State.emitted]);
@@ -558,7 +748,7 @@ test "greedy advance walks a window as the step loop does" {
     try std.testing.expectEqualSlices(f32, &.{ 20, 21 }, &input);
     // Past the end nothing changes but the emitted flag.
     state[State.frame] = 10;
-    greedyAdvance(&logits, &table, &state, &log, &input, p);
+    greedyAdvance(f32, &logits, &table, &state, &log, &input, p);
     try std.testing.expectEqual(@as(f32, 10), state[State.frame]);
     try std.testing.expectEqual(@as(f32, 0), state[State.emitted]);
     try std.testing.expectEqual(@as(f32, 1), state[State.count]);
@@ -575,15 +765,62 @@ test "lstm step advances only after an emitted label" {
     const hidden_in = [_]f32{2};
     var hidden_out = [_]f32{0};
     var state: [State.len]f32 = @splat(0);
-    lstmStep(&input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
+    lstmStep(f32, &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
     try std.testing.expectEqual(@as(f32, 2), hidden_out[0]);
     try std.testing.expectEqual(@as(f32, 0.25), cell[0]);
     state[State.emitted] = 1;
-    lstmStep(&input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
+    lstmStep(f32, &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, p);
     const i_gate = sigmoid(1 + 1);
     const f_gate = sigmoid(2);
     const g_gate = std.math.tanh(@as(f32, 3));
     const c = f_gate * 0.25 + i_gate * g_gate;
     try std.testing.expectApproxEqAbs(c, cell[0], 1e-6);
     try std.testing.expectApproxEqAbs(sigmoid(0) * std.math.tanh(c), hidden_out[0], 1e-6);
+}
+
+test "f16 weights give the f32 lowering's results for values f16 holds exactly" {
+    // Weights f16 represents exactly, so the widened products are the F32 ones.
+    const h = 8;
+    var weight16: [4 * h * h]f16 = undefined;
+    var weight32: [4 * h * h]f32 = undefined;
+    for (&weight16, &weight32, 0..) |*a, *b, i| {
+        const value: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) / 8.0;
+        a.* = @floatCast(value);
+        b.* = value;
+    }
+    var bias: [4 * h]f32 = undefined;
+    for (&bias, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) / 64.0;
+    var hidden: [h]f32 = undefined;
+    for (&hidden, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) / 16.0 - 0.25;
+    var input: [4 * h]f32 = undefined;
+    for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 5)) / 10.0;
+    var state: [State.len]f32 = @splat(0);
+    state[State.emitted] = 1;
+    const p = StepParams{ .width = h, .input_width = h, .projected_input = 1, .batch = 1 };
+    var cell_a: [h]f32 = @splat(0.5);
+    var cell_b: [h]f32 = @splat(0.5);
+    var out_a: [h]f32 = undefined;
+    var out_b: [h]f32 = undefined;
+    lstmStep(f16, &input, weight16[0..0], &weight16, &bias, &cell_a, &hidden, &out_a, &state, p);
+    lstmStep(f32, &input, weight32[0..0], &weight32, &bias, &cell_b, &hidden, &out_b, &state, p);
+    try std.testing.expectEqualSlices(f32, &out_b, &out_a);
+    try std.testing.expectEqualSlices(f32, &cell_b, &cell_a);
+
+    // The head over two rows against the per-row dot products.
+    const outputs = 5;
+    const joint = hidden ++ out_b;
+    var logits16: [2 * outputs]f32 = undefined;
+    var logits32: [2 * outputs]f32 = undefined;
+    const hp = HeadParams{ .rows = 2, .width = h, .outputs = outputs };
+    jointHead(f16, &joint, weight16[0 .. outputs * h], bias[0..outputs], &logits16, hp);
+    jointHead(f32, &joint, weight32[0 .. outputs * h], bias[0..outputs], &logits32, hp);
+    try std.testing.expectEqualSlices(f32, &logits32, &logits16);
+    for (0..2) |r| for (0..outputs) |o| {
+        var sum: f32 = 0;
+        for (0..h) |k| sum += weight32[o * h + k] * joint[r * h + k];
+        try std.testing.expectApproxEqAbs(sum + bias[o], logits32[r * outputs + o], 1e-5);
+    };
+    try std.testing.expect(halfShapes(640, 640, 8));
+    try std.testing.expect(!halfShapes(640, 640, 9));
+    try std.testing.expect(!halfShapes(642, 640, 1));
 }

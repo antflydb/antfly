@@ -1970,7 +1970,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLLibrary> library;
     id<MTLComputePipelineState> gated_delta_step_pipeline;
     // Greedy transducer decoding (lib/tile transducer_step), made on first use.
-    id<MTLComputePipelineState> transducer_step_pipelines[3];
+    id<MTLComputePipelineState> transducer_step_pipelines[7];
     // Routed row GEMV over packed Q4_K / Q6_K experts, made on first use.
     id<MTLComputePipelineState> routed_row_gemv_q4_k_pipeline;
     id<MTLComputePipelineState> routed_row_gemv_q6_k_pipeline;
@@ -24988,6 +24988,7 @@ static NSString *antfly_metal_shader_source(void) {
            "struct AntflyTransducerJointParams { unsigned int window; unsigned int width; unsigned int batch; unsigned int frame_stride; };\n"
            "struct AntflyTransducerAdvanceParams { unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[8]; };\n"
            "struct AntflyLstmStepParams { unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; };\n"
+           "struct AntflyTransducerHeadParams { unsigned int rows; unsigned int width; unsigned int outputs; };\n"
            "kernel void antfly_lstm_step_masked_f32(device const float *input [[buffer(0)]], device const float *input_weight [[buffer(1)]], device const float *state_weight [[buffer(2)]], device const float *bias [[buffer(3)]], device float *cell [[buffer(4)]], device const float *hidden_in [[buffer(5)]], device float *hidden_out [[buffer(6)]], device const float *state [[buffer(7)]], constant AntflyLstmStepParams &p [[buffer(8)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
            "    // One SIMD group per hidden unit and sequence, the sequences of a\n"
            "    // unit adjacent so they share its four weight rows in cache.\n"
@@ -25111,7 +25112,129 @@ static NSString *antfly_metal_shader_source(void) {
            "        state[4] = (float)emitted;\n"
            "        state[5] = (float)steps;\n"
            "    }\n"
-           "    if (emitted != 0u) for (uint j = tid; j < p.width; j += 256u) input[j] = table[token * p.width + j];\n"
+           "    if (emitted != 0u) for (uint j = tid; j < p.width; j += 256u) input[j] = (table[token * p.width + j]);\n"
+           "}\n"
+           "static inline float4 antfly_transducer_h4(device const half *p, uint k) { return float4(((device const half4 *)p)[k]); }\n"
+           "static inline float4 antfly_transducer_f4(device const float *p, uint k) { return ((device const float4 *)p)[k]; }\n"
+           "static inline float4 antfly_transducer_f4(threadgroup const float *p, uint k) { return ((threadgroup const float4 *)p)[k]; }\n"
+           "kernel void antfly_lstm_step_masked_f16w(device const float *input [[buffer(0)]], device const half *input_weight [[buffer(1)]], device const half *state_weight [[buffer(2)]], device const float *bias [[buffer(3)]], device float *cell [[buffer(4)]], device const float *hidden_in [[buffer(5)]], device float *hidden_out [[buffer(6)]], device const float *state [[buffer(7)]], constant AntflyLstmStepParams &p [[buffer(8)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
+           "    const uint h = p.width, n = p.input_width, j = group / p.batch, b = group - j * p.batch;\n"
+           "    if (j >= h) return;\n"
+           "    if (state[b * 8u + 4u] == 0.0f) {\n"
+           "        if (lane == 0u) hidden_out[b * h + j] = hidden_in[b * h + j];\n"
+           "        return;\n"
+           "    }\n"
+           "    const uint input_stride = p.projected_input != 0u ? 4u * h : n;\n"
+           "    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };\n"
+           "    if (p.projected_input == 0u) {\n"
+           "        for (uint k = lane; k < n / 4u; k += 32u) {\n"
+           "            const float4 x = antfly_transducer_f4(input + b * input_stride, k);\n"
+           "            for (uint g = 0u; g < 4u; ++g) acc[g] += dot(antfly_transducer_h4(input_weight + (g * h + j) * n, k), x);\n"
+           "        }\n"
+           "    }\n"
+           "    for (uint k = lane; k < h / 4u; k += 32u) {\n"
+           "        const float4 x = antfly_transducer_f4(hidden_in + b * h, k);\n"
+           "        for (uint g = 0u; g < 4u; ++g) acc[g] += dot(antfly_transducer_h4(state_weight + (g * h + j) * h, k), x);\n"
+           "    }\n"
+           "    float pre[4];\n"
+           "    for (uint g = 0u; g < 4u; ++g) {\n"
+           "        float sum = simd_sum(acc[g]);\n"
+           "        if (p.projected_input != 0u) sum += input[b * input_stride + g * h + j];\n"
+           "        pre[g] = sum + bias[g * h + j];\n"
+           "    }\n"
+           "    if (lane != 0u) return;\n"
+           "    const float i_gate = 1.0f / (1.0f + precise::exp(-pre[0]));\n"
+           "    const float f_gate = 1.0f / (1.0f + precise::exp(-pre[1]));\n"
+           "    const float g_gate = precise::tanh(pre[2]);\n"
+           "    const float o_gate = 1.0f / (1.0f + precise::exp(-pre[3]));\n"
+           "    const float kept = f_gate * cell[b * h + j];\n"
+           "    const float added = i_gate * g_gate;\n"
+           "    const float c = kept + added;\n"
+           "    cell[b * h + j] = c;\n"
+           "    hidden_out[b * h + j] = o_gate * precise::tanh(c);\n"
+           "}\n"
+           "kernel void antfly_transducer_joint_input_f16w(device const float *projected [[buffer(0)]], device const float *hidden [[buffer(1)]], device const half *projector_weight [[buffer(2)]], device const float *projector_bias [[buffer(3)]], device const float *state [[buffer(4)]], device float *output [[buffer(5)]], constant AntflyTransducerJointParams &p [[buffer(6)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {\n"
+           "    const uint w = p.width, j = group / p.batch, b = group - j * p.batch;\n"
+           "    if (j >= w) return;\n"
+           "    float sum = 0.0f;\n"
+           "    for (uint k = lane; k < w / 4u; k += 32u) sum += dot(antfly_transducer_h4(projector_weight + j * w, k), antfly_transducer_f4(hidden + b * w, k));\n"
+           "    const float prediction = simd_sum(sum) + projector_bias[j];\n"
+           "    const uint frame = (uint)state[b * 8u + 0u], frames = (uint)state[b * 8u + 2u];\n"
+           "    for (uint r = lane; r < p.window; r += 32u) {\n"
+           "        const uint out = (b * p.window + r) * w + j;\n"
+           "        if (frames == 0u) { output[out] = 0.0f; continue; }\n"
+           "        const uint row = b * p.frame_stride + min(frame + r, frames - 1u);\n"
+           "        output[out] = fmax(projected[row * w + j] + prediction, 0.0f);\n"
+           "    }\n"
+           "}\n"
+           "kernel void antfly_transducer_greedy_advance_f16t(device const float *logits [[buffer(0)]], device const half *table [[buffer(1)]], device float *state [[buffer(2)]], device float *log [[buffer(3)]], device float *input [[buffer(4)]], constant AntflyTransducerAdvanceParams &p [[buffer(5)]], uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]]) {\n"
+           "    if (sequence >= p.batch) return;\n"
+           "    logits += sequence * p.window * p.outputs;\n"
+           "    state += sequence * 8u;\n"
+           "    log += sequence * p.log_capacity * 4u;\n"
+           "    input += sequence * p.width;\n"
+           "    threadgroup float vals[256];\n"
+           "    threadgroup uint ids[256];\n"
+           "    uint frame = (uint)state[0];\n"
+           "    uint symbols = (uint)state[1];\n"
+           "    const uint frames = (uint)state[2];\n"
+           "    uint count = (uint)state[3];\n"
+           "    uint steps = (uint)state[5];\n"
+           "    uint emitted = 0u, token = 0u;\n"
+           "    if (frame < frames) {\n"
+           "        const uint start = frame;\n"
+           "        const uint end = min(start + p.window, frames);\n"
+           "        while (frame < end) {\n"
+           "            steps += 1u;\n"
+           "            device const float *row = logits + (frame - start) * p.outputs;\n"
+           "            const uint id = antfly_transducer_first_max(row, p.vocab, vals, ids, tid);\n"
+           "            uint duration = p.durations[antfly_transducer_first_max(row + p.vocab, p.duration_count, vals, ids, tid)];\n"
+           "            if (id != p.blank) {\n"
+           "                if (tid == 0u && count < p.log_capacity) {\n"
+           "                    log[count * 4u + 0u] = (float)id;\n"
+           "                    log[count * 4u + 1u] = (float)frame;\n"
+           "                    log[count * 4u + 2u] = (float)duration;\n"
+           "                    log[count * 4u + 3u] = 0.0f;\n"
+           "                }\n"
+           "                count += 1u;\n"
+           "                symbols += 1u;\n"
+           "                emitted = 1u;\n"
+           "                token = id;\n"
+           "            } else if (duration == 0u) duration = 1u;\n"
+           "            if (duration == 0u && symbols >= p.max_symbols) duration = 1u;\n"
+           "            if (duration > 0u) symbols = 0u;\n"
+           "            frame += duration;\n"
+           "            if (emitted != 0u) break;\n"
+           "        }\n"
+           "    }\n"
+           "    if (tid == 0u) {\n"
+           "        state[0] = (float)frame;\n"
+           "        state[1] = (float)symbols;\n"
+           "        state[3] = (float)count;\n"
+           "        state[4] = (float)emitted;\n"
+           "        state[5] = (float)steps;\n"
+           "    }\n"
+           "    if (emitted != 0u) for (uint j = tid; j < p.width; j += 256u) input[j] = (float)(table[token * p.width + j]);\n"
+           "}\n"
+           "kernel void antfly_transducer_joint_head_f16w(device const float *joint [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *logits [[buffer(3)]], constant AntflyTransducerHeadParams &p [[buffer(4)]], uint tid [[thread_position_in_threadgroup]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {\n"
+           "    threadgroup float x[5120];\n"
+           "    const uint w = p.width, rows = p.rows;\n"
+           "    for (uint i = tid; i < rows * w; i += 128u) x[i] = joint[i];\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint q = 0u; q < 2u; ++q) {\n"
+           "        const uint o = (group * 4u + simd) * 2u + q;\n"
+           "        if (o >= p.outputs) return;\n"
+           "        float acc[8];\n"
+           "        for (uint r = 0u; r < 8u; ++r) acc[r] = 0.0f;\n"
+           "        for (uint k = lane; k < w / 4u; k += 32u) {\n"
+           "            const float4 wv = antfly_transducer_h4(weight + o * w, k);\n"
+           "            for (uint r = 0u; r < rows; ++r) acc[r] += dot(wv, antfly_transducer_f4(x + r * w, k));\n"
+           "        }\n"
+           "        for (uint r = 0u; r < rows; ++r) {\n"
+           "            const float sum = simd_sum(acc[r]);\n"
+           "            if (lane == 0u) logits[r * p.outputs + o] = sum + bias[o];\n"
+           "        }\n"
+           "    }\n"
            "}\n"
            // tile-codegen:end recurrence.transducer_step family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -48074,7 +48197,8 @@ int antfly_metal_decode_runtime_gated_delta_step(
 }
 
 /// Greedy transducer decoding (lib/tile transducer_step): `kernel` 0 is
-/// the LSTM layer step, 1 the joint input, 2 the greedy advance. Handles are
+/// the LSTM layer step, 1 the joint input, 2 the greedy advance, 3 to 5 the
+/// same over F16 weights (and an F16 label table), 6 the F16 joint head. Handles are
 /// the kernel's buffers in binding order with their byte lengths and whether
 /// the kernel writes them; `params` binds next. `groups` threadgroups of
 /// `threads` threads, in the planned encoder when a frame is open.
@@ -48083,9 +48207,13 @@ int antfly_metal_decode_runtime_transducer_step(
     const size_t *lengths, const uint8_t *writes, uint32_t buffer_count, const void *params, size_t params_len,
     uint32_t groups, uint32_t threads
 ) {
-    static NSString *const names[3] = { @"antfly_lstm_step_masked_f32", @"antfly_transducer_joint_input_f32", @"antfly_transducer_greedy_advance_f32" };
+    static NSString *const names[7] = {
+        @"antfly_lstm_step_masked_f32", @"antfly_transducer_joint_input_f32", @"antfly_transducer_greedy_advance_f32",
+        @"antfly_lstm_step_masked_f16w", @"antfly_transducer_joint_input_f16w", @"antfly_transducer_greedy_advance_f16t",
+        @"antfly_transducer_joint_head_f16w",
+    };
     if (runtime == NULL || handles == NULL || offsets == NULL || lengths == NULL || writes == NULL || params == NULL ||
-        kernel > 2 || buffer_count == 0 || buffer_count > 8 || groups == 0 || threads == 0) return -1;
+        kernel > 6 || buffer_count == 0 || buffer_count > 8 || groups == 0 || threads == 0) return -1;
     @autoreleasepool {
         if (runtime->transducer_step_pipelines[kernel] == nil) {
             if (runtime->device == nil || runtime->library == nil) return -2;

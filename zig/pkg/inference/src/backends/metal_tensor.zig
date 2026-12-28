@@ -68,12 +68,15 @@ pub const DType = enum(u8) {
     i16 = 4,
     u8 = 5,
     bool_ = 6,
+    /// Half-precision storage some programs read directly (the transducer
+    /// decode's weights); no general operator takes it.
+    f16 = 7,
 
     pub fn byteSize(self: DType) usize {
         return switch (self) {
             .f32, .i32 => 4,
             .i64 => 8,
-            .i16 => 2,
+            .i16, .f16 => 2,
             .i8, .u8, .bool_ => 1,
         };
     }

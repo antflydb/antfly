@@ -1125,7 +1125,11 @@
     "exports": [
       "antfly_lstm_step_masked_f32",
       "antfly_transducer_joint_input_f32",
-      "antfly_transducer_greedy_advance_f32"
+      "antfly_transducer_greedy_advance_f32",
+      "antfly_lstm_step_masked_f16w",
+      "antfly_transducer_joint_input_f16w",
+      "antfly_transducer_greedy_advance_f16t",
+      "antfly_transducer_joint_head_f16w"
     ],
     "nvcc_flags": [
       "--fmad=false",

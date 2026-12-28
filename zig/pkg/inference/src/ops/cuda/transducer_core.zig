@@ -39,6 +39,20 @@ fn f32Tensor(ct: CT, elements: usize) !*cuda_compute.CudaTensor {
     return tensor;
 }
 
+/// Whether `ct` holds dense F16 storage (the F16 programs' weights).
+fn halfTensor(ct: CT) bool {
+    const tensor = tensorFromCt(ct);
+    return tensor.dtype == .f16 and tensor.quant_type == null;
+}
+
+/// An F32 tensor, or with `half` an F16 one, of at least `elements`.
+fn weightTensor(ct: CT, elements: usize, half: bool) !*cuda_compute.CudaTensor {
+    if (!half) return f32Tensor(ct, elements);
+    const tensor = tensorFromCt(ct);
+    if (!halfTensor(ct) or tensor.elem_count < elements or tensor.buffer.len < elements * 2) return error.InvalidTensorShape;
+    return tensor;
+}
+
 pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const w = request.width;
@@ -46,7 +60,9 @@ pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputReq
     if (request.window == 0 or w == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
     var projected = (try f32Tensor(request.projected, w)).buffer.ptr;
     var hidden = (try f32Tensor(request.hidden, batch * w)).buffer.ptr;
-    var projector_weight = (try f32Tensor(request.projector_weight, w * w)).buffer.ptr;
+    const half = halfTensor(request.projector_weight);
+    if (half and !transducer_step.halfShapes(w, w, 1)) return null;
+    var projector_weight = (try weightTensor(request.projector_weight, w * w, half)).buffer.ptr;
     var projector_bias = (try f32Tensor(request.projector_bias, w)).buffer.ptr;
     var state = (try f32Tensor(request.state, batch * transducer_step.State.len)).buffer.ptr;
     const total = batch * request.window * w;
@@ -56,7 +72,7 @@ pub fn jointInputOp(ctx: *anyopaque, request: *const ops.TransducerJointInputReq
     var dst = output.buffer.ptr;
     var params = transducer_step.JointParams{ .window = @intCast(request.window), .width = @intCast(w), .batch = @intCast(batch), .frame_stride = @intCast(request.frame_stride) };
     var args = [_]?*anyopaque{ &projected, &hidden, &projector_weight, &projector_bias, &state, &dst, &params };
-    try self.transducer_step.launch(&self.ctx, .joint, @intCast(w * batch), 1, 32, &args);
+    try self.transducer_step.launch(&self.ctx, if (half) .joint_f16 else .joint, @intCast(w * batch), 1, 32, &args);
     return output.intoTensor();
 }
 
@@ -66,7 +82,8 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
     if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
         batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
     var logits = (try f32Tensor(request.logits, batch * request.window * request.outputs)).buffer.ptr;
-    var table = (try f32Tensor(request.table, request.vocab * request.width)).buffer.ptr;
+    const half = halfTensor(request.table);
+    var table = (try weightTensor(request.table, request.vocab * request.width, half)).buffer.ptr;
     var state = (try f32Tensor(request.state, batch * transducer_step.State.len)).buffer.ptr;
     var log = (try f32Tensor(request.log, batch * request.log_capacity * transducer_step.log_stride)).buffer.ptr;
     var input = (try f32Tensor(request.input, batch * request.width)).buffer.ptr;
@@ -84,7 +101,7 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
     };
     try self.transducer_step.init(&self.ctx);
     var args = [_]?*anyopaque{ &logits, &table, &state, &log, &input, &params };
-    try self.transducer_step.launch(&self.ctx, .advance, @intCast(batch), 1, transducer_step.advance_threads, &args);
+    try self.transducer_step.launch(&self.ctx, if (half) .advance_f16 else .advance, @intCast(batch), 1, transducer_step.advance_threads, &args);
     return true;
 }
 
@@ -95,8 +112,10 @@ pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedReque
     const batch = request.batch;
     if (h == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
     var input = (try f32Tensor(request.input, batch * (if (request.projected_input) 4 * h else n))).buffer.ptr;
-    var input_weight = (try f32Tensor(request.input_weight, if (request.projected_input) 1 else 4 * h * n)).buffer.ptr;
-    var state_weight = (try f32Tensor(request.state_weight, 4 * h * h)).buffer.ptr;
+    const half = halfTensor(request.state_weight);
+    if (half and !transducer_step.halfShapes(h, n, 1)) return false;
+    var input_weight = (try weightTensor(request.input_weight, if (request.projected_input) 1 else 4 * h * n, half)).buffer.ptr;
+    var state_weight = (try weightTensor(request.state_weight, 4 * h * h, half)).buffer.ptr;
     var bias = (try f32Tensor(request.bias, 4 * h)).buffer.ptr;
     var cell = (try f32Tensor(request.cell, batch * h)).buffer.ptr;
     var hidden_in = (try f32Tensor(request.hidden_in, batch * h)).buffer.ptr;
@@ -106,6 +125,24 @@ pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedReque
     var params = transducer_step.StepParams{ .width = @intCast(h), .input_width = @intCast(n), .projected_input = @intFromBool(request.projected_input), .batch = @intCast(batch) };
     try self.transducer_step.init(&self.ctx);
     var args = [_]?*anyopaque{ &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, &params };
-    try self.transducer_step.launch(&self.ctx, .step, @intCast(h * batch), 1, 32, &args);
+    try self.transducer_step.launch(&self.ctx, if (half) .step_f16 else .step, @intCast(h * batch), 1, 32, &args);
     return true;
+}
+
+pub fn jointHeadOp(ctx: *anyopaque, request: *const ops.TransducerJointHeadRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const w = request.width;
+    if (!halfTensor(request.weight) or !transducer_step.halfShapes(w, w, request.rows) or request.outputs == 0) return null;
+    var joint = (try f32Tensor(request.joint, request.rows * w)).buffer.ptr;
+    var weight = (try weightTensor(request.weight, request.outputs * w, true)).buffer.ptr;
+    var bias = (try f32Tensor(request.bias, request.outputs)).buffer.ptr;
+    var output = try cuda_compute.OwnedF32Output.alloc2(self, request.rows, request.outputs, request.rows * request.outputs);
+    defer output.deinit();
+    try self.transducer_step.init(&self.ctx);
+    var dst = output.buffer.ptr;
+    var params = transducer_step.HeadParams{ .rows = @intCast(request.rows), .width = @intCast(w), .outputs = @intCast(request.outputs) };
+    var args = [_]?*anyopaque{ &joint, &weight, &bias, &dst, &params };
+    const groups = std.math.divCeil(usize, request.outputs, transducer_step.head_outputs_per_group) catch unreachable;
+    try self.transducer_step.launch(&self.ctx, .head_f16, @intCast(groups), 1, transducer_step.head_threads, &args);
+    return output.intoTensor();
 }

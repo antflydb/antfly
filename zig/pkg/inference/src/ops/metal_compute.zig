@@ -10721,7 +10721,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const physical: metal_tensor_mod.DType = switch (dtype) {
-            inline .i8, .i16, .i32, .i64, .u8, .bool_ => |tag| @field(metal_tensor_mod.DType, @tagName(tag)),
+            inline .i8, .i16, .i32, .i64, .u8, .bool_, .f16 => |tag| @field(metal_tensor_mod.DType, @tagName(tag)),
             else => return null,
         };
         if (shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
@@ -10737,7 +10737,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const raw_dtype: tensor_mod.DType = switch (physical) {
             inline else => |tag| @field(tensor_mod.DType, @tagName(tag)),
         };
-        const bounds = try indices.Bounds.read(try indices.Reader.init(raw_dtype, data));
+        // F16 storage carries no integer bounds.
+        const bounds = if (physical == .f16) null else try indices.Bounds.read(try indices.Reader.init(raw_dtype, data));
 
         const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
         var device = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), physical, .private, dims[0..shape.len]);
@@ -43333,6 +43334,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.transducerJointInput = transducer_core.jointInputOp;
         vt.transducerGreedyAdvance = transducer_core.greedyAdvanceOp;
         vt.lstmStepMasked = transducer_core.lstmStepMaskedOp;
+        vt.transducerJointHead = transducer_core.jointHeadOp;
         vt.roundBf16F32 = roundBf16F32Op;
         vt.convertDType = convertDTypeOp;
         vt.cumulativeSum = cumulativeSumOp;

@@ -1517,6 +1517,12 @@ pub const LstmStepMaskedRequest = struct {
     batch: usize = 1,
 };
 
+/// The transducer joint head `logits[r] = weight . joint[r] + bias` over
+/// `rows` F32 joint rows `[rows, width]`, an F16 weight `[outputs, width]`
+/// and an F32 bias `[outputs]`; F32 logits `[rows, outputs]`. Null when
+/// declined (`transducer_step.halfShapes`).
+pub const TransducerJointHeadRequest = struct { joint: CT, weight: CT, bias: CT, rows: usize, width: usize, outputs: usize };
+
 /// `out = input @ weight^T` for BF16 rows `[rows, in_width]` and a BF16
 /// weight `[out_width, in_width]` (rows past `out_width` are ignored), as
 /// BF16 or, with `f32_output`, F32. A positive `softcap` applies
@@ -4448,6 +4454,8 @@ pub const ComputeBackend = struct {
         transducerGreedyAdvance: ?*const fn (ctx: *anyopaque, request: *const TransducerAdvanceRequest) anyerror!bool = null,
         /// Masked LSTM layer step (`LstmStepMaskedRequest`); false when declined.
         lstmStepMasked: ?*const fn (ctx: *anyopaque, request: *const LstmStepMaskedRequest) anyerror!bool = null,
+        /// Transducer joint head over F16 weights (`TransducerJointHeadRequest`).
+        transducerJointHead: ?*const fn (ctx: *anyopaque, request: *const TransducerJointHeadRequest) anyerror!?CT = null,
         /// BF16-weight projection (`Bf16LinearRequest`).
         bf16Linear: ?*const fn (ctx: *anyopaque, request: *const Bf16LinearRequest) anyerror!?CT = null,
         /// Causal paged relative attention step (`PagedRelativeAttentionRequest`).
@@ -8894,6 +8902,11 @@ pub const ComputeBackend = struct {
 
     pub fn transducerGreedyAdvance(self: *const ComputeBackend, request: *const TransducerAdvanceRequest) !bool {
         const op = self.vtable.transducerGreedyAdvance orelse return false;
+        return op(self.ptr, request);
+    }
+
+    pub fn transducerJointHead(self: *const ComputeBackend, request: *const TransducerJointHeadRequest) !?CT {
+        const op = self.vtable.transducerJointHead orelse return null;
         return op(self.ptr, request);
     }
 
