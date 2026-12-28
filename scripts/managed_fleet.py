@@ -49,14 +49,17 @@ class Member:
         )
         return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
 
-    def verify(self, expected, check_current):
+    def verify(self, expected, check_current, *, completed_fleet=False):
         try:
             receipt = recovery_generation(self.checkpoint)
         except FileNotFoundError as exc:
             raise ValueError("unexpected fleet member checkpoint") from exc
-        if self.step(check_current=check_current, verify_phase=expected)[
-            "phase"
-        ] != expected or not current_generations([receipt]):
+        observed = self.step(
+            check_current=check_current,
+            verify_phase=expected,
+            completed_fleet=completed_fleet,
+        )
+        if observed["phase"] != expected or not current_generations([receipt]):
             raise ValueError("managed fleet verification failed")
 
     def step(
@@ -69,6 +72,7 @@ class Member:
         before_reclaim=None,
         verify_phase=None,
         checkpoint_pin=None,
+        completed_fleet=False,
     ):
         self.store.check()
         return lifecycle.advance_offline(
@@ -87,6 +91,9 @@ class Member:
             copy_file_id=copy_file_id,
             before_reclaim=before_reclaim,
             verify_phase=verify_phase,
+            # A durable member can be ahead of an interrupted coordinator.
+            # Keep its source until the entire rotation has been verified.
+            require_rotation_source=not completed_fleet,
         )
 
 
@@ -644,7 +651,7 @@ def run(argv=None):
             verified = 0
             for member, receipt in zip(members, receipts, strict=True):
                 if receipt is not None:
-                    member.verify(receipt["phase"], check_roster)
+                    member.verify(receipt["phase"], check_roster, completed_fleet=True)
                     verified += 1
             check_roster()
             if args.verify_phase:

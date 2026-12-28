@@ -579,6 +579,16 @@ def pending_rotation(table, directory=None):
     )
 
 
+def rotation_source(plan, version=None):
+    return dict(
+        version=bytes.fromhex(version) if version is not None else None,
+        keys=dict(
+            file_id=bytes.fromhex(plan["expected_file_id"]),
+            file_envelope_sha256=[238] * 32,
+        ),
+    )
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize(
     "fault",
@@ -663,8 +673,9 @@ def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_pag
     def cutover(**kwargs):
         successor = "ab" * 16
         rows = 0 if first_page else 3
-        table.policy.return_value["field_rekey"] = rotation_job(
-            plan, successor, rows=rows
+        table.policy.return_value.update(
+            field_rekey=rotation_job(plan, successor, rows=rows),
+            retired_generations=dict(files=[rotation_source(plan)]),
         )
         table.file_inventory.return_value = dict(
             file_generations=[
@@ -685,6 +696,20 @@ def test_rotation_lost_cutover_reply_does_not_dispatch_again(tmp_path, first_pag
     with pytest.raises(ValueError, match="unexpected successor key"):
         advance(db, plan, path, operator_secret=secret)
     table.key_dependencies.return_value["file_wrapping_key_id"] = "new"
+    # A committed native cutover is ahead of the last durable page.
+    # Recovery still needs its retained source before sealing completion.
+    before = path.read_bytes()
+    source = table.file_inventory.return_value["file_generations"][0]
+    source["presence"] = "missing"
+    with pytest.raises(ValueError, match="rotation predecessor"):
+        advance(db, plan, path, operator_secret=secret)
+    source["presence"] = "file"
+    record = table.policy.return_value["retired_generations"]["files"][0]
+    record["keys"]["file_id"] = bytes(16)
+    with pytest.raises(ValueError, match="rotation predecessor"):
+        advance(db, plan, path, operator_secret=secret)
+    record["keys"]["file_id"] = bytes.fromhex(plan["expected_file_id"])
+    assert path.read_bytes() == before
     result = advance(db, plan, path, operator_secret=secret)
     assert result["phase"] == "complete"
     assert result["rows"] == (0 if first_page else 3)
@@ -765,7 +790,7 @@ def test_offline_rotation_pins_only_the_pending_writer(tmp_path, monkeypatch, fa
     table.file_inventory.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["inventory", "close"])
+@pytest.mark.parametrize("fault", ["inventory", "source_inventory", "close"])
 def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
     tmp_path, monkeypatch, fault
 ):
@@ -805,16 +830,27 @@ def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
                 complete=False,
             )
         candidate.write_bytes(b"published")
-        table.policy.return_value["field_rekey"] = rotation_job(plan, rows=3)
+        table.policy.return_value.update(
+            field_rekey=rotation_job(plan, rows=3),
+            retired_generations=dict(files=[rotation_source(plan)]),
+        )
         table.file_inventory.return_value = dict(
             table_id=4,
-            file_generations=[dict(role="active", version=version, presence="file")],
+            file_generations=[
+                dict(role="active", version=version, presence="file"),
+                dict(role="retired", version=None, presence="file"),
+            ],
         )
         return dict(file_id=version, rows_copied=3, cancelled=False, complete=True)
 
     def dependencies(**kwargs):
-        if fault == "inventory" and table.key_dependencies.call_count == 2:
-            candidate.write_bytes(b"changed during verification")
+        if table.key_dependencies.call_count == 2:
+            if fault == "inventory":
+                candidate.write_bytes(b"changed during verification")
+            if fault == "source_inventory":
+                replacement = tmp_path / "replaced_source"
+                replacement.write_bytes(b"source checkpoint")
+                replacement.replace(tables / "4.aflite")
         return dict(
             file_id=version, file_wrapping_key_id="new", field_wrapping_key_id="new"
         )
@@ -837,11 +873,12 @@ def test_rotation_freezes_the_last_page_before_acknowledging_cutover(
     table.rekey_field.side_effect = page
     table.key_dependencies.side_effect = dependencies
     assert step()["rows"] == 2
-    with pytest.raises(ValueError, match="managed active generation changed"):
+    changed = "predecessor" if fault == "source_inventory" else "active generation"
+    with pytest.raises(ValueError, match=f"managed {changed} changed"):
         step()
     # A lost close reply can leave the member ahead of the caller. Either
     # checkpoint must recover the signed cutover without running another page.
-    phase = "copying" if fault == "inventory" else "complete"
+    phase = "complete" if fault == "close" else "copying"
     assert json.loads(path.read_bytes())["phase"] == phase
     fault = None
     candidate.write_bytes(b"published")
@@ -878,6 +915,9 @@ def test_offline_rotation_first_receipt_survives_close(tmp_path, monkeypatch, fa
     policy = {"policy": {"table_id": 4}}
     if not cancel:
         policy["field_rekey"] = rotation_job(plan, version, rows=0)
+        policy["retired_generations"] = dict(files=[rotation_source(plan)])
+        files.append(dict(role="retired", presence="file", version=None))
+        (tables / "4.aflite").write_bytes(b"retained")
     table.file_inventory.return_value = {"table_id": 4, "file_generations": files}
     table.policy.return_value = policy
     result = {
@@ -2086,6 +2126,10 @@ def test_completed_retry_rechecks_live_evidence_without_mutation(tmp_path, kind)
     table.policy.return_value = dict(retired_generations=dict(files=[history]))
     if kind == "rotate":
         table.policy.return_value["field_rekey"] = rotation_job(plan, file_id, rows=42)
+        table.policy.return_value["retired_generations"]["files"] = [
+            rotation_source(plan)
+        ]
+        table.file_inventory.return_value["file_generations"][0]["version"] = file_id
 
     def retry():
         return advance(db, plan, path, operator_secret=secret, reclaim=kind == "retire")
@@ -3089,6 +3133,111 @@ def mock_fleet(tmp_path):
         )
 
     return call, rows, state
+
+
+def test_fleet_rotation_keeps_cutover_source_until_verified(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    call, _, state = mock_fleet(tmp_path)
+    plan = rotation()
+    stores = {}
+    source = "cd" * 16
+    successor = "ab" * 16
+    for name in ("left", "right"):
+        db = Mock()
+        stores[name] = db
+        table = db.protected_table.return_value
+        files = tmp_path / name / "embedded/tables"
+        files.mkdir()
+        (files / f"4-{source}.aflite").write_bytes(b"source")
+        (files / f"4-{successor}.aflite").write_bytes(b"new")
+        table.key_dependencies.return_value = dict(
+            file_id=successor, file_wrapping_key_id="new", field_wrapping_key_id="new"
+        )
+        # File rewrap keeps the same file ID. Its older reclaimed version
+        # cannot substitute for the physically retained rotation source.
+        history = [rotation_source(plan), rotation_source(plan, source)]
+        table.policy.return_value = dict(
+            policy=dict(table_id=4),
+            field_rekey=rotation_job(plan, successor, rows=2),
+            retired_generations=dict(files=history),
+        )
+        table.file_inventory.return_value = dict(
+            table_id=4,
+            file_generations=[
+                dict(role="active", version=successor, presence="file"),
+                dict(role="retired", version=None, presence="missing"),
+                dict(role="retired", version=source, presence="file"),
+            ],
+        )
+        table.rekey_field.return_value = dict(
+            file_id=successor, rows_copied=2, complete=True, cancelled=False
+        )
+
+    target = tmp_path / f"left/embedded/tables/4-{source}.aflite"
+    left = stores["left"].protected_table.return_value
+    retained = left.file_inventory.return_value["file_generations"][-1]
+    replace_on_close = "left"
+
+    @contextmanager
+    def opened(root, **kwargs):
+        yield stores[root.name]
+        if root.name == replace_on_close:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    af.open.side_effect = opened
+    control = state / "fleet.json"
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call()
+    assert json.loads((state / "members/0.json").read_bytes())["phase"] == "complete"
+    planned = control.read_bytes()
+    assert json.loads(planned)["phase"] == "planned"
+    replace_on_close = None
+    # A member receipt may be durable even though the coordinator has
+    # never acknowledged it. The resumed step must still retain its source.
+    target.unlink()
+    retained["presence"] = "missing"
+    with pytest.raises(ValueError, match="rotation predecessor"):
+        call()
+    assert control.read_bytes() == planned
+    target.write_bytes(b"source")
+    retained["presence"] = "file"
+    assert call()["cursor"] == 1
+    assert call()["phase"] == "verifying"
+    verifying = control.read_bytes()
+    replace_on_close = "right"
+    with pytest.raises(ValueError, match="managed predecessor changed"):
+        call()
+    assert control.read_bytes() == verifying
+    replace_on_close = None
+    assert call()["phase"] == "complete"
+    # Once the fleet has completed, the independently verified source
+    # may have been reclaimed. Reporting completion must stay idempotent.
+    completed = control.read_bytes()
+    target.unlink()
+    retained["presence"] = "missing"
+    # A later cancelled file rewrap can append a signed candidate without
+    # changing the predecessor of this completed rotation.
+    cancelled = "ce" * 16
+    left.policy.return_value["retired_generations"]["files"].append(
+        dict(
+            version=bytes.fromhex(cancelled),
+            keys=dict(file_id=bytes.fromhex(successor), file_envelope_sha256=None),
+            cancelled_rewrap=True,
+        )
+    )
+    left.file_inventory.return_value["file_generations"].append(
+        dict(role="cancelled", version=cancelled, presence="missing")
+    )
+    assert call("--verify-phase", "complete")["verified_members"] == 2
+    assert call()["phase"] == "complete"
+    assert control.read_bytes() == completed
+    for db in stores.values():
+        db.protected_table.return_value.rekey_field.assert_called_once()
 
 
 def published_receipts(state, count):
@@ -4379,6 +4528,10 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
         complete.update(staged_file_sha256="ac" * 32)
     if operation == "rotate":
         table.policy.return_value["field_rekey"] = rotation_job(plan, file_id, rows=6)
+        table.policy.return_value["retired_generations"]["files"] = [
+            rotation_source(plan)
+        ]
+        table.file_inventory.return_value["file_generations"][0]["version"] = file_id
     publish(complete)
 
     def inspect(**kwargs):
@@ -6008,6 +6161,10 @@ def test_managed_verify_rechecks_receipt_without_progress(
     )
     if (kind, phase) == ("rotate", "complete"):
         table.policy.return_value["field_rekey"] = rotation_job(plan, active, rows=2)
+        table.policy.return_value["retired_generations"]["files"] = [
+            rotation_source(plan)
+        ]
+        (directory / "embedded/tables/5.aflite").write_bytes(b"retained")
     active_path = directory / f"embedded/tables/5-{active}.aflite"
     active_path.write_bytes(b"active")
     predecessor = directory / "embedded/tables/5.aflite"

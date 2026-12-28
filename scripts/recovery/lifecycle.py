@@ -801,7 +801,9 @@ def require_finished_rewrap(policy):
     _require(policy.get("file_rewrap") is None, "unfinished file rewrap")
 
 
-def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
+def _active(
+    table, expected, secret, *, allow_pending=False, pin_active=None, check_cutover=None
+):
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
     inventory = table.file_inventory(operator_secret=secret)
@@ -829,6 +831,10 @@ def _active(table, expected, secret, *, allow_pending=False, pin_active=None):
             "managed table identity mismatch",
         )
         pin_active(inventory["table_id"], active[0]["version"])
+    if check_cutover is not None:
+        # Inventory records a suffix and presence, not the underlying inode.
+        # Pin the retained source before repeating the blocking SDK reads.
+        check_cutover(active[0]["version"], files, policy)
     confirm_inventory(table, secret, keys, inventory, policy)
     if pin_active is not None:
         # Offline inventory closes the active writer before authentication.
@@ -1368,11 +1374,24 @@ def _rotate(table, plan, state, secret, cancel, pin_active, pin_predecessor):
             # Freeze the resulting page even while the source writer is open.
             pin_active(policy["policy"]["table_id"], candidate)
         return dict(state, phase="copying", rows=rows, file_id=candidate)
-    return _complete_rotation(table, plan, state, secret, pin_active, file_id, rows)
+    return _complete_rotation(
+        table, plan, state, secret, pin_active, pin_predecessor, file_id, rows
+    )
 
 
-def _complete_rotation(table, plan, state, secret, pin_active, file_id, rows):
-    active = _verify_successor(table, plan, file_id, rows, secret, pin_active)
+def _complete_rotation(
+    table, plan, state, secret, pin_active, pin_predecessor, file_id, rows
+):
+    active = _verify_successor(
+        table,
+        plan,
+        file_id,
+        rows,
+        secret,
+        pin_active,
+        pin_predecessor,
+        require_source=True,
+    )
     return dict(
         _bind_active(state, active), phase="complete", file_id=file_id, rows=rows
     )
@@ -1427,12 +1446,56 @@ def _raw(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def _verify_successor(table, plan, file_id, rows, secret, pin_active=None):
-    _require(file_id != plan["expected_file_id"], "rotation did not publish")
-    keys, _, policy = _active(table, file_id, secret, pin_active=pin_active)
+def _rotation_predecessor(policy, files, source_id):
+    # rememberRetiredGeneration appends the actual cutover source. File
+    # rewrap can leave several generations sharing its file ID, and cancelled
+    # copies can follow it without changing the active file.
+    history = (policy.get("retired_generations") or {}).get("files", [])
+    prior = next(
+        (
+            item
+            for item in reversed(history)
+            if item.get("cancelled_rekey") is None and not item.get("cancelled_rewrap")
+        ),
+        None,
+    )
     _require(
-        _rotation_file(policy, plan, rows=rows) == file_id,
-        "published rotation successor changed",
+        prior is not None and _raw(prior["keys"]["file_id"]).hex() == source_id,
+        "rotation predecessor changed",
+    )
+    version = None if prior["version"] is None else _raw(prior["version"]).hex()
+    retained = [item for item in files if item["version"] == version]
+    _require(
+        len(retained) == 1 and retained[0]["role"] == "retired",
+        "rotation predecessor missing or changed",
+    )
+    return retained[0]
+
+
+def _verify_successor(
+    table, plan, file_id, rows, secret, pin_active, pin_predecessor, *, require_source
+):
+    _require(file_id != plan["expected_file_id"], "rotation did not publish")
+
+    def check_cutover(version, files, policy):
+        _require(
+            _rotation_file(policy, plan, rows=rows) == file_id == version,
+            "published rotation successor changed",
+        )
+        prior = _rotation_predecessor(policy, files, plan["expected_file_id"])
+        # After completion a separate retirement can remove the source.
+        # Hold even its observed absence through SDK close and peer checks.
+        _require(
+            not require_source or prior["presence"] == "file",
+            "rotation predecessor missing",
+        )
+        if pin_predecessor is not None:
+            pin_predecessor(
+                policy["policy"]["table_id"], prior["version"], prior["presence"]
+            )
+
+    keys, _, _ = _active(
+        table, file_id, secret, pin_active=pin_active, check_cutover=check_cutover
     )
     for scope in ("file", "field"):
         _require(
@@ -1793,6 +1856,7 @@ def advance_offline(
     verify_phase=None,
     before_reclaim=None,
     store_pin=None,
+    require_rotation_source=False,
 ):
     """Keep the same authority and receipt around each blocking SDK boundary."""
     plan = deepcopy(plan)
@@ -1849,6 +1913,7 @@ def advance_offline(
             pin_active=store_pin.pin_cold_active if store_pin is not None else None,
             pin_candidate=store_pin.pin_active if store_pin is not None else None,
             pin_stage=store_pin.pin_stage if store_pin is not None else None,
+            require_rotation_source=require_rotation_source,
         )
 
 
@@ -1871,6 +1936,7 @@ def advance(
     pin_active=None,
     pin_candidate=None,
     pin_stage=None,
+    require_rotation_source=False,
 ):
     """Validate a plan or advance one durable step. Cancel only before publication."""
     # The caller may retain and edit the plan while opening a table or
@@ -2089,6 +2155,8 @@ def advance(
                     state["rows"],
                     operator_secret,
                     pin_active,
+                    pin_predecessor,
+                    require_source=require_rotation_source,
                 )
                 _bind_active(state, active)
             else:
@@ -2157,7 +2225,13 @@ def advance(
             check()
             if published is not None:
                 result = _complete_rotation(
-                    table, plan, state, operator_secret, pin_active, *published
+                    table,
+                    plan,
+                    state,
+                    operator_secret,
+                    pin_active,
+                    pin_predecessor,
+                    *published,
                 )
             else:
                 result = _rotate(
