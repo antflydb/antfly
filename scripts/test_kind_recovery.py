@@ -669,8 +669,27 @@ def test_kind_lite_checks_the_candidate_before_export(monkeypatch):
         lite.drill("unused", "fixture", "fixture", expected_binary="b" * 64)
 
 
-@pytest.mark.parametrize("drift", [None, "archive", "original", "published", "scanned"])
-def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
+@pytest.mark.parametrize(
+    "drift, error, clock_samples",
+    [
+        (None, None, 3),
+        ("archive", "archive digest or size mismatch", 2),
+        ("original", "original archive replaced", 2),
+        ("published", "destination replaced", 2),
+        ("scanned", "destination replaced", 2),
+        ("hardlink", "private nonempty mounted file", 2),
+        ("empty", "private nonempty mounted file", 2),
+        ("wrong_path", "unexpected checksum output", 2),
+        ("rotate_size", "rekey changed payload size", 1),
+        ("restore_size", "archive replaced", 2),
+        ("rotate_binary", "binary changed", 0),
+        ("restore_binary", "binary changed", 2),
+        ("reader_binary", "binary changed", 2),
+    ],
+)
+def test_kind_lite_times_first_verified_replacement(
+    monkeypatch, drift, error, clock_samples
+):
     from types import SimpleNamespace
     import kind_encrypted_recovery as lite
 
@@ -698,6 +717,13 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
         )
     )
     observed = {}
+    active_keys = set()
+    expected_keys = {
+        "exporter": {"writer", "original"},
+        "rotate": {"original", "replacement"},
+        "restore": {"replacement", "destination"},
+        "reader": {"destination"},
+    }
 
     def clock():
         events.append("sample")
@@ -705,6 +731,26 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
 
     def kubectl(command, **kwargs):
         if "exec" not in command:
+            if command[-3:] == ["create", "-f", "-"]:
+                manifest = json.loads(kwargs["input"])
+                name = manifest["metadata"]["name"]
+                if manifest["kind"] == "Secret":
+                    ring = json.loads(manifest["stringData"]["ring"])
+                    assert ring["active"] == name
+                    assert [item["id"] for item in ring["keys"]] == [name]
+                    active_keys.add(name)
+                elif manifest["kind"] == "Pod":
+                    mounted = {
+                        volume["secret"]["secretName"]
+                        for volume in manifest["spec"]["volumes"]
+                        if "secret" in volume
+                    }
+                    assert mounted == expected_keys[name]
+                    assert mounted <= active_keys
+                    if name in ("restore", "reader"):
+                        assert mounted == active_keys
+            elif command[-3:-1] == ["delete", "secret"]:
+                active_keys.remove(command[-1])
             return SimpleNamespace(stdout="")
         role = command[command.index("--") - 1]
         args = command[command.index("--") + 1 :]
@@ -712,17 +758,33 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
         if "cat >batch.json" in args:
             observed.update(json.loads(kwargs["input"])["inserts"])
         elif args[0] == "sha256sum":
-            output = digests[args[1]]
-            if args[1] == "/vault/original.afe" and role == "restore":
+            assert args[1] == "/usr/local/bin/antfly"
+            digest = "9" * 64 if drift == role + "_binary" else digests[args[1]]
+            output = f"{digest}  {args[1]}\n"
+        elif args[0] == "sh" and "sha256sum" in args[2]:
+            assert 'test -f "$1"; test ! -L "$1"' in args[2]
+            assert 'stat -c "%h %s" "$1"' in args[2]
+            path = args[-1]
+            digest = digests[path]
+            metadata = "1 100"
+            if path == "/vault/original.afe" and role == "restore":
                 if drift == "original":
-                    output = "9" * 64
-            elif args[1] in ("/vault/new.afe", "/recovered/database.aflite"):
-                if args[1] == "/recovered/database.aflite" and (
+                    digest = "9" * 64
+            elif path in ("/vault/new.afe", "/recovered/database.aflite"):
+                if path == "/recovered/database.aflite" and (
                     (drift == "published" and role == "restore")
                     or (drift == "scanned" and "scan" in events)
                 ):
-                    output = "9" * 64
+                    digest = "9" * 64
+                if role == "reader":
+                    if drift == "hardlink":
+                        metadata = "2 100"
+                    elif drift == "empty":
+                        metadata = "1 0"
+                    elif drift == "wrong_path":
+                        path = "/recovered/another.aflite"
                 events.append(role + "-digest")
+            output = f"{metadata}\n{digest}  {path}\n"
         elif args[0] == "sh" and kwargs.get("capture_output"):
             control = next(denials)
             events.append(control)
@@ -738,9 +800,14 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
             return SimpleNamespace(
                 stdout=b"", stderr=f"antfly {name}: failed (error.{reason})".encode()
             )
-        elif args[0] == "test" and role == "rotate":
-            assert args[1:] == ["!", "-e", "/vault/new.afe"]
-            events.append("unpublished")
+        elif args[0] == "sh" and 'test ! -e "$1"' in args[2]:
+            assert 'test ! -L "$1"' in args[2]
+            if role == "rotate":
+                assert args[-1] == "/vault/new.afe"
+                events.append("unpublished")
+            else:
+                assert args[-1] == "/recovered/database.aflite"
+                events.append("unrestored")
         elif "rekey" in args:
             assert args[-2:] == ["--source-sha256", original["sha256"]]
             events.append("rekey")
@@ -749,6 +816,8 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
             row = dict(archive, format="afe", payload_bytes=1)
             if drift == "archive" and role == "restore":
                 row["size_bytes"] += 1
+            if drift == role + "_size":
+                row["payload_bytes"] += 1
             output = json.dumps(row)
         elif "lookup" in args:
             events.append("cold-read")
@@ -775,19 +844,15 @@ def test_kind_lite_times_first_verified_replacement(monkeypatch, drift):
     monkeypatch.setattr(lite, "subprocess", SimpleNamespace(run=kubectl, PIPE=-1))
     monkeypatch.setattr(lite, "time", SimpleNamespace(monotonic=clock))
     if drift:
-        error = {
-            "archive": "archive replaced",
-            "original": "original archive replaced",
-            "published": "destination replaced",
-            "scanned": "destination replaced",
-        }[drift]
         with pytest.raises(RuntimeError, match=error):
             lite.drill("unused", "fixture", "fixture")
         assert ("cold-read" in events) == (drift == "scanned")
-        assert events.count("sample") == 2
+        assert events.count("sample") == clock_samples
         return
     result = lite.drill("unused", "fixture", "fixture")
     qualify_report(result, fixture["binary_sha256"])
+    assert events.count("unpublished") == 2
+    assert events.count("unrestored") == 3
     start, archive, end = [i for i, event in enumerate(events) if event == "sample"]
     assert events[start - 2 : start + 2] == [
         "unsupported_rekey_cipher",

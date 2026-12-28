@@ -66,8 +66,31 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
         )
         kubectl("create", "-f", "-", data=json.dumps(manifest))
 
-    def mounted_digest(role, path):
-        return binary_digest(kubectl("exec", role, "--", "sha256sum", path).split()[0])
+    def checksum(output, path):
+        fields = output.split()
+        require(len(fields) == 2 and fields[1] == path, "unexpected checksum output")
+        return binary_digest(fields[0])
+
+    def mounted_file(role, path):
+        # sha256sum follows symlinks. Require the private regular file that
+        # the local recovery drill expects, including on the receiving pod.
+        lines = kubectl(
+            "exec",
+            role,
+            "--",
+            "sh",
+            "-ec",
+            'test -f "$1"; test ! -L "$1"; stat -c "%h %s" "$1"; sha256sum "$1"',
+            "sh",
+            path,
+        ).splitlines()
+        require(len(lines) == 2, "invalid mounted file evidence")
+        links, _, size = lines[0].partition(" ")
+        require(
+            links == "1" and size.isascii() and size.isdigit() and int(size) > 0,
+            "expected a private nonempty mounted file",
+        )
+        return checksum(lines[1], path), int(size)
 
     def start(role, claims, keys):
         volumes = [dict(name="scratch", emptyDir=dict(medium="Memory"))]
@@ -106,10 +129,15 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             ),
         )
         kubectl("wait", "--for=condition=Ready", "pod/" + role, "--timeout=150s")
-        return mounted_digest(role, cli)
+        return checksum(kubectl("exec", role, "--", "sha256sum", cli), cli)
 
     def run(role, *args):
         return kubectl("exec", role, "--", cli, *args)
+
+    def unpublished(role, path):
+        # A dangling symlink is a published directory entry too.
+        check = 'test ! -e "$1"; test ! -L "$1"'
+        kubectl("exec", role, "--", "sh", "-ec", check, "sh", path)
 
     rejections = {}
 
@@ -165,10 +193,11 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             "invalid archive protection",
         )
         require(
-            result["sha256"] == mounted_digest(role, file),
-            "archive digest mismatch",
+            (result["sha256"], result["size_bytes"]) == mounted_file(role, file)
+            and result["payload_bytes"] < result["size_bytes"],
+            "archive digest or size mismatch",
         )
-        return lite_archive_evidence(result)
+        return lite_archive_evidence(result), result["payload_bytes"]
 
     kubectl("create", "namespace", namespace)
     kube.extend(["--namespace", namespace])
@@ -215,7 +244,7 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             "--keyring",
             key("original"),
         )
-        before = verify("exporter", original, "original")
+        before, payload_bytes = verify("exporter", original, "original")
         kubectl("delete", "pod", "exporter", "--wait=true")
         kubectl("delete", "secret", "writer")
         require(
@@ -243,13 +272,14 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             ),
         ):
             denied("rotate", control, *rekey, *options)
-            kubectl("exec", "rotate", "--", "test", "!", "-e", rotated)
+            unpublished("rotate", rotated)
 
         # Both intervals start at the first valid rekey. The second includes
         # credential removal, pod replacement, negative controls and cold reads.
         rekey_started = time.monotonic()
         run("rotate", *rekey, "--source-sha256", before["sha256"])
-        after = verify("rotate", rotated, "replacement")
+        after, rotated_bytes = verify("rotate", rotated, "replacement")
+        require(rotated_bytes == payload_bytes, "rekey changed payload size")
         require(
             before["stream_id"] != after["stream_id"]
             and before["sha256"] != after["sha256"],
@@ -279,13 +309,14 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             "binary changed",
         )
         require(
-            verify("restore", rotated, "replacement") == after,
+            verify("restore", rotated, "replacement") == (after, payload_bytes),
             "archive replaced",
         )
         # The retiring key is gone. An unrelated archive rejected by the new
         # key would otherwise satisfy the original's denial check.
         require(
-            mounted_digest("restore", original) == before["sha256"],
+            mounted_file("restore", original)
+            == (before["sha256"], before["size_bytes"]),
             "original archive replaced",
         )
         dest = ("lite", "--file-keyring", key("destination"))
@@ -322,7 +353,7 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             (rotated, "stale_restore_pin", ("--source-sha256", before["sha256"])),
         ):
             denied("restore", control, *restore_args(invalid), *flags)
-            kubectl("exec", "restore", "--", "test", "!", "-e", target)
+            unpublished("restore", target)
             require(
                 not kubectl("exec", "restore", "--", "ls", "-A", "staging"),
                 "failed restore left staged content",
@@ -330,7 +361,8 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
         run("restore", *restore_args(rotated), "--source-sha256", after["sha256"])
         # Pin the published file before negative tests and the pod handoff.
         # The cold scan must certify these bytes, even if the row copied over.
-        restored_sha256 = mounted_digest("restore", target)
+        published = mounted_file("restore", target)
+        restored_sha256 = published[0]
         kubectl("exec", "restore", "--", "rmdir", "staging")
         denied(
             "restore",
@@ -347,9 +379,7 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             start("reader", {"recovered": False}, ["destination"]) == binary,
             "binary changed",
         )
-        require(
-            mounted_digest("reader", target) == restored_sha256, "destination replaced"
-        )
+        require(mounted_file("reader", target) == published, "destination replaced")
         denied("reader", "no_destination_key", "lite", "status", target)
         digest = document_digest({"value": marker})
         probe = verify_lite_document(
@@ -372,7 +402,8 @@ def drill(kubeconfig, cluster, image, *, expected_binary=None):
             "unexpected destination inventory",
         )
         require(
-            protection["sha256"] == restored_sha256 == mounted_digest("reader", target),
+            protection["sha256"] == restored_sha256
+            and mounted_file("reader", target) == published,
             "destination replaced",
         )
         recovery_elapsed = time.monotonic() - rekey_started
