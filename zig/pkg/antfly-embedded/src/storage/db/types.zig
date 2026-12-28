@@ -5909,6 +5909,14 @@ pub const ArtifactRepairRunOptions = struct {
     /// and execute their repair pass synchronously.
     defer_durable_index_repair_execution: bool = false,
 
+    /// Split parents can retain physical vectors outside their new range.
+    /// Both the assigned worker and a follower with a local activation
+    /// fence must discover that debt before a durable intent exists.
+    /// Actual ownership is rechecked before publishing or retiring it.
+    pub fn tracksGeneratedRangeSurplus(self: ArtifactRepairRunOptions, pending: bool) bool {
+        return pending and !self.source_replay_only and self.activation_check != null;
+    }
+
     pub fn cancelled(self: ArtifactRepairRunOptions) bool {
         if (self.cancel_check) |check| return check.requested();
         return false;

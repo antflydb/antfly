@@ -8642,6 +8642,7 @@ _REPLAY_CAUSES = {
 _REPLAY_GROUP = re.compile(
     rb'(?:^|: |\] |"msg":")(?:data raft (?:document apply deferred|owner retry) group_id='
     rb"|artifact publication (?:admission|proposal) deferred group_id="
+    rb"|generated range repair group="
     rb"|provisioned index repair (?:group pass failed|operator activity|pass) group="
     rb"|antfly_stall_owner_(?:open|close) group=|QuePaxa follower stopped group=)"
     rb"([0-9]{1,20}) "
@@ -8699,6 +8700,15 @@ def _replay_observation(path, offset=0, *, groups=()):
                 event = "generated_surplus_repair_intent"
             elif b"dense split projection discovery deferred err=" in line:
                 event = "split_discovery_deferred"
+            elif b"generated range repair group=" in line and (
+                match := re.search(
+                    rb"generated range repair group=\d{1,20} local_only=(true|false) "
+                    rb"mode=(all_debt|broad_debt_only|index_repair_only|index_repair_prerequisite)\s*$",
+                    line,
+                )
+            ):
+                role = "replica" if match[1] == b"true" else "assigned"
+                event = f"range_repair_{role}_{match[2].decode('ascii')}"
             elif b"provisioned index repair group pass failed group=" in line:
                 event = "repair_pass_failed"
             elif b"provisioned index repair " in line and (
@@ -8939,6 +8949,9 @@ def test_replay_observation_distinguishes_split_owners(tmp_path):
             b"artifact publication admission deferred group_id=31 error=private\n"
             b"data raft document apply deferred group_id=31 index=14 table=private err=private\n"
             b"antfly_stall_owner_open group=31 historical_apply=true phase=begin at_ns=12\n"
+            b"debug: generated range repair group=31 local_only=true mode=index_repair_only\n"
+            b"debug: generated range repair group=31 local_only=false mode=index_repair_only\n"
+            b"debug: generated range repair group=50 local_only=false mode=private\n"
             b"artifact publication admission deferred group_id=310 error=NotLeader\n"
             b"artifact publication rejected mode=publish producer=private group_id=31 index=55 reason=stale_source\n"
             b"dense replay target advance deferred to artifact maintenance index=generated indexed=2 expected_docs=1\n"
@@ -8962,6 +8975,8 @@ def test_replay_observation_distinguishes_split_owners(tmp_path):
             "first_deferred_index": 12,
             "last_deferred_index": 14,
             "historical_open": 1,
+            "range_repair_replica_index_repair_only": 1,
+            "range_repair_assigned_index_repair_only": 1,
         },
     }
     assert summary == _replay_observation(path, cut)

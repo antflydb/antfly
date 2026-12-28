@@ -15526,14 +15526,12 @@ pub const ProvisionedTableWriteSource = struct {
         );
         result.automatic_index_repair_discovery_pending = final_automatic_discovery_pending;
         const final_restore_repair_needed = try db.restoreRuntimeRepairNeeded();
-        // A bounded follower pass may stop before creating a durable intent,
-        // e.g. while waiting for the final skipped-document receipt. Sample the
-        // current wake under group ownership before releasing the repair route.
-        // Do not turn this replica-only work into exclusive broad catch-up.
-        const final_replica_discovery_pending = metadata.advance_index_repairs and
-            metadata.index_repair_options.replica_local_only and !final_restore_repair_needed and
-            db.pendingWorkStats().generated_range_surplus_pending;
-        if (final_replica_discovery_pending) result.cleared_debt = false;
+        // A bounded pass can stop before creating the intent, e.g. while
+        // waiting for a skipped-document receipt. Recheck under ownership.
+        // A follower gaining the assignment must keep the same local work.
+        const final_range_discovery_pending = metadata.advance_index_repairs and !final_restore_repair_needed and
+            metadata.index_repair_options.tracksGeneratedRangeSurplus(db.pendingWorkStats().generated_range_surplus_pending);
+        if (final_range_discovery_pending) result.cleared_debt = false;
         const final_broad_debt = metadata.advance_index_repairs and try managedDbHasNonRepairCatchUpDebt(
             alloc,
             db,
@@ -15560,9 +15558,9 @@ pub const ProvisionedTableWriteSource = struct {
             result.repair_health = .terminal_degraded;
             const terminal_status_published = try publishTerminalStartupRuntimeStatusSnapshot(self, alloc, table_name, group_id, db);
             startup_retirement_status_token = self.capturePublishedRuntimeStatusPreservation(table_name, terminal_status_published);
-            result.index_repair_pending = final_automatic_discovery_pending or final_replica_discovery_pending or !terminal_status_published;
+            result.index_repair_pending = final_automatic_discovery_pending or final_range_discovery_pending or !terminal_status_published;
             startup_status_active = false;
-        } else if (final_broad_debt or final_replica_discovery_pending) {
+        } else if (final_broad_debt or final_range_discovery_pending) {
             result.had_debt = true;
             result.index_repair_pending = true;
         } else {
@@ -33323,8 +33321,12 @@ fn catchUpManagedDb(
     // the scheduler retain this exact route and apply its normal error
     // backoff instead of publishing a false completion edge.
     const initial_index_repair_intents = try db.hasPendingIndexRepairIntents(alloc);
-    const replica_surplus = replica_local_only and !restore_repair_needed and pending_work_before.generated_range_surplus_pending;
-    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents or replica_surplus;
+    const range_surplus = !restore_repair_needed and
+        index_repair_options.tracksGeneratedRangeSurplus(pending_work_before.generated_range_surplus_pending);
+    if (range_surplus) std.log.debug("generated range repair group={} local_only={} mode={s}", .{
+        group_id, replica_local_only, @tagName(mode),
+    });
+    const initial_index_repair_debt = initial_index_load_failure or initial_index_repair_intents or range_surplus;
     const initial_repair_debt = had_debt or
         repair_metadata_rebuild_pending or
         restore_repair_needed or
@@ -33619,7 +33621,7 @@ fn catchUpManagedDb(
         automatic_discovery_pending = discovery.automaticDiscoveryPending();
     }
     var repair_summary = try db.indexRepairIntentSummary(alloc);
-    if (repair_summary.runnable != 0 or replica_surplus) {
+    if (repair_summary.runnable != 0 or range_surplus) {
         progress_ctx.phase = .artifact_rebuild;
         try finishManagedMaintenanceStatusPublication(source, table_name, publishRuntimeStatusSnapshotWithStartupPhase(source, alloc, table_name, group_id, .artifact_rebuild, db));
         if (!advance_index_repairs) {
