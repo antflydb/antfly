@@ -1026,6 +1026,7 @@ def _activate_tenant_tables(
     max_concurrent_requests=8,
     placement=None,
     gateway_writes=False,
+    grant_epoch=None,
 ):
     config = json.loads(c.config_path.read_text())
     if isinstance(c, PgwireBackupCluster):
@@ -1046,6 +1047,8 @@ def _activate_tenant_tables(
         "pgwire_writes": isinstance(c, PgwireBackupCluster)
         and any(t.get("native_sql_writes") or t.get("sql_set_writes") for t in tables),
     }
+    if grant_epoch is not None:
+        config["tenant_isolation"]["grant_epoch"] = grant_epoch
     if getattr(c, "tools", False):
         config["tenant_isolation"]["tenant_tools"] = True
         # Both ceilings are one. The document call must reuse its tool
@@ -5180,33 +5183,29 @@ def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
             }
         )
 
-    if epoch:
-        # Include the withdrawn identity in the recovery request. Only the
-        # independent current list can supply permissions in the new epoch.
-        request = {
-            **manifest,
-            "grants": [
-                {"tenant": tenant, "principal": principal}
-                for tenant in ("t0", *tenants)
-            ],
-        }
-        proposal = recovery.collect(admin, request, base, table_id, epoch)
-        if issuer:
-            import tenant_grant_authority as authority
+    # Include the withdrawn identity in the recovery request. Only the
+    # independent current list can supply permissions in the new epoch.
+    request = {
+        **manifest,
+        "grants": [
+            {"tenant": tenant, "principal": principal} for tenant in ("t0", *tenants)
+        ],
+    }
+    proposal = recovery.collect(admin, request, base, table_id, epoch)
+    if issuer:
+        import tenant_grant_authority as authority
 
-            db, key, public, url = issuer
-            target = base, table_id, epoch
-            raw = authority.authorize(db, 2, proposal, target)
-            signed = db.with_name("list.json")
-            signature = db.with_name("list.json.sig")
-            signed.write_bytes(raw)
-            signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
-            manifest = json.loads(raw)
-        else:
-            manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
-        assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
+        db, key, public, url = issuer
+        target = base, table_id, epoch
+        raw = authority.authorize(db, 2, proposal, target)
+        signed = db.with_name("list.json")
+        signature = db.with_name("list.json.sig")
+        signed.write_bytes(raw)
+        signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
+        manifest = json.loads(raw)
     else:
-        manifest = recovery.collect(admin, manifest, base, table_id, epoch)
+        manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
+    assert [item["tenant"] for item in manifest["grants"]] == list(tenants)
 
     def reconcile():
         if issuer:
@@ -5894,6 +5893,8 @@ def _check_tenant_policy_transfer(
     allow_historical_key=None,
 ):
     """Restore all tables privately and reconcile later withdrawals before serving."""
+    from tenant_grant_recovery import grant_key
+
     repository = tmp_path / "repository"
     repository.mkdir()
     location = {
@@ -5901,7 +5902,8 @@ def _check_tenant_policy_transfer(
         "connection": BACKUP_CONNECTION,
         "location": _file_location(repository),
     }
-    revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    principal = "trusted:tenant-e2e:reader"
+    revoked = grant_key("t0", principal)
     withdrawals = {revoked: {"enabled": False, "revision": 1}}
 
     def verify(endpoints, *, withdrawn):
@@ -6129,9 +6131,29 @@ def _check_tenant_policy_transfer(
         )
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
-        endpoints = _activate_tenant_tables(destination, [pin])
+        # Choose the destination epoch outside the archived state and install
+        # it on every ingress before collecting versions for the issuer.
+        epoch = secrets.randbits(62) + 1
+        endpoints = _activate_tenant_tables(destination, [pin], grant_epoch=epoch)
         _assert_archived_grants_denied(endpoints, ("t0", "t1", "t139"))
-        _reissue_current_grants(destination, admin, ("t1", "t139"), 0)
+
+        # A newer document version alone must not authorize an old epoch.
+        # Reissue this same identity below with the same audience and revision.
+        _seed_cluster_docs_when_writable(
+            destination,
+            admin,
+            "tenant_grants",
+            {
+                grant_key("t1", principal): {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                    "grant_epoch": 0,
+                }
+            },
+        )
+        _assert_archived_grants_denied(endpoints, ("t1",))
+        _reissue_current_grants(destination, admin, ("t1", "t139"), epoch)
         verify(endpoints, withdrawn=True)
         destination.assert_processes_alive()
 
