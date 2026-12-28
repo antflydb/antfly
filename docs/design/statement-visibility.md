@@ -1270,9 +1270,12 @@ Minimum revisions still apply.
 
 Statement acquisition neither records nor looks up combinations of shard
 revisions. A newly started coordinator uses current storage evidence.
-Historical commands remain decodable for replay under their original
-incarnation, route and predecessor. They cannot prove visibility for a
-new query.
+Shard application persists visibility and index replay reports coverage.
+The read transaction intersects those intervals and owns the acquired
+readers. A query never writes a certificate. The pre-release publication
+archive, its projections and its voter negotiation have been removed.
+Reserved command numbers stay unused. A reader cannot promote an older
+experimental archive to timeline authority.
 
 In fresh mode CREATE queues the eligible table ID with its definition.
 Raft and QuePaxa check the reservation even when the topology change
@@ -1295,28 +1298,18 @@ between the CREATE queue and preparation receipts with independent cursors.
 This also covers a committed CREATE whose first leader failed before
 PREPARE. Neither mode enumerates tables by name.
 
-## Migration and failure tests
+## Establishing and recovering the first read cut
 
-Negotiate timeline support explicitly. At the #2180 and #2181 bases,
-`common/data_raft_protocol.zig` advertises batch protocol 82 on main
-and 31 on v0.3.x. Even the same scalar-window retirement feature has
-different values (76 and 31). A numeric comparison across these branches
-cannot prove timeline support. Require the same named format and lineage
-on the full voting and recovery set before writing a baseline. Replicas
-that cannot interpret a close must reject the entry before advancing
-their applied position. Enforce the activated lineage on read admission
-even if every replacement owner omits its window.
-
-Data Raft probes return a separate `statement_v1` codec profile. Zero
-or absence means unsupported. Profiles 1 and 2 predate the drain
-command. Experimental profiles 3 and 4 could drain with only the
-native snapshot decoder. Profiles 5 (main) and 6 (v0.3.x) require
-batch versions 82 and 31 respectively before drain. A raw protocol
-barrier cannot follow installation, so the floor covers PREPARE,
-resolution and retirement before the first transaction. Enforce it at
-proposal, ordered apply and snapshot import. Require an exact profile
-match because descriptor and history clock formats differ. Ordinary
-release builds still advertise zero.
+The metadata cluster must support the entire statement protocol before
+accepting a fresh reservation. Data replicas independently negotiate the
+ordered entry format in `common/data_raft_protocol.zig`. A numeric version
+alone is insufficient because the release branches can assign different
+meanings to it. Raft requires the matching `statement_v1` profile and
+batch floor. QuePaxa requires the mounted profile and its own floor.
+Both must support drain, installation, resolution and retirement before
+the first transaction. Check the profile, floor and authoritative lineage
+at admission, apply and snapshot import. An unsupported process advertises
+zero. Reject a missing clock proof even if all replacement replicas omit it.
 
 Fresh groups may lack a numeric native snapshot floor. Keep inspection
 read-only. After verifying the durable preparation, placement and replica
@@ -1338,10 +1331,10 @@ activated log. The preflight result alone cannot authorize an append.
 Activation follows a durable prepare and one metadata Raft
 compare-and-swap on the table definition.
 
-1. Negotiate the timeline decoder independently on all voters, learners
-   and recovery targets. A frontier decoder only handles legacy records.
-   Keep the capability disabled until the durable floor survives restart,
-   downgrade attempts and snapshot installation.
+1. Confirm statement support on every protected member. Raft accepts
+   exactly one `X-Antfly-Statement-Decoder` header with value `1` per
+   remote vote. The status body, numeric version and obsolete headers
+   confer no authority. QuePaxa checks the enrolled configuration.
 2. Reserve a nonreusable epoch under the expected metadata incarnation,
    table generation and definition fingerprint. Replicate a pending fence
    with the ordered contiguous range cover, owner placements and baseline
@@ -1355,7 +1348,7 @@ compare-and-swap on the table definition.
    enrolled root and document namespace.
 4. Revalidate the exact frozen cut, decoder membership and every durable
    acknowledgment in metadata apply. Replace the fence with the active
-   lineage, retire legacy publication evidence and invalidate cached routes
+   lineage and invalidate cached routes
    atomically. No partial cut is readable. After the first owner adopts
    the baseline, recovery must roll forward or explicitly restore to a
    new lineage. Never clear the fence on timeout.
@@ -1374,7 +1367,7 @@ unchanged. Retry the marked table after enrollment, including after a restart.
 ### Recovering the activation plan
 
 The Raft prepare and activate operations reserve tags 117 and 118. A
-pending record exists only during migration. Its identity binds the
+pending record exists only during activation. Its identity binds the
 metadata incarnation, table, definition, transition generation, ordered
 range cover and baseline. Each range binds its logical document identity,
 bounds, placement version and enrolled store root. The signature also
@@ -1494,7 +1487,7 @@ A lost reply may leave an installed primary behind a still-pending catalog.
 Compare its descriptor with the projected activation epoch before asking
 for a new receipt.
 
-### Draining legacy transactions
+### Fencing writes before activation
 
 A metadata preparation alone cannot stop a forwarded BEGIN racing an
 installation. Before installing any range, append a separate drain command
@@ -1830,17 +1823,26 @@ Raft state alone. The size is bounded by the 4096-range cover limit.
 These records cover split-only growth. Merges require separate lineage
 handling. No query or ordinary write creates a topology record.
 
-Metadata commands 119 and 120 require the split decoder on all voters. Version
-seven of the metadata incarnation record carries decoder bits 7, even
-when an admitted command proves stale at apply. This protects a later
-leader from replaying undecodable commands.
+Raft and QuePaxa apply the same monotone `StatementFormat` in the
+metadata incarnation. The floor advances before semantic comparison
+even if the command proves stale. The projection, snapshot validator
+and recovery process consume that same format. A later step can never
+clear the requirements of an earlier step.
 
-Admission and phase changes use metadata command 123. Require the V4
-split decoder on every voter. The first step persists incarnation version
-ten with bits 63, even if its compare-and-set fails. Commands 121 and 122
-remain replay-only under their original decoder floors. A legacy admission
-or phase update has no authority over
-an installed timeline. Validate the active receipt digest, table fence
+| Extension | Required evidence |
+| --- | --- |
+| 6 | Timeline reservation or activation |
+| 10 | Split steps, exact freeze bytes and signed retirement |
+| 11 | Mounted timeline |
+| 12 | Complete ordered parent placements and rosters |
+| 13 | Mounted split proof |
+
+Extension 5 and extensions 7 through 9 belonged to unreleased formats.
+Reject those records and the two obsolete split commands before apply.
+An unsigned rollback cannot release a frozen source. These changes affect
+the pre-release distributed protocol only. Lite keeps its existing format.
+
+Validate the active receipt digest, table fence
 generation and source attempt. Compare the preceding phase too, since
 the fence generation can remain constant through intermediate steps.
 Allow only prepare, peer bootstrap, delta replay and pending cutover in
@@ -1903,13 +1905,12 @@ disappear. New targets and draining sources sample current evidence.
 Membership, store, root and actual serving-state changes still require
 the ordinary placement checks.
 
-The V5 split header additionally certifies decoding of a named capability
-in the existing Raft topology activation. Before ordering a freeze the
-leader probes every protected member. It records the named
-capability alongside the numeric floor, cluster incarnation, protected
-member count and membership fingerprint. An ordinary numeric proposal
-cannot create that capability or erase it for an unchanged roster.
-The split decision and owner receipts keep their existing SSD1 identity.
+Before freezing, record the complete decoder vote as
+`statement_decoder_v1` in the topology activation with the numeric
+floor, cluster incarnation, protected member count and membership
+fingerprint. A mounted split also requires `mounted_split_v1`. A generic
+numeric proposal cannot create either capability or erase one for the
+same roster. QuePaxa certifies the mounted pair through its own enrollment.
 
 Once a freeze is durable, an election can leave the previous leader
 unreachable while the source is already sealed. Allow a replacement to
@@ -1921,9 +1922,8 @@ legacy activation or mixed decoder requirement needs fresh evidence.
 A numeric version alone never proves split support. Installing a
 snapshot cannot discard the named proof for the same incarnation and
 roster. Before restoring replicas, the executable hosting Raft reads
-the applied metadata incarnation and rejects missing timeline or split
-decoders. This also applies with a separate storage process. The older
-publication frontier bit alone does not imply a timeline. A stale or
+the applied metadata incarnation and rejects missing statement
+support. This also applies with a separate storage process. A stale or
 empty local projection cannot establish the cluster's current floor.
 Keep automatic activation disabled pending rejoin qualification.
 

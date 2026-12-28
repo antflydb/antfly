@@ -19,6 +19,7 @@ to look up prior results and superseded designs.
 
 | Capability | Main implementation | Evidence still required |
 | --- | --- | --- |
+| Simplification | Main uses one decoder vote, durable format and decision path. The query publication archive is removed. | Test both consensus engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
 | Native visibility | Fresh distributed tables use a durable timeline when enabled. Keep Lite compatible. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
 | Statement execution | Primary, index and temporal readers belong to one statement. Exact fallback keeps the same cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
@@ -43,6 +44,11 @@ are engineering objectives. Investigate material regressions on comparable
 workloads and report outliers separately from correctness failures.
 
 ## Current evidence
+
+[Upstream integration and protocol cleanup](published-search-reads-evidence.md#main-run-2127m5)
+cover the merge through `5edcd14af2`. Rerun the post-commit receipt and
+QuePaxa enrollment failures alongside the consolidated decoder,
+cold recovery and split tests. A successful build alone cannot clear these gates.
 
 [Run 2127k4](published-search-reads-evidence.md#main-run-2127k4)
 exercises the merged upstream `dc690a91c2` at `2c8729ab89`. Both
@@ -161,6 +167,10 @@ publication or writes indefinitely.
 Use a clean worktree and run one stage at a time from the repository root.
 The ladder sets `-Dstrip=true -j1` for Zig. Keep failure injection confined
 to isolated local clusters. Use the normal optimized binary for timing.
+For the 16-shard fixture, give the test shell a soft file descriptor
+limit of 2048 or higher. Record the effective limit with `ulimit -Sn`.
+A shell default of 256 on Stinkbug exhausted persistent descriptors at
+CREATE. Run low-limit admission tests separately.
 
 ```sh
 scripts/ci/zig-statement-ladder.sh component

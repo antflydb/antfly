@@ -9,6 +9,32 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+### Main run 2127m5
+
+At `ed454377ab` the 16-shard CREATE tests exhausted persistent
+descriptors under an SSH soft limit of 256. The storage admission pool
+allowed 127 ordinary slots. The 16 owners each need four writable roots
+with two persistent locks per root before transient opens. The identical
+binary with a shell limit of 2048 passed all three affected cases (27,
+53 and 108), including 1,052 reads during 32 replacements. No timeout,
+consensus or admission limit changed in the product.
+
+On Stinkbug at `fef6ff396c` (upstream `5edcd14af2`), fresh stripped
+Debug passed 152 retained/query, 21 writer and three public cases. The
+server built. The admission group passed 66 cases with one error in the
+expired post-commit receipt window. The hosted path returned
+`DeadlineExceeded` before dispatch, while the local worker could classify
+the same expiration as an unknown decision. Commit `660d647bbf` makes
+both use the same deadline check after the decision is known.
+
+The QuePaxa HTTP suite passed 49 cases with one registration failure
+after removing the older voter. The same test failed twice on the
+candidate and once on unmodified `5edcd14af2` (46 of 47 passed).
+The surviving group could no longer enroll a higher decoder. The fix
+requires a fresh linearizable read of the existing proof for the exact
+membership when the optional upgrade definitely did not apply. Never
+lower the floor or retry an ambiguous proposal as a weaker command.
+
 ### Main run 2127m1
 
 Merge `4218d9e659` includes `ff15a3270c` from upstream main. This changes
