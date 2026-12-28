@@ -92,6 +92,35 @@ def release_report(arm, rounds=100):
         competing_zig_by_batch={},
         competing_antfly_by_batch={},
     )
+    if arm == "fresh":
+        metrics["seed_rows_by_range"] = [60000] * 2 + [0] * 14
+        parts = {}
+        starts = range(0, rounds, 200)
+        for route, count in counts.items():
+
+            def progress_samples(n):
+                return dict(
+                    worst_gap_revisions_per_reply=dict(samples=n),
+                    shard_gap_revisions=dict(samples=16 * n),
+                )
+
+            share, extra = divmod(count, len(starts))
+            parts[route] = dict(
+                **progress_samples(count),
+                windows=[
+                    dict(
+                        after_confirmed=start,
+                        through_batch=min(start + 200, rounds),
+                        reads_advanced=2,
+                        stalled_with_new_target=0,
+                        **progress_samples(share + int(i < extra)),
+                    )
+                    for i, start in enumerate(starts)
+                ],
+            )
+        metrics["revision_progress"] = dict(
+            evidence="by_dispatch", populated_shards=2, by_route=parts
+        )
     metrics["p99_observations"] = compare.p99_observations(metrics)
     return metrics
 
@@ -468,6 +497,25 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(bad["runs"][-1]["workload_mismatches"], ["layout"])
         self.assertEqual(bad["comparison_coverage"]["upstream"]["covered"], [])
         self.assertIn("upstream", bad["missing_comparisons"])
+
+    def test_fresh_release_requires_exact_per_window_read_coverage(self):
+        for failure in ("stall", "count", "range", "missing", "partial"):
+            with self.subTest(failure=failure):
+                report = release_report("fresh", rounds=1200)
+                self.assertTrue(compare.release_progress_ok(report, 16, 1200))
+                routes = report["revision_progress"]["by_route"]
+                windows = routes["forced/scan"]["windows"]
+                if failure == "stall":
+                    windows[2]["reads_advanced"] = 1
+                elif failure == "count":
+                    windows[3]["shard_gap_revisions"]["samples"] -= 1
+                elif failure == "range":
+                    windows[4]["after_confirmed"] = 0
+                elif failure == "missing":
+                    del routes["normal/materialized_temporal"]
+                else:
+                    windows.pop()
+                self.assertFalse(compare.release_progress_ok(report, 16, 1200))
 
     def test_workload_provenance_checks_each_replacement_and_reader(self):
         report = release_report("fresh", rounds=1200)

@@ -459,6 +459,61 @@ def timing_exclusions(metrics, *, compiler_overlap=False):
     return reasons
 
 
+def release_progress_ok(report, shards, rounds):
+    """Reject stale, partial or mismatched fresh evidence before comparing p99."""
+    evidence = report.get("revision_progress", {})
+    rows = report.get("seed_rows_by_range", ())
+    routes = evidence.get("by_route", {})
+    counts = report.get("latency_by_route", {})
+    required = {"normal/materialized_temporal", "forced/scan"}
+    if (
+        evidence.get("evidence") != "by_dispatch"
+        or len(rows) != shards
+        or any(type(n) is not int or n < 0 for n in rows)
+        or not required <= routes.keys()
+        or routes.keys() != counts.keys()
+    ):
+        return False
+    populated = sum(n > 0 for n in rows)
+    if populated == 0 or populated != evidence.get("populated_shards"):
+        return False
+
+    def samples(part):
+        n = part.get("worst_gap_revisions_per_reply", {}).get("samples")
+        if type(n) is not int or n < 0:
+            return None
+        if part.get("shard_gap_revisions", {}).get("samples") != n * shards:
+            return None
+        return n
+
+    starts = range(0, rounds, 200)
+    completed = 0
+    for label, route in routes.items():
+        windows = route.get("windows", ())
+        if len(windows) != len(starts):
+            return False
+        total = 0
+        for start, window in zip(starts, windows):
+            count = samples(window)
+            if (
+                count is None
+                or window.get("after_confirmed") != start
+                or window.get("through_batch") != min(start + 200, rounds)
+            ):
+                return False
+            if label in required and (
+                not count
+                or window.get("reads_advanced") != populated
+                or window.get("stalled_with_new_target") != 0
+            ):
+                return False
+            total += count
+        if samples(route) != total or total != counts[label].get("count"):
+            return False
+        completed += total
+    return completed == report.get("completed")
+
+
 def workload_mismatches(manifest, arm, metrics):
     """Bind a successful report to this invocation, even when binaries are reused."""
     rows, shards, rounds = SIZES[manifest["size"]]
@@ -496,6 +551,12 @@ def workload_mismatches(manifest, arm, metrics):
         for i, receipt in enumerate(receipts)
     ):
         mismatches.append("receipt_rows")
+    if (
+        arm == "fresh"
+        and manifest["size"] == "release"
+        and not release_progress_ok(metrics, shards, rounds)
+    ):
+        mismatches.append("revision_progress")
     return mismatches
 
 

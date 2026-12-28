@@ -225,6 +225,13 @@ confirmed replacements. On the native arm each of those responses must
 advance every populated shard past its seed revision. Both batch sizes
 touch every populated shard. An idle shard closing its frontier or a
 later quiet read cannot substitute for this evidence.
+For each group of 200 confirmed replacements, require the highest read
+revision on every populated shard to advance on both paths. Assign a
+request to a group at dispatch. Report each path's fraction of lagged
+replies and p99 and maximum revision gaps within individual shards.
+These gaps measure local storage revisions. They convey neither elapsed
+time nor a count of distributed batches. A control without native history
+cannot certify progress.
 The paced reader drops overdue slots and rejects duplicate dispatches. Report scheduled, issued, drained
 and missed slots per stream alongside latency for completed requests.
 Require each stream to issue at least the nearest rank of the offered

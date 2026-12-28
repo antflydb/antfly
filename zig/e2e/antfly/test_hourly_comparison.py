@@ -2629,7 +2629,10 @@ def test_pause_windows_stay_within_each_epoch():
     assert pauses[1]["after"]["confirmed"] == 3
 
 
-def chronological_writes(receipts, width=200):
+REPLACEMENT_WINDOW = 200
+
+
+def chronological_writes(receipts, width=REPLACEMENT_WINDOW):
     windows = []
     for start in range(0, len(receipts), width):
         group = receipts[start : start + width]
@@ -5485,19 +5488,126 @@ def test_comparison_sentinel_changes_final_histogram(rounds, layout):
     assert before != after == sentinel_counts(before, hours, rounds)
 
 
-def passed_seed(initial, observed):
-    """Compare row versions on the validated, fixed roster, ignoring idle closes."""
-    if not initial.get("revisions"):
-        return False
-    seed = initial["revisions"]
-    populated = False
-    for shard in observed["shard_reads"]:
-        floor = seed[shard["group_id"]]
-        if floor > 0:
-            if shard["consistency"]["read_revision"] <= floor:
-                return False
-            populated = True
-    return populated
+def dispatch_window(receipts, start_ns):
+    """Bucket by confirmations before dispatch, even when validation runs late."""
+    # Only the writer appends. Its last receipt may still be awaiting confirmation.
+    after = len(receipts) // REPLACEMENT_WINDOW * REPLACEMENT_WINDOW
+    while after:
+        receipt = receipts[after - 1]
+        confirmed = receipt.get("confirmed_ns")
+        if confirmed is not None and receipt["start_ns"] + confirmed <= start_ns:
+            break
+        after -= REPLACEMENT_WINDOW
+    return after
+
+
+class RevisionWindow:
+    """Reduce validated shard proofs without retaining individual read vectors."""
+
+    def __init__(self):
+        self.reads = Counter()
+        self.targets = Counter()
+        self.gaps = Counter()
+        self.reply_gaps = Counter()
+
+    def observe(self, initial, observed):
+        seed = initial.get("revisions")
+        if not seed:
+            return False
+        populated = worst = 0
+        advanced = True
+        for shard in observed["shard_reads"]:
+            group = shard["group_id"]
+            read = shard["consistency"]["read_revision"]
+            target = shard["freshness"]["target_revision"]
+            # A gap is a local revision distance, never a batch count or age.
+            gap = target - read
+            self.gaps[gap] += 1
+            worst = max(worst, gap)
+            if seed[group] > 0:
+                populated += 1
+                advanced &= read > seed[group]
+                self.reads[group] = max(self.reads[group], read)
+                self.targets[group] = max(self.targets[group], target)
+        self.reply_gaps[worst] += 1
+        return populated > 0 and advanced
+
+    def merge(self, other):
+        # Counter union takes the maximum for each owner independently.
+        self.reads |= other.reads
+        self.targets |= other.targets
+        self.gaps.update(other.gaps)
+        self.reply_gaps.update(other.reply_gaps)
+
+    def summary(self):
+        def distribution(values):
+            count = values.total()
+            return dict(
+                samples=count,
+                lagged=count - values[0],
+                p99=nearest_rank(values, 99) if count else None,
+                maximum=max(values, default=None),
+            )
+
+        return dict(
+            shard_gap_revisions=distribution(self.gaps),
+            worst_gap_revisions_per_reply=distribution(self.reply_gaps),
+        )
+
+
+def revision_progress(initial, by_route, rounds, *, active, isolated):
+    if not active:
+        return dict(evidence="no_native_history", by_route={})
+    seed = {g: n for g, n in initial.get("revisions", {}).items() if n > 0}
+    routes = {}
+    for route, parts in by_route.items():
+        total = RevisionWindow()
+        windows = []
+        for after in range(0, rounds, REPLACEMENT_WINDOW):
+            part = parts.get(after) or RevisionWindow()
+            # Compare each populated owner's peak against its own earlier
+            # high-water mark. Readers can finish out of statement order.
+            if not isolated:
+                reads = targets = stalled = 0
+                for group, floor in seed.items():
+                    moved = part.reads[group] > max(floor, total.reads[group])
+                    newer = part.targets[group] > max(floor, total.targets[group])
+                    reads += moved
+                    targets += newer
+                    stalled += newer and not moved
+                windows.append(
+                    dict(
+                        after_confirmed=after,
+                        through_batch=min(after + REPLACEMENT_WINDOW, rounds),
+                        reads_advanced=reads,
+                        targets_advanced=targets,
+                        stalled_with_new_target=stalled,
+                        **part.summary(),
+                    )
+                )
+            total.merge(part)
+        routes[route] = dict(windows=windows, **total.summary())
+    return dict(
+        evidence="read_only" if isolated else "by_dispatch",
+        populated_shards=len(seed),
+        by_route=routes,
+    )
+
+
+def require_revision_progress(evidence, counts, shards, required):
+    """A lagged reply is valid. A frozen route cannot establish live progress."""
+    routes = evidence["by_route"]
+    assert routes.keys() == counts.keys(), evidence
+    for route, count in counts.items():
+        assert routes[route]["worst_gap_revisions_per_reply"]["samples"] == count
+        assert routes[route]["shard_gap_revisions"]["samples"] == count * shards
+    for route in required:
+        assert route in routes and routes[route]["windows"], evidence
+        for window in routes[route]["windows"]:
+            assert window["reads_advanced"] == evidence["populated_shards"] > 0, (
+                route,
+                window,
+            )
 
 
 def replacement_overlap(streams, deliveries, advanced_rows, receipts, origin):
@@ -5528,15 +5638,90 @@ def replacement_overlap(streams, deliveries, advanced_rows, receipts, origin):
     return dict(delivered=dict(delivered), advanced=dict(advanced))
 
 
+def revision_sample(*pairs):
+    return dict(
+        shard_reads=[
+            dict(
+                group_id=i,
+                consistency=dict(read_revision=read),
+                freshness=dict(target_revision=target),
+            )
+            for i, (read, target) in enumerate(pairs, 1)
+        ]
+    )
+
+
+def test_revision_window_uses_dispatch_and_confirmed_receipts():
+    receipts = [dict(start_ns=i, confirmed_ns=1) for i in range(400)]
+    assert dispatch_window(receipts, 199) == 0
+    assert dispatch_window(receipts, 200) == 200
+    assert dispatch_window(receipts, 399) == 200
+    del receipts[-1]["confirmed_ns"]
+    assert dispatch_window(receipts, 401) == 200
+
+
+def test_revision_progress_rejects_stalled_reads_despite_quiet_catchup():
+    initial = dict(revisions={1: 2, 2: 10000, 3: 0}, instant=5)
+    final = dict(revisions={1: 9, 2: 12000, 3: 0}, instant=30)
+    assert advanced(initial, final, final, 2)
+    normal, forced = "normal/materialized_temporal", "forced/scan"
+    parts = {
+        route: {0: RevisionWindow(), 200: RevisionWindow()}
+        for route in (normal, forced)
+    }
+    for windows in parts.values():
+        # Even the frozen snapshot passes the old seed-overlap test.
+        assert windows[0].observe(
+            initial, revision_sample((3, 4), (10001, 10001), (0, 0))
+        )
+    parts[normal][200].observe(initial, revision_sample((6, 8), (10002, 10002), (0, 0)))
+    parts[forced][200].observe(initial, revision_sample((3, 8), (10002, 10002), (0, 0)))
+    report = revision_progress(initial, parts, 400, active=True, isolated=False)
+    second = report["by_route"][forced]["windows"][1]
+    assert second["targets_advanced"] == 2
+    assert second["reads_advanced"] == second["stalled_with_new_target"] == 1
+    assert second["shard_gap_revisions"] == dict(samples=3, lagged=1, p99=5, maximum=5)
+    with pytest.raises(AssertionError):
+        require_revision_progress(report, {normal: 2, forced: 2}, 3, (normal, forced))
+
+    # Continued progress suffices even with persistent, uneven per-owner lag.
+    more = RevisionWindow()
+    for _ in range(98):
+        more.observe(initial, revision_sample((6, 7), (10002, 10002), (0, 0)))
+    parts[forced][200].merge(more)
+    report = revision_progress(initial, parts, 400, active=True, isolated=False)
+    assert report["by_route"][forced]["worst_gap_revisions_per_reply"] == dict(
+        samples=100, lagged=100, p99=1, maximum=5
+    )
+    require_revision_progress(report, {normal: 2, forced: 100}, 3, (normal, forced))
+    with pytest.raises(AssertionError):
+        require_revision_progress(report, {normal: 2, forced: 101}, 3, (normal, forced))
+
+
+def test_revision_progress_distinguishes_unobserved_windows_and_legacy_controls():
+    legacy = revision_progress({}, {}, 400, active=False, isolated=False)
+    assert legacy == dict(evidence="no_native_history", by_route={})
+    seed = dict(revisions={1: 2})
+    first = RevisionWindow()
+    first.observe(seed, revision_sample((3, 3)))
+    parts = {"forced/scan": {0: first}}
+    report = revision_progress(seed, parts, 400, active=True, isolated=False)
+    missing = report["by_route"]["forced/scan"]["windows"][1]
+    assert missing["shard_gap_revisions"]["p99"] is None
+    with pytest.raises(AssertionError):
+        require_revision_progress(report, {"forced/scan": 1}, 1, ("forced/scan",))
+    isolated = revision_progress(seed, parts, 400, active=True, isolated=True)
+    assert isolated["by_route"]["forced/scan"]["windows"] == []
+    require_revision_progress(isolated, {"forced/scan": 1}, 1, ())
+
+
 def test_seed_progress_requires_every_populated_range():
     initial = dict(revisions={1: 2, 2: 7, 3: 0})
 
     def changed(*revisions):
-        rows = [
-            dict(group_id=i, consistency=dict(read_revision=n))
-            for i, n in enumerate(revisions, 1)
-        ]
-        return passed_seed(initial, dict(shard_reads=rows))
+        return RevisionWindow().observe(
+            initial, revision_sample(*((n, n) for n in revisions))
+        )
 
     assert not changed(3, 7, 1)
     assert not changed(3, 6, 1)
@@ -5550,11 +5735,9 @@ def test_balanced_progress_requires_changed_rows_during_confirmed_writes():
     assert advanced(initial, final, final, 1)
 
     def changed(first, second):
-        rows = [
-            dict(group_id=i, consistency=dict(read_revision=n))
-            for i, n in enumerate((first, second), 1)
-        ]
-        return passed_seed(initial, dict(shard_reads=rows))
+        return RevisionWindow().observe(
+            initial, revision_sample((first, first), (second, second))
+        )
 
     assert not changed(2, 1) and changed(3, 0)
     receipts = [dict(start_ns=1, confirmed_ns=9), dict(start_ns=10, confirmed_ns=20)]
@@ -6175,6 +6358,7 @@ def test_hourly_comparison(stateful_api):
     deliveries = [[] for _ in range(reader_count)]
     statement_ids = [[] for _ in range(reader_count)]
     advanced_rows = [bytearray() for _ in range(reader_count)]
+    revision_samples = [defaultdict(RevisionWindow) for _ in range(reader_count)]
     data_path = api._server.data_log_path
 
     def reader(index):
@@ -6221,17 +6405,19 @@ def test_hourly_comparison(stateful_api):
                 statement_ids[index].append(
                     execution_statement_id(sample[0]) if status == "ok" else None
                 )
-                # One bit of evidence per response. Reuse the parsed proof
-                # after stopping the clock. Retain no shard vectors or hits.
-                advanced_rows[index].append(
-                    active and status == "ok" and passed_seed(cuts[0], sample[0])
-                )
+                key = next(iter(route)) if status == "ok" else "failed"
+                # Reuse the validated proof after stopping the client clock.
+                changed = False
+                if active and status == "ok":
+                    after = dispatch_window(receipts, started - clock[0])
+                    window = revision_samples[index][key, after]
+                    changed = window.observe(cuts[0], sample[0])
+                advanced_rows[index].append(changed)
                 if status != "ok" and len(failed_windows[index]) < 4:
                     failed_windows[index].append(
                         (started, finished, status, offset, data_path.stat().st_size)
                     )
                 routes.update(route)
-                key = next(iter(route)) if status == "ok" else "failed"
                 completions.append(
                     (started, finished, slot, key if status == "ok" else None)
                 )
@@ -6395,6 +6581,7 @@ def test_hourly_comparison(stateful_api):
     verified = Counter()
     native = NativePhases()
     by_route = defaultdict(NativePhases)
+    revision_routes = defaultdict(lambda: defaultdict(RevisionWindow))
     admission_samples = dict(normal=Counter(), forced=Counter())
     # Preserve anonymous raw clocks after the timed work. A failed POST and
     # a missing server profile retain their positions beside client latency.
@@ -6424,6 +6611,8 @@ def test_hourly_comparison(stateful_api):
         assert stream["started_after_window"] == 0, stream
         streams.append(dict(reader=i, kind=kind, **stream))
         reader_events.append((kind, completions))
+        for (key, after), part in revision_samples[i].items():
+            revision_routes[kind + "/" + key][after].merge(part)
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
@@ -6526,6 +6715,9 @@ def test_hourly_comparison(stateful_api):
             streams, reader_events, origin=clock[0], period=period
         ),
         replacement_overlap=overlap,
+        revision_progress=revision_progress(
+            cuts[0], revision_routes, rounds, active=active, isolated=isolated
+        ),
         reader_period_ns=period,
         data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
@@ -6733,6 +6925,17 @@ def test_hourly_comparison(stateful_api):
         populated = sum(n > 0 for n in seed_rows_by_range)
         assert not active or advanced(*cuts, populated), report
         if arm == "fresh":
+            required_routes = []
+            if not isolated and reader_count and report["size"] == "release":
+                required_routes.append("normal/materialized_temporal")
+                if reader_mode == "mixed":
+                    required_routes.append("forced/scan")
+            require_revision_progress(
+                report["revision_progress"],
+                {key: bins.total() for key, bins in latency.items()},
+                shards,
+                required_routes,
+            )
             assert native.complete == native.samples == outcomes["ok"], report[
                 "native_phases"
             ]
