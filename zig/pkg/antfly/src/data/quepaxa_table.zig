@@ -2367,12 +2367,34 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return original.index;
                 }
             }
+            var frozen_vote: ?[]u8 = null;
+            defer if (frozen_vote) |packet| alloc.free(packet);
             const plain = switch (action) {
                 .source => unreachable,
                 .mutation => |write| blk: {
                     if (!std.meta.eql(read.participant, try commands.transactionId(write.rows))) return error.InvalidTimelineVote;
                     try @import("../api/internal_batch_forwarding.zig").validateExternalVoteAdmission(write.rows, write.clock.physical);
-                    const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(write.rows, active, write.clock.physical);
+                    // captureMountedStatement already established a read barrier.
+                    // Freeze outside admission. chooseAtPrefix invalidates this
+                    // proposal if another operation changed the applied prefix.
+                    var request = write.rows;
+                    if (request.transaction != null and request.transaction.? == .prepare and request.prepared_enrichments_json == null) {
+                        const requirements = try batchRequirements(alloc, request);
+                        const freeze = switch (requirements.seed_preparation) {
+                            .none => false,
+                            .vote => true,
+                            .check_mappings => try read.owner.hasSeedMappings(group, read.table),
+                            .explicit => return error.InvalidTimelineVote,
+                        };
+                        if (freeze) {
+                            try read.cancellation.check();
+                            request.document_version_scheme = .revision_v1;
+                            frozen_vote = try read.owner.prepareEnrichments(alloc, group, read.table, request, read.deadline_ns, read.cancellation);
+                            request.prepared_enrichments_json = frozen_vote;
+                            try read.cancellation.check();
+                        }
+                    }
+                    const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical);
                     break :blk try commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision);
                 },
                 .close => |goal| blk: {
@@ -2388,7 +2410,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const id = if (identity) |request| request.key.id() else random.int(u128) | 1;
-            return try self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random);
+            return self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
+                error.MountedVoteRejected => return if (frozen_vote != null) error.StaleMountedVote else error.VersionConflict,
+                else => return err,
+            };
         }
 
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, id: anytype, bytes: []const u8, random: std.Random) !u64 {
@@ -2424,7 +2449,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 break;
             }
             const outcome = (if (slot_bound) self.peer.slotBoundCommandResult(index, id, bytes, self.sink) else self.peer.commandResult(index, id, bytes, self.sink)) catch return error.RaftBatchWriteOutcomeUnknown;
-            _ = try outcome.requireSuccess();
+            _ = outcome.requireSuccess() catch |err| {
+                if (err == error.VersionConflict) {
+                    if (mutation) |rows| if (rows.transaction != null and rows.transaction.? == .prepare) return error.MountedVoteRejected;
+                }
+                return err;
+            };
             return index;
         }
 

@@ -10904,6 +10904,10 @@ pub const DB = struct {
     }
 
     pub fn recordTimelineConflictWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, worker: bool) !void {
+        return self.recordTimelineRejectionWithAdmission(identity, lineage, .intent_conflict, worker);
+    }
+
+    pub fn recordTimelineRejectionWithAdmission(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8, reason: apply_receipts.visibility.Rejection, worker: bool) !void {
         const visibility = apply_receipts.visibility;
         try self.admitOrderedMetadata(worker);
         defer self.core.unlockApply();
@@ -10916,21 +10920,25 @@ pub const DB = struct {
             defer read.abort();
             _ = try visibility.Progress.load(&read, .{ .lineage = lineage, .incarnation = binding.domain() orelse return error.InvalidTimelineOwner });
         }
-        var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u64, bytes[0..8], identity.term, .big);
-        std.mem.writeInt(u64, bytes[8..16], identity.index, .big);
-        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &visibility.rejection_key, .value = &bytes } });
+        var bytes: [17]u8 = undefined;
+        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &visibility.rejection_key, .value = reason.encode(identity, &bytes) } });
     }
 
     pub fn timelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !bool {
+        const reason = try self.timelineRejection(identity, lineage) orelse return false;
+        if (reason != .intent_conflict) return error.InvalidTimelineRecord;
+        return true;
+    }
+
+    pub fn timelineRejection(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !?apply_receipts.visibility.Rejection {
         if (!self.core.tryLockApplyShared()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApplyShared();
         var read = try self.core.store.beginProbeTxn();
         defer read.abort();
-        if (!try apply_receipts.visibility.rejected(&read, identity)) return false;
+        const reason = try apply_receipts.visibility.rejection(&read, identity) orelse return null;
         const head = try apply_receipts.visibility.Progress.load(&read, .{ .lineage = lineage, .incarnation = self.statementBinding().domain() orelse return error.InvalidTimelineOwner });
         if (head.position.index < identity.index) return error.InvalidTimelinePosition;
-        return true;
+        return reason;
     }
 
     pub fn recordOrderedApplyReceipt(self: *DB, identity: OrderedApplyReceipt) !void {
@@ -37121,8 +37129,16 @@ pub const DB = struct {
     /// The Raft position identifies an immutable command. The vote and
     /// intents share a receipt, including across recovery after phase two.
     pub fn prepareTimelineVote(self: *DB, txn_id: types.TxnId, writes: []const types.TransactionWrite, deletes: []const []const u8, vote: transactions_mod.TimelinePrepare) !void {
+        return self.prepareTimelineIntentVote(txn_id, writes, deletes, null, vote);
+    }
+
+    /// Only the stamped participant may supply prepared effects. Restore the
+    /// original inputs before the existing packet, reservation and intent
+    /// validation. The sidecar and the vote commit at the same position.
+    pub fn prepareTimelineIntentVote(self: *DB, txn_id: types.TxnId, writes: []const types.TransactionWrite, deletes: []const []const u8, prepared: ?apply_receipts.visibility.PreparedVoteV1, vote: transactions_mod.TimelinePrepare) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        if (writes.len == 0 and deletes.len == 0) return error.InvalidTimelineVote;
+        if (prepared != null and vote.roster == null) return error.InvalidTimelineVote;
+        if (writes.len == 0 and deletes.len == 0 and (prepared == null or prepared.?.transforms.len == 0)) return error.InvalidTimelineVote;
         if (!std.meta.eql(vote.entry.owner.incarnation, self.statementBinding().domain() orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         const identity: OrderedApplyReceipt = .{ .term = vote.entry.term, .index = vote.entry.index };
@@ -37141,6 +37157,7 @@ pub const DB = struct {
         // Only private participant entries carry the replicated roster.
         // Their PREPARE must match the ordinary producer at BEGIN.
         req.completion_ordinary_producer = vote.roster != null;
+        if (prepared) |packet| try packet.restore(&req);
         trace.sourcePhase("vote_prepare");
         const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, vote);
         try ticket.wait();
@@ -37836,7 +37853,7 @@ pub const DB = struct {
             const digest = try execution_resources.PreparedEnrichments.requestDigest(preparation_alloc, transactionPreparationRequest(req));
             if (!std.mem.eql(u8, &digest, &value.value.request_digest)) return error.InvalidBatchRequest;
             {
-                try self.lockApplyForPortableRuntime();
+                if (timeline_vote) |vote| try local_mutation.lockOrderedApply(self, vote.independent_worker) else try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
                 var manager = try self.core.initTxnManager();
                 defer manager.deinit();
@@ -37848,6 +37865,9 @@ pub const DB = struct {
                             .already_applied => return backend_erased_mod.Ticket.alreadyDurable(),
                             .apply => {},
                         }
+                        // The non-timeline shortcut writes only a marker. A
+                        // new vote must also install its assignment and head.
+                        if (timeline_vote != null) return error.InvalidTimelineVote;
                         var marker_value: [ordered_apply_receipt_value_len]u8 = undefined;
                         const marker = orderedApplyReceiptWrite(identity, &marker_value);
                         try self.core.store.putBatch(&.{marker}, &.{});

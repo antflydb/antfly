@@ -28,17 +28,49 @@ const intent_prefix = prefix ++ [_]u8{1};
 const debt_prefix = prefix ++ [_]u8{2};
 const decision_prefix = prefix ++ [_]u8{3};
 
-// A replay of the current ordered entry must reproduce an intent conflict.
+// Replay must reproduce the original rejection even if the catalog or
+// primary has changed since the ordered receipt was written.
 // One slot per range suffices because apply publishes receipts in order.
 pub const rejection_key = prefix ++ [_]u8{4};
 
-pub fn rejected(txn: anytype, position: ReceiptPosition) !bool {
-    const bytes = try raw(txn, &rejection_key) orelse return false;
-    if (bytes.len != 16) return error.InvalidTimelineRecord;
-    if (std.mem.readInt(u64, bytes[8..16], .big) != position.index) return false;
+pub const Rejection = enum(u8) {
+    intent_conflict = 0,
+    version_conflict = 1,
+
+    pub fn encode(self: Rejection, position: ReceiptPosition, bytes: *[17]u8) []const u8 {
+        std.mem.writeInt(u64, bytes[0..8], position.term, .big);
+        std.mem.writeInt(u64, bytes[8..16], position.index, .big);
+        // Keep the original 16-byte intent-conflict encoding canonical.
+        if (self == .intent_conflict) return bytes[0..16];
+        bytes[16] = @backingInt(self);
+        return bytes;
+    }
+
+    fn decode(bytes: []const u8) !Rejection {
+        if (bytes.len != 16 and bytes.len != 17) return error.InvalidTimelineRecord;
+        if (std.mem.readInt(u64, bytes[0..8], .big) == 0 or std.mem.readInt(u64, bytes[8..16], .big) == 0)
+            return error.InvalidTimelineRecord;
+        if (bytes.len == 16) return .intent_conflict;
+        if (bytes[16] != @backingInt(Rejection.version_conflict)) return error.InvalidTimelineRecord;
+        return .version_conflict;
+    }
+};
+
+pub fn rejection(txn: anytype, position: ReceiptPosition) !?Rejection {
+    const bytes = try raw(txn, &rejection_key) orelse return null;
+    const reason = try Rejection.decode(bytes);
+    if (std.mem.readInt(u64, bytes[8..16], .big) != position.index) return null;
     if (std.mem.readInt(u64, bytes[0..8], .big) != position.term) return error.InvalidTimelinePosition;
+    return reason;
+}
+
+/// Literal row writers only admit an intent conflict.
+pub fn rejected(txn: anytype, position: ReceiptPosition) !bool {
+    const reason = try rejection(txn, position) orelse return false;
+    if (reason != .intent_conflict) return error.InvalidTimelineRecord;
     return true;
 }
+
 const Id = [16]u8;
 
 pub fn decisionKey(id: Id) [decision_prefix.len + 16]u8 {
@@ -119,6 +151,58 @@ pub const RowClock = struct {
     physical: u64,
     dependency: Time = Time.tick(0),
     history_commit_ns: ?i64 = null,
+};
+
+/// Immutable, private part of a prepared participant. The original
+/// writes/deletes share the earlier PREPARE fields. Keep the transform
+/// inputs and their version predicates too: the packet authenticates the
+/// *input*, and seed-only transforms preserve the primary row on commit.
+/// No fields here are accepted on a public write or an idle close.
+pub const PreparedVoteV1 = struct {
+    const types = @import("db/types.zig");
+
+    document_version_scheme: types.DocumentVersionScheme,
+    commit_requires: ?types.CommitRequires = null,
+    prepared_enrichments_json: []const u8,
+    transforms: @FieldType(types.BatchRequest, "transforms"),
+    predicates: @FieldType(types.BatchRequest, "predicates"),
+
+    pub fn capture(input: types.BatchRequest) !PreparedVoteV1 {
+        const packet = input.prepared_enrichments_json orelse return error.InvalidTimelineVote;
+        if (packet.len == 0 or input.document_version_scheme != .revision_v1) return error.InvalidTimelineVote;
+        var literal = input;
+        literal.prepared_enrichments_json = null;
+        literal.commit_requires = null;
+        try MetadataReceipt.requireRowEffect(&literal);
+        if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
+            literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
+            literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
+        return .{
+            .document_version_scheme = input.document_version_scheme,
+            .commit_requires = input.commit_requires,
+            .prepared_enrichments_json = packet,
+            .transforms = input.transforms,
+            .predicates = input.predicates,
+        };
+    }
+
+    /// A staged attempt borrows immutable slices, not the caller's report
+    /// callback. Never digest a large packet under proposal serialization.
+    pub fn sameInput(self: PreparedVoteV1, other: PreparedVoteV1) bool {
+        return self.document_version_scheme == other.document_version_scheme and self.commit_requires == other.commit_requires and
+            self.prepared_enrichments_json.ptr == other.prepared_enrichments_json.ptr and self.prepared_enrichments_json.len == other.prepared_enrichments_json.len and
+            self.transforms.ptr == other.transforms.ptr and self.transforms.len == other.transforms.len and
+            self.predicates.ptr == other.predicates.ptr and self.predicates.len == other.predicates.len;
+    }
+
+    pub fn restore(self: PreparedVoteV1, req: *types.TransactionIntentRequest) !void {
+        if (self.document_version_scheme != .revision_v1 or self.prepared_enrichments_json.len == 0) return error.InvalidTimelineVote;
+        req.document_version_scheme = self.document_version_scheme;
+        req.commit_requires = self.commit_requires;
+        req.prepared_enrichments_json = self.prepared_enrichments_json;
+        req.transforms = self.transforms;
+        req.predicates = self.predicates;
+    }
 };
 
 pub const Assignment = struct {
@@ -762,7 +846,7 @@ pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: 
     // The drain above checked each outcome against its delivery journal.
     var decisions: std.ArrayList(Id) = .empty;
     defer decisions.deinit(txn.alloc);
-    var rejection = false;
+    var has_rejection = false;
     {
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -771,8 +855,8 @@ pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: 
             if (!std.mem.startsWith(u8, row.key, &prefix)) break;
             if (std.mem.eql(u8, row.key, &state_key)) continue;
             if (std.mem.eql(u8, row.key, &rejection_key)) {
-                if (row.value.len != 16) return error.InvalidTimelineRecord;
-                rejection = true;
+                _ = try Rejection.decode(row.value);
+                has_rejection = true;
                 continue;
             }
             if (row.key.len != decision_prefix.len + 16 or !std.mem.startsWith(u8, row.key, &decision_prefix))
@@ -781,7 +865,7 @@ pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: 
         }
     }
     for (decisions.items) |id| try txn.delete(&decisionKey(id));
-    if (rejection) try txn.delete(&rejection_key);
+    if (has_rejection) try txn.delete(&rejection_key);
     try txn.delete(&state_key);
     try txn.delete(&keys.ordered_document_applied_entry_key);
     return true;

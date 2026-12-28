@@ -430,6 +430,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_timeline_record, .err = error.InvalidTimelineRecord },
     .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
     .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
+    .{ .status = .timeline_version_conflict, .err = error.TimelineVersionConflict },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },

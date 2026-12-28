@@ -1481,6 +1481,7 @@ pub const Detail = enum(c_int) {
     timeline_drain_required = 1349,
     statement_floor_pending = 1350,
     join_worker_owned_locally = 1351,
+    timeline_version_conflict = 1352,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2024,6 +2025,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.GroupLeaderUnavailable => status(.retryable, .group_leader_unavailable),
         error.IntentConflict => status(.conflict, .intent_conflict),
         error.VersionConflict => status(.conflict, .version_conflict),
+        error.TimelineVersionConflict => status(.conflict, .timeline_version_conflict),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -3509,6 +3511,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .group_leader_unavailable => "GroupLeaderUnavailable",
         .intent_conflict => "IntentConflict",
         .version_conflict => "VersionConflict",
+        .timeline_version_conflict => "TimelineVersionConflict",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -4342,7 +4345,7 @@ test "transaction capacity rejection retains a permanent public status" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));

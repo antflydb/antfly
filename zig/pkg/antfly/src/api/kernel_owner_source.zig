@@ -5023,7 +5023,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
-            if (err == error.IntentConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
+            if (err == error.IntentConflict or err == error.TimelineVersionConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }

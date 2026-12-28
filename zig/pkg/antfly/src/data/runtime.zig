@@ -2649,8 +2649,8 @@ pub const RaftTableApplyStateMachine = struct {
                 };
                 var job = workers.take(group_id, entry.term, entry.index) catch |err| switch (err) {
                     error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
-                    error.IntentConflict => {
-                        self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
+                    error.IntentConflict, error.TimelineVersionConflict => {
+                        self.recordApplyFailure(group_id, entry.index, entry.term, if (err == error.IntentConflict) .intent_conflict else .version_conflict);
                         return;
                     },
                     else => return err,
@@ -2719,8 +2719,12 @@ pub const RaftTableApplyStateMachine = struct {
     fn applyInlineStatement(self: *RaftTableApplyStateMachine, owner: *antfly.public_api.ProvisionedKernelOwnerSource, group_id: u64, entry: raft_engine.core.Entry, target: @import("statement_entry.zig").Target, decoded: *@import("statement_entry.zig").Owned) !void {
         const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, decoded, terminalFailure, false) catch |err| {
-            if (err != error.IntentConflict) return err;
-            self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
+            const outcome: ExpectedApplyFailure = switch (err) {
+                error.IntentConflict => .intent_conflict,
+                error.TimelineVersionConflict => .version_conflict,
+                else => return err,
+            };
+            self.recordApplyFailure(group_id, entry.index, entry.term, outcome);
             return;
         };
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
@@ -31742,6 +31746,7 @@ pub const DataServer = struct {
         var owner_budget = owner.catalog.budget(until);
         owner_budget.cancellation = cancellation;
         var refresh_projection = false;
+        var retried_stale_vote = false;
         const visibility_target: AppliedTarget = while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
@@ -31818,8 +31823,14 @@ pub const DataServer = struct {
                     .history_commit_ns = if (@import("history_clock_entry.zig").eligible(req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                 },
             } }) catch |err| switch (err) {
-                // Only the pre-dispatch owner check and a certified prefix
-                // rejection may repeat. Never classify raw storage errors here.
+                // A producer-bound vote may be prepared once more only after
+                // a deterministic rejection in the chosen command result.
+                // A dispatch failure says nothing about the outcome.
+                error.StaleMountedVote => {
+                    if (retried_stale_vote) return error.VersionConflict;
+                    retried_stale_vote = true;
+                    continue;
+                },
                 error.MountedOwnerPending => {
                     try self.waitForStatementObservation(&budget, err);
                     continue;
@@ -36195,7 +36206,10 @@ pub const DataServer = struct {
                 if (req.transaction == null or req.transaction.? != .prepare) break :prepare null;
                 const fence = route.write_route_fence.?;
                 const physical = self.dataRaftRealtimeNs();
-                const rows = try raftBatchRequestForActiveProtocol(req, @import("../common/data_raft_protocol.zig").statement_v1_batch_floor, physical);
+                // Staging transforms the request before the per-peer
+                // protocol check. Use the actual pinned packet's floor here.
+                const stage_floor = @max(protocol.statement_v1_batch_floor, try preparedSeedProtocol(req));
+                const rows = try raftBatchRequestForActiveProtocol(req, stage_floor, physical);
                 const target: statement_commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
                 break :prepare try statement_commands.StagedPrepare.init(alloc, target, input.before, input.probe, .{ .physical = physical, .lineage = fence.statement_timeline.?.lineage }, rows, input.participant orelse return error.ReadUnavailable);
             };

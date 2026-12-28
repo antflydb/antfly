@@ -17,7 +17,7 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Snapshot rejection identities require matching provider and consumer decoders.
-pub const abi_version: u32 = 97;
+pub const abi_version: u32 = 98;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1171,6 +1171,7 @@ pub const Status = enum(u32) {
     invalid_timeline_record = 1216,
     invalid_timeline_baseline = 1217,
     capacity_unavailable = 1218,
+    timeline_version_conflict = 1219,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
