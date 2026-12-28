@@ -4893,18 +4893,16 @@ fn rawMetadataCheckpointForTest(store: *ApplyStore, path: []const u8) !ApplyStor
     const io = store.io_impl.io();
     var txn = try store.store.beginReadTxn();
     defer txn.abort();
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    return rawMetadataRowsForTest(io, path, &txn, "AFMCHK01");
+}
+
+fn rawMetadataRowsForTest(io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn, magic: *const [8]u8) !ApplyStore.metadata_hot_standby.CheckpointArtifact {
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     var writer: ApplyStore.metadata_hot_standby.CheckpointWriter = .{ .file = file, .io = io };
-    try writer.write("AFMCHK01");
-    var cursor = try txn.openCursor();
-    defer cursor.close();
-    var entry = try cursor.first();
-    while (entry) |row| : (entry = try cursor.next()) {
-        try writer.write(&try ApplyStore.metadata_hot_standby.checkpointHeader(row.key.len, row.value.len));
-        try writer.write(row.key);
-        try writer.write(row.value);
-    }
+    defer std.crypto.secureZero(u8, &writer.buffer);
+    try writer.write(magic);
+    try ApplyStore.metadata_seed.writeRows(txn, &writer);
     return writer.finish();
 }
 
@@ -5988,7 +5986,52 @@ test "store root PQ migration pins authority across released FK archive repair a
             const rotated = try cold.snapshotBuilder().buildSnapshot(a, group);
             try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 3, rotated));
         }
-        var reopened = try ApplyStore.init(alloc, .{ .root_dir = rotated_path });
+        // Recover the same released catalog again after the live root
+        // changes. The authority chain and policy rows stay in the private
+        // checkpoint. Only the two public verifier pairs come from the archive.
+        const restored_path = try std.fs.path.join(a, &.{ base, "restored-after-rotation" });
+        {
+            var donor = try ApplyStore.init(alloc, .{ .root_dir = rotated_path });
+            defer donor.deinit();
+            try replacement.identity.requireEnrolled(a, try donor.storeRootControlJson(a, group, .{ .replacement_status = replacement }));
+            const current = try std.fs.path.join(a, &.{ base, "rotated-checkpoint" });
+            const both = try std.fs.path.join(a, &.{ base, "rotated-verifiers" });
+            const conflict = try std.fs.path.join(a, &.{ base, "substituted-root" });
+            const missing = try std.fs.path.join(a, &.{ base, "missing-both-roots" });
+            const recovered = try std.fs.path.join(a, &.{ base, "recovered-both-roots" });
+            const cut = try donor.exportHotStandbyCheckpoint(io, current);
+            const captured = try archive.run(alloc, io, current, null, both, cut.sha256);
+            try std.testing.expectEqual(@as(u64, 2), captured.enrollments);
+            try std.testing.expectEqual(@as(u64, 2), captured.pq_verifiers);
+            {
+                var txn = try donor.store.beginWriteTxn();
+                defer txn.abort();
+                const policies = try donor.hotStandbyProofPolicies(&txn);
+                var substituted = upgrade.identity;
+                substituted.public_key = successor.public_key;
+                try txn.put(root_key, try std.json.Stringify.valueAlloc(a, substituted, .{}));
+                _ = try rawMetadataRowsForTest(io, conflict, &txn, policies.checkpointMagic());
+                var address: [160]u8 = undefined;
+                for ([_]store_root_enrollment.Identity{ upgrade.identity, replacement.identity }) |enrolled| {
+                    try txn.delete(try store_root_enrollment.pqKey(&address, group, enrolled.store_id, enrolled.root_incarnation));
+                    try txn.delete(try store_root_enrollment.key(&address, group, enrolled.store_id, enrolled.root_incarnation));
+                }
+                try std.testing.expectError(error.InvalidMetadataHACheckpoint, donor.hotStandbyProofPolicies(&txn));
+                _ = try rawMetadataRowsForTest(io, missing, &txn, policies.checkpointMagic());
+            }
+            try std.testing.expectError(error.InvalidVerifierArchive, archive.verify(alloc, io, conflict, both, cut.sha256));
+            try std.testing.expectError(error.InvalidVerifierArchive, archive.verify(alloc, io, missing, verifiers, cut.sha256));
+            const plan = try archive.verify(alloc, io, missing, both, cut.sha256);
+            const repair = try archive.run(alloc, io, missing, both, recovered, cut.sha256);
+            try std.testing.expectEqualDeep(plan, repair);
+            try std.testing.expectEqual(@as(u64, 4), repair.restored_rows);
+            try std.testing.expectEqual(cut.size_bytes, repair.size_bytes);
+            try std.testing.expectEqual(std.fmt.bytesToHex(cut.sha256, .lower), repair.output_sha256);
+            var target = try ApplyStore.init(alloc, .{ .root_dir = restored_path });
+            defer target.deinit();
+            try target.importHotStandbyCheckpoint(io, recovered, repair.size_bytes);
+        }
+        var reopened = try ApplyStore.init(alloc, .{ .root_dir = restored_path });
         defer reopened.deinit();
         try replacement.identity.requireEnrolled(a, try reopened.storeRootControlJson(a, group, .{ .replacement_status = replacement }));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));

@@ -78,8 +78,19 @@ check and before the first successful ACK in that test.
 CI pins all eight files. The Python test in
 `zig/e2e/antfly/test_released_root_proofs.py` verifies the signature
 using the enrolled key from the pending catalog and compares every row.
-Only the group and store retirement indexes change. The current engine
-restores the committed image and checks the historical receipt after a
-cold reopen. The old signature cannot authorize a new decision. This
-fixture covers a released test catalog. A production replay drill still
-requires archived logs and their corresponding deployment history.
+Only the group and store retirement indexes change.
+
+The metadata proof-policy test for “released FK archive repair” restores
+both released snapshots and repairs a missing enrollment from a verifier
+archive created by the current engine. For the completed cancellation it
+also upgrades the original enrollment, replaces the live signer and takes
+another checkpoint after a Raft snapshot restore. Recovery must reject a
+substituted enrollment and the earlier archive, then restore both public
+verifier pairs to the exact checkpoint digest. After cold reopen, the
+original receipt still verifies. Only the enrolled successor can advance
+the SQL boot generation with a hybrid proof.
+
+The released inputs are test catalog snapshots and committed entries.
+The verifier archives and successor proofs use the current format.
+A production replay drill still requires archived logs and their
+corresponding deployment history.

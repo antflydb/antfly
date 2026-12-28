@@ -557,7 +557,7 @@
     ["writeStoreAffinityFile", "createFile", "writer"]
   ],
   "antfly/src/metadata/storage/apply_store.zig": [
-    ["rawMetadataCheckpointForTest", "createFile"],
+    ["rawMetadataRowsForTest", "createFile"],
     ["seedCheckpointCohortForTest", "writeFile"],
     ["writeHotStandbyCheckpointTxn", "createFile"],
     ["importHotStandbyCheckpoint", "openFile"],
