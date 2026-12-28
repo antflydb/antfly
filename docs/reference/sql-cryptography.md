@@ -28,6 +28,19 @@ For arbitrary bytes use `pgp_sym_encrypt_bytea` and
 `pgp_sym_decrypt_bytea`. Ciphertexts can differ for equal inputs.
 Compare recovered values in interoperability tests.
 
+### Choose the cipher for a passphrase
+
+With the default `sess-key=0`, the passphrase-derived key encrypts
+the value directly. An explicit `s2k-cipher-algo` takes precedence over
+`cipher-algo` in either order. For example,
+`cipher-algo=aes256,s2k-cipher-algo=aes128` encrypts the value with AES-128.
+
+Adding `sess-key=1` to that example encrypts the value with a fresh
+AES-256 session key and wraps that key with AES-128. If you omit
+`s2k-cipher-algo`, `cipher-algo` selects the cipher for both roles.
+These options apply to `pgp_sym_encrypt` and `pgp_sym_encrypt_bytea`.
+The decrypt functions read the cipher identifiers from the message.
+
 ## Supported SQL interfaces
 
 The [PostgreSQL 18 pgcrypto reference](https://www.postgresql.org/docs/18/pgcrypto.html)

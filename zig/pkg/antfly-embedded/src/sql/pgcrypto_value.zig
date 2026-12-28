@@ -1042,7 +1042,9 @@ fn encryptMessage(alloc: Allocator, options: Options, kind: Kind, data: []const 
     const salt = entropy[16..24];
     const code = options.s2k_count_code orelse (96 + (entropy[24] & 31));
     var s2k_options = options;
-    if (options.separate_session_key) s2k_options.cipher = options.s2k_cipher orelse options.cipher;
+    // PostgreSQL applies the S2K cipher to whichever bytes the derived
+    // key encrypts, either the session key or the message itself.
+    s2k_options.cipher = options.s2k_cipher orelse options.cipher;
     const session_key = entropy[25..][0..options.cipher.keyLen()];
     if (public_packet) |packet| {
         try writePacketHeader(&writer, 1, packet.len);
@@ -1095,7 +1097,7 @@ fn encryptMessage(alloc: Allocator, options: Options, kind: Kind, data: []const 
     if (public_packet != null or options.separate_session_key) {
         try cryptWithSessionKey(false, options.cipher, out[start..], session_key, work);
     } else {
-        try crypt(false, options, out[start..], password, salt, code, work);
+        try crypt(false, s2k_options, out[start..], password, salt, code, work);
     }
     return out;
 }
@@ -1540,6 +1542,33 @@ test "pgcrypto reads PostgreSQL 18.7 values with simple and salted S2K" {
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, "wrong key", 1024, &work));
         encrypted[encrypted.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, password, 1024, &work));
+    }
+}
+
+test "pgcrypto symmetric S2K cipher selects the direct key or wraps the session key" {
+    const a = std.testing.allocator;
+    const entropy: [entropy_size]u8 = @splat(7);
+    const data = "binary\x00\xff";
+    // PostgreSQL 18.7 declares a 13-byte descriptor for a direct key.
+    // A wrapped AES-256 key adds its algorithm octet and 32 key bytes.
+    for ([_]struct { options: []const u8, cipher: Cipher, packet_len: u8 = 13 }{
+        .{ .options = "cipher-algo=aes256", .cipher = .aes256 },
+        .{ .options = "s2k-cipher-algo=aes256", .cipher = .aes256 },
+        .{ .options = "cipher-algo=aes256,s2k-cipher-algo=aes128", .cipher = .aes128 },
+        .{ .options = "s2k-cipher-algo=aes128,cipher-algo=aes256", .cipher = .aes128 },
+        .{ .options = "cipher-algo=aes128,s2k-cipher-algo=aes256", .cipher = .aes256 },
+        .{ .options = "cipher-algo=aes256,s2k-cipher-algo=aes192,sess-key=0", .cipher = .aes192 },
+        .{ .options = "cipher-algo=aes192,s2k-cipher-algo=aes256,sess-key=1,sess-key=0", .cipher = .aes256 },
+        .{ .options = "cipher-algo=aes256,s2k-cipher-algo=aes128,sess-key=1", .cipher = .aes128, .packet_len = 46 },
+    }) |case| {
+        var work: Context = .{ .alloc = a };
+        const options = try parseOptions(case.options);
+        const message = try encrypt(a, options, .binary, data, "fixture", &entropy, 1024, &work);
+        defer a.free(message);
+        try std.testing.expectEqualSlices(u8, &.{ 0xc3, case.packet_len, 4, @backingInt(case.cipher), 3, 2 }, message[0..6]);
+        const clear = try decrypt(a, .binary, message, "fixture", 1024, &work);
+        defer a.free(clear);
+        try std.testing.expectEqualSlices(u8, data, clear);
     }
 }
 

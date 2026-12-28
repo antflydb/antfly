@@ -1050,14 +1050,29 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         ("cipher-algo=aes128,s2k-digest-algo=sha-1", 7, 2),
                         ("cipher-algo=aes256,s2k-digest-algo=sha384", 9, 9),
                         ("cipher-algo=aes256,s2k-digest-algo=SHA512", 9, 10),
+                        # Direct keys use the explicit S2K cipher in either order.
+                        ("s2k-cipher-algo=aes256", 9, 2),
+                        ("cipher-algo=aes256,s2k-cipher-algo=aes128", 7, 2),
+                        ("s2k-cipher-algo=aes128,cipher-algo=aes256", 7, 2),
+                        ("cipher-algo=aes128,s2k-cipher-algo=aes256", 9, 2),
+                        ("cipher-algo=aes256,s2k-cipher-algo=aes192,sess-key=0", 8, 2),
+                        (
+                            "cipher-algo=aes192,s2k-cipher-algo=aes256,"
+                            "sess-key=1,sess-key=0",
+                            9,
+                            2,
+                        ),
                     ):
-                        msg = src.execute(encrypt, (data, password, option)).fetchone()[
-                            0
-                        ]
+                        msg = src.execute(
+                            encrypt, (data, password, option), prepare=True, binary=True
+                        ).fetchone()[0]
                         assert msg[:6] == bytes((0xC3, 13, 4, cipher_id, 3, hash_id))
+                        assert msg[15] == 0xD2
                         assert (
                             dst.execute(
-                                decrypt, (msg, password, "cipher-algo=aes128")
+                                decrypt,
+                                (msg, password, "cipher-algo=aes128"),
+                                prepare=True,
                             ).fetchone()[0]
                             == data
                         )
@@ -1076,6 +1091,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     assert dst.execute(
                         decrypt, (msg, password, diagnostics), prepare=True
                     ).fetchone() == (data,)
+                    cipher_ids = {"aes128": 7, "aes192": 8, "aes256": 9}
                     for payload_cipher, wrapping_cipher, packet_size, digest in (
                         ("aes128", "aes256", 30, "sha1"),
                         ("aes192", "aes256", 38, "sha1"),
@@ -1090,7 +1106,9 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         msg = src.execute(
                             encrypt, (data, password, options)
                         ).fetchone()[0]
-                        assert msg[:2] == bytes((0xC3, packet_size))
+                        assert msg[:4] == bytes(
+                            (0xC3, packet_size, 4, cipher_ids[wrapping_cipher])
+                        )
                         assert (
                             dst.execute(decrypt, (msg, password, "")).fetchone()[0]
                             == data
@@ -1140,6 +1158,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         ("s2k-digest-algo=unknown", "Unsupported digest algorithm"),
                         ("s2k-digest-algo=", "Illegal argument to function"),
                         ("cipher-algo=unknown", "Unsupported cipher algorithm"),
+                        ("s2k-cipher-algo=aes-256", "Unsupported cipher algorithm"),
                     ):
                         with pytest.raises(psycopg.Error) as rejected:
                             src.execute(encrypt, (data, password, option))
