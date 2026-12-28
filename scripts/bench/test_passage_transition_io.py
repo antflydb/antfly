@@ -229,6 +229,40 @@ class PhaseTests(unittest.TestCase):
         result = verify_intervals(rows, truth, 4)
         self.assertEqual(result["recall_at_10"], 27 / 40)
         self.assertIn("post_idle_search", result["intervals"])
+        progress = [
+            dict(rows[0], phase=name, start_unix_ns=t, end_unix_ns=t + 20)
+            for name, t in zip(("update", "ack_sample", "full_index"), (10, 40, 70))
+        ]
+        stage = dict(
+            kind="dense_vector",
+            stage="apply",
+            start_unix_ns=24,
+            end_unix_ns=80,
+            thread_read_bytes=512,
+            thread_written_bytes=1024,
+            thread_cpu_us=2,
+            extra="private",
+        )
+        wait = dict(stage, kind="client", stage="derived", start_unix_ns=71)
+        seen = verify_intervals(
+            rows, truth, 4, progress=progress, stages=[stage, wait]
+        )["catchup_stages"]
+        self.assertEqual(
+            seen["crossing"]["dense_vector.apply"]["thread_read_bytes"], 512
+        )
+        self.assertEqual(seen["full_index"]["client.derived"]["wall_ns"], 9)
+        self.assertNotIn("private", json.dumps(seen))
+        for bad in (
+            [],
+            progress[1:],
+            progress[::-1],
+            [*progress[:2], dict(progress[2], end_unix_ns=101)],
+        ):
+            with self.assertRaises(ValueError):
+                verify_intervals(rows, truth, 4, progress=bad)
+        for bad in (dict(stage, stage="private"), dict(stage, thread_cpu_us=-1)):
+            with self.assertRaises(ValueError):
+                verify_intervals(rows, truth, 4, progress=progress, stages=[bad])
         for invalid in [rows[:-1], rows[1:], rows + rows]:
             with self.assertRaises(ValueError):
                 verify_intervals(invalid, truth, 4)

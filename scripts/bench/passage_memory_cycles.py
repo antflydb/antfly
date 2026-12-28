@@ -420,7 +420,9 @@ def summarize(
     return report
 
 
-def transition_summary(lines, count, release, *, interleaved_rows=None):
+def transition_summary(
+    lines, count, release, *, interleaved_rows=None, catchup_io=False
+):
     from passage_transition_io import (
         maintenance_summary,
         ordinal_summary,
@@ -428,6 +430,8 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
     )
 
     intervals = []
+    progress_io = []
+    stages = []
     maintenance = []
     ordinals = []
     truth = []
@@ -444,6 +448,10 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
             if progress_seen:
                 raise ValueError("multiple transition progress markers")
             progress_seen = True
+        elif "memory_progress_io {" in line:
+            progress_io.append(json.loads(line.split("memory_progress_io ", 1)[1]))
+        elif "memory_catchup_stage {" in line:
+            stages.append(json.loads(line.split("memory_catchup_stage ", 1)[1]))
         elif "passage_table_output " in line:
             match = TABLE_OUTPUT.search(line)
             if not match:
@@ -528,7 +536,13 @@ def transition_summary(lines, count, release, *, interleaved_rows=None):
     elif filters:
         raise ValueError("unexpected interleaved run")
     before, after = passes[1]["anon_after"], passes[2]["anon_before"]
-    measurements = verify_intervals(intervals, truth, count)
+    measurements = verify_intervals(
+        intervals,
+        truth,
+        count,
+        progress=progress_io if catchup_io or progress_io else None,
+        stages=stages,
+    )
     if tables:
         if not progress_seen:
             raise ValueError("missing table output progress marker")
@@ -891,6 +905,11 @@ def main():
         help="Scale mapping capacity in the test process only (power of two from 2 to 2048)",
     )
     parser.add_argument(
+        "--catchup-io",
+        action="store_true",
+        help="Include write, acknowledgement sampling and full-index waits in the I/O timeline",
+    )
+    parser.add_argument(
         "--transition-queries",
         type=int,
         default=0,
@@ -971,6 +990,8 @@ def main():
         parser.error(
             "--mapping-slots requires --interleaved and a power of two from 2 to 2048"
         )
+    if args.catchup_io and not args.transition_queries:
+        parser.error("--catchup-io requires --transition-queries")
     if "slabs_release" in args.cases and not args.transition_queries:
         parser.error("slabs_release requires --transition-queries")
     if not 0 <= args.transition_queries <= 512 or (
@@ -1089,6 +1110,7 @@ def main():
             **{PREFIX + k: v for k, v in config.items()},
         }
         env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
+        env["ANTFLY_BENCH_CATCHUP_IO"] = "1" if args.catchup_io else "0"
         # Force both arms explicitly so a shell override cannot contaminate
         # the control. Leave unrelated cases alone.
         env = posting_environment(merge_environment(env, name), name)
@@ -1138,6 +1160,7 @@ def main():
                 args.transition_queries,
                 "PURGE" in config,
                 interleaved_rows=args.rows if args.interleaved else None,
+                catchup_io=args.catchup_io,
             )
             if args.interleaved:
                 transition["mapping_slots_override"] = args.mapping_slots
