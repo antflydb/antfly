@@ -7991,10 +7991,27 @@ pub fn hasUniqueHybridPrimary(req: db_mod.types.SearchRequest) bool {
     return true;
 }
 
+/// Ordinary owners execute the complete predicate already bound by the
+/// coordinator. A graph reservation instead needs the independent grant
+/// while resolving reachability. Never drop a grant that is not present
+/// in the ordinary predicate, including on a route with no wire hop.
+pub fn validateInlineAuthority(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !void {
+    if (req.authorization_filter_query_json.len == 0) return;
+    const user_filter = try filter_predicate.stripInjectedPolicyAlloc(a, req.filter_query_json, req.authorization_filter_query_json) orelse
+        return error.Forbidden;
+    if (user_filter.len != 0) a.free(user_filter);
+}
+
 pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
+    return req.limit != 0 and !req.count_only and primaryStatementRows(req);
+}
+
+/// Counts and ID-ordered pages use the same predicate, visibility and primary
+/// owner range. Only a page can supply keys for a join or graph binding.
+pub fn primaryStatementRows(req: db_mod.types.SearchRequest) bool {
     if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
         !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
-    return req.limit != 0 and !req.count_only and req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
+    return req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
         req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
         (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
         req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and

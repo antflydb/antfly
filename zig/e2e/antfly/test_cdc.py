@@ -43,7 +43,7 @@ from conftest import (
 )
 from helpers import wait_until
 from port_reservations import find_free_port
-from test_hourly_statement import fresh_roster
+from test_hourly_statement import exact_hourly_total, fresh_roster, hourly_query_result
 
 pytestmark = pytest.mark.postgres_integration
 
@@ -3407,21 +3407,39 @@ def _exercise_partitioned_changefeed(
     seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
     table_url = f"{base}/tables/{table}"
 
-    def write(rows):
+    def write(rows, *, sync_level="write"):
         return client.post(
             f"{table_url}/batch",
-            json={"inserts": rows, "sync_level": "write"},
+            json={"inserts": rows, "sync_level": sync_level},
             timeout=15,
         )
 
     groups = None
     if os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE") and rejected_cycle is None:
         groups = _published_feed_roster(client, base, table)
-    seeded = write(seeds)
+    seeded = write(seeds, sync_level="full_index" if groups is not None else "write")
     seeded.raise_for_status()
     if groups is not None:
         assert seeded.status_code == 201, seeded.text
         assert seeded.json()["status"] == "committed", seeded.text
+        # Ask the same authenticated owners for a primary count and page.
+        # All three forms must carry a complete cut even without a ranked index.
+        for options, ids in (
+            ({"count": True}, []),
+            ({"limit": 0}, []),
+            (
+                {"offset": 1, "limit": 2, "order_by": [{"field": "_id"}]},
+                ["m-seed", "z-seed"],
+            ),
+        ):
+            reply = client.post(
+                f"{table_url}/query", json={"profile": True, **options}, timeout=15
+            )
+            assert fresh_roster(reply, 3) == groups
+            result, issue = hourly_query_result(reply.json())
+            assert issue is None and exact_hourly_total(result, len(seeds)), result
+            hits = result["hits"].get("hits") or []
+            assert [hit["_id"] for hit in hits] == ids
     table_state = client.get(table_url, timeout=10)
     table_state.raise_for_status()
     assert len(table_state.json()["shards"]) == 3

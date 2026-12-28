@@ -27,7 +27,13 @@ import test_backup_restore as backup
 import test_online_merge_recovery as recovery
 from helpers import wait_until
 from test_hourly_failover import activation_errors
-from test_hourly_statement import activated_read, record_tag_time
+from test_hourly_statement import (
+    activated_read,
+    exact_hourly_total,
+    hourly_query_result,
+    record_tag_time,
+    statement_read_time,
+)
 
 replicated_cluster = backup.three_by_three_backup_cluster
 owner_link_fault = recovery.owner_link_fault
@@ -153,7 +159,7 @@ def run_join(cluster, same_table, fault=None, admission_fault=None):
 
         if fault is not None:
             check_right_revocation(
-                cluster, left, right, query, len(groups[left]), fault, groups[right]
+                cluster, left, right, query, groups[left], fault, groups[right]
             )
             return
 
@@ -347,11 +353,11 @@ def run_join(cluster, same_table, fault=None, admission_fault=None):
         assert set(rows) == {"00:order"}, rows
 
         if not same_table:
-            check_right_revocation(cluster, left, right, query, len(groups[left]))
+            check_right_revocation(cluster, left, right, query, groups[left])
 
 
 def check_right_revocation(
-    cluster, left, right, query, left_shards, fault=None, right_groups=()
+    cluster, left, right, query, left_groups, fault=None, right_groups=()
 ):
     """Recheck a remote right-table grant even on an existing connection."""
     from urllib.parse import urlsplit
@@ -383,7 +389,7 @@ def check_right_revocation(
             response = reader.post(endpoint, json=payload, timeout=30)
             assert response.status_code == 200, response.text[:256]
             if "join" not in payload:
-                assert activated_read(response, left_shards) == "active"
+                assert activated_read(response, len(left_groups)) == "active"
             body = response.json()
             result = body.get("responses", [body])[0]
             assert result["status"] == 200, result
@@ -453,3 +459,49 @@ def check_right_revocation(
         assert restored.ok, restored.status_code
         after = read(query)
         assert after["hits"]["hits"] == before["hits"]["hits"]
+
+        # The same reader can now see both orders and the decoy, but neither
+        # seller. Apply the policy before counting, paging or intersecting IDs.
+        policy = admin.put(
+            account + "/row-filters/" + left,
+            json={"term": {"body": "needle"}},
+            timeout=10,
+        )
+        assert policy.ok, policy.status_code
+        _check_primary_rows(reader, endpoint, left_groups)
+
+
+def _check_primary_rows(reader, endpoint, groups):
+    # Only the right table changes in the distinct-table fixture. Carry the
+    # left count's logical floor into the page without comparing replica clocks.
+    page = {"order_by": [{"field": "_id"}], "fields": ["version"], "limit": 2}
+    floor, token = 0, None
+    for options, total, expected in (
+        ({"count": True}, 3, []),
+        ({"limit": 0}, 3, []),
+        ({**page, "offset": 1}, 3, [("80:decoy", -1), ("ff:order", 0)]),
+        (
+            {
+                **page,
+                "filter_query": {"doc_id": {"ids": ["00:seller", "ff:order"]}},
+            },
+            1,
+            [("ff:order", 0)],
+        ),
+    ):
+        payload = {"profile": True, **options}
+        mode = "published" if token is None else "at_least"
+        if token is not None:
+            payload["consistency"] = {"mode": mode, "minimum_revision_token": token}
+        reply = reader.post(endpoint, json=payload, timeout=30)
+        assert reply.status_code == 200, reply.text[:256]
+        result, issue = hourly_query_result(reply.json())
+        assert issue is None and result["status"] == 200, (issue, result)
+        floor = statement_read_time(result, len(groups), mode, minimum=floor)
+        assert {item["group_id"] for item in result["shard_reads"]} == groups
+        token = result["revision_token"]
+        assert exact_hourly_total(result, total), result
+        hits = result["hits"].get("hits", [])
+        assert [(hit["_id"], hit["_source"]) for hit in hits] == [
+            (key, {"version": version}) for key, version in expected
+        ]

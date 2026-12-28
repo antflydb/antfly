@@ -12213,8 +12213,9 @@ pub const ApiHttpServer = struct {
         return fresh;
     }
 
-    fn queryTableDefinition(self: *ApiHttpServer, alloc: std.mem.Allocator, resolver: ?*CatalogQueryResolver, table_name: []const u8, context: api_operation.RequestContext) !?metadata_table_manager.TableRecord {
-        if (resolver) |cache| if (cache.definitions.get(table_name)) |definition| return .{
+    fn queryDefinitionRecord(table_name: []const u8, definition: system_catalog.QueryDefinition) metadata_table_manager.TableRecord {
+        return .{
+            .statement_timeline = definition.statement_timeline,
             .storage = .{ .engine = definition.storage_engine },
             .table_id = definition.table_id,
             .object_storage_generation = definition.object_storage_generation,
@@ -12225,6 +12226,10 @@ pub const ApiHttpServer = struct {
             .indexes_json = definition.indexes_json,
             .lake_index_catalog_json = definition.lake_index_catalog_json,
         };
+    }
+
+    fn queryTableDefinition(self: *ApiHttpServer, alloc: std.mem.Allocator, resolver: ?*CatalogQueryResolver, table_name: []const u8, context: api_operation.RequestContext) !?metadata_table_manager.TableRecord {
+        if (resolver) |cache| if (cache.definitions.get(table_name)) |definition| return queryDefinitionRecord(table_name, definition);
         const definition: system_catalog.QueryDefinition = if (self.source.supports(.query_definitions)) blk: {
             const bytes = try self.source.systemCatalog(alloc, context, .{ .query_definition = table_name });
             const parsed = try std.json.parseFromSliceLeaky(?system_catalog.QueryDefinition, alloc, bytes, .{ .allocate = .alloc_always });
@@ -12236,7 +12241,7 @@ pub const ApiHttpServer = struct {
             break :blk try system_catalog.QueryDefinition.fromTable(table).clone(alloc);
         };
         if (resolver) |cache| try cache.definitions.put(alloc, try alloc.dupe(u8, table_name), definition);
-        return .{ .full_text_read_index = definition.full_text_read_index, .storage = .{ .engine = definition.storage_engine }, .table_id = definition.table_id, .object_storage_generation = definition.object_storage_generation, .name = table_name, .schema_json = definition.schema_json, .read_schema_json = definition.read_schema_json, .indexes_json = definition.indexes_json, .lake_index_catalog_json = definition.lake_index_catalog_json };
+        return queryDefinitionRecord(table_name, definition);
     }
 
     fn applyGraphExecutionLimits(self: *const ApiHttpServer, req: *db_mod.types.SearchRequest) void {
@@ -19632,7 +19637,8 @@ pub const ApiHttpServer = struct {
             if (try self.queryTableDefinition(resolver.arena, resolver, table_name, context)) |table| {
                 const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(resolver.arena, table.schema_json);
                 if (external == null and table.storage.engine != .object and !resolver.prefer_retained_snapshot and
-                    (resolver.joined_statement or !self.cfg.native_retained_cuts or try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
+                    (resolver.joined_statement or !self.cfg.native_retained_cuts or tables_api.timelinePrimaryRows(&table, query_req.req) or
+                        try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
                 {
                     query_req.req.response_live_read = true;
                 } else if (external == null and table.storage.engine != .object) {
@@ -41810,6 +41816,66 @@ test "api http plain public query preserves outer absolute request deadline" {
     );
     defer response.deinit(alloc);
     try std.testing.expectEqualStrings("{\"hits\":[],\"total\":0}", response.json);
+}
+
+test "api http plain public timeline counts and first ID pages use the cached primary definition" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = tables_api.default_schema_json,
+        .indexes_json = tables_api.default_indexes_json,
+        .full_text_read_index = tables_api.default_full_text_index_name,
+    };
+    const legacy = try std.json.Stringify.valueAlloc(a, system_catalog.QueryDefinition.fromTable(table), .{});
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "statement_timeline") == null);
+    try std.testing.expect((try std.json.parseFromSliceLeaky(system_catalog.QueryDefinition, a, legacy, .{})).statement_timeline == null);
+    table.statement_timeline = .{ .activation_epoch = 1, .lineage = @splat(1) };
+    const definition = try system_catalog.QueryDefinition.fromTable(table).clone(a);
+    const wire = try std.json.Stringify.valueAlloc(a, definition, .{});
+    var resolver = ApiHttpServer.CatalogQueryResolver{ .arena = a };
+    try resolver.definitions.put(a, "docs", try std.json.parseFromSliceLeaky(system_catalog.QueryDefinition, a, wire, .{}));
+
+    const Probe = struct {
+        calls: usize = 0,
+        fn query(ptr: *anyopaque, inner: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) anyerror!?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(7, req.prepared_read_table_id);
+            try std.testing.expect(req.index_name == null and req.primary_text_index_name == null);
+            try std.testing.expect(req.remote_snapshot == null and req.native_query_cut == null);
+            try std.testing.expectEqual(self.calls == 0, req.response_live_read);
+            try std.testing.expectEqual(self.calls == 1, req.count_only);
+            if (self.calls == 2) try std.testing.expectEqual(0, req.limit);
+            self.calls += 1;
+            return .{ .json = try inner.dupe(u8, "{\"hits\":[],\"total\":0}") };
+        }
+    };
+    var probe = Probe{};
+    const reads = table_reads.TableReadSource{ .ptr = &probe, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = Probe.query } };
+    var server = ApiHttpServer.init(alloc, .{ .native_retained_cuts = true }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, reads, null);
+    defer server.deinit();
+    const cached = (try server.queryTableDefinition(a, &resolver, "docs", .{})).?;
+    try std.testing.expectEqualDeep(table.statement_timeline, cached.statement_timeline);
+    try std.testing.expectEqualStrings(table.full_text_read_index.?, cached.full_text_read_index.?);
+    for ([_][]const u8{
+        \\{"query":{"match_all":{}},"order_by":[{"field":"_id"}],"limit":3}
+        ,
+        \\{"query":{"match_all":{}},"count":true}
+        ,
+        \\{"query":{"match_all":{}},"limit":0}
+        ,
+    }) |body| {
+        var result = try server.executePlainPublicTableQuery(alloc, reads, "docs", body, null, null, null, .{ .domain = .internal, .value = "test" }, null, null, &resolver);
+        defer result.deinit(alloc);
+    }
+    const continuation =
+        \\{"query":{"match_all":{}},"order_by":[{"field":"_id"}],"search_after":["a"]}
+    ;
+    try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.executePlainPublicTableQuery(alloc, reads, "docs", continuation, null, null, null, .{ .domain = .internal, .value = "test" }, null, null, &resolver));
+    try std.testing.expectEqual(3, probe.calls);
 }
 
 test "api http hierarchy traversal preserves policy and cursor across remote hydration seam" {

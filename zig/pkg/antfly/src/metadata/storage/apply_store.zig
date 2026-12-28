@@ -72674,6 +72674,7 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     if (mode != .snapshot_policy) try storage.requireServerPrimaryAvailable();
     return .{ .requires_statement_timeline = requires_statement_timeline, .statement_timeline = statement_timeline, .managed_primary = storage.primary_key_policy_id != null, .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity and mode != .snapshot_policy) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
+        .statement_timeline = if (mode == .query) statement_timeline else null,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
         .table_id = table_id,
         .storage_engine = storage.engine,

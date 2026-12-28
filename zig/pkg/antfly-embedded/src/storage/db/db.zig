@@ -68527,7 +68527,7 @@ pub const DB = struct {
             if (histograms != null and (req.index_name != null or req.order_by.len != 0 or !req.include_stored or
                 !req.include_all_fields or req.fields.len != 0 or req.offset != 0 or req.limit == 0)) return error.StatementScanRequired;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
-            const membership = reader.ordinal_sink != null or @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
+            const membership = reader.ordinal_sink != null or @import("../../api/query_execution_contract.zig").primaryStatementRows(req);
             if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
                 return error.RetainedReadSequenceMismatch;
             const contract = @import("../../api/query_contract.zig");
@@ -69399,7 +69399,7 @@ pub const DB = struct {
         const temporal_contract = @import("../../api/query_execution_contract.zig");
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         const constraints = if (fence != null) try temporal_contract.temporalStatementConstraintsWithRequests(arena.allocator(), req, aggregates) else null;
-        const membership = fence != null and temporal_contract.primaryMembershipPage(req) and RankedStatement.supportsReductionPage(req);
+        const membership = fence != null and temporal_contract.primaryStatementRows(req) and RankedStatement.supportsReductionPage(req);
         if (membership) shape.order_by = &.{};
         if (fence != null and direct == null and req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and temporal_contract.supportsPrimaryRowFilters(req)) {
             shape.filter_text = null;

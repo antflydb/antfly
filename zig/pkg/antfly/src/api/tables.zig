@@ -2306,6 +2306,18 @@ pub fn primaryReachablePage(alloc: std.mem.Allocator, req: db_mod.types.SearchRe
         try @import("distributed_reachable.zig").hasPredicate(alloc, req);
 }
 
+/// A first ID page or count on an active timeline uses the primary reader.
+/// Explicit retained reads keep their original index and snapshot recipe.
+pub fn timelinePrimaryRows(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
+    return activePrimaryRows(table.statement_timeline != null and table.storage.engine == .local, req);
+}
+
+pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
+    return active and req.document_authority_mode == .none and req.read_mode != .snapshot and
+        req.remote_snapshot == null and req.native_query_cut == null and req.lake_read == null and
+        @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
+}
+
 pub fn routeQueryRequestToActiveReadIndex(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
@@ -2316,7 +2328,7 @@ pub fn routeQueryRequestToActiveReadIndex(
     // The default text index is incidental for exact row reductions.
     // Binding it here changes owner admission and can force independent
     // shard reads. Explicit index selections still follow normal routing.
-    if (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*)) return;
+    if (timelinePrimaryRows(table, req.*) or @import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*)) return;
     const hybrid_background = try needsHybridBackground(alloc, req.*);
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
 
@@ -7113,6 +7125,39 @@ test "metadata.query routing selects read schema full text index" {
     defer if (reduction.primary_text_index_name) |name| std.testing.allocator.free(name);
     try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &reduction);
     try std.testing.expect(reduction.index_name == null and reduction.primary_text_index_name == null);
+}
+
+test "metadata.query routing preserves explicit text and retained reads on an active timeline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = default_schema_json,
+        .indexes_json = default_indexes_json,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    const page = db_mod.types.SearchRequest{ .order_by = &.{.{ .field = "_id" }} };
+    try std.testing.expect(timelinePrimaryRows(&table, page));
+    var lookup = page;
+    lookup.document_authority_mode = .lookup;
+    try std.testing.expect(!timelinePrimaryRows(&table, lookup));
+    var cursor = page;
+    cursor.search_after = &.{.{ .string = @constCast("a") }};
+    try std.testing.expect(!timelinePrimaryRows(&table, cursor));
+    var snapshot = page;
+    snapshot.remote_snapshot = "retained";
+    snapshot.read_mode = .snapshot;
+    var text = db_mod.types.SearchRequest{ .query = .{ .match = .{ .field = "body", .text = "hello" } } };
+    for ([_]*db_mod.types.SearchRequest{ &snapshot, &text }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expectEqualStrings(default_full_text_index_name, req.index_name.?);
+    }
+    table.statement_timeline = null;
+    var legacy = page;
+    try routeQueryRequestToActiveReadIndex(a, &table, &legacy);
+    try std.testing.expectEqualStrings(default_full_text_index_name, legacy.index_name.?);
 }
 
 test "metadata.query hybrid background binds exactly one published primary regardless of scorer order" {

@@ -28,6 +28,25 @@
 
 const std = @import("std");
 
+/// Remove only the specific outer conjunction produced by policy injection.
+/// The separately evaluated policy still governs the candidate scope.
+pub fn stripInjectedPolicyAlloc(alloc: std.mem.Allocator, filter_json: []const u8, policy_json: []const u8) !?[]const u8 {
+    if (filter_json.len == 0 or policy_json.len == 0) return null;
+    if (std.mem.eql(u8, filter_json, policy_json)) return "";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, filter_json, .{ .parse_numbers = false });
+    if (parsed != .object or parsed.object.count() != 1) return null;
+    const conjuncts = parsed.object.get("conjuncts") orelse return null;
+    if (conjuncts != .array or conjuncts.array.items.len != 2) return null;
+    const policy = try std.json.parseFromSliceLeaky(std.json.Value, scratch, policy_json, .{ .parse_numbers = false });
+    const expected = try std.json.Stringify.valueAlloc(scratch, policy, .{});
+    const actual = try std.json.Stringify.valueAlloc(scratch, conjuncts.array.items[1], .{});
+    if (!std.mem.eql(u8, actual, expected)) return null;
+    return try std.json.Stringify.valueAlloc(alloc, conjuncts.array.items[0], .{});
+}
+
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 const Array = std.json.Array;
