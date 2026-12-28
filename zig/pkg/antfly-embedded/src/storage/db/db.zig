@@ -67040,8 +67040,19 @@ pub const DB = struct {
                     if (unfiltered) projection.primary_total = total;
                 }
                 if (projection.delta_after) |after| {
-                    projection.changes = statement.temporalChanges(delta.allocator(), after) catch |err| blk: {
-                        if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) break :blk null;
+                    projection.changes = statement.temporalChanges(delta.allocator(), after) catch |err| {
+                        if (err == error.OutOfMemory) if (budget) |*owner| if (owner.denied()) {
+                            // This owner cannot afford the correction. Preserve
+                            // the other owners' partials and the real decline
+                            // cause. Recheck policy independently of exhausted
+                            // aggregation scratch, just as for an empty probe.
+                            const marker = try std.json.Stringify.valueAlloc(a, @import("../../api/query_execution_contract.zig").TemporalDecline.scan_temporal_budget, .{});
+                            errdefer a.free(marker);
+                            var policy = std.heap.ArenaAllocator.init(a);
+                            defer policy.deinit();
+                            try statement.checkTemporalDelivery(policy.allocator());
+                            return marker;
+                        };
                         return err;
                     };
                 }
@@ -148921,7 +148932,9 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     const T = StatementTemporalCoverageTest;
     var tmp = try TestDirectory.init("statement-temporal-delete");
     defer tmp.cleanup();
-    var db = try DB.open(T.a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(T.a);
+    var db = try DB.open(T.a, tmp.path(), .{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } });
     defer db.close();
     try db.addIndex(T.cfg);
     try db.batch(.{ .writes = &.{
@@ -148966,6 +148979,16 @@ test "statement repair corrects paused temporal deletes and replacements on the 
     // Alter the current primary, projection and identity after both pins.
     // Neither pin may count this resurrection or apply the delta twice.
     try db.batch(.{ .writes = &.{.{ .key = "drop", .value = T.early }}, .sync_level = .full_index });
+    const charge = resources.sliceStats(.search_aggregation_working_set);
+    try std.testing.expectEqual(0, charge.used_bytes);
+    {
+        var occupied = try resources.reserve(.search_aggregation_working_set, charge.hard_limit_bytes);
+        defer occupied.release();
+        const decline = try before_replay.temporalReduce(T.a, null);
+        defer T.a.free(decline);
+        try std.testing.expectEqualStrings("\"scan_temporal_budget\"", decline);
+    }
+    try std.testing.expectEqual(0, resources.sliceStats(.search_aggregation_working_set).used_bytes);
     try T.expectMaterialized(&before_replay);
     for ([_]*DB.RankedStatement{ &before_replay, &after_replay }, [_]?u32{ 3, null }) |pin, expected_keys| {
         const bytes = try pin.temporalReduce(std.testing.allocator, null);

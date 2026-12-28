@@ -667,6 +667,8 @@ pub const TemporalProjection = struct {
 
     pub fn execute(projection: TemporalProjection, alloc: std.mem.Allocator, store: anytype, txn: anytype, requests: []const db_mod.aggregations.SearchAggregationRequest, constraints: []const db_mod.aggregations.FixedConstraint, execution: @import("../search/query.zig").ExecutionControl, shards_json: ?[]const u8) ![]u8 {
         try execution.check();
+        if (shards_json == null and projection.delta_after != null and projection.changes == null)
+            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -676,8 +678,6 @@ pub const TemporalProjection = struct {
         const signature = try std.json.Stringify.valueAlloc(a, .{ .name = projection.name, .config = index.config() }, .{});
         var budget = @import("db/aggregations_contract.zig").HistogramOutputBudget{};
         var scan_budget = db_mod.algebraic.index.TemporalScanBudget{ .control = execution };
-        if (shards_json == null and projection.delta_after != null and projection.changes == null)
-            return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_stale_temporal_index, .{});
         const ctx: db_mod.aggregations.Context = .{ .control = execution, .histogram_output_budget = &budget, .temporal_materializations_exact = true, .temporal_scan_budget = &scan_budget, .statement_txn = txn, .temporal_changes = projection.changes };
         if (shards_json) |json| {
             if (json.len > contract.temporal_max_bytes) return std.json.Stringify.valueAlloc(alloc, contract.TemporalDecline.scan_temporal_budget, .{});
