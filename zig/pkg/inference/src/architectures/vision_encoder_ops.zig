@@ -109,11 +109,19 @@ pub const Shape = struct {
 pub const Stage = enum { projections, attention, other };
 pub const Marker = ?*const fn (cb: *const ComputeBackend, stage: Stage) void;
 
+/// Called with each layer's output rows (`layer` from 0) as `layers` makes
+/// them, for per-layer reference checks; the rows stay the encoder's.
+pub const Capture = struct {
+    context: *anyopaque,
+    call: *const fn (context: *anyopaque, layer: usize, hidden: CT) anyerror!void,
+};
+
 pub const Encoder = struct {
     cb: *const ComputeBackend,
     config: Config,
     shape: Shape,
     marker: Marker = null,
+    capture: ?Capture = null,
     /// Host scratch of the F32 reshapes, splits and row chunks.
     allocator: std.mem.Allocator = std.heap.page_allocator,
 
@@ -228,6 +236,7 @@ pub const Encoder = struct {
         for (all, 0..) |*l, index| {
             try self.cb.checkExecutionControl();
             h = try self.layerOwned(h, l, consume or index != 0);
+            if (self.capture) |c| try c.call(c.context, index, h);
         }
         return h;
     }

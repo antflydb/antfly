@@ -170,6 +170,8 @@ pub const max_image_side = 4096;
 const ops = @import("../ops/ops.zig");
 const vision_encoder = @import("vision_encoder_ops.zig");
 
+pub const Capture = vision_encoder.Capture;
+
 pub const encoder_config: vision_encoder.Config = .{
     .width = width,
     .heads = width / 64,
@@ -261,6 +263,11 @@ fn markStage(cb: *const ops.ComputeBackend, stage: vision_encoder.Stage) void {
 /// The image's decoder input rows, BF16 `[geometry.mergedRows(), 2304]`,
 /// from RGB bytes `[y, x, 3]`. The caller frees them on `cb`.
 pub fn encode(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {
+    return encodeCaptured(cb, vision, rgb, x, y, null);
+}
+
+/// `encode` with each layer's rows passed to `capture` (`vision_encoder.Capture`).
+pub fn encodeCaptured(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32, capture: ?vision_encoder.Capture) !ops.CT {
     const Profile = @import("inkling2_ops.zig").Profile;
     const geometry = try Geometry.fromRgb(rgb, x, y);
     const patch_rows = geometry.patchRows();
@@ -269,6 +276,7 @@ pub fn encode(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const
         .config = encoder_config,
         .shape = .{ .rows = patch_rows + 1, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .lead_rows = 1 },
         .marker = markStage,
+        .capture = capture,
     };
     const rows = e.shape.rows;
     Profile.start(cb);

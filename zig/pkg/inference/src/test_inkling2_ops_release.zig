@@ -426,6 +426,126 @@ test "Inkling 2 ops vision tower gives the resident encoder's image rows" {
     }
 }
 
+/// `fixtureImage` at a runtime size.
+fn fixtureImageAlloc(allocator: std.mem.Allocator, x: u32, y: u32) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, x) * y * 3);
+    for (pixels, 0..) |*value, i| value.* = @truncate(i * 17);
+    return pixels;
+}
+
+/// Agreement of BF16 rows with F32 reference rows.
+const LayerAgreement = struct {
+    relative_l2: f64,
+    worst_cosine: f64,
+    max_difference: f32,
+
+    fn of(reference: []const f32, ours: []const u16, width: usize) LayerAgreement {
+        var difference_sq: f64 = 0;
+        var reference_sq: f64 = 0;
+        var worst: f64 = 1;
+        var largest: f32 = 0;
+        var row: usize = 0;
+        while (row * width < reference.len) : (row += 1) {
+            var dot: f64 = 0;
+            var a_sq: f64 = 0;
+            var b_sq: f64 = 0;
+            for (reference[row * width ..][0..width], ours[row * width ..][0..width]) |a, bits| {
+                const b = bf16Value(bits);
+                const d: f64 = a - b;
+                difference_sq += d * d;
+                reference_sq += @as(f64, a) * a;
+                dot += @as(f64, a) * b;
+                a_sq += @as(f64, a) * a;
+                b_sq += @as(f64, b) * b;
+                largest = @max(largest, @abs(a - b));
+            }
+            if (a_sq > 0 and b_sq > 0) worst = @min(worst, dot / @sqrt(a_sq * b_sq));
+        }
+        return .{ .relative_l2 = @sqrt(difference_sq / @max(reference_sq, 1e-30)), .worst_cosine = worst, .max_difference = largest };
+    }
+};
+
+fn readF32File(allocator: std.mem.Allocator, dir: []const u8, size: []const u8, stage: []const u8, count: usize) ![]f32 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}.f32", .{ dir, size, stage });
+    defer allocator.free(path);
+    const values = try allocator.alloc(f32, count);
+    errdefer allocator.free(values);
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
+    defer file.close(std.testing.io);
+    const read = try file.readPositionalAll(std.testing.io, std.mem.sliceAsBytes(values), 0);
+    if (read != count * 4) return error.InvalidShape;
+    return values;
+}
+
+test "Inkling 2 ops vision tower layers follow the F32 reference" {
+    // `ANTFLY_INKLING2_VISION_REFERENCE`: the output directory of
+    // scripts/inkling2/vision_reference.py (vLLM's tower restated in F32);
+    // every `fixture:<x>x<y>` directory in it is checked layer by layer.
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const reference = platform.env.getenv("ANTFLY_INKLING2_VISION_REFERENCE") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    var tower = try vision_ops.Vision.load(cb, &h.source);
+    defer tower.deinit(cb);
+    const sizes = [_][2]u32{ .{ 57, 62 }, .{ 201, 123 }, .{ 2048, 1536 }, .{ 4096, 4096 } };
+    var checked: usize = 0;
+    for (sizes) |size| {
+        const x = size[0];
+        const y = size[1];
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{d}x{d}", .{ x, y });
+        const geometry = vision_schema.Geometry.fromDimensions(x, y);
+        const rows: usize = geometry.patchRows() + 1;
+        const width: usize = vision_schema.width;
+        // Directories the reference did not write are skipped.
+        const first = readF32File(allocator, reference, name, "layer_0", rows * width) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        allocator.free(first);
+        const pixels = try fixtureImageAlloc(allocator, x, y);
+        defer allocator.free(pixels);
+        const Captured = struct {
+            h: *Harness,
+            allocator: std.mem.Allocator,
+            reference: []const u8,
+            name: []const u8,
+            rows: usize,
+            worst: f64 = 0,
+
+            fn call(context: *anyopaque, layer: usize, hidden: CT) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                const count = self.rows * vision_schema.width;
+                const ours = try deviceBf16(self.h, self.allocator, hidden, count);
+                defer self.allocator.free(ours);
+                var stage_buf: [16]u8 = undefined;
+                const expected = try readF32File(self.allocator, self.reference, self.name, try std.fmt.bufPrint(&stage_buf, "layer_{d}", .{layer}), count);
+                defer self.allocator.free(expected);
+                const agreement = LayerAgreement.of(expected, ours, vision_schema.width);
+                self.worst = @max(self.worst, agreement.relative_l2);
+                std.debug.print("Inkling vision {s} layer {d}: relative L2 {d:.5}, worst row cosine {d:.6}, largest difference {d:.4}\n", .{ self.name, layer, agreement.relative_l2, agreement.worst_cosine, agreement.max_difference });
+            }
+        };
+        var captured: Captured = .{ .h = h, .allocator = allocator, .reference = reference, .name = name, .rows = rows };
+        const image = try vision_ops.encodeCaptured(cb, &tower, pixels, x, y, .{ .context = &captured, .call = Captured.call });
+        defer cb.free(image);
+        const merged: usize = @as(usize, geometry.mergedRows()) * vision_schema.text_width;
+        const ours = try deviceBf16(h, allocator, image, merged);
+        defer allocator.free(ours);
+        const expected = try readF32File(allocator, reference, name, "rows", merged);
+        defer allocator.free(expected);
+        const agreement = LayerAgreement.of(expected, ours, vision_schema.text_width);
+        std.debug.print("Inkling vision {s} rows: relative L2 {d:.5}, worst row cosine {d:.6}, largest difference {d:.4} (worst layer relative L2 {d:.5})\n", .{ name, agreement.relative_l2, agreement.worst_cosine, agreement.max_difference, captured.worst });
+        // A BF16 tower against F32 arithmetic: a few BF16 steps of drift.
+        try std.testing.expect(agreement.relative_l2 < 0.05);
+        try std.testing.expect(agreement.worst_cosine > 0.99);
+        checked += 1;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
 test "Inkling 2 ops image prompt in one wide append agrees with one-row appends" {
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
