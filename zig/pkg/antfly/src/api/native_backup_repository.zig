@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Source = @import("http_server.zig").StatusSource;
 
-pub const representation = "native-encrypted-portable";
+pub const representation = repository.native_encrypted_portable;
 pub const catalog_path = "catalog.afe";
 pub const max_shard_bytes = 65 * 1024 * 1024 * 1024;
 

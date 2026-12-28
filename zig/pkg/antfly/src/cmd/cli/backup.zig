@@ -312,12 +312,7 @@ fn installRepositorySignatures(
     const repository = antfly.backup_repository;
     var adapter: backups_api.LocalManifestRepository = .{ .alloc = alloc, .io = io, .root = root };
     var backend = adapter.access();
-    {
-        var before = try repository.resolveSnapshotWithManifestAccess(alloc, backend, backup_id);
-        defer before.deinit();
-        if (!std.mem.eql(u8, before.ref.value.manifest_sha256, manifest_sha256))
-            return error.BackupRefConflict;
-    }
+    try repository.requirePublishedManifestDigest(alloc, backend, backup_id, manifest_sha256);
     backend.attestation = authentication;
     try repository.installManifestAttestation(alloc, backend, manifest, signatures);
     // A concurrent ref replacement must never make this report success for a

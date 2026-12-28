@@ -75829,6 +75829,48 @@ test "native backup repository publishes only complete current encrypted capture
     const manifest = committed.manifest.value;
     try std.testing.expectEqualStrings(&digest, committed.ref.value.manifest_sha256);
     try std.testing.expectEqualStrings(native_repo.representation, manifest.compatibility.storage_engine);
+    // The installer can check the sealed digest without a verifier. Direct
+    // repository readers must carry the same policy as the restore worker.
+    try repository.requirePublishedManifestDigest(a, backend.manifestAccess(), "daily", &digest);
+    var other_digest = digest;
+    other_digest[0] = if (digest[0] == 'a') 'b' else 'a';
+    try std.testing.expectError(error.BackupRefConflict, repository.requirePublishedManifestDigest(a, backend.manifestAccess(), "daily", &other_digest));
+    try std.testing.expectError(error.BackupAttestationRequired, repository.resolveSnapshot(a, backend, "daily"));
+    try std.testing.expectError(error.BackupAttestationRequired, repository.resolvePinnedManifest(a, strict_backend, "daily", .{ .sha256 = digest }));
+    {
+        const staged = try std.fs.path.join(a, &.{ root, "native-materialized" });
+        defer a.free(staged);
+        var changed_manifest = manifest;
+        changed_manifest.created_at_unix_ns += 1;
+        try std.testing.expectError(error.BackupAttestationRequired, repository.materializeSnapshotToStagingDirectory(a, io, backend, manifest, staged));
+        try std.testing.expectError(error.BackupAttestationRequired, repository.materializeSnapshotToStagingDirectory(a, io, strict_backend, changed_manifest, staged));
+        try repository.materializeSnapshotToStagingDirectory(a, io, strict_backend, manifest, staged);
+
+        // The existing encrypted blobs do not authorize a changed manifest.
+        // A caller cannot drop the pinned policy between upload and commit.
+        const retry: repository.SnapshotPlan = .{ .manifest = changed_manifest };
+        const now = std.Io.Timestamp.now(io, .real).toNanoseconds();
+        var pending = try repository.beginPublication(a, strict_backend, retry, "native-retry", 43, now, now + std.time.ns_per_min);
+        defer pending.deinit(a);
+        var stale = pending;
+        stale.attestation.?.policy.generation += 1;
+        try std.testing.expectError(error.BackupAttestationPolicyChanged, repository.uploadSnapshotBlobsFromDirectory(a, io, strict_backend, retry, stale, staged));
+        var unpinned = pending;
+        unpinned.attestation = null;
+        try std.testing.expectError(error.BackupAttestationPolicyRequired, repository.uploadSnapshotBlobsFromDirectory(a, io, backend, retry, pending, staged));
+        try std.testing.expectError(error.BackupAttestationPolicyRequired, repository.uploadSnapshotBlobsFromDirectory(a, io, strict_backend, retry, unpinned, staged));
+        const uploaded = try repository.uploadSnapshotBlobsFromDirectory(a, io, strict_backend, retry, pending, staged);
+        defer a.free(uploaded);
+        const update: repository.RefPublication = .{
+            .next = .{ .backup_id = "daily", .manifest_sha256 = pending.manifest_sha256, .generation = 2, .updated_at_unix_ns = now },
+            .expected_manifest_sha256 = &digest,
+            .expected_generation = 1,
+        };
+        try std.testing.expectError(error.BackupAttestationPolicyRequired, repository.finishPublication(a, strict_backend, retry, unpinned, uploaded, update, now));
+        try std.testing.expectError(error.BackupAttestationRequired, repository.finishPublication(a, strict_backend, retry, pending, uploaded, update, now));
+        _ = try repository.abortPublication(a, strict_backend, pending);
+        try repository.requirePublishedManifestDigest(a, backend.manifestAccess(), "daily", &digest);
+    }
     try std.testing.expectEqual(@as(usize, 2), manifest.shards.len);
     try std.testing.expectEqual(@as(u64, 31), manifest.shards[0].group_id);
     try std.testing.expectEqual(@as(usize, 3), manifest.objects.len);
