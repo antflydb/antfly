@@ -2538,6 +2538,7 @@ const descriptor: engine.Descriptor = .{
     .resource_manager_layout = engine.resource_manager_layout,
     .prepared_owner_layout = engine.prepared_owner_layout,
     .prepared_allocator_layout = engine.prepared_allocator_layout,
+    .batch_execution_options_layout = engine.batch_execution_options_layout,
     .checked_native_atomic_layout = engine.checked_native_atomic_layout,
     .lookup_options_layout = engine.lookup_options_layout,
     .row_policy_installed_layout = engine.row_policy_installed_layout,

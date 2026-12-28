@@ -707,7 +707,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 97 carries placement and limits for private portable export scratch.
 /// Version 98 publishes a slice of enrichment definitions in one catalog operation.
 /// Version 99 adds range-bound ranked readers and temporal reduction on pinned statements.
-pub const descriptor_version: u32 = 99;
+/// Version 100 reports the committed row time through the caller's batch options.
+pub const descriptor_version: u32 = 100;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -719,6 +720,7 @@ pub const Descriptor = extern struct {
     resource_manager_layout: native.TypeContract,
     prepared_owner_layout: native.TypeContract,
     prepared_allocator_layout: native.TypeContract,
+    batch_execution_options_layout: native.TypeContract,
     checked_native_atomic_layout: native.TypeContract,
     lookup_options_layout: native.TypeContract,
     row_policy_installed_layout: native.TypeContract,
@@ -940,6 +942,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.resource_manager_layout.matches(resource_manager_layout) or
         !descriptor.prepared_owner_layout.matches(prepared_owner_layout) or
         !descriptor.prepared_allocator_layout.matches(prepared_allocator_layout) or
+        !descriptor.batch_execution_options_layout.matches(batch_execution_options_layout) or
         !descriptor.prepared_commit_disposition_layout.matches(prepared_commit_disposition_layout) or
         !descriptor.prepared_commit_disposition_state_layout.matches(prepared_commit_disposition_state_layout) or
         !descriptor.embedding_memo_layout.matches(embedding_memo_layout) or
@@ -1005,6 +1008,12 @@ pub const prepared_owner_layout = blk: {
     break :blk native.TypeContract.of(DB.PreparedBatchOwner);
 };
 pub const prepared_allocator_layout = native.TypeContract.of(@import("db/execution_resources.zig").PreparedRowAllocator);
+// Batch options cross the storage boundary by value in batchInternal
+// and batchPrepared. Validate field layout even if tuple size is unchanged.
+pub const batch_execution_options_layout = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk native.TypeContract.of(BatchExecutionOptions);
+};
 pub const checked_native_atomic_layout = native.TypeContract.of(@import("db/execution_resources.zig").CheckedNativeAtomic);
 pub const lookup_options_layout = blk: {
     @setEvalBranchQuota(100_000);
