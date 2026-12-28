@@ -183,10 +183,11 @@ test "retained read client search cohort keeps one pin when its completed prefix
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
         }
-        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
             const self = get(raw);
             // A routing lookup can wait for metadata. Even a displaced
             // owner must drop both mutation gates before consulting it.
+            try std.testing.expectEqualStrings("docs", name);
             try std.testing.expectEqual(1, self.fences_closed);
             self.route_checks += 1;
             if (self.mode == .catalog_moved) return error.CatalogGenerationChanged;
@@ -280,7 +281,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer arena.deinit();
             const held = try arena.allocator().create(Source.RetainedStatementFence);
             var lease = Source.Lease{ .source = &source, .entry = &entry };
-            const name = try lease.shareStatement("docs");
+            const name = try lease.shareStatement(try arena.allocator().dupe(u8, "docs"));
             held.* = .{
                 .alloc = arena.allocator(),
                 .source = &source,
@@ -389,6 +390,43 @@ test "native index owner adapter rejects cancellation deadline and foreign group
     try std.testing.expectError(error.PrivateIndexOwnerJobChanged, source.nativeIndexOwnerState(std.testing.allocator, 8, "rows", identity, .{}));
     try std.testing.expectError(error.PrivateIndexOwnerJobChanged, source.raftIndexOwnerObservationAtRoot(std.testing.allocator, 8, "rows", identity, .{}));
     try std.testing.expectError(error.InvalidPrivateIndexInputs, source.admitNativeIndexOwner(std.testing.allocator, 7, "rows", undefined, "", .{}));
+}
+
+test "retained read client search cohort drains a statement owner after the last shared pin" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var source = Source.init(a, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    defer lease.deinit();
+    const name = try lease.shareStatement("docs");
+    try std.testing.expect(name.ptr == lease.entry.table_name.ptr);
+    var left = lease.cloneRead();
+    defer left.deinit();
+    var right = lease.cloneRead();
+    defer right.deinit();
+    try std.testing.expectEqual(1, lease.entry.active_users);
+    Source.lock(&source.mutex.state);
+    lease.entry.catalog_drain_pending = true;
+    source.mutex.unlock();
+    lease.deinit();
+    lease.deinit();
+    left.deinit();
+    left.deinit();
+    try std.testing.expectEqual(1, source.entries.items.len);
+    try std.testing.expectEqual(1, right.entry.active_users);
+    try std.testing.expectEqualStrings("docs", name);
+    right.deinit();
+    right.deinit();
+    try std.testing.expectEqual(0, source.entries.items.len);
 }
 
 test "owner publication retries after temporary exclusion without another notification" {

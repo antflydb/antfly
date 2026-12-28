@@ -1281,6 +1281,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",
             "retained read client search cohort keeps one pin when its completed prefix advances",
+            "retained read client search cohort drains a statement owner after the last shared pin",
         },
     });
     statement_admission.dependOn(&owner_admission.run(b).step);
