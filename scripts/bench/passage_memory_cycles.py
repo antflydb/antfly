@@ -83,6 +83,12 @@ POSTING_CASES = {
     "posting_selected": ("SELECTED_POSTING_READS",),
     "posting_adaptive": ("ADAPTIVE_POSTING_READS",),
     "posting_keep": ("RETAIN_POSTING_PAGES",),
+    "directory_keep": ("RETAIN_VECTOR_DIRECTORY",),
+    "keep_with_directory": (
+        "RETAIN_POSTING_PAGES",
+        "RETAIN_TABLE_PAGES",
+        "RETAIN_VECTOR_DIRECTORY",
+    ),
     "table_keep": ("RETAIN_TABLE_PAGES",),
     "keep_both": ("RETAIN_POSTING_PAGES", "RETAIN_TABLE_PAGES"),
     "posting_combined": (
@@ -126,10 +132,12 @@ def posting_activity(lines):
         ordered_bytes=0,
         tables_bytes=0,
         postings_bytes=0,
+        vector_directory_bytes=0,
     )
     for line in lines:
         if match := re.search(
-            r"passage_output_admission kind=(tables|postings) bytes=(\d+)", line
+            r"passage_output_admission kind=(tables|postings|vector_directory) bytes=(\d+)",
+            line,
         ):
             totals[match[1] + "_bytes"] += int(match[2])
         elif match := re.search(r"passage_selected_read bytes=(\d+)", line):

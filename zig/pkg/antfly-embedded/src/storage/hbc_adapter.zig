@@ -17172,6 +17172,7 @@ pub const HBCIndex = struct {
         }
         if (directory_plan) |plan| std.log.info("dense_flatten_directory sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, plan.calls, plan.bytes });
         const vector_directory_finish = try directory_writer.finish(&directory_sink);
+        sink.retainCompletedRange(vector_directory_finish.offset, vector_directory_finish.len, foreground_manager, .vector_directory);
         std.log.info(
             "dense vector directory staged format=v2 rows={} leaves={} metadata={} blocks={} bytes={} values={} index={} root={}",
             .{
@@ -18191,6 +18192,7 @@ pub const HBCIndex = struct {
             }
         }
         const directory_finish = try directory.finish(sink);
+        sink.retainCompletedRange(directory_finish.offset, directory_finish.len, self.resource_manager, .vector_directory);
         try writer.appendWrittenValueAt(sink, 0, .vector_directory, sequence, directory_finish.offset, directory_finish.len, directory_finish.outer_checksum);
         const finish = try writer.finishChecked(sink, PostingFinishControl{
             .callback = check,
