@@ -24,7 +24,7 @@ const Target = @import("statement_entry.zig").Target;
 const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
 
 pub const Record = struct {
-    version: u8 = 1,
+    version: u16 = install_format,
     installed: Position,
     copy_predecessor: u64 = 0,
     logical_digest: [32]u8,
@@ -104,7 +104,7 @@ pub const Record = struct {
     }
 
     fn validate(self: *const Record, group: u64) !void {
-        if (self.version != 1 or self.copy_predecessor >= self.installed.index or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
+        if (self.version != install_format or self.copy_predecessor >= self.installed.index or std.mem.allEqual(u8, &self.logical_digest, 0) or self.installed.term == 0 or self.installed.index == 0 or
             self.fence.route.group_id != group or self.fence.statement_timeline == null or
             self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         try self.target().validate();
@@ -261,7 +261,7 @@ pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: 
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
     defer a.free(encoded);
-    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = 1, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = install_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key }, .{});
     errdefer a.free(bytes);
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     return bytes;
@@ -275,7 +275,7 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     var parsed = try std.json.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const raw = parsed.value;
-    if (raw.decoder != 1 or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
+    if (raw.decoder != install_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
     const arena = parsed.arena.allocator();
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(raw.decision) catch return error.InvalidTimelineRecord;

@@ -7963,6 +7963,11 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
         };
         return .ok;
     }
+    if (payload == .owner_control) {
+        ordered.applyOwnerControl(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), true) catch |err|
+            return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
+        return .ok;
+    }
     if (payload == .backup) {
         ordered.applyBackup(handle.alloc, &handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), true) catch |err|
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));

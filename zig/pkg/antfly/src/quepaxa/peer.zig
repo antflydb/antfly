@@ -884,6 +884,22 @@ pub fn Peer(comptime Log: type) type {
             return self.io.swapCancelProtection(.blocked);
         }
 
+        // Hold one mutation lock from the deadline and complete prefix check
+        // until the local proposal starts. Never turn a late RPC failure into
+        // evidence that the command was not submitted.
+        fn lockForProposal(self: *Self, admission: ?AppliedPrefix, deadline_awake_ns: ?u64) !std.Io.CancelProtection {
+            const protection = self.lockForMutation() catch |err| {
+                if (deadline_awake_ns != null and err == error.Canceled) return error.ProposalNotStarted;
+                return err;
+            };
+            errdefer self.unlockAfterMutation(protection);
+            if (admission) |cut| try self.validateAppliedPrefixLocked(cut);
+            if (deadline_awake_ns) |deadline| {
+                if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
+            }
+            return protection;
+        }
+
         fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
             self.mutex.unlock(self.io);
             _ = self.io.swapCancelProtection(previous);
@@ -1206,14 +1222,8 @@ pub fn Peer(comptime Log: type) type {
         pub fn submitSlotBoundAfterUntil(self: *Self, prefix: u64, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
-                const protection = self.lockForMutation() catch |err| {
-                    if (deadline_awake_ns != null and err == error.Canceled) return error.ProposalNotStarted;
-                    return err;
-                };
+                const protection = try self.lockForProposal(null, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
-                if (deadline_awake_ns) |deadline| {
-                    if (std.Io.Clock.now(.awake, self.io).nanoseconds >= deadline) return error.ProposalNotStarted;
-                }
                 break :blk try self.log.proposeSlotBoundAfter(prefix, nonce, bytes);
             };
             return self.finishPayloadAfter(started, random, max_rounds);
@@ -1406,12 +1416,15 @@ pub fn Peer(comptime Log: type) type {
         /// Bind the chosen slot under structural admission. Callers must
         /// release that admission before applying and checking the result.
         pub fn chooseAtPrefix(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.chooseAtPrefixUntil(admission, request_id, bytes, random, max_rounds, null);
+        }
+
+        pub fn chooseAtPrefixUntil(self: *Self, admission: AppliedPrefix, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const value = Log.digest(request_id, bytes);
             const started = blk: {
-                const protection = try self.lockForMutation();
+                const protection = try self.lockForProposal(admission, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
-                try self.validateAppliedPrefixLocked(admission);
                 break :blk try self.startLocked(admission.cut.index, request_id, bytes, false, value);
             };
             return self.finishAfter(started, value, random, max_rounds);
@@ -1437,11 +1450,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn chooseSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.chooseSlotBoundAtPrefixUntil(admission, nonce, bytes, random, max_rounds, null);
+        }
+
+        pub fn chooseSlotBoundAtPrefixUntil(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
-                const protection = try self.lockForMutation();
+                const protection = try self.lockForProposal(admission, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
-                try self.validateAppliedPrefixLocked(admission);
                 break :blk try self.log.proposeSlotBoundAfter(admission.cut.index, nonce, bytes);
             };
             return self.finishPayloadAfter(started, random, max_rounds);

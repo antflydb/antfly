@@ -54,6 +54,20 @@ const InitialChildMutation = struct {
 };
 pub const WorkToken = shard_work.Token;
 
+// Work assignment indexes survive a remount. The host generation only
+// identifies the local entry held for this synchronous dispatch.
+const BatchWork = struct {
+    token: WorkToken,
+    receipt: ?*types.OrderedApplyReceipt = null,
+    mount_generation: ?u64,
+};
+
+const MountedControl = struct {
+    command: OrderedControl,
+    receipt: *?types.OrderedApplyReceipt,
+    mount_generation: u64,
+};
+
 // Internal continuation identity. Reopening at the same numeric slot is
 // insufficient if the installed route, primary or voter roster changed.
 const SplitReadIdentity = struct {
@@ -388,7 +402,7 @@ pub const TableHost = struct {
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
         issue_windowed_key: *const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!WindowedKey,
         claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
-        ordered_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, OrderedControl, *?types.OrderedApplyReceipt) anyerror!void,
+        ordered_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, MountedControl) anyerror!void,
         work: Work,
         generation_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
@@ -415,12 +429,22 @@ pub const TableHost = struct {
             token: WorkToken,
             receipt: ?*types.OrderedApplyReceipt,
         } = null,
+        // Topology admission and receipt destination are local to one
+        // submission. They never cross the consensus or RPC boundary.
+        control: ?MountedControl = null,
         evidence: KernelOwner.StatementEvidence = .decision,
         // The precomputed admission digest, only for a local projection
         // pass after all participants replied. Never send across an RPC.
         delivery_target: ?[32]u8 = null,
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
+
+        fn recordChoice(self: *const @This(), epoch: u64, index: u64) void {
+            if (self.work) |work| if (work.receipt) |out| {
+                out.* = .{ .term = work.token.configuration, .index = index };
+            };
+            if (self.control) |control| control.receipt.* = .{ .term = epoch, .index = index };
+        }
     };
 
     /// Read-only evidence, never a Raft term or install acknowledgement.
@@ -614,6 +638,14 @@ pub const TableHost = struct {
         proof: ReadSafetyBarrier.FrozenProof,
         observed: KernelOwner.StatementObservation,
         delivery: ?DeliveryProof = null,
+
+        fn bindMount(cut: *StatementCut, generation: u64) !void {
+            const mounted = cut.proof.quepaxa orelse return error.InvalidTimelinePosition;
+            if (generation == 0) return error.InvalidTimelinePosition;
+            if (mounted.mount_generation != 0 and mounted.mount_generation != generation) return error.PrefixChanged;
+            cut.proof.quepaxa.?.mount_generation = generation;
+            if (cut.delivery) |*delivery| delivery.cut.mount_generation = generation;
+        }
     };
 
     /// Local evidence for one committed participant. Never authorize another
@@ -709,8 +741,7 @@ pub const TableHost = struct {
         defer self.release(entry);
         const observe = entry.work.observe_statement orelse return error.ReadUnavailable;
         var cut = try observe(entry.work.ptr, &read);
-        cut.proof.quepaxa.?.mount_generation = entry.generation;
-        if (cut.delivery) |*delivery| delivery.cut.mount_generation = entry.generation;
+        try cut.bindMount(entry.generation);
         return cut;
     }
 
@@ -831,7 +862,7 @@ pub const TableHost = struct {
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
-        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission, ?u64) anyerror!void,
+        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, BatchWork, ?*const merge_write.OrderedAdmission, ?u64) anyerror!void,
         capture_work_prefix: *const fn (*anyopaque, u64, WorkToken, operation.RequestContext) anyerror!WorkPrefix,
         schema_replica_id: *const fn (*anyopaque, []const u8, u64) anyerror!u64,
         schema_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, u64, []const u8, WorkToken, operation.RequestContext) anyerror!void,
@@ -1164,7 +1195,7 @@ pub const TableHost = struct {
         if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null);
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, .{ .token = token, .receipt = receipt, .mount_generation = entry.generation }, null, null);
     }
 
     pub fn batchIndexOwner(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, mount_generation: u64, root_generation: u64) !void {
@@ -1172,13 +1203,13 @@ pub const TableHost = struct {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
         if (entry.generation != mount_generation) return error.PrivateIndexRootRecoveryRequired;
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, null, root_generation);
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, .{ .token = token, .mount_generation = entry.generation }, null, root_generation);
     }
 
     pub fn batchOwnedTopology(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, control: merge_write.OrderedAdmission) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, &control, null);
+        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, .{ .token = token, .mount_generation = entry.generation }, &control, null);
     }
 
     /// Submit an identified document batch through the mounted shard's normal
@@ -1247,7 +1278,7 @@ pub const TableHost = struct {
     pub fn submitOrderedControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: OrderedControl, receipt: *?types.OrderedApplyReceipt) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
-        try entry.ordered_control(entry.writes.ptr, a, fence, table, command, receipt);
+        try entry.ordered_control(entry.writes.ptr, a, fence, table, .{ .command = command, .receipt = receipt, .mount_generation = entry.generation });
     }
 
     /// Only owner controls with a validated metadata decision call this.
@@ -2333,7 +2364,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 },
                 .scheduled => |visit| blk: {
                     if (action != .close or read.participant != null) return error.InvalidTimelineVote;
-                    current.proof.quepaxa.?.mount_generation = visit.generation;
+                    try current.bindMount(visit.generation);
                     const progress = current.observed.progress.progress;
                     visit.observer.sampled(visit.observer.ptr, progress);
                     if (try action.close.through(progress) == null) return null;
@@ -2427,19 +2458,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // request ID. Dispatch and verify with the same digest family.
             const slot_bound = @TypeOf(id) == u64;
             comptime std.debug.assert(slot_bound or @TypeOf(id) == u128);
+            try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
                 var gate = self.admitStatement(alloc, read, mutation, target) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
-                break :chosen quorum.runTracked(.row, if (slot_bound) Peer.chooseSlotBoundAtPrefix else Peer.chooseAtPrefix, .{
-                    self.peer, prefix, id, bytes, random, self.max_rounds,
+                break :chosen quorum.runTracked(if (slot_bound) .slot_bound_row else .row, if (slot_bound) Peer.chooseSlotBoundAtPrefixUntil else Peer.chooseAtPrefixUntil, .{
+                    self.peer, prefix, id, bytes, random, self.max_rounds, quorum.clock.deadline_ns,
                 }, &dispatched) catch |err| switch (err) {
                     error.PrefixChanged => return err,
                     else => {
                         if (!dispatched) return err;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
+                        // Work may probe the attempted slot. An owner-control
+                        // receipt, however, certifies a winning choice only.
                         if (read.work) |work| if (work.receipt) |out| {
                             out.* = .{ .term = work.token.configuration, .index = prefix.cut.index +| 1 };
                         };
@@ -2449,9 +2483,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             // Apply may re-enter the write source. A chosen slot is never
             // reproposed to resolve local writer contention.
-            if (read.work) |work| if (work.receipt) |out| {
-                out.* = .{ .term = work.token.configuration, .index = index };
-            };
+            read.recordChoice(prefix.config.epoch, index);
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
             while (true) {
@@ -2483,6 +2515,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (remaining == 0) return error.DeadlineExceeded;
             const deadline = source.catalog.budget(null).nowNs() +| remaining;
             const rows = if (mutation) |value| value.* else types.BatchRequest{};
+            const check_owner = mutation != null or read.control != null;
             var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
             var gate = source.acquireProposalWithRouting(
                 alloc,
@@ -2491,13 +2524,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 deadline,
                 read.cancellation,
                 rows.transaction != null and rows.transaction.? == .resolve,
-                if (mutation != null) &routing else null,
+                if (check_owner) &routing else null,
             ) catch |err| return catalog.catalogAdmissionFailure(rows.transaction != null and rows.transaction.? == .begin, err);
             errdefer gate.deinit();
-            if (mutation != null) {
+            if (check_owner) {
                 defer routing.deinit(alloc);
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, false);
-                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, true) orelse return error.InvalidTimelineOwner;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, read.control != null);
+                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, read.control == null) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
                 var checked = target;
                 checked.descriptor = verified.view();
@@ -2505,7 +2538,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The structural digest intentionally ignores indexes. A
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
-                if (read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
+                if (read.control) |control| {
+                    const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                    var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
+                    defer state.deinit(alloc);
+                    if (state.split_active or state.merge_source_blocked) return error.TopologyChanged;
+                    if (state.split_finalized) try self.requirePublishedSourceRange(alloc, &routing, null);
+                    if (state.merge_receiver) |receiver| {
+                        if (receiver.phase != .finalized or
+                            (!receiver.cutover_qualified and !mergeReceiverRoutePublished(&routing, read.fence, receiver)))
+                            return error.TopologyChanged;
+                    }
+                    try control.command.requireOwner(alloc, source.catalog, read.table, read.fence, checked.descriptor, .{
+                        .deadline_ns = deadline,
+                        .deadline_io = source.catalog.budget(null).io,
+                        .cancellation = read.cancellation,
+                    });
+                }
+                if (read.control != null or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
                     try requireCurrentProjection(target.fence.catalog_revision, target.descriptor.indexes_json, routing.snapshot.value.catalog_revision, checked.descriptor.indexes_json);
                 } else if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
                     return error.StorageReadTemporarilyUnavailable;
@@ -2659,10 +2709,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.claimWork(expected_generation, cancellation);
         }
 
-        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt, control: ?*const merge_write.OrderedAdmission, root_generation: ?u64) !void {
+        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, work: BatchWork, control: ?*const merge_write.OrderedAdmission, root_generation: ?u64) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (req.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null, control, root_generation);
+            try self.batchRouted(a, fence, table, req, cancellation, work, false, null, control, root_generation);
         }
 
         fn releaseMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -3650,7 +3700,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false, null, null, null);
+            return self.batchRouted(a, fence, table, incoming, cancellation, null, false, null, null, null);
         }
 
         pub fn controlReturnSource(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, command: return_source.Command, context: operation.RequestContext) anyerror![]u8 {
@@ -3687,7 +3737,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             req.seed_report = null;
             const fingerprint = try identifiedFingerprint(a, table, req, key.id());
             const identity: RequestIdentity = .{ .key = key, .digest = fingerprint };
-            return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity, null, null);
+            return self.batchRouted(a, fence, table, req, cancellation, null, false, identity, null, null);
         }
 
         fn identifiedReceipt(self: *Self, a: std.mem.Allocator, key: RequestKey) !?Peer.CommittedRequest {
@@ -3811,13 +3861,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
             if (incoming.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false, null, null, null);
+            return self.batchRouted(a, fence, table, incoming, cancellation, .{ .token = token, .mount_generation = null }, false, null, null, null);
         }
 
         fn generationControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try validateGenerationControl(command);
-            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null, null);
+            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, true, null, null, null);
         }
 
         fn validateTransaction(self: *Self, req: types.BatchRequest, fence: metadata.CatalogRouteFence, allow_cleanup: bool) !void {
@@ -3840,18 +3890,25 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         /// Catalog, transport and publication work use the same ordered
         /// statement cut as ordinary writes. A local work lease is additional
         /// authority. Recapture both on a certified prefix rejection only.
-        fn submitStatementArtifact(
+        const LocalStatement = union(enum) {
+            artifact: struct { req: types.BatchRequest, work: BatchWork },
+            control: MountedControl,
+        };
+
+        fn submitLocalStatement(
             self: *Self,
             a: std.mem.Allocator,
             table: []const u8,
             fence: metadata.CatalogRouteFence,
-            req: types.BatchRequest,
+            input: LocalStatement,
             quorum: ConsensusWait,
             floor: u16,
-            token: WorkToken,
-            receipt: ?*types.OrderedApplyReceipt,
         ) !void {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const generation = switch (input) {
+                .artifact => |artifact| artifact.work.mount_generation orelse return error.InvalidTimelineOwner,
+                .control => |control| control.mount_generation,
+            };
             const commands = @import("statement_entry.zig");
             const admission = @import("statement_close.zig");
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -3876,17 +3933,35 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .descriptor = descriptor,
                     .fence = bound,
                     .participant = null,
-                    .work = .{ .token = token, .receipt = receipt },
+                    .work = if (input == .artifact) .{ .token = input.artifact.work.token, .receipt = input.artifact.work.receipt } else null,
+                    .control = if (input == .control) input.control else null,
                     .deadline_ns = until_ns,
                     .cancellation = quorum.cancellation,
                 };
                 defer read.descriptor.deinit(a);
                 var prefix: Peer.AppliedPrefix = undefined;
-                const cut = try captureMountedStatement(self, &read, &prefix);
+                var cut = try captureMountedStatement(self, &read, &prefix);
+                try cut.bindMount(generation);
                 const proposal = try self.mountedProposal(a, &read, prefix, @max(floor, protocol.mounted_baseline_batch_floor));
+                const now = try admission.Admission.atPrefix(group, timeline, cut.proof);
+                if (input == .control) {
+                    const observed = cut.observed.progress;
+                    if (!try admission.admitsProposal(&bound, cut.proof, observed.binding, observed.progress, now)) return error.ReadUnavailable;
+                    const body = try input.control.command.encode(a, table, proposal.target.descriptor, proposal.active);
+                    defer a.free(body);
+                    const encoded = try commands.encodeOwnerControl(a, proposal.target, body);
+                    defer a.free(encoded);
+                    // PrefixChanged proves that the value did not win.
+                    // Never choose another slot after a lost acknowledgment.
+                    _ = self.chooseStatement(a, &read, null, proposal.target, quorum, prefix, random.int(u64), encoded, random) catch |err| switch (err) {
+                        error.PrefixChanged => continue,
+                        else => return err,
+                    };
+                    return;
+                }
+                const req = input.artifact.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
                 const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, proposal.active, physical);
-                const now = try admission.Admission.atPrefix(group, timeline, cut.proof);
                 const bytes = try commands.proposeRows(a, proposal.target, cut.proof, cut.observed.progress, now, .{
                     .lineage = timeline.lineage,
                     .physical = physical,
@@ -3900,8 +3975,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission, index_root_generation: ?u64) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, assignment: ?BatchWork, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission, index_root_generation: ?u64) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
+            const work_token = if (assignment) |work| work.token else null;
+            const proposal_receipt = if (assignment) |work| work.receipt else null;
             // The proposal carries durable effects. This callback is local to
             // the frontend and cannot be replayed by the applying voters.
             var req = incoming;
@@ -4144,7 +4221,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             }
 
-            if (installed) return self.submitStatementArtifact(a, table, fence, req, quorum, required_protocol, work_token.?, proposal_receipt);
+            if (installed) return self.submitLocalStatement(a, table, fence, .{ .artifact = .{ .req = req, .work = assignment.? } }, quorum, required_protocol);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
@@ -4217,12 +4294,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, visibility.token()) catch |err| return visibility.classify(err);
         }
 
-        fn submitOrderedControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: OrderedControl, receipt: *?types.OrderedApplyReceipt) anyerror!void {
+        fn submitOrderedControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, control: MountedControl) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            const command = control.command;
             if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
             if (!self.publicServing() or self.binding.native_first)
                 return error.ChangefeedCapabilityUnsupported;
             try fence.validate();
+            try fence.requireStatementReady();
+            if (fence.statement_timeline != null and command == .legacy_terminal) return error.UnsupportedTimelineEffect;
             if (fence.route.execution != .replicated or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
                 fence.route.group_id != self.peer.log.config.group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
@@ -4240,10 +4320,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .deadline = deadline,
                 .quorum = quorum,
                 .required_protocol = @max(row_protocol, command.requiredProtocol()),
-                .ordered_control = .{ .command = command, .receipt = receipt },
+                .ordered_control = control,
             } };
             if (!try self.write_queue.acquire(&waiter)) return error.ChangefeedCapabilityUnsupported;
             defer self.write_queue.release(self.peer.io);
+            if (fence.statement_timeline != null) {
+                return self.submitLocalStatement(a, table, fence, .{ .control = control }, quorum, waiter.work.required_protocol);
+            }
             try self.submitRows(a, table, waiter.work, null);
         }
 
@@ -5614,7 +5697,7 @@ const QueuedRows = struct {
     identity: ?RequestIdentity = null,
     control: ?*const merge_write.OrderedAdmission = null,
     index_root_generation: ?u64 = null,
-    ordered_control: ?struct { command: OrderedControl, receipt: *?types.OrderedApplyReceipt } = null,
+    ordered_control: ?MountedControl = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
@@ -5834,6 +5917,25 @@ test "QuePaxa mounted finalized split validation keeps the quorum deadline and c
     try std.testing.expectEqual(0, fixture.calls);
     try std.testing.expectError(error.Canceled, captureFinalizedSplitRouting(std.testing.allocator, source, "docs", .{ .deadline_ns = fixture.deadline }, .fromAtomic(&fixture.stop)));
     try std.testing.expectEqual(1, fixture.calls);
+}
+
+test "QuePaxa mounted control admission binds a captured prefix to the pinned host generation" {
+    const Admission = @import("statement_close.zig").Admission;
+    const realm: [32]u8 = @splat('a');
+    const timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 1, 3);
+    var cut = TableHost.StatementCut{
+        .proof = .{ .applied_index = 19, .quepaxa = .{ .incarnation = realm, .configuration = 4, .prefix = @splat(12) } },
+        .observed = undefined,
+    };
+    try std.testing.expectError(error.InvalidTimelinePosition, Admission.atPrefix(2, timeline, cut.proof));
+    try std.testing.expectError(error.InvalidTimelinePosition, cut.bindMount(0));
+    try cut.bindMount(73);
+    const admitted = try Admission.atPrefix(2, timeline, cut.proof);
+    try std.testing.expectEqual(@as(u64, 73), admitted.mounted.?.mount_generation);
+    try std.testing.expectEqual(@as(u64, 4), admitted.mounted.?.configuration);
+    try std.testing.expectEqual(@as(u64, 19), admitted.completed);
+    try std.testing.expectError(error.PrefixChanged, cut.bindMount(74));
+    try std.testing.expectEqualDeep(admitted.mounted, cut.proof.quepaxa);
 }
 
 test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" {

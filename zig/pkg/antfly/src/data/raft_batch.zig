@@ -314,32 +314,48 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
         if (payload.len > legacy.max_bytes) return error.InvalidReplicatedBatch;
         return .{ .source_legacy_terminal = try legacy.decodeValue(alloc, parsed.value) };
     }
-    if (parsed.value.object.contains("source_producer_closure")) {
-        const closure = @import("source_producer_closure_entry.zig");
-        if (payload.len > closure.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_producer_closure = try closure.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_retirement")) {
-        const retirement = @import("source_retirement_entry.zig");
-        if (payload.len > retirement.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_retirement = try retirement.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_scope_control")) {
-        const scope = @import("source_scope_entry.zig");
-        if (payload.len > scope.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_scope_control = try scope.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_plan")) {
-        const plan = @import("source_plan_entry.zig");
-        if (payload.len > plan.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_plan = try plan.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("history_control")) {
-        const history = @import("history_control_entry.zig");
-        if (payload.len > history.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .history_control = try history.decodeValue(alloc, parsed.value) };
-    }
+    if (try decodeOwnerControlValue(alloc, payload.len, parsed.value)) |control| return control;
     return .{ .batch = try decodeBatchValue(alloc, parsed.value) };
+}
+
+/// A stamped control is a closed subset of the replication protocol. In
+/// particular a legacy terminal can resolve rows and must not pass as metadata.
+pub fn decodeOwnerControl(alloc: std.mem.Allocator, payload: []const u8) !OwnedApplyEntry {
+    var options = batch_api.internal_json_options;
+    options.duplicate_field_behavior = .@"error";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    return try decodeOwnerControlValue(alloc, payload.len, parsed.value) orelse error.UnsupportedTimelineEffect;
+}
+
+fn decodeOwnerControlValue(alloc: std.mem.Allocator, length: usize, value: std.json.Value) !?OwnedApplyEntry {
+    if (value.object.contains("source_producer_closure")) {
+        const closure = @import("source_producer_closure_entry.zig");
+        if (length > closure.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_producer_closure = try closure.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_retirement")) {
+        const retirement = @import("source_retirement_entry.zig");
+        if (length > retirement.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_retirement = try retirement.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_scope_control")) {
+        const scope = @import("source_scope_entry.zig");
+        if (length > scope.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_scope_control = try scope.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_plan")) {
+        const plan = @import("source_plan_entry.zig");
+        if (length > plan.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_plan = try plan.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("history_control")) {
+        const history = @import("history_control_entry.zig");
+        if (length > history.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .history_control = try history.decodeValue(alloc, value) };
+    }
+    return null;
 }
 
 fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedReplicatedBatch {

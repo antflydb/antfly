@@ -1164,6 +1164,17 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
         const before_expired = log.committed;
         const before_lsn = wal.lastLsn();
         try std.testing.expectError(error.ProposalNotStarted, peer.submitSlotBoundAfterUntil(before_expired, 1, "expired", expired_entropy.interface(), 1, 0));
+        if (before_expired != 0) {
+            var prefix = blk: {
+                try peer.mutex.lock(peer.io);
+                defer peer.mutex.unlock(peer.io);
+                break :blk try peer.appliedPrefixLocked(before_expired);
+            };
+            try std.testing.expectError(error.ProposalNotStarted, peer.chooseSlotBoundAtPrefixUntil(prefix, 3, "expired", expired_entropy.interface(), 1, 0));
+            try std.testing.expectError(error.ProposalNotStarted, peer.chooseAtPrefixUntil(prefix, 4, "expired", expired_entropy.interface(), 1, 0));
+            prefix.cut.hash[0] ^= 1;
+            try std.testing.expectError(error.PrefixChanged, peer.chooseSlotBoundAtPrefixUntil(prefix, 5, "stale", expired_entropy.interface(), 1, null));
+        }
         {
             try peer.mutex.lock(peer.io);
             defer peer.mutex.unlock(peer.io);

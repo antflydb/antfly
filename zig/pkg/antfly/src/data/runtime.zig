@@ -1388,6 +1388,8 @@ pub const RaftTableApplyStateMachine = struct {
                 const env = @import("antfly_platform").env;
                 const stage: ?[]const u8 = if (prepared.decoded.participant_commit != null and env.getenvBool("ANTFLY_TEST_PARK_ORDERED_COMMIT"))
                     "commit"
+                else if (prepared.decoded.owner_control_body != null and env.getenvBool("ANTFLY_TEST_PARK_ORDERED_CONTROL"))
+                    "control"
                 else if (prepared.decoded.rows != null and env.getenvBool("ANTFLY_TEST_PARK_ORDERED_ROWS"))
                     "rows"
                 else
@@ -35210,8 +35212,45 @@ pub const DataServer = struct {
         return self.submitNativeControlLocal(a, fence, table, .legacy_terminal, command);
     }
 
+    /// Admission is held by the caller. Only install a permit for the exact
+    /// bytes prepared against this mount and a completed, unchanged prefix.
+    /// Once proposed, the receipt is the sole authority for recovery.
+    fn permitOwnerControlLocked(
+        self: *DataServer,
+        apply: *RaftTableApplyStateMachine,
+        fence: *const antfly.metadata_api.CatalogRouteFence,
+        sample: *const StatementWrite,
+        bytes: []const u8,
+    ) !void {
+        const group = fence.route.group_id;
+        const proof = try self.statementBarrierLocked(group, sample.before);
+        const status = self.data_raft.?.host.http_host.host.raftStatus(group) orelse return error.NotLeader;
+        if (apply.statement_permit != null or apply.statement_server != self or
+            apply.kernel_owner_source != self.kernel_owner_source or status.conf_state.voters_outgoing.len != 0 or
+            proof.applied_index != status.last_index or proof.local_catalog != sample.before.local_catalog)
+            return error.ReadUnavailable;
+        if (!try @import("statement_close.zig").admitsProposal(fence, sample.before, sample.probe.binding, sample.probe.progress, .{
+            .group_id = group,
+            .local_leader = true,
+            .incarnation = proof.incarnation,
+            .mount = proof.local_mount,
+            .term = proof.term,
+            .committed = status.hard.commit_index,
+            .completed = proof.applied_index,
+            .current_term_barrier = .{ .term = proof.term, .index = proof.applied_index },
+            .activation = fence.statement_timeline,
+            .maintenance_allowed = true,
+            .outstanding_index = null,
+        })) return error.ReadUnavailable;
+        apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = bytes, .target = sample.route_digest };
+    }
+
     fn submitNativeControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, comptime kind: NativeControlKind, command: NativeControlCommand(kind)) !ControlSubmission(kind) {
         if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
+        try original_fence.validate();
+        try original_fence.requireStatementReady();
+        const stamped = original_fence.statement_timeline != null;
+        if (stamped and kind == .legacy_terminal) return error.UnsupportedTimelineEffect;
         const ordered = @unionInit(OrderedControl, @tagName(kind), command);
         if (self.quepaxa_shards) |host| switch (host.route(original_fence.route.group_id)) {
             .raft => {},
@@ -35234,7 +35273,6 @@ pub const DataServer = struct {
         const apply_sm = self.data_raft_apply orelse return error.ChangefeedCapabilityUnsupported;
         const owner = apply_sm.kernel_owner_source orelse return error.ChangefeedCapabilityUnsupported;
         if (owner.online_source_authority != .raft) return error.ChangefeedCapabilityUnsupported;
-        try original_fence.validate();
         const original_context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = original_fence.admission_deadline_ns, .deadline_io = original_fence.admission_deadline_io, .cancellation = original_fence.admission_cancellation };
         const routing_now = self.dataRaftMonotonicNs();
         const normalized = try original_context.platformDeadline();
@@ -35247,7 +35285,8 @@ pub const DataServer = struct {
         const context: antfly.public_api.operation.RequestContext = .{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation };
         const deadline = fence.admission_deadline_ns.?;
         const group = fence.route.group_id;
-        const required = ordered.requiredProtocol();
+        const floor = @import("../common/data_raft_protocol.zig").statement_v1_batch_floor;
+        const required = if (stamped) @max(floor, ordered.requiredProtocol()) else ordered.requiredProtocol();
         // Create cache ownership atomically with the hosted-group check, so
         // retirement cannot clean the group just before a stale insertion.
         const activation = blk: {
@@ -35284,24 +35323,60 @@ pub const DataServer = struct {
         var admission = try admission_source.acquireRoutedWriteAdmission(alloc, table_name, fence, admission_deadline, fence.admission_cancellation);
         var admission_active = true;
         defer if (admission_active) admission.deinit();
-        var descriptor = try owner.loadDescriptorWithContext(alloc, group, table_name, context);
+        // A catalog-only DDL need not change the group or its topology.
+        // Carry the revision and index definitions from one routing snapshot.
+        var owner_budget = owner.catalog.budget(admission_deadline);
+        owner_budget.cancellation = fence.admission_cancellation;
+        var descriptor = if (stamped)
+            try owner.loadDecisionDescriptor(alloc, table_name, &fence, .{ .refresh = true }, owner_budget)
+        else
+            try owner.loadDescriptorWithContext(alloc, group, table_name, context);
         defer descriptor.deinit(alloc);
         const expected_identity = fence.route.identity_namespace;
         if (descriptor.identity.table_id != expected_identity.table_id or descriptor.identity.shard_id != expected_identity.shard_id or descriptor.identity.range_id != expected_identity.range_id) return error.HistoryResynchronizationRequired;
         try ordered.requireOwner(alloc, owner.catalog, table_name, fence, descriptor.view(), context);
-        const encoded = try ordered.encode(alloc, table_name, descriptor.view(), required);
-        defer alloc.free(encoded);
+        const body = try ordered.encode(alloc, table_name, descriptor.view(), required);
+        defer alloc.free(body);
+        const encoded = if (stamped) try @import("statement_entry.zig").encodeOwnerControl(alloc, .{
+            .table = table_name,
+            .fence = &fence,
+            .descriptor = descriptor.view(),
+        }, body) else body;
+        defer if (stamped) alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
         activation.observeDurable(durable);
         var token: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null;
         defer if (token) |registered| apply_sm.cancelRegisteredApplyOutcome(registered);
-        const accepted: ControlSubmission(kind) = blk: {
+        // Native roots have already passed the installation floor. Never
+        // insert a raw activation barrier into the ordered timeline.
+        if (stamped and (durable < required or !preflight.admitsStatementInstall(plan.conf_state_fingerprint)))
+            return error.UnsupportedRaftBatchProtocolVersion;
+        const probe_deadline = platform_time.monotonicNs() +| (deadline -| self.dataRaftMonotonicNs());
+        var budget = ObservationBudget{ .deadline = probe_deadline };
+        var retry: ?anyerror = null;
+        const accepted: ControlSubmission(kind) = while (true) {
+            if (retry) |err| {
+                try context.ensureActive();
+                try self.waitForStatementObservation(&budget, err);
+                retry = null;
+            }
+            const sample = if (stamped) self.prepareStatementWrite(alloc, group, table_name, &fence, descriptor, null, .decision, probe_deadline, fence.admission_cancellation, null) catch |err| {
+                if (!retryStatementObservation(err)) return err;
+                retry = err;
+                continue;
+            } else null;
             try self.lockDataRaftOwnerWithContext(context);
             defer self.data_raft_mutex.unlock();
             try context.ensureActive();
             const status = raft.host.http_host.host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
             try validateHistoryProposalAuthority(authority.term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state), raft.host.http_host.host.isLocalLeader(group));
-            if (!dataRaftProtocolUsable(activation, authority.term, required)) {
+            if (sample) |*input| {
+                self.permitOwnerControlLocked(apply_sm, &fence, input, encoded) catch |err| {
+                    if (!retryStatementObservation(err)) return err;
+                    retry = err;
+                    continue;
+                };
+            } else if (!dataRaftProtocolUsable(activation, authority.term, required)) {
                 const barrier = try data_raft_batch.encodeProtocolBarrier(alloc, table_name, required);
                 defer alloc.free(barrier);
                 var barrier_index: ?u64 = null;
@@ -35312,6 +35387,9 @@ pub const DataServer = struct {
                 activation.pending_version.store(required, .release);
                 activation.pending_term.store(authority.term, .release);
             }
+            defer if (stamped) {
+                apply_sm.statement_permit = null;
+            };
             try context.ensureActive();
             var accepted_index: ?u64 = null;
             raft.host.http_host.proposeWithReceipt(group, encoded, &accepted_index) catch |err| {
@@ -35319,7 +35397,7 @@ pub const DataServer = struct {
             };
             const index = accepted_index orelse return error.RaftBatchWriteOutcomeUnknown;
             token = apply_sm.registerApplyOutcomeToken(group, index, authority.term) catch null;
-            break :blk .{ .entry = .{ .term = authority.term, .index = index } };
+            break .{ .entry = .{ .term = authority.term, .index = index } };
         };
         admission.deinit();
         admission_active = false;

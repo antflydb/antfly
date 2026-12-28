@@ -103,7 +103,9 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
     return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
 }
 
-pub const statement_install_format: u16 = 5;
+// The same discriminator fences drain, install, successor and the
+// persisted owner record. A restarted voter must understand typed controls.
+pub const statement_install_format: u16 = 6;
 // Profile 11 applies source prepare, start and ACK with an ordered close.
 // Profile 10 orders source cancellation before raw prepare delivery.
 // Profile 9 restores the raw source range in the retirement barrier.
@@ -115,7 +117,8 @@ pub const statement_install_format: u16 = 5;
 // Profile 15 carries the admitted index catalog with each statement.
 // Profile 16 persists producer-bound votes and their ordered rejections.
 // The packet's own batch floor is negotiated separately.
-pub const statement_v1_profile: u16 = 16;
+// Profile 17 orders typed history and source controls on activated roots.
+pub const statement_v1_profile: u16 = 17;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
     (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
@@ -233,12 +236,15 @@ pub const quepaxa_generation_successor_decoder_version: u16 = 126;
 // Mounted baseline preparation must survive process downgrade. The ordered
 // barrier precedes the drain, so a predecessor cannot mount the projection
 // or replay the drain after losing the transient voter probe.
-pub const mounted_baseline_batch_floor: u16 = quepaxa_generation_successor_decoder_version + 1;
+// 127..129 were the pre-release profile-18 barriers. Leave them
+// unassigned so a downgraded process cannot reopen an activated owner.
+pub const mounted_baseline_batch_floor: u16 = 130;
 // A work transfer after installation also advances the native statement
 // position. Fence older decoders before drain, while all voters are present.
 pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
 // Mounted peers must interpret the same prepared-vote envelopes as Raft.
-pub const mounted_timeline_profile: u16 = 18;
+// Profile 19 requires the same owner controls on mounted cuts.
+pub const mounted_timeline_profile: u16 = 19;
 pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
 // Mixed split decisions carry authenticated mounted parent prefixes.
 // Probe every voter before admission and retain the floor on replay.
@@ -498,6 +504,12 @@ test "upstream split finalization and draft artifact gates use distinct protocol
         try testing.expect(validBatchBarrier(floor));
         try testing.expect(!supportsPortableSnapshotFloor(floor));
     }
+    for ([_]u16{ 127, 128, 129 }) |obsolete| {
+        try testing.expect(!validBatchBarrier(obsolete));
+        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, mounted_timeline_profile, statement_install_format));
+    }
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, 18, statement_install_format));
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, mounted_timeline_profile, 5));
     try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, 15, statement_install_format));
     try testing.expectEqual(mounted_successor_batch_floor, mountedStatementDecoder(batch_protocol_version, mounted_timeline_profile, statement_install_format));
     try testing.expectEqual(mounted_baseline_batch_floor, mountedStatementDecoder(mounted_baseline_batch_floor, mounted_timeline_profile, statement_install_format));

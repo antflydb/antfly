@@ -855,6 +855,75 @@ const BackupControl = struct {
     }
 };
 
+const control_batch = @import("raft_batch.zig");
+
+/// Keep the original control's protocol floor, root and typed outcome. The
+/// outer envelope binds its bytes to the same route and lineage as row work.
+pub fn encodeOwnerControl(a: std.mem.Allocator, target: Target, body: []const u8) ![]u8 {
+    const digest = Participant.digest(body);
+    var control = try parseOwnerControl(a, target.table, target.fence, target.descriptor, digest, body);
+    defer control.deinit(a);
+    return encodeBody(a, target, try Stamp.encode(target.fence, .{ .owner_control = digest }), body, null);
+}
+
+fn parseOwnerControl(a: std.mem.Allocator, table: []const u8, fence: *const Fence, descriptor: ?Descriptor, digest: [32]u8, body: []const u8) !control_batch.OwnedApplyEntry {
+    if (body.len > max_bytes or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
+    var control = try control_batch.decodeOwnerControl(a, body);
+    errdefer control.deinit(a);
+    switch (control) {
+        .batch, .source_legacy_terminal => return error.UnsupportedTimelineEffect,
+        inline else => |owned, tag| {
+            const entry = owned.value();
+            // The legacy decoder accepts older history records during replay.
+            // A stamped entry must always satisfy the current command protocol.
+            try entry.validate();
+            if (!std.mem.eql(u8, table, entry.table)) return error.InvalidTimelineOwner;
+            try (Target{ .table = table, .fence = fence, .descriptor = entry.storage_owner }).validate();
+            if (descriptor) |expected| {
+                const actual = try std.json.Stringify.valueAlloc(a, entry.storage_owner, .{});
+                defer a.free(actual);
+                const wanted = try std.json.Stringify.valueAlloc(a, expected, .{});
+                defer a.free(wanted);
+                if (!std.mem.eql(u8, actual, wanted)) return error.InvalidTimelineOwner;
+            }
+            if (comptime tag != .history_control) {
+                var owner = entry.source_owner;
+                // Cleanup may name the previous topology epoch, never a
+                // different root or metadata incarnation.
+                if (comptime tag == .source_retirement) owner.topology_epoch = fence.topology_epoch;
+                if (comptime tag == .source_plan) {
+                    if (entry.source_plan.action == .fence or entry.source_plan.action == .reclaim) owner.topology_epoch = fence.topology_epoch;
+                }
+                try @import("../api/source_owner_scope.zig").requireFence(owner, fence.*);
+                if (owner.root_generation != entry.storage_owner.lsm_root_generation) return error.InvalidTimelineOwner;
+            }
+        },
+    }
+    return control;
+}
+
+pub fn applyOwnerControl(a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, bypass: bool) !void {
+    const payload = try Stamp.decode(stamp, fence);
+    if (payload != .owner_control) return error.UnsupportedTimelineEffect;
+    var control = try parseOwnerControl(a, table, fence, null, payload.owner_control, body);
+    defer control.deinit(a);
+    const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+    // Deterministic rejection is itself an ordered outcome. Callers recover
+    // the typed result by receipt after apply, including after a restart.
+    switch (control) {
+        .history_control => |entry| _ = try db.applyOrderedHistoryConsumerControlAt(entry.value().history_control.command, receipt, bypass, timeline.lineage),
+        .source_scope_control => |entry| _ = try db.applyOrderedSourceScopeControlAt(entry.value().source_scope_control, receipt, bypass, timeline.lineage),
+        .source_plan => |entry| {
+            var plan = try local.storage_source_plan_wire.fromCommand(a, entry.value().source_plan);
+            defer plan.deinit();
+            _ = try db.applyOrderedSourcePlanControlAt(plan.request, receipt, bypass, timeline.lineage);
+        },
+        .source_retirement => |entry| _ = try db.applyOrderedSourceRetirementAt(entry.value().source_retirement, receipt, bypass, timeline.lineage),
+        .source_producer_closure => |entry| _ = try db.applyOrderedSourceProducerClosureAt(entry.value().source_owner, receipt, bypass, timeline.lineage),
+        .batch, .source_legacy_terminal => return error.UnsupportedTimelineEffect,
+    }
+}
+
 pub fn applyBackup(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, bypass: bool) !void {
     const payload = try Stamp.decode(stamp, fence);
     if (payload != .backup) return error.UnsupportedTimelineEffect;
@@ -872,6 +941,7 @@ pub const Owned = struct {
     // Only deterministic fence decisions may advance the no-effect checkpoint.
     control_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } = null,
     backup_body: ?[]u8 = null,
+    owner_control_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
     operation_tag: []const u8 = "statement",
     // The validated decision is also the lower bound to request from
@@ -892,7 +962,7 @@ pub const Owned = struct {
     // owns outcome publication and cursor advancement. Split source
     // controls can wrap a close and must stay on the topology lane.
     pub fn independentStorageApply(self: *const Owned) bool {
-        return self.source == null and (self.rows != null or self.closes_frontier or self.participant_body != null);
+        return self.source == null and (self.rows != null or self.closes_frontier or self.participant_body != null or self.owner_control_body != null);
     }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
@@ -906,6 +976,7 @@ pub const Owned = struct {
         }
         if (self.seal_body) |body| a.free(body);
         if (self.backup_body) |body| a.free(body);
+        if (self.owner_control_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);
         self.* = undefined;
@@ -938,7 +1009,7 @@ fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
-        .participant, .seal, .backup => return error.UnsupportedTimelineEffect,
+        .participant, .seal, .backup, .owner_control => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -1589,6 +1660,16 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
 }
 
 fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visibility.SealAction, payload: Stamp.Payload) !Owned {
+    if (payload == .owner_control) {
+        if (action != null) return error.InvalidTimelineRecord;
+        const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
+        const cut = wire.catalog orelse return error.InvalidTimelineRecord;
+        var expected = target.descriptor;
+        expected.indexes_json = cut.indexes_json;
+        var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
+        defer control.deinit(a);
+        return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
+    }
     if (payload == .backup) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
@@ -1628,6 +1709,7 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
 pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, bytes: []const u8, bypass: bool) !void {
     var owned = try decode(a, target, bytes);
     defer owned.deinit(a);
+    if (owned.owner_control_body) |body| return applyOwnerControl(a, db, target.table, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.backup_body) |body| return applyBackup(a, db, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.seal_body) |body| return applySeal(a, db, target.fence, receipt, &owned.stamp, body);
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
@@ -1817,6 +1899,82 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectError(error.InvalidTimelineVote, Participant.parse(a, target.fence, Participant.digest(bad), bad));
 }
 
+fn checkOrderedOwnerControl(a: std.mem.Allocator, target: Target) !void {
+    const history = @import("history_control_entry.zig");
+    var namespace: [24]u8 = undefined;
+    std.mem.writeInt(u64, namespace[0..8], 1, .big);
+    std.mem.writeInt(u64, namespace[8..16], 2, .big);
+    std.mem.writeInt(u64, namespace[16..24], 3, .big);
+    var command = history.Entry{
+        .table = target.table,
+        .storage_owner = target.descriptor,
+        .history_control = .{ .command = .{ .enroll = .{
+            .namespace = namespace,
+            .authority = @splat(1),
+            .sequence = 1,
+            .consumer = @splat(2),
+            .definition = @splat(3),
+            .expires_at_seconds = 1000,
+            .policy_revision = 1,
+        } } },
+    };
+    const body = try history.encode(a, command, history.required_protocol_version);
+    defer a.free(body);
+    const encoded = try encodeOwnerControl(a, target, body);
+    defer a.free(encoded);
+    var control = try decode(a, target, encoded);
+    defer control.deinit(a);
+    try std.testing.expect(control.rows == null and !control.closes_frontier and control.independentStorageApply());
+    try std.testing.expectEqualStrings(body, control.owner_control_body.?);
+    const stamp = try Stamp.decode(&control.stamp, target.fence);
+    try std.testing.expectEqual(Participant.digest(body), stamp.owner_control);
+    body[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineRecord, parseOwnerControl(a, target.table, target.fence, target.descriptor, stamp.owner_control, body));
+    body[0] ^= 1;
+    var different = target;
+    different.descriptor.lsm_root_generation += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, encodeOwnerControl(a, different, body));
+    const rebound = try encodeBody(a, different, control.stamp, body, null);
+    defer a.free(rebound);
+    try std.testing.expectError(error.InvalidTimelineOwner, decode(a, different, rebound));
+    different = target;
+    different.table = "another";
+    try std.testing.expectError(error.InvalidTimelineOwner, encodeOwnerControl(a, different, body));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, encodeOwnerControl(a, target, "{\"batch\":null}"));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, encodeOwnerControl(a, target, "{\"source_legacy_terminal\":{}}"));
+    command.protocol = 30;
+    const unstamped = try std.json.Stringify.valueAlloc(a, command, .{ .emit_null_optional_fields = true });
+    defer a.free(unstamped);
+    try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encodeOwnerControl(a, target, unstamped));
+
+    const closure = @import("source_producer_closure_entry.zig");
+    var close = closure.Entry{
+        .table = target.table,
+        .storage_owner = target.descriptor,
+        .source_producer_closure = true,
+        .source_owner = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = target.fence.metadata_incarnation.?,
+            .namespace = namespace,
+            .table_binding = @splat(3),
+            .root_generation = 1,
+            .group_id = 2,
+            .topology_epoch = 7,
+        },
+    };
+    const valid = try closure.encode(a, close, closure.required_protocol_version);
+    defer a.free(valid);
+    const closing = try encodeOwnerControl(a, target, valid);
+    defer a.free(closing);
+    var replay = try decode(a, target, closing);
+    defer replay.deinit(a);
+    try std.testing.expectEqualStrings(valid, replay.owner_control_body.?);
+    close.source_owner.metadata_incarnation[0] = 'b';
+    const foreign = try closure.encode(a, close, closure.required_protocol_version);
+    defer a.free(foreign);
+    try std.testing.expectError(error.InvalidCatalogRouteFence, encodeOwnerControl(a, target, foreign));
+}
+
 pub fn checkOrderedEnvelope() !void {
     const a = std.testing.allocator;
     const realm: [32]u8 = @splat('a');
@@ -1836,6 +1994,7 @@ pub fn checkOrderedEnvelope() !void {
         .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
     try checkPreparedSeedVote(a, target);
+    try checkOrderedOwnerControl(a, target);
     {
         var later = fence;
         later.catalog_revision += 1;
