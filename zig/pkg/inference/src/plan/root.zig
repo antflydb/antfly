@@ -63,6 +63,13 @@ pub fn requested() bool {
 /// A segment then is one command buffer, as a Metal encoder frame is; an
 /// entry the frame refuses fails the segment, which reruns unframed. On by
 /// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
+/// `ANTFLY_INFERENCE_PLAN_CARRY_FRAMES=0` ends a command frame at every
+/// borrowed attention call again.
+fn carryFramesDisabled() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CARRY_FRAMES") orelse return false;
+    return std.mem.eql(u8, value, "0");
+}
+
 fn holdingFrames() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return true;
     return !std.mem.eql(u8, value, "0");
@@ -288,6 +295,10 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     _ = allocator;
     var options = optionsFor(&backend);
     if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
+    // Without recorded segment frames, command frames carry across borrowed
+    // attention (Metal): one frame streams the forward instead of one each
+    // way around every attention layer.
+    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
     options.regions = regions;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on

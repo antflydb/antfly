@@ -463,6 +463,15 @@ pub const Options = struct {
     /// when the backend has no frames, one is already open, or `executor`
     /// brackets segments itself.
     frames: bool = false,
+    /// A borrowed attention call (`segmentAttention`, its grouped form) runs
+    /// inside the open command frame instead of ending it: the segment
+    /// before it is handed to the device without a wait and the segment
+    /// after it continues the frame, which is submitted at the next host
+    /// read or the forward's end. Off, every borrowed call costs a submit,
+    /// a wait and an idle device while the next segment is encoded (ten
+    /// frames a Decider forward). Only with `frames`, for backends whose
+    /// frames batch submissions (Metal).
+    carry_frames: bool = false,
     /// A Metal frame lets single rows and short row counts take the
     /// parallel row kernels (`decoderRuntimeSetParallelRowKernels`). An
     /// encoder whose eager forward runs without them turns this off, so its
@@ -660,6 +669,11 @@ pub const PlanCompute = struct {
     segment_submission: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
+    /// A command frame left open across a borrowed call (`carry_frames`):
+    /// the next segment continues it.
+    carried_frame: bool = false,
+    /// The segment being flushed ends before a borrowed call.
+    flush_for_borrowed: bool = false,
     /// Calls between handing a command frame's encoded part to the device
     /// (`streamInterval`); null until first asked.
     stream_interval: ?usize = null,
@@ -1086,6 +1100,7 @@ pub const PlanCompute = struct {
 
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
+        if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);
         self.nodes.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
@@ -1514,6 +1529,8 @@ pub const PlanCompute = struct {
     /// the schedule escapes.
     fn runBorrowedAttention(self: *PlanCompute, comptime op: Op, args: Wrapper(op).Arguments) !?CT {
         self.flush_cause = @tagName(op);
+        self.flush_for_borrowed = op != .gqaPagedAttention;
+        defer self.flush_for_borrowed = false;
         try self.flush();
         defer _ = self.scratch.reset(.retain_capacity);
         var stored = args;
@@ -1550,9 +1567,13 @@ pub const PlanCompute = struct {
     pub fn flush(self: *PlanCompute) !void {
         if (self.deferred_error) |err| {
             self.deferred_error = null;
+            if (self.carried_frame) self.cancelFrame();
             return err;
         }
-        if (self.nodes.items.len == 0) return;
+        if (self.nodes.items.len == 0) {
+            if (self.carried_frame and !self.flush_for_borrowed) try self.submitCarried();
+            return;
+        }
         const flush_start = if (self.options.profile) monotonicNs() else 0;
         defer {
             self.nodes.clearRetainingCapacity();
@@ -1620,7 +1641,15 @@ pub const PlanCompute = struct {
                 }
             }
         }
-        const framed = may_frame and self.beginFrame(nodes, &frame);
+        const continued = self.carried_frame;
+        if (continued) {
+            // The carried frame takes this segment; its compute scope was
+            // closed for the borrowed call.
+            self.carried_frame = false;
+            self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
+            if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
+        }
+        const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
         errdefer if (framed) self.cancelFrame();
 
         var failure: ?anyerror = null;
@@ -1693,6 +1722,14 @@ pub const PlanCompute = struct {
                 return error.PlanDiverged;
             }
             return err;
+        }
+        if (framed and self.options.carry_frames and self.flush_for_borrowed and !self.segment_submission and !self.pipelined) {
+            // Hand the device what is encoded and keep the frame for the
+            // borrowed call and the segment after it.
+            self.endFrameScope();
+            self.inner.decoderRuntimeStreamFrame();
+            self.carried_frame = true;
+            return;
         }
         if (framed) {
             const outputs: ?[]const CT = if (frame.relaunchable) self.frameOutputs(survivors) else null;
@@ -1995,7 +2032,16 @@ pub const PlanCompute = struct {
         return staged;
     }
 
+    /// Submit a frame carried past a borrowed call (`carry_frames`) when no
+    /// segment follows it before a host read or the forward's end.
+    fn submitCarried(self: *PlanCompute) !void {
+        self.carried_frame = false;
+        try self.submitFrame(null);
+        self.stats.frames += 1;
+    }
+
     fn cancelFrame(self: *PlanCompute) void {
+        self.carried_frame = false;
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};
