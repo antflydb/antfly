@@ -21,7 +21,7 @@ for workload details and remaining release checks.
 | --- | --- | --- |
 | [Public API and recovery](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json) | Both engines passed the same 137 workflows on December 24. | Stripped Debug builds |
 | [Rolling restarts](#rolling-restarts-of-the-distributed-servers) | Each build passed 34 cases, including four rolling upgrades. | Development builds within the first release series |
-| [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
+| [Disk exhaustion](#a-full-disk-on-a-data-voter) | Both engines recovered acknowledged data after the table store filled. QuePaxa also recovered from data WAL and catalog exhaustion. | Capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
 The [matched harness](hosted_failover_comparison.py) reports two
@@ -2562,7 +2562,17 @@ nine of the 55 writes with unresolved outcomes. Both cold gateways agreed
 on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
 Raft and 29.0 to 51.6 ms for QuePaxa.
 
-#### A full disk on a QuePaxa data voter
+#### A full disk on a data voter
+
+The [December 28 stripped Debug runs](results/hosted-disk-full-2026-12-28-debug-macos-arm64.jsonl)
+filled the table store twice per engine on macOS arm64. Each voter served
+a direct strong read before the fault. Under pressure, the local read
+returned HTTP 504 on Raft and 503 on QuePaxa. All four public reads through
+the affected gateway returned HTTP 200 with the committed payload. After
+the writer stopped, each surviving pair accepted another increment, recovered
+a count of three on cold restart and advanced it to four. The two QuePaxa
+data WAL cases recovered the same counts. All four QuePaxa catalog cases
+recovered three acknowledged receipts and accepted a new mutation.
 
 The [December 26 stripped Debug runs](results/hosted-quepaxa-disk-full-2026-12-26-debug-macos-arm64.jsonl)
 repeated all seven cases on macOS arm64 after the voter recovery changes.
@@ -2586,26 +2596,34 @@ while keeping the reported free space constant.
 
 Run this scenario with both production server roles built with
 `-Dstrip=true`. The fixture mounts a private 256 MiB filesystem for the
-consensus WAL of data voter 100 and unmounts it on exit. It uses an APFS
+selected storage path on data voter 100 and unmounts it on exit. It uses an APFS
 disk image on macOS and a tmpfs mount on Linux. For Linux, run inside a
 disposable container with mount permission in its own mount namespace.
 Use a fresh runtime root for each run. On Linux, use container-local storage
 for this root. On macOS, choose a root outside any directory shared with a
 container, since a VM can keep files on the APFS image busy. The tmpfs
 experiment exercises Linux filesystem capacity errors.
-The application store and process logs stay outside the pressure filesystem.
-Pass `--quepaxa-wal-disk-full-scope voter` to put both the WAL and application
-files on the pressure filesystem, or `--quepaxa-wal-disk-full-scope projection`
-to put just the table store on it.
+Process logs stay outside the pressure filesystem. Use
+`--data-disk-full projection` on either engine to fill only the table store.
+On QuePaxa, `wal` isolates the consensus WAL and `voter` puts both stores on
+the pressure filesystem.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data \
-  --metadata-backend quepaxa --data-backend quepaxa --quepaxa-wal-disk-full \
+  --metadata-backend quepaxa --data-backend quepaxa --data-disk-full wal \
   --root .zig-cache/hosted-wal-disk-full
+
+for engine in raft quepaxa; do
+  python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+    --data-binary zig-out/bin/antfly-data \
+    --metadata-backend "$engine" --data-backend "$engine" \
+    --data-disk-full projection --root ".zig-cache/projection-full-$engine"
+done
 ```
 
-The fixture stops one healthy voter and fills the image until a consensus
+In the QuePaxa WAL and whole-voter cases, the fixture stops one healthy
+voter and fills the image until a consensus
 WAL append reports `NoSpaceLeft`. It leaves some reported free space on
 the image because an append can still fail when the filesystem requires
 more blocks than the logical record size. With only one writable voter,
@@ -2620,16 +2638,20 @@ update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
 
-In the table-store case, the healthy writer acknowledges the mutation
-with quorum while the affected voter's table WAL fails to append it.
-A direct strong read from the affected voter fails until space returns.
-The public gateway can route to the healthy voter and return the committed row.
-The affected voter's consensus WAL remains usable, and the same process must
-retry the committed entry and make it visible. The fixture checks that it can
-commit a new identified write and that both requests replay after a cold restart
-without applying either increment twice. Before apply treated
-`NoSpaceLeft` as retryable, the voter could not complete a strong read
-after the test restored capacity.
+In the table-store case, the healthy writer acknowledges the increment
+while the other voter's table WAL fails to append it. The affected voter
+must refuse a direct strong read. Its public gateway must return the new
+count and the exact payload through a healthy replica. After the writer
+stops and space returns, the original process must apply the committed
+entry and accept a new increment. The surviving pair must recover the
+count after a cold restart and serve the next increment through point
+reads, scans and queries.
+
+Ordinary Raft tables in this fixture reject `Idempotency-Key`. The driver
+sends each Raft increment once. QuePaxa also replays identified writes
+before and after restart and checks that the count stays unchanged.
+Both data and catalog scenarios inspect the affected voter's log for
+errors that background workers could not carry across the runtime boundary.
 
 The shard HTTP tests separately inject `NoSpaceLeft` after a partial
 receipt write and after checkpoint replacement before directory sync.

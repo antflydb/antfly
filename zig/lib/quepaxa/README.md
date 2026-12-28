@@ -2356,7 +2356,7 @@ retries into a fresh generation. A second power loss preserves all 35 receipts. 
 the running server after space returns. The host checks current catalog
 placement, drains the old routes, and releases the fenced WAL owner
 without flushing its in-memory state. It replays the selected generation
-before registering a fresh mount. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
+before registering a fresh mount. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-data-voter)
 exercises real disk exhaustion on an isolated macOS filesystem and checks
 writes through the recovered voter before and after a cold restart. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
 checks real WAL exhaustion and mutation outcome headers. After space

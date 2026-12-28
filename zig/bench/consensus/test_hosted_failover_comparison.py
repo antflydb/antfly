@@ -20,6 +20,7 @@ from hosted_catalog_recovery import (
     CrashRead,
     UnconfirmedIncrement,
     assert_mixed_document,
+    assert_storage_error_transport,
     catalog_sequence_identities,
     check_counter_history,
     crash_payload,
@@ -158,6 +159,24 @@ class RecoverySnapshotTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_pressure_recovery_rejects_lost_callback_errors_after_fault(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "voter.log"
+            before = b"runtime boundary unclassified error=Earlier\n"
+            log.write_bytes(before + b"apply deferred err=ApplyStorageFull\n")
+            assert_storage_error_transport(log, len(before))
+            for marker in (
+                b"runtime boundary unclassified error=ApplyStorageFull",
+                b"untransportable error method=replicated_work err=RecoveryRequired",
+                b"RuntimeBoundaryFailure",
+            ):
+                with self.subTest(marker=marker), self.assertRaises(AssertionError):
+                    log.write_bytes(before + marker + b"\n" + b"other\n" * 1024)
+                    assert_storage_error_transport(log, len(before))
+            log.write_bytes(b"")
+            with self.assertRaisesRegex(AssertionError, "truncated"):
+                assert_storage_error_transport(log, len(before))
+
     def test_catalog_totals_keep_rare_retries_and_unknowns_separate(self):
         clean = {
             "count": 64,
