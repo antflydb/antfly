@@ -1105,7 +1105,11 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
         self.lazy_host_store != null or // Paired source addresses must remain immutable.
         !lightOnDevice(self).portableKernels() or
         request.rows == 0 or request.rows > 8192 or request.activation != .silu or
-        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return null;
+        // A plan segment's recording captures it as the bounded decode
+        // graph's does: declining inside one made the planned step's
+        // recording diverge from its guide (`PlanDiverged at gatedFfnNoBias`)
+        // and every step run unrecorded.
+        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self) and !self.plan_frame.active)) return null;
     if (self.derived_weights_retiring) return null;
     const rows = request.rows;
     const hidden = request.hidden_size;
