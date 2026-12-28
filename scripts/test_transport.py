@@ -1111,6 +1111,13 @@ def shared_proxy_routes(gcs, s3):
         ("same_session", True),
         ("later_session", False),
         ("other_deployment_session", False),
+        ("split_leaf", True),
+        ("split_both", True),
+        ("split_issuer", True),
+        ("split_instance", True),
+        ("split_compatible", False),
+        ("split_different_session", False),
+        ("later_split_leaf", False),
     ],
 )
 def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
@@ -1184,7 +1191,7 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
             client_build_sha256="4" * 64,
         )
     events["hops"][0]["server_signature"] = (
-        "ML-DSA-87" if claim == "compatible" else "ML-DSA-65"
+        "ML-DSA-87" if claim in ("compatible", "split_compatible") else "ML-DSA-65"
     )
     google_route = plan, events
     connection = events["hops"][0]["connection_id"]
@@ -1209,23 +1216,50 @@ def test_fleet_reconciles_tls_identities_across_gcs_and_s3(
     plan, events = fixture["plan"], fixture["evidence"]
     for index, doc in enumerate((plan, events)):
         hop = doc["hops"][0]
-        if claim in ("instance", "later_build", "independent_deployment"):
+        if claim in (
+            "instance",
+            "split_instance",
+            "later_build",
+            "independent_deployment",
+        ):
             hop.update(client_instance_id="restore", client_build_sha256="6" * 64)
-        elif claim.endswith("_session"):
+        elif claim in ("same_session", "later_session", "other_deployment_session"):
             if index:
                 hop["connection_id"] = connection
         elif claim == "mutual_tls":
             hop["mutual_tls"] = mutual_tls[index]["hops"][1]["mutual_tls"]
-        elif claim in ("issuer_rotation", "no_chain_claim"):
+        elif claim in ("issuer_rotation", "no_chain_claim", "split_issuer"):
             hop["issuer_rotation"] = rotation[index]["hops"][1]["issuer_rotation"]
             if index:
-                hop["chain_mldsa87"] = claim == "issuer_rotation"
+                hop["chain_mldsa87"] = claim != "no_chain_claim"
         else:
             hop["server_spki_sha256"] = (
                 "7" * 64 if claim in ("different_key", "shared_proxy") else key
             )
             if index:
                 hop["server_signature"] = "ML-DSA-87"
+    if "split_" in claim:
+        # The provider's own plan pins the identity. Only the other
+        # collector records the signature, chain or build on that session.
+        pin, observation = {
+            "split_instance": ("client_instance_id", "client_build_sha256"),
+            "split_issuer": ("issuer_rotation", "chain_mldsa87"),
+        }.get(claim, ("server_spki_sha256", "server_signature"))
+
+        def split(primary, other):
+            for original, overlap in zip(primary, other):
+                source = original["hops"][0]
+                shared = dict(source)
+                for field in ("probe_id", "client_request", "server_request", pin):
+                    del shared[field]
+                source.pop(observation, None)
+                if "connection_id" in shared and claim == "split_different_session":
+                    shared["connection_id"] = "independent"
+                overlap["hops"].append(shared)
+
+        split((plan, events), google_route)
+        if claim == "split_both":
+            split(google_route, (plan, events))
     if claim == "shared_proxy":
         google_route = shared_proxy_routes(google_route, (plan, events))
         plan, events = google_route

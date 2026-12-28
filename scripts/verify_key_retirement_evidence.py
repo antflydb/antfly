@@ -88,6 +88,7 @@ from recovery import (
     s3_transport,
     tenant_backups,
     tenant_restore,
+    transport,
     voter_rotation,
 )
 from recovery.archives import (
@@ -1147,6 +1148,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                     # Independent pins must appear in every complete walk,
                     # regardless of the order of three or more scopes.
                     bindings[digest] &= binding
+    conflicts.update(transport.identity_conflicts(bindings, conflicts))
     conflicts.update(predecessor_conflicts(bindings))
     conflicts.update(inventory_walk_conflicts(bindings, conflicts))
     if conflicts:

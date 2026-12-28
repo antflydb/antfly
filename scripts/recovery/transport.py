@@ -185,14 +185,6 @@ def identity_bindings(verified):
     """Reconcile TLS identities within a plan and across independent fleet scopes."""
     bindings = {}
 
-    def bind(spki, signature, name):
-        # The DER key identifies the ML-DSA parameter set regardless of
-        # service or role. Other keys can support several TLS schemes.
-        key = ("recovery_tls_spki", spki)
-        family = signature if signature in _MLDSA_SIGNATURES else "other"
-        if bindings.setdefault(key, family) != family:
-            raise ValueError(f"conflicting ML-DSA signatures for pinned SPKI on {name}")
-
     for row in verified["verified_hops"]:
         # Overlapping inventories can describe one TLS session under
         # different hop IDs. Its endpoints and negotiated parameters are
@@ -224,32 +216,75 @@ def identity_bindings(verified):
             bindings[(*session, "issuer")] = row["issuer_rotation"][
                 "active_spki_sha256"
             ]
-        # A process can be both client and server. Its build may change
-        # between drills, whereas the key's parameter set never changes.
-        for side in ("client", "server"):
-            instance = row.get(side + "_instance_id")
-            build = row.get(side + "_build_sha256")
-            if instance and build:
-                key = (
-                    "recovery_tls_build",
-                    verified["deployment"],
-                    verified["run_id"],
-                    row[side],
-                    instance,
+        for key, value, fields in _session_claims(session, bindings):
+            if bindings.setdefault(key, value) == value:
+                continue
+            if key[0] == "recovery_tls_build":
+                raise ValueError(
+                    f"conflicting builds for {fields[0][-1]} on {row['id']}"
                 )
-                if bindings.setdefault(key, build) != build:
-                    raise ValueError(
-                        f"conflicting builds for {side}_instance_id on {row['id']}"
-                    )
-        if "server_spki_sha256" in row and "server_signature" in row:
-            bind(row["server_spki_sha256"], row["server_signature"], row["id"])
-        if "mutual_tls" in row:
-            proof = row["mutual_tls"]
-            bind(proof["client_spki_sha256"], proof["client_signature"], row["id"])
-        # A rejected issuer control makes no positive signature claim.
-        if "issuer_rotation" in row and row.get("chain_mldsa87") is True:
-            bind(row["issuer_rotation"]["active_spki_sha256"], "ML-DSA-87", row["id"])
+            raise ValueError(
+                f"conflicting ML-DSA signatures for pinned SPKI on {row['id']}"
+            )
     return bindings
+
+
+def _session_claims(session, bindings):
+    """Derive identities and retain the observations that establish each one."""
+    _, deployment, run, _ = session
+    _, client, server, _, _ = bindings[session]
+    # A process can be both client and server. Its build can change
+    # between runs, whereas the key's parameter set never changes.
+    for side, role in (("client", client), ("server", server)):
+        instance = (*session, side + "_instance_id")
+        build = (*session, side + "_build_sha256")
+        if instance in bindings and build in bindings:
+            key = ("recovery_tls_build", deployment, run, role, bindings[instance])
+            yield key, bindings[build], (instance, build)
+    leaf = (*session, "server_spki_sha256")
+    signature = (*session, "server_signature")
+    if leaf in bindings and signature in bindings:
+        # Other keys can support several TLS schemes.
+        algorithm = bindings[signature]
+        family = algorithm if algorithm in _MLDSA_SIGNATURES else "other"
+        yield ("recovery_tls_spki", bindings[leaf]), family, (leaf, signature)
+    mutual = (*session, "client_spki")
+    if mutual in bindings:
+        # _mutual_tls requires a verified ML-DSA-87 client signature.
+        yield ("recovery_tls_spki", bindings[mutual]), "ML-DSA-87", (mutual,)
+    issuer = (*session, "issuer")
+    chain = (*session, "chain_mldsa87")
+    if issuer in bindings and bindings.get(chain) is True:
+        # A rejected issuer control makes no positive signature claim.
+        yield ("recovery_tls_spki", bindings[issuer]), "ML-DSA-87", (issuer, chain)
+
+
+def identity_conflicts(bindings, existing):
+    """Join observations of the same session across independently pinned plans.
+
+    One collector may pin a leaf while another records its signature.
+    Compare the combined claims with one another and with direct claims
+    from complete observations. Attribute conflicts to all contributors.
+    """
+    claims, origins, conflicts = {}, defaultdict(set), set()
+    for session in bindings:
+        if (
+            not isinstance(session, tuple)
+            or len(session) != 4
+            or session[0] != "recovery_tls_session"
+            or session in existing
+        ):
+            continue
+        for key, value, fields in _session_claims(session, bindings):
+            if not existing.isdisjoint(fields):
+                continue
+            origins[key].update(fields)
+            if (
+                key in existing
+                or claims.setdefault(key, bindings.get(key, value)) != value
+            ):
+                conflicts.add(key)
+    return conflicts | {field for key in conflicts for field in origins[key]}
 
 
 def _verified_endpoints(hop, row):
