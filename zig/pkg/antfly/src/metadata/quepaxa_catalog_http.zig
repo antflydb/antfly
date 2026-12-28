@@ -754,14 +754,15 @@ fn AdapterFor(comptime Group: type) type {
                     try self.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
             }
 
-            fn sequenceDecoderActive(self: *@This(), version: u16) !bool {
-                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return false;
-                return Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version));
+            fn activatedDecoderVersion(self: *@This(), required: u16) !?u16 {
+                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return null;
+                if (Catalog.catalogDecoderVersion(active.version) == null or !active.satisfies(self.group.topologyActivation(required))) return null;
+                return active.version;
             }
 
             pub fn sqlSequenceDecoderActive(self: *@This(), request: operation.RequestContext) !bool {
                 try request.ensureActive();
-                return self.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version);
+                return try self.activatedDecoderVersion(topology_protocol.sql_sequence_catalog_version) != null;
             }
 
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -770,7 +771,7 @@ fn AdapterFor(comptime Group: type) type {
                 // A durable activation proves decoder readiness for this
                 // membership. Mutations still acquire a fresh applied cut
                 // before previewing and proposing the user's command.
-                if (try self.sequenceDecoderActive(version)) return request.ensureActive();
+                if (try self.activatedDecoderVersion(version) != null) return request.ensureActive();
                 return self.ensureCatalogDecoderActivation(request, version);
             }
 
@@ -1806,11 +1807,16 @@ fn AdapterFor(comptime Group: type) type {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    // A definite decoder refusal leaves an older voter at
-                    // its prior floor. All other errors stop this enrollment.
+                    // Only a definite incompatibility allows enrolling an
+                    // older floor. A lost peer may block an upgrade without
+                    // invalidating a floor already committed for this roster.
                     const activated = if (comptime required_version == topology_protocol.privacy_version)
                         session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version) catch |err| switch (err) {
                             error.TableTopologyProtocolUpgradeRequired => try session.ensureDecoderActivation(required_version),
+                            error.MetadataMutationNotApplied => existing: {
+                                try session.ensureLinearizableReadWithContext(request);
+                                break :existing (try session.activatedDecoderVersion(required_version)) orelse return err;
+                            },
                             else => return err,
                         }
                     else

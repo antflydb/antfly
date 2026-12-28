@@ -395,6 +395,54 @@ test "QuePaxa HTTP graph journal readiness certifies the current voter set and r
     try std.testing.expectError(error.MetadataSnapshotUnavailable, source.ensureGraphPublicationJournalReadiness(.{}));
 }
 
+test "QuePaxa HTTP store readiness can report a committed floor during an outage but cannot enroll one" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const wire = antfly.metadata.topology_protocol;
+    const group = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/store-readiness", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try first.activate();
+    const source = antfly.metadata.quepaxa_catalog_http.adminSource(&first);
+    for (&cluster.peers, 0..) |*peer, i| {
+        peer.mutex.lockUncancelable(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        peer.config.decoder_version = if (i == 2) catalog.restore_activation_decoder_version - 1 else wire.split_vector_bootstrap_version;
+    }
+    const route = &cluster.peers[0].config.endpoints[2];
+    const endpoint = route.*;
+    route.* = "";
+    try std.testing.expectError(error.MetadataMutationNotApplied, source.ensureStoreRootReadiness(.{}));
+    try std.testing.expectEqual(null, try store.topologyActivation(group));
+    route.* = endpoint;
+    const lower = try source.ensureStoreRootReadiness(.{});
+    try std.testing.expectEqual(wire.privacy_version, lower.activated_version);
+    const cut = try first.readCut();
+    route.* = "";
+    try std.testing.expectEqualDeep(lower, try source.ensureStoreRootReadiness(.{}));
+    try std.testing.expectEqual(cut.index, (try first.readCut()).index);
+    try std.testing.expectEqualDeep(first.topologyActivation(wire.privacy_version), (try store.topologyActivation(group)).?);
+    {
+        const last = &cluster.peers[2];
+        last.mutex.lockUncancelable(last.io);
+        defer last.mutex.unlock(last.io);
+        last.config.decoder_version = wire.split_vector_bootstrap_version;
+    }
+    route.* = endpoint;
+    const upgraded = try source.ensureStoreRootReadiness(.{});
+    try std.testing.expectEqual(wire.split_vector_bootstrap_version, upgraded.activated_version);
+    cluster.stop(1);
+    cluster.stop(2);
+    first.max_rounds = 2;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, source.ensureStoreRootReadiness(.{}));
+}
+
 test "QuePaxa HTTP managed routing and enrollment reads require admin and a live quorum" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
@@ -5045,6 +5093,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const refreshed = (try hosts[1].?.voter.catalog.store.readStoreGroupFacts(a, group, registration.store_id)).?;
     defer antfly.metadata.table_manager.freeStore(a, refreshed);
     try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
+    phase.* = "store readiness on a surviving quorum";
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
     try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
     try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
