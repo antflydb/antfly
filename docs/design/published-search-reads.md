@@ -51,6 +51,18 @@ workloads and report outliers separately from correctness failures.
   history submission through protocol preflight. The stripped debug
   server also passed all three ten-second isolation cases. A sibling
   shard made progress while row application, commit or projection paused.
+- [x] Run 2116 passed six decision-floor live/restart cases, four
+  grouped histogram and minimum-revision cases, and five multi-node
+  activation cases across Raft and QuePaxa. Single-range and disjoint
+  placements are included. Owner replacement, restore timeline isolation
+  and catalog activation passed on a replicated cluster. The storage
+  changes below postdate this run.
+- [ ] Qualify the integrated repair, prefix and scheduling fixes.
+  Require the old rows and ordinals throughout a pinned page, then the
+  new hourly count after replay. Both builds of a replacement must
+  converge while queries succeed. Verify zero backend acquisitions
+  for unpinned LSM mutations and successful local prefix reuse on both
+  engines. Run all of these on the same binary as the recovery checks.
 - [x] Run 2116clock on the integration branch passed 177 offline checks
   with six skipped and 36 live cases excluded. Convergence checks under
   compiler load remain ineligible for release timing.

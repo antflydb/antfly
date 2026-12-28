@@ -9,6 +9,49 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Integration through `23f5333abc` introduces a pinned rebuild page
+  and an `index_repair` span. The page uses the source transaction for
+  postimages and ordinal lookup and the destination transaction for
+  the shadow's own accumulated facts. Each slow record splits setup,
+  open, snapshot, scan, capacity, apply, checkpoint, catch-up, drain,
+  publication and cleanup time. Per-phase intervals are disjoint.
+  CPU, WAL and backend wait counters overlap these intervals.
+  Repair now attempts primary exclusion after draining workers and
+  releases it before successful teardown. Re-run the repair ladder
+  before attributing an availability or latency improvement.
+- The stripped 2116 suite on `4ee76cda07` stopped in the idle-close
+  schedule and exposed two stale test call sites. With two alternating
+  clocks and a higher outlier, promoting a logical suffix could discard
+  a usable lower assignment. A separate schedule hid the next future
+  tick behind a higher previous attempt. `50b08a3cb1` and
+  `84bdc4b215` retain bounded scheduling hints. Admission still checks
+  the live owner and completed prefix. Hints never certify visibility.
+  The standalone schedule model passed after these changes. Repeat
+  the Zig suite including follower acknowledgments and the mounted
+  handoff. Run 2116rpass25 passed 179 offline harness checks, skipped
+  six and deselected 36 live cases.
+- Run 2116 on the same stripped Debug server passed the six
+  `hourly_decision_floor` cases (live, inline and four restart cuts),
+  both grouped and both minimum-revision checks. Five mounted
+  fixtures passed, including both single-range variants, Raft,
+  QuePaxa and disjoint placements. The 8,192-row, four-shard cases
+  completed 40 replacements each with 1,289 indexed, 1,107 plain
+  and 840 bounded-scan reads. All decisions retired. The bounded scan
+  first returned `capacity_unavailable` below the 16 GiB free-space
+  guard and passed on a fresh fixture with 39 GiB free. This is
+  correctness evidence under load. Exclude all these runs from p99
+  comparisons.
+- On 2116, `hourly_statement_versions[backfill-8192-4-0]` failed
+  independently of that disk guard. One run timed out in the second
+  activation with 42,552,930,304 bytes free. A separate traced run
+  stayed on exact fallback for 180 reads in the first activation.
+  The 46 repair calls accounted for 65 seconds of cumulative owner
+  reconciliation time across four groups. This does not isolate
+  the time within a page. Keep both failures open through integrated
+  qualification. The medium comparison also timed out on its first
+  5,000-row seed under compiler load. It returned no receipt. Repeat
+  under controlled conditions without changing the deadline.
+
 - Run 2116 on `4ee76cda07` passed the three independent ordered-worker
   isolation cases. Each holds one of rows, commit and projection for
   ten seconds while a sibling completes an indexed write, a read barrier
