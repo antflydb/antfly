@@ -95,6 +95,9 @@ def test_precommit_read_retry_requires_idle_statement_without_receipt():
     for change in (
         {"rows": []},
         {"rows_affected": 1},
+        {"mutation_outcome": "unknown"},
+        {"admission_outcome": "admitted"},
+        {"status": "committed"},
         {"catalog_receipt": {}},
         {"ddl_receipt": {}},
         {"code": "57014"},
