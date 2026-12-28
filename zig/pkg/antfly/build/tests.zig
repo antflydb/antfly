@@ -5274,6 +5274,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "initial foreign-key create distinguishes unknown admission",
             "FK publication distinguishes unavailable preflight",
             "api http server serves table create and drop",
+            "tenant transaction reconciles a concurrent winner",
+            "tenant transaction only retries proven refusals",
             "api restore rollback ",
             "api http server durability-pending restore preserves committed metadata",
             "busy staged restore owner retains its pinned attempt",
