@@ -309,6 +309,8 @@ def test_default_text_index_tracks_chunks_without_a_named_consumer(stateful_api)
     assert api.put(path, {**config, "chunk_size": 96}) == {}
     disabled = api._request("PUT", path, {**config, "full_text_index": False})
     assert disabled.status_code == 409, disabled.text
+    assert disabled.json()["error"] == "artifact_producer_in_use"
+    assert disabled.json()["retryable"] is False
     removed = api._request("DELETE", path)
     assert removed.status_code == 409, removed.text
     check("firstterm")

@@ -2594,6 +2594,8 @@ def test_mutable_table_chunker_full_text_index_persists_chunks(
     path = f"/tables/{table_name}/indexes/{index_name}"
     removed = stateful_api._request("DELETE", path)
     assert removed.status_code == 409, removed.text
+    assert removed.json()["error"] == "artifact_dependency_conflict"
+    assert removed.json()["retryable"] is False
     stateful_api.delete_index(table_name, "full_text_index_v0")
     stateful_api.delete_index(table_name, index_name)
 

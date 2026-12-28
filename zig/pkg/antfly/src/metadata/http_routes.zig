@@ -15,6 +15,20 @@
 
 const std = @import("std");
 
+/// A definite definition rejection is safe to surface to the caller. Its
+/// identity must survive forwarding so it cannot turn into a retryable CAS race.
+pub const definition_conflicts = [_]anyerror{
+    error.IndexReferencedByAlias,
+    error.IndexAliasGraphConflict,
+    error.EnrichmentInUse,
+    error.PrivacyManagedGraph,
+    error.PrivacyUnknownArtifactSource,
+};
+
+pub fn isDefinitionConflict(err: anyerror) bool {
+    return std.mem.indexOfScalar(anyerror, &definition_conflicts, err) != null;
+}
+
 pub const TableMutationKind = enum {
     create_table,
     drop_table,
