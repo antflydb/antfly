@@ -46,6 +46,10 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
+- [x] Run 2116 on `4ee76cda07` passed 39 data-runtime checks and four
+  implementation checks with no leaks, including the real ordered
+  history submission through protocol preflight.
+
 - [x] Run 2115py2 at `3726578532` passed 159 offline checks on
   progress, deadlines, cadence, failure accounting and timing windows.
   Six were skipped and 36 live cases excluded. The joined OpenAPI and
@@ -68,9 +72,10 @@ workloads and report outliers separately from correctness failures.
   reopened parent must reject re-copy and cancellation, allow finalization
   and accept a higher sequence. An empty left half and an abandoned
   reservation must never advance either side beyond committed progress.
-- [ ] Repeat all 39 data-runtime cases after the history fixture repair.
-  Require the real routed write to pass directory transfer preflight.
-  Verify a held owner registry defers a clock sample, pending owner
+- [ ] At `2de3757ca7` or later, verify failed standalone copies cannot
+  finalize, pending votes block copying, child writes survive reopening
+  and streaming splits still journal moved writes. Check empty cuts.
+- [ ] Verify a held owner registry defers a clock sample, pending owner
   retirement completes on control and disconnected samples are discarded.
 - [ ] Verify that the final ranked pin rejects a disconnected or
   expired request and releases both the capture and rejected reader.
@@ -99,6 +104,11 @@ workloads and report outliers separately from correctness failures.
   pending decisions need a usable revision. Check empty, mismatched
   and lost replies as well as cancellation during final confirmation.
   No failed observation may erase a commit or weaken an indexed write.
+- [ ] Verify `e954923584` and `384a79a1dd` on both consensus engines.
+  Only fully delivered local decisions may skip a second quorum read.
+  Confirm the source and publication cuts survive canceled wait slices
+  and reject a different root. Count successful bindings and fallbacks.
+
 - [ ] Remount the final QuePaxa owner at a fixed physical clock.
   Reject the stale proof, then advance through the pending logical
   counter exactly once without a new user write.

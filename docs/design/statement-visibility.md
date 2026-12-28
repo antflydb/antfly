@@ -411,6 +411,23 @@ Do not defer participant delivery or the requested index barrier on
 this basis. Capacity exhaustion, failed dispatch and owners without
 recovery still require an explicit fallback.
 
+A fully delivered timeline transaction may reuse its committed participant
+on the projection pass. This optimization is local to the synchronous
+caller. Keep the original delivery route in that call only and discard the
+hint on forwarding. Admit the current decision descriptor normally. Check
+the matching transaction, roster position, commit version and unretired
+outcome against the current Raft prefix or mounted QuePaxa prefix. A
+partial delivery, missing record or topology change still needs ordinary
+confirmation or recovery. This path cannot decide or acknowledge a write.
+
+Kernel owner ABI 157 returns the local journal sequence alongside a live
+participant. Validate it in the same primary read and bind it to the
+physical root. A lease change must preserve the root, the timeout and any
+publication cut already captured for grouped enrichment. Without sequence
+evidence, capture the current owner head once. A replacement root requires
+a new observation. Never send a local replay position as a peer receipt
+or a logical revision.
+
 ### Cold recovery and coverage
 
 In the participant-coordinator protocol the durable BEGIN roster fixes
@@ -1458,6 +1475,25 @@ Check that ordinary reads append zero metadata commands and that idle
 frontiers advance. Compare #2164 hourly buckets and batch versions with an
 exact statement oracle under ingestion and replacement on both branches.
 
+
+### Standalone copy and finalization
+
+A standalone split lacks the streamed handoff's delta receiver. Before
+copying, drain pending intents and record the split key and original
+bounds under apply. The parent continues reading its range and can write
+the retained half. It must reject writes and new votes for the moving
+half. After the child stores sync, mark the copy ready on the parent.
+Only then may finalization retire graph ownership and publish the smaller
+range. The caller can retry an interrupted copy or clear its incomplete
+intent. A ready child can already have independent writes. Resume
+finalization without recopying or canceling it.
+
+The parent stores copying and ready as private tags `0x80` and `0x81`
+within the existing split intent. Finish the split before downgrading.
+A legacy unmarked PREPARE has no proof of a complete standalone copy.
+Reconcile ownership before clearing that intent or starting a streamed
+handoff. Streamed splits keep their existing bootstrap and journal
+protocol. Unsplit stores retain their original format.
 
 ### Replacing an activated range
 

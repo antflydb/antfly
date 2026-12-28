@@ -9,6 +9,14 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2116 on `4ee76cda07` completed its data stage in 99 build steps.
+  The implementation suite passed four cases and the consumer suite
+  passed 39, including protocol compatibility, ordinary ordered history
+  with ReadIndex and recovery under capacity pressure. The later routed
+  delivery, journal targeting and standalone split commits need a fresh
+  build. This debug run under concurrent compiler load is ineligible for
+  latency comparisons.
+
 - Run 2114 on `38e28e1eff` failed four of 151 storage tests. The
   retained executable reproduced all four failures in 2114shortRed.
   Two parent split searches raised `IndexRebuilding`. The physical
