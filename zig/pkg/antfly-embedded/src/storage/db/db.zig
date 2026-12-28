@@ -111457,27 +111457,28 @@ test "db directory encryption binds index protection to the mounted primary acro
     }
 }
 
-test "db encrypted posting vector WAL close publishes the final same-source metadata extent" {
-    try checkEncryptedPostingWalClose(true);
+test "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const a = std.testing.allocator;
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    try checkEncryptedPostingWalClose(&ring, true);
+    try checkEncryptedPostingWalClose(&ring, false);
 }
 
-test "db encrypted posting vector WAL close binds the imported LSM sidecar without transferring mutation authority" {
-    try checkEncryptedPostingWalClose(false);
-}
-
-fn checkEncryptedPostingWalClose(authoritative: bool) !void {
+fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig").Keyring, authoritative: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const frames = @import("../protected_vector_wal.zig");
     const posting = @import("../posting_segment_store.zig");
     var dir = try TestDirectory.init("posting-close");
     defer dir.cleanup();
-    var keys = try TestDirectory.init("posting-close-ring");
-    defer keys.cleanup();
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data =
-        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
-    });
-    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
     var primary = db_config.primary_lsm_options_default;
     primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "posting-close", .index_format = .graph };
     var db = try DB.open(a, dir.path(), .{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false });
