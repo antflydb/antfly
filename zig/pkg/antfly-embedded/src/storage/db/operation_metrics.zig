@@ -17,7 +17,7 @@ const std = @import("std");
 
 /// One observation per completed operation, including failed work. These
 /// are process totals. Identities and per-shard details belong in traces.
-pub const Operation = enum { query, ranked_execution, write, recovery, replay, flush, compaction, statement_admission, temporal_scan, scheduler_wait, shard_execution, retained_rpc, retained_rpc_client, consensus_apply, consensus_projection, consensus_queue, transaction_commit, statement_close, statement_close_queue };
+pub const Operation = enum { query, ranked_execution, write, recovery, replay, flush, compaction, statement_admission, temporal_scan, scheduler_wait, shard_execution, retained_rpc, retained_rpc_client, consensus_apply, consensus_projection, consensus_queue, transaction_commit, statement_close, statement_close_queue, index_repair };
 
 const names = @typeInfo(Operation).@"enum".field_names;
 const bounds_ms = [_]u64{ 1, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2500, 5000, 10000, 30000 };

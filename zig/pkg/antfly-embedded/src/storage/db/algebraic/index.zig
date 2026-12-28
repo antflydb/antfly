@@ -3229,6 +3229,11 @@ pub const Index = struct {
                     if (key.len > 0 and key[0] == internal_keys.identity_namespace) return read.get(key);
                     if (!self.counts(key)) return error.InvalidAlgebraicStorage;
                 }
+                // A coalesced update and its fallback can probe the same missing
+                // fact. All mutations of counted keys refresh this cache.
+                if (self.prior_value_lengths.get(key)) |cached| {
+                    if (cached.value_len == null and self.counts(key)) return error.NotFound;
+                }
                 const value = self.inner.get(key) catch |err| switch (err) {
                     error.NotFound => {
                         if (self.counts(key)) try self.rememberValueLength(key, null);
@@ -3524,7 +3529,22 @@ pub const Index = struct {
         // its own write txn on another thread); the store is single-writer.
         // Scheduling runs after the lock is released — it only opens a read txn
         // and submits a job, and must not be held while doing so.
-        try self.applyBatchWritesLocked(store, batch, options);
+        try self.applyBatchWritesLocked(store, batch, options, null);
+        self.scheduleHllMaintenanceIfDirty(store);
+    }
+
+    /// A shadow page already owns the decoded postimages from its primary
+    /// transaction. Resolve ordinals against that same cut. Destination
+    /// facts, including prior pages, still belong to the writer's view.
+    pub fn applySnapshotPage(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        primary: *docstore_mod.DocStore.Txn,
+        batch: derived_types.DerivedBatch,
+    ) !void {
+        for (batch.documents) |doc| if (doc.action != .upsert or doc.cleaned_value == null)
+            return error.InvalidAlgebraicStorage;
+        try self.applyBatchWritesLocked(store, batch, .{ .batch_options = .{ .mode = .bulk_ingest } }, primary);
         self.scheduleHllMaintenanceIfDirty(store);
     }
 
@@ -3606,25 +3626,26 @@ pub const Index = struct {
         store: *docstore_mod.DocStore,
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
+        primary: ?*docstore_mod.DocStore.Txn,
     ) !void {
         if (builtin.is_test) if (self.test_hll_hooks) |hooks| hooks.foreground_lock(hooks.context);
         self.lockWrites();
         defer self.unlockWrites();
 
         if (self.canUseAppendOnlyBulkPath(batch, options) and try self.appendOnlyDocFactsAreMissing(store, batch)) {
-            return try self.applyAppendOnlyBatchWithOptions(store, batch, options);
+            return try self.applyAppendOnlyBatchWithOptions(store, batch, options, primary);
         }
 
         if (options.batch_options.mode == .bulk_ingest) {
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
             const scoped = projectionOptions(options.batch_options, batch);
-            var identity: ?docstore_mod.DocStore.Txn = if (scoped.write_domain == .projection) try store.beginReadTxn() else null;
+            var identity: ?docstore_mod.DocStore.Txn = if (primary == null and scoped.write_domain == .projection) try store.beginReadTxn() else null;
             defer if (identity) |*read| read.abort();
             var write_batch = try store.beginWriteBatchWithOptions(scoped);
             errdefer write_batch.abort();
             var accounting = try storage_accounting.txn(write_batch.asTxn());
-            accounting.projection_read = if (identity) |*read| read else null;
+            accounting.projection_read = if (identity) |*read| read else primary;
             defer accounting.deinit();
             try self.applyBatchMutationsWithTxn(&accounting, batch, options);
             try accounting.finish();
@@ -3839,16 +3860,17 @@ pub const Index = struct {
         store: *docstore_mod.DocStore,
         batch: derived_types.DerivedBatch,
         options: ApplyOptions,
+        primary: ?*docstore_mod.DocStore.Txn,
     ) !void {
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
         const scoped = projectionOptions(options.batch_options, batch);
-        var identity: ?docstore_mod.DocStore.Txn = if (scoped.write_domain == .projection) try store.beginReadTxn() else null;
+        var identity: ?docstore_mod.DocStore.Txn = if (primary == null and scoped.write_domain == .projection) try store.beginReadTxn() else null;
         defer if (identity) |*read| read.abort();
         var write_batch = try store.beginWriteBatchWithOptions(scoped);
         errdefer write_batch.abort();
         var accounting = try storage_accounting.txn(write_batch.asTxn());
-        accounting.projection_read = if (identity) |*read| read else null;
+        accounting.projection_read = if (identity) |*read| read else primary;
         defer accounting.deinit();
         const txn = &accounting;
         var accumulator = AppendOnlyAccumulator{};
@@ -21128,15 +21150,27 @@ test "algebraic storage accounting reuses transaction reads for updates" {
 
     const CountingTxn = struct {
         data_key: []const u8,
+        stored: ?[]const u8 = "old",
         get_count: usize = 0,
 
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
             self.get_count += 1;
-            if (std.mem.eql(u8, key, self.data_key)) return "old";
-            return error.NotFound;
+            if (!std.mem.eql(u8, key, self.data_key)) return error.NotFound;
+            return self.stored orelse error.NotFound;
         }
 
-        pub fn put(_: *@This(), _: []const u8, _: []const u8) !void {}
+        pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            self.data_key = key;
+            self.stored = value;
+        }
+
+        pub fn appendPut(self: *@This(), key: []const u8, value: []const u8) !void {
+            try self.put(key, value);
+        }
+
+        pub fn delete(self: *@This(), key: []const u8) !void {
+            if (std.mem.eql(u8, key, self.data_key)) self.stored = null;
+        }
     };
     var inner = CountingTxn{ .data_key = data_key };
     var accounting = try Index.StorageAccountingTxn(*CountingTxn).init(&idx, &inner);
@@ -21145,6 +21179,19 @@ test "algebraic storage accounting reuses transaction reads for updates" {
     _ = try accounting.get(data_key);
     try accounting.put(data_key, "replacement");
     try std.testing.expectEqual(@as(usize, 2), inner.get_count);
+
+    const fact_key = try idx.docFactKey("new");
+    defer alloc.free(fact_key);
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectEqual(@as(usize, 3), inner.get_count);
+    try accounting.put(fact_key, "");
+    try std.testing.expectEqualStrings("", try accounting.get(fact_key));
+    try accounting.delete(fact_key);
+    try std.testing.expectError(error.NotFound, accounting.get(fact_key));
+    try std.testing.expectEqual(@as(usize, 4), inner.get_count);
+    try accounting.appendPut(fact_key, "new");
+    try std.testing.expectEqualStrings("new", try accounting.get(fact_key));
 }
 
 test "algebraic storage accounting serializes concurrent generation writes" {

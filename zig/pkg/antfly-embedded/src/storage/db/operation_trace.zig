@@ -412,7 +412,69 @@ pub const ScanPhases = struct {
     }
 };
 
+/// Non-overlapping time spent rebuilding one generation during one turn.
+/// Count setup and teardown even for a yielded page. No row or index name
+/// is retained. The same span supplies the recorder, counters and slow log.
+pub const Repair = struct {
+    const Totals = struct {
+        prepare_ns: u64 = 0,
+        open_ns: u64 = 0,
+        snapshot_ns: u64 = 0,
+        scan_ns: u64 = 0,
+        capacity_ns: u64 = 0,
+        apply_ns: u64 = 0,
+        checkpoint_ns: u64 = 0,
+        catch_up_ns: u64 = 0,
+        drain_ns: u64 = 0,
+        publish_ns: u64 = 0,
+        cleanup_ns: u64 = 0,
+    };
+    const Phase = std.meta.FieldEnum(Totals);
+
+    span: Span,
+    totals: Totals = .{},
+    phase: Phase = .prepare_ns,
+    since: u64,
+
+    pub fn begin(shard: u64) Repair {
+        var span = Span.begin(.index_repair);
+        span.shard = shard;
+        return .{ .span = span, .since = span.start_ns };
+    }
+
+    fn advance(self: *Repair, next: Phase, now: u64) void {
+        const ns = now -| self.since;
+        switch (self.phase) {
+            inline else => |field| @field(self.totals, @tagName(field)) +|= ns,
+        }
+        self.phase = next;
+        self.since = @max(now, self.since);
+    }
+
+    pub fn enter(self: *Repair, next: Phase) void {
+        self.advance(next, time.monotonicNs());
+    }
+
+    pub fn finish(self: *Repair) void {
+        self.enter(.cleanup_ns);
+        self.span.repair = &self.totals;
+        self.span.finish(null);
+    }
+};
+
+test "execution separates queue and disjoint page costs across repair yields" {
+    var pass: Repair = .{ .span = undefined, .since = 5 };
+    pass.advance(.scan_ns, 12);
+    pass.advance(.apply_ns, 22);
+    pass.advance(.scan_ns, 29);
+    pass.advance(.apply_ns, 32);
+    pass.advance(.cleanup_ns, 34);
+    pass.advance(.cleanup_ns, 37);
+    try std.testing.expectEqualDeep(Repair.Totals{ .prepare_ns = 7, .scan_ns = 13, .apply_ns = 9, .cleanup_ns = 3 }, pass.totals);
+}
+
 pub const Span = struct {
+    repair: ?*const Repair.Totals = null,
     commit: ?*const Commit = null,
     scan: ?*const ScanPhases = null,
     op: metrics.Operation,
@@ -521,6 +583,7 @@ pub const Span = struct {
                 .transaction_commit => .transaction_commit,
                 .recovery => .transaction_resolution,
                 .replay => .index_replay,
+                .index_repair => .index_repair,
                 .flush => .flush,
                 .compaction => .compaction,
             },
@@ -562,6 +625,7 @@ pub const Span = struct {
             .execution = execution,
             .admission = admission,
             .recovery = self.recovery,
+            .repair = self.repair,
             .commit = self.commit,
             .scan = self.scan,
         });

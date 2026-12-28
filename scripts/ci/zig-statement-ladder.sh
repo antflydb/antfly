@@ -235,6 +235,9 @@ for required in \
     "io threaded visibility waits roll back a pause after cleanup retries are exhausted" \
     "lsm writer mutations avoid backend acquisition without a cursor snapshot" \
     "lsm remaining wins writer cursors pin base and promoted overlay roots" \
+    "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
+    "algebraic storage accounting reuses transaction reads for updates" \
+    "execution separates queue and disjoint page costs across repair yields" \
     "statement repair admits ranked captures during drain and teardown and yields before publication" \
     "statement repair retries missing worker after interrupted pointer activation" \
     "statement repair split drains foreground enrichment before consumers" \

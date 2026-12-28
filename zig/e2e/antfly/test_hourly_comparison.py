@@ -1443,7 +1443,7 @@ def debt_sample(server):
             values["capture_" + match[1] + "_total"] = int(match[2])
             continue
         match = re.fullmatch(
-            r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|statement_close|statement_close_queue|flush|compaction|recovery|replay)"\} ([0-9]+(?:\.[0-9]+)?)',
+            r'antfly_operation_duration_seconds_(count|sum)\{operation="(consensus_queue|consensus_apply|consensus_projection|statement_close|statement_close_queue|flush|compaction|recovery|replay|index_repair)"\} ([0-9]+(?:\.[0-9]+)?)',
             line,
         )
         if match:

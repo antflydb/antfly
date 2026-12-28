@@ -25732,6 +25732,24 @@ pub const DB = struct {
         yield_progress: *ShadowIndexReplacementResult,
     ) !ShadowIndexReplacementResult {
         if (comptime storage_engine.enabled) return storage_engine.call("rebuildIndexWithShadowReplacementOwned", .{ self, alloc, cfg, options, durable_repair_id, yield_progress });
+        var timings = @import("operation_trace.zig").Repair.begin(self.core.identity_namespace.shard_id);
+        defer timings.finish();
+        return self.rebuildShadowGeneration(alloc, cfg, options, durable_repair_id, yield_progress, &timings) catch |failure| {
+            // A budget yield is a successful handoff to the next turn.
+            if (failure != error.RepairActivationBudgetExhausted) timings.span.failure = failure;
+            return failure;
+        };
+    }
+
+    fn rebuildShadowGeneration(
+        self: *DB,
+        alloc: Allocator,
+        cfg: types.IndexConfig,
+        options: types.ArtifactRepairRunOptions,
+        durable_repair_id: ?u128,
+        yield_progress: *ShadowIndexReplacementResult,
+        timings: *@import("operation_trace.zig").Repair,
+    ) !ShadowIndexReplacementResult {
         try checkArtifactRepairCancelled(options);
         const working_set_plan = if (self.core.index_manager.resource_manager) |manager|
             try repairWorkingSetPlan(alloc, manager, cfg)
@@ -25930,6 +25948,7 @@ pub const DB = struct {
         };
         defer alloc.free(source_projection.range.start);
         defer alloc.free(source_projection.range.end);
+        timings.enter(.open_ns);
         var shadow_manager = try self.core.primary_store_owner.storageMount().openIndexes(
             self.core.index_manager.alloc,
             shadow_base,
@@ -25962,6 +25981,7 @@ pub const DB = struct {
         };
         var shadow_manager_open = true;
         defer if (shadow_manager_open) {
+            timings.enter(.cleanup_ns);
             shadow_manager.transferLsmOwnerCloneStatsTo(self.core.index_manager) catch |err| {
                 std.log.warn("failed to preserve shadow LSM clone attribution index={s} err={s}", .{
                     cfg.name,
@@ -25986,6 +26006,7 @@ pub const DB = struct {
             try AuthoredVectorCoverage.init(self, alloc, cfg)
         else
             null;
+        timings.enter(.snapshot_ns);
         var shadow_ctx = AsyncContext{
             .alloc = alloc,
             .io = self.backend_runtime.io(),
@@ -26174,7 +26195,9 @@ pub const DB = struct {
                             else
                                 256,
                             build_resume_key,
+                            timings,
                         );
+                        timings.enter(.checkpoint_ns);
                         defer slice.deinit(alloc);
                         const count = persisted_build_reprocessed +| @as(u64, @intCast(slice.rebuilt));
                         if (!slice.complete()) {
@@ -26226,6 +26249,7 @@ pub const DB = struct {
                 }
             }
         }
+        timings.enter(.checkpoint_ns);
         if (completed_snapshot_build) {
             try checkArtifactRepairCancelled(options);
             try checkpointShadowReplacement(&shadow_manager, index_ref, build_floor_sequence);
@@ -26254,6 +26278,7 @@ pub const DB = struct {
         var catch_up_start_sequence = build_floor_sequence;
         var catch_up_start_ns = self.repairPacingNowNs();
         const initial_catch_up_target = self.core.nextDerivedSequence();
+        timings.enter(.catch_up_ns);
         const initial_catch_up = try self.catchUpShadowReplacementUntil(
             alloc,
             &shadow_manager,
@@ -26466,6 +26491,7 @@ pub const DB = struct {
         // pause: this work has no catalog effect and may wait for an active
         // merge or compaction whose duration is not part of query downtime.
         var worker_paused = false;
+        timings.enter(.drain_ns);
         var structural_guard = try self.beginRepairActivation(cfg.name, &worker_paused);
         defer structural_guard.deinit();
         // Catalog ownership spans pause through resume. Otherwise a split
@@ -26478,6 +26504,7 @@ pub const DB = struct {
         defer if (worker_paused) self.executor.resumeRepairedWorker(cfg.name, activation);
         const activation_started_ns = self.repairPacingNowNs();
         const activation_deadline_ns = activation_started_ns +| max_activation_pause_ns;
+        timings.enter(.publish_ns);
         if (!structural_guard.acquireRepairPublicationUntil(activation_deadline_ns)) {
             return error.RepairActivationBudgetExhausted;
         }
@@ -26703,6 +26730,7 @@ pub const DB = struct {
         self.core.unlockApply();
         apply_lock_held = false;
         structural_guard.releaseRepairPublication();
+        timings.enter(.cleanup_ns);
         if (retired_generation) |*retired| {
             self.core.index_manager.destroyDetachedReplacementIndex(retired);
             retired_generation = null;
@@ -87372,6 +87400,7 @@ const AlgebraicRebuildPage = struct {
     alloc: Allocator,
     index_manager: *index_manager_mod.IndexManager,
     batch_size: usize,
+    visited: usize = 0,
     documents: std.ArrayListUnmanaged(derived_types.DerivedDocument) = .empty,
     resume_key: ?[]u8 = null,
 
@@ -87388,19 +87417,122 @@ const AlgebraicRebuildPage = struct {
         {
             const logical_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(state.alloc, key)) orelse
                 return .@"continue";
-            errdefer state.alloc.free(logical_key);
-            const cleaned_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
-            errdefer state.alloc.free(cleaned_value);
-            try state.documents.append(state.alloc, .{
-                .key = logical_key,
-                .cleaned_value = cleaned_value,
-            });
+            if (replayDocumentKeyInRange(state.index_manager.byte_range, logical_key)) {
+                errdefer state.alloc.free(logical_key);
+                const cleaned_value = try state.index_manager.materializeStoredValueAlloc(state.alloc, key, value);
+                errdefer state.alloc.free(cleaned_value);
+                try state.documents.append(state.alloc, .{
+                    .key = logical_key,
+                    .cleaned_value = cleaned_value,
+                });
+            } else state.alloc.free(logical_key);
         }
-        if (state.documents.items.len < state.batch_size) return .@"continue";
+        // Charge rows outside this shard to the cursor budget as well.
+        state.visited += 1;
+        if (state.visited < state.batch_size) return .@"continue";
         state.resume_key = try state.alloc.dupe(u8, key);
         return .stop;
     }
 };
+
+test "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("repair-algebraic-pin");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const cfg = types.IndexConfig{ .name = "counts", .kind = .algebraic, .config_json =
+        \\{"version":1,"table":"docs","group_fields":[{"name":"category","path":"category","type":"string"}],"time_fields":[{"name":"at","path":"at","type":"timestamp"}],"materializations":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
+    };
+    const early = "{\"category\":\"before\",\"at\":\"2026-11-06T12:01:00Z\"}";
+    const late = "{\"category\":\"after\",\"at\":\"2026-11-06T13:02:00Z\"}";
+    try db.batch(.{
+        .writes = &.{ .{ .key = "a", .value = early }, .{ .key = "b", .value = early } },
+        .sync_level = .write,
+    });
+    const repair = (try db.admitManagedIndex(cfg)) orelse return error.TestUnexpectedResult;
+    var pin = try db.beginPinnedIndexRepairSnapshot(a, repair);
+    defer pin.deinit();
+    const first = (try doc_identity.lookupOrdinalTxn(a, &pin.txn, "a")) orelse return error.TestUnexpectedResult;
+    const removed = (try doc_identity.lookupOrdinalTxn(a, &pin.txn, "b")) orelse return error.TestUnexpectedResult;
+    const path = try std.fmt.allocPrint(a, "{s}/.repair-shadow-pinned-page", .{tmp.path()});
+    defer a.free(path);
+    var shadow = try index_manager_mod.IndexManager.initWithOptions(a, path, db.index_backends);
+    defer shadow.deinit();
+    shadow.setIo(db.backend_runtime.io());
+    shadow.updateRange(db.core.byteRange());
+    shadow.setSchemaRegistry(db.core.schema_registry);
+    try shadow.registerReplacementIndex(db.core.store, cfg);
+    const entry = shadow.algebraicIndex(cfg.name) orelse return error.TestUnexpectedResult;
+
+    try db.batch(.{
+        .writes = &.{ .{ .key = "a", .value = late }, .{ .key = "c", .value = late } },
+        .deletes = &.{"b"},
+        .sync_level = .write,
+    });
+    const target = db.core.nextDerivedSequence();
+    try std.testing.expect(target > pin.build_floor_sequence);
+    const inserted = blk: {
+        var current = try db.core.store.beginReadTxn();
+        defer current.abort();
+        break :blk (try doc_identity.lookupOrdinalTxn(a, &current, "c")) orelse return error.TestUnexpectedResult;
+    };
+
+    // Deletion preserves the stable forward mapping. Temporarily remove it
+    // from the live view so that reopening identity alone also fails the test.
+    const forward = try internal_keys.identityDocToOrdinalKeyAlloc(a, "b");
+    defer a.free(forward);
+    const mapping = (try pin.txn.get(forward))[0..4].*;
+    try db.core.store.delete(forward);
+    {
+        var ctx = AsyncContext{
+            .alloc = a,
+            .io = db.backend_runtime.io(),
+            .store = db.core.store,
+            .index_manager = &shadow,
+            .apply_mutex = db.async_context.apply_mutex,
+            .snapshot_read_txn = &pin.txn,
+            .repair_sequence = pin.build_floor_sequence,
+        };
+        defer ctx.deinit(a);
+        var page = try rebuildAlgebraicIndexFromSnapshotSliceContext(&ctx, cfg.name, 3, null, null);
+        defer page.deinit(a);
+        try std.testing.expect(page.complete());
+        try std.testing.expectEqual(2, page.rebuilt);
+    }
+    try db.core.store.put(forward, &mapping);
+
+    const Check = struct {
+        fn generation(index: *algebraic_mod.index.Index, store: *docstore_mod.DocStore, hour: []const u8, term: []const u8, left: u32, right: u32) !void {
+            const rows = try index.scanMaterializedExpressionEntriesForMaterialization(store, "h");
+            defer {
+                for (rows) |*row| row.deinit(std.testing.allocator);
+                std.testing.allocator.free(rows);
+            }
+            try std.testing.expectEqual(1, rows.len);
+            try std.testing.expectEqualStrings(hour, (try algebraic_mod.token.componentAt(rows[0].group_key, 0)).payload);
+            try std.testing.expectEqualStrings("2", rows[0].value);
+            // Inspect the private postings directly. A serving filter would
+            // deliberately mask b using the current primary's deletion state.
+            var filter = (try index.resolvedDocFilterForFilterJsonUncheckedAlloc(store, term, &.{})) orelse return error.TestUnexpectedResult;
+            defer filter.deinit(std.testing.allocator);
+            switch (filter.include) {
+                .ordinals => |ids| try std.testing.expectEqualSlices(u32, &.{ @min(left, right), @max(left, right) }, ids),
+                else => return error.ExpectedOrdinalDocSet,
+            }
+        }
+    };
+    try Check.generation(entry.index, db.core.store, "2026-11-06T12:00:00Z", "{\"term\":{\"category\":\"before\"}}", first, removed);
+    const ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = .algebraic };
+    try DB.checkpointShadowReplacement(&shadow, ref, pin.build_floor_sequence);
+    const replay = try db.catchUpShadowReplacementUntil(a, &shadow, ref, pin.build_floor_sequence, target, repair_completion_test_options, null, 0);
+    try std.testing.expectEqual(target, replay.applied_sequence);
+    try Check.generation(entry.index, db.core.store, "2026-11-06T13:00:00Z", "{\"term\":{\"category\":\"after\"}}", first, inserted);
+}
 
 test "statement repair rolls back a full algebraic page when the resume key cannot be allocated" {
     const a = std.testing.allocator;
@@ -87426,8 +87558,11 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
     index_name: []const u8,
     rebuild_batch_size: usize,
     resume_key: ?[]const u8,
+    timings: ?*@import("operation_trace.zig").Repair,
 ) !AlgebraicRebuildSliceResult {
     if (rebuild_batch_size == 0) return error.InvalidArgument;
+    const primary = ctx.snapshot_read_txn orelse return error.InvalidArgument;
+    const destination = ctx.index_manager.algebraicIndex(index_name) orelse return error.IndexNotFound;
     const upper = (try documentRangeUpperAlloc(ctx.alloc, "")) orelse return error.InvalidAppliedDataRange;
     defer ctx.alloc.free(upper);
     var lower = if (resume_key) |key| try ctx.alloc.dupe(u8, key) else try documentRangeLowerAlloc(ctx.alloc, "");
@@ -87443,8 +87578,9 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
             .batch_size = rebuild_batch_size,
         };
         defer state.deinit();
-        try scanStoreForRebuildContext(
-            ctx,
+        if (timings) |timer| timer.enter(.scan_ns);
+        try ctx.store.scanReadTxnWithContext(
+            primary,
             lower,
             upper,
             rebuildScanOptions(lower_exclusive, .primary),
@@ -87453,13 +87589,19 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
         );
         if (state.documents.items.len > 0) {
             try checkAsyncRepairCancelled(ctx);
+            if (timings) |timer| timer.enter(.capacity_ns);
             if (ctx.repair_options.capacity_check) |check| {
                 try check.current(try ctx.index_manager.activeIndexStorageBytes(index_name));
             }
-            try applyDerivedBatchToIndexContext(ctx, .{
+            // This is an unpublished shadow generation. The journal
+            // collector may reopen live primary rows when the tip moves.
+            // It is only appropriate for subsequent replay, never this scan.
+            if (timings) |timer| timer.enter(.apply_ns);
+            try destination.index.applySnapshotPage(ctx.store, primary, .{
                 .sequence = ctx.repair_sequence,
                 .documents = state.documents.items,
-            }, .{ .name = index_name, .kind = .algebraic });
+            });
+            if (timings) |timer| timer.enter(.capacity_ns);
             if (ctx.repair_options.capacity_check) |check| {
                 // Algebraic generations materialize in the primary store, not
                 // beneath the shadow marker directory. Reconcile the exact
@@ -87468,6 +87610,7 @@ fn rebuildAlgebraicIndexFromSnapshotSliceContext(
             }
             rebuilt += state.documents.items.len;
         }
+        if (timings) |timer| timer.enter(.cleanup_ns);
         const next_resume_key = state.resume_key orelse break;
         if (cooperative and ctx.repair_options.yield_check.?.requested()) {
             return .{
