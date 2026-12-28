@@ -1640,16 +1640,7 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const nonce = random.int(u64);
-            const prior = if (submitted) |observed| observed.* else false;
-            if (submitted) |observed| observed.* = true;
-            const index = self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds) catch |err| {
-                // A different value won this slot. Preserve any uncertainty
-                // from a previous attempt, but this one cannot have committed.
-                if (err == error.PrefixChanged) if (submitted) |sent| {
-                    sent.* = prior;
-                };
-                return err;
-            };
+            const index = try self.submitAfterObserved(cut.index, .{ .journal = nonce }, encoded, random, submitted);
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
             return self.captureReceipt(index, null, value);
         }
@@ -1670,19 +1661,32 @@ pub fn Group(comptime Peer: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             try context.ensureActive();
-            const prior = if (submitted) |observed| observed.* else false;
-            if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
-                self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
-                    // PrefixChanged proves a different command won this slot.
-                    if (err == error.PrefixChanged) if (submitted) |sent| {
-                        sent.* = prior;
-                    };
-                    return err;
-                }
-            else
-                try self.peer.submit(request_id, encoded, random, self.max_rounds);
+                try self.submitAfterObserved(cut, .{ .identified = request_id }, encoded, random, submitted)
+            else blk: {
+                if (submitted) |sent| sent.* = true;
+                break :blk try self.peer.submit(request_id, encoded, random, self.max_rounds);
+            };
             return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
+        }
+
+        const ProposalId = union(enum) { journal: u64, identified: u128 };
+
+        fn submitAfterObserved(self: *Self, cut: u64, id: ProposalId, encoded: []const u8, random: std.Random, submitted: ?*bool) !u64 {
+            const prior = if (submitted) |sent| sent.* else false;
+            if (submitted) |sent| sent.* = true;
+            const result = switch (id) {
+                .journal => |nonce| self.peer.submitSlotBoundAfter(cut, nonce, encoded, random, self.max_rounds),
+                .identified => |request_id| self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds),
+            };
+            return result catch |err| {
+                // A different value won this slot. Preserve uncertainty from
+                // any earlier attempt even if the cut moved after preflight.
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
+                return err;
+            };
         }
 
         fn captureReceipt(self: *Self, index: u64, request_id: ?u128, value: u256) !CommittedReceipt {
