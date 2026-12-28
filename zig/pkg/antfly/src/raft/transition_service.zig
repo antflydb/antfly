@@ -243,10 +243,16 @@ pub const TransitionService = struct {
             const prior = SplitAttempt.from(previous);
             if (prior.newerThan(attempt)) return;
             const observation_context_changed = !std.meta.eql(prior, attempt);
-            if (origin == .projection and !observation_context_changed) return;
             var effective_record = record;
             const rollback_requested =
                 previous.rollback_reason == null and record.rollback_reason != null;
+            if (origin == .projection and !observation_context_changed) {
+                // Polls do not drive the executor phase. They may be the only
+                // delivery of the controller's decision to cancel this copy.
+                if (!rollback_requested or previous.phase == .finalized or previous.phase == .rolled_back) return;
+                effective_record = previous;
+                effective_record.rollback_reason = record.rollback_reason;
+            }
             if (!observation_context_changed) {
                 if (previous.phase == .finalized or previous.phase == .rolled_back) {
                     // Terminal shard state is immutable for one attempt.

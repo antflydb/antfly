@@ -23500,6 +23500,23 @@ test "statement recovery rehydrates repeated split attempts without an empty pro
     try std.testing.expectEqual(200, worker.split_retries.get(id).?.retry_at_ms);
     try std.testing.expectEqual(300, worker.split_observation_retries.get(id).?.retry_at_ms);
 
+    // A newer rollback request can arrive on an otherwise stale projection.
+    // Preserve local copy progress and clear the forward retry exactly once.
+    var rollback = record;
+    var reason = "overtaken".*;
+    rollback.rollback_reason = &reason;
+    try Fixture.project(&svc, rollback);
+    @memset(&reason, 'x');
+    try std.testing.expectEqualStrings("overtaken", worker.splitRecord(id).?.rollback_reason.?);
+    try std.testing.expectEqual(.bootstrap_peer, worker.splitRecord(id).?.phase);
+    try std.testing.expect(!worker.split_retries.contains(id));
+    try worker.split_retries.put(a, id, .{ .failures = 1, .retry_at_ms = 400 });
+    try Fixture.project(&svc, record);
+    try Fixture.project(&svc, rollback);
+    try std.testing.expectEqualStrings("overtaken", worker.splitRecord(id).?.rollback_reason.?);
+    try std.testing.expectEqual(400, worker.split_retries.get(id).?.retry_at_ms);
+    try std.testing.expectEqual(300, worker.split_observation_retries.get(id).?.retry_at_ms);
+
     // A rollback and the next admission can both commit between two polls.
     const old = record;
     record.attempt_epoch = 2;
