@@ -9,6 +9,42 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2116 on `4ee76cda07` passed the three independent ordered-worker
+  isolation cases. Each holds one of rows, commit and projection for
+  ten seconds while a sibling completes an indexed write, a read barrier
+  and a histogram. Each also checks recovery without resubmitting the
+  parked write. Run the isolation step of `scripts/ci/zig-statement-ladder.sh`
+  on a stripped debug build with test faults enabled.
+  The one-shard `hourly_statement_versions[indexed-32000-1-80]` case
+  passed with local enrollment and no preinstalled timeline. All four
+  readers returned exact batches across 80 replacements. Of 851 reads,
+  818 were materialized and 33 used a scan while the index caught up.
+  Run 2116floorA stopped at the 20 GiB free-space check before any
+  decision-floor assertion. Its six cases provide no restart evidence.
+
+- Diagnostic runs 2104cpu23c through 2104cpu23e used optimized
+  `6a2410988a` with tracing disabled under compiler load. Seed
+  `hourly_config(shards, "distributed_fallback")` in 5,000-row fully
+  indexed batches and then alternate ordinary and compound hourly
+  queries without writers. These are medians in milliseconds from
+  six pairs at 12,000 rows and eight at 120,000. CPU sums shard
+  workers and wall time includes admission and response delivery.
+
+  | Rows | Shards | Forced wall | Admission | Execution | Worker CPU |
+  | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 12,000 | 1 | 152.87 | 2.96 | 124.12 | 34.25 |
+  | 12,000 | 16 | 49.49 | 5.13 | 37.44 | 35.59 |
+  | 120,000 | 16 | 1967.97 | 4.37 | 1947.75 | 491.88 |
+
+  The skewed 120,000-row ordinary route reported
+  `scan_temporal_materialization_declined` and a 24.3 ms median.
+  Exclude it from materialized timings. Run 2104cpu23b hit
+  `capacity_unavailable` below the storage free-space reserve.
+  In separate debug run 2110cpu23a on `6385a2a964` a 6,000-row shard
+  used one directory seek over 94 pages. Directory work took 7.8–17.6 ms
+  and filtering plus folding took 39.7–76.4 ms. Compare neither those
+  samples nor these medians with release p99 targets.
+
 - Run 2116 on `4ee76cda07` completed its data stage in 99 build steps.
   The implementation suite passed four cases and the consumer suite
   passed 39, including protocol compatibility, ordinary ordered history

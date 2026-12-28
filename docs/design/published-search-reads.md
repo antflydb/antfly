@@ -48,8 +48,12 @@ workloads and report outliers separately from correctness failures.
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
 - [x] Run 2116 on `4ee76cda07` passed 39 data-runtime checks and four
   implementation checks with no leaks, including the real ordered
-  history submission through protocol preflight.
-
+  history submission through protocol preflight. The stripped debug
+  server also passed all three ten-second isolation cases. A sibling
+  shard made progress while row application, commit or projection paused.
+- [x] Run 2116clock on the integration branch passed 177 offline checks
+  with six skipped and 36 live cases excluded. Convergence checks under
+  compiler load remain ineligible for release timing.
 - [x] Run 2115py2 at `3726578532` passed 159 offline checks on
   progress, deadlines, cadence, failure accounting and timing windows.
   Six were skipped and 36 live cases excluded. The joined OpenAPI and
@@ -89,6 +93,8 @@ workloads and report outliers separately from correctness failures.
   and dispatch. Require idle followers to avoid active retries. Test independent leaders with no shared memory, stationary and oscillating clocks,
   voter rotation and a later prepare that aborts. Require the restored
   committed row time and reject stale routes, seals and late replies.
+- [x] Run 2116indexA completed 80 indexed replacements over 32,000 rows
+  on one shard with 851 correct reads. Repeat on the integrated build.
 - [ ] Repeat the 32,000-row plain and indexed controls. Require every
   batch to finish without ambiguous outcomes or internal timeouts.
   Pause a caught-up worker and verify one pending journal record,
