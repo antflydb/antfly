@@ -125632,6 +125632,85 @@ test "db default full text index searches opted-in chunks with no other consumer
         try std.testing.expectEqual(2, results.hits.len);
         try std.testing.expectEqual(2, results.total_hits);
     }
+    // Exercise the query executor as well as the shaper. Its adaptive
+    // collection window covers both groups. Only the offset page may read
+    // parent bodies, including with a score tie at the boundary.
+    const Page = struct {
+        fn load(ctx: ?*anyopaque, alloc: Allocator, request: types.SearchRequest, ids: []const []const u8) ![]?[]u8 {
+            try std.testing.expectEqual(1, ids.len);
+            try std.testing.expectEqualStrings("before", ids[0]);
+            return loadParentStoredForSearchManyCallback(ctx, alloc, request, ids);
+        }
+        fn shape(ctx: ?*anyopaque, alloc: Allocator, request: types.SearchRequest, raw: types.SearchResult, members: bool) !types.SearchResult {
+            return db_query_result_shape.postprocessTextSearchResult(alloc, request, raw, members, .{
+                .ctx = ctx,
+                .is_visible = isVisibleSearchHitCallback,
+                .resolve_parent_id = resolveChunkParentIdCallback,
+                .load_parent_stored = loadParentStoredForSearchCallback,
+                .load_many_parent_stored = load,
+                .load_stored = loadStoredSearchDocumentCallback,
+            });
+        }
+    };
+    var page = try db_query_search.searchTextQuery(a, .{
+        .index_name = "implicit",
+        .return_mode = .parent_with_chunks,
+        .offset = 1,
+        .limit = 1,
+        .include_stored = true,
+    }, .{ .match_all = {} }, .{
+        .ctx = &db,
+        .text_index_entry = DB.textIndexEntryCallback,
+        .text_index_is_chunk_backed = DB.textIndexIsChunkBackedCallback,
+        .search_match_all = DB.searchMatchAllCallback,
+        .project_stored_search = DB.projectStoredBytesForSearchCallback,
+        .filter_candidate_presence = true,
+        .load_stored = loadStoredSearchDocumentCallback,
+        .postprocess = Page.shape,
+    });
+    defer page.deinit();
+    try std.testing.expectEqual(2, page.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, page.total_hits_relation);
+    try std.testing.expectEqual(1, page.hits.len);
+    try std.testing.expectEqualStrings("before", page.hits[0].id);
+    try std.testing.expect(page.hits[0].stored_data != null);
+    try std.testing.expectEqual(1, page.hits[0].chunk_hits.len);
+
+    const Counts = struct {
+        fn check(database: *DB, request: types.SearchRequest, total: u32, relation: types.TotalHitsRelation) !void {
+            var result = try database.search(std.testing.allocator, request);
+            defer result.deinit();
+            try std.testing.expectEqual(0, result.hits.len);
+            try std.testing.expectEqual(total, result.total_hits);
+            try std.testing.expectEqual(relation, result.total_hits_relation);
+        }
+
+        fn deny(_: *anyopaque, _: []const u8) !bool {
+            return false;
+        }
+    };
+    var req: types.SearchRequest = .{
+        .index_name = "implicit",
+        .full_text = .{ .match = .{ .field = "body", .text = "topaz" } },
+        .count_only = true,
+        .return_mode = .parent,
+        .include_stored = true,
+    };
+    // Two matches exhaust this budget, even though the snapshot is larger.
+    db_query_search.test_grouped_candidate_budget = 2;
+    defer db_query_search.test_grouped_candidate_budget = null;
+    try Counts.check(&db, req, 1, .exact);
+    db_query_search.test_grouped_candidate_budget = 1;
+    try Counts.check(&db, req, 1, .gte);
+    req.return_mode = .member;
+    try Counts.check(&db, req, 2, .exact);
+    // Native predicates are applied before the group budget, including
+    // when the last step will remove all result hits for a count.
+    var marker: u8 = 0;
+    req.native_key_predicate = .{ .ptr = &marker, .allows = Counts.deny };
+    try Counts.check(&db, req, 0, .exact);
+    req.return_mode = .parent;
+    try Counts.check(&db, req, 0, .exact);
     try std.testing.expect(try db.deleteIndex("implicit"));
     try std.testing.expect(!db.core.hasGeneratedEnrichmentTargets());
 }

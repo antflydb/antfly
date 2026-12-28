@@ -620,10 +620,6 @@ pub fn execute(
     return result;
 }
 
-/// Execute a query as an exact bitmap/filter candidate scan. This intentionally
-/// skips BM25 scoring and stored payload loading; callers that need MVCC
-/// visibility or stored pattern filters can still postprocess the returned doc
-/// IDs through their normal result pipeline.
 /// Exact snapshot count with at most one segment's filter bitmap in memory.
 /// Callers must separately prove that no primary visibility/residual check is owed.
 pub fn countMatches(alloc: Allocator, snap: *const index_mod.IndexSnapshot, query: SearchQuery) !u32 {
@@ -636,15 +632,13 @@ pub fn countMatchesWithControl(alloc: Allocator, snap: *const index_mod.IndexSna
     return countMatchesPreparedWithControl(alloc, snap, query, null, control);
 }
 pub fn countMatchesPreparedWithControl(alloc: Allocator, snap: *const index_mod.IndexSnapshot, query: SearchQuery, prepared: ?*const TextNavigationPlan, unprepared: query_mod.ExecutionControl) !u32 {
-    var programs = query_mod.PatternPrograms.init(alloc, 2 * 1024 * 1024);
-    defer programs.deinit();
-    var control = unprepared;
-    if (control.pattern_programs == null) control.pattern_programs = &programs;
-    try control.check();
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const filter = try searchQueryToFilterWithPreparation(arena.allocator(), query, if (prepared) |plan| if (plan.stats.count == snap.scoringDocCount()) plan else null else null);
-    return std.math.cast(u32, try snap.countFilter(alloc, filter.withControl(control))) orelse error.CountOverflow;
+    var result = try executeCountCandidateWindow(alloc, snap, query, .{
+        .control = unprepared,
+        .prepared = prepared,
+        .materialize = false,
+    });
+    defer result.deinit();
+    return result.total_hits;
 }
 
 pub fn executeCountCandidates(
@@ -661,29 +655,88 @@ pub fn executeCountCandidatesWithControl(
     query: SearchQuery,
     unprepared: query_mod.ExecutionControl,
 ) !SearchResult {
-    var programs = query_mod.PatternPrograms.init(alloc, 2 * 1024 * 1024);
+    return executeCountCandidateWindow(alloc, snap, query, .{ .control = unprepared });
+}
+
+pub const CountCandidateOptions = struct {
+    control: query_mod.ExecutionControl = .{},
+    prepared: ?*const TextNavigationPlan = null,
+    predicate: ?DocNumPredicate = null,
+    limit: u32 = std.math.maxInt(u32),
+    /// Disable only after proving that no grouping or visibility check is owed.
+    materialize: bool = true,
+};
+
+const DocNumberCollector = struct {
+    docs: ?*roaring.RoaringBitmap,
+    limit: u32 = std.math.maxInt(u32),
+    count: u32 = 0,
+
+    /// Only an additional eligible match proves the window was truncated.
+    fn appendSegment(self: *@This(), local: *const roaring.RoaringBitmap, offset: u32, predicate: ?DocNumPredicate, control: query_mod.ExecutionControl) !bool {
+        var it = local.iterator();
+        var visited: usize = 0;
+        while (it.next()) |id| : (visited += 1) {
+            if (visited % 256 == 0) try control.check();
+            const doc = offset + id;
+            if (predicate) |p| if (!try p.allows(p.ptr, doc)) continue;
+            if (self.count == self.limit) return false;
+            if (self.docs) |docs| try docs.add(doc);
+            self.count += 1;
+        }
+        return true;
+    }
+};
+
+/// Scan one live segment at a time. Bound retained identities by the admitted
+/// window and allocate scored hits just once, after applying key predicates.
+pub fn executeCountCandidateWindow(
+    alloc: Allocator,
+    snap: *const index_mod.IndexSnapshot,
+    query: SearchQuery,
+    options: CountCandidateOptions,
+) !SearchResult {
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var programs = query_mod.PatternPrograms.init(scratch, 2 * 1024 * 1024);
     defer programs.deinit();
-    var control = unprepared;
+    var control = options.control;
     if (control.pattern_programs == null) control.pattern_programs = &programs;
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    try control.check();
+    var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
-
-    const filter = try searchQueryToFilterArena(arena.allocator(), query);
-    const doc_ids = try snap.executeFilter(alloc, filter.withControl(control));
-    defer alloc.free(doc_ids);
-
-    var hits = try alloc.alloc(ScoredHit, doc_ids.len);
-    errdefer alloc.free(hits);
-    for (doc_ids, 0..) |doc_id, i| {
-        hits[i] = .{
-            .doc_id = doc_id,
-            .score = 0,
-            .id = null,
-            .stored_data = null,
-        };
+    const prepared = if (options.prepared) |plan| if (plan.stats.count == snap.scoringDocCount()) plan else null else null;
+    const filter = (try searchQueryToFilterWithPreparation(arena.allocator(), query, prepared)).withControl(control);
+    if (!options.materialize and options.predicate == null and options.limit == std.math.maxInt(u32)) {
+        const count = std.math.cast(u32, try snap.countFilter(scratch, filter)) orelse return error.CountOverflow;
+        return .{ .alloc = alloc, .hits = &.{}, .total_hits = count };
     }
 
-    return .{ .alloc = alloc, .hits = hits, .total_hits = @intCast(doc_ids.len) };
+    var docs = roaring.RoaringBitmap.init(scratch);
+    defer docs.deinit();
+    var collector: DocNumberCollector = .{ .docs = if (options.materialize) &docs else null, .limit = options.limit };
+    var offset: u32 = 0;
+    var exhausted = true;
+    for (snap.segments, 0..) |*physical, idx| {
+        try control.check();
+        const next = std.math.add(u32, offset, physical.reader.doc_count) catch return error.CountOverflow;
+        defer offset = next;
+        if (physical.liveDocCount() == 0) continue;
+        var local = try query_mod.liveSegmentMatches(scratch, snap, filter, idx, offset);
+        defer local.deinit();
+        if (!try collector.appendSegment(&local, offset, options.predicate, control)) {
+            exhausted = false;
+            break;
+        }
+    }
+    try control.check();
+    const hits = try alloc.alloc(ScoredHit, if (options.materialize) collector.count else 0);
+    errdefer alloc.free(hits);
+    var it = docs.iterator();
+    for (hits, 0..) |*hit, i| {
+        if (i % 256 == 0) try control.check();
+        hit.* = .{ .doc_id = it.next().?, .score = 0, .id = null, .stored_data = null };
+    }
+    return .{ .alloc = alloc, .hits = hits, .total_hits = collector.count, .total_hits_relation = if (exhausted) .exact else .gte };
 }
 
 fn executeGraphSearches(alloc: Allocator, result: *SearchResult, request: SearchRequest) !void {
@@ -1820,7 +1873,9 @@ fn applyDocNumConstraintsToBitmap(alloc: Allocator, matches: *roaring.RoaringBit
             var visited: usize = 0;
             while (iterator.next()) |doc_id| : (visited += 1) {
                 if (visited % 256 == 0) try request.control.check();
-                if (try requestAllowsDocNum(request, doc_id)) try allowed.add(doc_id);
+                // Bitmaps are already applied. Run the external predicate
+                // exactly once, after all number constraints below.
+                if (containsSortedU32(request.filter_doc_nums, doc_id) and !containsSortedU32(request.exclude_doc_nums, doc_id)) try allowed.add(doc_id);
             }
         }
         matches.deinit();
@@ -1854,8 +1909,8 @@ fn applyDocNumConstraintsToBitmap(alloc: Allocator, matches: *roaring.RoaringBit
     if (request.doc_num_predicate) |predicate| {
         var allowed = roaring.RoaringBitmap.init(alloc);
         errdefer allowed.deinit();
-        var iterator = matches.iterator();
-        while (iterator.next()) |doc| if (try predicate.allows(predicate.ptr, doc)) try allowed.add(doc);
+        var collector: DocNumberCollector = .{ .docs = &allowed };
+        _ = try collector.appendSegment(matches, 0, predicate, request.control);
         matches.deinit();
         matches.* = allowed;
     }
@@ -7898,6 +7953,76 @@ test "search bool query general path respects doc number constraints" {
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqual(@as(u32, 1), result.hits[0].doc_id);
     try std.testing.expectEqualStrings("doc2", result.hits[0].id.?);
+}
+
+test "count candidate scan applies live key predicates before its bounded window" {
+    const a = std.testing.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    for ([_]usize{ 0, 3 }, [_]usize{ 3, 4096 }) |start, end| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var segment = segment_mod.SegmentWriter.init(arena.allocator());
+        defer segment.deinit();
+        for (start..end) |i| {
+            var id: [32]u8 = undefined;
+            try segment.addStoredDoc(try std.fmt.bufPrint(&id, "row-{d}", .{i}), "{}");
+        }
+        try writer.addSegment(try segment.build());
+    }
+    try std.testing.expect(try writer.deleteById("row-2"));
+
+    const Check = struct {
+        visits: usize = 0,
+        stop: ?*std.atomic.Value(bool) = null,
+
+        fn odd(ptr: *anyopaque, doc: u32) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (doc == 2) return error.VisitedDeletedDoc;
+            self.visits += 1;
+            if (self.stop) |signal| signal.store(true, .release);
+            return doc % 2 == 1;
+        }
+
+        fn run(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot) !void {
+            var check: @This() = .{};
+            var window = try executeCountCandidateWindow(alloc, snapshot, .{ .match_all = {} }, .{
+                .limit = 2,
+                .predicate = .{ .ptr = &check, .allows = odd },
+            });
+            defer window.deinit();
+            try std.testing.expectEqual(2, window.hits.len);
+            try std.testing.expectEqual(1, window.hits[0].doc_id);
+            try std.testing.expectEqual(3, window.hits[1].doc_id);
+            try std.testing.expectEqual(TotalHitsRelation.gte, window.total_hits_relation);
+            try std.testing.expectEqual(5, check.visits);
+        }
+    };
+    // A full candidate hit array exceeds this budget several times over.
+    var buffer: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    try Check.run(fixed.allocator(), writer.snapshot());
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{writer.snapshot()});
+
+    var check: Check = .{};
+    const predicate: DocNumPredicate = .{ .ptr = &check, .allows = Check.odd };
+    fixed.reset();
+    var exact = try executeCountCandidateWindow(fixed.allocator(), writer.snapshot(), .{ .match_all = {} }, .{
+        .predicate = predicate,
+        .materialize = false,
+    });
+    defer exact.deinit();
+    try std.testing.expectEqual(0, exact.hits.len);
+    try std.testing.expectEqual(2048, exact.total_hits);
+    try std.testing.expectEqual(TotalHitsRelation.exact, exact.total_hits_relation);
+
+    var stop = std.atomic.Value(bool).init(false);
+    check = .{ .stop = &stop };
+    try std.testing.expectError(error.Cancelled, executeCountCandidateWindow(a, writer.snapshot(), .{ .match_all = {} }, .{
+        .predicate = predicate,
+        .control = .{ .worker_stop = &stop },
+    }));
+    try std.testing.expect(check.visits <= 256);
 }
 
 test "count candidate scan matches empty analyzed query semantics" {

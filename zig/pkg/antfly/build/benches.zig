@@ -675,6 +675,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             "multi-segment search merges per-segment top-k globally",
             "fragmented snapshot retains segment bound pruning",
             "bool fallback applies native doc number constraints",
+            "count candidate scan",
             "db text kernel search matches projected search without stored bodies",
             "split preserves postings when text segments omit source bodies",
             "text score query exposes score top k sort profile",
