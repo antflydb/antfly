@@ -22964,8 +22964,14 @@ pub const ApiHttpServer = struct {
             source.value_ptr.has_unscoped_reason = true;
         }
 
-        fn addEntries(self: *ArtifactLineage, a: std.mem.Allocator, object: std.json.ObjectMap, name: []const u8, row_keys: bool) !void {
-            const items = object.get(name) orelse return error.InvalidDependencyState;
+        const EntryKind = enum { inputs, absent, queries, reasons };
+
+        fn addEntries(self: *ArtifactLineage, a: std.mem.Allocator, object: std.json.ObjectMap, kind: EntryKind) !void {
+            const items = object.get(@tagName(kind)) orelse return error.InvalidDependencyState;
+            const row_keys = switch (kind) {
+                .inputs, .absent, .reasons => true,
+                .queries => false,
+            };
             if (items != .array) return error.InvalidDependencyState;
             for (items.array.items) |item| {
                 if (item != .object) return error.InvalidDependencyState;
@@ -22974,7 +22980,16 @@ pub const ApiHttpServer = struct {
                 const key = if (row_keys) item.object.get("key") orelse return error.InvalidDependencyState else null;
                 if (key) |value| if (value != .string) return error.InvalidDependencyState;
                 const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
-                try self.add(a, table.string, if (key) |value| value.string else null, try store.manifestRowDigest(item));
+                const digest = try store.manifestRowDigest(item);
+                // A consumed row without an image commitment needs an
+                // unrestricted source grant. Neither the current row nor
+                // another version of the same key can attest this input.
+                // Missing references and freshness reasons remain key checks.
+                if (kind == .inputs and digest == null) {
+                    try self.add(a, table.string, "", null);
+                    continue;
+                }
+                try self.add(a, table.string, if (key) |value| value.string else null, digest);
             }
         }
 
@@ -23006,9 +23021,9 @@ pub const ApiHttpServer = struct {
                     }
                 }
             }
-            try self.addEntries(a, version.object, "inputs", true);
-            try self.addEntries(a, version.object, "absent", true);
-            try self.addEntries(a, version.object, "queries", false);
+            try self.addEntries(a, version.object, .inputs);
+            try self.addEntries(a, version.object, .absent);
+            try self.addEntries(a, version.object, .queries);
             try self.addFrontier(a, version.object, "frontier");
             try self.manifests.append(a, .{ .object = version.object, .has_inherited_rows = evidence.inherited_rows });
         }
@@ -23078,7 +23093,7 @@ pub const ApiHttpServer = struct {
             const freshness = report.object.get("freshness") orelse return error.InvalidDependencyState;
             if (freshness == .null) return;
             if (freshness != .object) return error.InvalidDependencyState;
-            try self.addEntries(a, freshness.object, "reasons", true);
+            try self.addEntries(a, freshness.object, .reasons);
             try self.addFrontier(a, freshness.object, "validated_through");
             if (freshness.object.get("reasons_truncated")) |count| {
                 if (count != .integer or count.integer < 0) return error.InvalidDependencyState;
@@ -39707,6 +39722,8 @@ test "artifact operations apply source document row filter visibility" {
     };
 
     const FakeReads = struct {
+        const public_row = "{\"tenant\":\"acme\",\"title\":\"example\"}";
+
         reads: usize = 0,
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
@@ -39731,7 +39748,7 @@ test "artifact operations apply source document row filter visibility" {
             if (!std.mem.eql(u8, table_name, "docs")) return null;
             const fake: *@This() = @ptrCast(@alignCast(ptr));
             fake.reads += 1;
-            const json = if (std.mem.eql(u8, key, "doc:public")) "{\"tenant\":\"acme\",\"title\":\"example\"}" else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
+            const json = if (std.mem.eql(u8, key, "doc:public")) public_row else if (std.mem.eql(u8, key, "doc:private")) "{\"tenant\":\"other\"}" else return null;
             if (opts.credential_filter_json.len != 0 and !try search_pattern_filter.storedDocMatchesPatternFilter(inner_alloc, key, json, opts.credential_filter_json)) return null;
             const selected = if (opts.fields.len != 0 and std.mem.eql(u8, opts.fields[0], "_chunks"))
                 try inner_alloc.dupe(u8, "{\"_chunks\":{}}")
@@ -39791,6 +39808,40 @@ test "artifact operations apply source document row filter visibility" {
         try std.testing.expectError(error.NotFound, server.requireLineageSourceReads(a, request, &lineage));
         request.row_policy_credential = &unrestricted;
         try server.requireLineageSourceReads(a, request, &lineage);
+    }
+
+    // An older publication has the same projection revision and key as
+    // today's visible row. Only the new publication commits its full image.
+    const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    var versions: [2]std.json.Value = undefined;
+    for (&versions, 0..) |*version, i| {
+        const raw = try store.encodeManifestAlloc(a, .{
+            .version = i + 1,
+            .generation = 1,
+            .input_fingerprint = @splat(1),
+            .config_digest = @splat(2),
+            .output_digest = @splat(3),
+            .inputs = &.{.{
+                .source = "input",
+                .table_id = "srv:10",
+                .key = "doc:public",
+                .revision = @splat(4),
+                .row_digest = if (i == 0) null else store.sourceRowDigest(FakeReads.public_row),
+            }},
+        });
+        version.* = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    }
+    var current = try ApiHttpServer.ArtifactLineage.init(a, &.{owner}, &.{});
+    try current.addManifest(a, versions[1]);
+    request.row_policy_credential = &filtered;
+    try server.requireLineageSourceReads(a, request, &current);
+    for ([_][]const std.json.Value{ versions[0..1], &versions, &.{ versions[1], versions[0] } }) |history| {
+        var retained = try ApiHttpServer.ArtifactLineage.init(a, &.{owner}, &.{});
+        for (history) |entry| try retained.addManifest(a, entry);
+        request.row_policy_credential = &filtered;
+        try std.testing.expectError(error.NotFound, server.requireLineageSourceReads(a, request, &retained));
+        request.row_policy_credential = &unrestricted;
+        try server.requireLineageSourceReads(a, request, &retained);
     }
 
     try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "doc:public", identity));

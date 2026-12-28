@@ -4721,6 +4721,7 @@ def test_standby_promotion_preserves_artifact_source_access(
         return True
 
     def check_reports(client, *, allowed):
+        retained = {}
         for key in documents:
             report = client.request_raw(
                 "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
@@ -4728,12 +4729,66 @@ def test_standby_promotion_preserves_artifact_source_access(
             if allowed:
                 assert report.status_code == 200, report.text
                 expected_versions = 2 if key == "current" else 1
-                assert len(report.json()["versions"]) == expected_versions
+                versions = report.json()["versions"]
+                assert len(versions) == expected_versions
+                assert "row_digest" not in report.text
+                retained[key] = sorted(version["version"] for version in versions)
             else:
                 assert report.status_code == 403, report.text
                 assert (
                     '"versions"' not in report.text and "protected" not in report.text
                 )
+        return retained
+
+    def check_lineage(client, retained, *, scoped):
+        # The refreshed point value is readable. Its older input image
+        # cannot be proved against today's row, so the full report is not.
+        if scoped:
+            for suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
+                response = client.request_raw(
+                    "GET",
+                    "/tables/outputs/documents/current/artifacts/brief/dependencies"
+                    + suffix,
+                )
+                assert response.status_code == 404, response.text
+                assert (
+                    "versions" not in response.text and "pending" not in response.text
+                )
+        # Reverse impact can release each authorized edge independently.
+        # Keep a seeded control so an empty reverse index cannot pass.
+        for key in documents:
+            response = client.request_raw(
+                "POST", "/tables/inputs/dependencies/impact", json={"key": key}
+            )
+            if scoped and key == "denied":
+                assert response.status_code == 404, response.text
+                assert "dependents" not in response.text
+                continue
+            assert response.status_code == 200, response.text
+            assert (
+                "evidence_ref" not in response.text
+                and "row_digest" not in response.text
+            )
+            impact = response.json()
+            expected = retained[key]
+            if scoped and key == "current":
+                expected = expected[-1:]
+            if scoped and key == "stale":
+                expected = []
+            assert impact["complete"] is (expected == retained[key]), impact
+            assert sorted(
+                (
+                    row["table"],
+                    row["key"],
+                    row["artifact"],
+                    row["version"],
+                    row["historical"],
+                )
+                for row in impact["dependents"]
+            ) == [
+                ("outputs", key, "brief", version, version != retained[key][-1])
+                for version in expected
+            ], impact
 
     def denied_derived(client):
         public = client.post("/tables/outputs/query", public_anchor)["responses"][0]
@@ -4769,7 +4824,8 @@ def test_standby_promotion_preserves_artifact_source_access(
         # even when the original generator is offline after promotion.
         _as(client, "both_tables", "both_tables")
         assert derived_ready(client)
-        check_reports(client, allowed=True)
+        retained = check_reports(client, allowed=True)
+        check_lineage(client, retained, scoped=False)
         for key in documents:
             assert projection(client, key) == accepted[key], key
         # Exercise direct grants, inherited grants and a key issued before
@@ -4780,6 +4836,7 @@ def test_standby_promotion_preserves_artifact_source_access(
             else:
                 _as(client, credential, credential)
             denied_derived(client)
+            check_lineage(client, retained, scoped=True)
             for key in ("seeded", "current"):
                 assert projection(client, key) == accepted[key], key
             for key in ("stale", "denied"):
