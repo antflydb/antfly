@@ -820,17 +820,17 @@ const ResidualCase = struct {
 
     const sources = 5;
 
-    fn init(ctx: *Context, rows: u32) !ResidualCase {
+    fn init(ctx: *Context, row_count: u32) !ResidualCase {
         const allocator = std.testing.allocator;
-        const values = @as(usize, rows) * residual_width;
+        const values = @as(usize, row_count) * residual_width;
         // Blocks are [sources - 1, rows, width]: fill per (source, row).
         const blocks_host = try allocator.alloc(u16, (sources - 1) * values);
         defer allocator.free(blocks_host);
-        for (0..sources - 1) |s| for (0..rows) |r| for (0..residual_width) |c| {
-            blocks_host[(s * rows + r) * residual_width + c] = bf16(wave(r * residual_width + c, 10 + s, 2.0 + @as(f32, @floatFromInt(s))));
+        for (0..sources - 1) |s| for (0..row_count) |r| for (0..residual_width) |c| {
+            blocks_host[(s * row_count + r) * residual_width + c] = bf16(wave(r * residual_width + c, 10 + s, 2.0 + @as(f32, @floatFromInt(s))));
         };
         return .{
-            .rows = rows,
+            .rows = row_count,
             .blocks = try upload(ctx, std.mem.sliceAsBytes(blocks_host)),
             .last = try uploadValues(ctx, .bf16, values, 3, 1.5),
             .addend = try uploadValues(ctx, .bf16, values, 4, 0.5),
@@ -899,14 +899,14 @@ test "CUDA row-of-eight residual mix and controller give each row the same bits 
     defer reference.deinit(&ctx);
     const wide = try reference.forwards(&ctx, &module);
     defer for (wide) |bytes| std.testing.allocator.free(bytes);
-    for (1..8) |rows| {
-        var case = try ResidualCase.init(&ctx, @intCast(rows));
+    for (1..8) |row_count| {
+        var case = try ResidualCase.init(&ctx, @intCast(row_count));
         defer case.deinit(&ctx);
         const narrow = try case.forwards(&ctx, &module);
         defer for (narrow) |bytes| std.testing.allocator.free(bytes);
         for (narrow, wide, [_][]const u8{ "mix norm", "mix", "controller" }) |got, want, name| {
             if (!std.mem.eql(u8, got, want[0..got.len])) {
-                std.debug.print("row-of-eight {s} at {d} rows differs from the same rows of an eight-row launch\n", .{ name, rows });
+                std.debug.print("row-of-eight {s} at {d} rows differs from the same rows of an eight-row launch\n", .{ name, row_count });
                 return error.TestUnexpectedResult;
             }
         }
@@ -1107,4 +1107,80 @@ test "CUDA row-of-eight residual adjoints follow the 128-thread adjoints" {
     try std.testing.expect(relativeL2(u16, forward[0][0], forward[1][0]) < 4e-3);
     try std.testing.expect(relativeL2(f32, forward[0][1], forward[1][1]) < 1e-5);
     try std.testing.expect(relativeL2(u16, forward[0][2], forward[1][2]) < 4e-3);
+}
+
+test "CUDA row-of-eight residual three controllers equal three one-row controllers" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var module: residual.Module = .{};
+    defer module.deinit(&ctx);
+    var case = try ResidualCase.init(&ctx, 3);
+    defer case.deinit(&ctx);
+    const width: usize = residual_width;
+    const matrix_bytes = residual_rank * width * 4;
+    var downs = try uploadValues(&ctx, .bf16, 3 * residual_rank * 2 * width, 31, 0.05);
+    defer downs.free(&ctx);
+    var gates = try uploadValues(&ctx, .bf16, 3 * 2 * width * residual_rank, 32, 0.2);
+    defer gates.free(&ctx);
+    var gammas = try uploadValues(&ctx, .bf16, 3 * width, 33, 1.0);
+    defer gammas.free(&ctx);
+    var queries = try uploadValues(&ctx, .f32, 3 * width, 34, 1.0);
+    defer queries.free(&ctx);
+    var rank_rows = try buffer.DeviceBuffer.alloc(&ctx, 3 * residual_rank * 2);
+    defer rank_rows.free(&ctx);
+    var messages = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 4);
+    defer messages.free(&ctx);
+    var blended = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 4);
+    defer blended.free(&ctx);
+    var output = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 2);
+    defer output.free(&ctx);
+    const first = try case.blocks.borrowRange(0, width * 2);
+    const second = try case.last.borrowRange(0, width * 2);
+    const destination = try case.dest.borrowRange(0, width * 4);
+    var three: residual.Module.ControllerThree = .{
+        .width = residual_width,
+        .rank = residual_rank,
+        .first = first,
+        .second = second,
+        .destination = destination,
+        .queries = undefined,
+        .downs = undefined,
+        .gates = undefined,
+        .gammas = undefined,
+        .epsilon = 1e-5,
+        .rank_rows = rank_rows,
+        .messages = messages,
+        .blended = blended,
+        .output = output,
+    };
+    for (0..3) |c| {
+        three.queries[c] = try queries.borrowRange(c * width * 4, width * 4);
+        three.downs[c] = try downs.borrowRange(c * matrix_bytes, matrix_bytes);
+        three.gates[c] = try gates.borrowRange(c * matrix_bytes, matrix_bytes);
+        three.gammas[c] = try gammas.borrowRange(c * width * 2, width * 2);
+    }
+    try module.controllerThree(&ctx, three);
+    const together = try downloadBytes(&ctx, output, 3 * width * 2);
+    defer std.testing.allocator.free(together);
+    for (0..3) |c| {
+        try module.controller(&ctx, .{
+            .shape = .{ .rows = 1, .width = residual_width },
+            .rank = residual_rank,
+            .first = first,
+            .second = second,
+            .query = three.queries[c],
+            .destination = destination,
+            .down = three.downs[c],
+            .gates = three.gates[c],
+            .gamma = three.gammas[c],
+            .epsilon = 1e-5,
+            .rank_rows = try rank_rows.borrowRange(0, residual_rank * 2),
+            .message = try messages.borrowRange(0, width * 4),
+            .blended = try blended.borrowRange(0, width * 4),
+            .output = try output.borrowRange(c * width * 2, width * 2),
+        });
+    }
+    const alone = try downloadBytes(&ctx, output, 3 * width * 2);
+    defer std.testing.allocator.free(alone);
+    try std.testing.expectEqualSlices(u8, alone, together);
 }
