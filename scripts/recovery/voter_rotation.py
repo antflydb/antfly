@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import consensus_rotation
 from .consensus_rotation import RotatedConsensus
-from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
+from .envelope_rotation import audit_envelope, check_store_controls, keyring_ids
 from .index_controls import WAL_CONTROLS
 from .evidence import (
     auth_root_id,
@@ -36,7 +36,7 @@ from .evidence import (
     string_set,
     unique_fields,
 )
-from .key_dependency import EnvelopeDependency
+from .key_dependency import EnvelopeDependency, valid_nonempty_pin
 from .metadata_auth import AuthMount, default_catalog_auth, default_data_auth
 from .replica_directories import (
     CATALOG_JOBS,
@@ -135,7 +135,7 @@ def validate_pins(pins, base, seen):
             if (
                 not isinstance(pin[document], str)
                 or not pin[document].strip()
-                or not DIGEST.fullmatch(pin[document + "_sha256"])
+                or not valid_nonempty_pin(pin[document + "_sha256"])
             ):
                 raise ValueError("invalid voter rotation document pin")
             pin[document] = (base / pin[document]).absolute()
@@ -440,9 +440,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     auth = None
     independent = "independent_auth_sha256" in plan
     if independent and (
-        "auth" not in plan
-        or not isinstance(plan["independent_auth_sha256"], str)
-        or not DIGEST.fullmatch(plan["independent_auth_sha256"])
+        "auth" not in plan or not valid_nonempty_pin(plan["independent_auth_sha256"])
     ):
         raise ValueError("invalid independent auth envelope pin")
     if "auth" in plan:
@@ -482,8 +480,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         or plan["root"] != str(root)
         or any(type(plan[k]) is not int or plan[k] < 0 for k in ("device", "inode"))
         or not re.fullmatch("[0-9a-f]{32}", plan["incarnation"])
-        or not DIGEST.fullmatch(plan["payload_generation_sha256"])
-        or not DIGEST.fullmatch(plan["mount_sha256"])
+        or not valid_nonempty_pin(plan["payload_generation_sha256"])
+        or not valid_nonempty_pin(plan["mount_sha256"])
         or plan["inode"] == 0
         or final.get("pending") != []
         or final.get("plan_sha256") != pin["plan_sha256"]
@@ -547,8 +545,6 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         )
         audit_envelope(key, row, target.owner, after, new)
         marker = plan["wal_protection"][label]
-        if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
-            raise ValueError("invalid metadata WAL protection pin")
         if (
             check_store_controls(store, "wal_protection", key, members, receipts)
             != marker
@@ -794,7 +790,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                         or item["format"] != "directory_key"
                         or item["owner"] != owner
                         or approved != {"owner": owner, "sha256": item["sha256"]}
-                        or not DIGEST.fullmatch(item["sha256"])
+                        or not valid_nonempty_pin(item["sha256"])
                     ):
                         raise ValueError(
                             "retained consensus envelope differs from plan"

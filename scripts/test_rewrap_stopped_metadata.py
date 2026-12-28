@@ -241,7 +241,10 @@ def _rotated_catalog(root, plan):
         for i, document in enumerate((plan, final)):
             key = plan["rings"][target.role][i]["id"]
             document["stores"][role] = _receipt(
-                target.owner, key, f"{index + 1:02x}" * 16, f"{2 * index + i:02x}" * 32
+                target.owner,
+                key,
+                f"{index + 1:02x}" * 16,
+                hashlib.sha256(f"{role}/{key}".encode()).hexdigest(),
             )
         envelope = root / target.path / "directory.key"
         final["stores"][role]["sha256"] = hashlib.sha256(
@@ -344,6 +347,7 @@ def _inventory(root, targets, plan, final):
         "required_wal_cipher",
         "partial_policy",
         "payload",
+        "empty_payload",
         "group",
         "missing",
         "marker",
@@ -375,6 +379,13 @@ def test_fleet_matches_both_successors_to_cold_member(rotated_catalog, fault):
         del rows[1]["index_format"]
     elif fault == "payload":
         final["payload_generation_sha256"] = "0" * 64
+    elif fault == "empty_payload":
+        plan = json.loads(docs["plan"])
+        plan["payload_generation_sha256"] = hashlib.sha256(b"").hexdigest()
+        final.update(payload_generation_sha256=plan["payload_generation_sha256"])
+        docs["plan"] = json.dumps(plan).encode()
+        pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+        final["plan_sha256"] = pin["plan_sha256"]
     elif fault == "group":
         final["agent_group"] = 901
     elif fault == "missing":

@@ -88,6 +88,26 @@ def test_detached_compaction_requires_independent_receipt(
         assert name in validate(*rotation).directories
 
 
+@pytest.mark.parametrize("digest", ["0" * 64, _digest("")])
+@pytest.mark.parametrize(
+    "field", ["keyring", "mount_sha256", "payload_generation_sha256", "wal_protection"]
+)
+def test_detached_consensus_rejects_matching_empty_pins(rotation, field, digest):
+    pin, plan, final, members, _, keys, stores, fingerprints = rotation
+    wal = "group-12/node-4-quepaxa-epoch-2/wal"
+    for document in (plan, final):
+        if field == "keyring":
+            document["rings"]["wal"][0]["sha256"] = digest
+        elif field == "wal_protection":
+            document[field][wal] = digest
+            members[Path(pin["root"]) / wal / "wal.protection"]["sha256"] = digest
+        else:
+            document[field] = digest
+    with pytest.raises(ValueError):
+        validate(*rotation)
+    assert not (keys or stores or fingerprints)
+
+
 def test_detached_consensus_replay(rotation):
     pin, plan, _, members, _, keys, stores, fingerprints = rotation
     result = validate(*rotation)

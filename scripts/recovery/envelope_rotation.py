@@ -50,18 +50,19 @@ from .replica_directories import (
     raft_catalog_location,
     replica_wal_path,
 )
-from .key_dependency import DIRECTORY_POLICY_FIELDS, EnvelopeDependency, valid_name
-
-
-DIGEST = re.compile("[0-9a-f]{64}")
+from .key_dependency import (
+    DIRECTORY_POLICY_FIELDS,
+    EnvelopeDependency,
+    valid_name,
+    valid_nonempty_pin,
+)
 
 
 def keyring_ids(ring, fingerprints, *, retained=False):
     if (
         not isinstance(ring, dict)
         or not valid_name(ring.get("id"))
-        or not isinstance(ring.get("sha256"), str)
-        or not DIGEST.fullmatch(ring["sha256"])
+        or not valid_nonempty_pin(ring.get("sha256"))
     ):
         raise ValueError("invalid rotation keyring pin")
     if retained and ring.keys() == {"id", "sha256", "ids"}:
@@ -449,6 +450,7 @@ def store_control_members(store, kind, key, members):
         if (
             item["format"] != "directory_manifest_artifact"
             or item["kind"] != control
+            or not valid_nonempty_pin(item.get("sha256"))
             or "lsm_scope" in item
             or item["envelope"] != key["path"]
             or item["envelope_sha256"] != key["sha256"]

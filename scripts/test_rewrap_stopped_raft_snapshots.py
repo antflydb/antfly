@@ -346,6 +346,10 @@ def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
         "wrong_successor",
         "wrong_store",
         "unrotated_wal",
+        "empty_wal",
+        "empty_mount",
+        "empty_source",
+        "empty_retained_keyring",
         "missing_name",
         "changed_frame",
         "changed_cut",
@@ -384,6 +388,16 @@ def test_retirement_replays_approved_snapshot_cut(stopped, tmp_path, fault):
     active = "snapshots/state-27-2.snap"
     if fault == "wrong_successor":
         receipts[0]["wrapping_key_id"] = "old"
+    elif fault == "empty_wal":
+        next(item for item in copies if item["ref"] == wal)["sha256"] = "0" * 64
+    elif fault == "empty_mount":
+        for document in (plan, completion):
+            document["mount_sha256"] = hashlib.sha256(b"").hexdigest()
+    elif fault == "empty_source":
+        plan["snapshots"][active]["sha256"] = hashlib.sha256(b"").hexdigest()
+    elif fault == "empty_retained_keyring":
+        for document in (plan, completion):
+            document["rings"]["current"]["sha256"] = hashlib.sha256(b"").hexdigest()
     elif fault == "missing_name":
         del completion["snapshots"][active]
         del plan["snapshots"][active]

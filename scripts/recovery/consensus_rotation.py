@@ -21,8 +21,8 @@ import json
 from pathlib import Path
 import re
 
-from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
-from .key_dependency import EnvelopeDependency, quepaxa_generation
+from .envelope_rotation import audit_envelope, check_store_controls, keyring_ids
+from .key_dependency import EnvelopeDependency, quepaxa_generation, valid_nonempty_pin
 from .quepaxa import Shard, data_directories
 from .retained_inventory import match_history_pin
 
@@ -136,7 +136,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
         or not isinstance(plan["incarnation"], str)
         or not re.fullmatch("[0-9a-f]{32}", plan["incarnation"])
         or any(
-            not isinstance(digest, str) or not DIGEST.fullmatch(digest)
+            not valid_nonempty_pin(digest)
             for digest in (
                 pin["plan_sha256"],
                 plan["payload_generation_sha256"],
@@ -213,9 +213,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
             raise ValueError("unplanned compaction")
         marker = plan["wal_protection"][name]
         if (
-            not isinstance(marker, str)
-            or not DIGEST.fullmatch(marker)
-            or check_store_controls(store, "wal_protection", key, members, receipts)
+            check_store_controls(store, "wal_protection", key, members, receipts)
             != marker
         ):
             raise ValueError("consensus WAL protection differs from plan")

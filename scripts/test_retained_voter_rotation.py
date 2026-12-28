@@ -51,6 +51,8 @@ voter = test_rewrap_stopped_voter.voter
         "other_import",
         "missing_controls",
         "changed_control",
+        "empty_frozen_control",
+        "empty_retained_ring",
         "removed_control",
         "extra_journal",
         "live",
@@ -168,6 +170,12 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         del plan["retained_wal_controls"]
     elif fault == "changed_control":
         pins[frozen]["wal_current"] = "f" * 64
+    elif fault == "empty_frozen_control":
+        control = next(c for c in copies if c["ref"] == frozen + "/wal/index")
+        control["sha256"] = hashlib.sha256(b"").hexdigest()
+        pins[frozen]["wal_current"] = control["sha256"]
+    elif fault == "empty_retained_ring":
+        plan["retained_keyring"]["sha256"] = "0" * 64
     if fault != "orphan_image":
         roots.append(str(voter.root / frozen))
     if fault != "missing_root":
