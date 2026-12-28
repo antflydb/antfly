@@ -53,10 +53,12 @@ const CT = ops.CT;
 /// Most rows a verify takes: the newest token and up to 16 drafts.
 pub const max_rows = 17;
 
-/// Most drafts a round verifies for `target`.
+/// Most drafts a round verifies for `target`. A mixture-of-experts target's
+/// verify over five or more rows left greedy's ids on Metal (26B-A4B, k = 4
+/// and 5, row-invariant Q4_0 products included) while four rows kept them;
+/// its rounds stop at three drafts until the cause is found.
 pub fn maxDrafts(target: gpt_mod.Config) usize {
-    _ = target;
-    return max_rows - 1;
+    return if (target.usesMoe()) 3 else max_rows - 1;
 }
 
 /// Roles of a round's inputs, which are new tensors every round.
