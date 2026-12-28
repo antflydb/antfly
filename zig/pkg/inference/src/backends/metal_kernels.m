@@ -17708,6 +17708,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint q_len = p.tq;\n"
            "    const uint k_len = p.tk;\n"
            "    (void)g; (void)k_len;\n"
+           "    if (tg.x * 64u >= q_len) return;\n"
            "    const uint rt = sg / 1u, cg = sg % 1u;\n"
            "    const uint row0 = tg.x * 64u + rt * 8u;\n"
            "    threadgroup float *ss = scratch + rt * 512u;\n"

@@ -425,7 +425,7 @@ pub const ValidationError = error{
     /// `simd_rows` tiles: F16 operands, row tiles of 8 query rows served by
     /// 1, 2, 4 or 8 simdgroups, key tiles a multiple of 32 and of 8 per simdgroup
     /// of a row tile, a fixed head width divisible by 8, the scale on the query, no
-    /// mask or bias yet, and at most 32 KiB of threadgroup memory.
+    /// mask or bias but ragged segments, and at most 32 KiB of threadgroup memory.
     SimdRowsShape,
     /// `MatrixTile.vector = 4` is a `warp_rows` tile over F32 Q/K/V or a
     /// `simd_rows` tile, with a head width divisible by 4.
@@ -500,7 +500,7 @@ pub fn validate(att: Attention) ValidationError!void {
             if (m.accumulate == .simd_rows and (att.storage.operand != .f16 or m.query_rows == 0 or m.query_rows % 8 != 0 or (8 * m.warps) % m.query_rows != 0 or
                 !std.math.isPowerOfTwo(8 * m.warps / m.query_rows) or 8 * m.warps / m.query_rows > 8 or m.key_cols % 32 != 0 or m.key_cols % (8 * (8 * m.warps / m.query_rows)) != 0 or
                 att.head_dim == 0 or att.head_dim % 8 != 0 or att.scale.apply != .query or att.mask.key_padding != null or att.mask.causal != .none or
-                att.mask.window or att.mask.segments or att.mask.ragged or att.bias != .none or simdRowsBytes(att) > 32768))
+                att.mask.window or att.mask.segments or att.bias != .none or simdRowsBytes(att) > 32768))
                 return error.SimdRowsShape;
             if (m.accumulate == .fragments and ((m.query_rows / 16) * (att.head_dim / 16) % m.warps != 0 or m.warps % (att.head_dim / 16) != 0))
                 return error.FragmentsShape;

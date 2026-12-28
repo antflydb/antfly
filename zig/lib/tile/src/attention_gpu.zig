@@ -2126,6 +2126,9 @@ fn renderMatrixSimdRows(comptime att: Attention, comptime d: Dialect) []const u8
     var s = signature(att, d, att.name, T, .out, false, group_builtins);
     s = s ++ fmt("    threadgroup half ks[{d}], vs[{d}], probs[{d}];\n    threadgroup float scratch[{d}], diag[{d}];\n", .{ N * KP, N * KP, R * N, R * SP, (R / 8) * 64 });
     s = s ++ "    const uint h = tg.y;\n    const uint b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
+    // A threadgroup past its segment's rows (ragged batches launch for the
+    // longest) has nothing to do.
+    s = s ++ fmt("    if (tg.x * {d}u >= q_len) return;\n", .{R});
     s = s ++ fmt("    const uint rt = sg / {d}u, cg = sg % {d}u;\n    const uint row0 = tg.x * {d}u + rt * 8u;\n", .{ G, G, R });
     s = s ++ fmt("    threadgroup float *ss = scratch + rt * {d}u;\n    threadgroup half *ps = probs + rt * {d}u;\n    threadgroup float *dg = diag + rt * 64u;\n    threadgroup half *qq = (threadgroup half *)ss;\n", .{ 8 * SP, 8 * N });
     // Width 4 stages four head columns per access: packed loads, half4 stores.

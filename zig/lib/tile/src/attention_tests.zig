@@ -543,6 +543,16 @@ test "simd-row attention renders Metal column groups and packed staging" {
     try std.testing.expect(contains(split, "const uint rt = sg / 4u, cg = sg % 4u;"));
     try std.testing.expect(contains(split, "mx = max(mx, simd_shuffle_xor(mx, 8u));"));
     try std.testing.expect(contains(split, "for (uint j = cg; j < 4u; j += 4u)"));
+    // Ragged batches (cumulative segment starts): one segment per grid z.
+    const ragged = comptime blk: {
+        var x = simdRows(72, 8, 32, 4);
+        x.mask.ragged = true;
+        break :blk x;
+    };
+    const segments = comptime gpu.renderKernel(ragged, .metal);
+    try std.testing.expect(contains(segments, "device const uint *seq_starts [[buffer(4)]]"));
+    try std.testing.expect(contains(segments, "if (tg.x * 32u >= q_len) return;"));
+    try std.testing.expect(contains(segments, "seq_begin + key"));
     const V = attention.validate;
     try std.testing.expectError(error.SimdRowsShape, V(comptime simdRows(64, 8, 24, 1)));
     // 64 rows at head width 72 need more than 32 KiB of threadgroup memory.
