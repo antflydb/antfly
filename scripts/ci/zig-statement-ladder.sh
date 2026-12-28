@@ -41,10 +41,11 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test opaque-read-session-test
+    targets+=(grepaf antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
+        "-Dstorage-owner-test-filter=selected owner readiness compiled statement base owns the whole route"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
@@ -272,6 +273,19 @@ for required in \
     "remote routing point reads rotate clock hints without changing delivery" \
     "placement planner counts established voters outside an incremental planning pass" \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
+    "metadata raft apply store statement frontier collects both enrolled QuePaxa quorums at the exact installed cuts" \
+    "metadata raft apply store statement frontier budgets cutover probes within one deadline" \
+    "metadata raft apply store statement frontier cutover requests preserve legacy JSON and require a named decision cut" \
+    "metadata raft apply store statement frontier binds both QuePaxa split cutovers to installed successor prefixes" \
+    "metadata raft apply store statement frontier recovers only admitted QuePaxa split voters after a placement policy change" \
+    "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" \
+    "metadata raft apply store statement frontier keeps split receipt encodings disjoint" \
+    "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" \
+    "metadata raft apply store statement frontier binds mounted split copies and retirement to one prefix" \
+    "metadata raft apply store statement frontier rebinds every owner against one challenge" \
+    "metadata raft apply store statement frontier mounted split requires named proof for the exact V5 roster" \
+    "metadata raft apply store statement frontier preserves prefix replay without promoting a numeric upgrade" \
+    "metadata raft apply store statement frontier requires the split publication on first public daughter snapshot" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
@@ -409,6 +423,8 @@ for required in \
     "metadata read batches close before submission and retain the first applied proof for every survivor" \
     "metadata http service linearizable reads leave elections to the cadence driver" \
     "statement recovery rehydrates repeated split attempts without an empty projection round" \
+    "statement recovery skips a departing serving replica before successor delivery" \
+    "statement recovery selects mounted commands from the entire durable cover" \
     "metadata split admission rejects a duplicate after rollback is latched" \
     "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \
     "transition service invalidates completed observations only on resubmit" \
@@ -535,6 +551,8 @@ for required in \
     "QuePaxa mounted votes and artifact controls reject stale projections before dispatch" \
     "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response" \
     "QuePaxa mounted finalized split validation keeps the quorum deadline and cancellation" \
+    "QuePaxa mounted split only lets an alternate voter release an existing grant" \
+    "QuePaxa mounted split cutover separates legacy finalization from the exact statement decision" \
     "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" \
     "QuePaxa two mounted groups isolate a withheld storage completion" \
     "QuePaxa two mounted groups expire an orphaned prepare after coordinator replacement" \
