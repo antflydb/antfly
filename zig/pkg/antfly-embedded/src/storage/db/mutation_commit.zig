@@ -6472,6 +6472,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             target_scope_known: bool,
         ) void {
             ctx.index_manager.expireTextCuts(target_sequence);
+            if (ctx.publication_root_generation != null and !ctx.projection_only and !ctx.relational_base_rows)
+                ctx.index_manager.primeTextCuts(ctx.store, target_sequence);
             notifyQueryVisibilityEvent(ctx, .{
                 .change = .target_advanced,
                 .target_sequence = target_sequence,

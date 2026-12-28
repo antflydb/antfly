@@ -2196,10 +2196,13 @@ pub const IndexManager = struct {
         pub threadlocal var test_before_enqueue: ?struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void } = null;
         // Readers coalesce on the first outstanding primary pin. Replacing
         // it on every read would move the goal faster than replay can run.
-        pub fn requestCut(self: *TextIndex, a: Allocator, store: *docstore_mod.DocStore, binding: TextCut.Binding, revision: u64, identity: u64, applied: u64) void {
+        pub fn requestCut(self: *TextIndex, a: Allocator, store: *docstore_mod.DocStore, binding: TextCut.Binding, revision: u64, identity: ?u64, applied: u64) void {
             const epoch = blk: {
                 while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
                 defer self.cut_mutex.unlock();
+                if (identity == null) if (self.cut) |cut| {
+                    if (std.meta.eql(cut.binding, binding) and revision -| cut.revision <= max_text_cut_lag) return;
+                };
                 if (self.pending_cut) |existing| if (coalesces(existing, binding, revision, applied)) return;
                 break :blk self.replay_read_epoch;
             };
@@ -2208,7 +2211,7 @@ pub const IndexManager = struct {
                 .alloc = a,
                 .binding = binding,
                 .revision = revision,
-                .identity = identity,
+                .identity = identity orelse 0,
                 .primary = store.beginReadTxn() catch {
                     a.destroy(pin);
                     return;
@@ -2224,7 +2227,16 @@ pub const IndexManager = struct {
                 pin.release();
                 return;
             }
-            if (builtin.is_test) if (test_before_enqueue) |hook| hook.run(hook.ptr) catch @panic("could not advance replay fixture");
+            // The writer does not have a reader's identity token. Read it
+            // from the retained transaction, never from a newer live root.
+            if (identity == null) {
+                const summary = (doc_identity.readVisibilitySummaryTxn(&pin.primary) catch null) orelse {
+                    pin.release();
+                    return;
+                };
+                pin.identity = @max(revision, doc_identity.latestGenerationFromSummary(summary));
+            }
+            if (builtin.is_test and identity != null) if (test_before_enqueue) |hook| hook.run(hook.ptr) catch @panic("could not advance replay fixture");
             while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
             const old = self.pending_cut;
             // A foreground reader can publish while beginReadTxn runs.
@@ -7088,6 +7100,36 @@ pub const IndexManager = struct {
     // Bound inactive cuts as the journal advances, including indexes whose
     // replay has stopped. Existing readers own independent pins.
     pub const max_text_cut_lag = types.max_statement_lag;
+    // The caller holds catalog and analysis admission. Both selecting
+    // replay input and reserving a primary must bind the identical recipe.
+    fn primaryTextBinding(self: *IndexManager, store: *docstore_mod.DocStore, entry: *TextIndex) ?TextCut.Binding {
+        if (self.primary_store != store) return null;
+        const registry = self.schema_registry orelse return null;
+        return .{
+            .root = self.lsm_root_generation,
+            .schema = registry.namespace_generation.load(.acquire),
+            .version = self.activeSchemaVersion(),
+            .projection = entry.projection_revision,
+            .instance = entry.instance_id,
+        };
+    }
+
+    // A bounded drain may stop at N after primary N+1 is already durable.
+    // Until the first publication, reserve the earliest eligible primary
+    // in the same coalescing slot used by ranked reads. Once published,
+    // normal replay can advance it without pinning every intervening write.
+    pub fn primeTextCuts(self: *IndexManager, store: *docstore_mod.DocStore, revision: u64) void {
+        if (revision == 0 or self.textCutPressure() or !self.catalog_mutex.tryLockShared()) return;
+        defer self.catalog_mutex.unlockShared();
+        for (self.text_indexes.items) |*entry| {
+            if (entry.backfill_active.load(.acquire) != 0 or !entry.analysis_mutex.tryLockShared()) continue;
+            defer entry.unlockAnalysisShared();
+            if (!entry.coversPrimaryDocuments() or entry.isPrivacyProjection()) continue;
+            const binding = self.primaryTextBinding(store, entry) orelse continue;
+            entry.requestCut(self.alloc, store, binding, revision, null, 0);
+        }
+    }
+
     pub fn beginTextReplayRead(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8, sequence: u64) !docstore_mod.DocStore.Txn {
         // Take a stable fallback before checking for a pending publication.
         // Selecting the input fences overlapping pin requests. Otherwise
@@ -7104,14 +7146,7 @@ pub const IndexManager = struct {
             // cannot undo postings collected from a retired primary.
             const locked = entry.analysis_mutex.tryLockShared();
             defer if (locked) entry.unlockAnalysisShared();
-            const binding: ?TextCut.Binding = if (locked and self.schema_registry != null and
-                self.primary_store == store) .{
-                .root = self.lsm_root_generation,
-                .schema = self.schema_registry.?.namespace_generation.load(.acquire),
-                .version = self.activeSchemaVersion(),
-                .projection = entry.projection_revision,
-                .instance = entry.instance_id,
-            } else null;
+            const binding = if (locked) self.primaryTextBinding(store, entry) else null;
             break :blk entry.retainPendingForReplay(sequence, binding, &retired) orelse return current;
         };
         defer pin.release();

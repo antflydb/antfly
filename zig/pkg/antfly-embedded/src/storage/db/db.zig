@@ -82904,6 +82904,22 @@ fn replayPublicationSequence(
     return advance;
 }
 
+// As on the threaded lane, never let one coalesced replay window
+// consume the retained primary and a later overwrite together. Sample
+// at most one intermediate cut, then finish the original visibility
+// request. Concurrent writers cannot move the goalpost.
+fn callerPublicationBoundary(ctx: ?*AsyncContext, ref: index_manager_mod.ManagedIndexRef, applied: u64, target: u64) ?u64 {
+    if (ref.kind != .full_text or target <= applied) return null;
+    const pending = DB.textPublicationBoundary(ctx orelse return null, ref.name) orelse return null;
+    return if (pending > applied and pending < target) pending else null;
+}
+
+// Caller replay owns the lane. Only publish the native cut here, never
+// invoke the threaded post-watermark observer under caller ownership.
+fn publishCallerTextCut(ctx: *AsyncContext, name: []const u8, sequence: u64) void {
+    if (DB.refreshTextCut(ctx, name, sequence) == .busy) _ = DB.refreshTextCut(ctx, name, sequence);
+}
+
 fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through: u64, names: []const []const u8) !void {
     try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
     var lease = try ctx.executor.claimCallerReplay(.{});
@@ -82925,48 +82941,60 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext, through
     for (managed_indexes) |index_ref| {
         if (names.len != 0 and !containsName(names, index_ref.name)) continue;
         const prefix = try db_core.DBCore.callerReplayCheckpoint(ctx.index_manager, ctx.store, index_ref.name, .{ .visibility = through });
-        const applied = prefix.applied_sequence;
-        const target_sequence = try synchronousReplayTarget(ctx.replay_source, ctx.alloc, index_ref, applied, through);
-        if (target_sequence <= applied) continue;
-        const use_dense_maintenance = index_ref.kind == .dense_vector;
-        const stats = try derived_worker.catchUpIndexWithOptions(
-            ctx.alloc,
-            ctx.replay_source,
-            index_ref,
-            applied,
-            &replay_ctx,
-            applyDerivedBatchToIndexReplayContext,
-            .{
-                .resource_manager = ctx.index_manager.resource_manager,
-                .window_ctx = &replay_ctx,
-                .begin_window_fn = @field(@This(), "beginDerivedCatchUpWindowContext"),
-                .finish_window_fn = @field(@This(), "finishDerivedCatchUpWindowContext"),
-                .target_sequence = target_sequence,
-            },
-        );
-        if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
-        if (use_dense_maintenance) {
-            _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
+        var applied = prefix.applied_sequence;
+        const target = try synchronousReplayTarget(ctx.replay_source, ctx.alloc, index_ref, applied, through);
+        if (target <= applied) continue;
+        const pending = callerPublicationBoundary(ctx.async_context, index_ref, applied, target);
+        for ([_]?u64{ pending, target }) |boundary| {
+            const target_sequence = boundary orelse continue;
+            const use_dense_maintenance = index_ref.kind == .dense_vector;
+            const stats = try derived_worker.catchUpIndexWithOptions(
+                ctx.alloc,
+                ctx.replay_source,
+                index_ref,
+                applied,
+                &replay_ctx,
+                applyDerivedBatchToIndexReplayContext,
+                .{
+                    .resource_manager = ctx.index_manager.resource_manager,
+                    .window_ctx = &replay_ctx,
+                    .begin_window_fn = @field(@This(), "beginDerivedCatchUpWindowContext"),
+                    .finish_window_fn = @field(@This(), "finishDerivedCatchUpWindowContext"),
+                    .target_sequence = target_sequence,
+                },
+            );
+            if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
+            if (use_dense_maintenance) {
+                _ = try ctx.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
+            }
+            saw_entries = saw_entries or stats.scanned_entries > 0;
+            const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, true) catch |err| {
+                try abortReplayCaptureContext(&replay_ctx, index_ref);
+                return err;
+            };
+            if (publication) |sequence| {
+                try ctx.index_manager.checkpointLsmWalForManagedIndex(index_ref);
+                try finishReplayCaptureContext(&replay_ctx, index_ref, sequence);
+                const update: apply_state.AppliedSequenceUpdate = .{
+                    .index_name = index_ref.name,
+                    .sequence = sequence,
+                    .generation = prefix.generation,
+                    .status = prefix.status,
+                    .config_hash = prefix.config_hash,
+                };
+                if (target_sequence != target) {
+                    try saveAppliedSequencesBatchContext(ctx, &.{update}, false);
+                    publishCallerTextCut(ctx.async_context.?, index_ref.name, sequence);
+                    applied = sequence;
+                } else try updates.append(ctx.alloc, update);
+            } else try abortReplayCaptureContext(&replay_ctx, index_ref);
         }
-        saw_entries = saw_entries or stats.scanned_entries > 0;
-        const publication = replayPublicationSequence(ctx, index_ref, applied, target_sequence, stats, true) catch |err| {
-            try abortReplayCaptureContext(&replay_ctx, index_ref);
-            return err;
-        };
-        if (publication) |sequence| {
-            try ctx.index_manager.checkpointLsmWalForManagedIndex(index_ref);
-            try finishReplayCaptureContext(&replay_ctx, index_ref, sequence);
-            try updates.append(ctx.alloc, .{
-                .index_name = index_ref.name,
-                .sequence = sequence,
-                .generation = prefix.generation,
-                .status = prefix.status,
-                .config_hash = prefix.config_hash,
-            });
-        } else try abortReplayCaptureContext(&replay_ctx, index_ref);
     }
     // There is no worker to flush deferred progress after this wait.
     try saveAppliedSequencesBatchContext(ctx, updates.items, false);
+    if (ctx.async_context) |owner| {
+        for (updates.items) |update| publishCallerTextCut(owner, update.index_name, update.sequence);
+    }
     lease.release();
     try truncateReplayJournalIfSafeContext(ctx);
     // Replay persisted LEANN graphs at each window; stub what they cover.
@@ -83555,139 +83583,145 @@ fn replayPendingDerivedBatches(
             index_ref.name,
             if (options.visibility_cut) |cut| .{ .visibility = cut.through } else .maintenance,
         );
-        const applied = prefix.applied_sequence;
+        var applied = prefix.applied_sequence;
         const use_dense_catch_up = index_ref.kind == .dense_vector;
         const resources = self.core.batchExecutionResources();
-        const target_sequence = if (options.visibility_cut) |cut| blk: {
+        const terminal = if (options.visibility_cut) |cut| blk: {
             try cut.wait.check();
             const target = try synchronousReplayTarget(resources.replay_source, self.alloc, index_ref, applied, cut.through);
             if (target <= applied) continue;
             break :blk target;
         } else try self.probeDerivedReplayTargetSequence(self.alloc, resources.replay_source, index_ref, applied);
-        persist_progress_ctx.target_sequence = target_sequence;
-        persist_progress_ctx.persisted_sequence = null;
-        persist_progress_ctx.scanned_entries = 0;
-        persist_progress_ctx.applied_entries = 0;
-        persist_progress_ctx.track_dense = use_dense_catch_up;
-        persist_progress_ctx.active = use_dense_catch_up and target_sequence > applied;
-        errdefer if (lease.executor != null and persist_progress_ctx.active) {
-            // This caller still owns the lane. A cancelled window or
-            // failed progress callback cannot leave phantom replay debt.
-            self.async_context.stats.dense_catch_up.active.store(0, .monotonic);
-            setDenseCatchUpPhase(self.async_context, .idle);
-        };
-        if (use_dense_catch_up) {
-            setDenseCatchUpProgress(self.async_context, .{
-                .sequence = applied,
-                .target_sequence = target_sequence,
-                .scanned_entries = 0,
-                .applied_entries = 0,
-                .active = persist_progress_ctx.active,
-            });
-            if (progress_hook) |hook| {
-                try hook(progress_ctx.?, index_ref.name, .{
+        const pending = if (options.visibility_cut != null) callerPublicationBoundary(self.async_context, index_ref, applied, terminal) else null;
+        for ([_]?u64{ pending, terminal }) |boundary| {
+            const target_sequence = boundary orelse continue;
+            persist_progress_ctx.target_sequence = target_sequence;
+            persist_progress_ctx.persisted_sequence = null;
+            persist_progress_ctx.scanned_entries = 0;
+            persist_progress_ctx.applied_entries = 0;
+            persist_progress_ctx.track_dense = use_dense_catch_up;
+            persist_progress_ctx.active = use_dense_catch_up and target_sequence > applied;
+            errdefer if (lease.executor != null and persist_progress_ctx.active) {
+                // This caller still owns the lane. A cancelled window or
+                // failed progress callback cannot leave phantom replay debt.
+                self.async_context.stats.dense_catch_up.active.store(0, .monotonic);
+                setDenseCatchUpPhase(self.async_context, .idle);
+            };
+            if (use_dense_catch_up) {
+                setDenseCatchUpProgress(self.async_context, .{
                     .sequence = applied,
                     .target_sequence = target_sequence,
                     .scanned_entries = 0,
                     .applied_entries = 0,
                     .active = persist_progress_ctx.active,
                 });
+                if (progress_hook) |hook| {
+                    try hook(progress_ctx.?, index_ref.name, .{
+                        .sequence = applied,
+                        .target_sequence = target_sequence,
+                        .scanned_entries = 0,
+                        .applied_entries = 0,
+                        .active = persist_progress_ctx.active,
+                    });
+                }
             }
-        }
-        var dense_replay_progress_ctx = DenseReplayProgressContext{
-            .db = self,
-            .persist = &persist_progress_ctx,
-            .index_name = index_ref.name,
-            .last_log_ns = monotonicTimeNs(),
-        };
-        const replay_state = options.group_source_state orelse self.borrowed_group_source_state orelse &self.group_source_owner.state;
-        const replay_lane: usize = switch (index_ref.kind) {
-            .full_text => 0,
-            .dense_vector => 1,
-            .sparse_vector => 2,
-            .graph => 3,
-            .algebraic => 4,
-        };
-        const adaptive_budget = replay_state.replay_budget.budget(replay_lane);
-        const bounded_full_text = options.bounded_replay and index_ref.kind == .full_text;
-        const replay_started = monotonicTimeNs();
-        var replay_completed = false;
-        defer if (options.bounded_replay and !replay_completed)
-            replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, 0, true);
-        const stats = derived_worker.catchUpIndexWithOptions(
-            self.alloc,
-            resources.replay_source,
-            index_ref,
-            applied,
-            &replay_ctx,
-            applyDerivedBatchToIndexReplay,
-            .{
-                .resource_manager = resources.index_manager.resource_manager,
-                .window_ctx = &replay_ctx,
-                .begin_window_fn = @field(@This(), "beginDerivedCatchUpWindow"),
-                .finish_window_fn = @field(@This(), "finishDerivedCatchUpWindow"),
-                .progress_ctx = if (use_dense_catch_up) &dense_replay_progress_ctx else null,
-                .progress_fn = if (use_dense_catch_up) DenseReplayProgressContext.run else null,
-                .persist_ctx = &persist_progress_ctx,
-                .persist_progress_fn = PersistReplayProgress.run,
-                .max_records_per_window = @min(
-                    if (progress_hook != null and use_dense_catch_up) denseCatchUpStartupMaxRecords() else derived_worker.catch_up_max_records_per_window_default,
-                    if (options.bounded_replay) adaptive_budget.records else std.math.maxInt(usize),
-                ),
-                .max_chunk_bytes = @min(
-                    if (progress_hook != null and use_dense_catch_up) denseCatchUpStartupMaxChunkBytes() else derived_worker.catch_up_max_chunk_bytes_default,
-                    if (options.bounded_replay) adaptive_budget.bytes else std.math.maxInt(u64),
-                ),
-                .max_windows_per_call = options.max_windows_per_index,
-                .target_sequence = if (options.visibility_cut != null) target_sequence else 0,
-                .deadline_ns = wait.deadline_ns,
-                .clock = wait.clock,
-                .cancellation = wait.cancellation,
-                // Bounded full-text replay splits a large record into small
-                // subchunks and may stop between them, resuming next turn, so
-                // one record cannot hold the writer for its whole apply.
-                .max_items_per_window = if (bounded_full_text) @import("derived/catch_up_policy.zig").boundedFullTextReplayMaxItems() else 0,
-                .max_call_ns = if (bounded_full_text) @import("derived/catch_up_policy.zig").boundedFullTextReplayQuantumNs() else 0,
-                .partial_ctx = if (bounded_full_text) &persist_progress_ctx else null,
-                .load_partial_fn = if (bounded_full_text) PartialReplayProgress.load else null,
-                .save_partial_fn = if (bounded_full_text) PartialReplayProgress.save else null,
-            },
-        ) catch |err| return options.drainError(err);
-        if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
-        if (use_dense_catch_up) {
-            _ = try resources.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
-            persist_progress_ctx.active = false;
-            const final_progress: ReplayProgress = .{
-                .sequence = @max(stats.last_sequence, applied),
-                .target_sequence = target_sequence,
-                .scanned_entries = @intCast(stats.scanned_entries),
-                .applied_entries = @intCast(stats.applied_entries),
-                .active = false,
+            var dense_replay_progress_ctx = DenseReplayProgressContext{
+                .db = self,
+                .persist = &persist_progress_ctx,
+                .index_name = index_ref.name,
+                .last_log_ns = monotonicTimeNs(),
             };
-            setDenseCatchUpProgress(self.async_context, final_progress);
-            if (progress_hook) |hook| {
-                try hook(progress_ctx.?, index_ref.name, final_progress);
+            const replay_state = options.group_source_state orelse self.borrowed_group_source_state orelse &self.group_source_owner.state;
+            const replay_lane: usize = switch (index_ref.kind) {
+                .full_text => 0,
+                .dense_vector => 1,
+                .sparse_vector => 2,
+                .graph => 3,
+                .algebraic => 4,
+            };
+            const adaptive_budget = replay_state.replay_budget.budget(replay_lane);
+            const bounded_full_text = options.bounded_replay and index_ref.kind == .full_text;
+            const replay_started = monotonicTimeNs();
+            var replay_completed = false;
+            defer if (options.bounded_replay and !replay_completed)
+                replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, 0, true);
+            const stats = derived_worker.catchUpIndexWithOptions(
+                self.alloc,
+                resources.replay_source,
+                index_ref,
+                applied,
+                &replay_ctx,
+                applyDerivedBatchToIndexReplay,
+                .{
+                    .resource_manager = resources.index_manager.resource_manager,
+                    .window_ctx = &replay_ctx,
+                    .begin_window_fn = @field(@This(), "beginDerivedCatchUpWindow"),
+                    .finish_window_fn = @field(@This(), "finishDerivedCatchUpWindow"),
+                    .progress_ctx = if (use_dense_catch_up) &dense_replay_progress_ctx else null,
+                    .progress_fn = if (use_dense_catch_up) DenseReplayProgressContext.run else null,
+                    .persist_ctx = &persist_progress_ctx,
+                    .persist_progress_fn = PersistReplayProgress.run,
+                    .max_records_per_window = @min(
+                        if (progress_hook != null and use_dense_catch_up) denseCatchUpStartupMaxRecords() else derived_worker.catch_up_max_records_per_window_default,
+                        if (options.bounded_replay) adaptive_budget.records else std.math.maxInt(usize),
+                    ),
+                    .max_chunk_bytes = @min(
+                        if (progress_hook != null and use_dense_catch_up) denseCatchUpStartupMaxChunkBytes() else derived_worker.catch_up_max_chunk_bytes_default,
+                        if (options.bounded_replay) adaptive_budget.bytes else std.math.maxInt(u64),
+                    ),
+                    .max_windows_per_call = options.max_windows_per_index,
+                    .target_sequence = if (options.visibility_cut != null) target_sequence else 0,
+                    .deadline_ns = wait.deadline_ns,
+                    .clock = wait.clock,
+                    .cancellation = wait.cancellation,
+                    // Bounded full-text replay splits a large record into small
+                    // subchunks and may stop between them, resuming next turn, so
+                    // one record cannot hold the writer for its whole apply.
+                    .max_items_per_window = if (bounded_full_text) @import("derived/catch_up_policy.zig").boundedFullTextReplayMaxItems() else 0,
+                    .max_call_ns = if (bounded_full_text) @import("derived/catch_up_policy.zig").boundedFullTextReplayQuantumNs() else 0,
+                    .partial_ctx = if (bounded_full_text) &persist_progress_ctx else null,
+                    .load_partial_fn = if (bounded_full_text) PartialReplayProgress.load else null,
+                    .save_partial_fn = if (bounded_full_text) PartialReplayProgress.save else null,
+                },
+            ) catch |err| return options.drainError(err);
+            if (openProfileEnabled()) logReplayCatchUpProfile(index_ref, applied, stats);
+            if (use_dense_catch_up) {
+                _ = try resources.index_manager.runDenseLsmMaintenanceByName(index_ref.name, denseCatchUpMaintenanceSteps());
+                persist_progress_ctx.active = false;
+                const final_progress: ReplayProgress = .{
+                    .sequence = @max(stats.last_sequence, applied),
+                    .target_sequence = target_sequence,
+                    .scanned_entries = @intCast(stats.scanned_entries),
+                    .applied_entries = @intCast(stats.applied_entries),
+                    .active = false,
+                };
+                setDenseCatchUpProgress(self.async_context, final_progress);
+                if (progress_hook) |hook| {
+                    try hook(progress_ctx.?, index_ref.name, final_progress);
+                }
             }
+            saw_entries = saw_entries or stats.scanned_entries > 0;
+            const publication = replayPublicationSequence(self, index_ref, applied, target_sequence, stats, options.visibility_cut != null) catch |err| {
+                try abortReplayCapture(&replay_ctx, index_ref);
+                return err;
+            };
+            if (publication) |sequence| {
+                // The last completed window already sealed and persisted its
+                // effects before calling the progress observer. A newer writer
+                // may have advanced the generation in that callback. A dense
+                // capture still has to finalize before recording its coverage.
+                if (persist_progress_ctx.persisted_sequence != sequence or replay_ctx.dense_capture_lease != null) {
+                    try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
+                    try finishReplayCapture(&replay_ctx, index_ref, sequence);
+                    try self.core.advanceAppliedSequence(index_ref.name, sequence);
+                }
+                if (index_ref.kind == .full_text) publishCallerTextCut(self.async_context, index_ref.name, sequence);
+                applied = sequence;
+            } else try abortReplayCapture(&replay_ctx, index_ref);
+            if (options.bounded_replay)
+                replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, stats.scanned_entries, false);
+            replay_completed = true;
         }
-        saw_entries = saw_entries or stats.scanned_entries > 0;
-        const publication = replayPublicationSequence(self, index_ref, applied, target_sequence, stats, options.visibility_cut != null) catch |err| {
-            try abortReplayCapture(&replay_ctx, index_ref);
-            return err;
-        };
-        if (publication) |sequence| {
-            // The last completed window already sealed and persisted its
-            // effects before calling the progress observer. A newer writer
-            // may have advanced the generation in that callback. A dense
-            // capture still has to finalize before recording its coverage.
-            if (persist_progress_ctx.persisted_sequence != sequence or replay_ctx.dense_capture_lease != null) {
-                try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
-                try finishReplayCapture(&replay_ctx, index_ref, sequence);
-                try self.core.advanceAppliedSequence(index_ref.name, sequence);
-            }
-        } else try abortReplayCapture(&replay_ctx, index_ref);
-        if (options.bounded_replay)
-            replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, stats.scanned_entries, false);
-        replay_completed = true;
     }
     lease.release();
     if (options.truncate_replay) try truncateReplayJournalIfSafe(self);
@@ -142536,6 +142570,7 @@ test "statement repair full index resolution drains once at the confirmed transa
         try db.waitForResolvedTransactionSyncWithCancellation(.full_index, committed, .none);
     }
     try std.testing.expectEqual(committed, probe.last_target);
+    try std.testing.expectEqual(committed, try db.core.loadAppliedSequence(alloc, "ft"));
     try std.testing.expectEqual(@as(usize, 1), probe.merge_drains);
     var results = try db.search(alloc, .{
         .index_name = "ft",
@@ -142545,6 +142580,50 @@ test "statement repair full index resolution drains once at the confirmed transa
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 1), results.hits.len);
     try std.testing.expectEqualStrings("txn", results.hits[0].id);
+}
+
+test "statement repair publishes a cold overwrite at the retained boundary while draining to a fixed later cut" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("resolved-cold");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    const entry = db.core.textIndexEntry("ft").?;
+    try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"original\"}" }}, .sync_level = .write });
+    const first = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "unrelated", .value = "{\"content\":\"elsewhere\"}" }}, .sync_level = .write });
+    const target = db.core.nextDerivedSequence();
+    try db.batch(.{ .writes = &.{.{ .key = "same", .value = "{\"content\":\"changed\"}" }}, .sync_level = .write });
+    const latest = db.core.nextDerivedSequence();
+    try std.testing.expect(first < target and target < latest);
+    try std.testing.expectEqual(@as(?u64, first), entry.pendingRevision());
+    try db.waitForResolvedTransactionSyncWithCancellation(.full_index, target, .none);
+    try std.testing.expectEqual(target, try db.core.loadAppliedSequence(a, "ft"));
+    const check = struct {
+        fn run(owner: *DB, needle: []const u8) !void {
+            var results = try owner.search(std.testing.allocator, .{
+                .index_name = "ft",
+                .full_text = .{ .match = .{ .field = "content", .text = needle } },
+                .limit = 10,
+                .include_stored = true,
+            });
+            defer results.deinit();
+            try std.testing.expectEqual(@as(usize, 1), results.hits.len);
+            try std.testing.expectEqualStrings("same", results.hits[0].id);
+            const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, results.hits[0].stored_data.?, .{});
+            defer doc.deinit();
+            try std.testing.expectEqualStrings(needle, doc.value.object.get("content").?.string);
+        }
+    }.run;
+    const pinned = entry.acquireCut() orelse return error.MissingColdPublication;
+    defer pinned.release();
+    try std.testing.expectEqual(first, pinned.revision);
+    try check(&db, "original");
+    try db.waitForResolvedTransactionSyncWithCancellation(.full_index, latest, .none);
+    try std.testing.expectEqual(latest, try db.core.loadAppliedSequence(a, "ft"));
+    try check(&db, "changed");
+    try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
 }
 
 test "db full_index delete waits for full text visibility" {
@@ -154466,6 +154545,10 @@ test "published text query pins reject a primary overtaken by replay before enqu
     try database.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"state\":\"selected\"}" }}, .sync_level = .write });
     const entry = database.core.textIndexEntry("text").?;
     const revision = database.core.nextDerivedSequence();
+    // Exercise a racing *query* reservation without borrowing the write's
+    // cold pin. The second write must retain its own newer primary.
+    const cold = entry.takePendingThrough(revision) orelse return error.MissingColdPrimary;
+    cold.release();
     const Advance = struct {
         db: *DB,
         observed: u64 = 0,
@@ -154490,7 +154573,7 @@ test "published text query pins reject a primary overtaken by replay before enqu
         .instance = entry.instance_id,
     }, revision, revision, 0);
     try std.testing.expectEqual(revision + 1, advance.observed);
-    try std.testing.expectEqual(@as(?u64, null), entry.pendingRevision());
+    try std.testing.expectEqual(@as(?u64, revision + 1), entry.pendingRevision());
 }
 
 test "published text query pins one document generation under continuous replay" {
