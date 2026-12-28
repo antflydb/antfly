@@ -1482,6 +1482,9 @@ pub const Detail = enum(c_int) {
     statement_floor_pending = 1350,
     join_worker_owned_locally = 1351,
     timeline_version_conflict = 1352,
+    timeline_artifact_epoch_changed = 1353,
+    timeline_artifact_scope_changed = 1354,
+    timeline_artifact_invalid_command = 1355,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2026,6 +2029,9 @@ pub fn statusFromError(err: anyerror) Status {
         error.IntentConflict => status(.conflict, .intent_conflict),
         error.VersionConflict => status(.conflict, .version_conflict),
         error.TimelineVersionConflict => status(.conflict, .timeline_version_conflict),
+        error.TimelineArtifactEpochChanged => status(.conflict, .timeline_artifact_epoch_changed),
+        error.TimelineArtifactScopeChanged => status(.conflict, .timeline_artifact_scope_changed),
+        error.TimelineArtifactInvalidCommand => status(.conflict, .timeline_artifact_invalid_command),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
         error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
@@ -3512,6 +3518,9 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .intent_conflict => "IntentConflict",
         .version_conflict => "VersionConflict",
         .timeline_version_conflict => "TimelineVersionConflict",
+        .timeline_artifact_epoch_changed => "TimelineArtifactEpochChanged",
+        .timeline_artifact_scope_changed => "TimelineArtifactScopeChanged",
+        .timeline_artifact_invalid_command => "TimelineArtifactInvalidCommand",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
         .upstream_response_truncated => "UpstreamResponseTruncated",
@@ -4345,7 +4354,7 @@ test "transaction capacity rejection retains a permanent public status" {
 }
 
 test "stable status preserves deterministic raft rejection and malformed response identity" {
-    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.MergePageRequired }) |err| {
+    inline for (.{ error.IntentConflict, error.VersionConflict, error.TimelineVersionConflict, error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand, error.MergePageRequired }) |err| {
         const value = statusFromError(err);
         try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
         try std.testing.expectEqual(err, errorFromStatus(value));

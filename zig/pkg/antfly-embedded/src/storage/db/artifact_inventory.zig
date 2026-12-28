@@ -555,7 +555,11 @@ pub const Command = struct {
             return error.InvalidArtifactCatalogCommand;
         {
             const semantic = self.binding.semantic_digest;
-            if (!(self.catalogs.matchesSemanticDigest(std.heap.page_allocator, semantic) catch return error.InvalidArtifactCatalogCommand)) return error.InvalidArtifactCatalogCommand;
+            const valid = self.catalogs.matchesSemanticDigest(std.heap.page_allocator, semantic) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidArtifactCatalogCommand,
+            };
+            if (!valid) return error.InvalidArtifactCatalogCommand;
         }
     }
 };

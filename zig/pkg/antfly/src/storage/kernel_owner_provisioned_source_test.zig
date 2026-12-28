@@ -4411,7 +4411,7 @@ fn driveFixtureStatement(
             },
             else => return err,
         };
-        if (decoded.backup_rejection) |err| return err;
+        if (decoded.control_rejection) |err| return err;
         try std.testing.expect(decoded.rows == null);
         try std.testing.expectEqual(participant, decoded.participant_body != null);
         return;

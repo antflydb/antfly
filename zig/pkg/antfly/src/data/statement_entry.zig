@@ -699,6 +699,7 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
             if (parsed.value.operation.prepare.prepared_v1 == null) return error.InvalidTimelineRecord;
             return error.TimelineVersionConflict;
         },
+        else => return error.InvalidTimelineRecord,
     }
 }
 
@@ -707,7 +708,11 @@ pub fn applyMutation(db: anytype, fence: *const Fence, receipt: local.storage_db
 }
 
 pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, rows: ?Request, bypass: bool, worker: bool) !?[16]u8 {
-    if (rows == null) return Stamp.applyWithAdmission(db, fence, receipt, stamp, null, bypass, worker);
+    try checkOwner(fence, rows);
+    // Catalog commands perform their own ordered rejection check. Never
+    // reinterpret an older catalog decision as a user intent conflict.
+    if (rows == null or rows.?.artifact_catalog != null)
+        return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker);
     const lineage = (fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
     if (try db.timelineConflict(receipt, lineage)) return error.IntentConflict;
     return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, worker) catch |err| {
@@ -865,7 +870,7 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    backup_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged } = null,
+    control_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } = null,
     backup_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
     operation_tag: []const u8 = "statement",
@@ -907,6 +912,30 @@ pub const Owned = struct {
     }
 };
 
+fn checkOwner(fence: *const Fence, rows: ?Request) !void {
+    const req = rows orelse return;
+    const ns = visibility.ArtifactEffect.namespace(req) orelse return;
+    // Pruning covers the whole physical range. Its canonical payload
+    // requires the reserved zero namespace, and the stamp binds the range.
+    if (req.artifact_publication_transport) |upload| if (upload.action == .prune) return;
+    const identity = fence.route.identity_namespace;
+    if (!local.storage_db_artifact_publication.namespaceFromBytes(ns).eql(.{
+        .table_id = identity.table_id,
+        .shard_id = identity.shard_id,
+        .range_id = identity.range_id,
+    })) return error.IdentityNamespaceMismatch;
+}
+
+fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !void {
+    if (rows) |req| {
+        if (visibility.ArtifactEffect.namespace(req) != null) {
+            if (payload != .rows) return error.UnsupportedTimelineEffect;
+            return visibility.ArtifactEffect.requireIsolated(a, req, payload.rows);
+        }
+    }
+    try check(payload, rows);
+}
+
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
         .participant, .seal, .backup => return error.UnsupportedTimelineEffect,
@@ -932,7 +961,7 @@ pub fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u
         if (payload != .rows) return error.UnsupportedTimelineEffect;
         var parsed = try batch.parseInternalBatchRequest(a, json);
         errdefer parsed.deinit(a);
-        try check(payload, parsed.req);
+        try checkMutation(a, payload, parsed.req);
         // Reject keys ignored or normalized away by the legacy parser.
         const canonical = try batch.encodeBatchRequest(a, parsed.req);
         defer a.free(canonical);
@@ -1449,7 +1478,8 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
     // state. Prepared payloads and all durable effects remain checked.
     var rows = incoming;
     if (rows) |*request| request.seed_report = null;
-    try check(payload, rows);
+    try checkOwner(target.fence, rows);
+    try checkMutation(a, payload, rows);
     const header = try Stamp.encode(target.fence, payload);
     const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
@@ -1508,7 +1538,8 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         defer a.free(plain);
         var rows = try decodeCommand(a, target, plain);
         errdefer rows.deinit(a);
-        if (rows.rows == null or rows.participant_body != null or rows.source != null) return error.InvalidReplicatedBatch;
+        if (rows.rows == null or rows.participant_body != null or rows.source != null or
+            visibility.ArtifactEffect.namespace(rows.rows.?.req) != null) return error.InvalidReplicatedBatch;
         return rows;
     }
     if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
@@ -1586,7 +1617,10 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
             .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
         };
     }
-    return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .closes_frontier = payload == .close, .rows = try decodeRows(a, payload, wire.statement_rows) };
+    var rows = try decodeRows(a, payload, wire.statement_rows);
+    errdefer if (rows) |*parsed| parsed.deinit(a);
+    if (rows) |parsed| try checkOwner(target.fence, parsed.req);
+    return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .closes_frontier = payload == .close, .rows = rows };
 }
 
 /// Replay only while holding the descriptor lease for this log position.

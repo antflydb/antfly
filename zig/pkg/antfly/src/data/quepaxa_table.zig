@@ -409,6 +409,12 @@ pub const TableHost = struct {
         descriptor: KernelOwner.LoadedDescriptor,
         fence: metadata.CatalogRouteFence,
         participant: ?[16]u8,
+        /// Internal owner-only controls authenticate the work assignment at
+        /// the very prefix used for statement admission. Never sent on RPC.
+        work: ?struct {
+            token: WorkToken,
+            receipt: ?*types.OrderedApplyReceipt,
+        } = null,
         evidence: KernelOwner.StatementEvidence = .decision,
         // The precomputed admission digest, only for a local projection
         // pass after all participants replied. Never send across an RPC.
@@ -2430,11 +2436,22 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     self.peer, prefix, id, bytes, random, self.max_rounds,
                 }, &dispatched) catch |err| switch (err) {
                     error.PrefixChanged => return err,
-                    else => return if (dispatched) error.RaftBatchWriteOutcomeUnknown else err,
+                    else => {
+                        if (!dispatched) return err;
+                        // The caller must be able to find the attempted slot
+                        // even if delivery or the response was interrupted.
+                        if (read.work) |work| if (work.receipt) |out| {
+                            out.* = .{ .term = work.token.configuration, .index = prefix.cut.index +| 1 };
+                        };
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    },
                 };
             };
             // Apply may re-enter the write source. A chosen slot is never
             // reproposed to resolve local writer contention.
+            if (read.work) |work| if (work.receipt) |out| {
+                out.* = .{ .term = work.token.configuration, .index = index };
+            };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
             while (true) {
@@ -2506,7 +2523,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 pub fn open(c: *@This(), index: u64) !void {
                     const m = c.mount;
                     const req = c.request;
-                    const prefix = try m.peer.appliedPrefixLocked(index);
+                    const prefix = if (req.work) |work| owned: {
+                        var observation = WorkObservation{ .mount = m };
+                        try observation.open(index);
+                        if (!work.token.equals(try m.requireLocalWork(observation))) return error.ShardWorkChanged;
+                        break :owned observation.prefix;
+                    } else try m.peer.appliedPrefixLocked(index);
                     const config = prefix.config;
                     if (!m.publicServing() or config.application != try m.binding.applicationId()) return error.WrongTableApplication;
                     const incarnation = config.incarnation orelse return error.ReadUnavailable;
@@ -3809,6 +3831,67 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
+        /// Catalog, transport and publication work use the same ordered
+        /// statement cut as ordinary writes. A local work lease is additional
+        /// authority. Recapture both on a certified prefix rejection only.
+        fn submitStatementArtifact(
+            self: *Self,
+            a: std.mem.Allocator,
+            table: []const u8,
+            fence: metadata.CatalogRouteFence,
+            req: types.BatchRequest,
+            quorum: ConsensusWait,
+            floor: u16,
+            token: WorkToken,
+            receipt: ?*types.OrderedApplyReceipt,
+        ) !void {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const commands = @import("statement_entry.zig");
+            const admission = @import("statement_close.zig");
+            const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const group = fence.route.group_id;
+            const until = owner.catalog.deadlineFrom(quorum.clock) orelse return error.DeadlineExceeded;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            while (true) {
+                _ = try quorum.nextWait();
+                const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
+                if (remaining == 0) return error.DeadlineExceeded;
+                var read = TableHost.StatementRead{
+                    .owner = owner,
+                    .table = table,
+                    .descriptor = try owner.loadDescriptorWithContext(a, group, table, .{
+                        .deadline_ns = until,
+                        .deadline_io = owner.catalog.budget(null).io,
+                        .cancellation = quorum.cancellation,
+                    }),
+                    .fence = fence,
+                    .participant = null,
+                    .work = .{ .token = token, .receipt = receipt },
+                    .deadline_ns = @import("antfly_platform").time.monotonicNs() +| remaining,
+                    .cancellation = quorum.cancellation,
+                };
+                defer read.descriptor.deinit(a);
+                var prefix: Peer.AppliedPrefix = undefined;
+                const cut = try captureMountedStatement(self, &read, &prefix);
+                const proposal = try self.mountedProposal(a, &read, prefix, @max(floor, protocol.mounted_baseline_batch_floor));
+                const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
+                const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, proposal.active, physical);
+                const now = try admission.Admission.atPrefix(group, timeline, cut.proof);
+                const bytes = try commands.proposeRows(a, proposal.target, cut.proof, cut.observed.progress, now, .{
+                    .lineage = timeline.lineage,
+                    .physical = physical,
+                }, request);
+                defer a.free(bytes);
+                _ = self.chooseStatement(a, &read, &req, proposal.target, quorum, prefix, random.int(u128) | 1, bytes, random) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                return;
+            }
+        }
+
         fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, generation_control: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission, index_root_generation: ?u64) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
             // The proposal carries durable effects. This callback is local to
@@ -3818,7 +3901,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const group = self.peer.log.config.group;
             try fence.requireStatementReady();
-            if (fence.statement_timeline != null or fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
+            const installed = fence.statement_timeline != null;
+            if (installed and (work_token == null or identity != null or generation_control or private_control != null or index_root_generation != null or
+                fence.protocol == metadata.CatalogRouteFence.decision_protocol or
+                (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)))
+                return error.TopologyChanged;
+            if (fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
@@ -3921,7 +4009,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (isDagActivationCommand(req) and (identity != null or fence.protocol == metadata.CatalogRouteFence.decision_protocol))
                     return error.UnsupportedTableCommand;
                 const expected = fence.route.identity_namespace;
-                if (!local.storage_db_artifact_publication.namespaceFromBytes(namespace).eql(.{
+                const prune = req.artifact_publication_transport != null and req.artifact_publication_transport.?.action == .prune;
+                if (!prune and !local.storage_db_artifact_publication.namespaceFromBytes(namespace).eql(.{
                     .table_id = expected.table_id,
                     .shard_id = expected.shard_id,
                     .range_id = expected.range_id,
@@ -4046,6 +4135,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     model_rotation_capability;
                 try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             }
+
+            if (installed) return self.submitStatementArtifact(a, table, fence, req, quorum, required_protocol, work_token.?, proposal_receipt);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);

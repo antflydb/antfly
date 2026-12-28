@@ -1172,6 +1172,9 @@ pub const Status = enum(u32) {
     invalid_timeline_baseline = 1217,
     capacity_unavailable = 1218,
     timeline_version_conflict = 1219,
+    timeline_artifact_epoch_changed = 1220,
+    timeline_artifact_scope_changed = 1221,
+    timeline_artifact_invalid_command = 1222,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

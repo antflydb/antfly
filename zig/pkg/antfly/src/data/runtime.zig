@@ -2732,7 +2732,7 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, table_id: u64, decoded: *const @import("statement_entry.zig").Owned) !void {
-        if (decoded.backup_rejection) |err| {
+        if (decoded.control_rejection) |err| {
             self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
             return;
         }
@@ -19506,6 +19506,10 @@ pub const DataServer = struct {
         const token = job.work_token orelse {
             var local = route;
             local.required_local_work = job.raft_work orelse return error.NotLeader;
+            if (job.work_fence) |fence| {
+                try fence.requireStatementReady();
+                if (fence.statement_timeline != null) local.write_route_fence = fence;
+            }
             if (job.upload_term) |term| if (local.required_local_work.?.term != term) return error.NotLeader;
             local.allow_remote_forward = false;
             local.fail_on_remote_leader = true;
@@ -19577,7 +19581,9 @@ pub const DataServer = struct {
         const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
-        if (job.work_token != null) try captureArtifactWorkRoute(job, cancellation.token()) else if (self.data_raft == null) return error.ArtifactCatalogDrift;
+        if (job.work_token == null and self.data_raft == null) return error.ArtifactCatalogDrift;
+        if (job.work_token != null or (job.raft_work != null and statementProtocolReady()))
+            try captureArtifactWorkRoute(job, cancellation.token());
         // Both proposal encodings use the same ordered owner and activation policy.
         if (std.mem.startsWith(u8, job.proposal.command, "ACP1")) {
             const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
@@ -35582,6 +35588,11 @@ pub const DataServer = struct {
         try @import("antfly_local_sources").storage_db_artifact_publication.validateRequest(alloc, req);
         try @import("antfly_local_sources").storage_db_artifact_publication_transport.validateBatchRequest(req);
         try self.requireArtifactJournalStandbys(req);
+        if (route.write_route_fence) |fence| {
+            if (fence.statement_timeline != null and (req.artifact_catalog != null or req.artifact_publication != null or req.artifact_publication_transport != null) and
+                (route.required_local_work == null or route.allow_remote_forward or route.write_identity != null))
+                return error.ShardWorkChanged;
+        }
         if (req.logical_publication_control) |control| {
             const context = route.publication_capture_context orelse return error.Forbidden;
             if (route.required_local_work == null or route.allow_remote_forward or group_id != control.binding.owner_group_id)

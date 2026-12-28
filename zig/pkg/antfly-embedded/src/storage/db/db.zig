@@ -10229,13 +10229,28 @@ pub const DB = struct {
         };
         if (comptime @hasField(types.BatchRequest, "source_producer")) {
             if (request.source_producer == .scoped_source) return error.InvalidSourceAdmission;
-            opts.source_producer = .ordinary;
+            const effect = apply_receipts.visibility.ArtifactEffect;
+            if (effect.namespace(request) != null) {
+                try effect.requireIsolated(self.alloc, request, clock);
+            } else opts.source_producer = .ordinary;
             if (clock.history_commit_ns) |stamp| {
                 if (stamp <= 0 or request.source_producer != .ordinary) return error.InvalidBatchRequest;
                 opts.ordered_history_commit_time_ns = stamp;
             }
         } else if (clock.history_commit_ns != null) return error.UnsupportedTimelineEffect;
-        try self.batchInternal(request, null, opts);
+        if (request.artifact_catalog != null) {
+            if (try self.timelineRejection(identity, clock.lineage)) |rejection| return rejection.catalogFailure();
+            self.batchInternal(request, null, opts) catch |err| {
+                const reason: apply_receipts.visibility.Rejection = switch (err) {
+                    error.ArtifactCatalogEpochChanged => .catalog_epoch_changed,
+                    error.ArtifactCatalogScopeChanged => .catalog_scope_changed,
+                    error.InvalidArtifactCatalogCommand => .invalid_catalog_command,
+                    else => return err,
+                };
+                try self.recordTimelineRejectionWithAdmission(identity, clock.lineage, reason, worker);
+                return reason.catalogFailure();
+            };
+        } else try self.batchInternal(request, null, opts);
         return row_commit;
     }
 
@@ -41978,10 +41993,11 @@ pub const DB = struct {
         defer if (chunk) |bytes| self.alloc.free(bytes);
         var mutation = self.core.snapshot_admission.acquireMutation();
         defer mutation.release();
-        try self.tryLockApplyForPortableRuntime();
+        try local_mutation.lockOrderedApply(self, opts.ordered_worker);
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+        var receipt: ArtifactReceipt = .{};
+        const markers = try receipt.prepare(self, opts, entry) orelse return;
         var txn = try self.core.store.beginWriteTxn();
         var txn_open = true;
         defer if (txn_open) txn.abort();
@@ -42022,19 +42038,8 @@ pub const DB = struct {
             },
         };
         if (strict_replay and !selected) return error.ArtifactPublicationUploadChanged;
-        var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_buf);
-        try txn.put(marker.key, marker.value);
-        var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
-        if (opts.replication_applied_lsn_marker) |lsn| {
-            const standby = replicationAppliedSequenceWrite(lsn, &standby_buf);
-            try txn.put(standby.key, standby.value);
-        }
-        for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-        for (opts.extra_store_deletes) |key| try txn.delete(key);
         const journal_payload = if (control.standby_journal and !selected) null else replication_payload;
-        try self.stageRestoreStagingReplicationOutbox(&txn, journal_payload);
+        try self.stageOrderedPublicationMarkers(&txn, opts, markers, journal_payload);
         try txn.commit();
         txn_open = false;
         self.core.unlockApply();
@@ -42043,7 +42048,50 @@ pub const DB = struct {
         if (journal_payload != null) try self.flushDurableReplicationOutboxes();
     }
 
-    fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool, replication_mutation: *?MutationBarrier.SharedLease) !void {
+    /// Call after ordered writer admission. Every artifact entry consumes a
+    /// position, including staging, duplicate publication and rejection. The
+    /// returned slices borrow this receipt through the synchronous commit.
+    const ArtifactReceipt = struct {
+        const visibility = apply_receipts.visibility;
+        metadata: visibility.MetadataReceipt = .{},
+        progress: ?visibility.Progress = null,
+
+        fn prepare(self: *@This(), db: *DB, opts: BatchExecutionOptions, entry: OrderedApplyReceipt) !?[]const docstore_mod.KVPair {
+            if (opts.timeline_assignment != null) return error.InvalidTimelinePosition;
+            const binding = db.statementBinding();
+            {
+                var read = try db.core.store.beginProbeTxn();
+                defer read.abort();
+                const clock = opts.timeline_clock orelse {
+                    try visibility.requireLegacyMutation(&read);
+                    if (try orderedApplyDisposition(try apply_receipts.readOrderedApplyReceiptTxn(&read), entry) == .already_applied) return null;
+                    self.metadata.writes[0] = orderedApplyReceiptWrite(entry, &self.metadata.receipt);
+                    return self.metadata.writes[0..1];
+                };
+                if (clock.physical == 0) return error.MissingTimelineClock;
+                if (opts.transaction_resolution != null or opts.dag_publication_resolution != null) return error.InvalidTimelinePosition;
+                self.progress = try visibility.Progress.load(&read, .{
+                    .lineage = clock.lineage,
+                    .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
+                });
+            }
+            return self.metadata.prepareAt(db.core.store, entry, .metadata, binding);
+        }
+
+        fn forPublication(self: *const @This(), db: *DB, opts: BatchExecutionOptions, entry: OrderedApplyReceipt, published: *visibility.MetadataReceipt, markers: []const docstore_mod.KVPair) ![]const docstore_mod.KVPair {
+            const prior = self.progress orelse return markers;
+            const clock = opts.timeline_clock orelse return error.MissingTimelineClock;
+            const assignment = try prior.propose(clock.physical, clock.dependency);
+            const writes = try published.prepareAt(db.core.store, entry, .{ .explicit = .{
+                .entry = .{ .owner = prior.owner, .term = entry.term, .index = entry.index, .predecessor = prior.position.index },
+                .assignment = assignment,
+            } }, db.statementBinding()) orelse return error.InvalidTimelinePosition;
+            published.row_time = assignment.proposed;
+            return writes;
+        }
+    };
+
+    fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, markers: []const docstore_mod.KVPair, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool, replication_mutation: *?MutationBarrier.SharedLease) !void {
         if (opts.require_inherited_publication) return error.InheritedPublicationReplayMismatch;
         if (opts.journaled_finalize_outcome) |outcome| if (outcome == .accepted) return error.ArtifactPublicationOutcomeMismatch;
         if (opts.dag_publication_resolution != null) return error.GraphConstraintNotReady;
@@ -42069,17 +42117,6 @@ pub const DB = struct {
                 _ = try transport.requireUploadIncarnation(&txn, upload.control.namespace, upload.control.publication_digest, upload.control.manifest_root, upload.created_index);
             }
         }
-        var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_buf);
-        try txn.put(marker.key, marker.value);
-        var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
-        if (opts.replication_applied_lsn_marker) |lsn| {
-            const standby = replicationAppliedSequenceWrite(lsn, &standby_buf);
-            try txn.put(standby.key, standby.value);
-        }
-        for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-        for (opts.extra_store_deletes) |key| try txn.delete(key);
         if (replication_payload != null and opts.artifact_upload_finalize != null and opts.artifact_upload_finalize.?.control.standby_journal) {
             const finalized = opts.artifact_upload_finalize.?;
             const rejected_payload = try replication_effects_mod.encodeJournaledFinalizeOutcomeAlloc(self.alloc, .{
@@ -42087,8 +42124,8 @@ pub const DB = struct {
                 .sync_level = .write,
             }, entry, .{ .rejected = reason });
             defer self.alloc.free(rejected_payload);
-            try self.stageRestoreStagingReplicationOutbox(&txn, rejected_payload);
-        } else try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
+            try self.stageOrderedPublicationMarkers(&txn, opts, markers, rejected_payload);
+        } else try self.stageOrderedPublicationMarkers(&txn, opts, markers, replication_payload);
         try txn.commit();
         txn_open = false;
         self.core.unlockApply();
@@ -42102,12 +42139,12 @@ pub const DB = struct {
         if (opts.artifact_upload_finalize == null) return error.InvalidBatchRequest;
         var admission = self.core.snapshot_admission.acquireMutation();
         defer admission.release();
-        try self.tryLockApplyForPortableRuntime();
+        try local_mutation.lockOrderedApply(self, opts.ordered_worker);
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
         if (try self.replicationMutationAlreadyApplied(sequence)) return;
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) != .apply)
-            return error.ArtifactPublicationOutcomeMismatch;
+        var receipt: ArtifactReceipt = .{};
+        const markers = try receipt.prepare(self, opts, entry) orelse return error.ArtifactPublicationOutcomeMismatch;
         var namespace: [24]u8 = undefined;
         doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
         if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
@@ -42117,13 +42154,11 @@ pub const DB = struct {
             _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
         }
         var lease: ?MutationBarrier.SharedLease = null;
-        return self.rejectArtifactPublicationAssumeApply(command, opts, null, reason, &apply_held, &lease);
+        return self.rejectArtifactPublicationAssumeApply(command, opts, markers, null, reason, &apply_held, &lease);
     }
 
-    fn stageOrderedPublicationMarkers(self: *DB, txn: anytype, opts: BatchExecutionOptions, entry: OrderedApplyReceipt, replication_payload: ?[]const u8) !void {
-        var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_buf);
-        try txn.put(marker.key, marker.value);
+    fn stageOrderedPublicationMarkers(self: *DB, txn: anytype, opts: BatchExecutionOptions, markers: []const docstore_mod.KVPair, replication_payload: ?[]const u8) !void {
+        for (markers) |marker| try txn.put(marker.key, marker.value);
         var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
         if (opts.replication_applied_lsn_marker) |lsn| {
             const standby = replicationAppliedSequenceWrite(lsn, &standby_buf);
@@ -42424,10 +42459,11 @@ pub const DB = struct {
         }
         var mutation = self.core.snapshot_admission.acquireMutation();
         defer mutation.release();
-        try self.tryLockApplyForPortableRuntime();
+        try local_mutation.lockOrderedApply(self, opts.ordered_worker);
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
+        var ordered_receipt: ArtifactReceipt = .{};
+        const markers = try ordered_receipt.prepare(self, opts, entry) orelse {
             if (opts.require_inherited_publication and !try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?))
                 return error.InheritedPublicationReplayMismatch;
             if (opts.journaled_finalize_outcome != null and !try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?))
@@ -42436,7 +42472,7 @@ pub const DB = struct {
                 if (!try self.replicationMutationAlreadyApplied(lsn)) return error.ConflictingOrderedApplyReceipt;
             };
             return;
-        }
+        };
         var namespace: [24]u8 = undefined;
         doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
         if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
@@ -42449,7 +42485,7 @@ pub const DB = struct {
                 defer read.abort();
                 break :blk try transport.DagCustody.holdsUpload(&read, namespace, command.publication_digest);
             };
-            if (held) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation);
+            if (held) return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation);
         }
         var ordered = blk: {
             var read = try self.core.store.beginReadTxn();
@@ -42459,10 +42495,10 @@ pub const DB = struct {
             break :blk try inventory.load(self.alloc, &read);
         };
         defer if (ordered) |*value| value.deinit();
-        const ordered_value = if (ordered) |*value| value else return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
+        const ordered_value = if (ordered) |*value| value else return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
         if (ordered_value.value.command.binding.epoch != command.authority_epoch or
             !std.mem.eql(u8, &ordered_value.value.command.binding.digest, &command.catalog_digest) or
-            !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
+            !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
         // Only the exact current Raft command can wait for local admission.
         // An obsolete epoch or digest still receives its durable rejection
         // above. Leave the apply receipt untouched for the progress driver.
@@ -42470,8 +42506,8 @@ pub const DB = struct {
             if (types.write_stall_trace.enabled()) std.log.info("ordered artifact admission waiting on catalog plan mode={s} epoch={d}", .{ @tagName(command.mode), command.authority_epoch });
             return error.StorageOwnerAdmissionPending;
         }
-        if (command.requiresModelReader() and ordered_value.value.command.binding.effect_protocol < @import("artifact_inventory.zig").model_rotation_protocol) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation);
-        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation);
+        if (command.requiresModelReader() and ordered_value.value.command.binding.effect_protocol < @import("artifact_inventory.zig").model_rotation_protocol) return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .invalid_output, &apply_held, &replication_mutation);
+        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .invalid_output, &apply_held, &replication_mutation);
         if (command.mode != .publish and command.mode != .request_invocation) {
             var txn = try self.core.store.beginWriteTxn();
             var txn_open = true;
@@ -42496,7 +42532,7 @@ pub const DB = struct {
                     };
                     txn.abort();
                     txn_open = false;
-                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held, &replication_mutation);
+                    return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, reason, &apply_held, &replication_mutation);
                 }
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
             } else if (command.requiresLocalPlan()) {
@@ -42523,7 +42559,7 @@ pub const DB = struct {
                     };
                     txn.abort();
                     txn_open = false;
-                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held, &replication_mutation);
+                    return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, reason, &apply_held, &replication_mutation);
                 }
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
             } else if (command.mode == .validate_inputs) {
@@ -42531,7 +42567,7 @@ pub const DB = struct {
                     error.ArtifactCatalogDrift, error.InvalidBatchRequest => {
                         txn.abort();
                         txn_open = false;
-                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
+                        return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
                     },
                     else => return err,
                 };
@@ -42541,7 +42577,7 @@ pub const DB = struct {
                     error.ArtifactCatalogDrift, error.InvalidBatchRequest => {
                         txn.abort();
                         txn_open = false;
-                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
+                        return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
                     },
                     else => return err,
                 };
@@ -42561,7 +42597,7 @@ pub const DB = struct {
                     }
                 }
             }
-            try self.stageOrderedPublicationMarkers(&txn, opts, entry, replication_payload);
+            try self.stageOrderedPublicationMarkers(&txn, opts, markers, replication_payload);
             try txn.commit();
             txn_open = false;
             const census_sequence = if (census_changed) self.core.nextDerivedSequence() else 0;
@@ -42601,46 +42637,35 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             const producer = publication.requireCommandAuthority(&read, command) catch |err| switch (err) {
-                error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
+                error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
                 else => return err,
             };
             if (try @import("artifact_producer_obligations.zig").loadMetadata(&read)) |obligations| {
                 try obligations.requireAuthority(producer);
-                if (obligations.sealed_attempt != null) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .sealed_source, &apply_held, &replication_mutation);
+                if (obligations.sealed_attempt != null) return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .sealed_source, &apply_held, &replication_mutation);
             }
             if (command.mode == .request_invocation) break :preflight;
             // Reject known stale work before allocating a local replay
             // reservation. The final writer guard repeats this against the
             // exact write snapshot; provider input never grants write access.
             publication.validateSources(self.alloc, &read, command.namespace, command.sources) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             publication.validateArtifactSources(self.alloc, &read, command.namespace, command.sources, command.priorArtifactInputs()) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             const duplicate = publication.ReceiptSet.init(command).alreadyPublished(&read) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             if (duplicate) {
                 if (opts.dag_publication_resolution != null) return error.GraphConstraintAttemptConflict;
-                var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
-                const marker = orderedApplyReceiptWrite(entry, &marker_buf);
-                try txn.put(marker.key, marker.value);
-                var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
-                if (opts.replication_applied_lsn_marker) |lsn| {
-                    const standby = replicationAppliedSequenceWrite(lsn, &standby_buf);
-                    try txn.put(standby.key, standby.value);
-                }
-                for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-                for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-                for (opts.extra_store_deletes) |key| try txn.delete(key);
-                try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
+                try self.stageOrderedPublicationMarkers(&txn, opts, markers, replication_payload);
                 try txn.commit();
                 self.core.unlockApply();
                 apply_held = false;
@@ -42649,6 +42674,8 @@ pub const DB = struct {
             }
         }
         if (command.mode == .request_invocation) {
+            // The journal targets enrichment only. The probe and work list
+            // change no searchable data until a later .publish is accepted.
             // Commit exactly the selected keys and immutable witnesses on
             // every voter, together with the ordered receipt. A new leader
             // can run the same work. Workers validate each witness before
@@ -42663,16 +42690,17 @@ pub const DB = struct {
                 probe: publication.ReplayProbe,
                 options: *const BatchExecutionOptions,
                 receipt: OrderedApplyReceipt,
+                markers: []const docstore_mod.KVPair,
                 payload: ?[]const u8,
 
                 fn stage(ptr: *anyopaque, _: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
                     const ctx: *const @This() = @ptrCast(@alignCast(ptr));
                     try ctx.probe.stage(txn, ctx.receipt.index);
                     try completeArtifactUpload(txn, ctx.options.artifact_upload_finalize, ctx.receipt);
-                    try ctx.db.stageOrderedPublicationMarkers(txn, ctx.options.*, ctx.receipt, ctx.payload);
+                    try ctx.db.stageOrderedPublicationMarkers(txn, ctx.options.*, ctx.markers, ctx.payload);
                 }
             };
-            var stage: Stage = .{ .db = self, .probe = publication.ReplayProbe.init(&command), .options = &opts, .receipt = entry, .payload = replication_payload };
+            var stage: Stage = .{ .db = self, .probe = publication.ReplayProbe.init(&command), .options = &opts, .receipt = entry, .markers = markers, .payload = replication_payload };
             const ctx = self.batchContext();
             _ = try self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(ctx.io, &.{}, &.{}, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &stage, .validate = Stage.stage });
             self.executor.commitBacklogAdmission(sequence, &admission);
@@ -42687,17 +42715,17 @@ pub const DB = struct {
             return;
         }
         if (preparation_error) |err| switch (err) {
-            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (input_preparation_error) .stale_source else .stale_catalog, &apply_held, &replication_mutation),
-            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
-            error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
-            error.InvalidBatchRequest, error.OnlineMergeArtifactTailsUnsupported => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation),
+            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, if (input_preparation_error) .stale_source else .stale_catalog, &apply_held, &replication_mutation),
+            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
+            error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
+            error.InvalidBatchRequest, error.OnlineMergeArtifactTailsUnsupported => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .invalid_output, &apply_held, &replication_mutation),
             else => return err,
         };
         {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             publication.validateArtifactSources(self.alloc, &read, command.namespace, command.sources, command.mutation_preconditions) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
         }
@@ -42712,6 +42740,11 @@ pub const DB = struct {
                 return error.StorageOwnerAdmissionPending;
             }
         }
+        // A guard may still reject the write. Keep the metadata-only markers
+        // intact for that outcome and stage the new row floor only with the
+        // visible artifact mutations and their replay record.
+        var published: apply_receipts.visibility.MetadataReceipt = .{};
+        const published_markers = try ordered_receipt.forPublication(self, opts, entry, &published, markers);
         var batch_ctx = self.batchContext();
         const replay = prepared_replay orelse return error.ArtifactCatalogCorrupt;
         const sequence = self.core.store.reserveNextReplaySequence(1);
@@ -42755,8 +42788,7 @@ pub const DB = struct {
             try writes.appendSlice(self.alloc, issue_writes.items);
             try deletes.appendSlice(self.alloc, issue_deletes.items);
         };
-        var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        try writes.append(self.alloc, orderedApplyReceiptWrite(entry, &marker_buf));
+        try writes.appendSlice(self.alloc, published_markers);
         var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
         if (opts.replication_applied_lsn_marker) |lsn| try writes.append(self.alloc, replicationAppliedSequenceWrite(lsn, &standby_buf));
         try writes.appendSlice(self.alloc, opts.extra_store_writes);
@@ -42848,21 +42880,26 @@ pub const DB = struct {
             if (!result.outcome.applied or result.outcome.replay_sequence != sequence) return error.GraphConstraintAttemptConflict;
             self.core.store.observeExternalReplayCommit(sequence);
         } else _ = self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(batch_ctx.io, writes.items, deletes.items, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &guard, .validate = Guard.validate }) catch |err| switch (err) {
-            error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_cycle, &apply_held, &replication_mutation),
-            error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_capacity, &apply_held, &replication_mutation),
+            error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .graph_cycle, &apply_held, &replication_mutation),
+            error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .graph_constraint_capacity, &apply_held, &replication_mutation),
             error.GraphConstraintBusy,
             error.GraphConstraintNotReady,
             error.GraphConstraintOwnerChanged,
             error.GraphConstraintRevisionChanged,
-            => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation),
-            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
-            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
+            => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation),
+            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .stale_source, &apply_held, &replication_mutation),
+            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, markers, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
             else => return err,
         };
         if (repair_locked) {
             self.async_context.artifactRepairIssueMutex().unlock();
             repair_locked = false;
         }
+        if (opts.row_commit_out) |out| if (published.row_time) |at| {
+            var encoded: [16]u8 = undefined;
+            std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+            out.* = encoded;
+        };
         self.executor.commitBacklogAdmission(sequence, &backlog);
         self.core.unlockApply();
         apply_held = false;
@@ -43109,9 +43146,10 @@ pub const DB = struct {
         apply: {
             var admission = self.core.snapshot_admission.acquireMutation();
             defer admission.release();
-            try self.tryLockApplyForPortableRuntime();
+            try local_mutation.lockOrderedApply(self, opts.ordered_worker);
             defer self.core.unlockApply();
-            if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            var receipt: ArtifactReceipt = .{};
+            const markers = try receipt.prepare(self, opts, entry) orelse return;
             var namespace: [24]u8 = undefined;
             doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
             if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
@@ -43136,9 +43174,7 @@ pub const DB = struct {
             try inventory.stageOrdered(self.alloc, &txn, command, entry.index);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
             for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-            const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             if (opts.replication_applied_lsn_marker) |lsn| {
                 var bytes: [replication_applied_lsn_value_len]u8 = undefined;
                 const replication_marker = replicationAppliedSequenceWrite(lsn, &bytes);
@@ -177315,7 +177351,55 @@ test "statement repair no worker graph source TTL rejects untrusted checkpoints 
 }
 
 test "statement repair no worker ordered vector publication cannot skip a pending delete" {
+    try checkOrderedVectorPublication(false);
+}
+
+test "statement repair stamped artifact publication advances the row floor only for accepted data" {
+    try checkOrderedVectorPublication(true);
+}
+
+fn checkOrderedVectorPublication(stamped: bool) !void {
     const a = std.testing.allocator;
+    const publication = @import("artifact_publication.zig");
+    const clock_time = @import("../statement_timeline.zig").Time;
+    const vis = apply_receipts.visibility;
+    const Fixture = struct {
+        active: bool,
+        db: *DB,
+        identity: vis.Owner,
+
+        fn apply(self: @This(), index: u64, req: types.BatchRequest, effect: enum { metadata, work, visible }) !void {
+            if (!self.active) return self.db.applyOrderedCommittedMutation(req, .{ .term = 1, .index = index }, false);
+            const entry = OrderedApplyReceipt{ .term = 1, .index = index + 1 };
+            const clock = vis.RowClock{ .lineage = self.identity.lineage, .physical = entry.index };
+            const before = self.db.core.nextDerivedSequence();
+            var old = try self.db.core.store.beginReadTxn();
+            defer old.abort();
+            const prior = try vis.Progress.load(&old, self.identity);
+            const lower = try vis.rowSince(&old, self.db.statementBinding(), self.identity.lineage);
+            const result = try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, false);
+            const sequence = self.db.core.nextDerivedSequence();
+            if (effect == .metadata) try std.testing.expectEqual(before, sequence) else try std.testing.expect(sequence > before);
+            const expected = if (effect == .visible) clock_time.tick(entry.index) else lower;
+            if (effect == .visible) {
+                const encoded = result orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@backingInt(expected), std.mem.readInt(u128, &encoded, .big));
+            } else try std.testing.expect(result == null);
+
+            // A crash between the primary commit and driver acknowledgement
+            // must not append replay twice or mint a second clock assignment.
+            try std.testing.expect(try self.db.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, false) == null);
+            try std.testing.expectEqual(sequence, self.db.core.nextDerivedSequence());
+            var read = try self.db.core.store.beginReadTxn();
+            defer read.abort();
+            const next = try vis.Progress.load(&read, self.identity);
+            try std.testing.expectEqual(entry, next.position);
+            try std.testing.expectEqual(expected, try vis.rowSince(&read, self.db.statementBinding(), self.identity.lineage));
+            try std.testing.expectEqual(if (effect == .visible) expected else prior.last, next.last);
+            try std.testing.expectEqual(if (effect == .visible) expected else prior.closed, next.closed);
+            try std.testing.expectEqualDeep(prior, try vis.Progress.load(&old, self.identity));
+        }
+    };
     var directory = try TestDirectory.init("ordered-vector-prefix");
     defer directory.cleanup();
     var db = try DB.open(a, directory.path(), .{
@@ -177332,8 +177416,18 @@ test "statement repair no worker ordered vector publication cannot skip a pendin
     });
     var catalog = try db.artifactInventoryCommand(a);
     defer catalog.catalogs.deinit(a);
-    catalog.binding.effect_protocol = 15;
-    try db.applyOrderedCommittedMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 }, false);
+    catalog.binding.effect_protocol = if (stamped) @import("artifact_inventory.zig").model_rotation_protocol else 15;
+    const fixture = Fixture{ .active = stamped, .db = &db, .identity = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? } };
+    if (stamped) {
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        _ = try db.applyOrderedTimelineBaseline(.{ .owner = fixture.identity, .term = 1, .index = 1, .predecessor = 0 }, clock_time.tick(1), bounds);
+        const pos = OrderedApplyReceipt{ .term = 1, .index = 2 };
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(.{ .artifact_catalog = catalog }, pos, false));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, pos, .{ .lineage = @splat(9), .physical = 2 }, false));
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, pos, .{ .lineage = fixture.identity.lineage, .physical = 0 }, false));
+    }
+    try fixture.apply(1, .{ .artifact_catalog = catalog }, .metadata);
     var activation: @import("artifact_publication.zig").Command = .{
         .mode = .activate,
         .namespace = catalog.namespace,
@@ -177346,18 +177440,19 @@ test "statement repair no worker ordered vector publication cannot skip a pendin
         .publication_digest = @splat(0),
     };
     activation.publication_digest = activation.digest();
-    try db.applyOrderedCommittedMutation(.{ .artifact_publication = activation }, .{ .term = 1, .index = 2 }, false);
-    try db.applyOrderedCommittedMutation(.{
+    try fixture.apply(2, .{ .artifact_publication = activation }, .metadata);
+    try fixture.apply(3, .{
         .document_version_scheme = .revision_v1,
         .writes = &.{
             .{ .key = "doc:a", .value = "{\"body\":\"alpha\"}" },
             .{ .key = "doc:b", .value = "{\"body\":\"beta\"}" },
         },
         .timestamp_ns = 100,
-    }, .{ .term = 1, .index = 3 }, false);
+    }, .visible);
 
     const Authored = struct {
-        fn publish(owner: *DB, key: []const u8, ordered_index: u64) !void {
+        fn publish(order: Fixture, key: []const u8, ordered_index: u64) !void {
+            const owner = order.db;
             const alloc = std.testing.allocator;
             const input = @import("artifact_producer_input.zig");
             const stored = try internal_keys.documentKeyAlloc(alloc, key);
@@ -177379,29 +177474,73 @@ test "statement repair no worker ordered vector publication cannot skip a pendin
             const payload = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2 });
             defer alloc.free(payload);
             const command = token.command(&.{.{ .family = .base_vector, .key = output, .value = payload, .source_index = 0 }});
-            try owner.applyOrderedCommittedMutation(.{ .artifact_publication = command }, .{ .term = 1, .index = ordered_index }, false);
+            try order.apply(ordered_index, .{ .artifact_publication = command }, .visible);
+            if (order.active and ordered_index == 6) {
+                // The same publication at a *new* log position advances
+                // metadata alone. A stale guard also consumes its position.
+                try order.apply(7, .{ .artifact_publication = command }, .metadata);
+                var stale = command;
+                stale.catalog_digest[0] ^= 1;
+                stale.publication_digest = stale.digest();
+                try order.apply(8, .{ .artifact_publication = stale }, .metadata);
+                var rejected_read = try owner.core.store.beginReadTxn();
+                defer rejected_read.abort();
+                const rejected = (try publication.rejected(&rejected_read, stale)) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(publication.Rejection.stale_catalog, rejected.reason);
+                try std.testing.expectEqual(9, rejected.applied_index);
+            }
             var read = try owner.core.store.beginReadTxn();
             defer read.abort();
             try std.testing.expect(try token.accepted(&read));
         }
     };
-    try Authored.publish(&db, "doc:a", 4);
+    try Authored.publish(fixture, "doc:a", 4);
     try std.testing.expect(!db.executor.hasWorkers());
     try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
-    try db.applyOrderedCommittedMutation(.{
+    try fixture.apply(5, .{
         .document_version_scheme = .revision_v1,
         .deletes = &.{"doc:a"},
         .timestamp_ns = 200,
         .sync_level = .write,
-    }, .{ .term = 1, .index = 5 }, false);
+    }, .visible);
     const gap = db.core.nextDerivedSequence();
     try std.testing.expect(try db.core.loadAppliedSequence(a, "vectors") < gap);
     try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
 
     // Verify the raw physical membership before search or close can repair it.
-    try Authored.publish(&db, "doc:b", 6);
+    try Authored.publish(fixture, "doc:b", 6);
     try std.testing.expect(try db.core.loadAppliedSequence(a, "vectors") > gap);
     try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("vectors").?.index.stats().active_count);
+    if (stamped) {
+        try fixture.apply(9, .{ .artifact_publication_transport = .{ .action = .prune } }, .metadata);
+        const request = publication.Command.requestInvocation(activation.planAuthority(), "vectors", .{
+            .generation = 1,
+            .rows = &.{.{ .document = "doc:b", .target = @splat(9) }},
+        });
+        try fixture.apply(10, .{ .artifact_publication = request }, .work);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(11, try publication.ReplayProbe.init(&request).acceptedIndex(&read));
+        // Two writers observed the same predecessor. Only the first
+        // catalog wins. Redelivering the loser must reproduce its result
+        // without poisoning the next slot or moving the searchable cut.
+        var loser = catalog;
+        loser.binding.effect_protocol = 15;
+        try loser.validate();
+        const receipt = OrderedApplyReceipt{ .term = 1, .index = 12 };
+        for (0..2) |_| {
+            try std.testing.expectError(error.TimelineArtifactEpochChanged, db.applyOrderedTimelineMutation(.{ .artifact_catalog = loser }, receipt, .{
+                .lineage = fixture.identity.lineage,
+                .physical = 12,
+            }, false));
+            try std.testing.expectEqual(vis.Rejection.catalog_epoch_changed, (try db.timelineRejection(receipt, fixture.identity.lineage)).?);
+        }
+        try db.applyOrderedTimelineClose(.{ .term = 1, .index = 13 }, fixture.identity, clock_time.tick(14));
+        var closed = try db.core.store.beginReadTxn();
+        defer closed.abort();
+        try std.testing.expectEqual(clock_time.tick(7), try vis.rowSince(&closed, db.statementBinding(), fixture.identity.lineage));
+        try std.testing.expectEqual(clock_time.tick(14), (try vis.Progress.load(&closed, fixture.identity)).closed);
+    }
 }
 
 test "statement repair no worker full index cannot jump over a pending text insertion" {

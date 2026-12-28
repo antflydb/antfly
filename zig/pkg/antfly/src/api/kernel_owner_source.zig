@@ -5017,7 +5017,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index, worker) catch |err| {
             if (decoded.backup_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
-                    decoded.backup_rejection = rejection;
+                    decoded.control_rejection = rejection;
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return;
+                },
+                else => {},
+            };
+            if (decoded.rows) |batch_rows| if (batch_rows.req.artifact_catalog != null) switch (err) {
+                // Only a rejection durably paired with this ordered receipt
+                // consumes the slot. Preflight errors have no such proof.
+                error.TimelineArtifactEpochChanged, error.TimelineArtifactScopeChanged, error.TimelineArtifactInvalidCommand => |rejection| {
+                    decoded.control_rejection = if (rejection == error.TimelineArtifactEpochChanged)
+                        error.ArtifactCatalogEpochChanged
+                    else if (rejection == error.TimelineArtifactScopeChanged)
+                        error.ArtifactCatalogScopeChanged
+                    else
+                        error.InvalidArtifactCatalogCommand;
                     lease.entry.apply_handoff_until_ns.store(0, .release);
                     return;
                 },

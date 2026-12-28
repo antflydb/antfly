@@ -36,6 +36,20 @@ pub const rejection_key = prefix ++ [_]u8{4};
 pub const Rejection = enum(u8) {
     intent_conflict = 0,
     version_conflict = 1,
+    catalog_epoch_changed = 2,
+    catalog_scope_changed = 3,
+    invalid_catalog_command = 4,
+
+    /// Only deterministic catalog decisions may advance the applied
+    /// position. A missing local catalog or a worker stall must retry.
+    pub fn catalogFailure(self: Rejection) anyerror {
+        return switch (self) {
+            .catalog_epoch_changed => error.TimelineArtifactEpochChanged,
+            .catalog_scope_changed => error.TimelineArtifactScopeChanged,
+            .invalid_catalog_command => error.TimelineArtifactInvalidCommand,
+            else => error.InvalidTimelineRecord,
+        };
+    }
 
     pub fn encode(self: Rejection, position: ReceiptPosition, bytes: *[17]u8) []const u8 {
         std.mem.writeInt(u64, bytes[0..8], position.term, .big);
@@ -51,8 +65,13 @@ pub const Rejection = enum(u8) {
         if (std.mem.readInt(u64, bytes[0..8], .big) == 0 or std.mem.readInt(u64, bytes[8..16], .big) == 0)
             return error.InvalidTimelineRecord;
         if (bytes.len == 16) return .intent_conflict;
-        if (bytes[16] != @backingInt(Rejection.version_conflict)) return error.InvalidTimelineRecord;
-        return .version_conflict;
+        return switch (bytes[16]) {
+            1 => .version_conflict,
+            2 => .catalog_epoch_changed,
+            3 => .catalog_scope_changed,
+            4 => .invalid_catalog_command,
+            else => error.InvalidTimelineRecord,
+        };
     }
 };
 
@@ -202,6 +221,33 @@ pub const PreparedVoteV1 = struct {
         req.prepared_enrichments_json = self.prepared_enrichments_json;
         req.transforms = self.transforms;
         req.predicates = self.predicates;
+    }
+};
+
+/// Owned maintenance messages have their own isolated batch format.
+/// Their timestamp belongs to the consensus stamp. A real publication
+/// installs a new row version, while staging and rejection consume only
+/// an ordered position. Never treat these as ordinary user mutations.
+pub const ArtifactEffect = struct {
+    const Request = @import("db/types.zig").BatchRequest;
+
+    pub fn namespace(req: Request) ?[24]u8 {
+        if (req.artifact_catalog) |command| return command.namespace;
+        if (req.artifact_publication) |command| return command.namespace;
+        if (req.artifact_publication_transport) |command| return command.namespace;
+        return null;
+    }
+
+    pub fn requireIsolated(alloc: std.mem.Allocator, req: Request, clock: RowClock) !void {
+        if (clock.history_commit_ns != null or req.sync_level != .write or req.timestamp_ns != 0 or
+            req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
+            req.merge_replication != null or req.merge_checkpoint != null or req.dag_source_fence != null)
+            return error.UnsupportedTimelineEffect;
+        try @import("db/types.zig").validateContextArtifactOutputBinding(req);
+        if (req.artifact_catalog != null) return @import("db/artifact_inventory.zig").validateRequest(req);
+        if (req.artifact_publication != null) return @import("db/artifact_publication.zig").validateRequest(alloc, req);
+        if (req.artifact_publication_transport != null) return @import("db/artifact_publication_transport.zig").validateBatchRequest(req);
+        return error.UnsupportedTimelineEffect;
     }
 };
 
