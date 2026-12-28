@@ -3141,6 +3141,7 @@ def test_native_encrypted_document_lifecycle(
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         last_read = None
+        last_version = None
 
         def create():
             response = session.post(table, json=definition, timeout=22)
@@ -3150,12 +3151,13 @@ def test_native_encrypted_document_lifecycle(
             return response.json()
 
         def read():
-            nonlocal last_read
+            nonlocal last_read, last_version
             response = session.get(document, timeout=5)
-            last_read = (response.status_code, response.text[:160])
+            last_read = response.status_code
             if response.status_code in (404, 503):
                 return None
-            assert response.status_code == 200, response.text
+            assert response.status_code == 200
+            last_version = int(response.headers["X-Antfly-Version"])
             return response.json()
 
         def write(marker):
@@ -3188,6 +3190,24 @@ def test_native_encrypted_document_lifecycle(
         assert all((path / "native-primary").is_dir() for path in old_dirs)
         private_value = secrets.token_hex(32)
         write(private_value)
+        source_version = last_version
+        assert source_version is not None and source_version > 0
+
+        def check_source_version(phase):
+            def probe():
+                try:
+                    row = read()
+                except (requests.ConnectionError, requests.Timeout):
+                    return False
+                if row is None:
+                    return False
+                if row != {"secret": private_value}:
+                    pytest.fail(f"original document changed {phase}")
+                return True
+
+            assert wait_until(probe, timeout_s=40), (phase, last_read)
+            assert last_version == source_version, phase
+
         repository = cluster.root / "native-backups"
         repository.mkdir()
         metadata_table = cluster.metadata_public_urls[
@@ -3262,9 +3282,11 @@ def test_native_encrypted_document_lifecycle(
                     )
 
         def publish(authority, backup_id, writer=None):
+            check_source_version(f"before backup {backup_id}")
             ref, manifest = authority.publish(
                 cluster.binary, repository, backup_id, lambda name: submit(name, writer)
             )
+            check_source_version(f"after backup {backup_id}")
             catalog_key = (
                 cluster.backup_shard_keyring
                 if backup_id == "data"
@@ -3336,7 +3358,7 @@ def test_native_encrypted_document_lifecycle(
         assert source_route is not None, cluster.debug_logs()
         source_row = session.get(document, timeout=8)
         source_row.raise_for_status()
-        source_version = int(source_row.headers["X-Antfly-Version"])
+        assert int(source_row.headers["X-Antfly-Version"]) == source_version
         archive_manifest = json.loads(
             (repository / "manifests" / data_ref["manifest_sha256"]).read_bytes()
         )
@@ -3577,6 +3599,7 @@ def test_native_encrypted_document_lifecycle(
             assert scoped_writer[field] == legacy_writer[field]
 
         cluster.cold_restart_data_voters()
+        check_source_version("after data voter restart")
 
         def durable_after_restart(owner):
             target = owner["target"]
@@ -4279,6 +4302,7 @@ def test_native_encrypted_document_lifecycle(
         replacement_row = session.get(cancelled_document, timeout=10)
         replacement_row.raise_for_status()
         assert replacement_row.json() == {"secret": private_value}
+        assert int(replacement_row.headers["X-Antfly-Version"]) == source_version
 
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,
@@ -4293,6 +4317,7 @@ def test_native_encrypted_document_lifecycle(
             ),
             cluster.debug_logs(),
         )
+        assert last_version == source_version, "before dropping original table"
         markers = (private_value.encode(), base64.b64encode(private_value.encode()))
         for path in old_dirs:
             assert_no_cleartext(path, markers)
@@ -4387,7 +4412,8 @@ def test_native_encrypted_document_lifecycle(
                 )
                 restored.raise_for_status()
                 assert restored.json() == {"secret": private_value}
-                assert int(restored.headers["X-Antfly-Version"]) == source_version
+                restored_version = int(restored.headers["X-Antfly-Version"])
+                assert restored_version == source_version, client
                 assert wait_until(
                     lambda: not list((repository / "leases").glob("restore-*")),
                     timeout_s=15,

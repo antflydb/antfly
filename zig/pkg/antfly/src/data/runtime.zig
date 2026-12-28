@@ -5360,7 +5360,14 @@ pub const ControlledRaftHost = struct {
     /// The serialized host caller has already authorized this batch against
     /// the current route and schema. Raft owns acknowledgment after apply.
     pub fn proposeNativeBatch(self: *ControlledRaftHost, request: antfly.db.types.BatchRequest, accepted_index: *?u64, out_digest: ?*[32]u8) !void {
-        const data = try self.replica.encodeNativeProposal(self.alloc, request);
+        // Zero means read the applying owner's clock. Freeze it before the
+        // proposal digest so every voter and its backups see the same version.
+        // Restore commands already carry the source's per-row timestamps.
+        const admitted = if (request.timestamp_ns == 0 and request.hasOnlyOrdinaryDocumentEffects())
+            DataServer.materializeRaftBatchTimestamp(request, platform_time.realtimeNs())
+        else
+            request;
+        const data = try self.replica.encodeNativeProposal(self.alloc, admitted);
         defer {
             std.crypto.secureZero(u8, data);
             self.alloc.free(data);

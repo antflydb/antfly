@@ -6575,6 +6575,15 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
             }
         }
         try std.testing.expect(term != 0);
+        const committed = host.replica.wal.store.entries_state.items[@intCast(index - 1)];
+        const payload = try host.replica.native_writer.?.payload(committed.data);
+        var admitted = try local.api_internal_batch.parseInternalBatchRequest(a, payload);
+        defer admitted.deinit(a);
+        try std.testing.expectEqual(.legacy, admitted.req.document_version_scheme);
+        try std.testing.expect(admitted.req.timestamp_ns != 0);
+        const written = (try host.replica.lookupNativeDocument(a, doc_key)) orelse return error.TestUnexpectedResult;
+        defer a.free(written.json);
+        try std.testing.expectEqual(admitted.req.timestamp_ns, written.version);
     }
     // Recover a crash after the primary commit but before the projection
     // watermark. The increment must be visible exactly once after replay.
@@ -6618,7 +6627,8 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         }
         try std.testing.expectEqual(next_index, (try host.replica.projection.latestBatch(31)).?.commit_index);
         try std.testing.expectEqual(OrderedApplyReceipt{ .term = term, .index = next_index }, (try host.replica.nativeBackupDocumentPosition(next_index)).?);
-        const body = try host.replica.encodeNativeProposal(a, req);
+        // Replay the exact admitted bytes so the projection digest matches.
+        const body = try a.dupe(u8, host.replica.wal.store.entries_state.items[@intCast(index - 1)].data);
         defer a.free(body);
         const entries = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
         defer a.free(entries);
@@ -6660,7 +6670,8 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         for (0..16) |_| _ = try host.raft.runRound(1, 8);
         const newer_key = "native-after-backup-pin";
         var newer_index: ?u64 = null;
-        try host.proposeNativeBatch(.{ .writes = &.{.{ .key = newer_key, .value = "{\"counter\":2}" }} }, &newer_index, null);
+        const explicit_version: u64 = 1_725_000_000_123_456_789;
+        try host.proposeNativeBatch(.{ .timestamp_ns = explicit_version, .writes = &.{.{ .key = newer_key, .value = "{\"counter\":2}" }} }, &newer_index, null);
         const committed_newer = newer_index orelse return error.TestUnexpectedResult;
         for (0..32) |_| {
             _ = try host.raft.runRound(1, 8);
@@ -6669,6 +6680,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         try std.testing.expectEqual(committed_newer, (try host.replica.nativeBackupDocumentPosition(host.replica.wal.completedAppliedIndex())).?.index);
         const newer = (try host.replica.lookupNativeDocument(a, newer_key)) orelse return error.TestUnexpectedResult;
         defer a.free(newer.json);
+        try std.testing.expectEqual(explicit_version, newer.version);
 
         var backup: kernel_abi.NativePrimaryBackupWriteRequest = .{
             .backup_id = .fromSlice("native-replayed-shard"),
