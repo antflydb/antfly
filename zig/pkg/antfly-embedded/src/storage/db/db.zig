@@ -180539,18 +180539,19 @@ test "db ordered artifact inventory graph publication reconciles an existing rep
 }
 
 test "db ordered artifact inventory producer permutation unblocks only an exact completion replay" {
-    try checkOrderedProducerPermutation(false);
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    try checkOrderedProducerPermutation(adapter, false);
 }
 
 test "db ordered artifact inventory producer permutation keeps a newer serving shape across both activations" {
-    try checkOrderedProducerPermutation(true);
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    try checkOrderedProducerPermutation(adapter, true);
 }
 
-fn checkOrderedProducerPermutation(separate_activations: bool) !void {
+fn checkOrderedProducerPermutation(comptime adapter: type, separate_activations: bool) !void {
     const a = std.testing.allocator;
     const inventory = @import("artifact_inventory.zig");
     const publication = @import("artifact_publication.zig");
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const options = OpenOptions{
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
         .online_source_authority = .raft,
