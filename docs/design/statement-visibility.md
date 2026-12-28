@@ -279,7 +279,12 @@ A failed continuation cannot invalidate a different caller's readers.
 
 ## Range persistence and activation boundary
 
-The versioned storage path reserves global replay family 0x5d. It stores
+The versioned storage path reserves global replay family `0x5e`.
+Family `0x5d` keeps its existing refused-extraction meaning. Recreate
+experimental distributed fixtures written with the earlier draft key.
+Lite data requires no conversion.
+
+The timeline stores
 one checksummed head per physical range incarnation, one vote keyed by
 transaction ID and one ordered entry keyed by big-endian vote and ID.
 Only unresolved transactions occupy the two vote indexes. An owner reads
