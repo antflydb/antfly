@@ -876,11 +876,10 @@ pub const Model = struct {
     /// over every piece's rows at once (`parakeet.encodeHiddenBatch`), so
     /// its weights are read once for the batch. `ANTFLY_PARAKEET_ENCODER_BATCH`
     /// sets it. Default 8 on CUDA, 4 on Metal (as fast as 8 there, with
-    /// about 220 MB less footprint), and 1 with a decoder lane, whose decode
-    /// overlaps the next single window's forward instead.
+    /// about 220 MB less footprint).
     fn encoderBatchLimit(self: *const Model) usize {
         if (self.frontend == null or self.session.active() == null) return 1;
-        const default: usize = if (self.decoder_lane != null) 1 else if (self.compute.kind() == .metal) 4 else parakeet_arch.max_encoder_batch;
+        const default: usize = if (self.compute.kind() == .metal) 4 else parakeet_arch.max_encoder_batch;
         return std.math.clamp(platform.env.getenvUsize("ANTFLY_PARAKEET_ENCODER_BATCH") orelse default, 1, parakeet_arch.max_encoder_batch);
     }
 
@@ -1350,15 +1349,13 @@ pub const Model = struct {
             starts.deinit(allocator);
         }
         const capacity = self.device_decoder.?.capacity;
-        // Without a decoder lane the decode cannot overlap an encoder
-        // forward, so the next windows encode now and decode in one batch,
-        // reading the weights once for all of them. With a lane, the next
-        // window instead encodes while this call's decode runs beside it:
-        // measured on Metal, a call that encoded a 180 s request's six
-        // windows and decoded them together took 522 ms against 490 for one
-        // window at a time beside the next one's forward.
-        const next_windows: []const []const f32 = if (self.decoder_lane != null) &.{} else options.next_windows;
-        const next_one: ?[]const f32 = if (self.decoder_lane != null and options.next_windows.len != 0) options.next_windows[0] else options.next;
+        // The next windows encode now, in batched forwards with this
+        // call's, and decode in one batch with them, reading the decoder
+        // weights once for all of them; the calls that carry them find
+        // their tokens waiting. With a decoder lane the batch decodes on the
+        // lane, beside other callers' encoder forwards.
+        const next_windows: []const []const f32 = options.next_windows;
+        const next_one: ?[]const f32 = options.next;
         const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
         // While an earlier call's prepared run lasts, nothing is prepared:
         // the next batch starts when this caller holds none of its windows.
@@ -1368,7 +1365,7 @@ pub const Model = struct {
         // the first of them is needed.
         var batched: Prefetched = .{};
         defer batched.deinit(self.allocator);
-        const prefetch = self.decoder_lane == null and self.encoderBatchLimit() > 1;
+        const prefetch = self.encoderBatchLimit() > 1;
         _ = self.encoders_busy.fetchAdd(1, .acq_rel);
         var encoding = true;
         defer if (encoding) {
@@ -2055,9 +2052,8 @@ fn checkEncodeAhead(a: std.mem.Allocator, model: *Model) !void {
         }
         var first = try model.transcribePcmWithOptions(a, pieces[0], 30, .{ .next_windows = pieces[1..], .ahead_owner = 9 });
         defer first.deinit(a);
-        // Without a lane both later windows are prepared, decoded; with one
-        // the next window's forward is.
-        try std.testing.expectEqual(@as(usize, if (model.decoder_lane == null) 2 else 1), model.heldAheads());
+        // Both later windows are prepared, decoded.
+        try std.testing.expectEqual(@as(usize, 2), model.heldAheads());
         try std.testing.expectEqualStrings(alone[0].text, first.text);
         for (pieces[1..], alone[1..], 1..) |piece, expected_piece, index| {
             // Each later call names the windows after it, as a long
