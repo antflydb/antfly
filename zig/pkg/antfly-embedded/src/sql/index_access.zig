@@ -21,13 +21,13 @@ const catalog = @import("catalog.zig");
 const native = @import("../storage/relational_index.zig");
 const Budget = @import("memory_budget.zig");
 const Allocator = std.mem.Allocator;
-/// A statement-local equality on a public text column. Its operand came
+/// A statement-local comparison on a public text column. Its operand came
 /// directly from the query or its parameter frame, never from a stored row.
-pub const JoinPoint = struct { column: []const u8, key: []const u8 };
+pub const JoinTerm = struct { column: []const u8, op: @import("ast.zig").Comparison, key: []const u8 };
 pub const Control = struct {
     include_conditions: bool = false,
     /// Optional planner scratch owned by the same region as the access facts.
-    join_points: ?*std.ArrayList(JoinPoint) = null,
+    join_terms: ?*std.ArrayList(JoinTerm) = null,
     null_extended_columns: []const bool = &.{},
     ptr: ?*anyopaque = null,
     checkpoint: ?*const fn (?*anyopaque) anyerror!void = null,
@@ -200,11 +200,14 @@ const Preparation = struct {
         if (key_root >= self.constants.len or value_root >= self.constants.len) return error.InvalidSqlProgram;
         if (self.constants[key_root] or !self.constants[value_root]) return;
         const direct = if (self.state.control.include_conditions and self.conditions.items.len < 256) self.directColumn(key_root) else null;
-        if (direct) |column| if (std.mem.eql(u8, column.name, "_id") and (op != .eq or self.primary_key != null)) return;
         if (direct == null and (self.schema == null or op != .eq or self.hints.items.len == 256)) return;
         // Never export a computed result (e.g. a decryption function) as
         // an operand to a managed owner. The coordinator keeps the residual.
         const explicit = self.explicitOperand(value_root);
+        if (direct) |column| if (std.mem.eql(u8, column.name, "_id")) {
+            if (self.primary_key != null or op == .neq) return;
+            if (op != .eq and (!explicit or self.state.control.join_terms == null)) return;
+        };
         if (self.table.managed_relational != null and !explicit) return;
         try State.poll(&self.state);
         var budget: Budget = .{ .backing = self.backing, .limit = temporaryLimit(self.backing) };
@@ -267,16 +270,20 @@ const Preparation = struct {
         if (direct) |column| {
             // A native condition may contain a computed constant. Preserve
             // provenance here, before conditions and primary keys lose it.
-            if (self.state.control.join_points) |points| {
-                if (points.items.len < 256 and explicit and op == .eq and column.type == .string and
+            if (self.state.control.join_terms) |terms| {
+                if (terms.items.len < 256 and explicit and op != .neq and column.type == .string and
                     owned == .string and owned.string.len != 0 and owned.string.len <= 1024 and
                     std.mem.indexOfScalar(u8, owned.string, 0) == null and std.unicode.utf8ValidateSlice(owned.string))
                 {
-                    try points.append(self.output, .{ .column = column.name, .key = owned.string });
+                    const comparison: @import("ast.zig").Comparison = switch (op) {
+                        inline .eq, .lt, .lte, .gt, .gte => |tag| @field(@import("ast.zig").Comparison, @tagName(tag)),
+                        else => unreachable,
+                    };
+                    try terms.append(self.output, .{ .column = column.name, .op = comparison, .key = owned.string });
                 }
             }
             if (std.mem.eql(u8, column.name, "_id")) {
-                if (owned != .string or owned.string.len == 0 or !std.unicode.utf8ValidateSlice(owned.string)) return;
+                if (op != .eq or owned != .string or owned.string.len == 0 or !std.unicode.utf8ValidateSlice(owned.string)) return;
                 self.primary_key = owned.string;
             } else try self.conditions.append(self.output, .{ .column = column.name, .op = op, .value = owned });
         } else {

@@ -887,6 +887,22 @@ pub const Scan = struct {
         pub const Bound = @import("../storage/read_reader_values.zig").PrimaryBound;
         lower: ?Bound = null,
         upper: ?Bound = null,
+
+        pub fn narrow(self: *ManagedPrimaryBounds, op: ast.Comparison, key: []const u8) void {
+            const lower = switch (op) {
+                .gt, .gte => true,
+                .lt, .lte => false,
+                else => return,
+            };
+            const bound = if (lower) &self.lower else &self.upper;
+            const stricter_order: std.math.Order = if (lower) .gt else .lt;
+            const inclusive = op == .gte or op == .lte;
+            if (bound.*) |current| {
+                const order = std.mem.order(u8, key, current.key);
+                if (order != stricter_order and !(order == .eq and current.inclusive and !inclusive)) return;
+            }
+            bound.* = .{ .key = key, .inclusive = inclusive };
+        }
     };
 
     pub fn needsDocument(self: Scan, table: Table) bool {

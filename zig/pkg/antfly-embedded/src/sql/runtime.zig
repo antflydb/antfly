@@ -1090,22 +1090,6 @@ pub const Context = struct {
         primary_key: ?[]const u8 = null,
         managed_primary_bounds: catalog.Scan.ManagedPrimaryBounds = .{},
         empty: bool = false,
-
-        fn narrowPrimaryInterval(self: *BoundPredicates, op: ast.Comparison, key: []const u8) void {
-            const lower = switch (op) {
-                .gt, .gte => true,
-                .lt, .lte => false,
-                else => return,
-            };
-            const bound = if (lower) &self.managed_primary_bounds.lower else &self.managed_primary_bounds.upper;
-            const stricter_order: std.math.Order = if (lower) .gt else .lt;
-            const inclusive = op == .gte or op == .lte;
-            if (bound.*) |current| {
-                const order = std.mem.order(u8, key, current.key);
-                if (order != stricter_order and !(order == .eq and current.inclusive and !inclusive)) return;
-            }
-            bound.* = .{ .key = key, .inclusive = inclusive };
-        }
     };
 
     // Unknown leaves cover all keys. Keep the complete SQL residual.
@@ -1134,8 +1118,8 @@ pub const Context = struct {
 
         fn apply(self: KeyInterval, output: *BoundPredicates) void {
             if (self.empty) output.empty = true;
-            if (self.bounds.lower) |lo| output.narrowPrimaryInterval(if (lo.inclusive) .gte else .gt, lo.key);
-            if (self.bounds.upper) |hi| output.narrowPrimaryInterval(if (hi.inclusive) .lte else .lt, hi.key);
+            if (self.bounds.lower) |lo| output.managed_primary_bounds.narrow(if (lo.inclusive) .gte else .gt, lo.key);
+            if (self.bounds.upper) |hi| output.managed_primary_bounds.narrow(if (hi.inclusive) .lte else .lt, hi.key);
         }
 
         fn combine(a: KeyInterval, b: KeyInterval, intersect: bool) KeyInterval {
@@ -1407,8 +1391,8 @@ pub const Context = struct {
             // shard grant. Binding and column authorization already ran.
             var check = conditions_out;
             if (check.primary_key) |point| {
-                check.narrowPrimaryInterval(.gte, point);
-                check.narrowPrimaryInterval(.lte, point);
+                check.managed_primary_bounds.narrow(.gte, point);
+                check.managed_primary_bounds.narrow(.lte, point);
             }
             const bounds = check.managed_primary_bounds;
             if (KeyInterval.contradictory(bounds)) {
@@ -1566,7 +1550,7 @@ pub const Context = struct {
                 if (std.mem.eql(u8, column.name, "_id")) {
                     if (comparison.op != .eq) {
                         if (table_def.managed_relational != null)
-                            output.narrowPrimaryInterval(comparison.op, bound_value.string);
+                            output.managed_primary_bounds.narrow(comparison.op, bound_value.string);
                         output.complete = false;
                         return;
                     }
