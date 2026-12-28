@@ -1178,12 +1178,27 @@ fn stepPublishedControl(store: *transactions.DurableSessionStore, a: A, principa
     if (pending.operation != .renew and value.registration.lease.expires_at_ms > now_ms and value.registration.lease.expires_at_ms - now_ms <= renew_before_ms) {
         try renewControlled(store, principal, value, instance, now_ms +| execution_lease_ms, pending.admission.head, nonce, now_ms, context);
     } else {
-        try advance(store, a, principal, value, instance, now_ms, nonce, port);
+        var acknowledged = false;
+        try advanceOnce(store, a, principal, value, instance, now_ms, nonce, port, &acknowledged);
+        return acknowledged;
     }
     return false;
 }
 
 pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []const u8, prior: Record, instance: Id, now_ms: u64, nonce: Id, port: Port) !void {
+    return advanceOnce(store, a, principal, prior, instance, now_ms, nonce, port, null);
+}
+
+// A completed receipt and a successful compare against the original source
+// revision prove the outbox was cleared. A lost compare reply still requires
+// a fresh observation of the executing ticket on the next quantum.
+fn persistControlReceipt(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next: *Record, receipt: authority.scopes.ledger.Receipt, head: u64, nonce: Id, context: RequestContext, acknowledged: ?*bool) !void {
+    try acceptControlReceipt(next, receipt, head, nonce);
+    try replaceControlled(store, principal, prior, next.*, context);
+    if (acknowledged) |complete| complete.* = next.phase == .executing and !next.recovery and next.control_effect == null and next.pending == null;
+}
+
+fn advanceOnce(store: *transactions.DurableSessionStore, a: A, principal: []const u8, prior: Record, instance: Id, now_ms: u64, nonce: Id, port: Port, acknowledged: ?*bool) !void {
     const context = port.journalContext();
     try context.ensureActive();
     try prior.validate(a);
@@ -1255,9 +1270,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
             const owner = cut.owner orelse return error.InvalidSqlBackendResponse;
             if (cut.receipt) |receipt| {
                 if (receipt.outcome == .completed) {
-                    try acceptControlReceipt(&next, receipt, cut.head, nonce);
-                    try replaceControlled(store, principal, prior, next, context);
-                    return;
+                    return persistControlReceipt(store, principal, prior, &next, receipt, cut.head, nonce, context, acknowledged);
                 }
                 try receipt.requireFor(.{ .home = .metadata, .group = prior.registration.group, .incarnation = cut.incarnation }, effect);
                 if (receipt.outcome != .pending) return error.InvalidSqlBackendResponse;
@@ -1278,10 +1291,7 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
                 } else {
                     const proof = (try delivered.result()).lock_effect orelse return error.InvalidSqlBackendResponse;
                     if (proof.wait_resource != null) return error.InvalidSqlBackendResponse;
-                    try acceptControlReceipt(&next, proof.receipt, cut.head, nonce);
-                    // Commit the next step or the acknowledgement in this CAS.
-                    // On a lost reply the old outbox still names the same effect.
-                    return replaceControlled(store, principal, prior, next, context);
+                    return persistControlReceipt(store, principal, prior, &next, proof.receipt, cut.head, nonce, context, acknowledged);
                 }
             }
             next.pending = next.controlRequest(cut.head, nonce, operation);

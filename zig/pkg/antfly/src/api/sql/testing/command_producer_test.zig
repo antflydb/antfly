@@ -3398,8 +3398,22 @@ test "SQL command producer native atomically publish failure rollback and resume
         try std.testing.expect(!try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
         try std.testing.expect(!native.after);
         try std.testing.expectEqual(calls + 1, native.calls);
-        // Reopen the existing outbox after losing the effect response.
-        try coldSavepointControl(&metadata, &source, &registry, &native, path, false);
+        // Reopen the outbox after losing the effect response and after
+        // every step. Only the compare consuming the exact terminal receipt
+        // can finish without an additional observation.
+        for (0..128) |_| {
+            registry.deinit(a);
+            metadata.deinit();
+            metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+            source = transactions.DurableSessionStore.init(a, &metadata.store);
+            registry = transactions.SessionRegistry.init(&source);
+            const acknowledged = try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port());
+            var persisted = (try producer.load(&source, a, connection)).?;
+            defer persisted.deinit();
+            try std.testing.expect(persisted.value.phase == .executing);
+            try std.testing.expectEqual(persisted.value.control_effect == null, acknowledged);
+            if (acknowledged) break;
+        } else return error.SavepointControlDidNotConverge;
         try std.testing.expect(try producer.advancePublishedControl(&source, a, native.principal, connection, instance, ticket, native.nonce(), native.port()));
         var state = (try registry.getSqlState(a, txn)).?;
         defer state.deinit(a);

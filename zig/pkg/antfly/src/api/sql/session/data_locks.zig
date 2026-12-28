@@ -66,6 +66,16 @@ pub const AuthorizationInput = struct {
     command: native.Command,
 };
 
+fn checkParticipant(cut: *const authority.Snapshot, group: u64, table: []const u8, admission: @FieldType(native.Command, "admission")) !native.Checked {
+    const source = admission.source;
+    if (cut.group != source.group or cut.standalone != source.standalone or !std.mem.eql(u8, &cut.incarnation, &source.lease.backend.incarnation)) return error.LockOwnerChanged;
+    const enrolled = cut.participant orelse return error.LockOwnerChanged;
+    if (group == 0 or group != admission.binding.namespace.group or !std.mem.eql(u8, enrolled.spec.table_name, table) or enrolled.spec.route.route.group_id != group) return error.IdentityNamespaceMismatch;
+    const checked: native.Checked = .{ .source = cut.scope orelse return error.LockOwnerChanged, .participant = enrolled, .admitted_at_ms = @intCast(@max(1, @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_ms))) };
+    try checked.validate(admission);
+    return checked;
+}
+
 pub fn authorize(server: *Server, a: A, context: operation.RequestContext, group: u64, table: []const u8, input: native.Command) !native.Command {
     try input.validate();
     if (group == 0 or input.admission.binding.namespace.group != group) return error.IdentityNamespaceMismatch;
@@ -113,11 +123,7 @@ pub fn authorize(server: *Server, a: A, context: operation.RequestContext, group
     defer a.free(raw);
     if (raw.len > 32768) return error.InvalidSqlBackendResponse;
     const cut = try std.json.parseFromSliceLeaky(authority.Snapshot, a, raw, .{ .allocate = .alloc_always });
-    if (cut.group != source.group or cut.standalone != source.standalone or !std.mem.eql(u8, &cut.incarnation, &source.lease.backend.incarnation)) return error.LockOwnerChanged;
-    const enrolled = cut.participant orelse return error.LockOwnerChanged;
-    if (!std.mem.eql(u8, enrolled.spec.table_name, table) or enrolled.spec.route.route.group_id != group) return error.IdentityNamespaceMismatch;
-    result.checked = .{ .source = cut.scope orelse return error.LockOwnerChanged, .participant = enrolled, .admitted_at_ms = @intCast(@max(1, @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_ms))) };
-    try result.checked.?.validate(input.admission);
+    result.checked = try checkParticipant(&cut, group, table, input.admission);
     if (input.operation != .close) try result.checked.?.requireExecuting(input.admission);
     if (input.operation == .bound_control and input.operation.bound_control.failed_root) {
         if (cut.failed_root_verified != true and !try proveFailedRoot(server, a, control_context, .{
@@ -206,8 +212,19 @@ fn controlFence(checked_input: ?native.Checked, captured: ?native.NativeControl,
     const checked = checked_input orelse return null;
     return checked.participant.spec.route;
 }
-fn nativeControlRoute(server: *Server, a: A, context: operation.RequestContext, checked_input: ?native.Checked, captured: ?native.NativeControl, retirement: ?native.RetirementControl) !?@import("../../table_router.zig").GroupRoute {
-    return nativeRoute(server, a, context, controlFence(checked_input, captured, retirement) orelse return null);
+fn controlRoute(server: *Server, a: A, context: operation.RequestContext, group: u64, checked: ?native.Checked, captured: ?native.NativeControl, retirement: ?native.RetirementControl) !@import("../../table_router.zig").GroupRoute {
+    if (controlFence(checked, captured, retirement)) |fence| {
+        if (fence.route.group_id != group) return error.IdentityNamespaceMismatch;
+        if (try nativeRoute(server, a, context, fence)) |route| return route;
+    }
+    const routes = @import("../../table_router.zig");
+    const catalog = server.catalogSource();
+    var fallback = routes.CatalogBackedGroupRouter.init(catalog, server.localSessionNodeId());
+    const router = (server.cfg.session_router orelse fallback.router()).withBudget(.{
+        .clock = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io },
+        .cancellation = context.cancellation,
+    });
+    return (try routes.resolveGroupRoute(a, catalog, router, group, .prefer_leader)) orelse error.GroupLeaderUnavailable;
 }
 
 fn capturedReadSource(reads: local.api_table_read_source.TableReadSource, fence: ?local.metadata_catalog_route_contract.CatalogRouteFence, group: u64) !local.api_table_read_source.TableReadSource {
@@ -247,9 +264,7 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
         // group-local kernel cache is not authority to mutate a replica.
         // Route the strict private control to the accepting data leader,
         // exactly as observe routes its linearizable readback.
-        const routes = @import("../../table_router.zig");
-        var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        var route = (try nativeControlRoute(server, a, context, checked.checked, checked.native_control, checked.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        var route = try controlRoute(server, a, context, group, checked.checked, checked.native_control, checked.retirement_control);
         defer route.deinit(a);
         if (route != .remote) return error.GroupLeaderUnavailable;
         const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
@@ -268,10 +283,14 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
 }
 
 pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query) !native.Snapshot {
+    return observeParticipant(server, a, context, table, query, null);
+}
+
+fn observeParticipant(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query, selected: ?*const authority.Snapshot) !native.Snapshot {
     var attempt: u4 = 0;
     while (true) {
         try context.ensureActive();
-        return observeOnce(server, a, context, table, query) catch |err| {
+        return observeOnce(server, a, context, table, query, if (attempt == 0) selected else null) catch |err| {
             // Resume only the immutable native query, not SQL evaluation or
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
@@ -287,12 +306,25 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
     }
 }
 
-fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query) !native.Snapshot {
+fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query, selected: ?*const authority.Snapshot) !native.Snapshot {
     try context.ensureActive();
     // Readback has no lock effect; the closed-scope observation uses the same
     // metadata-authorized participant directory as cleanup, without requiring
     // an executing user statement or borrowing its connection owner.
-    const admitted = if (query.admission.purpose == .execution) try authorize(server, a, context, query.admission.binding.namespace.group, table, .{ .admission = query.admission, .retirement_control = query.retirement_control, .operation = .close }) else null;
+    const admitted: ?native.Command = if (query.admission.purpose == .execution) blk: {
+        const group = query.admission.binding.namespace.group;
+        var input: native.Command = .{ .admission = query.admission, .retirement_control = query.retirement_control, .operation = .close };
+        if (selected) |cut| {
+            // Savepoint selection just read this exact participant. This
+            // proof is valid only for the initial read. Every retry, write,
+            // and post-delivery receipt lookup obtains its own authority.
+            if (!query.command_control or query.retirement_control != null or query.native_control != null) return error.InvalidLockScope;
+            try input.validate();
+            input.checked = try checkParticipant(cut, group, table, input.admission);
+            break :blk input;
+        }
+        break :blk try authorize(server, a, context, group, table, input);
+    } else null;
     var canonical_query = query;
     if (admitted) |value| if (query.retirement_control != null) {
         canonical_query.admission = value.admission;
@@ -318,9 +350,7 @@ fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: 
     // initialized image before the ordinary serialized primary read.
     const reads = try capturedReadSource(server.table_reads orelse return error.UnsupportedOperation, fence, group);
     if (server.cfg.deployment_mode != .standalone) {
-        const routes = @import("../../table_router.zig");
-        var fallback = routes.CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        var route = (try nativeControlRoute(server, a, context, if (admitted) |value| value.checked else null, query.native_control, query.retirement_control)) orelse (try routes.resolveGroupRoute(a, server.catalogSource(), server.cfg.session_router orelse fallback.router(), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+        var route = try controlRoute(server, a, context, group, if (admitted) |value| value.checked else null, query.native_control, query.retirement_control);
         defer route.deinit(a);
         if (route == .remote) {
             var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
@@ -856,7 +886,7 @@ fn savepointQuantumChecked(server: *Server, a: A, context: operation.RequestCont
             return false;
         }
         phase.* = .observe;
-        const cut = try observe(server, a, private, part.spec.table_name, .{ .admission = part.admission, .command_control = true });
+        const cut = try observeParticipant(server, a, private, part.spec.table_name, .{ .admission = part.admission, .command_control = true }, &metadata);
         if (cut.scope == null or !std.meta.eql(cut.scope.?.command, @as(?authority.scopes.Command, try part.admission.command()))) {
             phase.* = .begin;
             try submit(server, a, private, part.spec.table_name, .{ .admission = part.admission, .operation = .begin });
@@ -1116,6 +1146,18 @@ test "SQL native lock cleanup rejoins only the exact canonically retired enrollm
     server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
     server.table_reads = null;
     server.table_writes = null;
+    // Selection already made a linearizable participant read. Reach the
+    // absent data transport without another catalog request. A wrong route,
+    // retired slot, or new metadata incarnation cannot reach that transport.
+    const query: native.Query = .{ .admission = admission, .command_control = true };
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.UnsupportedOperation, observeParticipant(&server, a, .{}, "rows", query, &probe.before));
+    try std.testing.expectError(error.IdentityNamespaceMismatch, observeParticipant(&server, a, .{}, "other", query, &probe.before));
+    try std.testing.expectError(error.LockOwnerChanged, observeParticipant(&server, a, .{}, "rows", query, &completed));
+    var wrong_realm = probe.before;
+    wrong_realm.incarnation[0] ^= 1;
+    try std.testing.expectError(error.LockOwnerChanged, observeParticipant(&server, a, .{}, "rows", query, &wrong_realm));
+    try std.testing.expectEqual(@as(usize, 0), probe.reads);
     const request: authority.Request = .{ .admission = .{ .nonce = @splat(1), .head = 3 }, .incarnation = realm, .standalone = false, .database = 4, .actor = .{ .session_user = .bootstrap, .credential = "" }, .backend = registration.lease.backend, .operation = .close_step };
     try std.testing.expect(!try beforeMetadataMutation(&server, std.testing.allocator, .{}, request));
     try std.testing.expectEqual(@as(usize, 4), probe.reads);

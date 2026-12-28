@@ -5417,7 +5417,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         root: *Adapter,
         failed_requests: usize = 0,
         failure: ?anyerror = null,
-        rollback_failure: bool = false,
+        rollback_failure: ?anyerror = null,
         aborted_inspection: bool = false,
         outcome: sql.CommitOutcome = .committed,
         commits: usize = 0,
@@ -5440,7 +5440,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
             // The canceled statement cannot cancel its bounded cleanup loan.
             try self.coordinator.context.ensureActive();
             try self.root.context.ensureActive();
-            if (self.rollback_failure) return error.InjectedSessionStoreFailure;
+            if (self.rollback_failure) |err| return err;
         }
         fn named(_: *anyopaque, _: sql.Scope, _: sql.Id, _: []const u8) !void {
             return error.TestUnexpectedAuthorityAccess;
@@ -5507,24 +5507,33 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     try scope.finish();
     try std.testing.expectEqual(already_completed, fake.commits);
     try std.testing.expectEqual(@as(usize, 1), fake.rollbacks);
-    fake.rollbacks = 0;
     coordinator.context = context;
     root.context = context;
-    for ([_]bool{ true, false }) |rollback_failure| {
+    // A successful fenced owner has already drained native release and
+    // detached the connection. The adapter must not demand a second ACK.
+    session.transaction_id = id;
+    scope.phase = .active;
+    try std.testing.expectEqual(error.Canceled, scope.failure(error.ReadIndexTimeout));
+    try std.testing.expectEqual(@as(?sql.Id, null), session.transaction_id);
+    try std.testing.expectEqual(@as(?[32]u8, null), root.outcome_transaction_id);
+    try std.testing.expectEqual(.done, scope.phase);
+    try std.testing.expectEqual(@as(usize, 2), fake.rollbacks);
+    fake.rollbacks = 0;
+    for ([_]anyerror{ error.InjectedSessionStoreFailure, error.SqlTransactionOutcomeUnknown }) |rollback_failure| {
         fake.rollback_failure = rollback_failure;
         session.transaction_id = id;
         scope.phase = .active;
         root.outcome_transaction_id = null;
-        // A successful local ROLLBACK alone is insufficient: this fixture
-        // deliberately has no durable delivery ACK store. Both an uncertain
-        // rollback and a missing ACK must retain the same recovery identity.
+        // Both a failed decision and the owner's missing delivery ACK
+        // (pending_abort_cleanup) retain the attached recovery identity.
         try std.testing.expectEqual(error.SqlTransactionOutcomeUnknown, scope.failure(error.ReadIndexTimeout));
         try std.testing.expectEqualSlices(u8, &receipt, &root.outcome_transaction_id.?);
         try std.testing.expectError(error.Canceled, coordinator.context.ensureActive());
         try std.testing.expectError(error.Canceled, root.context.ensureActive());
-        try std.testing.expectEqual(@as(?sql.Id, if (rollback_failure) id else null), session.transaction_id);
+        try std.testing.expectEqual(@as(?sql.Id, id), session.transaction_id);
     }
     try std.testing.expectEqual(@as(usize, 2), fake.rollbacks);
+    fake.rollback_failure = null;
     scope.phase = .deciding;
     try std.testing.expectEqual(error.SqlTransactionOutcomeUnknown, scope.failure(error.StorageBusy));
     const uncertain = [_]anyerror{ error.SqlMutationOutcomeUnknown, error.SqlTransactionOutcomeUnknown, error.SqlSequenceOutcomeUnknown, error.RaftBatchWriteOutcomeUnknown, error.InvalidPreparedTransactionPhase, error.ExternalTransactionDecisionChanged, error.OutcomeUnknown, error.WriteOutcomeUnknown, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown, error.SessionLeaseLost, error.MetadataMutationOutcomeUnknown };
@@ -5579,7 +5588,6 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     // decision or clear the actual read ID after a failed detach reply.
     coordinator.context = .{};
     root.context = .{};
-    fake.rollback_failure = false;
     fake.aborted_inspection = true;
     const commits_before_read = fake.commits;
     const parent_receipt = std.fmt.bytesToHex(@as(sql.Id, @splat(0x73)), .lower);
@@ -5594,7 +5602,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         try scope.finish();
         try std.testing.expectEqual(commits_before_read, fake.commits);
     }
-    fake.rollback_failure = true;
+    fake.rollback_failure = error.InjectedSessionStoreFailure;
     session.transaction_id = id;
     scope.phase = .deciding;
     root.outcome_transaction_id = receipt;
