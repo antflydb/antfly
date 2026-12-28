@@ -2747,6 +2747,30 @@ def test_intermediate_tag_requires_success_during_confirmed_writes():
     assert observed_intermediate_tag(("scan",), {"batch_tag": 3}, 2, 4)
 
 
+def require_tagged_progress(progress, *, qualified):
+    assert progress, "no intermediate tag during writes"
+    # A declined h query can mix exact and materialized owners. Require
+    # independent evidence from the actual h and h+x paths on native runs.
+    if qualified:
+        assert progress["h", "materialized_temporal"] > 0, progress
+        assert progress["hx", "scan"] > 0, progress
+
+
+def test_tagged_progress_requires_both_native_paths():
+    materialized = Counter({("h", "materialized_temporal"): 1})
+    exact = Counter({("hx", "scan"): 1})
+    require_tagged_progress(materialized + exact, qualified=True)
+    for incomplete in (
+        materialized,
+        exact,
+        materialized + Counter({("h", "scan"): 1}),
+        materialized + Counter({("hx", "scan_temporal_index_not_ready"): 1}),
+    ):
+        with pytest.raises(AssertionError):
+            require_tagged_progress(incomplete, qualified=True)
+    require_tagged_progress(materialized, qualified=False)
+
+
 def record_tag_time(windows, batch, instant):
     # Readers can finish out of order. Different full-table versions must
     # still have strictly disjoint, ordered logical visibility intervals.
@@ -3558,7 +3582,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     reader_count = int(os.getenv("ANTFLY_HOURLY_STRESS_READERS", "4")) if stress else 4
     if not 4 <= reader_count <= 16:
         pytest.fail("ANTFLY_HOURLY_STRESS_READERS must be between 4 and 16")
-    tag_progress = [False] * reader_count
+    tag_progress = [Counter() for _ in range(reader_count)]
     pending_progress = [Counter() for _ in range(reader_count)]
     ready = Barrier(reader_count + 1, timeout=60)
     stop = Event()
@@ -3567,6 +3591,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         counts = Counter()
         routes = {}
         exact = force_scan and index == 3
+        compound = exact or (tagged and index % 2 == 1)
         path = api._server.data_log_path if qualified else None
 
         def on_failure(outcome, started, elapsed_ms):
@@ -3600,7 +3625,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                     counts,
                     routes,
                     exact=exact,
-                    compound=exact or (tagged and index % 2 == 1),
+                    compound=compound,
                     on_failure=on_failure,
                 )
                 if exact and successful(outcome):
@@ -3609,7 +3634,7 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
                 if tagged and observed_intermediate_tag(
                     outcome, diagnostics, committed, rounds
                 ):
-                    tag_progress[index] = True
+                    tag_progress[index]["hx" if compound else "h", outcome[0]] += 1
                 if lag_run and successful(outcome):
                     coverage = diagnostics.get("coverage")
                     if coverage and coverage["pending_shards"]:
@@ -3800,7 +3825,9 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         if qualified:
             assert sorted(tagged_times) == tags
         assert tags[0] == 0 and tags[-1] == rounds
-        assert any(tag_progress), ("no_intermediate_tag_during_writes", tags)
+        progress = sum(tag_progress, Counter())
+        print(f"hourly intermediate_tags={dict(progress)}", flush=True)
+        require_tagged_progress(progress, qualified=qualified)
         groups = set(accelerated) - {"token"}
         assert all(set(ranges) == groups for ranges in tagged_versions.values())
         changed = [g for g in groups if final_cut[g] > accelerated[g]]

@@ -577,6 +577,8 @@ run_case test_replacement_requires_all_voters_and_their_own_statement_floor repl
 run_case test_pending_indexed_seed_preserves_delivery_evidence seed-evidence test_hourly_participant_loss
 run_case test_disjoint_commit_requires_current_decision_on_each_coordinator_voter coordinator-proof test_hourly_participant_loss
 run_case test_hourly_admission_timeout_accounting timeout-accounting
+run_case test_fresh_comparison_rejects_internal_admission_failures internal-admission test_hourly_comparison
+run_case test_tagged_progress_requires_both_native_paths tagged-progress
 run_case test_fence_profile_distinguishes_contention_and_rejects_partial_traces fence-profile
 run_case test_storage_charges_exclude_other_metrics_and_labels storage-charges
 run_profile stress-small
@@ -624,6 +626,9 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 for phase in live live-inline restart restart-visible restart-indexed restart-coalesced; do
     ANTFLY_COMPARISON_ARM=fresh run_case "test_hourly_decision_floor[$phase]" "proposal-$phase" test_hourly_comparison
 done
+# A separate write-level run must serve a nonempty delta under replay.
+# Keep the seed and final rotation fully indexed, as in the timed controls.
+ANTFLY_HOURLY_PENDING=1 run_profile distributed_fallback-960-16-20 pending-delta
 # Exercise idle ranges and confirm ordinary seed and rotation decisions
 # retire on both indexed and scan routes. Include replacement through DDL.
 # Reproduce the single-shard backfill before comparing distributed reads.

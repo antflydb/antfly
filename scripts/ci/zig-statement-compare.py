@@ -201,6 +201,26 @@ def unmet_targets(metrics):
     return missing
 
 
+def internal_admission_ok(metrics):
+    # Same terminal failures as check_statement_admission in the traced
+    # soak. The untraced server logs these too. Ignore ordinary recaptures.
+    evidence = metrics.get("admission")
+    counts = evidence.get("counts") if isinstance(evidence, dict) else None
+    if not isinstance(counts, dict):
+        return False
+    terminal = (
+        "read_index_timeout",
+        "apply_timeout",
+        "uncertain_apply",
+        "callback_error",
+    )
+    for key in terminal:
+        count = counts.get(key, 0)
+        if type(count) is not int or count != 0:
+            return False
+    return True
+
+
 def workload_checks(metrics):
     """Distinguish the four operation targets from client workload coverage."""
     normal = metrics.get("p99_observations", {}).get("normal", {})
@@ -208,6 +228,7 @@ def workload_checks(metrics):
     mix = metrics.get("admission_by_intent", {}).get("fixed_3_to_1_p99_ms")
     paced = metrics.get("reader_mode") == "mixed" and metrics.get("reader_period_ns")
     return {
+        "internal_admission": internal_admission_ok(metrics),
         # Require enough actual on-time responses for each stream type's
         # offered rank as well as the separate issued-service percentile.
         "offered_deadlines": all(
@@ -288,6 +309,7 @@ def covered_metrics(run):
         run.get("exit_code") != 0
         or run.get("compiler_overlap") is not False
         or metrics.get("workload_verified") is not True
+        or (run.get("arm") == "fresh" and not internal_admission_ok(metrics))
         or timing_exclusions(metrics)
         or not reads
         or metrics.get("outcomes") != {"ok": reads}

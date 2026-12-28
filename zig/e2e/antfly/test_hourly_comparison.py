@@ -3585,10 +3585,13 @@ def require_convergence(report):
 def record_workload(report, output, *, convergence_only=False):
     """Save the workload verdict even when host activity disqualifies timing."""
     report["convergence_only"] = convergence_only
-    report["host_exclusions"] = comparison_runner()["host_exclusions"](report)
+    runner = comparison_runner()
+    report["host_exclusions"] = runner["host_exclusions"](report)
     report["workload_verified"] = False
     try:
         yield
+        if report.get("arm") == "fresh":
+            assert runner["internal_admission_ok"](report), report.get("admission")
         if convergence_only:
             require_convergence(report)
         report["workload_verified"] = True
@@ -3614,6 +3617,7 @@ def comparison_coverage_fixture():
             workload="concurrent",
             workload_verified=True,
             convergence_only=False,
+            admission=dict(counts={}),
             host_samples=3,
             host_longest_gap_seconds=1.5,
             competing_zig_by_batch={},
@@ -3812,6 +3816,40 @@ def test_control_coverage_is_independent_of_limits_and_instrumentation():
     assert coverage(runs, order)["upstream"]["comparable_to_fresh"] == ["exact"]
 
 
+def test_fresh_comparison_rejects_internal_admission_failures(tmp_path):
+    runner, runs, _ = comparison_coverage_fixture()
+    check = runner["workload_checks"]
+    covered = runner["covered_metrics"]
+    legacy, fresh = runs[:2]
+    report = fresh["metrics"]
+    report["arm"] = "fresh"
+    output, log = tmp_path / "result.json", tmp_path / "data.log"
+    recapture = "statement_failure phase=fence cause=TopologyChanged\n"
+    log.write_text(recapture)
+    report["admission"] = admission_evidence(log)
+    assert check(report)["internal_admission"] and covered(fresh)
+    for line in (
+        "data read-index wait failed error=ReadIndexTimeout group=7",
+        "data raft apply wait timed out group_id=7 target=9 applied=8",
+        "data raft batch outcome unknown after proposal group=7",
+        "runtime callback returned untransportable error code=1",
+    ):
+        log.write_text(f"{line}\n{recapture}")
+        report["admission"] = admission_evidence(log)
+        assert not check(report)["internal_admission"]
+        assert not covered(fresh)
+        with pytest.raises(AssertionError):
+            with record_workload(report, output):
+                pass
+        assert not json.loads(output.read_text())["workload_verified"]
+        report["workload_verified"] = True
+    # Missing native evidence must not qualify a fresh repeat. Older
+    # controls still supply client timings without the native log fields.
+    for run in (fresh, legacy):
+        del run["metrics"]["admission"]
+    assert not covered(fresh) and covered(legacy)
+
+
 def test_operation_targets_do_not_conflate_pooled_latency_with_client_workload():
     runner, runs, _ = comparison_coverage_fixture()
     metrics = runs[1]["metrics"]
@@ -3826,6 +3864,7 @@ def test_operation_targets_do_not_conflate_pooled_latency_with_client_workload()
     assert not runner["unmet_targets"](metrics)
     workload = runner["workload_checks"]
     assert workload(metrics) == dict(
+        internal_admission=True,
         normal_including_fallbacks=False,
         paced_mix_acquisition=False,
         offered_deadlines=False,
