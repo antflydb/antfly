@@ -78737,7 +78737,9 @@ fn attemptGraphTtlExpiry(ttl_ctx: *TtlCleanupContext, candidate: GraphTtlCandida
     // incarnation has reconciled it. Do not wait for workers while holding locks.
     // Sequence allocation can run ahead of committed replay after a failed
     // mutation. Only durable replay metadata creates reconciliation debt.
-    const source_debt = blk: {
+    // An untrusted prefix needs the normal repair path. Replaying only
+    // its suffix could stamp this configuration on another generation.
+    const trusted_debt: ?u64 = blk: {
         var cut = try ctx.store.beginReadTxn();
         defer cut.abort();
         const tip = try ctx.store.lastReplaySequenceFromTxn(&cut, 0);
@@ -78745,20 +78747,24 @@ fn attemptGraphTtlExpiry(ttl_ctx: *TtlCleanupContext, candidate: GraphTtlCandida
         const progress = (apply_state.loadProgressTxn(&cut, candidate.index_name) catch |err| switch (err) {
             error.InvalidDerivedApplyState => null,
             else => return err,
-        }) orelse break :blk tip;
+        }) orelse break :blk null;
         // Even an equal cursor must belong to this loaded projection.
         // A future cursor is not evidence for this primary incarnation.
         if (progress.status != .clean or
             progress.config_hash != types.indexConfigHash(graph_entry.config) or
             !ctx.index_manager.indexLoadComplete(candidate.index_name) or
             progress.applied_sequence > tip)
-            break :blk tip;
+            break :blk null;
         if (progress.applied_sequence == tip) break :blk 0;
         // Unrelated consumers can advance the journal without advancing
         // this graph. Only a certified negative at the same cut is safe.
         if (try docstore_mod.DocStore.replayHintRecordBetweenAtCut(&cut, .graph, progress.applied_sequence, tip) == false)
             break :blk 0;
         break :blk tip;
+    };
+    const source_debt = trusted_debt orelse {
+        ctx.apply_mutex.unlockExclusive();
+        return false;
     };
     if (source_debt != 0) {
         if (ctx.executor.hasWorkers()) ctx.executor.notifySequence(source_debt) else pending.* = source_debt;
@@ -174456,17 +174462,27 @@ test "statement repair no worker graph source TTL rejects untrusted checkpoints 
     const valid = try apply_state.loadProjectionCheckpoint(a, db.core.store, due.index_name);
     try std.testing.expectEqual(prior, valid.applied_sequence);
     try std.testing.expectEqual(.clean, valid.status);
-    for ([_]enum { wrong_config, rebuilding, future }{ .wrong_config, .rebuilding, .future }) |reason| {
+    try std.testing.expect(prior != 0);
+    for ([_]enum { wrong_config, lagging_config, rebuilding, future }{ .wrong_config, .lagging_config, .rebuilding, .future }) |reason| {
         var damaged = valid;
         switch (reason) {
             .wrong_config => damaged.config_hash ^= 1,
+            .lagging_config => {
+                damaged.config_hash ^= 1;
+                damaged.applied_sequence -= 1;
+            },
             .rebuilding => damaged.status = .rebuilding,
             .future => damaged.applied_sequence += 1,
         }
         try apply_state.saveProjectionCheckpoint(db.core.store, due.index_name, damaged);
         var pending: u64 = 0;
         try std.testing.expect(!try attemptGraphTtlExpiry(&ttl, due, &pending));
-        try std.testing.expectEqual(prior, pending);
+        try std.testing.expectEqual(@as(u64, 0), pending);
+        try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, due));
+        const after = try apply_state.loadProjectionCheckpoint(a, db.core.store, due.index_name);
+        try std.testing.expectEqual(damaged.config_hash, after.config_hash);
+        try std.testing.expectEqual(damaged.applied_sequence, after.applied_sequence);
+        try std.testing.expectEqual(damaged.status, after.status);
         try std.testing.expectError(error.NotFound, db.core.store.get(a, key));
     }
     try apply_state.saveProjectionCheckpoint(db.core.store, due.index_name, valid);
