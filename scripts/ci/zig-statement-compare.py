@@ -171,13 +171,15 @@ def covered_metrics(run):
     ).get("materialized"):
         del expected["materialized"]
     native = metrics.get("native_phases", {})
-    admission = native.get("milliseconds", {}).get("admission_elapsed", {})
-    if (
-        reads
-        == native.get("samples")
-        == native.get("complete")
-        == admission.get("samples")
-    ):
+    clocks = native.get("milliseconds", {})
+    admission = clocks.get("admission_elapsed", {})
+    route_complete = run.get("arm") != "fresh" or all(
+        clocks.get("admission_" + part, {}).get("samples") == reads
+        for part in ("route", "route_lookup", "route_descriptors")
+    )
+    if route_complete and reads == native.get("samples") == native.get(
+        "complete"
+    ) == admission.get("samples"):
         expected["acquisition"] = reads
     receipts = metrics.get("receipts", ())
     if (

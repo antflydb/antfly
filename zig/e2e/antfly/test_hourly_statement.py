@@ -676,6 +676,50 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
+def measured_log_records(path, start, end):
+    # Seeding is often much slower than replacement. Bound the scan to
+    # complete lines appended during the measured window. Never retain raw
+    # log data or count a partial record crossing either boundary.
+    with path.open("rb") as stream:
+        stream.seek(start)
+        if start:
+            stream.seek(start - 1)
+            skipping = stream.read(1) != b"\n"
+        else:
+            skipping = False
+        while stream.tell() < end:
+            line = stream.readline(min(8192, end - stream.tell()))
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                skipping = True
+                continue
+            if not skipping:
+                yield line
+            skipping = False
+
+
+def measured_log_lines(path, start, end):
+    for line in measured_log_records(path, start, end):
+        yield line.decode(errors="replace")
+
+
+def test_rotation_log_preserves_early_readers_and_excludes_seed_and_retirement(
+    tmp_path,
+):
+    path = tmp_path / "db.log"
+    seed = b"seed\nincomplete"
+    first = seed + b"-reader\nreader-1\nreader-2\n"
+    end = first + b"write\ncut"
+    path.write_bytes(end + b"-write\nretirement\n")
+    assert list(measured_log_lines(path, len(seed), len(end))) == [
+        "reader-1\n",
+        "reader-2\n",
+        "write\n",
+    ]
+    assert list(measured_log_lines(path, len(first), len(end))) == ["write\n"]
+
+
 def phased_lines(lines, boundaries):
     # Boundaries are byte offsets in the disposable process log. Attribute
     # split lines to their start, never to the next workload phase.
@@ -1964,7 +2008,8 @@ ADMISSION_MISS_FIELDS = (
 
 def execution_timings(result):
     # Never forward arbitrary profile keys or strings from a server.
-    profile = result.get("profile", {}).get("execution_stats")
+    wrapper = result.get("profile")
+    profile = wrapper.get("execution_stats") if isinstance(wrapper, dict) else None
     if not isinstance(profile, dict):
         return {}
     fields = {
@@ -3191,8 +3236,16 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         assert qualified and rounds >= 600 and n == 120000 and shards == 16
         assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1" and force_scan
         resource_samples.append(hourly_resources(api._server, 0))
+    rotation_path = getattr(getattr(api, "_server", None), "data_log_path", None)
+    capture_log = qualified or lag_run or os.getenv("ANTFLY_STATEMENT_PHASES")
+    if capture_log and rotation_path and rotation_path.is_file():
+        rotation_start = rotation_path.stat().st_size
+    else:
+        rotation_path = None
+        rotation_start = 0
     if qualified:
-        boundaries.append((api._server.data_log_path.stat().st_size, "rotation"))
+        assert rotation_path
+        boundaries.append((rotation_start, "rotation"))
     epoch = time.monotonic_ns()
     with ThreadPoolExecutor(reader_count) as pool:
         jobs = [pool.submit(reader, index) for index in range(reader_count)]
@@ -3218,8 +3271,14 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         finally:
             stop.set()
     elapsed = time.monotonic() - start
+    rotation_elapsed_ms = (time.monotonic_ns() - epoch + 999_999) // 1_000_000
+    rotation_end = rotation_path.stat().st_size if rotation_path else 0
     if qualified:
-        boundaries.append((api._server.data_log_path.stat().st_size, "retirement"))
+        boundaries.append((rotation_end, "retirement"))
+
+    def rotation_lines():
+        return measured_log_lines(rotation_path, rotation_start, rotation_end)
+
     results, latency = Counter(), Counter()
     by_route = {}
     for job in jobs:
@@ -3241,62 +3300,50 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     if not all(map(successful, results)):
         report_failure_phases()
     if qualified and os.getenv("ANTFLY_HOURLY_DIAGNOSTICS") == "1":
-        with api._server.data_log_path.open(errors="replace") as stream:
-            for op, sample in slow_operation_summary(stream).items():
-                print(f"hourly slowest_operation={op} sample={sample}")
-    if os.getenv("ANTFLY_STATEMENT_PHASES"):
-        path = getattr(getattr(api, "_server", None), "data_log_path", None)
-        if path and path.is_file():
-            with path.open(errors="replace") as stream:
-                print(f"hourly internal_waits={dict(admission_wait_counts(stream))}")
-                stream.seek(0)
-                for stage, (count, maximum) in slow_storage_turns(stream).items():
-                    print(f"hourly slow_stage={stage} traced={count} max_ms={maximum}")
-                stream.seek(0)
-                duration = (time.monotonic_ns() - trace_start + 999_999) // 1_000_000
-                phases = statement_phase_bins(stream, trace_duration_ms=duration)
-                stream.seek(0)
-                phases.update(write_phase_bins(stream, trace_duration_ms=duration))
-                stream.seek(0)
-                repins = alignment_counts(stream)
-                if repins:
-                    print(
-                        f"hourly alignment samples={repins.total()} "
-                        f"repins={sum(n * count for n, count in repins.items())} "
-                        f"p99={percentile_99_ms(repins)} max={max(repins)}"
-                    )
-                stream.seek(0)
-                folds, slowest_folds = fold_profile(stream, trace_duration_ms=duration)
-                for route, sample in slowest_folds.items():
-                    print(f"hourly fold={route} slowest={sample}")
-                phases.update({f"fold_{key}": bins for key, bins in folds.items()})
-                stream.seek(0)
-                breakdown, worst = acquisition_profile(
-                    stream, trace_duration_ms=duration
+        for op, sample in slow_operation_summary(rotation_lines()).items():
+            print(f"hourly slowest_operation={op} sample={sample}")
+    if os.getenv("ANTFLY_STATEMENT_PHASES") and rotation_path:
+        print(f"hourly internal_waits={dict(admission_wait_counts(rotation_lines()))}")
+        for stage, (count, maximum) in slow_storage_turns(rotation_lines()).items():
+            print(f"hourly slow_stage={stage} traced={count} max_ms={maximum}")
+        duration = rotation_elapsed_ms
+        phases = statement_phase_bins(rotation_lines(), trace_duration_ms=duration)
+        phases.update(write_phase_bins(rotation_lines(), trace_duration_ms=duration))
+        repins = alignment_counts(rotation_lines())
+        if repins:
+            print(
+                f"hourly alignment samples={repins.total()} "
+                f"repins={sum(n * count for n, count in repins.items())} "
+                f"p99={percentile_99_ms(repins)} max={max(repins)}"
+            )
+        folds, slowest_folds = fold_profile(
+            rotation_lines(), trace_duration_ms=duration
+        )
+        for route, sample in slowest_folds.items():
+            print(f"hourly fold={route} slowest={sample}")
+        phases.update({f"fold_{key}": bins for key, bins in folds.items()})
+        breakdown, worst = acquisition_profile(
+            rotation_lines(), trace_duration_ms=duration
+        )
+        if worst:
+            print(f"hourly acquisition_worst_us={worst}")
+            phases.update({f"acquire_{k}": v for k, v in breakdown.items()})
+        fences, slowest = fence_profile(rotation_lines(), trace_duration_ms=duration)
+        if slowest:
+            print(f"hourly fence_worst_us={slowest}")
+            phases.update(fences)
+        for phase, samples in phases.items():
+            if samples:
+                print(
+                    f"hourly phase={phase} samples={sum(samples.values())} "
+                    f"p99_ms={percentile_99_ms(samples)} max_ms={max(samples)}"
                 )
-                if worst:
-                    print(f"hourly acquisition_worst_us={worst}")
-                    phases.update({f"acquire_{k}": v for k, v in breakdown.items()})
-                stream.seek(0)
-                fences, slowest = fence_profile(stream, trace_duration_ms=duration)
-                if slowest:
-                    print(f"hourly fence_worst_us={slowest}")
-                    phases.update(fences)
-                for phase, samples in phases.items():
-                    if samples:
-                        print(
-                            f"hourly phase={phase} samples={sum(samples.values())} "
-                            f"p99_ms={percentile_99_ms(samples)} max_ms={max(samples)}"
-                        )
     if lag_run:
-        with api._server.data_log_path.open(errors="replace") as stream:
-            deltas = Counter()
-            for line in stream:
-                match = re.search(
-                    r"antfly_temporal_delta keys=([1-9]\d*) cells=\d+$", line
-                )
-                if match:
-                    deltas[int(match[1])] += 1
+        deltas = Counter()
+        for line in rotation_lines():
+            match = re.search(r"antfly_temporal_delta keys=([1-9]\d*) cells=\d+$", line)
+            if match:
+                deltas[int(match[1])] += 1
         assert deltas, "No nonempty pinned replay delta observed"
         print(f"hourly delta_folds={sum(deltas.values())} max_keys={max(deltas)}")
     for (route, forced), bins in sorted(by_route.items()):

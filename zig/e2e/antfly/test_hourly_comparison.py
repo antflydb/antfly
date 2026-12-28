@@ -45,6 +45,8 @@ from test_hourly_statement import (
     confirm_batch,
     enroll_local_owner,
     execution_timings,
+    measured_log_lines,
+    measured_log_records,
     failure_category,
     fence_profile,
     fold_profile,
@@ -341,33 +343,15 @@ def retirement_observations(*groups):
 
 
 def workload_slow_operations(path, start, end, *, pair_commit=False, worker_io=None):
-    # Seeding is often much slower than replacement. Bound the scan to
-    # complete lines appended during the measured window. Never retain raw
-    # log data or count a partial record crossing either boundary.
-    def records(stream):
-        stream.seek(start)
-        if start:
-            stream.seek(start - 1)
-            skipping = stream.read(1) != b"\n"
-        else:
-            skipping = False
-        while stream.tell() < end:
-            line = stream.readline(min(8192, end - stream.tell()))
-            if not line:
-                break
-            if not line.endswith(b"\n"):
-                skipping = True
-                continue
-            if not skipping:
-                if worker_io is not None:
-                    observe_worker_io(line, worker_io)
-                yield line.decode(errors="replace")
-            skipping = False
+    def records():
+        for line in measured_log_records(path, start, end):
+            if worker_io is not None:
+                observe_worker_io(line, worker_io)
+            yield line.decode(errors="replace")
 
-    with path.open("rb") as stream:
-        if pair_commit:
-            return paired_write_summary(records(stream))
-        return slow_operation_summary(records(stream))
+    if pair_commit:
+        return paired_write_summary(records())
+    return slow_operation_summary(records())
 
 
 def test_write_and_commit_pair_requires_matching_trace():
@@ -1184,13 +1168,7 @@ def test_slowest_statement_pairs_its_own_folds_and_rejects_partial_cpu():
 
 def read_profiles(path, start, end, duration_ms):
     def lines():
-        with path.open("rb") as stream:
-            stream.seek(start)
-            while stream.tell() < end:
-                line = stream.readline()
-                if not line or stream.tell() > end:
-                    return
-                yield line.decode(errors="replace")
+        return measured_log_lines(path, start, end)
 
     profiles = {}
     worst = {}
@@ -2674,8 +2652,24 @@ class NativePhases:
     def observe(self, result, elapsed_ns, shards, *, forced=None):
         self.samples += 1
         row = execution_timings(result)
+        # Lookup and descriptor fetch are disjoint sub-intervals on the
+        # admitting thread, including failed attempts. Validate in ns on
+        # each request, never by adding rounded values or percentiles.
+        route = row.get("admission_route_ns")
+        lookup = row.get("admission_route_lookup_ns")
+        descriptors = row.get("admission_route_descriptors_ns")
+        route_valid = route is None or route <= row.get("admission_elapsed_ns", 0)
+        if lookup is not None or descriptors is not None:
+            route_valid = (
+                route_valid
+                and route is not None
+                and lookup is not None
+                and descriptors is not None
+                and lookup + descriptors <= route
+            )
         complete = (
-            row.get("shards") == shards
+            route_valid
+            and row.get("shards") == shards
             and row.get("admission_elapsed_ns")
             and row.get("execution_ns")
             and row.get("worker_calls", 0) >= shards
@@ -2869,6 +2863,49 @@ class NativePhases:
                 for key, bins in self.bins.items()
             },
         }
+
+
+@pytest.mark.parametrize(
+    "route, lookup, descriptors",
+    [
+        (17_000_000, 12_000_000, 10_000_000),
+        (21_000_000, None, None),
+        (17_000_000, 12_000_000, 5_000_001),
+        (None, 0, 0),
+        (10, 1, None),
+        (10, False, 0),
+    ],
+)
+def test_route_observation_rejects_inconsistent_clocks(route, lookup, descriptors):
+    sample = {"elapsed_ns": 20_000_000}
+    if route is not None:
+        sample["route_ns"] = route
+    if lookup is not None:
+        sample["route_lookup_ns"] = lookup
+    if descriptors is not None:
+        sample["route_descriptors_ns"] = descriptors
+    stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=sample)
+    phases = NativePhases()
+    result = {"profile": {"execution_stats": stats}}
+    assert phases.observe(result, 51_000_000, 2, forced=False) is None
+    summary = phases.report()
+    assert summary["samples"] == 1 and summary["complete"] == 0
+    assert not summary["milliseconds"] and not summary["slow_admission"]
+
+
+def test_native_phases_count_zero_route_clocks_without_creating_missing_ones():
+    phases = NativePhases()
+    stats = dict(shards=2, worker_calls=2, execution_ns=1)
+    result = {"profile": {"execution_stats": stats}}
+    stats["admission"] = dict(elapsed_ns=80, route_ns=0)
+    assert phases.observe(result, 120, 2) == 80
+    stats["admission"].update(route_lookup_ns=0, route_descriptors_ns=0)
+    assert phases.observe(result, 120, 2) == 80
+    summary = phases.report()["milliseconds"]
+    assert summary["admission_route"]["samples"] == 2
+    assert summary["admission_route_lookup"]["samples"] == 1
+    assert summary["admission_route_descriptors"]["samples"] == 1
+    assert execution_timings({"profile": None}) == {}
 
 
 def test_native_phases_keep_route_subsets_separate_across_profile_versions():
@@ -3256,7 +3293,12 @@ def comparison_coverage_fixture():
             native_phases=dict(
                 samples=4,
                 complete=4,
-                milliseconds=dict(admission_elapsed=dict(samples=4, p99_ms=21)),
+                milliseconds=dict(
+                    admission_elapsed=dict(samples=4, p99_ms=21),
+                    admission_route=dict(samples=4, p99_ms=16),
+                    admission_route_lookup=dict(samples=4, p99_ms=2),
+                    admission_route_descriptors=dict(samples=4, p99_ms=13),
+                ),
             ),
             replacement_sync="full_index",
             receipts=[dict(status="committed", confirmed_ns=300_000_000)],
@@ -3267,6 +3309,16 @@ def comparison_coverage_fixture():
         metrics["p99_observations"] = p99_observations(metrics)
         runs.append(dict(arm=arm, exit_code=0, compiler_overlap=False, metrics=metrics))
     return runner, runs, order
+
+
+def test_fresh_admission_requires_route_detail_for_each_issued_profile():
+    runner, runs, order = comparison_coverage_fixture()
+    for run in runs[:2]:
+        clocks = run["metrics"]["native_phases"]["milliseconds"]
+        clocks["admission_route_descriptors"]["samples"] -= 1
+    coverage = runner["comparison_coverage"](runs, order)
+    assert "acquisition" in coverage["upstream"]["covered"]
+    assert "acquisition" not in coverage["fresh"]["covered"]
 
 
 def test_control_coverage_is_independent_of_limits_and_instrumentation():
@@ -4210,8 +4262,9 @@ def test_hourly_comparison(stateful_api):
     if retirement:
         require_retirement(api, len(seed_receipts))
     stopped = None
-    if trace:
-        read_start = data_path.stat().st_size
+    # Reader-only controls finish before the first write. Capture their
+    # slow records too, even with verbose statement tracing disabled.
+    read_start = data_path.stat().st_size
     # The drain clock starts with the last write. Reserve a sampler
     # alongside the readers so their shutdown cannot extend the deadline.
     drain = None
@@ -4472,7 +4525,7 @@ def test_hourly_comparison(stateful_api):
         stopped=stopped,
         admission=admission_evidence(api._server.data_log_path),
         measured_slow_operations=workload_slow_operations(
-            data_path, phase_start, read_end, worker_io=worker_io
+            data_path, read_start, read_end, worker_io=worker_io
         ),
         logged_worker_io=worker_io,
         outcomes=outcomes,
@@ -4513,16 +4566,10 @@ def test_hourly_comparison(stateful_api):
         report["read_phases"] = read_profiles(
             data_path, read_start, read_end, int(seconds * 1000) + 1
         )
-        with api._server.data_log_path.open("rb") as stream:
-            stream.seek(phase_start)
-            bins = write_phase_bins(
-                (
-                    line.decode(errors="replace")
-                    for line in stream
-                    if stream.tell() <= phase_end
-                ),
-                trace_duration_ms=int(report["writer_seconds"] * 1000) + 1,
-            )
+        bins = write_phase_bins(
+            measured_log_lines(data_path, phase_start, phase_end),
+            trace_duration_ms=int(report["writer_seconds"] * 1000) + 1,
+        )
         report["write_phases"] = {
             phase: dict(
                 samples=values.total(),
@@ -4599,6 +4646,15 @@ def test_hourly_comparison(stateful_api):
         assert native.complete == native.samples == outcomes["ok"], report[
             "native_phases"
         ]
+        for clock_name in ("route", "route_lookup", "route_descriptors"):
+            measured = report["native_phases"]["milliseconds"].get(
+                "admission_" + clock_name, {}
+            )
+            assert measured.get("samples", 0) == native.complete, (
+                clock_name,
+                measured,
+                native.complete,
+            )
     if check_drain:
         assert report["drain"]["state"] == "drained", report["drain"]
     assert not host_activity.compilers, (
