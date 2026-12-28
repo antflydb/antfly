@@ -26,6 +26,7 @@ from urllib.error import URLError
 from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, voter_env
+from recovery.batch_admission import precommit_retry_delay
 from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import (
@@ -429,12 +430,23 @@ class DataDrill(Drill):
                     flush=True,
                 )
                 break
-            if time.monotonic() > deadline or (status, raw.strip()) not in [
+            if (status, raw.strip()) in (
                 (503, b"write unavailable"),
                 (409, b"batch transaction conflicted"),
-            ]:
-                raise RuntimeError((node, status, "write failed"))
-            time.sleep(0.4)
+            ):
+                delay = 0.4
+            else:
+                delay = precommit_retry_delay(status, raw)
+                if delay is None:
+                    raise RuntimeError((node, status, "unrecognized write outcome"))
+                print(
+                    f"Precommit rejection on voter {node}", file=sys.stderr, flush=True
+                )
+            if time.monotonic() + delay >= deadline:
+                raise TimeoutError((node, status, "write admission deadline"))
+            time.sleep(delay)
+            if time.monotonic() >= deadline:
+                raise TimeoutError((node, status, "write admission deadline"))
         self.docs.update((key, row["body"]) for key, row in inserts.items())
         for current in DATA:
             if current in self.forwards:

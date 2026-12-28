@@ -107,6 +107,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
     from recovery import envelope_rotation
+    from recovery.batch_admission import precommit_retry_delay
     from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.key_dependency import restore_decoder_owner
@@ -2082,38 +2083,9 @@ def test_unique_claim_probes_are_independent_bounded_and_joined(monkeypatch, fai
 
 
 def _precommit_batch_retry_delay(response) -> float | None:
-    """Only the public API's definite non-commit responses allow replay."""
     if response.status_code != 503:
         return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("code"), str)
-        or payload.get("code")
-        not in {
-            "transaction_precommit_read_unavailable",
-            "transaction_precommit_aborted",
-            "constraint_activation_pending",
-        }
-    ):
-        return None
-    if (
-        payload.get("retryable") is not True
-        or payload.get("transaction_id") is not None
-    ):
-        return None
-    status = payload.get("status")
-    if status is not None and not (
-        payload["code"] == "transaction_precommit_aborted" and status == "aborted"
-    ):
-        return None
-    delay_ms = payload.get("retry_after_ms", 1000)
-    if type(delay_ms) is not int or delay_ms < 0:
-        return None
-    return max(0.1, delay_ms / 1000)
+    return precommit_retry_delay(response.status_code, response.content)
 
 
 def _batch_cluster_docs_when_writable(

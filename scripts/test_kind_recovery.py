@@ -2008,6 +2008,68 @@ def test_kind_write_shares_deadline_and_never_retries_unknown_outcome(monkeypatc
     assert not drill.docs
 
 
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"code": "transaction_precommit_read_unavailable"}, "retry"),
+        ({"code": "transaction_precommit_aborted", "status": "aborted"}, "retry"),
+        ({"code": "constraint_activation_pending"}, "retry"),
+        ({"transaction_id": "unknown"}, "stop"),
+        ({"status": "committed_pending"}, "stop"),
+        ({"error": "transaction_outcome_unknown"}, "stop"),
+        ({"retryable": False}, "stop"),
+        ({"retry_after_ms": True}, "stop"),
+        ({"retry_after_ms": 45000}, "timeout"),
+        ({"retry_after_ms": 1 << 64}, "stop"),
+        ({"committed": True}, "stop"),
+        (
+            b'{"code":"constraint_activation_pending","retryable":false,"retryable":true}',
+            "stop",
+        ),
+        (b"write committed locally", "stop"),
+    ],
+)
+def test_kind_precommit_retry_requires_a_definite_rejection(
+    monkeypatch, body, expected
+):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    drill.forwards = {4: object()}
+    clock = [2]
+    writes = []
+    if isinstance(body, dict):
+        body = json.dumps(
+            dict(
+                code="transaction_precommit_read_unavailable",
+                retryable=True,
+                retry_after_ms=1000,
+            )
+            | body
+        ).encode()
+
+    def call(node, suffix, mutation, *, request_deadline):
+        writes.append((node, suffix, json.dumps(mutation), request_deadline))
+        return (503, body) if len(writes) == 1 else (200, b"{}")
+
+    monkeypatch.setattr(drill, "call", call)
+    monkeypatch.setattr(drill, "check_rows", lambda *args, **kwargs: None)
+    monkeypatch.setattr(data.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        data.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay)
+    )
+    if expected == "retry":
+        drill.write(4)
+        assert len(writes) == 2 and writes[0] == writes[1]
+        assert len(drill.docs) == 3 and clock == [3]
+    else:
+        with pytest.raises(TimeoutError if expected == "timeout" else RuntimeError):
+            drill.write(4)
+        assert len(writes) == 1 and not drill.docs and clock == [2]
+
+
 def test_kind_verification_read_uses_remaining_deadline(monkeypatch):
     import kind_encrypted_data as data
     import hosted_catalog_recovery as hosted
