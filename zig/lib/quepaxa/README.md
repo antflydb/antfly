@@ -1856,6 +1856,25 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 28 checkpoint repair and backup admission
+
+The [catalog recovery cases](../../e2e/antfly/test_system_catalog.py)
+forced a gap behind the retained log and exercised both live and cold
+catch-up. The receiver discarded a torn progress record and recovered the
+tables committed before and after compaction. The
+[interrupted data transfer](../../bench/consensus/README.md#live-voter-snapshot-repair)
+also recovered a valid progress record and relayed the repaired checkpoint
+to a second voter with the donor offline.
+
+The first backup of a newly placed shard can race a voter opening its
+route. Decoder discovery now spends at most two seconds and at most half
+the remaining request time waiting for that voter. Incompatible decoders
+stop admission immediately. All voters must support the decoder before
+the first freeze. The [backup admission cases](../../e2e/antfly/test_backup_restore.py)
+passed for table, cluster and forwarded table requests. Both engines also
+preserved destination identity in ordinary and scoped restores. Repeating
+both QuePaxa restores passed on the same stripped Debug binary.
+
 ### December 28 catalog replay across Raft delivery boundaries
 
 The [tenant outage scenario](../../e2e/antfly/test_tenant_failover.py)

@@ -3299,6 +3299,14 @@ the durable marker, verifies the installed checkpoint, and checks that
 the staging files are gone. Combine this flag with
 `--snapshot-repair-relay` to have the restarted voter repair a second one.
 
+On December 28 the 129 MiB run with both flags stopped voter 104 after
+83,885,295 of 170,487,358 bytes had reached disk at index 135. It reopened
+at exactly that offset, recovered the increment receipt, and repaired
+voter 103 while the original donor was offline. Both cold restarts verified
+all 516 documents and their local full-text matches. The macOS arm64
+stripped Debug binary had SHA-256
+`078e3164a14ca3656774b31223095779953945cd3a51bbc14ecfd09fdfb773cc`.
+
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
 build and reopens its existing root on the candidate for both live repair
