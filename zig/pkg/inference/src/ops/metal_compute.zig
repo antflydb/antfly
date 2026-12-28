@@ -29842,6 +29842,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try cb.cacheRowsEach(self.allocator, q, .{ .k = k, .v = v }, k_caches, v_caches, rows, heads, kv_heads, head_dim, window);
     }
 
+    fn splitRowsDecline(trace: bool, comptime reason: []const u8) ?CT {
+        if (trace) std.debug.print("metal_split_rows: declined reason={s}\n", .{reason});
+        return null;
+    }
+
     /// The rows of `cacheAppendAttentionRowsOp` with their split attention
     /// collected and dispatched once per stage (the row form of each split
     /// stage and reduce, `antfly_paged_gqa_rows_*`): each row writes its key
@@ -29850,12 +29855,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// rows one by one). `ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH=1` declines.
     fn splitRowsAppendAttention(self: *MetalCompute, q: CT, k: CT, v: CT, k_caches: []const CT, v_caches: []const CT, rows: []const usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) !?CT {
         const max_rows = 32;
-        if (rows.len < 2 or rows.len > max_rows or k_caches.len != rows.len or v_caches.len != rows.len) return null;
+        const trace = getenvBool("ANTFLY_METAL_TRACE_SPLIT_ROWS");
+        if (rows.len < 2 or rows.len > max_rows or k_caches.len != rows.len or v_caches.len != rows.len) return splitRowsDecline(trace, "shape");
         if (getenvBool("ANTFLY_METAL_DISABLE_SPLIT_ROWS_BATCH")) return null;
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        if (!metal_runtime.hasActiveFrame(runtime)) return null;
-        for (k_caches) |cache| if (toBuf(cache).paged_kv == null) return null;
-        if (metal_runtime.antfly_metal_decode_runtime_split_rows_batch_begin(runtime) != 0) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return splitRowsDecline(trace, "runtime");
+        if (!metal_runtime.hasActiveFrame(runtime)) return splitRowsDecline(trace, "no-frame");
+        for (k_caches) |cache| if (toBuf(cache).paged_kv == null) return splitRowsDecline(trace, "not-paged");
+        if (metal_runtime.antfly_metal_decode_runtime_split_rows_batch_begin(runtime) != 0) return splitRowsDecline(trace, "begin");
         var open = true;
         defer if (open) metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_abort(runtime);
         const cb = self.computeBackend();
@@ -29880,6 +29886,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         open = false;
         if (metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_end(runtime) != 0) return error.MetalAttentionBatchFailed;
+        if (trace) {
+            var stats: [2]u64 = undefined;
+            metal_runtime.antfly_metal_decode_runtime_split_rows_batch_stats(runtime, &stats);
+            std.debug.print("metal_split_rows: rows={d} batches={d} batched_rows={d}\n", .{ rows.len, stats[0], stats[1] });
+        }
         var joined = outputs[0].?;
         outputs[0] = null;
         errdefer cb.free(joined);

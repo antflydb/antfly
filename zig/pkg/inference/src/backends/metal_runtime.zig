@@ -52208,7 +52208,7 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
 /// One sequence's one-query decode rows `1..rows` through the split
 /// attention: each alone, then all in one `split_rows` batch. Every row of
 /// the batch must equal its one-row dispatch bit for bit.
-fn checkSplitRowsMatchSingleRows(heads: usize, kv_heads: usize, dim: usize, window: usize) !void {
+fn checkSplitRowsMatchSingleRows(comptime heads: usize, comptime kv_heads: usize, comptime dim: usize, comptime window: usize) !void {
     const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
     defer antfly_metal_decode_runtime_destroy(runtime);
     const page = 16;
