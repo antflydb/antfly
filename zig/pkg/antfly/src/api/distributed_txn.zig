@@ -2384,7 +2384,6 @@ pub const LocalTableWriteParticipantWorker = struct {
 
     fn acknowledgeGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeRequest) !void {
         const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
-        if (self.recovery_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var bounded = req;
         bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, self.recovery_deadline_ns);
         _ = (try acknowledgeGroupLocalWithRequest(self.writes, alloc, group_id, table_name, bounded, self.recovery_cancellation)) orelse return error.UnknownGroup;
@@ -2392,7 +2391,6 @@ pub const LocalTableWriteParticipantWorker = struct {
 
     fn acknowledgeManyGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest) !void {
         const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
-        if (self.recovery_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var bounded = req;
         bounded.admission_deadline_ns = earlierAdmissionDeadline(req.admission_deadline_ns, self.recovery_deadline_ns);
         _ = (try acknowledgeManyGroupLocalWithRequest(self.writes, alloc, group_id, table_name, bounded, self.recovery_cancellation)) orelse return error.UnknownGroup;
@@ -2464,6 +2462,13 @@ test "retained read client search cohort native ACK and resolve intersect both a
     probe.stop.store(false, .release);
     fence.admission_deadline_ns = limit;
     const many = TxnAcknowledgeManyRequest{ .admission_deadline_ns = limit + 1, .route_fence = fence, .external_decision_owner = owner, .txn_id = @splat(1), .participants = &.{id} };
+    // An expired receipt window says nothing about a decision already made.
+    // Both paths must stop before dispatch and leave the durable receipt pending.
+    var worker = LocalTableWriteParticipantWorker.init(writes);
+    worker.recovery_deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, worker.worker().acknowledgeGroup(a, 7, "docs", single));
+    try std.testing.expectError(error.DeadlineExceeded, worker.worker().acknowledgeWindow(a, 7, "docs", many, .{ .deadline_ns = limit }));
+    try std.testing.expectEqual(1, probe.calls);
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, acknowledgeManyGroupLocalWithRequest(writes, a, 7, "docs", many, signal));
     probe.stop.store(false, .release);
     const req = TxnResolveRequest{ .admission_deadline_ns = limit + 1, .route_fence = fence, .external_decision_owner = owner, .txn_id = @splat(1), .commit_version = 11, .status = .committed, .sync_level = .full_index };
@@ -10771,7 +10776,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 2), bounded.singles);
                 try std.testing.expectEqual(original, hosted.recovery_deadline_ns.?);
                 hosted.recovery_deadline_ns = 0;
-                try std.testing.expectError(error.CommitDecisionUnknown, hosted.worker().acknowledgeWindow(std.testing.allocator, 7, "docs", req, .{ .deadline_ns = original }));
+                try std.testing.expectError(error.DeadlineExceeded, hosted.worker().acknowledgeWindow(std.testing.allocator, 7, "docs", req, .{ .deadline_ns = original }));
                 try std.testing.expectEqual(@as(usize, 1), bounded.many);
             }
             for ([_]u16{ 200, 404, 405, 400 }) |status| {
