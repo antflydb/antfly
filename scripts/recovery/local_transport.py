@@ -1382,6 +1382,9 @@ def query_revocation_steps(test):
                 # The same key loses one source row and its dependency
                 # report. Retrying the hybrid page must fail authorization.
                 steps[f"{role}-vector-row"] = ("404:404:403",)
+                # A blanket denial must not hide loss of the point grant
+                # for the row published through the replication stream.
+                steps[f"{role}-vector-point"] = ("200:200",)
             else:
                 steps[f"{role}-ranked-key"] = ("401",)
                 # The withdrawn key cannot start either request. Its sibling

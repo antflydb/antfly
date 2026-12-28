@@ -3907,6 +3907,7 @@ def test_standby_promotion_preserves_context_vectors(
     source = "/tables/inputs/documents/seeded"
     output = "/tables/outputs/documents/seeded"
     dependency = output + "/artifacts/brief/dependencies"
+    streamed_output = "/tables/outputs/documents/streamed"
     api.s.headers["Authorization"] = f"Bearer {reader['encoded']}"
     assert api.get(source)["segment"] == "seeded"
     assert _wait_until(lambda: "_artifacts" in projection(api, "seeded"))
@@ -3941,6 +3942,20 @@ def test_standby_promotion_preserves_context_vectors(
         assert client.get(output + "?fields=body,_artifacts.brief") == {
             "body": "seeded"
         }
+        # The same bearer can prove the streamed brief's input row. Its
+        # downstream chunks and vectors lack their own row commitments.
+        point = client.request_raw(
+            "GET",
+            streamed_output
+            + "?fields=body,_artifacts.brief,_chunks.chunks,_artifacts.dense,_artifacts.terms",
+        )
+        assert point.status_code == 200 and point.json() == streamed_brief
+        assert projection(client, "streamed") == {"body": "streamed"}
+        lineage = client.request_raw(
+            "GET", streamed_output + "/artifacts/brief/dependencies"
+        )
+        assert lineage.status_code == 200 and lineage.json()["versions"]
+        assert "row_digest" not in lineage.text and "evidence_ref" not in lineage.text
         visible = client.post(path, highlighted)["responses"][0]["hits"]["hits"]
         check_highlight(visible)
         assert "protected" not in json.dumps(visible)
@@ -3952,6 +3967,7 @@ def test_standby_promotion_preserves_context_vectors(
         assert inference_reranker_server.requests_received == before
         role = "primary" if client is api else "promoted"
         _record_revocation(request, f"{role}-vector-row", hidden, report, blocked)
+        _record_revocation(request, f"{role}-vector-point", point, lineage)
 
     check_key_scope(api, ("seeded",))
     pending = _PendingAnswers(request, api, buffered=alias, streaming=sparse)
@@ -3962,6 +3978,10 @@ def test_standby_promotion_preserves_context_vectors(
     keys = ("seeded", "streamed")
     assert _wait_until(lambda: ready(api, keys) and ready(api, keys, query=sparse))
     expected = {key: projection(api, key) for key in keys}
+    streamed_brief = api.get(streamed_output + "?fields=body,_artifacts.brief")
+    assert set(streamed_brief) == {"body", "_artifacts"}
+    assert set(streamed_brief["_artifacts"]) == {"brief"}
+    assert "protected streamed" in json.dumps(streamed_brief["_artifacts"]["brief"])
     expected_ids = []
     for key, row in expected.items():
         chunks = row["_chunks"]["chunks"]

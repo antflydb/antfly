@@ -3046,6 +3046,18 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "promoted-vector-row",
             [404, 404, 403],
         ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_context_vectors",
+            "primary-vector-point",
+            [200, 200],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_context_vectors",
+            "promoted-vector-point",
+            [200, 200],
+        ),
     ],
 )
 def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
@@ -3106,9 +3118,18 @@ def test_query_revocation_binds_retry_to_request(tmp_path, change):
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("statuses", ["401:401:401", "404:200:403", "404:404:200"])
+@pytest.mark.parametrize(
+    "step,statuses",
+    [
+        ("vector-row", "401:401:401"),
+        ("vector-row", "404:200:403"),
+        ("vector-row", "404:404:200"),
+        ("vector-point", "403:403"),
+        ("vector-point", "200:404"),
+    ],
+)
 def test_standby_vector_row_requires_active_key_and_withheld_results(
-    tmp_path, statuses
+    tmp_path, step, statuses
 ):
     path = tmp_path / "report.xml"
     matrix = local.FOCUSED[local.STANDBY_FOCUS]
@@ -3116,7 +3137,7 @@ def test_standby_vector_row_requires_active_key_and_withheld_results(
     test = "test_standby_promotion_preserves_context_vectors"
     case = next(c for c in suite if c.get("name") == test)
     marker = case.find(
-        "./properties/property[@name='query_revocation.promoted-vector-row']"
+        f"./properties/property[@name='query_revocation.promoted-{step}']"
     )
     marker.set("value", f"{test}:{statuses}")
     ET.ElementTree(suite).write(path)
