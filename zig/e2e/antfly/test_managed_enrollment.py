@@ -3100,6 +3100,46 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
         )
 
 
+def _restore_leases(repository):
+    # A renewal syncs a temporary file next to its published lease before
+    # rename. Wait only for that exact pair. Still surface extra leases,
+    # unpaired files and any temporary file left behind after renewal.
+    directory = repository / "leases"
+
+    def observe():
+        paths = set(directory.glob("restore-*"))
+        for path in paths:
+            match = re.fullmatch(r"(restore-[0-9a-f]{32})\.tmp-[0-9a-f]{16}", path.name)
+            if match and directory / match[1] in paths:
+                return None
+        return paths
+
+    stable = wait_until(
+        observe,
+        timeout_s=2,
+        interval_s=0.02,
+        ready_when=lambda paths: paths is not None,
+    )
+    assert stable is not None, sorted(path.name for path in directory.glob("restore-*"))
+    return stable
+
+
+def test_restore_leases_observes_renewal_and_independent_owners(tmp_path, monkeypatch):
+    directory = tmp_path / "leases"
+    directory.mkdir()
+    assert _restore_leases(tmp_path) == set()
+    lease = directory / ("restore-" + "1" * 32)
+    second = directory / ("restore-" + "2" * 32)
+    staging = directory / (lease.name + ".tmp-" + "3" * 16)
+    staging.write_bytes(b"next")
+    assert _restore_leases(tmp_path) == {staging}
+    lease.write_bytes(b"prior")
+    second.touch()
+    monkeypatch.setattr(time, "sleep", lambda _: staging.replace(lease))
+    assert _restore_leases(tmp_path) == {lease, second}
+    assert lease.read_bytes() == b"next"
+
+
 def _check_manifest_policy(job, policy):
     assert job["manifest_policy_generation"] == policy["generation"]
     assert job["manifest_repository_id"] == policy["repository_id"]
@@ -3780,7 +3820,7 @@ def test_native_encrypted_document_lifecycle(
         admission_trace = []
 
         def restore_leases():
-            return set((repository / "leases").glob("restore-*"))
+            return _restore_leases(repository)
 
         def lease_diagnostics():
             return (
