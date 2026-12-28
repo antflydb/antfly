@@ -8258,6 +8258,49 @@ def _prepare_oversized_split(
     return split, rows
 
 
+def _restored_split_statement(
+    session, endpoint, table, groups, rows, *, floor=None, previous=None
+):
+    """Require one complete, ordered read on the restored parent's timeline."""
+    from test_hourly_statement import (
+        exact_hourly_total,
+        hourly_query_result,
+        statement_read_time,
+    )
+
+    minimum, token = floor or (0, None)
+    body = {
+        "profile": True,
+        "order_by": [{"field": "_id"}],
+        "limit": max(len(rows), len(previous or {})) + 1,
+    }
+    mode = "published" if token is None else "at_least"
+    if token is not None:
+        body["consistency"] = {"mode": mode, "minimum_revision_token": token}
+
+    def read():
+        reply = session.post(f"{endpoint}/tables/{table}/query", json=body, timeout=30)
+        assert reply.status_code == 200, reply.text[:256]
+        result, issue = hourly_query_result(reply.json())
+        assert issue is None and result["status"] == 200, (issue, reply.text[:256])
+        instant = statement_read_time(result, len(groups), mode, minimum=minimum)
+        assert {item["group_id"] for item in result["shard_reads"]} == groups
+        hits = [(hit["_id"], hit["_source"]) for hit in result["hits"]["hits"]]
+        assert exact_hourly_total(result, len(hits)), result["hits"]["total"]
+        # A write-level acknowledgement does not fence a published read.
+        # Only the entire old batch may lag, never an error or a mixed view.
+        if previous is not None and hits == sorted(previous.items()):
+            return None
+        assert hits == sorted(rows.items())
+        if previous is not None:
+            assert instant > minimum
+        return instant, result["revision_token"]
+
+    observed = wait_until(read, timeout_s=30, interval_s=0.25)
+    assert observed is not None, "restored split did not expose the cross-range write"
+    return observed
+
+
 def _exercise_cold_split_writes(
     cluster: ThreeByThreeBackupCluster,
     *,
@@ -8330,6 +8373,14 @@ def _exercise_cold_split_writes(
         changes = {
             key: {**rows[key], "updated_after_restart": True} for key in update_keys
         }
+
+        # Carry the published cut from the voter that will stay offline.
+        # Legacy binaries still run the existing read-index recovery checks.
+        floor = None
+        if restored and os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"):
+            floor = _restored_split_statement(
+                session, cluster.data_api_urls[-1], table, split[1], rows
+            )
 
         # Reopen both split ranges on a cold data majority. In the
         # first-write scenario, also reopen the catalog on a cold majority
@@ -8431,6 +8482,11 @@ def _exercise_cold_split_writes(
                 recovery_endpoints[index % len(recovery_endpoints)], key, expected
             )
 
+        if floor is not None:
+            floor = _restored_split_statement(
+                session, recovery_endpoints[0], table, split[1], rows, floor=floor
+            )
+
         read_set = []
         if cold_catalog:
             for key in update_keys:
@@ -8488,6 +8544,19 @@ def _exercise_cold_split_writes(
                 check_row(endpoint, key, expected)
             for key in deletes:
                 check_row(endpoint, key, None)
+
+        if floor is not None:
+            after = {key: row for key, row in rows.items() if key not in deletes}
+            after.update(changes)
+            _restored_split_statement(
+                session,
+                recovery_endpoints[-1],
+                table,
+                split[1],
+                after,
+                floor=floor,
+                previous=rows,
+            )
 
         if rotate_quorum:
             # Reopen both former laggards with just one member of the

@@ -386,7 +386,7 @@ test "metadata raft apply store statement frontier binds both QuePaxa split cuto
     daughter.primary_root = 12;
     daughter.bounds = bounds("s", "z");
     daughter.quepaxa = try activation.QuePaxaConfig.init(1, 43, &.{ 1, 3, 2 });
-    const prior: activation.Intent = .{ .metadata_group = 1, .incarnation = @splat(7), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{source} };
+    const prior: activation.Intent = .{ .metadata_group = 1, .incarnation = @splat('7'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{source} };
     const split: Split = .{ .fence_generation = 5, .prior_epoch = 11, .next_epoch = 12, .transition = 5, .attempt = 1, .source = source.group, .destination = daughter, .start = "h", .boundary = "s", .end = "z" };
     const record: transitions.SplitTransitionRecord = .{
         .transition_id = split.transition,

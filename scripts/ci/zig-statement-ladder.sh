@@ -431,6 +431,8 @@ for required in \
     "statement recovery cursor carries only the physical queue key across the projection wire" \
     "aggregation completeness over pinned ranked rows pushes late temporal declines only to uncovered owners" \
     "aggregation completeness over pinned ranked rows keeps matching non-scalar dates out of exact bins" \
+    "retained read client search cohort keeps typed count exclusions on the indexed owner" \
+    "aggregation completeness over pinned ranked rows counts authorized text beyond the page across both owners" \
     "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin" \
     "data raft read safety barrier queues registered timeline status only after coverage" \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
@@ -754,6 +756,8 @@ run_case test_public_changefeed_bootstraps_multiple_partitions_and_replays owner
             "test_distributed_changefeed_replays_snapshot_after_cold_voters[$backend]" "owner-controls-$backend" test_changefeed_cluster
         ANTFLY_E2E_QUEPAXA=1 run_case \
             "test_changefeed_starts_on_published_restore[$backend]" "owner-restore-$backend" test_changefeed_cluster
+        ANTFLY_E2E_QUEPAXA=1 run_case \
+            "test_published_restore_splits_middle_range_and_recovers_cold_quorums[$backend]" "owner-restore-split-$backend" test_backup_restore
         ANTFLY_E2E_QUEPAXA=1 run_case \
             "test_changefeed_continues_after_manual_shard_split[$backend]" "owner-split-$backend" test_changefeed_cluster
     done
