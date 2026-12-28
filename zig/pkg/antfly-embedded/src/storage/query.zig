@@ -410,6 +410,8 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
     defer alloc.free(namespace);
     const config = try entry.index.partialReaderConfigAlloc(alloc);
     defer alloc.free(config);
+    const counters = entry.index.partial_counters.retain();
+    defer counters.release();
     const ready = entry.index.projection_config_ready;
     capturing = false;
     catalog.unlockShared();
@@ -420,7 +422,7 @@ pub fn collectAlgebraicPartialsFromDbForRequest(
         error.ReadSnapshotForkUnsupported => return error.UnsupportedQueryRequest,
     };
     defer store.close();
-    var index = try db_mod.algebraic.index.Index.openWithStorageNamespace(alloc, name, namespace, config);
+    var index = try db_mod.algebraic.index.Index.openWithPartialCounters(alloc, name, namespace, config, counters);
     defer index.close();
     index.projection_config_ready = ready;
     const partials = collectAlgebraicPartialsAtCut(alloc, &store, &index, request, generation) catch |err| switch (err) {

@@ -1915,6 +1915,32 @@ const PlannerDecision = enum {
     }
 };
 
+/// Process-local diagnostics belong to an index incarnation. A statement
+/// may outlive its catalog entry, including a replacement with the same name.
+pub const PartialCounters = struct {
+    alloc: Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    proven: AtomicU64 = .init(0),
+    rejected: AtomicU64 = .init(0),
+    exported: AtomicU64 = .init(0),
+
+    fn create(alloc: Allocator) !*PartialCounters {
+        const counters = try alloc.create(PartialCounters);
+        counters.* = .{ .alloc = alloc };
+        return counters;
+    }
+
+    pub fn retain(self: *PartialCounters) *PartialCounters {
+        const previous = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(previous != 0);
+        return self;
+    }
+
+    pub fn release(self: *PartialCounters) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
+    }
+};
+
 pub const Status = struct {
     parse_error_count: u64 = 0,
     last_error_doc_key: ?[]const u8 = null,
@@ -2909,9 +2935,7 @@ pub const Index = struct {
     dictionary_registry_ready_hit_count: u64 = 0,
     dictionary_registry_ready_miss_count: u64 = 0,
     path_dictionary_fst_rebuild_count: u64 = 0,
-    distributed_partial_validation_proven_count: u64 = 0,
-    distributed_partial_validation_rejected_count: u64 = 0,
-    distributed_partial_rows_exported_count: u64 = 0,
+    partial_counters: *PartialCounters,
     vector_filter_attempt_count: u64 = 0,
     vector_filter_resolved_count: u64 = 0,
     vector_filter_unsupported_count: u64 = 0,
@@ -3005,6 +3029,18 @@ pub const Index = struct {
         storage_namespace: []const u8,
         config_json: []const u8,
     ) !Index {
+        return openWithPartialCounters(alloc, name, storage_namespace, config_json, null);
+    }
+
+    /// A detached reader takes its own reference to the captured counters.
+    /// A newly opened index always starts with an independent sink.
+    pub fn openWithPartialCounters(
+        alloc: Allocator,
+        name: []const u8,
+        storage_namespace: []const u8,
+        config_json: []const u8,
+        counters: ?*PartialCounters,
+    ) !Index {
         var parsed = try std.json.parseFromSlice(Config, alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
@@ -3014,8 +3050,11 @@ pub const Index = struct {
         errdefer alloc.free(owned_storage_namespace);
         var materialization_by_name = try materializationNamesAlloc(alloc, parsed.value);
         errdefer materialization_by_name.deinit(alloc);
+        const partial_counters = if (counters) |shared| shared.retain() else try PartialCounters.create(alloc);
+        errdefer partial_counters.release();
         var self: Index = .{
             .alloc = alloc,
+            .partial_counters = partial_counters,
             .name = owned_name,
             .storage_namespace = owned_storage_namespace,
             .parsed = parsed,
@@ -3437,6 +3476,7 @@ pub const Index = struct {
         self.clearPendingHllObservations();
         self.freeHllRegistry();
         self.materialization_by_name.deinit(self.alloc);
+        self.partial_counters.release();
         self.parsed.deinit();
         self.* = undefined;
     }
@@ -4945,10 +4985,10 @@ pub const Index = struct {
     ) !?[]distributed_mod.Partial {
         const proof = try ir.tensorProgramProof(self.alloc, access_paths, program);
         if (!proof.safe()) {
-            self.distributed_partial_validation_rejected_count += 1;
+            _ = self.partial_counters.rejected.fetchAdd(1, .monotonic);
             return null;
         }
-        self.distributed_partial_validation_proven_count += 1;
+        _ = self.partial_counters.proven.fetchAdd(1, .monotonic);
         const refs = if (program.outputs.len > 0) program.outputs else &[_]ir.TensorProgramRef{program.output};
         var partials = std.ArrayListUnmanaged(distributed_mod.Partial).empty;
         // An unsupported later output returns null after earlier outputs
@@ -5067,11 +5107,11 @@ pub const Index = struct {
             handled_any = true;
         }
         if (!handled_any) {
-            self.distributed_partial_validation_rejected_count += 1;
+            _ = self.partial_counters.rejected.fetchAdd(1, .monotonic);
             return null;
         }
         const owned = try partials.toOwnedSlice(self.alloc);
-        self.distributed_partial_rows_exported_count += owned.len;
+        _ = self.partial_counters.exported.fetchAdd(@intCast(owned.len), .monotonic);
         return owned;
     }
 
@@ -13294,9 +13334,9 @@ pub const Index = struct {
             .dictionary_registry_ready_hit_count = self.dictionary_registry_ready_hit_count,
             .dictionary_registry_ready_miss_count = self.dictionary_registry_ready_miss_count,
             .path_dictionary_fst_rebuild_count = self.path_dictionary_fst_rebuild_count,
-            .distributed_partial_validation_proven_count = self.distributed_partial_validation_proven_count,
-            .distributed_partial_validation_rejected_count = self.distributed_partial_validation_rejected_count,
-            .distributed_partial_rows_exported_count = self.distributed_partial_rows_exported_count,
+            .distributed_partial_validation_proven_count = self.partial_counters.proven.load(.monotonic),
+            .distributed_partial_validation_rejected_count = self.partial_counters.rejected.load(.monotonic),
+            .distributed_partial_rows_exported_count = self.partial_counters.exported.load(.monotonic),
             .vector_filter_attempt_count = self.vector_filter_attempt_count,
             .vector_filter_resolved_count = self.vector_filter_resolved_count,
             .vector_filter_unsupported_count = self.vector_filter_unsupported_count,
@@ -27546,6 +27586,53 @@ test "algebraic index maintains composite equi join aggregate" {
     ref_read_txn.abort();
 }
 
+test "algebraic detached readers count concurrent rejected tensor proofs once" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const cfg =
+        \\{"version":1,"table":"orders","group_fields":[{"name":"tenant","path":"tenant","type":"string"}],"materializations":[]}
+    ;
+    var owner = try Index.open(alloc, "alg", cfg);
+    defer owner.close();
+    var first = try Index.openWithPartialCounters(alloc, owner.name, owner.storage_namespace, cfg, owner.partial_counters);
+    defer first.close();
+    var second = try Index.openWithPartialCounters(alloc, owner.name, owner.storage_namespace, cfg, owner.partial_counters);
+    defer second.close();
+    const Scan = struct {
+        index: *Index,
+        store: *docstore_mod.DocStore,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            // An invalid output ref is rejected before opening a store reader.
+            const invalid: ir.TensorProgram = .{ .output = .{ .step = 0 } };
+            for (0..512) |_| {
+                const result = self.index.scanDistributedPartialsForTensorProgram(self.store, &.{}, invalid) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                if (result) |rows| {
+                    distributed_mod.freePartials(self.index.alloc, rows);
+                    self.failure = error.TestUnexpectedResult;
+                    return;
+                }
+            }
+        }
+    };
+    var foreground = Scan{ .index = &first, .store = &store };
+    var background = Scan{ .index = &second, .store = &store };
+    const thread = try std.Thread.spawn(.{}, Scan.run, .{&background});
+    foreground.run();
+    thread.join();
+    if (foreground.failure) |err| return err;
+    if (background.failure) |err| return err;
+    try std.testing.expectEqual(1024, owner.status().distributed_partial_validation_rejected_count);
+}
+
 test "algebraic index executes proven docfact bucket fold tensor program" {
     var allocator_state: @import("../../test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -27684,6 +27771,41 @@ test "algebraic index executes proven docfact bucket fold tensor program" {
     try std.testing.expectEqual(@as(u64, 2), status_value.distributed_partial_validation_proven_count);
     try std.testing.expectEqual(@as(u64, 1), status_value.distributed_partial_validation_rejected_count);
     try std.testing.expectEqual(@as(u64, 4), status_value.distributed_partial_rows_exported_count);
+
+    // The manager can retire the source after capture but before a detached
+    // scan opens. Exercise both proof outcomes against the original sink.
+    const captured = blk: {
+        const source = try Index.createWithStorageNamespace(alloc, idx.name, idx.storage_namespace, cfg);
+        defer source.destroy();
+        var reader = try Index.openWithPartialCounters(alloc, idx.name, idx.storage_namespace, cfg, source.partial_counters);
+        defer reader.close();
+        const rows = (try reader.scanDistributedPartialsForTensorProgram(&store, &access_paths, program)) orelse return error.TestUnexpectedResult;
+        defer distributed_mod.freePartials(alloc, rows);
+        const snapshot = source.status();
+        try std.testing.expectEqual(1, snapshot.distributed_partial_validation_proven_count);
+        try std.testing.expectEqual(2, snapshot.distributed_partial_rows_exported_count);
+        break :blk source.partial_counters.retain();
+    };
+    defer captured.release();
+    var replacement = try Index.openWithStorageNamespace(alloc, idx.name, idx.storage_namespace, cfg);
+    defer replacement.close();
+    {
+        var late = try Index.openWithPartialCounters(alloc, idx.name, idx.storage_namespace, cfg, captured);
+        defer late.close();
+        if (try late.scanDistributedPartialsForTensorProgram(&store, &rejected_access_paths, program)) |rows| {
+            distributed_mod.freePartials(alloc, rows);
+            return error.TestUnexpectedResult;
+        }
+        const previous = late.status();
+        try std.testing.expectEqual(1, previous.distributed_partial_validation_proven_count);
+        try std.testing.expectEqual(1, previous.distributed_partial_validation_rejected_count);
+        try std.testing.expectEqual(2, previous.distributed_partial_rows_exported_count);
+    }
+    try std.testing.expectEqual(1, captured.refs.load(.acquire));
+    const fresh = replacement.status();
+    try std.testing.expectEqual(0, fresh.distributed_partial_validation_proven_count);
+    try std.testing.expectEqual(0, fresh.distributed_partial_validation_rejected_count);
+    try std.testing.expectEqual(0, fresh.distributed_partial_rows_exported_count);
 
     var tampered_steps = steps;
     tampered_steps[1].expr.metadata = "wrong";
