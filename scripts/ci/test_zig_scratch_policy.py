@@ -3922,7 +3922,26 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(peer.count("callManagedFileCatalog("), 1)
         self.assertIn(".managed_checkpoint_authority=", peer)
         self.assertIn(".include_transfer_binding=true", peer)
-        current = peer.index(".requireCurrent(mounted.plan,mounted.reporter,peer)")
+        current = peer.index(
+            "trypolicy.value.requireCurrent(a,mounted.plan,mounted.reporter,peer)"
+        )
+        policy = (root / "metadata/managed_checkpoint_policy.zig").read_text()
+        authority = function_flow(policy, "requireCurrent")
+        self.assertIn("!std.meta.eql(self.plan,plan)", authority)
+        self.assertIn("self.reporter!=reporter", authority)
+        self.assertIn("self.peer.node_id!=peer", authority)
+        self.assertIn("tryself.policy.requirePlan(a,plan);", authority)
+        bound = function_flow(policy, "requirePlan")
+        self.assertIn(
+            "plan.cohort_digestorelsereturnerror.StoreRootEnrollmentChanged", bound
+        )
+        self.assertIn(
+            "!std.crypto.timing_safe.eql([32]u8,self.cohort,commitment)", bound
+        )
+        self.assertIn(".ReservationOffer.digest(a,plan)", bound)
+        self.assertIn(
+            "!std.crypto.timing_safe.eql([32]u8,self.file_plan_digest,digest)", bound
+        )
         voters = peer.index("mount.link.checkpointVoters(")
         self.assertLess(current, voters)
         self.assertIn("mount.owner_epoch!=mounted.epoch", peer[current:voters])
@@ -3936,7 +3955,28 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("ticket.verifiedCohort(", transaction[:reply])
         self.assertIn("resolveStoreRootPqPinsTxn(", transaction[:reply])
         self.assertIn("checkpoint_policy.readCohortActivation(", transaction[:reply])
+        self.assertIn(
+            ".file_plan_digest=trymanaged_file.ReservationOffer.digest(a,ticket.file.entry.plan),",
+            transaction[:reply],
+        )
+        self.assertIn(".file_plan_digest=policy.file_plan_digest,", transaction[:reply])
         self.assertIn(".plan=ticket.file.entry.plan", transaction[reply:])
+        # The ordinary offer and both sides of activation use a compact
+        # response. Each must bind it to the file of its own mounted voter.
+        read = function_flow(runtime, "readCheckpointAuthority")
+        self.assertLess(
+            read.index("tryparsed.value.requirePlan(a,plan);"),
+            read.index("returnparsed.value;"),
+        )
+        for name in ("resolveCheckpointAuthority", "approveCheckpointActivation"):
+            self.assertIn(
+                "tryreadCheckpointAuthority(server,self.alloc,self.plan,",
+                function_flow(runtime, name),
+            )
+        self.assertIn(
+            "ManagedCohortMount.readCheckpointAuthority(self,self.alloc,mount.plan,",
+            function_flow(runtime, "runManagedCheckpointProofRollout"),
+        )
         self.assertIn(
             "verified.policy_revisionorelsereturnerror.CheckpointProofDowngrade", peer
         )
@@ -7712,12 +7752,33 @@ class GuardedVectorMergePolicy(unittest.TestCase):
         )
         # The data owner requires one all-voter response for the union of
         # producer seals and catalog effects before admitting a guarded write.
+        requirements = (self.server / "data/batch_requirements.zig").read_text()
+        self.ordered(
+            function_flow(requirements, "installation"),
+            "if(!types.installsCatalogEffectProtocol(req,protocol.model_rotation_protocol))returnnull;",
+            "returnif(types.installsCatalogEffectProtocol(req,protocol.ordered_repair_protocol)).ordered_repairelse.model_rotation;",
+        )
+        self.assertIn(
+            ".artifact_reader=ArtifactReader.installation(req),",
+            function_flow(requirements, "init"),
+        )
+        self.assertIn(
+            "returnBatchRequirements.init(req,required,",
+            function_flow(
+                (self.server / "data/runtime.zig").read_text(),
+                "sharedBatchRequirements",
+            ),
+        )
+        self.ordered(
+            function_flow(table, "artifactReaderCapabilities"),
+            "returnswitch(reader){",
+            ".model_rotation=>model_rotation_capability,",
+            ".ordered_repair=>model_rotation_capability|ordered_repair_capability,",
+        )
         self.ordered(
             function_flow(table, "requiredWriteCapabilities"),
             "if(req.online_source)|command|if(command==.admitandcommand.admit.guarded_vectors){required|=guarded_vector_capability;};",
-            "if(types.installsCatalogEffectProtocol(req,protocol.model_rotation_protocol)){",
-            "required|=model_rotation_capability;",
-            "if(types.installsCatalogEffectProtocol(req,protocol.ordered_repair_protocol))required|=ordered_repair_capability;",
+            "if(reader)|floor|required|=artifactReaderCapabilities(floor);",
             "returnrequired;",
         )
         self.ordered(
@@ -7725,7 +7786,8 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             "if(private_control)|private|{",
             "work_token==null",
             "trymerge_write.validate(req,merge.state,group);",
-            "constrequired=requiredWriteCapabilities(req);",
+            "constrequirements=tryruntime.DataServer.sharedBatchRequirements(a,req);",
+            "constrequired=requiredWriteCapabilities(req,requirements.artifact_reader);",
             "if(required!=0)tryquorum.run(.admission,Peer.requireAllCapabilities,.{self.peer,required});",
             "tryself.apply.requireProposalJournalReaders(req);",
             ".work_token=work_token,",
@@ -7734,18 +7796,36 @@ class GuardedVectorMergePolicy(unittest.TestCase):
         )
         peer = (self.server / "quepaxa/peer.zig").read_text()
         self.assertIn(
-            "for(0..n)|voter|{if(!tryself.decoderReady(voter,required,.capability))returnerror.ApplicationDecoderUnavailable;",
+            "if(tryself.decoderSupport(required)!=.supported)returnerror.ApplicationDecoderUnavailable;",
             function_flow(peer, "requireDecoderVersion"),
+        )
+        self.ordered(
+            function_flow(peer, "decoderSupport"),
+            "for(0..n)|voter|{if(voter!=self.log.local)calls.start(.{self,voter,required,.capability});",
+            "varevidence=tryself.probeDecoder(self.log.local,required,.capability);",
+            "if(evidence==.incompatible)return.incompatible;",
+            "for(1..n)|_|{switch(try(trycalls.next()).reply){",
+            ".incompatible=>return.incompatible,",
+            ".unavailable=>evidence=.unavailable,",
+            ".supported=>{},",
+            "returnevidence;",
         )
         self.assertIn(
             "tryself.readQuorumWithLocal(null,required,true)",
             function_flow(peer, "requireAllCapabilities"),
         )
-        self.ordered(
+        self.assertIn(
+            "returnself.runReadProbes(local_bound,required,all,null);",
             function_flow(peer, "readQuorumWithLocal"),
+        )
+        self.ordered(
+            function_flow(peer, "runReadProbes"),
             "self.config.read_capabilities&required!=required",
             "if(all)nelsen/2+1;",
+            "calls.start(.{self,voter,nonce,required,null});",
+            "tryself.probe(self.log.local,nonce,required);",
             "if(all)returnerror.ReadCapabilityUnavailableelsecontinue",
+            "replies+=1;",
             "if(replies<needed)",
         )
 
