@@ -3082,6 +3082,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
     "focus,scenario,step,statuses",
     [
         (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "remote_document_grant_revocation[raft]",
+            "point-filter",
+            [403, 404, 200, 200],
+        ),
+        (
             local.RAFT_DERIVED_FOCUS,
             "shuffle_join_rechecks_right_row_grants[encrypted-raft]",
             "shuffle-left",
@@ -3307,6 +3313,7 @@ def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, c
         "wrong-method",
         "wrong-owner",
         "filter-released",
+        "stale-filter",
         "withdrawal-released",
         "retry-authenticated",
         "truncated",
@@ -3323,7 +3330,12 @@ def test_remote_document_grant_evidence(tmp_path, backend, change):
     if change == "missing-case":
         suite.remove(case)
     elif change == "absent":
-        case.remove(props)
+        for prop in list(props):
+            if prop.get("name", "").startswith("remote_document_grant."):
+                props.remove(prop)
+    elif change == "stale-filter":
+        marker = props.find("property[@name='query_revocation.point-filter']")
+        marker.set("value", f"{case.get('name')}:403:200:200:200")
     elif change == "duplicate":
         props.append(props[0])
     elif change == "unknown":
@@ -3345,11 +3357,10 @@ def test_remote_document_grant_evidence(tmp_path, backend, change):
         }
         props[0].set("value", bad[change])
     ET.ElementTree(suite).write(path)
-    reason = (
-        "missing required tests"
-        if change == "missing-case"
-        else "remote document grant"
-    )
+    reason = {
+        "missing-case": "missing required tests",
+        "stale-filter": "invalid query revocation",
+    }.get(change, "remote document grant")
     with pytest.raises(ValueError, match=reason):
         local.verify_results(path, matrix)
 

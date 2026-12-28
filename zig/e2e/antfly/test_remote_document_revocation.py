@@ -36,7 +36,12 @@ from test_backup_restore import (
     _quepaxa_session_keys,
     _seed_cluster_docs_when_writable,
 )
-from test_context_sources_auth import _as, _assert_query_withheld, _create_user
+from test_context_sources_auth import (
+    _as,
+    _assert_query_withheld,
+    _create_user,
+    _record_revocation,
+)
 from test_managed_raft_upgrade import record_traffic
 
 
@@ -139,7 +144,9 @@ def remote_document_cluster(request, monkeypatch, tmp_path):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_remote_document_grant_revocation(remote_document_cluster, record_property):
+def test_remote_document_grant_revocation(
+    remote_document_cluster, record_property, request
+):
     cluster, reads = remote_document_cluster
     table = "remote_grants"
     orders = "remote_orders"
@@ -243,7 +250,7 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
             else:
                 api.delete(policy)
 
-        def match(path, body):
+        def match(path, body, *, key=key, owner_method=owner_method):
             if not path.startswith(prefix):
                 return False
             if ranked:
@@ -275,7 +282,7 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
                 == base64.urlsafe_b64encode(key.encode()).decode().rstrip("=")
             )
 
-        def fetch(*, as_owner=False):
+        def fetch(*, as_owner=False, key=key):
             creds = (
                 {"auth": (reader, reader)}
                 if as_owner
@@ -376,6 +383,51 @@ def test_remote_document_grant_revocation(remote_document_cluster, record_proper
         )
         denied(replaced, (403,))
         allowed(fetch())
+
+        if surface == "get_present":
+            # Leave the new filter active after a successful owner GET.
+            # This same bearer must switch to a filtered lookup on its next
+            # request, including when a previously visible row is absent.
+            changed = reads.during(
+                lambda path, body: bool(body) and match(path, b""),
+                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                fetch,
+                200,
+                "GET",
+                at_reply=True,
+            )
+            denied(changed, (403,))
+
+            def narrowed(document, status):
+                starts = {i: len(log) for i, log in reads.traffic.items()}
+                response = reads.during(
+                    lambda path, body: match(
+                        path, body, key=document, owner_method="POST"
+                    ),
+                    lambda: None,
+                    lambda: fetch(key=document),
+                    status,
+                    "POST",
+                )
+                # A successful retry cannot excuse an unfiltered attempt.
+                for i, log in reads.traffic.items():
+                    for method, path, _, _ in log[starts[i] :]:
+                        if path.startswith(prefix) and "/document" in path:
+                            assert method == "POST" and path.endswith("/document-read")
+                assert response.status_code == status
+                return response
+
+            absent = narrowed("doc-a", 404)
+            assert "X-Antfly-Version" not in absent.headers
+            assert visible["title"] not in absent.text
+            permitted = narrowed("doc-b", 200)
+            assert permitted.json() == hidden
+            api.delete(policy)
+            restored = reads.during(match, lambda: None, fetch, 200, "GET")
+            allowed(restored)
+            _record_revocation(
+                request, "point-filter", changed, absent, permitted, restored
+            )
 
         def revoke_key():
             api.delete(f"{keys}/{token['key_id']}")

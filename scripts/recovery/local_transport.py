@@ -1324,6 +1324,10 @@ def query_revocation_steps(test):
     variant = variant.removesuffix("]")
     denied = ("403",)
     withdrawn = ("401:401", "403:401")
+    if name == "test_remote_document_grant_revocation":
+        # A completed GET is withheld, then the same key must see the
+        # narrowed row set via POST and the restored point via GET.
+        return {"point-filter": ("403:404:200:200",)}
     if name == "test_shuffle_join_rechecks_right_row_grants":
         return {
             # The withheld join precedes fresh reads of the narrowed and
