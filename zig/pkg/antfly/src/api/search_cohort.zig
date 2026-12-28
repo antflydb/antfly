@@ -163,6 +163,10 @@ pub const CaptureQueue = struct {
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
         route_lookup_ns: u64 = 0,
         route_descriptors_ns: u64 = 0,
+        // The policy interval is nested in route_descriptors_ns.
+        descriptor_policy_ns: u64 = 0,
+        descriptor_policy_checks: usize = 0,
+        inline_capture_lanes: usize = 0,
         descriptor_batches: usize = 0,
         reused_descriptor_batches: usize = 0,
 
@@ -740,6 +744,7 @@ fn captureIndependentWindows(comptime Pin: type, selection: CaptureSet, particip
         wave.offer(&group, pool.io, i, Lane.run, .{ lane, &work, i, .empty, opts, a });
     }
     var eager = wave.finish();
+    if (opts.capture_turn) |turn| turn.inline_capture_lanes +|= eager.count();
     // Inline offers share one execution thread, hence one retry FIFO.
     // Probe all of its reservations before using their cooldown to visit
     // the unclaimed tail. A busy owner never sleeps ahead of a fresh one.
@@ -4178,6 +4183,8 @@ test "retained read client search cohort shares one cooldown across inline reser
                 for (readers, 1..) |reader, id| try std.testing.expectEqual(id, reader.proof.group_id);
             }
             try std.testing.expectEqual(4, backend.offers);
+            // The executor may run a delegated offer inline under pressure.
+            try std.testing.expect(turn.inline_capture_lanes >= @popCount(mask) and turn.inline_capture_lanes <= 4);
             // Only assert about caller-owned slots when actual workers
             // may have claimed a range but not yet reached its probe.
             if (fault == .mixed) {

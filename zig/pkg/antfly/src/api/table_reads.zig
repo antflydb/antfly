@@ -3939,6 +3939,9 @@ pub const ProvisionedTableReadSource = struct {
                 .route_ns = phases[0],
                 .route_lookup_ns = turn.route_lookup_ns,
                 .route_descriptors_ns = turn.route_descriptors_ns,
+                .descriptor_policy_ns = turn.descriptor_policy_ns,
+                .descriptor_policy_checks = turn.descriptor_policy_checks,
+                .inline_capture_lanes = turn.inline_capture_lanes,
                 .descriptor_batches = turn.descriptor_batches,
                 .reused_descriptor_batches = turn.reused_descriptor_batches,
                 .admit_ns = phases[1],
@@ -4199,9 +4202,15 @@ pub const ProvisionedTableReadSource = struct {
         }
         const descriptors = if (local_count > 1 and prepared.statement_timeline != null) blk: {
             const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .descriptors);
-            defer if (timer) |t| t.end();
+            var policy: table_read_source.StatementDescriptors.PolicyTiming = .{};
+            defer if (timer) |t| {
+                t.end();
+                const turn = prepared.capture_turn.?;
+                turn.descriptor_policy_ns +|= policy.elapsed_ns;
+                turn.descriptor_policy_checks +|= policy.checks;
+            };
             const anchor = if (published_count == local_count) first_published else null;
-            break :blk try self.groupLocalSource().statementDescriptorsAt(a, table, opts, anchor);
+            break :blk try self.groupLocalSource().statementDescriptorsAt(a, table, opts, anchor, if (timer != null) &policy else null);
         } else null;
         defer if (descriptors) |batch| batch.release(batch.ptr);
         if (descriptors) |batch| {
@@ -5600,7 +5609,7 @@ pub const ProvisionedTableReadSource = struct {
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, opts: db_mod.types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
             const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
             const local = self.local_read_source orelse return null;
-            const child = (try local.statementDescriptorsAt(alloc, table, opts, anchor)) orelse return null;
+            const child = (try local.statementDescriptorsAt(alloc, table, opts, anchor, null)) orelse return null;
             errdefer child.release(child.ptr);
             const batch = try alloc.create(@This());
             batch.* = .{ .allocator = alloc, .source = self, .child = child };
@@ -37883,7 +37892,7 @@ fn implementationTests() type {
                     return self.version;
                 }
                 fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.ScanOptions, _: ?*const metadata_api.CatalogRouteFence) !?table_read_source.StatementDescriptors {
-                    return .{ .ptr = raw, .capture = capture, .release = release };
+                    return .{ .ptr = raw, .capture = capture, .release = release, .reused_projection = true };
                 }
                 fn release(raw: *anyopaque) void {
                     const self: *@This() = @ptrCast(@alignCast(raw));
@@ -37905,20 +37914,26 @@ fn implementationTests() type {
             try std.testing.expect(try source.queryWithDelivery(a, "docs", .{}, .stale, null) == null);
             try std.testing.expectEqual(1, f.checks);
             const opts = db_mod.types.ScanOptions{ .privacy_policy_version = f.version };
+            var timing: table_read_source.StatementDescriptors.PolicyTiming = .{};
+            const started = @import("antfly_platform").time.monotonicNs();
             {
-                const descriptors = (try source.statementDescriptors(a, "docs", opts)).?;
+                const descriptors = (try source.statementDescriptorsAt(a, "docs", opts, null, &timing)).?;
                 defer descriptors.release(descriptors.ptr);
                 for (0..16) |_| try std.testing.expect(try source.tryStatementReadFenceWithDescriptors(a, 21, "docs", opts, .stale, descriptors) == null);
                 try std.testing.expectEqual(16, f.captures);
                 try std.testing.expectEqual(2, f.checks);
+                try std.testing.expect(descriptors.reused_projection);
+                try std.testing.expectEqual(1, timing.checks);
                 try std.testing.expectError(error.TopologyChanged, source.tryStatementReadFenceWithDescriptors(a, 21, "other", opts, .stale, descriptors));
                 try std.testing.expectError(error.IndexRebuilding, source.tryStatementReadFenceWithDescriptors(a, 21, "docs", .{}, .stale, descriptors));
                 f.version = @splat('b');
                 try std.testing.expectError(error.IndexRebuilding, source.requireStatementPolicy(a, "docs", opts.privacy_policy_version.?, null));
             }
-            try std.testing.expectError(error.IndexRebuilding, source.statementDescriptors(a, "docs", opts));
+            try std.testing.expectError(error.IndexRebuilding, source.statementDescriptorsAt(a, "docs", opts, null, &timing));
             f.unavailable = true;
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementDescriptors(a, "docs", opts));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementDescriptorsAt(a, "docs", opts, null, &timing));
+            try std.testing.expectEqual(3, timing.checks);
+            try std.testing.expect(timing.elapsed_ns <= @import("antfly_platform").time.monotonicNs() -| started);
             try std.testing.expectEqual(3, f.releases);
             try std.testing.expectEqual(16, f.captures);
         }

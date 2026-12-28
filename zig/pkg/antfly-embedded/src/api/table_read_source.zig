@@ -141,6 +141,13 @@ pub const StatementReadFence = @import("../storage/statement_read_fence.zig").Fe
 /// Immutable table metadata borrowed only during a local admission wave.
 /// Each returned fence owns its own storage lease and outlives this batch.
 pub const StatementDescriptors = struct {
+    /// Measured at the admitting source, including failed observations.
+    /// No provider identity, policy contents or reader survives in a profile.
+    pub const PolicyTiming = struct {
+        elapsed_ns: u64 = 0,
+        checks: usize = 0,
+    };
+
     /// One authoritative observation per admission wave. The table name is
     /// borrowed for exactly the batch lifetime, like the owner itself.
     reused_projection: bool = false,
@@ -820,18 +827,24 @@ pub const TableReadSource = struct {
     }
 
     pub fn statementDescriptors(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?StatementDescriptors {
-        return self.statementDescriptorsAt(alloc, table, opts, null);
+        return self.statementDescriptorsAt(alloc, table, opts, null, null);
     }
 
     /// The borrowed anchor identifies the admitted catalog generation only.
     /// Policy is checked on every acquisition including projection reuse.
-    pub fn statementDescriptorsAt(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence) !?StatementDescriptors {
+    pub fn statementDescriptorsAt(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions, anchor: ?*const metadata_api.CatalogRouteFence, timing: ?*StatementDescriptors.PolicyTiming) !?StatementDescriptors {
         const prepare = self.vtable.statement_descriptors orelse return null;
         var descriptors = (try BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts, anchor })) orelse return null;
         errdefer descriptors.release(descriptors.ptr);
         descriptors.policy = null;
         if (self.vtable.privacy_policy_version != null) {
             if (opts.privacy_policy_version) |expected| {
+                const clock = @import("antfly_platform").time;
+                const start = if (timing != null) clock.monotonicNs() else 0;
+                defer if (timing) |sample| {
+                    sample.elapsed_ns +|= clock.monotonicNs() -| start;
+                    sample.checks +|= 1;
+                };
                 try self.requireStatementPolicy(alloc, table, expected, opts.execution_deadline_ns);
                 descriptors.policy = .{ .owner = self.ptr, .table = table, .version = expected };
             }

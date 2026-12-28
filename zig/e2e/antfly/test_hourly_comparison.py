@@ -2661,6 +2661,8 @@ ADMISSION_TARGET_NS = 20_000_000
 PAIRED_ADMISSION_PHASES = (
     "route_lookup",
     "route_descriptors",
+    "descriptor_policy",
+    "descriptor_other",
     "visibility",
     "retry_sleep",
     "alignment_backoff",
@@ -2718,6 +2720,15 @@ class NativePhases:
                 and descriptors is not None
                 and lookup + descriptors <= route
             )
+        # The admitting source checks live policy inside descriptor acquisition.
+        # Pair the two clocks before bucketing. Older servers only report the
+        # inclusive value and must never contribute a synthetic zero here.
+        policy = row.get("admission_descriptor_policy_ns")
+        if policy is not None:
+            if descriptors is None or policy > descriptors:
+                route_valid = False
+            else:
+                row["admission_descriptor_other_ns"] = descriptors - policy
         complete = (
             route_valid
             and row.get("shards") == shards
@@ -2781,6 +2792,8 @@ class NativePhases:
             "attempts",
             "descriptor_batches",
             "reused_descriptor_batches",
+            "descriptor_policy_checks",
+            "inline_capture_lanes",
             "alignment_repins",
             "interval_repins",
             "alignment_rounds",
@@ -2812,6 +2825,8 @@ class NativePhases:
             "admission_route_ns",
             "admission_route_lookup_ns",
             "admission_route_descriptors_ns",
+            "admission_descriptor_policy_ns",
+            "admission_descriptor_other_ns",
             "admission_admit_ns",
             "admission_fence_ns",
             "admission_pin_ns",
@@ -3201,6 +3216,36 @@ def test_client_misses_pair_admission_target_and_route_shares_by_intent():
     assert exact["route_lookup_measured"] == exact["route_descriptors_measured"] == 1
     assert exact["route_lookup_at_least_half"] == 0
     assert exact["route_descriptors_at_least_half"] == 1
+
+
+def test_descriptor_policy_is_nested_in_each_admission_even_on_reuse():
+    phases = NativePhases()
+    admission = dict(
+        elapsed_ns=30_000_000,
+        route_ns=25_000_000,
+        route_lookup_ns=2_000_000,
+        route_descriptors_ns=23_000_000,
+        descriptor_batches=1,
+        reused_descriptor_batches=1,
+        descriptor_policy_checks=2,
+        inline_capture_lanes=4,
+    )
+    stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
+    result = {"profile": {"execution_stats": stats}}
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    admission["descriptor_policy_ns"] = 23_000_001
+    assert phases.observe(result, 31_000_000, 2) is None
+    admission["descriptor_policy_ns"] = 21_000_000
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    report = phases.report()
+    assert report["admission_counts"]["inline_capture_lanes"] == 8
+    assert report["admission_counts"]["descriptor_policy_checks"] == 4
+    clocks = report["milliseconds"]
+    assert clocks["admission_route_descriptors"]["samples"] == 2
+    assert clocks["admission_descriptor_policy"]["samples"] == 1
+    assert clocks["admission_descriptor_other"]["samples"] == 1
+    assert clocks["admission_descriptor_other"]["p99_ms"] == 2
+    assert report["slow_admission"]["descriptor_policy_at_least_half"] == 1
 
 
 def test_native_phases_merge_partial_cpu_and_slowest_sample():

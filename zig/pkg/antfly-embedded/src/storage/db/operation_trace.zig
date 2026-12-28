@@ -143,6 +143,10 @@ pub const Admission = struct {
     // includes peer selection. Descriptors cover the local batch load.
     route_lookup_ns: u64 = 0,
     route_descriptors_ns: u64 = 0,
+    // The policy interval is nested in route_descriptors_ns.
+    descriptor_policy_ns: u64 = 0,
+    descriptor_policy_checks: usize = 0,
+    inline_capture_lanes: usize = 0,
     descriptor_batches: usize = 0,
     reused_descriptor_batches: usize = 0,
     admit_ns: u64 = 0,
