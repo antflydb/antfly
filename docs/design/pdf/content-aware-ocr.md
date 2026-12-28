@@ -381,21 +381,34 @@ trigger a background refresh.
 
 On evidence loss, only a completed plain OCR transcript with usable quality
 can be retained. Never combine table cells across readers. Generated figures,
-failed reads, conflicting identifiers, visual producers and human fragments
-are ineligible. Keep reading order, text regions and reader attribution from
-the selected transcript. Recompute byte offsets, fingerprints and chunks
-after selection. Preserve the candidate's separate grounded descriptions,
-candidate geometry and recovery receipt. The `ocr_retained` method records
-the baseline name, generation, fingerprint and displaced reading under
+conflicting identifiers, visual producers and human fragments are ineligible.
+Keep reading order, text regions and reader attribution from the selected
+transcript. Recompute byte offsets, fingerprints and chunks after selection.
+Preserve the candidate's separate grounded descriptions, geometry and
+recovery receipt. The `ocr_retained` method records the baseline name,
+generation, fingerprint and displaced reading under
 `ocr_output_quality.retained_literal`. No review decision is synthesized.
 
-For completed plain OCR only, exclude lines containing only legacy
-attachment placeholders such as `![image](image_1.png)` separated by spaces
-or tabs. Keep image references inside table cells and mixed lines. Preserve all
-other bytes, including line breaks and adjacent identifiers. Never rewrite
-native text or candidate markup. Decline retention if offsets would be
-invalid or any other image markup remains. A projected reading always
-requires review.
+A failed primary normally remains failed. For a terminal `DocumentUnresolved`
+with native PDF fallback, one independent, attributable whole-page recovery
+may corroborate an accepted frozen transcript byte for byte. Reject crops,
+detail renders, ambiguous geometry, unresolved detections, markup projections
+and retryable failures. Keep the original failure and fallback in the
+receipt. The retained result is partial and requires review. Comparison
+producers cannot supply text.
+
+For completed plain OCR, exclude lines containing only legacy attachment
+placeholders such as `![image](image_1.png)` separated by spaces or tabs.
+A contact sheet can also have alternating rows of placeholders and
+numbered filenames. On a fresh migration between accepted readings, allow
+removing a placeholder that fills an entire cell only if the grid is
+complete, at least four labels are present, the grounded output contains
+a nonempty ordered strict subset of them and the page number and stamp
+agree. Keep empty cells, reading order and all other bytes. Never rewrite
+native text, candidate markup or mixed cells. Decline retention if offsets
+would be invalid or any other image markup remains. A projected reading
+always requires review. When fewer labels survive but the old grid is
+unsafe to retain, record the bound disagreement and keep the candidate.
 
 During initial migration, if the selected prior text cannot account for
 the full new reading, mark the page partial with `literal_disagreement`.

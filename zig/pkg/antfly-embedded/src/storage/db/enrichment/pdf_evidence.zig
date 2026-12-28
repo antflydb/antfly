@@ -170,6 +170,109 @@ pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
     return out.items;
 }
 
+/// A legacy contact sheet may alternate rows of generated placeholders and
+/// printed filenames. Preserve the complete grid only for a strict, ordered
+/// subset of those labels. Never splice a new label or title into old text.
+pub fn frozenContactGrid(a: Allocator, before: []const u8, after: []const u8) !?[]u8 {
+    const tag = "<table>";
+    const start = std.mem.indexOf(u8, before, tag) orelse return null;
+    if (std.mem.indexOf(u8, before, "<td>![image](image_") == null or
+        std.mem.indexOfAny(u8, before[0..start], "<>!|") != null or
+        std.mem.indexOfAny(u8, after, "<>!|") != null) return null;
+    const stamp = nativeStamp(after) orelse return null;
+    if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, after, &std.ascii.whitespace), stamp)) return null;
+    var prefix = std.mem.tokenizeAny(u8, before[0..start], &std.ascii.whitespace);
+    while (prefix.next()) |word| if (extraction.footerIdentifier(word) or extraction.numberedLabel(word)) return null;
+    if (extraction.identifiersConflict(stamp, before)) return null;
+    var rest = before[start + tag.len ..];
+    var labels = std.mem.tokenizeAny(u8, after, &std.ascii.whitespace);
+    // Reject a conflicting identifier in the heading, or a fragment
+    // (e.g. a filename missing its extension) amongst the labels.
+    var requested = while (labels.next()) |word| {
+        if (extraction.footerIdentifier(word)) return null;
+        if (extraction.numberedLabel(word)) break word;
+    } else return null;
+    var candidate_footer: ?[]const u8 = null;
+    var matched: usize = 0;
+    var total: usize = 0;
+    var copied: usize = 0;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    while (consumeTag(&rest, "<tr>")) {
+        var width: usize = 0;
+        while (consumeTag(&rest, "<td>")) {
+            const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+            const placeholder = rest[0..end];
+            if (!attachmentLine(placeholder) or std.mem.indexOfAny(u8, placeholder, &std.ascii.whitespace) != null) return null;
+            const offset = before.len - rest.len;
+            try out.appendSlice(a, before[copied..offset]);
+            copied = offset + end;
+            rest = rest[end..];
+            if (!consumeTag(&rest, "</td>")) return null;
+            width += 1;
+        }
+        if (width == 0 or !consumeTag(&rest, "</tr>") or !consumeTag(&rest, "<tr>")) return null;
+        for (0..width) |_| {
+            if (!consumeTag(&rest, "<td>")) return null;
+            const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+            const label = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+            if (!extraction.numberedLabel(label) or std.mem.indexOfAny(u8, label, " \t\r\n/\\:!|") != null) return null;
+            if (std.mem.eql(u8, requested, label)) {
+                matched += 1;
+                const next = labels.next() orelse return null;
+                if (extraction.numberedLabel(next)) {
+                    requested = next;
+                } else {
+                    candidate_footer = next;
+                    requested = "";
+                }
+            }
+            total += 1;
+            rest = rest[end..];
+            if (!consumeTag(&rest, "</td>")) return null;
+        }
+        if (!consumeTag(&rest, "</tr>")) return null;
+    }
+    if (requested.len != 0 or total < 4 or matched == total or !consumeTag(&rest, "</table>")) return null;
+    // Accept a page number before the shared identifier, on the same or
+    // a separate line. Other trailing content needs independent review.
+    var footer = std.mem.tokenizeAny(u8, rest, &std.ascii.whitespace);
+    const first = footer.next() orelse return null;
+    if (!std.mem.eql(u8, first, candidate_footer orelse return null)) return null;
+    if (!std.mem.eql(u8, first, stamp)) {
+        for (first) |byte| if (!std.ascii.isDigit(byte)) return null;
+        if (!std.mem.eql(u8, footer.next() orelse return null, stamp) or
+            !std.mem.eql(u8, labels.next() orelse return null, stamp)) return null;
+    }
+    if (footer.next() != null or labels.next() != null) return null;
+    try out.appendSlice(a, before[copied..]);
+    return try out.toOwnedSlice(a);
+}
+
+fn consumeTag(input: *[]const u8, tag: []const u8) bool {
+    const rest = std.mem.trimStart(u8, input.*, &std.ascii.whitespace);
+    if (!std.mem.startsWith(u8, rest, tag)) return false;
+    input.* = rest[tag.len..];
+    return true;
+}
+
+test "content aware OCR protects contact sheet cells only on bound ordered filename loss" {
+    const a = std.testing.allocator;
+    const tile = "<td>![image](image_1.png)</td>";
+    const grid = "<table><tr>" ++ tile ++ tile ++ tile ++ tile ++ "</tr><tr><td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td></tr></table>\n7 TEST000012";
+    const current = "01.JPG\n03.JPG\n7\nTEST000012";
+    const result = (try frozenContactGrid(a, grid, current)).?;
+    defer a.free(result);
+    try std.testing.expectEqualStrings("<table><tr>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "</tr><tr><td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td></tr></table>\n7 TEST000012", result);
+    for ([_][]const u8{ "TEST000012", "01.JPG\n7 TEST000013", "01.JPG 02.JPG 03.JPG 04.JPG\n7\nTEST000012", "03.JPG 01.JPG\n7\nTEST000012", "03.JPG 33.JPG\n7\nTEST000012", "02.JPG 02.JPG\n7\nTEST000012", "02.JPG 03partial\n7\nTEST000012", "01.JPG\n8\nTEST000012", "01.JPG\n7\nTEST000013" }) |v|
+        try std.testing.expect(try frozenContactGrid(a, grid, v) == null);
+    for ([_][]const u8{ "image_1.pnX", "x1.png", "http://1.png", "image_1.png) word", "image_1.png)![image](image_1.png" }) |bad| {
+        const mixed = try std.mem.replaceOwned(u8, a, grid, "image_1.png", bad);
+        defer a.free(mixed);
+        try std.testing.expect(try frozenContactGrid(a, mixed, current) == null);
+    }
+}
+
 /// A frozen witness must be safe to publish as literal text. Unlike
 /// ordinary parsing, unknown image syntax makes the whole witness ineligible.
 pub fn hasImageMarkup(text: []const u8) bool {
