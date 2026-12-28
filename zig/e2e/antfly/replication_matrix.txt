@@ -7,6 +7,7 @@ test_changefeed_cluster.py::test_artifact_changefeed_keeps_its_start_after_cold_
 test_changefeed_cluster.py::test_changefeed_renewal_survives_worker_handoff_and_cold_majority[{engine}]
 test_context_sources.py::test_hosted_context_maintenance_rebuilds_from_another_shard[cold-majority-{engine}]
 test_distributed_artifact_replay.py::test_distributed_manifest_and_job[{engine}]
+test_distributed_artifact_replay.py::test_distributed_generator_rotation[leaf-{engine}]
 test_distributed_artifact_replay.py::test_distributed_repair_clears_artifact_debt[{engine}]
 test_distributed_privacy.py::test_distributed_privacy_scan_survives_cold_majorities[monitor-{engine}]
 test_distributed_privacy.py::test_distributed_privacy_scan_survives_cold_majorities[redact_for_search_and_ai-{engine}]

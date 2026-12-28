@@ -113,7 +113,21 @@ def gateway_outcome_failures(routes, cases):
 
 
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
+_ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
+_REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 RECOVERY_ROLES = {
+    # Require both the model change and a successful advance of its job.
+    # Creating the original enrichment cannot stand in for the PATCH.
+    **{
+        _ARTIFACT_REPLAY + case: {
+            "data": (f"PATCH {_ENRICHMENT}", f"POST {_REPROCESS_JOB}/advance"),
+        }
+        for case in (
+            "generator_rotation[leaf-{engine}]",
+            "generator_rotation[downstream-{engine}]",
+            "pdf_reader_rotation[{engine}]",
+        )
+    },
     "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": {
         "data": (
             f"PUT {_SCOPED_PRIVACY}",

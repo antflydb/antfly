@@ -518,6 +518,13 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [artifact model replacement tests](test_distributed_artifact_replay.py)
+require both engines to accept a model change through the data gateway
+and advance its reprocessing job. The base case restarts the accepting
+gateway mid-job and checks the saved progress of all three shards.
+The recovery suite also checks a dependent artifact and a PDF reader
+whose in-flight result is superseded by a newer document.
+
 The runner atomically replaces the report at startup and after each teardown.
 Only passing cases contribute observations. During the run, `matrix.passed`
 stays false and `matrix.pytest_exit_code` is null. An interruption leaves
