@@ -63,6 +63,21 @@ Pick Server when the data is shared: an application tier with several instances,
 
 Server is also where you operate availability yourself. [Secure a self-hosted Antfly](/docs/guides/access-control) covers what to do before exposing it beyond loopback.
 
+### Linux heap memory
+
+On glibc Linux, the Antfly executable pins the malloc mmap and trim thresholds
+to 128 KiB at startup. This can reduce memory retained after opening a large
+database or processing temporary buffers. It can also increase mapping system
+calls. The same defaults apply in containers and direct installations. Embedded
+libraries leave the host allocator alone.
+
+To compare with libc defaults, set `ANTFLY_GLIBC_MALLOC_TUNING=off` in the
+process, Compose service, or Kubernetes container environment and restart.
+Remove any custom thresholds for that comparison. Setting either
+`MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_`, or either
+`glibc.malloc.mmap_threshold` or `glibc.malloc.trim_threshold` in
+`GLIBC_TUNABLES`, leaves both thresholds under operator control.
+
 ### Reserving disk space for maintenance
 
 The server protects the larger of 1 GiB and 5% of volume capacity, capping
