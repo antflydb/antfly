@@ -7690,11 +7690,16 @@ the joint head 21 MB, three LSTM matrices 6.5 MB each, the projector
   8 on CUDA, 4 on Metal, 1 with the lane. The earlier rejection (1 to 7%
   slower) measured equal-length concurrent windows beside the lane's
   decode; the gain here comes from a long request's windows.
-- **No Metal decoder lane by default.** The decode runs on the encoder's
-  backend under the device gate. A long transcription's windows encode in
-  batched forwards and decode in one batch, as on CUDA. The lane is opt-in
-  (`ANTFLY_PARAKEET_TDT_LANE=1`); it measured slower from 60 s up (table
-  below).
+- **The Metal decoder lane batches too** (2026-12-28, the one Metal
+  layout). A long transcription's windows encode in batched forwards and
+  decode in one batch on the lane, as on CUDA, and concurrent callers'
+  decodes run on the lane beside each other's encoder forwards. The first
+  measurements of this section had the lane off: with it, the second-to-last
+  call of a long request encoded its next window again although the first
+  call had prepared it (encoded and decoded in its batch), and the last call
+  took that copy and decoded it alone. A window an earlier call prepared is
+  no longer encoded ahead; the lane switch is gone. See "The lane with
+  batched windows" below.
 - **Load temporaries from the page allocator.** Footprint categories
   after the single rows, base against old: MALLOC_LARGE 200 against 36 MB.
   The difference was load-time temporaries the general allocator kept
@@ -7834,19 +7839,50 @@ decoder's tokens equal the host step loop's on native, Metal and CUDA with
 F16 weights. The other binaries in those runs exit 1 for unmatched filters
 or `max_rss` bounds.
 
+**The lane with batched windows (Metal, 2026-12-28).** Same host, F32
+weights, two rounds in one session (load 1.1 to 2.3); "no lane" is the
+layout of the tables above, now removed. Transcripts and signatures equal
+old's on every timed request.
+
+| Request | Old | Lane (the layout now) | No lane (removed) |
+|---------|-----|------|------|
+| 5 s | 38.8 / 39.4 | 33.8 / 33.6 | 33.6 / 33.8 |
+| 10 s | 53.2 / 53.7 | 46.8 / 47.0 | 46.8 / 47.2 |
+| 30 s | 140.3 / 141.2 | 108.6 / 109.5 | 108.8 / 109.3 |
+| 60 s | 192.0 / 192.7 | 168.4 / 170.7 | 170.1 / 170.8 |
+| 180 s | 486.4 / 485.5 | 417.8 / 422.8 | 421.7 / 423.4 |
+| 30 s, four at once | 356.3 / 358.6 | 314.6 / 315.7 | 367.7 / 369.3 |
+| 30 s, eight at once | 666.0 / 667.4 | 604.9 / 606.9 | 677.0 / 677.5 |
+| 600 s | 1,647 / 1,647 | 1,618 / 1,626 | 1,623 / 1,625 |
+| 600 s, mix | 1,640 / 1,643 | 1,592 / 1,596 | 1,595 / 1,589 |
+| 60 min | 14,751 | 14,097 / 14,271 | 14,103 / 14,289 |
+| 60 min, mix | 14,546 | 14,171 / 14,325 | 14,220 / 14,370 |
+
+Footprint after the single rows: lane 3,016 / 3,019 MB, old 2,795 / 2,799.
+
+**CUDA graph capture at depth, narrowed (2026-12-28).** Sampled on the
+inference worker process (the server's supervisor process holds 3.5 MB),
+the 60 min request's second run keeps the worker's RSS at 1.0 GB and its
+device memory at 4.0 GB while its encoder goes from 14.6 to 60 s, and the
+device-allocation ledger (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1`)
+stays under 3.8 GB. The system-memory growth recorded above was other
+tenants of the host: the slowdown is time, not memory. From the second run
+on the forwards are guided and their segments captured
+(`ANTFLY_INFERENCE_PLAN_STATS=1`: guided forwards and "as one submission"
+grow with each request). For a new graph, `plan_frame.executableFor` tried
+`cuGraphExecUpdate` against every cached executable of the same node count
+(up to 32) before instantiating; with a long request's windows every
+segment's graph is new. It now tries at most two
+(`ANTFLY_INFERENCE_PLAN_CUDA_UPDATE_ATTEMPTS`), the executable last
+launched for the frame's key first, and counts refused updates and the time
+in updates and instantiations (logged every 2,048 under the stats flag).
+Not yet measured; Parakeet's segments stay uncaptured until it is.
+
 **Not done.**
 
-- On Metal, the default (F32) is 4 to 6% slower than old with four
-  concurrent requests (377 against 356 to 363 ms) and up to 3% slower with
-  eight. The concurrent callers' decodes run on the device gate after the
-  shared encode. F16, or the lane, wins those rows, but F16 changed one
-  window, and the lane loses every long row.
 - CUDA trails PyTorch's batched encode with four and eight requests at once
   (F32 encoder against bfloat16 tensor cores).
-- The cause of the graph-capture growth inside `plan_frame` is not found:
-  the executable caches are bounded (32 and 64 entries).
-- The lane-only code (the decoder lane, the gather wait, full-batch
-  flushing) is still in the tree, behind the opt-in.
+- The capture slowdown fix above is unmeasured.
 
 ## EmbeddingGemma 2, GLiNER2.5 and LightOnOCR-3 at maximum input on Metal, 2026-12-25
 
