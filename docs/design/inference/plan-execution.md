@@ -13985,6 +13985,180 @@ release binaries.
   refinement passes replay at planned offsets in the plan arena, but prompt
   chunks never repeat a shape, so they keep it.
 
+## DiffusionGemma on the plan: fused prompt experts, the third request, refinement pass counts, 2026-12-27
+
+This round followed the earlier DiffusionGemma section. It covers the
+routed experts at prompt size, the slow third request at 31,770 tokens, the
+first request at a new size, and what now separates the planned forward
+from vLLM. "Measured" means run on glowworm (GB10) under
+`flock ~/gpu-timing.lock`, after three nvidia-smi utilization samples at
+or under 5%, except where noted. "Inferred" means derived without a direct
+test. Binaries: ReleaseFast `-Dstrip=true` CUDA, cross-built on wolfspider.
+`rel6` is plan-2106 at f218a91d54. `rel7` adds the fused expert pair (with a
+64-column down tile) and the refinement adoption below. `rel8` is
+2b4ba5e572.
+
+### Routed experts at prompt size: one gated tile and a weighted down tile
+
+The previous schedule wrote four F32 per-route tensors at a prompt chunk:
+gate, up, activation (65,536 x 704 each) and down (65,536 x 2,816). At 8,192
+rows that is 1.29 GB. A separate route reduce then summed them. Three
+`lib/tile` `quant_matmul.GroupedBf16` kinds replace that schedule
+(4f5803f61c, standalone image `grouped_bf16_matmul`):
+
+- `.gated`: one staged tile multiplies the same 64 columns of an expert's
+  gate and up rows (the stacked bank), so the input tile is loaded once for
+  both. It writes act(gate) * up as BF16 route rows.
+- `.weighted`: projects those BF16 rows through the down bank over 128
+  columns and writes route_weight * row as BF16.
+- `.route_sum`: adds each token's eight route rows in route order into F32.
+  The order is fixed, so results are deterministic (no atomics).
+
+This is vLLM's fused-MoE schedule (BF16 intermediate caches, the routed
+weight applied in the down epilogue, then a sum). It leaves 461 MB of BF16
+rows at 65,536 routes. Canvases (about 16 routes an expert) keep the
+unstaged three-projection schedule. `ANTFLY_INFERENCE_CUDA_BF16_EXPERTS_FUSED=0`
+selects the old schedule for A/B.
+
+Standalone harness: the generated entries, DiffusionGemma's shapes, 8,192
+tokens, eight routes each skewed over 64 experts (1,055 tiles), quiet GPU,
+ten launches, ms.
+
+| Kernel | Old staged schedule | Fused pair |
+|---|---:|---:|
+| gate + up | 2 x 8.9 | 12.2 (both halves) |
+| activation multiply | separate launch | in the gated epilogue |
+| down | (in the 31.3 total) | 9.3 |
+| route reduce / sum | separate launch | 2.0 |
+| **Total** | **31.3** | **26.6** |
+
+A host reference agreed on sampled rows (worst 1.3e-3 against a largest
+value of 0.71) at 256 and 8,192 tokens. The CUDA routed-experts test's
+600-row case now runs the fused pair against its host reference.
+
+That is 15% off the experts, and less than the request needs. The pass
+counts below dominate the 31,770-token request instead. Served totals with
+the pair on and off (rel7, `diffusion_depth.sh ours 2,75,690 512 3`, the
+same prompts, medians, ms) were 2,461 / 3,697 / 23,335 on and 2,474 /
+3,839 / 22,982 off. At 31,770 tokens the pass counts differed between the
+arms (26, 30, 48 on; 34, 18, 35 off), so these totals do not isolate the
+experts.
+
+### The slow third request at 31,770 tokens is pass counts, not graph capture
+
+Verified by direct test (rel6, four requests at 31,770 tokens with
+`ANTFLY_INFERENCE_PLAN_CUDA_GRAPHS=1` then `=0`, phase markers). From the
+second request on, prompt prefill took 11.2 to 11.4 s in both arms. The
+requests' first blocks took 48, 48, 48 and about 12 refinement passes (the
+cap is 48) in both arms, with the same pattern of per-request totals.
+Graph capture changes nothing measurable.
+
+The refinement loop seeds with 17 on every request, so a pass count is a
+deterministic function of the prompt. `depth_bench` makes each prompt
+differ by a nonce ("Run 1000."), so consecutive requests at one size are
+different prompts and take different pass counts. The earlier "third
+request" was a prompt that needed more passes. At about 290 ms a pass, 48
+passes against 12 is 10 s of a request.
+
+One real capture gap did show. Every refinement pass re-recorded: the
+first read of the previous pass's self-conditioning signal diverged from
+the guide (`plan: diverged at trace[3]: op=rmsNorm`) because the signal is
+a new tensor each pass. It is now adopted by role (`PlanCompute.adoptAs`,
+2b4ba5e572), so the passes of a block read the same.
+
+### The first request at a new size
+
+Prompt prefill phase (`ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES`, which syncs at
+each phase; rel8). Each server took 3,480, then 122, then 31,770 tokens,
+two requests each, so every first request is a new size in a warm server.
+ms.
+
+| Prompt tokens | Planned 1st | Planned 2nd | Resident 1st | Resident 2nd |
+|---:|---:|---:|---:|---:|
+| 3,480 | 1,338 | 1,021 | 3,544 | 2,762 |
+| 122 | 268 | 223 | 247 | 245 |
+| 31,770 | 14,298 | 10,521 | 41,229 | 37,555 |
+
+The first recording costs 45 ms at 122 tokens, 317 ms at 3,480 and 3.8 s at
+31,770. That is under the resident prefill at 3,480 and 31,770 tokens, and
+21 ms (9%) over it at 122. The 122-token request as a whole is still
+faster planned (first commit 1,509 against 2,455 ms), because a planned
+refinement pass takes 231 ms against 302.
+
+### What separates the planned forward from vLLM now: pass counts
+
+The same prompts on both of our forwards (first-block refinement passes,
+`ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES`):
+
+| Prompt tokens | Nonces | Planned | Resident |
+|---:|---|---|---|
+| 122 | 1002, 1003 | 5, 5 | 7, 9 |
+| 3,480 | 1000, 1001 | 8, 7 | 10, 11 |
+| 31,770 | 1000 to 1003 | 48, 48, 48, 12 | 24, 20, 10, 9 |
+| 31,770 | 1004, 1005 | 46, 48 | 34, 30 |
+
+At short prompts the planned forward settles in fewer passes than the
+resident one. At 31,770 tokens it usually runs to the 48-pass cap where the
+resident forward stops at 9 to 34. The resident forward rounds to BF16
+after every operation, to match Transformers' bits. The planned forward
+keeps F32 between ops.
+
+`diffusiongemma-ops --bisect-layers` (rel8, f42e86a2bf adds the encoder
+side) ran each decoder-side layer of both forwards on the same input rows,
+each against its own prompt cache. The relative difference grows from 0.4
+to 1.6% in the first layers to 4 to 12% from layer 13 on. That growth is
+the same at 3,480 and at 31,770 tokens, so it does not by itself explain
+the long-prompt pass counts. Because each cache carries its own prefill's
+differences, the growth is not yet attributed to one layer.
+
+Pending, queued as round 9 (rel9, f42e86a2bf): an encoder-side bisect from
+an empty prefix, which isolates each layer, and pass counts at 31,770
+tokens under `ANTFLY_DIFFUSIONGEMMA_PLANNED_ROUND=stream|kv|both`. That
+control rounds the planned layer outputs and/or keys and values to BF16,
+as vLLM and Transformers keep them, and tests whether BF16 activations are
+what lets the resident forward settle sooner. Neither the
+canvas attention kernel (both forwards use the same F16 `grouped_flash`)
+nor the rotary layout (paired halves, `rope_dim / 2` active pairs at
+`head_dim / 2`) differs between the two forwards.
+
+### Text against vLLM
+
+`diffusion_depth.sh`, 512 tokens with end of turn ignored, warm servers,
+the same nine prompts on every arm (depths 2,75,690, three requests each,
+nonces 1000 to 1008), medians, ms. vLLM 0.35 with the earlier section's
+flags. The quiet-GPU wait ran before the vLLM arm; rel7's arms predate the
+rule but report no other tenant.
+
+| Prompt tokens | Planned (rel7, fused) | Planned (rel7, unfused) | vLLM | Planned / vLLM |
+|---:|---:|---:|---:|---:|
+| 122 | **2,461** | 2,474 | 2,638 | 0.93x |
+| 3,480 | 3,697 | 3,839 | **3,238** | 1.14x |
+| 31,770 | 23,335 | 22,982 | **14,166** | 1.65x |
+
+vLLM's first commit at 31,770 tokens is 13.5 s. Ours is a prefill of about
+10.5 s plus 26 to 48 passes of about 290 ms. Two things are not at vLLM:
+
+- **Prefill at 31,770 tokens.** 10.5 to 11.3 s.
+- **Pass counts at long prompts.** These are inferred to be numerical,
+  because the resident forward stops earlier on the same prompts.
+
+### Tests
+
+Debug `-Dstrip=true` CUDA test binary (rel7 tree) on the GB10. Filters:
+`routed experts over BF16`, `grouped attention over token-major`,
+`DiffusionGemma`, `plan`. Result: 562 selected, 462 passed, 98 skipped, 2
+failed. The two failures are GLiNER fixture tests (`FileNotFound`; the
+`plan` filter matches them) and are unrelated. `lib/tile`: a new source
+test for the gated, weighted and route-sum entries (`zig build check` and
+codegen on the laptop).
+
+### Not done
+
+- The planned vision tower A/B waits for the tileattn2 tiles on plan-2106,
+  which have not landed. There is no ReleaseFast Metal timing either.
+- The 31,770-token request is still 1.65x vLLM. The fused experts did not
+  close it; pass counts and prefill do.
+
 ## Whisper on Metal: pipelined planned steps and the planned GELU epilogue, 2026-12-26
 
 Same host and clips, ReleaseFast with `-Dstrip=true`, load average 1 to
