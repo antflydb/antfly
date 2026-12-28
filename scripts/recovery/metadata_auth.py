@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pin the independent auth store alongside a stopped catalog voter."""
+"""Pin the local account store alongside a stopped catalog or data voter."""
 
 from dataclasses import dataclass
 import json
@@ -40,7 +40,7 @@ from .quepaxa import (
     metadata_role,
     parse_consensus_owner,
 )
-from .replica_directories import Directory, raft_catalog_location
+from .replica_directories import Directory, data_auth_path, raft_catalog_location
 from .retained_inventory import validate_standalone_mounts
 
 
@@ -48,13 +48,92 @@ def default_catalog_auth(catalog, pins):
     """Only resolvePaths' default replica layout determines a sibling auth store."""
     if catalog.parts[-2:] != ("metadata", "replicas"):
         return None
-    auth = catalog.with_name("auth")
-    # Fence an absent or empty auth directory too. The metadata host
+    return _default_auth(catalog.with_name("auth"), pins, "catalog")
+
+
+DATA_AUTH_KEYRINGS = (
+    "ANTFLY_AUTH_DIRECTORY_KEYRING",
+    "ANTFLY_STANDALONE_WORKFLOW_KEYRING",
+    "ANTFLY_RAFT_METADATA_KEYRING",
+    "ANTFLY_QUEPAXA_METADATA_KEYRING",
+    "ANTFLY_RAFT_PRIMARY_KEYRING",
+    "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
+)
+
+
+def declared_data_auth(root, args, pins):
+    """Match auth_directory.Protection.keyringPath(null) when exported by the host."""
+    sibling = default_data_auth(root, pins)
+    selected = args.auth_root or args.independent_auth_root
+    independent = args.independent_auth_root is not None
+    if independent:
+        require(
+            args.auth_keyring is not None
+            and args.auth_profile
+            and args.auth_profile.strip()
+            and args.auth_profile
+            not in (args.inventory_profile, args.retained_profile),
+            "independent auth requires a distinct --auth-profile and --auth-keyring",
+        )
+    else:
+        require(
+            args.auth_keyring is None and args.auth_profile is None,
+            "auth keyring and profile require --independent-auth-root",
+        )
+    if selected is None and sibling is None:
+        return None
+    path = selected.absolute() if selected is not None else sibling
+    require(
+        (sibling is None or sibling == path)
+        and path.resolve(strict=True) == path
+        and not path.is_relative_to(root)
+        and not root.is_relative_to(path),
+        "expected the separate physical data auth root",
+    )
+    configured = next(
+        (os.environ[n] for n in DATA_AUTH_KEYRINGS if n in os.environ), None
+    )
+    if configured is not None:
+        allowed = (
+            (args.auth_keyring,) if independent else (args.current, args.successor)
+        )
+        require(
+            configured and any(Path(configured).samefile(ring) for ring in allowed),
+            "declared data auth keyring differs from runtime selection",
+        )
+    else:
+        require(
+            selected is not None,
+            "declare --auth-root or --independent-auth-root for the data account store",
+        )
+    return path
+
+
+def default_data_auth(root, pins):
+    """Data uses BASE/metadata/auth, outside BASE/data/replicas."""
+    path = data_auth_path(root)
+    if path is None:
+        return None
+    parent = path.parent
+    try:
+        info = parent.lstat()
+    except FileNotFoundError:
+        # The host may have authentication disabled. Pin the parent that
+        # would have to change for a sibling installation to appear.
+        pins.setdefault(parent.parent, file_generation(parent.parent.lstat()))
+        return None
+    if not stat.S_ISDIR(info.st_mode) or parent.resolve(strict=True) != parent:
+        raise ValueError("expected a physical data auth parent")
+    return _default_auth(path, pins, "data")
+
+
+def _default_auth(auth, pins, family):
+    # Fence an absent or empty auth directory too. The host
     # creates an empty directory even when authentication is disabled.
     parent = auth.parent
     pins.setdefault(parent, file_generation(parent.lstat()))
     if any(p.name.startswith("auth.restore-stage-") for p in parent.iterdir()):
-        raise ValueError("pending catalog auth generation")
+        raise ValueError(f"pending {family} auth generation")
     try:
         info = auth.lstat()
     except FileNotFoundError:
@@ -63,6 +142,31 @@ def default_catalog_auth(catalog, pins):
         raise ValueError("expected a separate physical auth directory")
     pins.setdefault(auth, file_generation(info))
     return auth if any(auth.iterdir()) else None
+
+
+def require_data_auth(copies, base, pins):
+    """Check primary inventories independently of voter-supplied path labels."""
+    declared = set()
+    disks = set()
+    for item in copies:
+        if item["format"] != "directory_key" or "disposition" in item:
+            continue
+        store = Path(os.path.abspath(base / item["path"])).parent
+        if auth_root_id(item["owner"]) is not None:
+            declared.add(store)
+        # WAL, apply and detached snapshot rotations have their own scope.
+        if store.name == "api-transaction-sessions":
+            disks.add(store.parent)
+        else:
+            primary = store.parent if store.name == "change_journal" else store
+            if primary.name == "table-db" and primary.parent.name.startswith("group-"):
+                disks.add(primary.parent.parent)
+    for root in disks:
+        account = default_data_auth(root, pins)
+        if account is not None and account not in declared:
+            raise ValueError(
+                "data inventory requires --auth-root for the account store"
+            )
 
 
 def require_catalog_auth(copies, base, pins):
@@ -126,7 +230,7 @@ class AuthMount:
         )
 
     @classmethod
-    def parse(cls, doc, catalog):
+    def parse(cls, doc, catalog, *, inherited_role="metadata"):
         if not isinstance(doc, dict) or doc.keys() != {
             "root",
             "device",
@@ -146,7 +250,7 @@ class AuthMount:
             or doc["device"] < 0
             or type(doc["inode"]) is not int
             or doc["inode"] <= 0
-            or doc["role"] not in ("auth", "metadata")
+            or doc["role"] not in ("auth", inherited_role)
             or auth_root_id(doc["owner"]) is None
         ):
             raise ValueError("invalid auth mount binding")
@@ -173,8 +277,8 @@ class AuthMount:
             mount_pins={} if pins is None else pins,
         )
 
-    def verify_independent(self, binary, rings, pins):
-        """Exclude both metadata generations without requesting the separate auth key."""
+    def verify_independent(self, binary, rings, pins, *, family="catalog"):
+        """Exclude both rotation generations without using the separate auth key."""
         self.check_publication(pins)
         self.validate(pins)
         path = self.root / "directory.key"
@@ -190,7 +294,9 @@ class AuthMount:
             )
             require(
                 result.returncode == 1,
-                "catalog auth may share metadata keys, include --auth-root",
+                "catalog auth may share metadata keys, include --auth-root"
+                if family == "catalog"
+                else "data auth may share primary keys, include --auth-root",
             )
             verify_denial_diagnostic(
                 result.stdout, result.stderr, "storage", "Unavailable"
@@ -222,6 +328,20 @@ class AuthMount:
             raise ValueError("auth audit differs from directory receipt")
 
 
+def collect_mount(directory):
+    """Authenticate the physical owner and require exactly the account LSM."""
+    from .retained_inventory import directory_envelope_members
+
+    extra = directory_envelope_members(directory, track_payloads=True)
+    keys, required, observed, snapshots = extra
+    if keys != {directory / "directory.key"} or not required <= keys or snapshots:
+        raise ValueError("unexpected catalog auth directory inventory")
+    mount = AuthMount.capture(directory, directory.lstat(), "auth")
+    mount.validate(observed)
+    mount.check_publication()
+    return mount, extra
+
+
 def add_arguments(parser):
     parser.add_argument(
         "--auth-root",
@@ -229,7 +349,7 @@ def add_arguments(parser):
         nargs=3,
         default=[],
         metavar=("REPLICA_ROOT", "AUTH_ROOT", "AUTH_PROFILE"),
-        help="Bind this separate metadata/auth store to a declared live or retained catalog root.",
+        help="Bind this separate metadata/auth store to a declared live or retained replica root.",
     )
 
 

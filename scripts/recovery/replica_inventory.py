@@ -20,7 +20,14 @@ import re
 
 from recovery.envelope_rotation import standalone_control_inventory
 from recovery.replica_roster import ReplicaRoster
-from recovery.metadata_auth import AuthMount, catalog_auth_roots, require_catalog_auth
+from recovery.evidence import file_generation
+from recovery.metadata_auth import (
+    catalog_auth_roots,
+    collect_mount,
+    default_data_auth,
+    require_catalog_auth,
+    require_data_auth,
+)
 from recovery.replica_envelopes import EnvelopeRegister
 from recovery.retained_inventory import directory_envelope_members
 
@@ -43,8 +50,7 @@ def collect_stopped(
     """Backend preparation resolves physical targets before any receipt is published."""
     register = EnvelopeRegister.load(replica_envelopes_pin)
     roster = ReplicaRoster(members, retired_members)
-    if data_roots and auth_roots:
-        raise ValueError("catalog auth roots require catalog replicas")
+    auth_pins = {}
     auth = catalog_auth_roots(auth_roots)
     auth_nodes = {}
     mounts = []
@@ -79,6 +85,12 @@ def collect_stopped(
             primaries = {}
             start = len(copies)
             roots[root] = snapshot
+            if data_roots:
+                sibling = default_data_auth(root, auth_pins)
+                if sibling and (root not in auth or auth[root][0] != sibling):
+                    raise ValueError(
+                        "data inventory requires --auth-root for the account store"
+                    )
             if root in auth:
                 directory, profile = auth.pop(root)
                 if any(
@@ -86,17 +98,8 @@ def collect_stopped(
                     for r in roots
                 ):
                     raise ValueError("overlapping catalog auth roots")
-                extra = directory_envelope_members(directory, track_payloads=True)
-                keys, required_auth, observed, snapshots = extra
-                if (
-                    keys != {directory / "directory.key"}
-                    or not required_auth <= keys
-                    or snapshots
-                ):
-                    raise ValueError("unexpected catalog auth directory inventory")
-                mount = AuthMount.capture(directory, directory.lstat(), "auth")
-                mount.validate(observed)
-                mount.check_publication()
+                mount, extra = collect_mount(directory)
+                observed = extra[2]
                 if auth_nodes.setdefault(mount.owner, node) != node:
                     raise ValueError("auth identity claimed by multiple voters")
                 mounts.append(mount)
@@ -132,7 +135,9 @@ def collect_stopped(
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     validate_collection(manifest)
-    if not data_roots:
+    if data_roots:
+        require_data_auth(copies, Path(), auth_pins)
+    else:
         require_catalog_auth(copies, Path(), {})
     for root, snapshot in roots.items():
         if directory_envelope_members(root, track_payloads=True) != snapshot:
@@ -143,4 +148,9 @@ def collect_stopped(
         indexes.finish()
     if register is not None:
         register.finish()
+    if any(
+        file_generation(path.lstat()) != generation
+        for path, generation in auth_pins.items()
+    ):
+        raise ValueError("data auth changed during collection")
     return manifest

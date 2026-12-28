@@ -26,6 +26,7 @@ from .consensus_rotation import RotatedConsensus
 from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
 from .index_controls import WAL_CONTROLS
 from .evidence import (
+    auth_root_id,
     canonical_json_sha256,
     check_catalog_generation,
     validate_data_root,
@@ -36,8 +37,9 @@ from .evidence import (
     unique_fields,
 )
 from .key_dependency import EnvelopeDependency
-from .metadata_auth import AuthMount, default_catalog_auth
+from .metadata_auth import AuthMount, default_catalog_auth, default_data_auth
 from .replica_directories import (
+    data_auth_path,
     raft_catalog_mount_digest,
     raft_catalog_stores,
     replica_table_path,
@@ -81,7 +83,27 @@ def require_rotated_primaries(rotated, live, *, primary_profile):
             yield row["path"], canonical_json_sha256(item)
 
     expected = dict(members(rotated))
-    selected = [row for row in live if row.get("recovery_profile") == primary_profile]
+    # A separate account ring must survive the second collector under
+    # its own read profile. Only the primary profile may be renamed.
+    profiles = {
+        row["recovery_profile"]
+        for row in rotated
+        if auth_root_id(row.get("owner")) is None
+    }
+    independent = {
+        row["path"]: row["recovery_profile"]
+        for row in rotated
+        if row["recovery_profile"] not in profiles
+    }
+    selected = []
+    for row in live:
+        if row["path"] in independent:
+            profile = independent[row["path"]]
+            if profile == primary_profile or profile != row.get("recovery_profile"):
+                raise ValueError("changed independent account recovery profile")
+        elif row.get("recovery_profile") != primary_profile:
+            continue
+        selected.append(row)
     for path, digest in members(selected):
         if expected.pop(path, None) != digest:
             raise ValueError("changed or unexpected rotated primary member")
@@ -227,6 +249,9 @@ class RotatedVoter:
     plan_sha256: str
     refs: frozenset[str]
     history_keys: frozenset[str] = frozenset()
+    root: Path | None = None
+    auth: AuthMount | None = None
+    unchanged: dict[str, str] = field(default_factory=dict)
 
     @property
     def predecessors(self):
@@ -258,6 +283,9 @@ def check_rotation_mounts(rotations, observed):
     for identity, voter in rotations.items():
         if isinstance(voter, RotatedConsensus):
             validate_data_root(voter.root, observed, {}, identity)
+            sibling = default_data_auth(voter.root, observed)
+            if sibling and sibling / "directory.key" not in observed:
+                raise ValueError("mounted consensus voter lacks account inventory")
             if (
                 observed.get(voter.root, ())[:2] != voter.identity
                 or consensus_mount_digest(voter.root, observed, voter.directories)
@@ -266,6 +294,14 @@ def check_rotation_mounts(rotations, observed):
                 raise ValueError(
                     "mounted consensus directories differ from approved rotation"
                 )
+            continue
+        if isinstance(voter, RotatedVoter):
+            if voter.auth is not None:
+                voter.auth.validate(observed)
+            if voter.root is not None:
+                sibling = default_data_auth(voter.root, observed)
+                if sibling and (not voter.auth or sibling != voter.auth.root):
+                    raise ValueError("mounted data auth differs from approved rotation")
             continue
         if not isinstance(voter, RotatedMetadata):
             continue
@@ -317,8 +353,8 @@ def require_live_roster(rotations, members, *, rolling=None):
             node is None
             or not 0 < node < 2**64
             or voter is None
-            or member["stores"].keys() != voter.refs
-            or any(key != voter.successor for key in member["stores"].values())
+            or member["stores"]
+            != (dict.fromkeys(voter.refs, voter.successor) | voter.unchanged)
         ):
             raise ValueError("recovery member differs from approved voter rotation")
         if rolling is not None and voter.history_keys:
@@ -526,28 +562,17 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             or key["sha256"] != plan["independent_auth_sha256"]
         ):
             raise ValueError("missing or mismatched independent auth envelope")
-        row = receipts[key["ref"]]
-        dependency = EnvelopeDependency.read(
-            row, "directory_key", owner=auth.owner, required=True
+        unchanged = _unchanged_auth_receipt(
+            path,
+            auth.owner,
+            key,
+            members,
+            receipts,
+            keys,
+            stores,
+            predecessors,
+            successors,
         )
-        if (
-            row.get("status")
-            not in (
-                "verified",
-                "verified_other_key",
-                "requires_key",
-                "uses_retiring_archive_cipher",
-            )
-            or row.get("expected_sha256") != key["sha256"]
-            or dependency.key_reference in predecessors.union(successors.values())
-            or row["object_id"] in stores
-            or path in keys
-        ):
-            raise ValueError("invalid independent auth receipt")
-        check_store_controls(auth.root, "wal_protection", key, members, receipts)
-        keys.add(path)
-        stores.add(row["object_id"])
-        unchanged[key["ref"]] = dependency.key_reference
     return RotatedMetadata(
         frozenset(predecessors),
         successors,
@@ -562,6 +587,109 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         plan.get("agent_group"),
         unchanged,
     )
+
+
+def _unchanged_auth_receipt(
+    path, owner, key, members, receipts, keys, stores, predecessors, successors
+):
+    row = receipts[key["ref"]]
+    dependency = EnvelopeDependency.read(
+        row, "directory_key", owner=owner, required=True
+    )
+    if (
+        row.get("status")
+        not in (
+            "verified",
+            "verified_other_key",
+            "requires_key",
+            "uses_retiring_archive_cipher",
+        )
+        or row.get("expected_sha256") != key["sha256"]
+        or dependency.key_reference in predecessors.union(successors.values())
+        or row["object_id"] in stores
+        or path in keys
+    ):
+        raise ValueError("invalid independent auth receipt")
+    check_store_controls(path.parent, "wal_protection", key, members, receipts)
+    keys.add(path)
+    stores.add(row["object_id"])
+    return {key["ref"]: dependency.key_reference}
+
+
+def _consensus_auth(rotation, members, receipts, keys, stores, roots, auth_owners):
+    # The consensus-only rewrap cannot write outside the WAL and apply
+    # directories. The complete stopped-disk audit still owns this sibling.
+    root = data_auth_path(rotation.root)
+    if root is None:
+        return
+    path = root / "directory.key"
+    if (key := members.get(path)) is None:
+        return
+    owner = key["owner"]
+    if (
+        key["format"] != "directory_key"
+        or auth_root_id(owner) is None
+        or owner in auth_owners
+    ):
+        raise ValueError("invalid data auth owner for consensus rotation")
+    rotation.unchanged.update(
+        _unchanged_auth_receipt(
+            path,
+            owner,
+            key,
+            members,
+            receipts,
+            keys,
+            stores,
+            rotation.predecessors,
+            rotation.successors,
+        )
+    )
+    roots.add(str(root))
+    auth_owners.add(owner)
+
+
+def _independent_data_auth(auth, plan, members, receipts, keys, stores, fingerprints):
+    account = plan["independent_auth"]
+    if not isinstance(account, dict) or account.keys() != {
+        "profile",
+        "keyring",
+        "receipt",
+        "wal_protection",
+    }:
+        raise ValueError("invalid independent data auth declaration")
+    path = auth.root / "directory.key"
+    key = members.get(path)
+    if (
+        not key
+        or not isinstance(account["profile"], str)
+        or not account["profile"].strip()
+        or key.get("recovery_profile") != account["profile"]
+        or path in keys
+    ):
+        raise ValueError("missing or mismatched independent data auth profile")
+    allowed = keyring_ids(account["keyring"], fingerprints)
+    dependency = EnvelopeDependency.directory_receipt(
+        account["receipt"], owner=auth.owner, path=auth.root
+    )
+    if dependency.key_reference not in allowed or dependency.key_reference in (
+        plan["current"]["id"],
+        plan["successor"]["id"],
+    ):
+        raise ValueError("unexpected independent data auth key")
+    row = receipts[key["ref"]]
+    if not {"status", "expected_sha256"} <= row.keys():
+        raise ValueError("missing independent data auth receipt")
+    audit_envelope(key, row, auth.owner, account["receipt"], dependency.key_reference)
+    if (
+        row["object_id"] in stores
+        or check_store_controls(auth.root, "wal_protection", key, members, receipts)
+        != account["wal_protection"]
+    ):
+        raise ValueError("independent data auth audit changed")
+    keys.add(path)
+    stores.add(row["object_id"])
+    return {key["ref"]: dependency.key_reference}
 
 
 def reconcile(entry, copies, report, read, *, bindings=None):
@@ -625,6 +753,9 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 keys.add(path)
                 stores.add(row["object_id"])
                 rotation.unchanged[item["ref"]] = row["wrapping_key_id"]
+            _consensus_auth(
+                rotation, members, receipts, keys, stores, roots, auth_owners
+            )
             # Retained archives are audited but never counted as active
             # recovery stores. Their envelopes must survive rotation verbatim.
             retained_controls = {}
@@ -717,6 +848,25 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             raise ValueError("mixed voter rotation roster")
         owners = _owners(plan)
         retained_keys = _rotation_keys(plan, fingerprints)
+        root = Path(pin["root"])
+        auth = None
+        unchanged = {}
+        if "auth" in plan:
+            auth = AuthMount.parse(plan["auth"], root, inherited_role="primary")
+            if auth.owner in auth_owners or str(auth.root) in roots:
+                raise ValueError("duplicate data auth identity")
+            auth_owners.add(auth.owner)
+            roots.add(str(auth.root))
+            if auth.role == "primary":
+                owners["auth"] = auth.owner
+        if "independent_auth" in plan:
+            if auth is None or auth.role != "auth":
+                raise ValueError("unexpected independent data auth declaration")
+            unchanged = _independent_data_auth(
+                auth, plan, members, receipts, keys, stores, fingerprints
+            )
+        elif auth is not None and auth.role == "auth":
+            raise ValueError("missing independent data auth evidence")
         if (
             plan["root_id"] in rotations
             or type(final["version"]) is not int
@@ -730,14 +880,15 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             )
         ):
             raise ValueError("incomplete or repeated voter rotation")
-        root = Path(pin["root"])
         refs = set()
         for name, owner in owners.items():
-            store = root / name
+            store = auth.root if name == "auth" else root / name
             path = store / "directory.key"
             key = members[path]
             row = receipts[key["ref"]]
             mode = plan["storage_modes"][name]
+            if name == "auth" and mode["kind"] != "wal_protection":
+                raise ValueError("data auth requires logged storage")
             after = final["stores"][name]
             if not isinstance(after, dict) or not isinstance(
                 plan["stores"][name], dict
@@ -799,6 +950,9 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             pin["plan_sha256"],
             frozenset(refs),
             frozenset(history_keys),
+            root,
+            auth,
+            unchanged,
         )
         summaries.append(
             dict(
@@ -836,6 +990,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         bindings.keyrings.update(fingerprints)
         if metadata_group is None:
             bindings.roots.update(rotations)
+            bindings.roots.update(auth_owners)
             # A node has one live root per catalog. Split inventories
             # still need one application and serving epoch per group.
             bindings.data_voters.update(

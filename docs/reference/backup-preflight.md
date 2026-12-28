@@ -1715,11 +1715,38 @@ unavailable copies. To retire a predecessor, include `voter_recovery` in a
 version 4 or later fleet plan. Bind each rotated root to a live member's
 `data_root_id` and verify every successor envelope after cold restart.
 
+For an authenticated data voter the account store is separate, even
+when the voter uses the default layout. Its location is
+`BASE/metadata/auth` alongside `BASE/data/replicas`. Stop both stores
+and keep plans and keyrings outside them. A populated default account
+store must be enrolled. A custom replica path does not identify the host
+base, so declare the account path explicitly.
+
+- When accounts use the voter primary ring, pass `--auth-root AUTH_ROOT`
+  on the plan and every retry. Its envelope counts toward `--max-envelopes`.
+- For other account keys pass `--independent-auth-root AUTH_ROOT`
+  with `--auth-keyring ACCOUNT_READ_RING --auth-profile ACCOUNT_PROFILE`.
+  Use a distinct, single-key read ring and profile. The verifier must open
+  the users and policies under this key. It preserves the account envelope.
+- If the runtime variables are present, the selected file must agree with
+  the declaration. Data hosts choose `ANTFLY_AUTH_DIRECTORY_KEYRING`,
+  `ANTFLY_STANDALONE_WORKFLOW_KEYRING`, then Raft and QuePaxa metadata rings,
+  then Raft and QuePaxa primary rings, in that order. Only an exported
+  primary selection can supply an implicit binding at the default path.
+
+For `collect_raft_snapshot_inventory.py --table` and
+`collect_quepaxa_data_inventory.py`, pass
+`--auth-root REPLICA_ROOT AUTH_ROOT AUTH_PROFILE` for each such disk.
+Use the replica root above the group directories. Include the separate
+account root in `directory_envelope_roots` and its exact envelope in that
+voter's cold recovery roster. Require the successor key or the verified
+unchanged independent key, plus the logged account controls.
+
 For QuePaxa, use separate live scopes for
 [catalog or agent rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-metadata-rotation)
 and [data WAL and apply rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-data-wal-and-apply-rotation).
-Include the unchanged primary, journal and session envelopes in the data
-audit and cold recovery roster. Only stores covered by the specific
+Include the unchanged primary, journal, session and co-mounted account
+envelopes in the data audit and cold recovery roster. Only stores covered by the specific
 rewrap carry its plan digest. Reconcile all scopes sharing a WAL key
 together, including retained voter disks.
 

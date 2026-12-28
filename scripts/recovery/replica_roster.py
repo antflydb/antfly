@@ -22,9 +22,15 @@ import re
 import struct
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, enrollment_envelopes, string_set
+from .evidence import (
+    auth_root_id,
+    canonical_json_sha256,
+    enrollment_envelopes,
+    string_set,
+)
 from .key_dependency import validate_wal_owner
 from .replica_directories import (
+    data_auth_path,
     RAFT_CATALOG_GROUP,
     physical_table_role,
     raft_catalog_identity,
@@ -1169,6 +1175,18 @@ class LiveReplicaOwners:
         for sibling in _live_siblings(disk, groups):
             if sibling in directories:
                 require_live(sibling)
+        # A separately mounted account directory must not be reclassified
+        # as retained while its voter is serving the active primary.
+        auth = data_auth_path(disk)
+        if auth in directories and (
+            disk / "api-transaction-sessions" in directories
+            or any(
+                disk / f"group-{group}" / "table-db" in directories for group in groups
+            )
+        ):
+            require_live(auth)
+            if auth_root_id(owners[directories[auth][1]]) is None:
+                raise ValueError("expected data auth owner")
         for group in groups:
             for backend in ("raft", "quepaxa"):
                 if group in backends and backend != backends[group]:

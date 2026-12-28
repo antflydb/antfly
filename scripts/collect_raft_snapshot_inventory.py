@@ -23,6 +23,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery import metadata_auth
 from recovery import replica_envelopes
 from recovery.authority import pin_file, read_bytes
 from recovery.envelope_rotation import (
@@ -195,6 +196,7 @@ def collect(
     retained_wals=(),
     retained_checkpoints=(),
     replica_envelopes_pin=None,
+    auth_roots=(),
     digest_cache=None,
 ):
     """Collect voter snapshots and independently retained operator directories."""
@@ -247,6 +249,13 @@ def collect(
     )
     layouts = {}
     table_groups = {}
+    auth = metadata_auth.catalog_auth_roots(auth_roots)
+    auth_pins = {}
+    mounts = {}
+    auth_nodes = {}
+    disks = {root.parent.parent for root in profiles}
+    if not auth.keys() <= disks:
+        raise ValueError("auth root without a declared Raft primary disk")
     inputs = []
     copies = []
     # A locked rotation can re-scan immediately after a batch. The cache is
@@ -325,6 +334,35 @@ def collect(
                 copies,
             )
 
+        disk = root.parent.parent
+        if profiles:
+            sibling = metadata_auth.default_data_auth(disk, auth_pins)
+            configured = auth.pop(disk, None)
+            if configured:
+                path, profile = configured
+                if (sibling and sibling != path) or any(
+                    path.is_relative_to(d) or d.is_relative_to(path)
+                    for d in (*disks, *mounts)
+                ):
+                    raise ValueError("misplaced or overlapping Raft auth root")
+                mount, extra = metadata_auth.collect_mount(path)
+                node = validate_wal_owner(owner)[3]
+                if auth_nodes.setdefault(mount.owner, node) != node:
+                    raise ValueError("auth identity claimed by multiple voters")
+                mounts[path] = mount
+                layouts[path] = extra
+                key = path / "directory.key"
+                _, digest = _pin(key, extra[2][key], cache)
+                row = dict(
+                    ref=f"voter-{position}/auth/directory.key",
+                    path=str(key),
+                    owner=mount.owner,
+                    format="directory_key",
+                    sha256=digest,
+                    recovery_profile=profile,
+                )
+                copies.append(row)
+                copies.extend(standalone_control_inventory(row))
         if register is not None:
             register.disk(copies[start:], retained=archived)
 
@@ -336,6 +374,8 @@ def collect(
 
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
+    metadata_auth.require_data_auth(copies, Path(), auth_pins)
+    inputs.extend(auth_pins.items())
     for root, (_, _, snapshot, _) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
@@ -352,6 +392,8 @@ def collect(
             raise ValueError("Raft replica directory changed during collection")
     if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
         raise ValueError("Raft enrollment changed during collection")
+    for mount in mounts.values():
+        mount.check_publication()
     indexes.finish()
     if register is not None:
         register.finish()
@@ -420,6 +462,7 @@ def main(argv=None):
     )
     ReplicaIndexes.add_arguments(parser)
     replica_envelopes.add_arguments(parser)
+    metadata_auth.add_arguments(parser)
     args = parser.parse_args(argv)
     if not args.voter and not args.checkpoint_journal:
         parser.error("expected --voter or --checkpoint-journal")
@@ -430,6 +473,7 @@ def main(argv=None):
             members=args.members,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
+            auth_roots=args.auth_root,
             retained=args.retained,
             tables=args.table,
             voter_profiles=args.voter_profiles,

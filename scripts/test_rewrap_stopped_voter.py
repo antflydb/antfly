@@ -87,12 +87,40 @@ def voter(tmp_path, monkeypatch, request):
 
     def native(command, **options):
         _, _, op, target, owner, *rest = command
+        if op == "verify-auth-store":
+            head = (target / "root_identity.checkpoint").read_bytes()
+            identity = "antfly/auth-store/v1/" + head[12:28].hex()
+            proof = native(
+                [
+                    sys.executable,
+                    "storage",
+                    "verify-directory-key",
+                    target / "directory.key",
+                    identity,
+                    owner,
+                ],
+                check=True,
+            )
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    dict(
+                        version=1,
+                        owner=identity,
+                        directory=json.loads(proof.stdout),
+                        user_records=1,
+                        policy_records=2,
+                    )
+                )
+            )
         if op == "rewrap-directory-primary":
             assert rest == rings
             envelope = target / "directory.key"
             data = envelope.read_bytes()
             assert data[1] == 0
             envelope.write_bytes(data[:1] + b"\1")
+            if target.name == "auth":
+                with (target / "writer.lock").open("ab"):
+                    pass
             writes.append(target)
             return
         if op == "verify-directory-manifest":
@@ -100,7 +128,9 @@ def voter(tmp_path, monkeypatch, request):
             _, ring, kind, mid, seq = rest
             if ring.name == "historical":
                 assert ring == tmp_path / "historical"
-                assert envelope.read_bytes()[1] == 0
+                assert envelope.read_bytes()[1] == (
+                    2 if envelope.parent.name == "auth" else 0
+                )
             else:
                 assert ring == rings[envelope.read_bytes()[1]]
             assert mid == seq == "0"
@@ -126,7 +156,10 @@ def voter(tmp_path, monkeypatch, request):
         assert op == "verify-directory-key"
         data = target.read_bytes()
         if options["check"] is False:
-            assert data[1] == 1 and rest[0] == rings[0]
+            if data[1] == 2:
+                assert owner.startswith("antfly/auth-store/") and rest[0] in rings
+            else:
+                assert data[1] == 1 and rest[0] == rings[0]
             return subprocess.CompletedProcess(
                 command,
                 1,
@@ -150,7 +183,9 @@ def voter(tmp_path, monkeypatch, request):
         row = dict(
             format="directory_key",
             store_id=data[:1].hex() * 16,
-            index_format="primary" if target.parent == paths[0] else "graph",
+            index_format="primary"
+            if target.parent == paths[0] or owner.startswith("antfly/auth-store/")
+            else "graph",
             envelope_cipher="aes256-gcm",
             required_wal_cipher="aes256-gcm",
             wrapping_key_id=key,
@@ -2004,3 +2039,363 @@ def test_voter_rechecks_approval_after_retained_scan(frozen_voter, monkeypatch):
     voter.plan.write_bytes(approved)
     assert rotate.run(command)["phase"] == "rewrapped"
     assert voter.writes == voter.paths
+
+
+def account_directory(path, independent=False):
+    path.mkdir(parents=True)
+    head = b"AFROOTI1" + (1).to_bytes(4, "little") + b"z" * 16
+    (path / "root_identity.checkpoint").write_bytes(
+        head + zlib.crc32(head).to_bytes(4, "little")
+    )
+    (path / "wal.protection").write_bytes(bytes(64))
+    (path / "directory.key").write_bytes(bytes([55, 2 if independent else 0]))
+    (path / "wal").mkdir()
+    (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+    return path
+
+
+def data_auth_command(voter, monkeypatch, independent=False, custom=False):
+    from recovery.metadata_auth import DATA_AUTH_KEYRINGS
+
+    for name in DATA_AUTH_KEYRINGS:
+        monkeypatch.delenv(name, raising=False)
+    base = voter.root.parent
+    common = voter.command[: voter.command.index("--plan")]
+    if custom:
+        auth = base / "outside" / "auth"
+    else:
+        target = base / "data" / "replicas"
+        target.parent.mkdir()
+        voter.root.rename(target)
+        voter.paths[:] = [target / item.relative_to(voter.root) for item in voter.paths]
+        voter.root = target
+        common[common.index("--root") + 1] = str(target)
+        auth = base / "metadata" / "auth"
+    account_directory(auth, independent)
+    if independent:
+        ring = base / "historical"
+        ring.write_text(
+            json.dumps(dict(active="archive", keys=[dict(id="archive", key="03" * 32)]))
+        )
+        ring.chmod(0o600)
+        extra = [
+            "--independent-auth-root",
+            str(auth),
+            "--auth-keyring",
+            str(ring),
+            "--auth-profile",
+            "accounts",
+        ]
+    else:
+        extra = ["--auth-root", str(auth)]
+    return common, extra, auth
+
+
+def approve_data_auth(voter, options):
+    plan = rotate.run(options)
+    voter.plan.write_text(json.dumps(plan))
+    return [
+        *options,
+        "--plan",
+        str(voter.plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(voter.plan.read_bytes()).hexdigest(),
+    ]
+
+
+@pytest.mark.parametrize(
+    "independent,custom", [(False, False), (True, False), (True, True), (False, True)]
+)
+def test_data_auth_follows_rotation_and_cold_recovery(
+    voter, monkeypatch, independent, custom
+):
+    from recovery import voter_rotation as fleet
+
+    common, extra, auth = data_auth_command(voter, monkeypatch, independent, custom)
+    command = approve_data_auth(voter, [*common, *extra])
+    plan = json.loads(voter.plan.read_text())
+    assert plan["auth"]["role"] == ("auth" if independent else "primary")
+    assert rotate.run([*command, "--max-envelopes", "2"])["phase"] == "rewrapping"
+    final = rotate.run([*command, "--max-envelopes", "10"])
+    assert final["phase"] == "rewrapped"
+    assert voter.writes == voter.paths + ([] if independent else [auth])
+    assert rotate.run(command) == final
+    exported = rotate.run([*command, "--inventory-profile", "primary"])["copies"]
+    account_rows = [row for row in exported if row["owner"] == plan["auth"]["owner"]]
+    assert len(account_rows) == 3
+    fleet.require_rotated_primaries(exported, exported, primary_profile="primary")
+    if independent:
+        renamed = [
+            dict(r, recovery_profile="primary") if r in account_rows else r
+            for r in exported
+        ]
+        with pytest.raises(ValueError, match="independent account recovery profile"):
+            fleet.require_rotated_primaries(
+                exported, renamed, primary_profile="primary"
+            )
+    assert {row["recovery_profile"] for row in account_rows} == {
+        "accounts" if independent else "primary"
+    }
+    keys = [row for row in exported if row["format"] == "directory_key"]
+    account = next(item for item in keys if item["path"] == str(auth / "directory.key"))
+    roots = [
+        str(path) for path in [*voter.paths, auth] if path.name != "change_journal"
+    ]
+    completed = voter.plan.with_name("complete.json")
+    completed.write_text(json.dumps(final))
+    pin = dict(
+        root=str(voter.root),
+        plan=voter.plan,
+        plan_sha256=final["plan_sha256"],
+        completion=completed,
+        completion_sha256=hashlib.sha256(completed.read_bytes()).hexdigest(),
+    )
+    entry = dict(scope=dict(directory_envelope_roots=roots), voter_rotations=[pin])
+    rows = []
+    stores = {}
+    for item in exported:
+        path = Path(item.get("envelope", item["path"])).parent
+        if path == auth:
+            store = (
+                plan["independent_auth"]["receipt"]
+                if independent
+                else final["stores"]["auth"]
+            )
+        else:
+            store = final["stores"][str(path.relative_to(voter.root))]
+        rows.append(
+            dict(
+                ref=item["ref"],
+                object_id=store["store_id"],
+                wrapping_key_id=store["wrapping_key_id"],
+                key_dependency=store["key_dependency"],
+                envelope_cipher="aes256-gcm",
+                status="verified",
+                expected_sha256=item["sha256"],
+            )
+        )
+        if item["format"] == "directory_key":
+            stores[item["ref"]] = store["wrapping_key_id"]
+
+    def replay():
+        return fleet.reconcile(entry, exported, dict(copies=rows), Path.read_bytes)[1]
+
+    rotated = replay()
+    if voter.root.parts[-2:] == ("data", "replicas"):
+        # A full QuePaxa audit must bind this unchanged key even when the
+        # approved operation touched only consensus storage.
+        def consensus(prohibited):
+            rotation = SimpleNamespace(
+                root=voter.root, predecessors={prohibited}, successors={}, unchanged={}
+            )
+            fleet._consensus_auth(
+                rotation,
+                {Path(item["path"]): item for item in exported},
+                {row["ref"]: row for row in rows},
+                set(),
+                set(),
+                set(),
+                set(),
+            )
+            return rotation.unchanged
+
+        assert consensus("wal-old") == {account["ref"]: stores[account["ref"]]}
+        with pytest.raises(ValueError, match="invalid independent auth receipt"):
+            consensus(stores[account["ref"]])
+    member = dict(
+        cluster="test", voter="4", data_root_id=plan["root_id"], stores=stores
+    )
+    fleet.require_live_roster(rotated, [member])
+    from recovery.retained_inventory import verify_reopened_envelopes
+
+    by_ref = {row["ref"]: row for row in rows}
+    reopened = {
+        Path(item["path"]): (by_ref[item["ref"]]["object_id"], item["sha256"])
+        for item in keys
+    }
+    approved = {
+        p: receipt
+        for p, receipt in reopened.items()
+        if not independent or p.parent != auth
+    }
+    assert verify_reopened_envelopes(voter.plan.parent, reopened, approved) == len(
+        approved
+    )
+    del reopened[auth / "directory.key"]
+    with pytest.raises(ValueError, match="reopened"):
+        verify_reopened_envelopes(voter.plan.parent, reopened, approved)
+    assert stores[account["ref"]] == ("archive" if independent else "new")
+    assert (account["ref"] in rotated[plan["root_id"]].refs) is not independent
+    del stores[account["ref"]]
+    with pytest.raises(ValueError, match="recovery member"):
+        fleet.require_live_roster(rotated, [member])
+    observed = rotate.directory_envelope_members(auth, track_payloads=True)[2]
+    fleet.check_rotation_mounts(rotated, observed)
+    observed[auth] = (0, 0)
+    with pytest.raises(ValueError, match="auth mount changed"):
+        fleet.check_rotation_mounts(rotated, observed)
+    if independent:
+        account["recovery_profile"] = "primary"
+        with pytest.raises(ValueError, match="auth profile"):
+            replay()
+        account["recovery_profile"] = "accounts"
+    account["owner"] = "antfly/auth-store/v1/" + "bb" * 16
+    with pytest.raises(ValueError):
+        replay()
+
+
+def test_data_auth_default_declaration_precedence_and_retries(voter, monkeypatch):
+    common, extra, auth = data_auth_command(voter, monkeypatch)
+    with pytest.raises(ValueError, match="declare --auth-root"):
+        rotate.run(common)
+    monkeypatch.setenv("ANTFLY_RAFT_PRIMARY_KEYRING", str(voter.rings[0]))
+    assert rotate.run(common)["auth"]["role"] == "primary"
+    monkeypatch.setenv("ANTFLY_QUEPAXA_METADATA_KEYRING", str(voter.plan))
+    with pytest.raises(ValueError, match="runtime selection"):
+        rotate.run([*common, *extra])
+    monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(voter.rings[0]))
+    command = approve_data_auth(voter, common)
+    assert rotate.run([*command, "--max-envelopes", "1"])["phase"] == "rewrapping"
+    auth.rename(auth.with_name("old"))
+    account_directory(auth)
+    with pytest.raises(ValueError, match="changed voter plan"):
+        rotate.run([*command, "--max-envelopes", "1"])
+    assert voter.writes == voter.paths[:1]
+
+
+def test_data_auth_requires_positive_independent_reopen(voter, monkeypatch):
+    common, extra, auth = data_auth_command(voter, monkeypatch, True)
+    with pytest.raises(ValueError, match="independent auth requires"):
+        rotate.run([*common, *extra[:2]])
+    command = approve_data_auth(voter, [*common, *extra])
+    native = rotate.subprocess.run
+
+    def fail_users(command, **kwargs):
+        if command[2] == "verify-auth-store":
+            raise subprocess.CalledProcessError(1, command)
+        return native(command, **kwargs)
+
+    monkeypatch.setattr(rotate.subprocess, "run", fail_users)
+    with pytest.raises(subprocess.CalledProcessError):
+        rotate.run([*command, "--max-envelopes", "1"])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_data_auth_inventory_collects_separate_mount(tmp_path, backend, capsys):
+    import verify_retained_backup_keys as retained
+
+    from recovery.metadata_auth import require_data_auth
+
+    disk = tmp_path.resolve() / "data" / "replicas"
+    auth = account_directory(tmp_path.resolve() / "metadata" / "auth")
+    if backend == "raft":
+        import test_collect_raft_snapshot_inventory as fixtures
+
+        voter = fixtures.enrolled_voter(disk)
+        # Snapshot-only inventory does not own the account directory.
+        assert fixtures.collector.collect([voter])["copies"]
+
+        def collect(*roots):
+            return fixtures.collector.collect(
+                [voter], tables=[(voter[0], "table")], auth_roots=roots
+            )["copies"]
+    else:
+        import test_collect_quepaxa_data_inventory as fixtures
+
+        node, root, *profiles = fixtures.replica(tmp_path, 4)
+        disk.parent.mkdir()
+        root.rename(disk)
+
+        def collect(*roots):
+            return fixtures.collector.collect(
+                fixtures.SCOPE,
+                [4],
+                fixtures.SHARDS,
+                [(node, disk, *profiles)],
+                auth_roots=roots,
+            )["copies"]
+
+    with pytest.raises(ValueError, match="requires --auth-root"):
+        collect()
+    rows = collect((disk, auth, "accounts"))
+    entries = [r for r in rows if r.get("recovery_profile") == "accounts"]
+    assert len(entries) == 3
+    assert {r["owner"] for r in entries} == {"antfly/auth-store/v1/" + "7a" * 16}
+    require_data_auth(rows, Path(), {})
+    manifest = tmp_path / "without-account.json"
+    manifest.write_text(
+        json.dumps(dict(version=1, copies=[r for r in rows if r not in entries]))
+    )
+    assert (
+        retained.main(
+            [str(manifest), "--retiring-key", "old", "--require-key-descriptors"]
+        )
+        == 2
+    )
+    assert "--auth-root" in capsys.readouterr().err
+    key = next(r for r in entries if r["format"] == "directory_key")
+    assert key["path"] == str(auth / "directory.key")
+    key["owner"] = "antfly/data-sessions/v1/" + "7a" * 16
+    with pytest.raises(ValueError, match="requires --auth-root"):
+        require_data_auth(rows, Path(), {})
+    with pytest.raises(ValueError):
+        collect((disk.parent, auth, "accounts"))
+    auth.with_name("auth.restore-stage-b-a").mkdir()
+    with pytest.raises(ValueError, match="pending data auth"):
+        collect((disk, auth, "accounts"))
+
+
+def test_data_auth_cold_roster_requires_default_live_account(tmp_path):
+    from recovery.replica_roster import LiveReplicaOwners
+
+    base = tmp_path.resolve()
+    root = base / "data" / "replicas"
+    paths = dict(
+        sessions=root / "api-transaction-sessions" / "directory.key",
+        auth=base / "metadata" / "auth" / "directory.key",
+    )
+    owners = dict(
+        sessions="antfly/data-sessions/v1/" + "7e" * 16,
+        auth="antfly/auth-store/v1/" + "6e" * 16,
+    )
+    member = dict(
+        cluster="example", voter="4", stores={"sessions": "primary", "auth": "accounts"}
+    )
+    LiveReplicaOwners().bind_member(member, paths, owners)
+    with pytest.raises(ValueError, match="missing from member"):
+        LiveReplicaOwners().bind_member(
+            dict(member, stores={"sessions": "primary"}), paths, owners
+        )
+    with pytest.raises(ValueError, match="expected data auth owner"):
+        LiveReplicaOwners().bind_member(member, paths, dict(owners, auth="opaque"))
+
+
+@pytest.mark.parametrize("extra", ["writer.lock", "other"])
+def test_data_auth_rewrap_only_permits_new_empty_writer_lease(
+    voter, monkeypatch, extra
+):
+    common, options, auth = data_auth_command(voter, monkeypatch)
+    command = approve_data_auth(voter, [*common, *options])
+    real = rotate.rewrap
+
+    def unexpected(*args):
+        real(*args)
+        if args[1] == auth:
+            (auth / extra).write_bytes(b"unexpected")
+
+    monkeypatch.setattr(rotate, "rewrap", unexpected)
+    with pytest.raises(ValueError, match="data auth (lock|layout)"):
+        rotate.run([*command, "--max-envelopes", "10"])
+
+
+def test_data_auth_ring_must_agree_with_retained_identities(voter, monkeypatch):
+    common, options, _ = data_auth_command(voter, monkeypatch, True)
+    conflicting = voter.plan.parent / "other-ring"
+    conflicting.write_text(
+        json.dumps(dict(active="archive", keys=[dict(id="archive", key="04" * 32)]))
+    )
+    conflicting.chmod(0o600)
+    with pytest.raises(ValueError, match="inconsistent retained key identity"):
+        rotate.run([*common, *options, "--retained-keyring", str(conflicting)])
+    assert not voter.writes

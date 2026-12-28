@@ -16,6 +16,7 @@
 """Plan or resume offline table, journal and session rewrap on one data voter."""
 
 import argparse
+import os
 import json
 import re
 import stat
@@ -26,6 +27,8 @@ from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
+from recovery.managed_generations import require_idle
+from recovery.metadata_auth import AuthMount, collect_mount, declared_data_auth
 from recovery.stopped_rotation import (
     approved_plan,
     check_rotation_inputs,
@@ -265,7 +268,17 @@ def targets(
     return selected
 
 
-def primary_inventory(args, root, selected, entries, snapshots, controls, retained):
+def primary_inventory(
+    args,
+    root,
+    selected,
+    entries,
+    snapshots,
+    controls,
+    retained,
+    auth=None,
+    independent=None,
+):
     """Export rotated stores and their pinned history with separate recovery profiles."""
     indexes = ReplicaIndexes.for_keyring(
         args.antfly,
@@ -320,6 +333,20 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
             authenticated_controls=controls,
         )
     require(not rows, "missing inventory snapshot for voter store")
+    if auth is not None:
+        receipt = independent if independent is not None else entries["auth"]
+        account = dict(
+            ref=f"{args.root_id}/auth/directory.key",
+            format="directory_key",
+            path=str(auth.root / "directory.key"),
+            owner=auth.owner,
+            sha256=receipt["sha256"],
+            recovery_profile=args.auth_profile
+            if independent is not None
+            else args.inventory_profile,
+        )
+        copies.append(account)
+        copies.extend(standalone_control_inventory(account, controls))
     indexes.finish()
     manifest = dict(version=1, copies=copies)
     inventory(json.dumps(manifest))
@@ -327,6 +354,28 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
 
 
 def reconcile(args, root, fd):
+    pins = {}
+    selected = declared_data_auth(root, args, pins)
+    if selected is None:
+        return rotate_locked(args, root, fd, pins)
+
+    def with_auth(_, account, handle):
+        mount = AuthMount.capture(
+            account,
+            os.fstat(handle),
+            "auth" if args.independent_auth_root else "primary",
+        )
+        mount.check_publication(pins)
+        mount.validate(pins)
+        # Rewrap replaces directory.key. Hold the root inode with the second
+        # lock, and pin the identity and parent independently across each step.
+        pins.pop(account)
+        return rotate_locked(args, root, fd, pins, mount)
+
+    return with_voter_root(argparse.Namespace(root=selected), with_auth)
+
+
+def rotate_locked(args, root, fd, pins, auth=None):
     cli = pin_executable(args.antfly)
     args.antfly = cli[-1][0]
     authority = {}
@@ -336,6 +385,15 @@ def reconcile(args, root, fd):
         old["id"] != new["id"] and prior[old["id"]] != successor[new["id"]],
         "expected distinct wrapping keys",
     )
+    auth_keys = {}
+    separate = auth is not None and auth.role == "auth"
+    if separate:
+        auth_ring, auth_keys = read_ring(args.auth_keyring, authority)
+        require(
+            not auth_keys.keys() & (prior | successor).keys()
+            and not set(auth_keys.values()) & set((prior | successor).values()),
+            "independent auth must use a separate key",
+        )
     history = {} if args.retained_keyring else None
     history_pins = {}
     if history is not None:
@@ -344,7 +402,7 @@ def reconcile(args, root, fd):
         )
         # An identifier must mean the same key in every profile. Also reject
         # the inverse alias, which would make a retirement check ambiguous.
-        live = prior | successor
+        live = prior | successor | auth_keys
         for key_id, material in materials.items():
             require(
                 (key_id in live and live[key_id] == material)
@@ -353,14 +411,14 @@ def reconcile(args, root, fd):
             )
         retained_ids = frozenset(materials)
         del materials, material, live
-    del prior, successor
+    del prior, successor, auth_keys
     # Reuse the coverage walk for index discovery. It pins all directory
     # entries, envelopes, enrollment markers and secondary index members.
     snapshots = {} if args.inventory_profile is not None else None
     # Pin the authority before targets validates it. A long index walk
     # must not silently adopt a different checkpoint after validation.
     checkpoint = root / "root_identity.checkpoint"
-    pins = {checkpoint: recovery_generation(checkpoint)[1]}
+    pins[checkpoint] = recovery_generation(checkpoint)[1]
     roster = {}
     selected = targets(
         root,
@@ -382,6 +440,23 @@ def reconcile(args, root, fd):
         )
         for path in selected
     }
+    if auth is not None:
+        _, snapshot = collect_mount(auth.root)
+        auth.validate(snapshot[2])
+        writer = auth.root / "writer.lock"
+        if writer in snapshot[2]:
+            require_idle(writer, snapshot[2][writer])
+        # The stopped account database has no index sidecars. Hold its
+        # complete file set during this batch, excluding the envelope and
+        # the parent timestamp changed by an authorized atomic rename.
+        for file, generation in snapshot[2].items():
+            if file not in (auth.root, auth.root / "directory.key"):
+                require(
+                    pins.setdefault(file, generation) == generation, "data auth changed"
+                )
+        controls[auth.root] = storage_controls(auth.root, pins, require_logged=True)
+        if not separate:
+            paths["auth"] = auth.root
     # The marker is stable across envelope replacement and WAL advancement.
     # Pin its authenticated mode across separate bounded invocations.
     storage_modes = {}
@@ -401,6 +476,39 @@ def reconcile(args, root, fd):
         current=old,
         successor=new,
     )
+    independent = None
+    if auth is not None:
+        spec["auth"] = auth.document()
+        if separate:
+            # Failed primary probes cannot attest a readable account database.
+            digest = auth.verify_independent(
+                args.antfly, (args.current, args.successor), pins, family="data"
+            )
+            independent = verify(
+                args.antfly,
+                auth.root,
+                auth.owner,
+                args.auth_keyring,
+                (auth_ring["id"],),
+            )
+            require(
+                independent["sha256"] == digest, "changed independent auth envelope"
+            )
+            authenticate_controls(
+                args.antfly,
+                auth.root,
+                auth.owner,
+                args.auth_keyring,
+                digest,
+                controls[auth.root],
+            )
+            auth.verify(args.antfly, args.auth_keyring, independent)
+            spec["independent_auth"] = dict(
+                keyring=auth_ring,
+                profile=args.auth_profile,
+                receipt=independent,
+                wal_protection=controls[auth.root]["wal_protection"][1],
+            )
     retained = {}
     if history is not None:
         require(history, "no retained voter stores")
@@ -446,7 +554,24 @@ def reconcile(args, root, fd):
             "changed voter plan",
         )
 
+    if auth is not None:
+        require(
+            all(
+                not p.resolve(strict=True).is_relative_to(auth.root)
+                for p in (*authority, *(file for file, _ in cli))
+            ),
+            "keep rotation inputs outside data auth",
+        )
+
     def check():
+        if auth is not None:
+            current_mount = {}
+            auth.check_publication(current_mount)
+            auth.validate(current_mount)
+            require(
+                declared_data_auth(root, args, {}) == auth.root,
+                "data auth mount changed",
+            )
         # Native writers can create a generation lock on first use. Recheck
         # the roster on directory changes without walking every index file
         # for each envelope. Include groups with no enrolled table yet.
@@ -474,7 +599,7 @@ def reconcile(args, root, fd):
 
     entries = {}
     pending = []
-    identities = set()
+    identities = {independent["store_id"]} if independent else set()
 
     def inspect(name, *, after_write=False):
         path = paths[name]
@@ -483,7 +608,7 @@ def reconcile(args, root, fd):
         row, needs_rewrap = inspect_rotation(
             args.antfly,
             path,
-            selected[path],
+            auth.owner if name == "auth" else selected[path],
             pins[envelope],
             controls[path],
             args.current,
@@ -493,6 +618,10 @@ def reconcile(args, root, fd):
             before[name] if args.plan is not None else None,
             after_write=after_write,
         )
+        if name == "auth":
+            auth.verify(
+                args.antfly, args.current if needs_rewrap else args.successor, row
+            )
         if needs_rewrap:
             pending.append(name)
         return row
@@ -512,7 +641,7 @@ def reconcile(args, root, fd):
     # unavailable predecessor alone.
     for name in pending[: args.max_envelopes]:
         path = paths[name]
-        owner = selected[path]
+        owner = auth.owner if name == "auth" else selected[path]
         check()
         rewrap(args.antfly, path, owner, args.current, args.successor)
         # The replacement changes the primary directory timestamp. Check
@@ -535,7 +664,15 @@ def reconcile(args, root, fd):
     if snapshots is not None:
         require(not remaining, "unfinished primary rotation")
         manifest = primary_inventory(
-            args, root, selected, entries, snapshots, controls, retained
+            args,
+            root,
+            selected,
+            entries,
+            snapshots,
+            controls,
+            retained,
+            auth,
+            independent,
         )
     current = {} if snapshots is not None else None
     fresh = {} if history is not None else None
@@ -552,6 +689,23 @@ def reconcile(args, root, fd):
         and fresh == history,
         "voter layout changed",
     )
+    if auth is not None:
+        _, final_layout = collect_mount(auth.root)
+        auth.validate(final_layout[2])
+        expected = snapshot[2].keys()
+        if writer in final_layout[2]:
+            # rewrapClosedDirectoryKeyTo takes the native root writer lease.
+            # A restored account store may acquire that empty file on first use.
+            if writer not in expected and "auth" in pending[: args.max_envelopes]:
+                info = writer.lstat()
+                require(
+                    info.st_size == 0 and info.st_nlink == 1,
+                    "invalid new data auth lock",
+                )
+                expected = expected | {writer}
+                pins[writer] = final_layout[2][writer]
+            require_idle(writer, final_layout[2][writer])
+        require(final_layout[2].keys() == expected, "changed data auth layout")
     check()
     if snapshots is not None:
         require(current == snapshots, "rotated directory changed during inventory")
@@ -582,6 +736,19 @@ def run(argv=None):
     parser.add_argument(
         "--retained-profile", help="inventory profile for frozen history"
     )
+    account = parser.add_mutually_exclusive_group()
+    account.add_argument(
+        "--auth-root", type=Path, help="account store using this primary keyring"
+    )
+    account.add_argument(
+        "--independent-auth-root",
+        type=Path,
+        help="separately keyed account store to preserve",
+    )
+    parser.add_argument(
+        "--auth-keyring", type=Path, help="independent account read keyring"
+    )
+    parser.add_argument("--auth-profile", help="independent account recovery profile")
     parser.add_argument("--plan", type=Path)
     parser.add_argument(
         "--inventory-profile",

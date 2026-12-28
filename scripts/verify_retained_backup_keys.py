@@ -40,7 +40,7 @@ from recovery.standby_inventory import (
 )
 from recovery.standby_seed import SEEDS
 from recovery.replica_directories import STANDALONE_METADATA_OWNER
-from recovery.metadata_auth import require_catalog_auth
+from recovery.metadata_auth import require_catalog_auth, require_data_auth
 from recovery.artifact_roots import RootVerificationError, authenticate_artifact_root
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -2174,6 +2174,7 @@ def main(argv=None):
             mount_pins=mount_pins,
         )
         require_catalog_auth(copies, args.inventory.parent, mount_pins)
+        require_data_auth(copies, args.inventory.parent, mount_pins)
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2

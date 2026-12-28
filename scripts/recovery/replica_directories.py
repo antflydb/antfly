@@ -24,6 +24,13 @@ from typing import NamedTuple
 STANDALONE_METADATA_OWNER = "antfly/standalone/metadata/v1"
 
 
+def data_auth_path(disk):
+    """Only the default data replica path determines the host's account path."""
+    if disk.parts[-2:] == ("data", "replicas"):
+        return disk.parent.parent / "metadata" / "auth"
+    return None
+
+
 def standalone_metadata_store(store):
     """A standalone projection has no paired consensus WAL."""
     return store.parts[-3:] == ("metadata", "local-state", "metadata-apply-store")
