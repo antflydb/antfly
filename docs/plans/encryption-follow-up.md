@@ -1,11 +1,25 @@
-# Encryption follow-up after [PR #2011](https://github.com/antflydb/antfly/pull/2011)
+# Encryption qualification after [PR #2274](https://github.com/antflydb/antfly/pull/2274)
 
-The implementation baseline is `fed86b3eee`, merged at `2fd5922bae`. Use
+[PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
+original baseline at `2fd5922bae`. PR #2274 merged `dac7355183` at
+`ff15a3270c` while checks were outstanding. Use
 [the encryption design and qualification record](../../zig/ENCRYPTION.md)
 for supported configurations. Track open verification work here. Check an
 item only when its evidence identifies the revision, build, environment,
 test or drill, and result. Reuse existing evidence where it covers the same
 behavior.
+
+## Checks for the merged baseline
+
+- [ ] Review [main CI for the merge](https://github.com/antflydb/antfly/commit/ff15a3270c712f2b24c2ea781eaf32771c3ba202/checks).
+  Record any jobs that did not run and rerun the affected checks on the follow-up branch.
+- [ ] Verify the final job ownership changes with a stripped Debug build.
+  Exercise repair and reprocessing after a table is replaced under the same
+  name. Check both the HTTP status response and deferred work on the physical
+  writer. Earlier row-move tests cover a different authorization boundary.
+- [ ] Verify that changing a scanned generation or the managed catalog
+  blocks key retirement. Repeat with a fresh inventory and confirm that
+  every retained copy is accounted for before approving retirement.
 
 ## December 28 UTC local qualification summary
 
@@ -52,8 +66,6 @@ runs check the original case evidence and emit a separate
 entire focus. Keep the full focus for changes to shared fixtures or
 suite membership.
 
-- [ ] Review the outstanding CI results for the merged head and resolve failures
-  on the follow-up branch.
 - [x] Verify mixed generated and external LEANN indexes through voter loss,
   source replacement, rejoin and rolling key changes on Raft and QuePaxa.
   Check rankings, stopped files, retained copies and provider request counts.
