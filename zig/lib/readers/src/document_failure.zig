@@ -151,6 +151,9 @@ pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u6
 /// A gateway deadline cannot establish whether the model ran. Trust only
 /// the phase on a bounded, unambiguous native timeout response.
 pub fn readTimeout(a: A, status: i32, body: []const u8) ?anyerror {
+    // A proxy's 524 is a request deadline, even if the origin was
+    // starting a GPU. It cannot authenticate an inference phase.
+    if (status == 524) return error.ReadRequestTimeout;
     if (status != 408 and status != 504) return null;
     if (body.len > max_envelope_bytes) return error.ReadRequestTimeout;
     const Envelope = struct { @"error": []const u8, phase: []const u8 = "", retryable: bool };
@@ -267,6 +270,8 @@ test "reader deadlines and Cloud capacity have distinct retry ownership" {
     try std.testing.expectEqual(error.ReadExecutionTimeout, fromResponse(a, 504, active).cause.?);
     try std.testing.expect(readTimeout(a, 403, active) == null);
     try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 408, active).?);
+    try std.testing.expectEqual(fromError(error.ReadRequestTimeout), fromResponse(a, 524, "<html>gateway timeout</html>"));
+    try std.testing.expectEqual(error.ReadRequestTimeout, readTimeout(a, 524, active).?);
     try std.testing.expect(!fromResponse(a, 408,
         \\{"error":"INFERENCE_CANCELLED","retryable":false}
     ).retryable);

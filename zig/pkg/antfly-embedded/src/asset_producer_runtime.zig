@@ -11164,7 +11164,7 @@ fn documentRemoteStatus(status: i32) anyerror {
         405, 501 => error.DocumentStorageNotConfigured,
         400, 415, 422 => error.InvalidDocumentSource,
         413 => error.ResourceLimitExceeded,
-        408, 504 => error.ReadRequestTimeout,
+        408, 504, 524 => error.ReadRequestTimeout,
         429 => error.InferenceUpstreamRateLimited,
         else => error.InferenceTransportUnavailable,
     };
@@ -11372,6 +11372,9 @@ test "index document checkpoint producer uses duplex remote execution with table
     try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 23_000), delay);
     delay = null;
+    peer.reject_status.store(524, .release);
+    try std.testing.expectError(error.ReadRequestTimeout, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, null), delay);
     peer.reject_status.store(504, .release);
     try std.testing.expectError(error.ReadModelLoadTimeout, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 9000), delay);
@@ -11391,7 +11394,7 @@ test "index document checkpoint producer uses duplex remote execution with table
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 8), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 9), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer checks OCR inside mixed documents" {
