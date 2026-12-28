@@ -431,6 +431,15 @@ provenance attestations all verify against the immutable R2 copy. GitHub
 release visibility is also one-way: a retry may repair assets on a published
 release but never returns it to draft state.
 
+If a draft asset upload times out, the controller checks the full GitHub asset
+listing for a completed upload with the expected SHA-256. If it cannot confirm
+the upload, wait ten minutes and use **Re-run failed jobs** on the promotion.
+The retry can remove a [GitHub `starter` placeholder](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)
+only after rechecking the same unpublished draft, tag, commit and asset ID.
+The placeholder must have no digest and be unchanged for at least ten minutes.
+GitHub sometimes reports the requested archive size even for an unfinished
+upload. The controller verifies all expected digests again before continuing.
+
 Release promotion does not hold a workflow-wide GitHub concurrency lock.
 Immutable R2 sealing and the journal `begin` operation each use the same short
 job-level lock as retention, while the compare-and-swapped R2 journal is the

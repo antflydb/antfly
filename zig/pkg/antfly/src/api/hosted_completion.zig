@@ -88,7 +88,10 @@ pub const Hosted = struct {
         const uri = try self.endpoint(a, fence.route.group_id, context);
         defer a.free(uri);
         var signed = self.client(a);
-        return signed.fetchGroupHistoryControl(uri, fence.route.group_id, table, input, fence, context);
+        return signed.fetchGroupHistoryControl(uri, fence.route.group_id, table, input, fence, context) catch |err| {
+            std.log.debug("history control request failed group={d} operation={s} err={s}", .{ fence.route.group_id, @tagName(input.operation), @errorName(err) });
+            return err;
+        };
     }
     fn client(self: *Hosted, a: A) client_mod.ApiHttpClient {
         var result = client_mod.ApiHttpClient.init(a, self.executor);
@@ -105,7 +108,8 @@ pub const Hosted = struct {
         if (self.secret == null) return error.Unauthorized;
         const router = self.router.withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, .cancellation = context.cancellation });
         try router.budget.check();
-        const leader = router.groupLeaderNodeId(group) orelse return error.GroupLeaderUnavailable;
+        const leader = router.groupLeaderNodeId(group) orelse
+            return (try router.quorumVoterEndpoint(a, group)) orelse error.GroupLeaderUnavailable;
         if (leader == 0 or !eligible(router, group, leader)) return error.GroupLeaderUnavailable;
         const uri = (try router.nodeBaseUriForGroup(a, group, leader)) orelse return error.GroupLeaderUnavailable;
         errdefer a.free(uri);
@@ -120,7 +124,10 @@ pub const Hosted = struct {
                 const uri = try self.endpoint(a, fence.route.group_id, context);
                 defer a.free(uri);
                 var signed = self.client(a);
-                return @field(client_mod.ApiHttpClient, method)(&signed, uri, fence.route.group_id, table, input, fence, context);
+                return @field(client_mod.ApiHttpClient, method)(&signed, uri, fence.route.group_id, table, input, fence, context) catch |err| {
+                    std.log.debug("completion request failed group={d} operation={s} err={s}", .{ fence.route.group_id, method, @errorName(err) });
+                    return err;
+                };
             }
         };
     }

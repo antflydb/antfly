@@ -39,7 +39,7 @@ const Element = attention.Element;
 
 const fmt = std.fmt.comptimePrint;
 
-pub const Lang = enum { metal, cuda };
+pub const Lang = enum { metal, cuda, wgsl };
 
 fn sub(comptime text: []const u8, comptime pairs: anytype) []const u8 {
     comptime {
@@ -208,6 +208,24 @@ fn Exprs(comptime att: Attention, comptime d: Dialect) type {
                 .head_major => "((b * " ++ kv_heads ++ " + g) * p.tk + " ++ j ++ ") * " ++ D ++ " + " ++ e,
             };
         }
+        /// The Q and K offsets with 64-bit row bases (`Dot.lanes = .strided`).
+        fn qIdx64(comptime i: []const u8, comptime e: []const u8) []const u8 {
+            const wide = d.pick("(ulong)", "(size_t)");
+            return switch (att.layout) {
+                .token_major => wide ++ qrow(i) ++ " * p.ld_q + h * " ++ D ++ " + " ++ e,
+                .head_major => wide ++ "((b * p.heads + h) * p.tq + " ++ i ++ ") * " ++ D ++ " + " ++ e,
+            };
+        }
+        fn kIdx64(comptime j: []const u8, comptime e: []const u8) []const u8 {
+            const wide = d.pick("(ulong)", "(size_t)");
+            return switch (att.layout) {
+                .token_major => wide ++ krow(j) ++ " * p.ld_k + g * " ++ D ++ " + " ++ e,
+                .head_major => switch (att.key_order) {
+                    .rows => wide ++ "((b * " ++ kv_heads ++ " + g) * p.tk + " ++ j ++ ") * " ++ D ++ " + " ++ e,
+                    .columns => wide ++ "((b * " ++ kv_heads ++ " + g) * " ++ D ++ " + " ++ e ++ ") * p.tk + " ++ j,
+                },
+            };
+        }
         fn oIdx(comptime i: []const u8, comptime e: []const u8) []const u8 {
             return switch (att.layout) {
                 .token_major => qrow(i) ++ " * p.ld_o + h * " ++ D ++ " + " ++ e,
@@ -239,16 +257,61 @@ fn Exprs(comptime att: Attention, comptime d: Dialect) type {
             };
         }
         fn optional(comptime term: []const u8) []const u8 {
-            return if (att.optional_bias) " + (p.bias_present != 0u ? " ++ term ++ " : 0.0f)" else " + " ++ term;
+            return " + " ++ term;
         }
-        /// Scale and bias applied to a finished dot product.
+        /// Scale and bias applied to a finished dot product. An optional
+        /// bias selects between `scaled + bias` and `scaled`, so the
+        /// compiler may fuse the multiply and add exactly where an original
+        /// `score *= scale; if (bias) score += bias` fused them.
         fn score(comptime dot: []const u8, comptime i: []const u8, comptime j: []const u8) []const u8 {
             const scaled = switch (att.scale.apply) {
                 .query => dot,
                 .score => d.mul(false, dot, scale()),
                 .score_rn => d.mul(true, dot, scale()),
             };
+            if (att.optional_bias and att.bias != .none) return "(p.bias_present != 0u ? (" ++ scaled ++ biasTerm(i, j) ++ ") : " ++ scaled ++ ")";
             return scaled ++ biasTerm(i, j);
+        }
+        /// `target = score` as statements: an optional bias is a separate
+        /// conditional add, as in `score *= scale; if (bias) score += bias`,
+        /// so the scaled score is a branch join the compiler fuses neither
+        /// into the bias add nor into a later subtraction. `valid`, when
+        /// given, selects -infinity for an invisible key.
+        fn scoreInto(comptime target: []const u8, comptime decl: bool, comptime dot: []const u8, comptime i: []const u8, comptime j: []const u8, comptime valid: ?[]const u8, comptime indent: []const u8) []const u8 {
+            return scoreIntoFused(target, decl, dot, i, j, valid, indent, false);
+        }
+        fn scoreIntoFused(comptime target: []const u8, comptime decl: bool, comptime dot: []const u8, comptime i: []const u8, comptime j: []const u8, comptime valid: ?[]const u8, comptime indent: []const u8, comptime fused_add: bool) []const u8 {
+            if (!(att.optional_bias and att.bias != .none)) {
+                const value = if (valid) |v| v ++ " ? " ++ score(dot, i, j) ++ " : " ++ d.negInf() else score(dot, i, j);
+                return indent ++ (if (decl) "float " else "") ++ target ++ " = " ++ value ++ ";\n";
+            }
+            const scaled = switch (att.scale.apply) {
+                .query => dot,
+                .score => d.mul(false, dot, scale()),
+                .score_rn => d.mul(true, dot, scale()),
+            };
+            const value = if (valid) |v| v ++ " ? " ++ scaled ++ " : " ++ d.negInf() else scaled;
+            const cond = (if (valid) |v| v ++ " && " else "") ++ "p.bias_present != 0u";
+            if (fused_add) {
+                // Both branches read `dot` before the one assignment.
+                const fused = d.fma(dot, scale(), biasValue(i, j));
+                return (if (decl) indent ++ "float " ++ target ++ ";\n" else "") ++ indent ++ "if (" ++ cond ++ ") " ++ target ++ " = " ++ fused ++ ";\n" ++ indent ++ "else " ++ target ++ " = " ++ value ++ ";\n";
+            }
+            return indent ++ (if (decl) "float " else "") ++ target ++ " = " ++ value ++ ";\n" ++ indent ++ "if (" ++ cond ++ ") " ++ target ++ biasAdd(i, j) ++ ";\n";
+        }
+        fn biasValue(comptime i: []const u8, comptime j: []const u8) []const u8 {
+            return switch (att.bias) {
+                .none => "0.0f",
+                .additive => "bias[b * p.bias_batch + h * p.bias_head + " ++ i ++ " * p.bias_query + " ++ j ++ " * p.bias_key]",
+                .relative => "bias[h * (2u * p.relative_max + 1u) + antfly_tile_attention_relative(" ++ j ++ ", p.q_offset + " ++ i ++ ", p.relative_max)]",
+            };
+        }
+        fn biasAdd(comptime i: []const u8, comptime j: []const u8) []const u8 {
+            return switch (att.bias) {
+                .none => "",
+                .additive => " += bias[b * p.bias_batch + h * p.bias_head + " ++ i ++ " * p.bias_query + " ++ j ++ " * p.bias_key]",
+                .relative => " += bias[h * (2u * p.relative_max + 1u) + antfly_tile_attention_relative(" ++ j ++ ", p.q_offset + " ++ i ++ ", p.relative_max)]",
+            };
         }
         fn keyPadding(comptime row: []const u8) []const u8 {
             return if (att.mask.key_padding == null) "" else if (d.cu()) " && (!mask || mask[" ++ row ++ "] != 0)" else " && (mask[" ++ row ++ "] != 0)";
@@ -307,11 +370,16 @@ fn Exprs(comptime att: Attention, comptime d: Dialect) type {
         }
 
         /// Batch lengths and the kv head.
+        fn fixedKeys() u32 {
+            return if (att.schedule == .query_tile) att.schedule.query_tile.fixed_keys else 0;
+        }
         fn prologue() []const u8 {
             const u = d.uint();
             var s: []const u8 = "    const " ++ u ++ " g = " ++ (if (att.kv_group == 1) "h" else fmt("h / {d}u", .{att.kv_group})) ++ ";\n";
             s = s ++ if (att.mask.ragged)
                 "    const " ++ u ++ " seq_begin = seq_starts[b];\n    const " ++ u ++ " q_len = seq_starts[b + 1u] - seq_begin;\n    const " ++ u ++ " k_len = q_len;\n"
+            else if (fixedKeys() != 0)
+                fmt("    if (p.tk != {d}u) return;\n    const {s} q_len = p.tq;\n    const {s} k_len = {d}u;\n", .{ fixedKeys(), u, u, fixedKeys() })
             else
                 "    const " ++ u ++ " q_len = p.tq;\n    const " ++ u ++ " k_len = p.tk;\n";
             return s ++ "    (void)g; (void)k_len;\n";
@@ -441,6 +509,21 @@ fn laneDotWith(comptime att: Attention, comptime d: Dialect, comptime indent: []
     return s;
 }
 
+/// `Dot.lanes = .strided`: each lane walks e = lane, lane + 32, .. and reads
+/// Q and K in place; the products and their order are the register form's.
+fn stridedLaneDot(comptime att: Attention, comptime d: Dialect, comptime indent: []const u8) []const u8 {
+    const X = Exprs(att, d);
+    const u = d.uint();
+    const qv = d.round(att.storage.operand, d.load(att.storage.q, "q[" ++ X.qIdx64("i", "e") ++ "]"));
+    const kv = d.round(att.storage.operand, d.load(att.storage.k, "k[" ++ X.kIdx64("j", "e") ++ "]"));
+    const step = switch (att.dot.accumulate) {
+        .contract => "part += " ++ qv ++ " * " ++ kv ++ ";",
+        .fma => "part = " ++ d.fma(qv, kv, "part") ++ ";",
+        .separate_rn => unreachable,
+    };
+    return indent ++ "float part = 0.0f;\n" ++ indent ++ "for (" ++ u ++ " e = lane; e < " ++ X.D ++ "; e += 32u) " ++ step ++ "\n";
+}
+
 fn loadQueryRegisters(comptime att: Attention, comptime d: Dialect) []const u8 {
     const X = Exprs(att, d);
     var s: []const u8 = fmt("    float qv[{d}];\n", .{X.lanes});
@@ -471,9 +554,11 @@ fn renderThreadPerOutput(comptime att: Attention, comptime d: Dialect) []const u
         .fma => "score = " ++ d.fma(q_term, X.kValue("j", "x"), "score") ++ ";",
         .separate_rn => "score = " ++ d.add(true, "score", d.mul(true, q_term, X.kValue("j", "x"))) ++ ";",
     };
-    const score_block = "        float score = 0.0f;\n        for (" ++ u ++ " x = 0u; x < " ++ X.D ++ "; ++x) " ++ step ++ "\n        score = " ++ X.score("score", "i", "j") ++ ";\n";
+    const dot_block = "        float score = 0.0f;\n        for (" ++ u ++ " x = 0u; x < " ++ X.D ++ "; ++x) " ++ step ++ "\n";
+    const score_block = dot_block ++ X.scoreInto("score", false, "score", "i", "j", null, "        ");
+    const max_block = dot_block ++ X.scoreIntoFused("score", false, "score", "i", "j", null, "        ", att.scale.fused_bias == .max_pass);
     s = s ++ "    float max_score = " ++ X.initMax() ++ ";\n";
-    s = s ++ "    for (" ++ u ++ " j = key_begin; j < key_end; ++j) {\n        if (!" ++ X.keyValid("i", "j") ++ ") continue;\n" ++ score_block ++ "        max_score = " ++ d.fmax("max_score", "score") ++ ";\n    }\n";
+    s = s ++ "    for (" ++ u ++ " j = key_begin; j < key_end; ++j) {\n        if (!" ++ X.keyValid("i", "j") ++ ") continue;\n" ++ max_block ++ "        max_score = " ++ d.fmax("max_score", "score") ++ ";\n    }\n";
     s = s ++ "    float denom = 0.0f;\n    float acc = 0.0f;\n";
     s = s ++ "    for (" ++ u ++ " j = key_begin; j < key_end; ++j) {\n        if (!" ++ X.keyValid("i", "j") ++ ") continue;\n" ++ score_block ++
         "        const float w = " ++ X.prob("score", "max_score") ++ ";\n        denom = " ++ d.add(att.softmax.rn, "denom", "w") ++ ";\n        acc += " ++ X.probability("w") ++ " * " ++ X.vValue("j", "e") ++ ";\n    }\n";
@@ -500,7 +585,7 @@ fn renderWarpPerQuery(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ "    float m = " ++ X.initMax() ++ ";\n    float l = 0.0f;\n";
     s = s ++ "    for (" ++ u ++ " j = key_begin; j < key_end; ++j) {\n        if (!" ++ X.keyValid("i", "j") ++ ") continue;\n";
     s = s ++ laneDot(att, d, "        ") ++ warpReduce(d, att.dot.shuffle, .sum, att.dot.accumulate == .separate_rn, "part", true, "        ");
-    s = s ++ "        const float sc = " ++ X.score("part", "i", "j") ++ ";\n";
+    s = s ++ X.scoreInto("sc", true, "part", "i", "j", null, "        ");
     s = s ++ "        const float m_new = " ++ d.fmax("m", "sc") ++ ";\n";
     s = s ++ "        const float corr = " ++ X.correction("m", "m_new") ++ ";\n";
     s = s ++ "        const float pr = " ++ d.exp(att.softmax.exp, d.subtract(att.softmax.rn, "sc", "m_new")) ++ ";\n";
@@ -590,15 +675,15 @@ fn renderRowBlock(comptime att: Attention, comptime d: Dialect) []const u8 {
         s = s ++ "    for (" ++ u ++ " j = key_begin; j < key_end; ++j) {\n        const bool valid = " ++ X.keyValid("i", "j") ++ ";\n        float part = 0.0f;\n";
         s = s ++ fmt("        if (valid) for ({s} x = tid; x < {s}; x += {d}u) ", .{ u, X.D, T }) ++ step ++ "\n        dot_tree[tid] = part;\n        " ++ d.barrier() ++ "\n";
         s = s ++ fmt("        for ({s} stride = {d}u; stride > 0u; stride >>= 1u) {{\n            if (tid < stride) dot_tree[tid] = ", .{ u, T / 2 }) ++ d.add(att.dot.accumulate == .separate_rn, "dot_tree[tid]", "dot_tree[tid + stride]") ++ ";\n            " ++ d.barrier() ++ "\n        }\n";
-        s = s ++ "        if (tid == 0u) scores[j - key_begin] = valid ? " ++ X.score("dot_tree[0]", "i", "j") ++ " : " ++ d.negInf() ++ ";\n        " ++ d.barrier() ++ "\n    }\n";
+        s = s ++ "        if (tid == 0u) {\n" ++ X.scoreInto("sc", true, "dot_tree[0]", "i", "j", "valid", "            ") ++ "            scores[j - key_begin] = sc;\n        }\n        " ++ d.barrier() ++ "\n    }\n";
     } else {
-        s = s ++ loadQueryRegisters(att, d);
+        if (att.dot.lanes == .registers) s = s ++ loadQueryRegisters(att, d);
         s = s ++ fmt("    for ({s} j = key_begin + sg; j < key_end; j += {d}u) {{\n", .{ u, r.warps });
-        s = s ++ "        const bool valid = " ++ X.keyValid("i", "j") ++ ";\n" ++ laneDot(att, d, "        ");
+        s = s ++ "        const bool valid = " ++ X.keyValid("i", "j") ++ ";\n" ++ if (att.dot.lanes == .strided) stridedLaneDot(att, d, "        ") else laneDot(att, d, "        ");
         // Masked keys keep a zero dot so every lane joins the same shuffles.
         s = s ++ "        if (!valid) part = 0.0f;\n";
         s = s ++ warpReduce(d, att.dot.shuffle, .sum, att.dot.accumulate == .separate_rn, "part", false, "        ");
-        s = s ++ "        if (lane == 0u) scores[j - key_begin] = valid ? " ++ X.score("part", "i", "j") ++ " : " ++ d.negInf() ++ ";\n    }\n    " ++ d.barrier() ++ "\n";
+        s = s ++ "        if (lane == 0u) {\n" ++ X.scoreInto("sc", true, "part", "i", "j", "valid", "            ") ++ "            scores[j - key_begin] = sc;\n        }\n    }\n    " ++ d.barrier() ++ "\n";
     }
     s = s ++ rowReduce(att, d, .maximum, "row_stats[0]") ++ "    const float row_max = row_stats[0];\n";
     s = s ++ rowReduce(att, d, .sum, "row_stats[1]") ++ "    const float row_sum = row_stats[1];\n";
@@ -658,7 +743,9 @@ fn renderQueryTile(comptime att: Attention, comptime d: Dialect) []const u8 {
         }
     }.f;
     s = s ++ fmt("    for ({s} key_start = 0u; key_start < k_len; key_start += {d}u) {{\n", .{ u, qt.key_tile }) ++ stage(att, d, X.kValue);
-    s = s ++ fmt("        for ({s} n = 0u; n < {d}u && key_start + n < k_len; ++n) {{\n            const {s} j = key_start + n;\n", .{ u, qt.key_tile, u });
+    // Fixed key counts fill every tile: the bound is the tile alone.
+    const tile_bound = if (qt.fixed_keys != 0) "" else " && key_start + n < k_len";
+    s = s ++ fmt("        for ({s} n = 0u; n < {d}u{s}; ++n) {{\n            const {s} j = key_start + n;\n", .{ u, qt.key_tile, tile_bound, u });
     // The lane dot reads the staged tile in place of K.
     const staged = struct {
         fn f(comptime e: []const u8) []const u8 {
@@ -667,7 +754,7 @@ fn renderQueryTile(comptime att: Attention, comptime d: Dialect) []const u8 {
     }.f;
     s = s ++ laneDotWith(att, d, "            ", staged) ++ warpReduce(d, att.dot.shuffle, .sum, att.dot.accumulate == .separate_rn, "part", false, "            ");
     s = s ++ "            if (lane == 0u) {\n                const bool valid = row_live && j >= key_begin && j < key_end && " ++ X.keyValid("i", "j") ++ ";\n";
-    s = s ++ "                const float sc = valid ? " ++ X.score("part", "i", "j") ++ " : " ++ d.negInf() ++ ";\n                scores[sg][j] = sc;\n                max_score = " ++ d.fmax("max_score", "sc") ++ ";\n            }\n        }\n        " ++ d.barrier() ++ "\n    }\n";
+    s = s ++ X.scoreInto("sc", true, "part", "i", "j", "valid", "                ") ++ "                scores[sg][j] = sc;\n                max_score = " ++ d.fmax("max_score", "sc") ++ ";\n            }\n        }\n        " ++ d.barrier() ++ "\n    }\n";
     s = s ++ "    max_score = " ++ d.broadcast0("max_score") ++ ";\n    " ++ warp_sync ++ "\n";
     const visit = struct {
         fn f(comptime r: []const u8) []const u8 {
@@ -685,7 +772,7 @@ fn renderQueryTile(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ fmt("    float acc[{d}];\n", .{X.lanes});
     for (0..X.lanes) |t| s = s ++ fmt("    acc[{d}] = 0.0f;\n", .{t});
     s = s ++ fmt("    for ({s} key_start = 0u; key_start < k_len; key_start += {d}u) {{\n", .{ u, qt.key_tile }) ++ stage(att, d, X.vValue);
-    s = s ++ fmt("        for ({s} n = 0u; n < {d}u && key_start + n < k_len; ++n) {{\n            const float w = ", .{ u, qt.key_tile }) ++ X.probability("scores[sg][key_start + n]") ++ ";\n";
+    s = s ++ fmt("        for ({s} n = 0u; n < {d}u{s}; ++n) {{\n            const float w = ", .{ u, qt.key_tile, tile_bound }) ++ X.probability("scores[sg][key_start + n]") ++ ";\n";
     for (0..X.lanes) |t| s = s ++ "            " ++ (if (X.tails) "if (" ++ X.laneOk(t) ++ ") " else "") ++ fmt("acc[{d}] += w * tile[n][lane + {d}u];\n", .{ t, 32 * t });
     s = s ++ "        }\n        " ++ d.barrier() ++ "\n    }\n    if (!row_live) return;\n";
     for (0..X.lanes) |t| s = s ++ (if (X.tails) "    if (" ++ X.laneOk(t) ++ ")\n" else "") ++ storeRows(att, d, fmt("acc[{d}]", .{t}), "row_sum", "max_score", fmt("lane + {d}u", .{32 * t}), "    ");
@@ -705,7 +792,10 @@ fn matrixPrologue(comptime att: Attention, comptime d: Dialect) []const u8 {
     var s: []const u8 = groupIds(d);
     s = s ++ "    const " ++ u ++ " h = tg.y;\n    const " ++ u ++ " b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
     s = s ++ fmt("    const {s} start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{ u, m.query_rows });
-    if (d.cu()) s = s ++ "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
+    if (d.cu()) s = s ++ if (attention.cudaStaticShared(att))
+        fmt("    __shared__ __align__(128) unsigned char antfly_attention_smem[{d}];\n", .{L.total})
+    else
+        "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
     const Ptr = struct {
         fn f(comptime pre: []const u8, comptime ty: []const u8, comptime name: []const u8, comptime b: []const u8, comptime off: u32) []const u8 {
             return fmt("    {s}{s} *{s} = ({s}{s} *)({s} + {d});\n", .{ pre, ty, name, pre, ty, b, off });
@@ -715,20 +805,28 @@ fn matrixPrologue(comptime att: Attention, comptime d: Dialect) []const u8 {
     if (m.accumulate == .shared) s = s ++ Ptr.f(tg_ptr, "float", "scores", base, L.scores) ++ Ptr.f(tg_ptr, "float", "output", base, L.output);
     if (m.accumulate == .fragments) s = s ++ Ptr.f(tg_ptr, "float", "scores", base, L.scores) ++ Ptr.f(tg_ptr, "float", "scratch", base, L.output);
     s = s ++ Ptr.f(tg_ptr, "float", "maximum", base, L.maximum) ++ Ptr.f(tg_ptr, "float", "denominator", base, L.denominator) ++ Ptr.f(tg_ptr, "float", "alpha", base, L.alpha);
-    const q_load = X.qValue("qi", "c");
+    // Staging converts to the operand type once: no second rounding.
+    const q_load = d.load(att.storage.q, "q[" ++ X.qIdx("qi", "c") ++ "]");
     const q_staged = if (att.scale.apply == .query) d.mul(false, q_load, X.scale()) else q_load;
-    s = s ++ fmt("    for ({s} x = tid; x < {d}u; x += {d}u) {{\n        const {s} row = x / {s}, c = x % {s}, qi = start + row;\n", .{ u, m.query_rows * att.head_dim, T, u, X.D, X.D });
-    s = s ++ fmt("        qt[row * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "qi < q_len ? " ++ q_staged ++ " : 0.0f") ++ ";\n";
+    // The tile head dimension rounds up to 16; padded columns stage zeros.
+    const DP = attention.matrixHeadDim(att);
+    const pad = DP != att.head_dim;
+    const col_ok = if (pad) " && c < " ++ X.D else "";
+    s = s ++ fmt("    for ({s} x = tid; x < {d}u; x += {d}u) {{\n        const {s} row = x / {d}u, c = x % {d}u, qi = start + row;\n", .{ u, m.query_rows * DP, T, u, DP, DP });
+    s = s ++ fmt("        qt[row * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "qi < q_len" ++ col_ok ++ " ? " ++ q_staged ++ " : 0.0f") ++ ";\n";
     if (m.accumulate == .shared) s = s ++ "        output[x] = 0.0f;\n";
     s = s ++ "    }\n" ++ fmt("    if (tid < {d}u) {{ maximum[tid] = {s}; denominator[tid] = 0.0f; }}\n    {s}\n", .{ m.query_rows, d.negInf(), d.barrier() });
     s = s ++ "    " ++ u ++ " tile_begin = 0u;\n    " ++ u ++ " tile_end = k_len;\n";
     if (att.mask.causal != .none) s = s ++ fmt("    if ({s} && p.q_offset + start + {d}u < tile_end) tile_end = p.q_offset + start + {d}u;\n", .{ X.causalOn(), m.query_rows, m.query_rows });
     if (att.mask.window) s = s ++ fmt("    if (p.window < k_len) {{\n        const {s} first = p.q_offset + start;\n        tile_begin = first > p.window ? ((first - p.window) / {d}u) * {d}u : 0u;\n        if (first + {d}u + p.window < tile_end) tile_end = first + {d}u + p.window;\n    }}\n", .{ u, m.key_cols, m.key_cols, m.query_rows, m.query_rows });
     s = s ++ fmt("    for ({s} key_start = tile_begin; key_start < tile_end; key_start += {d}u) {{\n", .{ u, m.key_cols });
-    s = s ++ fmt("        for ({s} x = tid; x < {d}u; x += {d}u) {{\n            const {s} n = x / {s}, c = x % {s}, key = key_start + n;\n", .{ u, m.key_cols * att.head_dim, T, u, X.D, X.D });
-    s = s ++ "            const bool ok = key < k_len" ++ X.keyPadding(X.krow("key")) ++ ";\n";
-    s = s ++ fmt("            kt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.k, "k[" ++ X.kIdx("key", "c") ++ "]") ++ " : 0.0f") ++ ";\n";
-    s = s ++ fmt("            vt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.v, "v[" ++ X.vIdx("key", "c") ++ "]") ++ " : 0.0f") ++ ";\n";
+    s = s ++ fmt("        for ({s} x = tid; x < {d}u; x += {d}u) {{\n            const {s} n = x / {d}u, c = x % {d}u, key = key_start + n;\n", .{ u, m.key_cols * DP, T, u, DP, DP });
+    s = s ++ "            const bool ok = key < k_len" ++ col_ok ++ X.keyPadding(X.krow("key")) ++ ";\n";
+    // Offsets before the selects: NVCC predicates the loads and overlaps
+    // the tile's keys instead of branching around each one.
+    s = s ++ "            const " ++ u ++ " k_at = " ++ X.kIdx("key", "c") ++ ", v_at = " ++ X.vIdx("key", "c") ++ ";\n";
+    s = s ++ fmt("            kt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f") ++ ";\n";
+    s = s ++ fmt("            vt[n * {d}u + c] = ", .{L.pitch}) ++ d.convert(att.storage.operand, "ok ? " ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f") ++ ";\n";
     s = s ++ "        }\n        " ++ d.barrier() ++ "\n";
     return s;
 }
@@ -743,6 +841,7 @@ fn renderMatrixShared(comptime att: Attention, comptime d: Dialect) []const u8 {
     const N = m.key_cols;
     const tile: u32 = if (d.cu()) 16 else 8;
     const op = d.elemType(att.storage.operand);
+    const DP = attention.matrixHeadDim(att);
     if (!d.cu() and L.total > 32768) @compileError(fmt("attention `{s}`: {d} bytes of threadgroup memory exceed Metal's 32 KiB", .{ att.name, L.total }));
     var s = signature(att, d, att.name, T, .out, true, group_builtins);
     s = s ++ metalExact(att, d) ++ matrixPrologue(att, d);
@@ -750,13 +849,13 @@ fn renderMatrixShared(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ fmt("        for ({s} t = sg; t < {d}u; t += {d}u) {{\n            const {s} qr = t / {d}u, kc = t % {d}u;\n", .{ u, (M / tile) * (N / tile), m.warps, u, N / tile, N / tile });
     if (d.cu()) {
         s = s ++ "            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> dot;\n            nvcuda::wmma::fill_fragment(dot, 0.0f);\n";
-        s = s ++ fmt("            for (unsigned int d0 = 0u; d0 < {d}u; d0 += 16u) {{\n", .{att.head_dim});
+        s = s ++ fmt("            for (unsigned int d0 = 0u; d0 < {d}u; d0 += 16u) {{\n", .{DP});
         s = s ++ fmt("                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, {s}, nvcuda::wmma::row_major> qf;\n                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, {s}, nvcuda::wmma::col_major> kf;\n", .{ op, op });
         s = s ++ fmt("                nvcuda::wmma::load_matrix_sync(qf, qt + qr * {d}u + d0, {d});\n                nvcuda::wmma::load_matrix_sync(kf, kt + kc * {d}u + d0, {d});\n                nvcuda::wmma::mma_sync(dot, qf, kf, dot);\n            }}\n", .{ 16 * L.pitch, L.pitch, 16 * L.pitch, L.pitch });
         s = s ++ fmt("            nvcuda::wmma::store_matrix_sync(scores + qr * {d}u + kc * 16u, dot, {d}, nvcuda::wmma::mem_row_major);\n        }}\n", .{ 16 * N, N });
     } else {
         s = s ++ "            simdgroup_float8x8 dot = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n";
-        s = s ++ fmt("            for (uint d0 = 0u; d0 < {d}u; d0 += 8u) {{\n                simdgroup_{s}8x8 qf;\n                simdgroup_{s}8x8 kf;\n", .{ att.head_dim, op, op });
+        s = s ++ fmt("            for (uint d0 = 0u; d0 < {d}u; d0 += 8u) {{\n                simdgroup_{s}8x8 qf;\n                simdgroup_{s}8x8 kf;\n", .{ DP, op, op });
         s = s ++ fmt("                simdgroup_load(qf, qt + qr * {d}u + d0, {d});\n                simdgroup_load(kf, kt + kc * {d}u + d0, {d}, ulong2(0, 0), true);\n                simdgroup_multiply_accumulate(dot, qf, kf, dot);\n            }}\n", .{ 8 * L.pitch, L.pitch, 8 * L.pitch, L.pitch });
         s = s ++ fmt("            simdgroup_store(dot, scores + qr * {d}u + kc * 8u, {d});\n        }}\n", .{ 8 * N, N });
     }
@@ -775,23 +874,23 @@ fn renderMatrixShared(comptime att: Attention, comptime d: Dialect) []const u8 {
     s = s ++ fmt("                probabilities[row * {d}u + lane + 32u * c] = ", .{N}) ++ d.convert(att.storage.operand, "pr") ++ ";\n                sum = " ++ d.add(att.softmax.rn, "sum", "pr") ++ ";\n            }\n";
     s = s ++ warpReduce(d, att.dot.shuffle, .sum, att.softmax.rn, "sum", false, "            ");
     s = s ++ "            if (lane == 0u) {\n                alpha[row] = a;\n                denominator[row] = denominator[row] * a + sum;\n                maximum[row] = m_new;\n            }\n        }\n        " ++ d.barrier() ++ "\n";
-    s = s ++ fmt("        for ({s} x = tid; x < {d}u; x += {d}u) output[x] *= alpha[x / {s}];\n        {s}\n", .{ u, M * att.head_dim, T, X.D, d.barrier() });
+    s = s ++ fmt("        for ({s} x = tid; x < {d}u; x += {d}u) output[x] *= alpha[x / {d}u];\n        {s}\n", .{ u, M * DP, T, DP, d.barrier() });
     // Output += P V.
-    s = s ++ fmt("        for ({s} t = sg; t < {d}u; t += {d}u) {{\n            const {s} qr = t / {d}u, dc = t % {d}u;\n", .{ u, (M / tile) * (att.head_dim / tile), m.warps, u, att.head_dim / tile, att.head_dim / tile });
+    s = s ++ fmt("        for ({s} t = sg; t < {d}u; t += {d}u) {{\n            const {s} qr = t / {d}u, dc = t % {d}u;\n", .{ u, (M / tile) * (DP / tile), m.warps, u, DP / tile, DP / tile });
     if (d.cu()) {
-        s = s ++ fmt("            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;\n            nvcuda::wmma::load_matrix_sync(acc, output + qr * {d}u + dc * 16u, {d}, nvcuda::wmma::mem_row_major);\n", .{ 16 * att.head_dim, att.head_dim });
+        s = s ++ fmt("            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;\n            nvcuda::wmma::load_matrix_sync(acc, output + qr * {d}u + dc * 16u, {d}, nvcuda::wmma::mem_row_major);\n", .{ 16 * DP, DP });
         s = s ++ fmt("            for (unsigned int n0 = 0u; n0 < {d}u; n0 += 16u) {{\n                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, {s}, nvcuda::wmma::row_major> pf;\n                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, {s}, nvcuda::wmma::row_major> vf;\n", .{ N, op, op });
         s = s ++ fmt("                nvcuda::wmma::load_matrix_sync(pf, probabilities + qr * {d}u + n0, {d});\n                nvcuda::wmma::load_matrix_sync(vf, vt + n0 * {d}u + dc * 16u, {d});\n                nvcuda::wmma::mma_sync(acc, pf, vf, acc);\n            }}\n", .{ 16 * N, N, L.pitch, L.pitch });
-        s = s ++ fmt("            nvcuda::wmma::store_matrix_sync(output + qr * {d}u + dc * 16u, acc, {d}, nvcuda::wmma::mem_row_major);\n        }}\n", .{ 16 * att.head_dim, att.head_dim });
+        s = s ++ fmt("            nvcuda::wmma::store_matrix_sync(output + qr * {d}u + dc * 16u, acc, {d}, nvcuda::wmma::mem_row_major);\n        }}\n", .{ 16 * DP, DP });
     } else {
-        s = s ++ fmt("            simdgroup_float8x8 acc;\n            simdgroup_load(acc, output + qr * {d}u + dc * 8u, {d});\n", .{ 8 * att.head_dim, att.head_dim });
+        s = s ++ fmt("            simdgroup_float8x8 acc;\n            simdgroup_load(acc, output + qr * {d}u + dc * 8u, {d});\n", .{ 8 * DP, DP });
         s = s ++ fmt("            for (uint n0 = 0u; n0 < {d}u; n0 += 8u) {{\n                simdgroup_{s}8x8 pf;\n                simdgroup_{s}8x8 vf;\n", .{ N, op, op });
         s = s ++ fmt("                simdgroup_load(pf, probabilities + qr * {d}u + n0, {d});\n                simdgroup_load(vf, vt + n0 * {d}u + dc * 8u, {d});\n                simdgroup_multiply_accumulate(acc, pf, vf, acc);\n            }}\n", .{ 8 * N, N, L.pitch, L.pitch });
-        s = s ++ fmt("            simdgroup_store(acc, output + qr * {d}u + dc * 8u, {d});\n        }}\n", .{ 8 * att.head_dim, att.head_dim });
+        s = s ++ fmt("            simdgroup_store(acc, output + qr * {d}u + dc * 8u, {d});\n        }}\n", .{ 8 * DP, DP });
     }
     s = s ++ "        " ++ d.barrier() ++ "\n    }\n";
-    s = s ++ fmt("    for ({s} x = tid; x < {d}u; x += {d}u) {{\n        const {s} row = x / {s}, c = x % {s}, qi = start + row;\n", .{ u, M * att.head_dim, T, u, X.D, X.D });
-    s = s ++ "        if (qi < q_len) out[" ++ X.oIdx("qi", "c") ++ "] = " ++ X.store("(denominator[row] > 0.0f ? " ++ d.div(att.softmax.rn, "output[x]", "denominator[row]") ++ " : 0.0f)") ++ ";\n    }\n}\n";
+    s = s ++ fmt("    for ({s} x = tid; x < {d}u; x += {d}u) {{\n        const {s} row = x / {d}u, c = x % {d}u, qi = start + row;\n", .{ u, M * DP, T, u, DP, DP });
+    s = s ++ "        if (qi < q_len" ++ (if (DP != att.head_dim) " && c < " ++ X.D else "") ++ ") out[" ++ X.oIdx("qi", "c") ++ "] = " ++ X.store("(denominator[row] > 0.0f ? " ++ d.div(att.softmax.rn, "output[x]", "denominator[row]") ++ " : 0.0f)") ++ ";\n    }\n}\n";
     return s;
 }
 
@@ -851,6 +950,160 @@ fn renderMatrixFragments(comptime att: Attention, comptime d: Dialect) []const u
     }
     s = s ++ "}\n";
     return sub(s, .{.{ "    unsigned int tile_begin = 0u;\n", fmt("    {s}fragment<{s}accumulator, 16, 16, 16, float> output[{d}];\n    for (unsigned int f = 0u; f < {d}u; ++f) {s}fill_fragment(output[f], 0.0f);\n    unsigned int tile_begin = 0u;\n", .{ wm, wm, G, G, wm }) }});
+}
+
+/// CUDA flash rows (`MatrixAccumulate.warp_rows`): every warp owns 16 query
+/// rows for the whole key loop with no block-level softmax state.
+fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8 {
+    if (!d.cu()) @compileError("the warp-row matrix schedule is CUDA only");
+    const X = Exprs(att, d);
+    const m = att.schedule.matrix_tile;
+    const L = attention.matrixShared(att);
+    const W = m.warps;
+    const T = 32 * W;
+    const M = m.query_rows;
+    const KT = m.key_cols;
+    const DP = attention.matrixHeadDim(att);
+    const KP = L.pitch;
+    const VP = KT + 8;
+    const QS = DP / 16;
+    const NS = KT / 8;
+    const NO = DP / 8;
+    const PS = KT / 16;
+    const pad = DP != att.head_dim;
+    const ex = struct {
+        fn f(comptime x: []const u8) []const u8 {
+            return Dialect.exp(.{ .lang = .cuda }, att.softmax.exp, x);
+        }
+    }.f;
+    var s = signature(att, d, att.name, T, .out, true, group_builtins);
+    s = s ++ "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n" ++ groupIds(d);
+    s = s ++ "    const unsigned int h = tg.y;\n    const unsigned int b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
+    s = s ++ fmt("    const unsigned int start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{M});
+    s = s ++ if (attention.cudaStaticShared(att))
+        fmt("    __shared__ __align__(128) unsigned char antfly_attention_smem[{d}];\n", .{L.total})
+    else
+        "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
+    s = s ++ fmt("    half *ks = (half *)(antfly_attention_smem + {d});\n    half *vt = (half *)(antfly_attention_smem + {d});\n", .{ L.k, L.v });
+    s = s ++ "    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;\n";
+    // Query fragments: rows r0/r1, columns c, c+1 and c+8, c+9 of each 16-wide step.
+    const qv = struct {
+        fn f(comptime row: []const u8, comptime col: []const u8) []const u8 {
+            const XX = Exprs(att, .{ .lang = .cuda });
+            const raw = Dialect.load(.{ .lang = .cuda }, att.storage.q, "q[" ++ XX.qIdx(row, col) ++ "]");
+            const scaled = if (att.scale.apply == .query) "(" ++ raw ++ " * " ++ XX.scale() ++ ")" else raw;
+            const col_ok = if (attention.matrixHeadDim(att) != att.head_dim) " && " ++ col ++ " < " ++ XX.D else "";
+            return "(" ++ row ++ " < q_len" ++ col_ok ++ " ? " ++ scaled ++ " : 0.0f)";
+        }
+    }.f;
+    s = s ++ fmt("    unsigned int qa[{d}][4];\n", .{QS});
+    s = s ++ "    {\n        __half2 pair;\n";
+    if (m.vector == 4) {
+        // Column pairs (c, c + 1) and (c + 8, c + 9) load as float2.
+        const scale_q = if (att.scale.apply == .query) " * " ++ X.scale() else "";
+        for (0..QS) |step| {
+            for ([_][2][]const u8{ .{ "r0", "0" }, .{ "r1", "1" }, .{ "r0", "2" }, .{ "r1", "3" } }) |e| {
+                const off: usize = if (e[1][0] == '2' or e[1][0] == '3') 8 else 0;
+                const col = fmt("({d}u + c)", .{step * 16 + off});
+                const col_ok = if (pad) " && " ++ col ++ " < " ++ X.D else "";
+                s = s ++ "        { const float2 x = " ++ e[0] ++ " < q_len" ++ col_ok ++ " ? *reinterpret_cast<const float2 *>(q + " ++ X.qIdx(e[0], col) ++ ") : make_float2(0.0f, 0.0f);\n";
+                s = s ++ fmt("          pair = __floats2half2_rn(x.x{s}, x.y{s}); qa[{d}][{s}] = *reinterpret_cast<unsigned int *>(&pair); }}\n", .{ scale_q, scale_q, step, e[1] });
+            }
+        }
+    } else for (0..QS) |step| {
+        const c0 = fmt("({d}u + c)", .{step * 16});
+        const c1 = fmt("({d}u + c + 1u)", .{step * 16});
+        const c8 = fmt("({d}u + c + 8u)", .{step * 16});
+        const c9 = fmt("({d}u + c + 9u)", .{step * 16});
+        s = s ++ fmt("        pair = __floats2half2_rn({s}, {s}); qa[{d}][0] = *reinterpret_cast<unsigned int *>(&pair);\n", .{ qv("r0", c0), qv("r0", c1), step });
+        s = s ++ fmt("        pair = __floats2half2_rn({s}, {s}); qa[{d}][1] = *reinterpret_cast<unsigned int *>(&pair);\n", .{ qv("r1", c0), qv("r1", c1), step });
+        s = s ++ fmt("        pair = __floats2half2_rn({s}, {s}); qa[{d}][2] = *reinterpret_cast<unsigned int *>(&pair);\n", .{ qv("r0", c8), qv("r0", c9), step });
+        s = s ++ fmt("        pair = __floats2half2_rn({s}, {s}); qa[{d}][3] = *reinterpret_cast<unsigned int *>(&pair);\n", .{ qv("r1", c8), qv("r1", c9), step });
+    }
+    s = s ++ "    }\n";
+    s = s ++ fmt("    float o[{d}][4];\n    for (unsigned int i = 0u; i < {d}u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;\n", .{ NO, NO });
+    s = s ++ "    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;\n";
+    s = s ++ "    unsigned int tile_begin = 0u;\n    unsigned int tile_end = k_len;\n";
+    if (att.mask.causal != .none) s = s ++ fmt("    if ({s} && p.q_offset + start + {d}u < tile_end) tile_end = p.q_offset + start + {d}u;\n", .{ X.causalOn(), M, M });
+    if (att.mask.window) s = s ++ fmt("    if (p.window < k_len) {{\n        const unsigned int first = p.q_offset + start;\n        tile_begin = first > p.window ? ((first - p.window) / {d}u) * {d}u : 0u;\n        if (first + {d}u + p.window < tile_end) tile_end = first + {d}u + p.window;\n    }}\n", .{ KT, KT, M, M });
+    s = s ++ fmt("    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += {d}u) {{\n        __syncthreads();\n", .{KT});
+    if (m.vector == 4) {
+        // Four head columns per thread: float4 loads, half2 stores (each
+        // half rounds as __float2half_rn does).
+        s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = (i % {d}u) * 4u, key = key0 + row;\n", .{ KT * DP / 4, T, DP / 4, DP / 4 });
+        s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
+        s = s ++ "            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n";
+        s = s ++ "            if (ok) {\n                kv = *reinterpret_cast<const float4 *>(k + " ++ X.kIdx("key", "col") ++ ");\n                vv = *reinterpret_cast<const float4 *>(v + " ++ X.vIdx("key", "col") ++ ");\n            }\n";
+        s = s ++ fmt("            *reinterpret_cast<__half2 *>(ks + row * {d}u + col) = __floats2half2_rn(kv.x, kv.y);\n            *reinterpret_cast<__half2 *>(ks + row * {d}u + col + 2u) = __floats2half2_rn(kv.z, kv.w);\n", .{ KP, KP });
+        s = s ++ fmt("            vt[(col + 0u) * {d}u + row] = __float2half_rn(vv.x);\n            vt[(col + 1u) * {d}u + row] = __float2half_rn(vv.y);\n            vt[(col + 2u) * {d}u + row] = __float2half_rn(vv.z);\n            vt[(col + 3u) * {d}u + row] = __float2half_rn(vv.w);\n        }}\n        __syncthreads();\n", .{ VP, VP, VP, VP });
+    } else {
+        s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = i % {d}u, key = key0 + row;\n", .{ KT * DP, T, DP, DP });
+        s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
+        s = s ++ "            const unsigned int k_at = " ++ X.kIdx("key", "col") ++ ", v_at = " ++ X.vIdx("key", "col") ++ ";\n";
+        s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f);\n";
+        s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
+    }
+    s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
+    s = s ++ fmt("            for (unsigned int step = 0u; step < {d}u; ++step) {{\n                unsigned int frag[2];\n                const half *kp = ks + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ QS, KP });
+    s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(kp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);\n";
+    s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[step][0]), \"r\"(qa[step][1]), \"r\"(qa[step][2]), \"r\"(qa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n";
+    // Scale, bias and visibility per score; a valid score is kept exactly.
+    s = s ++ fmt("        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            const unsigned int key = key0 + n * 8u + c;\n", .{NS});
+    for ([_][2][]const u8{ .{ "0", "r0" }, .{ "1", "r0" }, .{ "2", "r1" }, .{ "3", "r1" } }) |e| {
+        const key = if (e[0][0] == '1' or e[0][0] == '3') "(key + 1u)" else "key";
+        const cell = "sc[n][" ++ e[0] ++ "]";
+        const scored = if (att.scale.apply == .query and att.bias == .none) cell else X.score(cell, e[1], key);
+        s = s ++ "            " ++ cell ++ " = (" ++ e[1] ++ " < q_len && " ++ key ++ " < k_len && " ++ X.visible(e[1], key) ++ ") ? " ++ scored ++ " : (-INFINITY);\n";
+    }
+    s = s ++ "        }\n";
+    s = s ++ "        float next0 = m0, next1 = m1;\n";
+    s = s ++ fmt("        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));\n            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));\n        }}\n", .{NS});
+    s = s ++ "        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));\n        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));\n";
+    s = s ++ "        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));\n        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));\n";
+    s = s ++ "        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;\n";
+    s = s ++ "        const float a0 = " ++ ex("m0 - base0") ++ ", a1 = " ++ ex("m1 - base1") ++ ";\n        m0 = next0;\n        m1 = next1;\n";
+    s = s ++ fmt("        float sum0 = 0.0f, sum1 = 0.0f;\n        unsigned int pa[{d}][4];\n", .{PS});
+    s = s ++ fmt("        for (unsigned int n = 0u; n < {d}u; ++n) {{\n", .{NS});
+    s = s ++ "            const float p0 = " ++ ex("sc[n][0] - base0") ++ ", p1 = " ++ ex("sc[n][1] - base0") ++ ";\n";
+    s = s ++ "            const float p2 = " ++ ex("sc[n][2] - base1") ++ ", p3 = " ++ ex("sc[n][3] - base1") ++ ";\n";
+    s = s ++ "            sum0 += p0 + p1;\n            sum1 += p2 + p3;\n";
+    s = s ++ "            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);\n";
+    s = s ++ "            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);\n            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);\n        }\n";
+    s = s ++ "        l0 = l0 * a0 + sum0;\n        l1 = l1 * a1 + sum1;\n";
+    s = s ++ fmt("        for (unsigned int i = 0u; i < {d}u; ++i) {{\n            o[i][0] *= a0; o[i][1] *= a0;\n            o[i][2] *= a1; o[i][3] *= a1;\n        }}\n", .{NO});
+    s = s ++ fmt("        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n                unsigned int frag[2];\n                const half *vp = vt + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ PS, NO, VP });
+    s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(vp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);\n";
+    s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(o[n][0]), \"+f\"(o[n][1]), \"+f\"(o[n][2]), \"+f\"(o[n][3]) : \"r\"(pa[step][0]), \"r\"(pa[step][1]), \"r\"(pa[step][2]), \"r\"(pa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n    }\n";
+    s = s ++ "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);\n    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);\n";
+    s = s ++ "    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n";
+    const fin = switch (att.softmax.final) {
+        .reciprocal => "    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;\n",
+        .divide => "",
+    };
+    s = s ++ fin;
+    const norm = struct {
+        fn f(comptime x: []const u8, comptime which: []const u8) []const u8 {
+            return switch (att.softmax.final) {
+                .reciprocal => x ++ " * i" ++ which,
+                .divide => "(l" ++ which ++ " > 0.0f ? " ++ x ++ " / l" ++ which ++ " : 0.0f)",
+            };
+        }
+    }.f;
+    s = s ++ fmt("    for (unsigned int n = 0u; n < {d}u; ++n) {{\n        const unsigned int col = n * 8u + c;\n", .{NO});
+    const col_ok0 = if (pad) " && col < " ++ X.D else "";
+    const col_ok1 = if (pad) " && col + 1u < " ++ X.D else "";
+    if (m.vector == 4 and att.storage.out == .f32) {
+        // Column pairs store as float2 (a pair is wholly inside or outside a
+        // head width divisible by 4).
+        s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r0", "col") ++ ") = make_float2(" ++ norm("o[n][0]", "0") ++ ", " ++ norm("o[n][1]", "0") ++ ");\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r1", "col") ++ ") = make_float2(" ++ norm("o[n][2]", "1") ++ ", " ++ norm("o[n][3]", "1") ++ ");\n    }\n";
+    } else {
+        s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r0", "col") ++ "] = " ++ X.store(norm("o[n][0]", "0")) ++ ";\n";
+        s = s ++ "        if (r0 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r0", "col + 1u") ++ "] = " ++ X.store(norm("o[n][1]", "0")) ++ ";\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r1", "col") ++ "] = " ++ X.store(norm("o[n][2]", "1")) ++ ";\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r1", "col + 1u") ++ "] = " ++ X.store(norm("o[n][3]", "1")) ++ ";\n    }\n";
+    }
+    return s ++ "#endif\n}\n";
 }
 
 /// CUDA register-accumulator tile: PTX m16n8k16 with `ldmatrix`, query
@@ -915,8 +1168,11 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
     comptime {
         @setEvalBranchQuota(4_000_000);
         attention.validate(att) catch |e| @compileError("attention `" ++ att.name ++ "`: " ++ @errorName(e));
+        if (lang == .wgsl) return if (att.schedule == .row_block) renderThreadKeyWgsl(att) else renderKeyTileWgsl(att);
+        if (att.schedule == .row_block and att.schedule.row_block.dot == .thread_per_key) @compileError("attention `" ++ att.name ++ "`: thread-per-key rows lower to WGSL only");
+        if (att.schedule == .key_tile) @compileError("attention `" ++ att.name ++ "`: the key-tile schedule lowers to WGSL only");
         const d: Dialect = .{ .lang = lang };
-        return preamble(att, d) ++ switch (att.schedule) {
+        const body = switch (att.schedule) {
             .warp_per_query => renderWarpPerQuery(att, d),
             .thread_per_output => renderThreadPerOutput(att, d),
             .row_block => renderRowBlock(att, d),
@@ -925,9 +1181,87 @@ pub fn renderKernel(comptime att: Attention, comptime lang: Lang) []const u8 {
                 .shared => renderMatrixShared(att, d),
                 .registers => renderMatrixRegisters(att, d),
                 .fragments => renderMatrixFragments(att, d),
+                .warp_rows => renderMatrixWarpRows(att, d),
             },
+            .key_tile => unreachable,
         };
+        // Warp-row tiles keep their strided staging loops (fixed trips
+        // measured slower there).
+        const block_strided = att.schedule == .matrix_tile and att.schedule.matrix_tile.accumulate != .warp_rows;
+        return preamble(att, d) ++ if (d.cu()) cudaStaticLoops(body, block_strided) else body;
     }
+}
+
+/// CUDA loop shapes the hand-written kernels had and NVCC does not infer.
+/// A loop from one literal to another (`for (unsigned int c = 0u; c < 2u;
+/// ++c)`) gets `#pragma unroll`, so per-lane arrays stay in registers and
+/// fragment loops are straight-line code. A warp-strided tile loop
+/// `for (unsigned int t = sg; t < N; t += W)` runs N / W times for every
+/// warp: one iteration becomes a block binding `t = sg`, more become an
+/// unrolled fixed-trip loop. Arithmetic and its order are unchanged.
+///
+/// With `block_strided`, a loop `for (unsigned int x = tid; x < N; x += T)`
+/// whose stride T is the block's thread count and divides N runs N / T times
+/// for every thread: it becomes a fully unrolled fixed-trip loop
+/// (`x = tid + pass * T`), so the tile's loads issue together. Matrix-tile
+/// schedules stride every such loop by their thread count.
+pub fn cudaStaticLoops(comptime src: []const u8, comptime block_strided: bool) []const u8 {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var out: []const u8 = "";
+        var it = std.mem.splitScalar(u8, src, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            if (!first) out = out ++ "\n";
+            first = false;
+            out = out ++ staticLoopLine(line, block_strided);
+        }
+        return out;
+    }
+}
+
+fn literalU(comptime text: []const u8) ?u32 {
+    if (text.len < 2 or text[text.len - 1] != 'u') return null;
+    return std.fmt.parseInt(u32, text[0 .. text.len - 1], 10) catch null;
+}
+
+fn staticLoopLine(comptime line: []const u8, comptime block_strided: bool) []const u8 {
+    const trimmed = std.mem.trimStart(u8, line, " ");
+    const indent = line[0 .. line.len - trimmed.len];
+    const head = "for (unsigned int ";
+    if (!std.mem.startsWith(u8, trimmed, head)) return line;
+    const rest = trimmed[head.len..];
+    const eq = std.mem.indexOf(u8, rest, " = ") orelse return line;
+    const name = rest[0..eq];
+    const semi = std.mem.indexOfScalarPos(u8, rest, eq, ';') orelse return line;
+    const start = rest[eq + 3 .. semi];
+    const cond_prefix = " " ++ name ++ " < ";
+    if (!std.mem.startsWith(u8, rest[semi + 1 ..], cond_prefix)) return line;
+    const cond_at = semi + 1 + cond_prefix.len;
+    const semi2 = std.mem.indexOfScalarPos(u8, rest, cond_at, ';') orelse return line;
+    const bound = literalU(rest[cond_at..semi2]) orelse return line;
+    if (literalU(start) != null) return indent ++ "#pragma unroll\n" ++ line;
+    // `for (unsigned int x = tid; x < N; x += T) {` (thread-strided tiles)
+    if (block_strided and std.mem.eql(u8, start, "tid")) {
+        const tid_step = " " ++ name ++ " += ";
+        if (!std.mem.startsWith(u8, rest[semi2 + 1 ..], tid_step)) return line;
+        const at = semi2 + 1 + tid_step.len;
+        const end = std.mem.indexOfPos(u8, rest, at, ") {") orelse return line;
+        const threads = literalU(rest[at..end]) orelse return line;
+        if (bound % threads != 0) return line;
+        return indent ++ "#pragma unroll\n" ++ indent ++ fmt("for (unsigned int {s}_pass = 0u; {s}_pass < {d}u; ++{s}_pass) {{ const unsigned int {s} = tid + {s}_pass * {d}u;", .{ name, name, bound / threads, name, name, name, threads }) ++ rest[end + 3 ..];
+    }
+    // `for (unsigned int t = sg; t < N; t += W) {`
+    if (!std.mem.eql(u8, start, "sg")) return line;
+    const step_prefix = " " ++ name ++ " += ";
+    if (!std.mem.startsWith(u8, rest[semi2 + 1 ..], step_prefix)) return line;
+    const step_at = semi2 + 1 + step_prefix.len;
+    const close = std.mem.indexOfPos(u8, rest, step_at, ") {") orelse return line;
+    const step = literalU(rest[step_at..close]) orelse return line;
+    if (bound % step != 0) return line;
+    const tail = rest[close + 3 ..];
+    if (bound == step) return indent ++ "{ const unsigned int " ++ name ++ " = sg;" ++ tail;
+    return indent ++ "#pragma unroll\n" ++ indent ++ fmt("for (unsigned int {s}_pass = 0u; {s}_pass < {d}u; ++{s}_pass) {{ const unsigned int {s} = sg + {s}_pass * {d}u;", .{ name, name, bound / step, name, name, name, step }) ++ tail;
 }
 
 /// Split-K merge `<name>_merge`: joins the stage records in split order.
@@ -991,6 +1325,10 @@ pub fn renderScoreSoftmax(comptime sm: attention.ScoreSoftmax, comptime lang: La
         const d: Dialect = .{ .lang = lang };
         const u = d.uint();
         const T = sm.threads;
+        // CUDA strides by the block's thread count as the original kernel did
+        // (`blockDim.x`; the launch always uses `threads`). NVCC schedules
+        // that loop better than one with a literal step.
+        const stride = if (d.cu()) "blockDim.x" else fmt("{d}u", .{T});
         const W = T / 32;
         var s: []const u8 = d.pick("#include <metal_stdlib>\nusing namespace metal;\n", "#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n");
         s = s ++ "#ifndef ANTFLY_TILE_SCORE_SOFTMAX_PARAMS\n#define ANTFLY_TILE_SCORE_SOFTMAX_PARAMS\nstruct antfly_tile_score_softmax_params {";
@@ -1030,13 +1368,721 @@ pub fn renderScoreSoftmax(comptime sm: attention.ScoreSoftmax, comptime lang: La
             }
         }.f;
         s = s ++ "    float maximum = " ++ d.negInf() ++ ";\n";
-        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {d}u) maximum = ", .{ u, T }) ++ d.fmax("maximum", "(" ++ valid ++ ") ? " ++ load ++ " : " ++ d.negInf()) ++ ";\n";
+        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {s}) maximum = ", .{ u, stride }) ++ d.fmax("maximum", "(" ++ valid ++ ") ? " ++ load ++ " : " ++ d.negInf()) ++ ";\n";
         s = s ++ reduce(.maximum, "maximum");
-        s = s ++ fmt("    float sum = 0.0f;\n    for ({s} key = tid; key < p.width; key += {d}u) {{\n", .{ u, T });
+        s = s ++ fmt("    float sum = 0.0f;\n    for ({s} key = tid; key < p.width; key += {s}) {{\n", .{ u, stride });
         s = s ++ "        const float value = (" ++ valid ++ ") ? " ++ d.exp(sm.exp, d.subtract(sm.rn, load, "maximum")) ++ " : 0.0f;\n";
         s = s ++ "        probabilities[base + key] = value;\n        sum = " ++ d.add(sm.rn, "sum", "value") ++ ";\n    }\n";
         s = s ++ reduce(.sum, "sum");
-        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {d}u) probabilities[base + key] = ", .{ u, T }) ++ "sum > 0.0f ? " ++ d.div(sm.rn, "probabilities[base + key]", "sum") ++ " : 0.0f;\n}\n";
+        s = s ++ fmt("    for ({s} key = tid; key < p.width; key += {s}) probabilities[base + key] = ", .{ u, stride }) ++ "sum > 0.0f ? " ++ d.div(sm.rn, "probabilities[base + key]", "sum") ++ " : 0.0f;\n}\n";
         return s;
     }
 }
+
+const gpu_header = @import("gpu.zig").license_header;
+
+/// WGSL lowering of the `key_tile` schedule, the WebGPU attention kernels.
+/// The bindings and params are the browser runtime's dispatch contract
+/// (`web/webgpu-ops.js`):
+///
+/// - content attention (`position = .none`): q, k, v, a U32 key mask, out;
+///   params q_len, kv_len, heads, kv_heads, head_dim, scale, causal, window,
+///   has_mask. Token rows `[batch, len, heads * head_dim]`, run-time head
+///   size (`head_dim = 0`, at most `max_head_dim`) and grouped heads
+///   (`kv_group = 0`). The causal limit is offset by `kv_len - q_len`
+///   (cached decode): `q_offset = kv_len - q_len`. `window` is the band
+///   width: a key at distance `window` or more is masked, zero masks
+///   nothing (the description's window is `window - 1`).
+/// - shifted relative positions (`position = .shifted`): qc, qp, k, v, pos,
+///   out; params t, heads, width, scale. A fixed head size, no mask.
+///
+/// Scores are `scale * dot` (`scale.apply = .score`); a masked score is the
+/// lowest finite F32, skipped by the fold. Each thread keeps its columns'
+/// accumulators in registers.
+fn renderKeyTileWgsl(comptime att: Attention) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        if (att.schedule != .key_tile) @compileError("attention `" ++ att.name ++ "`: WGSL lowers the key-tile schedule only");
+        const t = att.schedule.key_tile;
+        if (att.scale.source != .param or att.scale.apply != .score) @compileError("WGSL attention: parameter scale on the score");
+        if (att.storage.q != .f32 or att.storage.k != .f32 or att.storage.v != .f32 or att.storage.out != .f32) @compileError("WGSL attention: F32 buffers");
+        const head = gpu_header ++ "// Generated by `zig build tile-kernel-codegen -- --write` from the tile attention description `" ++ att.name ++ "` (lib/tile/src/attention_gpu.zig). Do not edit.\n\n";
+        return head ++ switch (att.position) {
+            .none => wgslContent(att, t),
+            .shifted => wgslShifted(att, t),
+            .disentangled => @compileError("WGSL key-tile attention: disentangled positions are thread-per-key rows"),
+        };
+    }
+}
+
+fn wgslContent(comptime att: Attention, comptime t: attention.KeyTile) []const u8 {
+    if (att.head_dim != 0 or att.kv_group != 0) @compileError("WGSL content attention: run-time head size and grouped heads");
+    if (att.mask.causal != .runtime or !att.mask.window or att.mask.key_padding != .u32) @compileError("WGSL content attention: runtime causal limit, window and U32 key mask");
+    return fmt(
+        \\struct Params {{
+        \\    q_len: u32, kv_len: u32, heads: u32, kv_heads: u32,
+        \\    head_dim: u32, scale: f32, causal: u32, window: u32,
+        \\    has_mask: u32, pad0: u32, pad1: u32, pad2: u32,
+        \\}};
+        \\
+        \\@group(0) @binding(0) var<storage, read> q: array<f32>;
+        \\@group(0) @binding(1) var<storage, read> k: array<f32>;
+        \\@group(0) @binding(2) var<storage, read> v: array<f32>;
+        \\@group(0) @binding(3) var<storage, read> mask: array<u32>;
+        \\@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+        \\@group(0) @binding(5) var<uniform> p: Params;
+        \\
+        \\const NEG: f32 = -3.402823e38;
+        \\var<workgroup> scores: array<f32, {[tile]d}>;
+        \\
+        \\fn visible(i: u32, j: u32, b: u32) -> bool {{
+        \\    let at = i + p.kv_len - p.q_len;
+        \\    if (p.causal != 0u && j > at) {{ return false; }}
+        \\    if (p.window != 0u && max(at, j) - min(at, j) >= p.window) {{ return false; }}
+        \\    return p.has_mask == 0u || mask[b * p.kv_len + j] != 0u;
+        \\}}
+        \\
+        \\@compute @workgroup_size({[keys]d}, {[queries]d})
+        \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+        \\    let h = group.y;
+        \\    let b = group.z;
+        \\    let qi = lid.y;
+        \\    let tx = lid.x;
+        \\    let i = group.x * {[queries]d}u + qi;
+        \\    let live = i < p.q_len;
+        \\    let d = p.head_dim;
+        \\    let kvh = h / (p.heads / p.kv_heads);
+        \\    let q_row = ((b * p.q_len + i) * p.heads + h) * d;
+        \\    var o: array<f32, {[per]d}>;
+        \\    for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = 0.0; }}
+        \\    var m = NEG;
+        \\    var l = 0.0;
+        \\    for (var k0 = 0u; k0 < p.kv_len; k0 += {[keys]d}u) {{
+        \\        let j = k0 + tx;
+        \\        var s = NEG;
+        \\        if (live && j < p.kv_len && visible(i, j, b)) {{
+        \\            let k_row = ((b * p.kv_len + j) * p.kv_heads + kvh) * d;
+        \\            var dot = 0.0;
+        \\            for (var e = 0u; e < d; e++) {{ dot = fma(q[q_row + e], k[k_row + e], dot); }}
+        \\            s = dot * p.scale;
+        \\        }}
+        \\        scores[qi * {[keys]d}u + tx] = s;
+        \\        workgroupBarrier();
+        \\        var mx = m;
+        \\        for (var c = 0u; c < {[keys]d}u; c++) {{ mx = max(mx, scores[qi * {[keys]d}u + c]); }}
+        \\        if (mx > NEG) {{
+        \\            let corr = select(exp(m - mx), 0.0, m <= NEG);
+        \\            var total = 0.0;
+        \\            for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = o[e] * corr; }}
+        \\            for (var c = 0u; c < {[keys]d}u; c++) {{
+        \\                let sc = scores[qi * {[keys]d}u + c];
+        \\                if (sc <= NEG) {{ continue; }}
+        \\                let pr = exp(sc - mx);
+        \\                total += pr;
+        \\                let v_row = ((b * p.kv_len + k0 + c) * p.kv_heads + kvh) * d;
+        \\                for (var e = 0u; e < {[per]d}u; e++) {{
+        \\                    let col = tx + {[keys]d}u * e;
+        \\                    if (col < d) {{ o[e] = fma(pr, v[v_row + col], o[e]); }}
+        \\                }}
+        \\            }}
+        \\            l = l * corr + total;
+        \\            m = mx;
+        \\        }}
+        \\        workgroupBarrier();
+        \\    }}
+        \\    if (!live) {{ return; }}
+        \\    // A row with every key masked attends to nothing.
+        \\    let inv = select(0.0, 1.0 / l, l > 0.0);
+        \\    for (var e = 0u; e < {[per]d}u; e++) {{
+        \\        let col = tx + {[keys]d}u * e;
+        \\        if (col < d) {{ out[q_row + col] = o[e] * inv; }}
+        \\    }}
+        \\}}
+        \\
+    , .{ .name = att.name, .queries = t.queries, .keys = t.keys, .tile = t.queries * t.keys, .per = att.max_head_dim / t.keys });
+}
+
+fn wgslShifted(comptime att: Attention, comptime t: attention.KeyTile) []const u8 {
+    if (att.head_dim == 0 or att.kv_group != 1) @compileError("WGSL relative attention: a fixed head size, no grouped heads");
+    if (att.mask.causal != .none or att.mask.window or att.mask.key_padding != null) @compileError("WGSL relative attention: no mask");
+    return fmt(
+        \\struct Params {{ t: u32, heads: u32, width: u32, scale: f32 }};
+        \\
+        \\@group(0) @binding(0) var<storage, read> qc: array<f32>;
+        \\@group(0) @binding(1) var<storage, read> qp: array<f32>;
+        \\@group(0) @binding(2) var<storage, read> k: array<f32>;
+        \\@group(0) @binding(3) var<storage, read> v: array<f32>;
+        \\@group(0) @binding(4) var<storage, read> pos: array<f32>;
+        \\@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+        \\@group(0) @binding(6) var<uniform> p: Params;
+        \\
+        \\const NEG: f32 = -3.402823e38;
+        \\var<workgroup> scores: array<f32, {[tile]d}>;
+        \\
+        \\@compute @workgroup_size({[keys]d}, {[queries]d})
+        \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+        \\    let h = group.y;
+        \\    let qi = lid.y;
+        \\    let tx = lid.x;
+        \\    let i = group.x * {[queries]d}u + qi;
+        \\    let live = i < p.t;
+        \\    let col = h * {[d]d}u;
+        \\    var o: array<f32, {[per]d}>;
+        \\    for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = 0.0; }}
+        \\    var m = NEG;
+        \\    var l = 0.0;
+        \\    for (var k0 = 0u; k0 < p.t; k0 += {[keys]d}u) {{
+        \\        let j = k0 + tx;
+        \\        var s = NEG;
+        \\        if (live && j < p.t) {{
+        \\            let r = p.t - 1u - i + j;
+        \\            var dot = 0.0;
+        \\            for (var e = 0u; e < {[d]d}u; e++) {{
+        \\                dot = fma(qc[i * p.width + col + e], k[j * p.width + col + e], dot);
+        \\                dot = fma(qp[i * p.width + col + e], pos[r * p.width + col + e], dot);
+        \\            }}
+        \\            s = dot * p.scale;
+        \\        }}
+        \\        scores[qi * {[keys]d}u + tx] = s;
+        \\        workgroupBarrier();
+        \\        var mx = m;
+        \\        for (var c = 0u; c < {[keys]d}u; c++) {{ mx = max(mx, scores[qi * {[keys]d}u + c]); }}
+        \\        if (mx > NEG) {{
+        \\            let corr = select(exp(m - mx), 0.0, m <= NEG);
+        \\            var total = 0.0;
+        \\            for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = o[e] * corr; }}
+        \\            for (var c = 0u; c < {[keys]d}u; c++) {{
+        \\                let sc = scores[qi * {[keys]d}u + c];
+        \\                if (sc <= NEG) {{ continue; }}
+        \\                let pr = exp(sc - mx);
+        \\                total += pr;
+        \\                let row = (k0 + c) * p.width + col;
+        \\                for (var e = 0u; e < {[per]d}u; e++) {{ o[e] = fma(pr, v[row + tx + {[keys]d}u * e], o[e]); }}
+        \\            }}
+        \\            l = l * corr + total;
+        \\            m = mx;
+        \\        }}
+        \\        workgroupBarrier();
+        \\    }}
+        \\    if (!live) {{ return; }}
+        \\    let inv = select(0.0, 1.0 / l, l > 0.0);
+        \\    for (var e = 0u; e < {[per]d}u; e++) {{ out[i * p.width + col + tx + {[keys]d}u * e] = o[e] * inv; }}
+        \\}}
+        \\
+    , .{ .name = att.name, .queries = t.queries, .keys = t.keys, .tile = t.queries * t.keys, .d = att.head_dim, .per = att.head_dim / t.keys });
+}
+
+/// WGSL lowering of thread-per-key rows (`row_block` with `dot =
+/// .thread_per_key`): one 256-thread workgroup per (head, batch, query) in
+/// the browser runtime's dispatch contract (web/webgpu-ops.js), grid
+/// (heads, batch, queries). Each thread scores whole keys with a serial
+/// dot, the maximum and the denominator fold through a workgroup halving
+/// tree, the probabilities are multiplied by `1 / max(sum, floor)`, and the
+/// threads own output columns over every key. The position term and the key
+/// codec select the score:
+///
+/// - `position = .disentangled`: DeBERTa's content, content-to-position and
+///   position-to-content products, a U32 key mask; bindings Q, K, V, Q_r,
+///   K_r, mask, out; params seq_len, num_heads, head_dim, scale.
+/// - `key_codec = .polar4` / `.turbo3`: grouped cached attention over packed
+///   keys and F32 values with the cached-decode causal limit; bindings Q,
+///   packed K words, V, out; params q_len, kv_len, num_heads, num_kv_heads,
+///   head_dim, scale.
+fn renderThreadKeyWgsl(comptime att: Attention) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const r = att.schedule.row_block;
+        if (r.dot != .thread_per_key) @compileError("WGSL row attention: thread-per-key dots only");
+        if (att.softmax.reduce != .tree or att.softmax.normalize != .probabilities or att.softmax.final != .reciprocal or att.softmax.floor != 1e-12 or att.softmax.max_init != .lowest)
+            @compileError("WGSL row attention: a lowest-initialized halving tree and floored reciprocal probabilities");
+        if (att.scale.source != .param or att.scale.apply != .score or att.head_dim != 0) @compileError("WGSL row attention: parameter scale on the score, run-time head size");
+        const head = gpu_header ++ "// Generated by `zig build tile-kernel-codegen -- --write` from the tile attention description `" ++ att.name ++ "` (lib/tile/src/attention_gpu.zig). Do not edit.\n\n";
+        const args = .{ .name = att.name, .wg = 32 * r.warps, .max = r.max_keys };
+        if (att.position == .disentangled) {
+            if (att.kv_group != 1 or att.mask.key_padding != .u32 or att.mask.causal != .none or att.key_codec != .none) @compileError("WGSL disentangled attention: U32 key mask, no grouped heads");
+            return head ++ fmt(deberta_rows, args);
+        }
+        if (att.kv_group != 0 or att.mask.causal != .always or att.mask.key_padding != null) @compileError("WGSL packed-key attention: grouped heads and the cached causal limit");
+        return head ++ switch (att.key_codec) {
+            .polar4 => fmt(polar4_rows, args),
+            .turbo3 => fmt(turbo3_rows, args),
+            .none => @compileError("WGSL row attention: a packed key codec or disentangled positions"),
+        };
+    }
+}
+
+const deberta_rows =
+    \\// DeBERTa disentangled self-attention.
+    \\// out = softmax((Q*K^T + Q*K_r^T + Q_r*K^T) / sqrt(head_dim * 3) + mask) * V
+    \\//
+    \\// Input layout:
+    \\//   Q/K/V:   [batch*seq_len, num_heads*head_dim]
+    \\//   Q_r/K_r: [2*seq_len-1, num_heads*head_dim]
+    \\//   mask:    [batch*seq_len] as u32 (0 = masked/pad, 1 = attend)
+    \\//
+    \\// For pair (qi, ki), rel_idx = qi - ki + seq_len - 1.
+    \\//
+    \\// Dispatch: (num_heads, batch, seq_len) workgroups.
+    \\
+    \\struct Params {{
+    \\    seq_len: u32,
+    \\    num_heads: u32,
+    \\    head_dim: u32,
+    \\    scale: f32,
+    \\}};
+    \\
+    \\@group(0) @binding(0) var<storage, read> Q: array<f32>;
+    \\@group(0) @binding(1) var<storage, read> K: array<f32>;
+    \\@group(0) @binding(2) var<storage, read> V: array<f32>;
+    \\@group(0) @binding(3) var<storage, read> Qr: array<f32>;
+    \\@group(0) @binding(4) var<storage, read> Kr: array<f32>;
+    \\@group(0) @binding(5) var<storage, read> mask: array<u32>;
+    \\@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+    \\@group(0) @binding(7) var<uniform> params: Params;
+    \\
+    \\const WG: u32 = {[wg]d}u;
+    \\const MAX_SEQ: u32 = {[max]d}u;
+    \\
+    \\var<workgroup> scores: array<f32, MAX_SEQ>;
+    \\var<workgroup> reduce_buf: array<f32, WG>;
+    \\
+    \\@compute @workgroup_size(WG)
+    \\fn {[name]s}(
+    \\    @builtin(workgroup_id) wg_id: vec3<u32>,
+    \\    @builtin(local_invocation_index) tid: u32,
+    \\) {{
+    \\    let h = wg_id.x;
+    \\    let b = wg_id.y;
+    \\    let qi = wg_id.z;
+    \\
+    \\    let S = params.seq_len;
+    \\    let H = params.num_heads;
+    \\    let D = params.head_dim;
+    \\    let stride = H * D;
+    \\    let rel_base = S - 1u;
+    \\
+    \\    let q_base = (b * S + qi) * stride + h * D;
+    \\
+    \\    var local_max: f32 = -3.402823466e+38;
+    \\
+    \\    for (var ki = tid; ki < S; ki += WG) {{
+    \\        let rel_idx = qi + rel_base - ki;
+    \\        let k_base = (b * S + ki) * stride + h * D;
+    \\        let rel_base_off = rel_idx * stride + h * D;
+    \\
+    \\        var cc: f32 = 0.0;
+    \\        var c2p: f32 = 0.0;
+    \\        var p2c: f32 = 0.0;
+    \\        for (var d: u32 = 0u; d < D; d++) {{
+    \\            let qv = Q[q_base + d];
+    \\            let kv = K[k_base + d];
+    \\            cc += qv * kv;
+    \\            c2p += qv * Kr[rel_base_off + d];
+    \\            p2c += Qr[rel_base_off + d] * kv;
+    \\        }}
+    \\
+    \\        var score = (cc + c2p + p2c) * params.scale;
+    \\        if (mask[b * S + ki] == 0u) {{
+    \\            score = -3.402823466e+38;
+    \\        }}
+    \\
+    \\        scores[ki] = score;
+    \\        local_max = max(local_max, score);
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_max;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] = max(reduce_buf[tid], reduce_buf[tid + s]);
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let row_max = reduce_buf[0];
+    \\
+    \\    var local_sum: f32 = 0.0;
+    \\    for (var ki = tid; ki < S; ki += WG) {{
+    \\        let e = exp(scores[ki] - row_max);
+    \\        scores[ki] = e;
+    \\        local_sum += e;
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_sum;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] += reduce_buf[tid + s];
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+    \\
+    \\    for (var ki = tid; ki < S; ki += WG) {{
+    \\        scores[ki] *= inv_sum;
+    \\    }}
+    \\    workgroupBarrier();
+    \\
+    \\    let out_base = (b * S + qi) * stride + h * D;
+    \\    for (var d = tid; d < D; d += WG) {{
+    \\        var acc: f32 = 0.0;
+    \\        for (var vi: u32 = 0u; vi < S; vi++) {{
+    \\            acc += scores[vi] * V[(b * S + vi) * stride + h * D + d];
+    \\        }}
+    \\        out[out_base + d] = acc;
+    \\    }}
+    \\}}
+    \\
+;
+
+const polar4_rows =
+    \\// Fused GQA cached attention with polar4-packed keys and f32 values.
+    \\//
+    \\// Q layout: [batch*q_len, num_heads*head_dim] f32
+    \\// K layout: [batch*kv_len, (num_kv_heads*head_dim)/2] packed polar4 bytes
+    \\// V layout: [batch*kv_len, num_kv_heads*head_dim] f32
+    \\// Output: [batch*q_len, num_heads*head_dim] f32
+    \\
+    \\struct Params {{
+    \\    q_len: u32,
+    \\    kv_len: u32,
+    \\    num_heads: u32,
+    \\    num_kv_heads: u32,
+    \\    head_dim: u32,
+    \\    scale: f32,
+    \\}};
+    \\
+    \\@group(0) @binding(0) var<storage, read> Q: array<f32>;
+    \\@group(0) @binding(1) var<storage, read> K_polar4_words: array<u32>;
+    \\@group(0) @binding(2) var<storage, read> V: array<f32>;
+    \\@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+    \\@group(0) @binding(4) var<uniform> params: Params;
+    \\
+    \\const WG: u32 = {[wg]d}u;
+    \\const MAX_KV: u32 = {[max]d}u;
+    \\
+    \\var<workgroup> scores: array<f32, MAX_KV>;
+    \\var<workgroup> reduce_buf: array<f32, WG>;
+    \\
+    \\fn decode_polar4_code(code: u32) -> f32 {{
+    \\    return f32(code & 0x0fu) / 7.5 - 1.0;
+    \\}}
+    \\
+    \\fn load_polar4_byte(byte_index: u32) -> u32 {{
+    \\    let word = K_polar4_words[byte_index >> 2u];
+    \\    let shift = (byte_index & 3u) * 8u;
+    \\    return (word >> shift) & 0xffu;
+    \\}}
+    \\
+    \\fn load_polar4_value(byte_index: u32, high_nibble: bool) -> f32 {{
+    \\    let packed_byte = load_polar4_byte(byte_index);
+    \\    let code = select(packed_byte & 0x0fu, (packed_byte >> 4u) & 0x0fu, high_nibble);
+    \\    return decode_polar4_code(code);
+    \\}}
+    \\
+    \\@compute @workgroup_size(WG)
+    \\fn {[name]s}(
+    \\    @builtin(workgroup_id) wg_id: vec3<u32>,
+    \\    @builtin(local_invocation_index) tid: u32,
+    \\) {{
+    \\    let h = wg_id.x;
+    \\    let b = wg_id.y;
+    \\    let qi = wg_id.z;
+    \\
+    \\    let Q_LEN = params.q_len;
+    \\    let KV_LEN = params.kv_len;
+    \\    let H_q = params.num_heads * params.head_dim;
+    \\    let H_kv = params.num_kv_heads * params.head_dim;
+    \\    let K_ROW_BYTES = H_kv >> 1u;
+    \\    let D = params.head_dim;
+    \\    let heads_per_group = params.num_heads / params.num_kv_heads;
+    \\    let kv_h = h / heads_per_group;
+    \\    let kv_head_off = kv_h * D;
+    \\
+    \\    let abs_pos = KV_LEN - Q_LEN + qi;
+    \\    let q_base = (b * Q_LEN + qi) * H_q + h * D;
+    \\
+    \\    var local_max: f32 = -3.402823466e+38;
+    \\
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        if (ki > abs_pos) {{
+    \\            scores[ki] = -3.402823466e+38;
+    \\            continue;
+    \\        }}
+    \\
+    \\        var dot: f32 = 0.0;
+    \\        let k_row_byte_base = (b * KV_LEN + ki) * K_ROW_BYTES;
+    \\        for (var d: u32 = 0u; d < D; d++) {{
+    \\            let value_index = kv_head_off + d;
+    \\            let k_byte_index = k_row_byte_base + (value_index >> 1u);
+    \\            let k_value = load_polar4_value(k_byte_index, (value_index & 1u) != 0u);
+    \\            dot += Q[q_base + d] * k_value;
+    \\        }}
+    \\        dot *= params.scale;
+    \\
+    \\        scores[ki] = dot;
+    \\        local_max = max(local_max, dot);
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_max;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] = max(reduce_buf[tid], reduce_buf[tid + s]);
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let row_max = reduce_buf[0];
+    \\
+    \\    var local_sum: f32 = 0.0;
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        let e = exp(scores[ki] - row_max);
+    \\        scores[ki] = e;
+    \\        local_sum += e;
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_sum;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] += reduce_buf[tid + s];
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+    \\
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        scores[ki] *= inv_sum;
+    \\    }}
+    \\    workgroupBarrier();
+    \\
+    \\    let out_base = (b * Q_LEN + qi) * H_q + h * D;
+    \\    for (var d = tid; d < D; d += WG) {{
+    \\        var acc: f32 = 0.0;
+    \\        for (var vi: u32 = 0u; vi < KV_LEN; vi++) {{
+    \\            acc += scores[vi] * V[(b * KV_LEN + vi) * H_kv + kv_head_off + d];
+    \\        }}
+    \\        out[out_base + d] = acc;
+    \\    }}
+    \\}}
+    \\
+;
+
+const turbo3_rows =
+    \\// Fused GQA cached attention with turbo3-packed keys and f32 values.
+    \\//
+    \\// Q layout: [batch*q_len, num_heads*head_dim] f32
+    \\// K layout: [batch*kv_len, ceil(num_kv_heads*head_dim*3/8) + ceil(num_kv_heads*32/8)]
+    \\// packed 3-bit codes followed by one 32-bit residual sketch per KV head.
+    \\// V layout: [batch*kv_len, num_kv_heads*head_dim] f32
+    \\// Output: [batch*q_len, num_heads*head_dim] f32
+    \\
+    \\struct Params {{
+    \\    q_len: u32,
+    \\    kv_len: u32,
+    \\    num_heads: u32,
+    \\    num_kv_heads: u32,
+    \\    head_dim: u32,
+    \\    scale: f32,
+    \\}};
+    \\
+    \\@group(0) @binding(0) var<storage, read> Q: array<f32>;
+    \\@group(0) @binding(1) var<storage, read> K_turbo3_words: array<u32>;
+    \\@group(0) @binding(2) var<storage, read> V: array<f32>;
+    \\@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+    \\@group(0) @binding(4) var<uniform> params: Params;
+    \\
+    \\const WG: u32 = {[wg]d}u;
+    \\const MAX_KV: u32 = {[max]d}u;
+    \\const TURBO3_RESIDUAL_BITS_PER_HEAD: u32 = 32u;
+    \\const TURBO3_RESIDUAL_SCALE: f32 = 0.125;
+    \\
+    \\var<workgroup> scores: array<f32, MAX_KV>;
+    \\var<workgroup> reduce_buf: array<f32, WG>;
+    \\
+    \\fn decode_turbo3_code(code: u32) -> f32 {{
+    \\    return f32(code & 0x07u) / 3.5 - 1.0;
+    \\}}
+    \\
+    \\fn load_turbo3_byte(byte_index: u32) -> u32 {{
+    \\    let word = K_turbo3_words[byte_index >> 2u];
+    \\    let shift = (byte_index & 3u) * 8u;
+    \\    return (word >> shift) & 0xffu;
+    \\}}
+    \\
+    \\fn load_turbo3_code(row_byte_base: u32, value_index: u32) -> u32 {{
+    \\    let bit_offset = value_index * 3u;
+    \\    let byte_index = row_byte_base + (bit_offset >> 3u);
+    \\    let shift = bit_offset & 7u;
+    \\    var bits = load_turbo3_byte(byte_index) >> shift;
+    \\    if (shift > 5u) {{
+    \\        bits |= load_turbo3_byte(byte_index + 1u) << (8u - shift);
+    \\    }}
+    \\    return bits & 0x07u;
+    \\}}
+    \\
+    \\fn load_residual_sign(residual_byte_base: u32, kv_h: u32, projection: u32) -> f32 {{
+    \\    let bit_index = kv_h * TURBO3_RESIDUAL_BITS_PER_HEAD + projection;
+    \\    let bit = (load_turbo3_byte(residual_byte_base + (bit_index >> 3u)) >> (bit_index & 7u)) & 1u;
+    \\    return select(-1.0, 1.0, bit != 0u);
+    \\}}
+    \\
+    \\fn mul32_hi(a: u32, b: u32) -> u32 {{
+    \\    let a_lo = a & 0xffffu;
+    \\    let a_hi = a >> 16u;
+    \\    let b_lo = b & 0xffffu;
+    \\    let b_hi = b >> 16u;
+    \\    let p0 = a_lo * b_lo;
+    \\    let p1 = a_lo * b_hi;
+    \\    let p2 = a_hi * b_lo;
+    \\    let p3 = a_hi * b_hi;
+    \\    let carry = ((p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu)) >> 16u;
+    \\    return p3 + (p1 >> 16u) + (p2 >> 16u) + carry;
+    \\}}
+    \\
+    \\fn mul_u64_const(x: vec2<u32>, c_lo: u32, c_hi: u32) -> vec2<u32> {{
+    \\    let lo = x.x * c_lo;
+    \\    let hi = mul32_hi(x.x, c_lo) + x.x * c_hi + x.y * c_lo;
+    \\    return vec2<u32>(lo, hi);
+    \\}}
+    \\
+    \\fn shr_u64(x: vec2<u32>, n: u32) -> vec2<u32> {{
+    \\    if (n == 0u) {{
+    \\        return x;
+    \\    }}
+    \\    if (n < 32u) {{
+    \\        return vec2<u32>((x.x >> n) | (x.y << (32u - n)), x.y >> n);
+    \\    }}
+    \\    if (n == 32u) {{
+    \\        return vec2<u32>(x.y, 0u);
+    \\    }}
+    \\    return vec2<u32>(x.y >> (n - 32u), 0u);
+    \\}}
+    \\
+    \\fn xor_u64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {{
+    \\    return vec2<u32>(a.x ^ b.x, a.y ^ b.y);
+    \\}}
+    \\
+    \\fn random_sign(head: u32, projection: u32, dim: u32) -> f32 {{
+    \\    var x = mul_u64_const(vec2<u32>(head + 1u, 0u), 0x7f4a7c15u, 0x9e3779b9u);
+    \\    x = xor_u64(x, mul_u64_const(vec2<u32>(projection + 1u, 0u), 0x1ce4e5b9u, 0xbf58476du));
+    \\    x = xor_u64(x, mul_u64_const(vec2<u32>(dim + 1u, 0u), 0x133111ebu, 0x94d049bbu));
+    \\    x = xor_u64(x, shr_u64(x, 30u));
+    \\    x = mul_u64_const(x, 0x1ce4e5b9u, 0xbf58476du);
+    \\    x = xor_u64(x, shr_u64(x, 27u));
+    \\    x = mul_u64_const(x, 0x133111ebu, 0x94d049bbu);
+    \\    x = xor_u64(x, shr_u64(x, 31u));
+    \\    return select(-1.0, 1.0, (x.x & 1u) == 0u);
+    \\}}
+    \\
+    \\@compute @workgroup_size(WG)
+    \\fn {[name]s}(
+    \\    @builtin(workgroup_id) wg_id: vec3<u32>,
+    \\    @builtin(local_invocation_index) tid: u32,
+    \\) {{
+    \\    let h = wg_id.x;
+    \\    let b = wg_id.y;
+    \\    let qi = wg_id.z;
+    \\
+    \\    let Q_LEN = params.q_len;
+    \\    let KV_LEN = params.kv_len;
+    \\    let H_q = params.num_heads * params.head_dim;
+    \\    let H_kv = params.num_kv_heads * params.head_dim;
+    \\    let BASE_K_ROW_BYTES = (H_kv * 3u + 7u) >> 3u;
+    \\    let RESIDUAL_K_ROW_BYTES = (params.num_kv_heads * TURBO3_RESIDUAL_BITS_PER_HEAD + 7u) >> 3u;
+    \\    let K_ROW_BYTES = BASE_K_ROW_BYTES + RESIDUAL_K_ROW_BYTES;
+    \\    let D = params.head_dim;
+    \\    let heads_per_group = params.num_heads / params.num_kv_heads;
+    \\    let kv_h = h / heads_per_group;
+    \\    let kv_head_off = kv_h * D;
+    \\
+    \\    let abs_pos = KV_LEN - Q_LEN + qi;
+    \\    let q_base = (b * Q_LEN + qi) * H_q + h * D;
+    \\
+    \\    var projected_query: array<f32, 32>;
+    \\    for (var projection: u32 = 0u; projection < TURBO3_RESIDUAL_BITS_PER_HEAD; projection++) {{
+    \\        var projection_acc: f32 = 0.0;
+    \\        for (var d: u32 = 0u; d < D; d++) {{
+    \\            projection_acc += random_sign(kv_h, projection, d) * Q[q_base + d];
+    \\        }}
+    \\        projected_query[projection] = projection_acc;
+    \\    }}
+    \\
+    \\    var local_max: f32 = -3.402823466e+38;
+    \\
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        if (ki > abs_pos) {{
+    \\            scores[ki] = -3.402823466e+38;
+    \\            continue;
+    \\        }}
+    \\
+    \\        let k_row_byte_base = (b * KV_LEN + ki) * K_ROW_BYTES;
+    \\        let residual_byte_base = k_row_byte_base + BASE_K_ROW_BYTES;
+    \\        var base_dot: f32 = 0.0;
+    \\        for (var d: u32 = 0u; d < D; d++) {{
+    \\            let value_index = kv_head_off + d;
+    \\            let k_value = decode_turbo3_code(load_turbo3_code(k_row_byte_base, value_index));
+    \\            base_dot += Q[q_base + d] * k_value;
+    \\        }}
+    \\
+    \\        var residual_dot: f32 = 0.0;
+    \\        for (var projection: u32 = 0u; projection < TURBO3_RESIDUAL_BITS_PER_HEAD; projection++) {{
+    \\            residual_dot += load_residual_sign(residual_byte_base, kv_h, projection) * projected_query[projection];
+    \\        }}
+    \\        residual_dot /= f32(TURBO3_RESIDUAL_BITS_PER_HEAD);
+    \\
+    \\        var dot = base_dot + TURBO3_RESIDUAL_SCALE * residual_dot;
+    \\        dot *= params.scale;
+    \\
+    \\        scores[ki] = dot;
+    \\        local_max = max(local_max, dot);
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_max;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] = max(reduce_buf[tid], reduce_buf[tid + s]);
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let row_max = reduce_buf[0];
+    \\
+    \\    var local_sum: f32 = 0.0;
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        let e = exp(scores[ki] - row_max);
+    \\        scores[ki] = e;
+    \\        local_sum += e;
+    \\    }}
+    \\
+    \\    reduce_buf[tid] = local_sum;
+    \\    workgroupBarrier();
+    \\
+    \\    for (var s = WG >> 1u; s > 0u; s >>= 1u) {{
+    \\        if (tid < s) {{
+    \\            reduce_buf[tid] += reduce_buf[tid + s];
+    \\        }}
+    \\        workgroupBarrier();
+    \\    }}
+    \\    let inv_sum = 1.0 / max(reduce_buf[0], 1e-12);
+    \\
+    \\    for (var ki = tid; ki < KV_LEN; ki += WG) {{
+    \\        scores[ki] *= inv_sum;
+    \\    }}
+    \\    workgroupBarrier();
+    \\
+    \\    let out_base = (b * Q_LEN + qi) * H_q + h * D;
+    \\    for (var d = tid; d < D; d += WG) {{
+    \\        var acc: f32 = 0.0;
+    \\        for (var vi: u32 = 0u; vi < KV_LEN; vi++) {{
+    \\            acc += scores[vi] * V[(b * KV_LEN + vi) * H_kv + kv_head_off + d];
+    \\        }}
+    \\        out[out_base + d] = acc;
+    \\    }}
+    \\}}
+    \\
+;

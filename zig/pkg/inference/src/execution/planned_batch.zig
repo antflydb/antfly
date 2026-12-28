@@ -46,6 +46,11 @@ pub const PlannedBatch = struct {
     cb: ComputeBackend,
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
+    /// Recurrent layers' state of each sequence a recurrent model's steps
+    /// serve (Qwen 3.5): copies of its eager state, two slots per layer
+    /// (`gpt.PlainRecurrentState`). A sequence whose step runs eagerly gets
+    /// its state written back first (`yieldRows`).
+    recurrent: std.AutoHashMapUnmanaged(Key, *Recurrent) = .empty,
     rows: Rows = .wide,
     /// Steps run; with plan stats requested they are logged every 64, since
     /// a server's batch lives until shutdown.
@@ -54,6 +59,10 @@ pub const PlannedBatch = struct {
     /// A decode state's process-unique identity: manager addresses and
     /// sequence ids recur across requests.
     const Key = u64;
+
+    const Recurrent = struct {
+        state: gpt_arch.PlainRecurrentState,
+    };
 
     /// How a step's rows reach the backend.
     pub const Rows = enum {
@@ -90,6 +99,9 @@ pub const PlannedBatch = struct {
         var it = self.caches.valueIterator();
         while (it.next()) |cache| self.dropCache(cache.*);
         self.caches.deinit(self.allocator);
+        var states = self.recurrent.valueIterator();
+        while (states.next()) |entry| self.dropRecurrent(entry.*);
+        self.recurrent.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -98,16 +110,65 @@ pub const PlannedBatch = struct {
         self.allocator.destroy(cache);
     }
 
+    fn dropRecurrent(self: *PlannedBatch, entry: *Recurrent) void {
+        entry.state.deinit(&self.cb);
+        self.allocator.destroy(entry);
+    }
+
     /// Whether every item is one decode row of a paged sequence a planned
-    /// step serves.
+    /// step serves. A recurrent model (Qwen 3.5) is served when each item
+    /// keeps its recurrent state; its rows run one at a time.
     pub fn serves(config: *const gpt_mod.Config, items: []const decode_batch.Item) bool {
-        if (items.len == 0 or items.len > max_rows or !gpt_arch.plainKvServes(config)) return false;
+        const recurrent = gpt_arch.qwen35PlainStepServes(config);
+        if (items.len == 0 or items.len > max_rows or !(gpt_arch.plainKvServes(config) or recurrent)) return false;
         for (items) |item| {
             const state = item.state;
             if (item.query_sequence_len != 1 or item.kv_position_offset != 0 or item.total_sequence_len == 0 or item.kv_sequence_len != item.total_sequence_len) return false;
             if (state.kv_manager == null or state.sequence_id == null or state.pool_id == null or state.selection_capture_enabled) return false;
+            if (recurrent and state.recurrent_state_cache == null) return false;
+            if (!recurrent and (state.qwen3vl_mrope_position_delta orelse 0) != 0) return false;
         }
         return true;
+    }
+
+    /// Before `items` take an eager step: each sequence's recurrent state
+    /// goes back to its eager cache and its slots are dropped, so the eager
+    /// step reads the state the planned steps left. A later planned step
+    /// copies it again.
+    pub fn yieldRows(self: *PlannedBatch, items: []const decode_batch.Item) !void {
+        for (items) |item| try self.yieldState(item.state);
+    }
+
+    pub fn yieldState(self: *PlannedBatch, state: *NativeDecodeState) !void {
+        if (self.recurrent.count() == 0) return;
+        const key: Key = decode_state_runtime.batchIdentity(state);
+        const removed = self.recurrent.fetchRemove(key) orelse return;
+        defer self.dropRecurrent(removed.value);
+        try removed.value.state.writeBack(&self.cb);
+    }
+
+    /// The recurrent slots of `state`, copied from its eager cache on the
+    /// sequence's first planned step at row `position`. Null when the
+    /// backend keeps no device state to copy.
+    fn recurrentFor(self: *PlannedBatch, config: *const gpt_mod.Config, state: *NativeDecodeState, position: usize) !?*gpt_arch.PlainRecurrentState {
+        const key: Key = decode_state_runtime.batchIdentity(state);
+        if (self.recurrent.get(key)) |entry| {
+            if (entry.state.committed == position) return &entry.state;
+            // A step this batch did not run moved the sequence: its eager
+            // state is the current one.
+            _ = self.recurrent.remove(key);
+            self.dropRecurrent(entry);
+        }
+        const cache = if (state.recurrent_state_cache) |*value| value else return null;
+        const entry = try self.allocator.create(Recurrent);
+        errdefer self.allocator.destroy(entry);
+        entry.* = .{ .state = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, config, cache, position)) orelse {
+            self.allocator.destroy(entry);
+            return null;
+        } };
+        errdefer entry.state.deinit(&self.cb);
+        try self.recurrent.put(self.allocator, key, entry);
+        return &entry.state;
     }
 
     fn cacheFor(self: *PlannedBatch, config: *const gpt_mod.Config, state: anytype) !*gpt_arch.PlainKvCache {
@@ -138,7 +199,11 @@ pub const PlannedBatch = struct {
             stale[count] = entry.key_ptr.*;
             count += 1;
         }
-        for (stale[0..count]) |key| if (self.caches.fetchRemove(key)) |removed| self.dropCache(removed.value);
+        for (stale[0..count]) |key| {
+            if (self.caches.fetchRemove(key)) |removed| self.dropCache(removed.value);
+            // Its sequence left the batch: nothing reads these slots again.
+            if (self.recurrent.fetchRemove(key)) |removed| self.dropRecurrent(removed.value);
+        }
     }
 
     /// Sorts `perm` (initially identity) by each row's sequence's stable
@@ -195,6 +260,22 @@ pub const PlannedBatch = struct {
             sorted_ids[row] = ids[orig];
         }
         self.prune(caches[0..items.len]);
+        if (gpt_arch.qwen35PlainStepServes(config)) {
+            var states: [max_rows]*gpt_arch.PlainRecurrentState = undefined;
+            var deltas: [max_rows]i64 = undefined;
+            for (perm[0..items.len], 0..) |orig, row| {
+                const state = items[orig].state;
+                states[row] = (try self.recurrentFor(config, state, positions[row])) orelse return error.UnsupportedOperation;
+                deltas[row] = state.qwen3vl_mrope_position_delta orelse 0;
+            }
+            const out = try self.forwardRecurrent(allocator, config, caches[0..items.len], states[0..items.len], deltas[0..items.len], positions[0..items.len], sorted_ids[0..items.len]);
+            self.steps += 1;
+            if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
+            return unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
+                allocator.free(out);
+                return err;
+            };
+        }
         const out = switch (self.rows) {
             .wide => try self.forwardRows(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
             .each => try self.forwardEach(allocator, config, caches[0..items.len], positions[0..items.len], sorted_ids[0..items.len]),
@@ -205,6 +286,45 @@ pub const PlannedBatch = struct {
             allocator.free(out);
             return err;
         };
+    }
+
+    /// A recurrent model's rows, one planned step each: the single-sequence
+    /// step (`plain_kv`, `plain_recurrent`, the M-RoPE text position delta)
+    /// that a batch-1 planned decode takes. Each recurrent state parity is
+    /// its own recording.
+    fn forwardRecurrent(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, caches: []const *gpt_arch.PlainKvCache, states: []const *gpt_arch.PlainRecurrentState, deltas: []const i64, positions: []const usize, ids: []const i64) ![]f32 {
+        var joined: ?[]f32 = null;
+        errdefer if (joined) |rows| allocator.free(rows);
+        var backend = self.plan.backend();
+        for (caches, states, deltas, positions, ids, 0..) |cache, state, delta, start, id, row| {
+            const length = start + 1;
+            cache.positions = start;
+            const ctx = gpt_arch.DecodeContext{ .total_sequence_len = length, .query_sequence_len = 1, .kv_sequence_len = length, .plain_kv = cache, .plain_recurrent = state, .position_delta = delta };
+            const token = [_]i64{id};
+            var attempt: usize = 0;
+            const one = attempts: while (true) : (attempt += 1) {
+                self.plan.beginStepShifted(plan_mod.key("gpt-plain-recurrent-row", &.{start % 2}), start, length, delta);
+                const failure: anyerror = blk: {
+                    const out = gpt_arch.forward(&backend, allocator, config.*, &token, 1, 1, &ctx) catch |err| break :blk err;
+                    self.plan.end() catch |err| {
+                        allocator.free(out);
+                        break :blk err;
+                    };
+                    break :attempts out;
+                };
+                self.plan.abandon();
+                if (self.plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+                if (failure == error.PlanDiverged and attempt == 0) continue;
+                return failure;
+            };
+            cache.positions = length;
+            state.committed = length;
+            defer allocator.free(one);
+            if (joined == null) joined = try allocator.alloc(f32, one.len * caches.len);
+            if (joined.?.len != one.len * caches.len) return error.InvalidBatchDecodeState;
+            @memcpy(joined.?[row * one.len ..][0..one.len], one);
+        }
+        return joined.?;
     }
 
     /// `forwardRows` over one row at a time, joined in row order.
@@ -263,6 +383,24 @@ pub const PlannedBatch = struct {
 };
 
 const NativeDecodeState = @import("decode_state_runtime.zig").NativeDecodeState;
+
+var declines_logged: std.atomic.Value(u32) = .init(0);
+
+/// `ANTFLY_INFERENCE_PLAN_STATS=1`: the first few decode steps a planned
+/// batch did not take, with what each row lacked or the error its step
+/// declined with.
+pub fn noteDecline(items: []const decode_batch.Item, err: ?anyerror) void {
+    if (!plan_mod.stats_requested() or declines_logged.fetchAdd(1, .monotonic) >= 8) return;
+    for (items, 0..) |item, row| {
+        const state = item.state;
+        std.log.info("planned batch: declined row {d}/{d} err={s} query={d} offset={d} total={d} kv={d} manager={} sequence={} pool={} capture={} recurrent={} delta={d}", .{
+            row,                                         items.len,               if (err) |e| @errorName(e) else "serves=false", item.query_sequence_len,
+            item.kv_position_offset,                     item.total_sequence_len, item.kv_sequence_len,                           state.kv_manager != null,
+            state.sequence_id != null,                   state.pool_id != null,   state.selection_capture_enabled,                state.recurrent_state_cache != null,
+            state.qwen3vl_mrope_position_delta orelse 0,
+        });
+    }
+}
 
 fn testItem(state: *NativeDecodeState, total_sequence_len: usize) decode_batch.Item {
     return .{

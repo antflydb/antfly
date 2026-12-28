@@ -29,6 +29,7 @@ import (
 
 	"github.com/antflydb/antfly/go/pkg/sdk/admin/oapi"
 	"github.com/antflydb/antfly/go/pkg/sdk/admission"
+	"github.com/antflydb/antfly/go/pkg/sdk/internal/hybridtls"
 )
 
 const (
@@ -2627,10 +2628,10 @@ func NewStandbyClientWithAdmission(baseURL string, doer HTTPRequestDoer, policy 
 	standard, isStandard := doer.(*http.Client)
 	owned := doer == nil || (isStandard && standard == nil)
 	if owned && policy == nil {
-		// Retain the default client's timeout and transport for long-running standby calls.
-		client := *http.DefaultClient
+		// Keep long-running standby calls free of an operation timeout.
+		client := hybridtls.DefaultClient()
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		doer = &client
+		doer = client
 	}
 	bounded, err := admission.Optional(doer, policy)
 	if err != nil {

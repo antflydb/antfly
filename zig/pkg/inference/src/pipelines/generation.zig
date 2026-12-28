@@ -25,6 +25,7 @@ const pending_step = @import("../execution/decoder_pending_step.zig");
 const decoder_prefill = @import("../execution/decoder_prefill.zig");
 const lookup = @import("prompt_lookup.zig");
 const speculative_activation = @import("../execution/speculative_activation.zig");
+const planned_speculation = @import("../execution/planned_speculation.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const decoder_forward = @import("../execution/decoder_forward.zig");
 const std = @import("std");
@@ -490,6 +491,10 @@ pub const GenerationConfig = struct {
     /// True when speculative decoding was requested even if policy prevents
     /// loading or using the draft backend.
     speculation_requested: bool = false,
+    /// Speculation is expected to run as planned rounds
+    /// (`plannedSpeculationRequested`); storage may then keep only the
+    /// sliding window.
+    planned_speculation: bool = false,
     /// Production policy for speculative decoding when a draft model is present.
     speculation_policy: SpeculationPolicy = .auto,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
@@ -2261,7 +2266,30 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
         .compaction = config.cache_compaction_ratio != null,
         .speculation = config.speculation_requested,
         .draft = config.draft_model != null,
+        .planned_speculation = config.planned_speculation,
     };
+}
+
+/// Whether a request's draft belongs to the planned route: a Gemma 4
+/// assistant drafting plain greedy text for a target that decodes through
+/// planned steps on Metal or CUDA (the static half of
+/// `plannedSpeculationServes`). On that route speculation is planned rounds
+/// when `plannedSpeculationOptIn`, else planned greedy decode without
+/// drafts; neither reads rejected history.
+pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Config, draft: ?gpt_mod.Config, config: GenerationConfig) bool {
+    const draft_config = draft orelse return false;
+    if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
+    if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
+    if (draft_config.sliding_window > target.sliding_window) return false;
+    return gpt_arch.plainKvServes(&target) and std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+}
+
+/// Planned speculative rounds are slower than planned greedy decode at every
+/// measured context (docs/design/inference/plan-execution.md, "Planned
+/// speculative rounds on Metal"), so they run only when asked for
+/// (`ANTFLY_INFERENCE_PLANNED_SPECULATION=1`).
+pub fn plannedSpeculationOptIn() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_SPECULATION", false);
 }
 
 const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;
@@ -3353,9 +3381,15 @@ pub const NativeGenerationPipeline = struct {
             draft_is_gemma4_mtp and
             self.cb.kind() == .metal and
             !gemma4MtpMetalAutoEnabled();
+        // Planned rounds verify with one-row steps, which a qLen=1-only
+        // target decode serves.
         const target_speculative_verification_unavailable =
-            !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
+            !config.planned_speculation and !supportsSpeculativeTargetVerification(self.cb.kind(), self.gpt_config);
+        // On the planned route a draft runs only as opted-in planned rounds;
+        // otherwise the request decodes as planned greedy steps.
+        const planned_greedy_preferred = config.planned_speculation and !plannedSpeculationOptIn();
         const use_speculative = speculation_policy != .off and
+            !planned_greedy_preferred and
             !mtp_auto_uncalibrated and
             !mtp_auto_too_short and
             !mtp_metal_auto_disabled and
@@ -4070,6 +4104,8 @@ pub const NativeGenerationPipeline = struct {
                 speculative_stats.mtp_disabled_reason = "target_missing_shared_kv_metadata";
             } else if (speculation_policy == .off) {
                 speculative_stats.mtp_disabled_reason = "speculation_policy_off";
+            } else if (planned_greedy_preferred) {
+                speculative_stats.mtp_disabled_reason = "planned_speculation_opt_in";
             } else if (mtp_auto_uncalibrated) {
                 speculative_stats.mtp_disabled_reason = "speculation_calibration_required";
             } else if (mtp_auto_too_short) {
@@ -4342,7 +4378,25 @@ pub const NativeGenerationPipeline = struct {
                 first_is_eos,
                 first_outcome.grammar_complete,
             );
-            if (use_gemma4_mtp and enter_speculative_loop) {
+            var planned_mtp: ?PlannedMtp = if (use_gemma4_mtp and enter_speculative_loop and self.plannedSpeculationServes(
+                config,
+                decode_state,
+                if (token_table) |*tt| tt else null,
+                &json_grammar,
+                if (gbnf_grammar != null) &(gbnf_grammar.?) else null,
+            ))
+                try self.makePlannedMtp(&draft_pipeline.cb, draft_gpt_config, &mtp_activation)
+            else
+                null;
+            defer if (planned_mtp) |planned| {
+                self.cb.free(planned.activation);
+                _ = self.cb.attachCompanionWeights(planned_speculation.companion_prefix, null) catch false;
+            };
+            if (planned_mtp != null) speculative_stats.mtp_graph_replay_status = "planned";
+            // Storage chosen for planned rounds (a window ring or store) cannot
+            // serve the non-plan rounds, which read rejected history.
+            if (config.planned_speculation and planned_mtp == null and use_gemma4_mtp and enter_speculative_loop) return error.PlannedSpeculationUnavailable;
+            if (use_gemma4_mtp and enter_speculative_loop and planned_mtp == null) {
                 var accepted_decoder = self.physicalDecoder();
                 mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
             }
@@ -4396,7 +4450,9 @@ pub const NativeGenerationPipeline = struct {
 
                     const round_trace = enableGemma4MtpVerifyTrace();
                     const round_started_at = mtpProfileTimestamp(round_trace, self.io);
-                    const result = if (use_gemma4_mtp)
+                    const result = if (planned_mtp) |*planned|
+                        try self.speculativeDecodeGemma4MtpPlanned(planned, token_ids, &seq_len, decode_state, config, step_k, remaining, &penalty_state)
+                    else if (use_gemma4_mtp)
                         try self.speculativeDecodeGemma4Mtp(
                             &draft_pipeline,
                             token_ids,
@@ -5308,10 +5364,15 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_prefill_result: pipeline={d} route=prepared_qwen completed={} query_tokens={d}\n", .{ @intFromPtr(self), work_complete, prepared.token_ids.len });
         };
         errdefer work_complete = false;
+        // A Metal Qwen 3.5 prompt admitted at a smaller prefill chunk runs in
+        // chunks of that many rows (a full-size LightOnOCR-3 page).
+        const positioned_chunk_rows: usize = if (self.cb.kind() == .metal and self.gpt_config.isQwen35() and prepared.deepstack_layer_count == 0 and
+            config.prefill_chunk_size != 0 and config.prefill_chunk_size < seq_len) config.prefill_chunk_size else 0;
         const output = try numerical.runEmbeddingsOwned(.{
             .owner = &prepared.input_embeddings,
             .token_ids = prepared.token_ids,
             .sequence_length = seq_len,
+            .plan = .{ .chunk_rows = positioned_chunk_rows, .output_intent = .last_logits, .reserve_whole_prompt = true },
             .ensure_device_resident = false,
             .route = .ordinary_last_row,
             .positions = prepared.plan.mrope_positions,
@@ -6640,6 +6701,13 @@ pub const NativeGenerationPipeline = struct {
     /// the step picks the token on the backend where it can (the final
     /// softcap keeps the order, so the choice is the logits' argmax).
     fn plainKvStep(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
+        const plain = try self.plainKvState(decode_state, ids.len);
+        return self.plainKvStepWith(plain, allocator, ids, decode_state, greedy);
+    }
+
+    /// The sequence's planned-step state: its views of the paged KV and the
+    /// plan its steps run under, made on its first planned step.
+    fn plainKvState(self: *NativeGenerationPipeline, decode_state: *NativeDecodeState, length: usize) !*PlainKvDecode {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
         // sequence makes new views.
@@ -6672,8 +6740,12 @@ pub const NativeGenerationPipeline = struct {
         if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5) return error.UnsupportedOperation;
         if (self.gpt_config.family == .qwen3_5) {
             const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
-            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, ids.len - 1)) orelse return error.UnsupportedOperation;
+            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, length - 1)) orelse return error.UnsupportedOperation;
         }
+        return plain;
+    }
+
+    fn plainKvStepWith(self: *NativeGenerationPipeline, plain: *PlainKvDecode, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState, greedy: bool) !PlainKvOutput {
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
         // takes those.
@@ -6808,7 +6880,7 @@ pub const NativeGenerationPipeline = struct {
             const failure: anyerror = blk: {
                 const step_input: gpt_arch.StepInput = .{ .tensor = plan.adoptAs(source, 1) catch |err| break :blk err };
                 defer forward.free(step_input.tensor);
-                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx) catch |err| break :blk err) orelse {
+                const chosen = (gpt_arch.forwardGreedyTokenTensor(&forward, allocator, self.gpt_config, step_input, length, &ctx, self.plannedStepFusedHead()) catch |err| break :blk err) orelse {
                     debugGenerationStage("plain kv pipeline declined: no device token at length={d}", .{length});
                     plan.abandon();
                     _ = plan.takeTokenStaged();
@@ -6849,6 +6921,20 @@ pub const NativeGenerationPipeline = struct {
 
     fn plainKvForward(self: *NativeGenerationPipeline, forward: *const ComputeBackend, allocator: std.mem.Allocator, ids: []const i64, ctx: *const gpt_arch.DecodeContext, greedy: bool) !PlainKvOutput {
         if (!greedy) return .{ .logits = try gpt_arch.forward(forward, allocator, self.gpt_config, ids, 1, 1, ctx) };
+        // The head and argmax as the fused entry the eager decode takes,
+        // then one id read back.
+        if (ids.len == 1 and self.plannedStepFusedHead()) if (plan_mod.PlanCompute.fromBackend(forward)) |plan| {
+            if (try gpt_arch.forwardGreedyTokenTensor(forward, allocator, self.gpt_config, .{ .id = ids[0] }, 1, ctx, true)) |chosen| {
+                const token = plan.detach(chosen) catch |err| {
+                    forward.free(chosen);
+                    return err;
+                };
+                defer self.cb.free(token);
+                const value = try gpt_arch.resolveGreedyDeviceTokenTensor(&self.cb, allocator, token);
+                if (value >= self.gpt_config.vocab_size) return error.InvalidModelOutput;
+                return .{ .token = @intCast(value) };
+            }
+        };
         const logits = try gpt_arch.forwardLogitsTensor(forward, allocator, self.gpt_config, ids, 1, 1, ctx);
         defer forward.free(logits);
         const vocab = self.gpt_config.vocab_size;
@@ -7718,6 +7804,159 @@ pub const NativeGenerationPipeline = struct {
         grammar_complete: bool,
     };
 
+    /// A Gemma 4 assistant drafting in the target's plan
+    /// (`planned_speculation`): its weights served by the target's backend,
+    /// and the activation that feeds the next round's first draft, on the
+    /// target's backend.
+    const PlannedMtp = struct {
+        assistant: planned_speculation.Assistant,
+        activation: ops.CT,
+    };
+
+    /// Speculative rounds take planned draft and verify steps where the
+    /// target decodes through planned steps (`plainKvEnabled`) and the
+    /// request is plain greedy text, when `plannedSpeculationOptIn`.
+    fn plannedSpeculationServes(
+        self: *const NativeGenerationPipeline,
+        config: GenerationConfig,
+        decode_state: *const NativeDecodeState,
+        token_table: ?*const grammar_mod.TokenByteTable,
+        json_grammar: *const ?grammar_mod.JsonGrammar,
+        gbnf_grammar: ?*const grammar_mod.GbnfGrammar,
+    ) bool {
+        if (!plannedSpeculationOptIn()) return false;
+        const draft_config = self.draft_gpt_config orelse return false;
+        if (!draft_config.gemma4_mtp_assistant) return false;
+        if (self.cb.kind() != .metal and self.cb.kind() != .cuda) return false;
+        if (!isPureGreedyConfig(config) or config.grammar != null or token_table != null or json_grammar.* != null or gbnf_grammar != null) return false;
+        if (config.kv_cache_mode == .select_v1 or self.compiledWholeModel() or !self.plainKvEnabled()) return false;
+        return decode_state.kv_manager != null and decode_state.sequence_id != null and decode_state.pool_id != null and
+            (decode_state.qwen3vl_mrope_position_delta orelse 0) == 0;
+    }
+
+    fn makePlannedMtp(
+        self: *NativeGenerationPipeline,
+        draft_cb: *const ops.ComputeBackend,
+        draft_config: gpt_mod.Config,
+        seed: *const speculative_activation.State,
+    ) !?PlannedMtp {
+        const allocator = self.allocator;
+        const mapped = try gemma4_mtp.assistantConfigForTarget(self.gpt_config, draft_config);
+        if (!try self.cb.attachCompanionWeights(planned_speculation.companion_prefix, draft_cb)) return null;
+        const backbone: usize = self.gpt_config.hidden_size;
+        // The seed is the prompt's last hidden row, on the assistant's
+        // backend or the host; the round reads it on the target's.
+        const values = if (seed.device) |device| try draft_cb.toFloat32(device, allocator) else try allocator.dupe(f32, seed.host orelse return error.MissingGemma4MtpActivation);
+        defer allocator.free(values);
+        if (values.len != backbone) return error.InvalidTensorShape;
+        return .{
+            .assistant = planned_speculation.Assistant.init(mapped, gemma4_mtp.screenedHead(draft_config)),
+            .activation = try self.cb.fromFloat32Shape(values, &.{ 1, @intCast(backbone) }),
+        };
+    }
+
+    /// One speculative round as planned steps: `k` planned draft steps on
+    /// the assistant's backend, then one planned verify step of `k + 1`
+    /// rows on the target's. Keeps the decode state's token count equal to
+    /// `seq_len` (the newest token's row is reserved, written by the next
+    /// verify).
+    /// Diagnosis: one assistant step from the same inputs on the target's
+    /// backend (companion weights) and on the assistant's own backend, both
+    /// reading the rows before `start`.
+    fn compareCompanionDraft(self: *NativeGenerationPipeline, planned: *PlannedMtp, plain: *PlainKvDecode, decode_state: *NativeDecodeState, newest: i64, start: usize) !void {
+        const allocator = self.allocator;
+        const draft_cb = self.draft_cb orelse return error.MissingDraftModel;
+        const backbone: usize = self.gpt_config.hidden_size;
+        const embed_w = try gpt_arch.getEmbeddingWeight(&self.cb, self.gpt_config);
+        defer self.cb.free(embed_w);
+        const embedded = try self.cb.embeddingLookup(embed_w, &.{newest}, 1, backbone);
+        const scaled = try gpt_arch.maybeScaleTokenEmbeddings(&self.cb, allocator, self.gpt_config, embedded, 1, backbone);
+        defer self.cb.free(scaled);
+        const on_target = try planned_speculation.debugDraftToken(&self.cb, allocator, self.gpt_config, &planned.assistant, &plain.cache, start, start, scaled, planned.activation);
+        var plain_assistant = planned.assistant;
+        plain_assistant.config.weight_prefix = "";
+        plain_assistant.name_prefix = "";
+        const manager = decode_state.kv_manager orelse return error.InvalidPagedKvState;
+        var draft_view = (try gpt_arch.PlainKvCache.initPaged(&draft_cb, allocator, &self.gpt_config, manager, decode_state.kv_storage, decode_state.sequence_id.?, decode_state.pool_id.?, .{})) orelse return error.UnsupportedOperation;
+        defer draft_view.deinit(&draft_cb);
+        const emb_d = (try draft_cb.copyTensorFromBackend(&self.cb, scaled)) orelse return error.UnsupportedBackend;
+        defer draft_cb.free(emb_d);
+        const act_d = (try draft_cb.copyTensorFromBackend(&self.cb, planned.activation)) orelse return error.UnsupportedBackend;
+        defer draft_cb.free(act_d);
+        const on_draft = try planned_speculation.debugDraftToken(&draft_cb, allocator, self.gpt_config, &plain_assistant, &draft_view, start, start, emb_d, act_d);
+        std.debug.print("speculation compare start={d} source={d}: target backend token={d} norm={d:.4}; assistant backend token={d} norm={d:.4}\n", .{ start, newest, on_target.token, on_target.norm, on_draft.token, on_draft.norm });
+    }
+
+    fn speculativeDecodeGemma4MtpPlanned(
+        self: *NativeGenerationPipeline,
+        planned: *PlannedMtp,
+        token_ids: []i64,
+        seq_len: *usize,
+        decode_state: *NativeDecodeState,
+        config: GenerationConfig,
+        k: usize,
+        remaining: usize,
+        penalty_state: *SamplingPenaltyState,
+    ) !SpeculativeRoundResult {
+        const allocator = self.allocator;
+        if (remaining == 0) return error.InvalidSpeculativeState;
+        const count = @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
+        const start = seq_len.* - 1;
+        if (start + count + 1 > token_ids.len) return error.InvalidSpeculativeState;
+        if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();
+        if (decode_state.total_tokens != seq_len.*) return error.InvalidSpeculativeState;
+        const plain = try self.plainKvState(decode_state, seq_len.*);
+        plain.drain(&self.cb);
+        try plain.plan.setPipelined(false);
+        if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_COMPARE_DRAFT")) self.compareCompanionDraft(planned, plain, decode_state, token_ids[start], start) catch |err| std.debug.print("speculation compare failed: {s}\n", .{@errorName(err)});
+
+        // The verify writes rows start..start+count: account them first, as
+        // the paged views read through the sequence's token count, and give
+        // back the rejected ones after.
+        const preappend = count > 0 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_SPECULATION_PREAPPEND", true);
+        if (preappend) try decode_state.appendGeneratedTokens(count);
+        const verified = planned_speculation.round(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, token_ids[start], start, count, planned.activation, self.gpt_config.suppressTokenIds()) catch |err| {
+            if (preappend) decode_state.truncateTokens(count) catch platform.inference_process_supervisor.restartWorker();
+            return err;
+        };
+        self.cb.free(planned.activation);
+        planned.activation = verified.activation;
+        for (0..count) |i| token_ids[seq_len.* + i] = verified.drafts[i];
+        if (enableGemma4MtpDebug()) {
+            std.debug.print("gemma4_mtp_debug: planned round start={d} source={d} drafts=", .{ start, token_ids[start] });
+            for (verified.drafts[0..count]) |draft| std.debug.print(" {d}", .{draft});
+            std.debug.print(" choices=", .{});
+            for (verified.choices[0 .. count + 1]) |choice| std.debug.print(" {d}", .{choice});
+            std.debug.print(" matched={d}\n", .{verified.matched});
+        }
+        var round_penalties = try penalty_state.clone(allocator);
+        defer round_penalties.deinit(allocator);
+        const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
+        if (!result.hit_eos and result.matched_drafts != verified.matched) return error.InvalidSpeculativeState;
+
+        const accounted: usize = if (preappend) count else 0;
+        if (result.accepted > accounted) {
+            try decode_state.appendGeneratedTokens(result.accepted - accounted);
+        } else if (result.accepted < accounted) {
+            try decode_state.truncateTokens(accounted - result.accepted);
+        }
+        if (decode_state.total_tokens != seq_len.* + result.accepted) return error.InvalidSpeculativeState;
+        plain.cache.positions = seq_len.* + result.accepted - 1;
+        const round_start = seq_len.*;
+        seq_len.* += result.accepted;
+        try penalty_state.noteTokens(allocator, token_ids[round_start..seq_len.*]);
+        return .{
+            .drafted = count,
+            .matched_drafts = result.matched_drafts,
+            .accepted = result.accepted,
+            .correction_added = result.correction_added,
+            .had_bonus = result.had_bonus,
+            .hit_eos = result.hit_eos,
+            .hit_grammar_stop = false,
+            .mtp_quality = result.mtp_quality,
+        };
+    }
+
     const SpeculativeRoundResult = struct {
         drafted: usize,
         matched_drafts: usize,
@@ -8330,6 +8569,14 @@ pub const NativeGenerationPipeline = struct {
         const turn_taking = self.execution_lock == null or
             (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
         return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
+    }
+
+    /// Whether a greedy planned step takes the backend's fused head and
+    /// argmax (`gpt.forwardGreedyTokenTensor`): where the model's eager
+    /// decode takes the same kernel, so the step's tokens are the eager
+    /// decode's. Gemma 4 A4B on CUDA (its fused Q6_K head).
+    fn plannedStepFusedHead(self: *const NativeGenerationPipeline) bool {
+        return self.cb.kind() == .cuda and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config);
     }
 
     /// Whether this model decodes through planned steps by default. Gemma 4's

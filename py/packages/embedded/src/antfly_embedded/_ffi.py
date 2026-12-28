@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from ._library import LibraryNotFoundError, find_library
 
@@ -57,8 +59,10 @@ __all__ = [
     "load_library",
     "get_lib",
     "validate_abi",
+    "borrow_slice",
     "make_slice",
     "take_buffer",
+    "sensitive_buffer",
     "path_to_bytes",
     "slice_to_bytes",
 ]
@@ -256,6 +260,13 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_error_code_description", [_ERR], ctypes.c_char_p),
     ("antfly_open_options_init", [_OPTS_P], _ERR),
     ("antfly_threading_mode", [], ctypes.c_uint32),
+    ("antfly_lite_create_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
+    ("antfly_lite_open_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
+    (
+        "antfly_db_open_with_keyring",
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)],
+        _ERR,
+    ),
     ("antfly_db_open_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_db_create_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_lite_open_hosted", [ctypes.c_char_p, ctypes.POINTER(_VOID_P)], _ERR),
@@ -264,6 +275,14 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_capabilities_json", [_VOID_P, _BUF_P], _ERR),
     ("antfly_db_replay_generated_enrichments_json", [_VOID_P, _BUF_P], _ERR),
     ("antfly_db_backup", [_VOID_P, _BUF_P], _ERR),
+    ("antfly_db_backup_file", [_VOID_P, ctypes.c_char_p, AntflySlice], _ERR),
+    ("antfly_db_backup_encrypted_file", [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, AntflySlice], _ERR),
+    ("antfly_db_import_encrypted_file", [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p], _ERR),
+    (
+        "antfly_db_import_encrypted_file_pinned",
+        [_VOID_P, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, AntflySlice],
+        _ERR,
+    ),
     ("antfly_db_backup_json", [_VOID_P, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_import_backup", [_VOID_P, AntflySlice], _ERR),
     (
@@ -292,6 +311,7 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_artifact_origin_counts_json", [_VOID_P, AntflySlice, ctypes.c_uint32, _BUF_P], _ERR),
     ("antfly_db_close", [_VOID_P], None),
     ("antfly_buffer_free", [_BUF_P], None),
+    ("antfly_buffer_free_zero", [_BUF_P], None),
     (
         "antfly_db_batch",
         [
@@ -364,6 +384,56 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_cypher_json", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_graph_write_status_json", [_VOID_P, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_open_table", [_VOID_P, AntflySlice, ctypes.POINTER(_VOID_P)], _ERR),
+    ("antfly_db_set_protected_table_authority", [_VOID_P, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_set_protected_table_revisions", [_VOID_P, ctypes.c_uint64, ctypes.c_uint64], _ERR),
+    ("antfly_db_protected_table_policy", [_VOID_P, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_put", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    (
+        "antfly_db_protected_document_batch",
+        [_VOID_P, AntflySlice, AntflySlice, ctypes.POINTER(AntflyWriteIntent), ctypes.c_size_t],
+        _ERR,
+    ),
+    ("antfly_db_protected_get", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, ctypes.c_bool, _BUF_P, _BUF_P], _ERR),
+    (
+        "antfly_db_protected_document_patch",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, ctypes.POINTER(ctypes.c_uint64)],
+        _ERR,
+    ),
+    (
+        "antfly_db_protected_document_get_versioned",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, ctypes.c_bool, ctypes.POINTER(ctypes.c_uint64), _BUF_P],
+        _ERR,
+    ),
+    ("antfly_db_protected_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_retired_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_inventory_files", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_verify_retired_file", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    (
+        "antfly_db_protected_reclaim_retired_file",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    ("antfly_db_protected_rewrap_key", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    (
+        "antfly_db_protected_stage_plaintext",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    (
+        "antfly_db_protected_migrate_plaintext",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    ("antfly_db_protected_cancel_plaintext_copy", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_protected_pending_migrations", [_VOID_P, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_rekey_field", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_delete", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_protected_select_json", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    (
+        "antfly_db_protected_select_decrypted_json",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
     ("antfly_db_create_table_json", [_VOID_P, AntflySlice, AntflySlice], _ERR),
     ("antfly_db_drop_table", [_VOID_P, AntflySlice], _ERR),
     ("antfly_db_list_tables_json", [_VOID_P, _BUF_P], _ERR),
@@ -431,6 +501,36 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
 # loads; the methods that need them raise UnsupportedError.
 _OPTIONAL_FUNCTIONS = frozenset(
     {
+        "antfly_buffer_free_zero",
+        "antfly_db_set_protected_table_authority",
+        "antfly_db_set_protected_table_revisions",
+        "antfly_db_protected_table_policy",
+        "antfly_db_protected_put",
+        "antfly_db_protected_document_batch",
+        "antfly_db_protected_document_patch",
+        "antfly_db_protected_document_get_versioned",
+        "antfly_db_protected_get",
+        "antfly_db_protected_key_dependencies",
+        "antfly_db_protected_retired_key_dependencies",
+        "antfly_db_protected_inventory_files",
+        "antfly_db_protected_verify_retired_file",
+        "antfly_db_protected_reclaim_retired_file",
+        "antfly_db_protected_rewrap_key",
+        "antfly_db_protected_migrate_plaintext",
+        "antfly_db_protected_stage_plaintext",
+        "antfly_db_protected_cancel_plaintext_copy",
+        "antfly_db_protected_pending_migrations",
+        "antfly_db_protected_rekey_field",
+        "antfly_db_protected_delete",
+        "antfly_db_protected_select_json",
+        "antfly_db_protected_select_decrypted_json",
+        "antfly_db_backup_file",
+        "antfly_db_backup_encrypted_file",
+        "antfly_db_import_encrypted_file",
+        "antfly_db_import_encrypted_file_pinned",
+        "antfly_db_open_with_keyring",
+        "antfly_lite_create_with_keyring",
+        "antfly_lite_open_with_keyring",
         "antfly_db_graph_catalog_json",
         "antfly_db_cypher_json",
         "antfly_db_graph_write_status_json",
@@ -502,8 +602,22 @@ def validate_abi() -> None:
         )
 
 
+def borrow_slice(data: bytes) -> AntflySlice:
+    """Pin immutable input for a synchronous, read-only antfly_slice call."""
+    if type(data) is not bytes:
+        data = memoryview(data).tobytes()
+    if not data:
+        return AntflySlice()
+    # View the pointer slot, not the payload. ctypes keeps the c_char_p
+    # and its bytes alive through the slice. The explicit length includes
+    # embedded NULs. Never pass this pointer to code that wipes its input.
+    owner = ctypes.c_char_p(data)
+    ptr = ctypes.POINTER(ctypes.c_uint8).from_buffer(owner)
+    return AntflySlice(ptr=ptr, len=len(data))
+
+
 def make_slice(data: bytes) -> tuple[AntflySlice, object]:
-    """Build an antfly_slice borrowing `data`.
+    """Copy `data` into a writable buffer for an antfly_slice.
 
     Returns the slice and a keep-alive object; the caller must keep the
     keep-alive object referenced for the duration of the call (it owns the
@@ -529,6 +643,27 @@ def take_buffer(buf: AntflyBuffer) -> bytes:
         return ctypes.string_at(buf.ptr, buf.len)
     finally:
         get_lib().antfly_buffer_free(ctypes.byref(buf))
+
+
+@contextmanager
+def sensitive_buffer(buf: AntflyBuffer) -> Iterator[memoryview]:
+    """Consume a successful native output and wipe it even on write failure."""
+    lib = get_lib()
+    try:
+        raw = (
+            (ctypes.c_uint8 * buf.len).from_address(ctypes.addressof(buf.ptr.contents)) if buf.ptr and buf.len else b""
+        )
+        with memoryview(raw).cast("B").toreadonly() as view:
+            yield view
+    finally:
+        wipe = getattr(lib, "antfly_buffer_free_zero", None)
+        if wipe is not None:
+            wipe(ctypes.byref(buf))
+        else:
+            # Older ABI-compatible libraries only provide the ordinary free.
+            if buf.ptr and buf.len:
+                ctypes.memset(buf.ptr, 0, buf.len)
+            lib.antfly_buffer_free(ctypes.byref(buf))
 
 
 def path_to_bytes(path: str | os.PathLike[str]) -> bytes:

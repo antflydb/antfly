@@ -263,6 +263,10 @@ pub const Config = struct {
     weight_tying: bool = false,
 
     // Weight naming
+    /// Replaces the leading "model." of model weight names. A prefixed name
+    /// that is missing stays missing: no unprefixed fallback, so a drafter
+    /// served beside its target under a prefix never reads the target's
+    /// weight of the same name.
     weight_prefix: []const u8 = "",
 
     /// Runtime-only storage choice for the native LightOn reader epoch.
@@ -863,7 +867,9 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     if (!has_vlm_wrapper) {
         if (obj.get("model_type")) |v| {
             if (v == .string and obj.get("text_config") != null) {
-                if (isGemma4ModelType(v.string) or
+                // An assistant's checkpoint names its own weights
+                // model.layers.*, without the target's language-model prefix.
+                if ((isGemma4ModelType(v.string) and !isGemma4AssistantModelType(v.string)) or
                     std.mem.eql(u8, v.string, "qwen3_5") or
                     std.mem.eql(u8, v.string, "qwen3_vl") or
                     std.mem.eql(u8, v.string, "qwen3_vl_moe"))
@@ -3938,8 +3944,8 @@ pub const Qwen35OffsetNormInventory = struct {
         layer: usize = 0,
         dim: usize,
         offset: f32,
-        /// Cold value copy of getModelWeight's exact prefixed/original/bare
-        /// lookup order. No pointer into Config or a temporary formatting
+        /// Cold value copy of getModelWeight's lookup order: the prefixed
+        /// name alone, or the original then the bare name. No pointer into Config or a temporary formatting
         /// buffer survives publication to a cold backend preparation owner.
         pub fn lookupCandidates(self: Weight, config: Config) !?LookupCandidates {
             var result: LookupCandidates = .{};
@@ -3952,6 +3958,7 @@ pub const Qwen35OffsetNormInventory = struct {
                 var prefixed_buffer: [256]u8 = undefined;
                 const prefixed = try std.fmt.bufPrint(&prefixed_buffer, "{s}.{s}", .{ config.weight_prefix, logical["model.".len..] });
                 try result.add(prefixed);
+                return result;
             }
             try result.add(logical);
             try result.add(logical["model.".len..]);
@@ -4162,20 +4169,18 @@ test "Qwen35 offset norm inventory matches exact actual LightOn decoder operands
     }
 }
 
-test "cold offset norm candidates own exact prefixed original and bare lookup order" {
+test "cold offset norm candidates own the prefixed name alone, or the original and bare names" {
     var prefix = [_]u8{ 'm', 'o', 'd', 'e', 'l', '.', 'l', 'a', 'n', 'g', 'u', 'a', 'g', 'e', '_', 'm', 'o', 'd', 'e', 'l' };
     const config = Config{ .family = .qwen3_5, .weight_prefix = &prefix };
     const weight = Qwen35OffsetNormInventory.Weight{ .kind = .query, .layer = 3, .dim = 256, .offset = 1 };
     const names = (try weight.lookupCandidates(config)).?;
     @memset(&prefix, 'X');
-    try std.testing.expectEqual(@as(u2, 3), names.count);
+    try std.testing.expectEqual(@as(u2, 1), names.count);
     try std.testing.expectEqualStrings("model.language_model.layers.3.self_attn.q_norm.weight", names.candidate(0));
-    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_norm.weight", names.candidate(1));
-    try std.testing.expectEqualStrings("layers.3.self_attn.q_norm.weight", names.candidate(2));
     const plain = (try weight.lookupCandidates(.{})).?;
     try std.testing.expectEqual(@as(u2, 2), plain.count);
-    try std.testing.expectEqualStrings(names.candidate(1), plain.candidate(0));
-    try std.testing.expectEqualStrings(names.candidate(2), plain.candidate(1));
+    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_norm.weight", plain.candidate(0));
+    try std.testing.expectEqualStrings("layers.3.self_attn.q_norm.weight", plain.candidate(1));
 }
 
 test "oversized offset norm prefix declines whole optional cache operand without selecting a fallback" {

@@ -42,7 +42,7 @@ pub fn baselineAdmissionHint(bytes: []const u8) bool {
     return controlAdmissionHint(bytes) and bytes[4] == @backingInt(@as(@FieldType(publication.Command, "mode"), .baseline));
 }
 comptime {
-    if (@typeInfo(publication.Command).@"struct".field_names.len != 20 or
+    if (@typeInfo(publication.Command).@"struct".field_names.len != 22 or
         @typeInfo(publication.Source).@"struct".field_names.len != 5 or
         @typeInfo(publication.ArtifactSource).@"struct".field_names.len != 4 or
         @typeInfo(publication.Mutation).@"struct".field_names.len != 4 or
@@ -78,6 +78,8 @@ fn positionSize(size: *usize, value: ?Position) !void {
 
 pub fn encodedLength(command: publication.Command) !usize {
     var size: usize = 4 + 1 + 1 + 24 + 8 + 32 + 8 + 32 + 4 * 4 + 32 + 4;
+    if (command.extraction_review_mask != null) try add(&size, 2);
+    if (command.extraction_digest_only) try add(&size, 1);
     if (command.execution_identity != null) try add(&size, 32);
     try blobSize(&size, command.producer_name);
     try blobSize(&size, command.producer_artifact_name);
@@ -250,6 +252,11 @@ pub fn encodeAlloc(alloc: Allocator, command: publication.Command) ![]u8 {
         if (page.previous) |previous| writer.write(&previous.encode());
         writer.byte(@intFromBool(page.retired_through != null));
         if (page.retired_through) |cursor| writer.writeU32(cursor);
+    }
+    if (command.extraction_digest_only) writer.byte(4);
+    if (command.extraction_review_mask) |mask| {
+        writer.byte(3);
+        writer.byte(mask);
     }
     const checksum = digest(out[0..writer.pos]);
     writer.write(&checksum);
@@ -453,6 +460,15 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
         1, 2 => .{ .group_producers = completion_kind == 2, .document_key = try cursor.blob(), .visits = try cursor.readU32(), .bytes = try cursor.readU32(), .before = (try cursor.take(32))[0..32].*, .after = (try cursor.take(32))[0..32].* },
         else => return error.InvalidBatchRequest,
     };
+    var review_mask: ?u8 = null;
+    var digest_only = false;
+    if (mode == .request_extraction and cursor.pos != cursor.bytes.len) {
+        switch (try cursor.byte()) {
+            3 => review_mask = try cursor.byte(),
+            4 => digest_only = true,
+            else => return error.InvalidBatchRequest,
+        }
+    }
     const chunk_generation: ?publication.ChunkGeneration = if (cursor.pos != cursor.bytes.len) blk: {
         if (try cursor.byte() != 2) return error.InvalidBatchRequest;
         const spec = (try cursor.take(252))[0..252].*;
@@ -471,6 +487,8 @@ fn decode(alloc: Allocator, bytes: []const u8, owns_bytes: bool) !Decoded {
     if (cursor.pos != cursor.bytes.len) return error.InvalidBatchRequest;
     const command: publication.Command = .{
         .mode = mode,
+        .extraction_review_mask = review_mask,
+        .extraction_digest_only = digest_only,
         .producer_kind = kind,
         .namespace = namespace,
         .authority_epoch = authority_epoch,

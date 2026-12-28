@@ -492,15 +492,28 @@ test "gemma4 CUDA text training excludes unreachable unified modality weights" {
 
 const seq2seq_policy = @import("../ops/cuda/runtime_policy.zig");
 
+/// Every published Whisper checkpoint: the large ones are released in
+/// float16, so F16 weights are their exact values; the float32 ones gave the
+/// same transcripts on the GB10 (see plan-execution.md, "Whisper on CUDA").
+fn whisperReducedByDefault(config: anytype) bool {
+    _ = config;
+    return true;
+}
+
 /// Compatibility names are resolved only by the model adapter, once before
 /// publication. Generic compute policy never consults model-named variables.
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
     if (architecture != .whisper) return policy;
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null and
-        platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
-    {
-        const enabled = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS");
+    // Whisper takes the reduced route (F16 weights, the row-pair decoder
+    // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
+    // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
+    // older `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps every stage F32.
+    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null) {
+        const enabled = if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
+            platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS")
+        else
+            whisperReducedByDefault(architecture.whisper);
         policy.projections = if (enabled) .f16 else .f32;
         policy.residual_sum = enabled;
         if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") == null) policy.im2col = enabled;
@@ -517,31 +530,6 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
             policy.encoder_attention = .f16;
     }
     return policy;
-}
-
-/// Resolve the compact visual block's four projection biases only after the
-/// full checkpoint is resident. Norms and every generic F32 consumer continue
-/// using their original storage.
-fn prepareCompactVisionBiases(compute: *cuda_compute_mod.CudaCompute, cfg: gpt_mod.Config) !void {
-    if (!cfg.hasQwen35VisionArchitectureContract() or !cfg.vision_use_gelu_tanh or
-        !cuda_compute_mod.CudaCompute.lightOnBf16VisionEnabled(&compute.computeBackend())) return;
-    const hidden = cfg.vision_hidden_size;
-    const layers = cfg.vision_num_hidden_layers;
-    if (!((hidden == 768 and layers == 12) or (hidden == 1024 and layers == 24)) or cfg.vision_intermediate_size != 4 * hidden) return;
-    const suffixes = [_][]const u8{ "attn.qkv.bias", "attn.proj.bias", "mlp.linear_fc1.bias", "mlp.linear_fc2.bias" };
-    const widths = [_]usize{ 3 * hidden, hidden, cfg.vision_intermediate_size, hidden };
-    var biases: [24 * suffixes.len]*cuda_compute_mod.CudaTensor = undefined;
-    var count: usize = 0;
-    var key_buf: [96]u8 = undefined;
-    for (0..layers) |layer| for (suffixes, widths) |suffix, width| {
-        const name = try std.fmt.bufPrint(&key_buf, "model.visual.blocks.{d}.{s}", .{ layer, suffix });
-        const tensor = compute.resident_weights.getPtr(name) orelse continue;
-        if (tensor.shape.len == 1 and tensor.elem_count == width) {
-            biases[count] = tensor;
-            count += 1;
-        }
-    };
-    try compute.prepareCompactVisionBiases(biases[0..count]);
 }
 
 fn uploadSeq2seqCudaWeight(compute: anytype, name: []const u8, loaded: *const LoadedWeight, precision: seq2seq_policy.Seq2seq.Precision) !void {
@@ -1391,8 +1379,6 @@ pub fn prepareWithOptions(
     if (cuda_compute.gliner.q8_f16_mirrors) {
         std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner.boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
     }
-    if (cuda_profile == .lightonocr3 and host_weights_owner.architecture == .gpt)
-        try prepareCompactVisionBiases(cuda_compute, host_weights_owner.architecture.gpt);
     if (model_manifest.memorilla_profile != null) {
         // Retained load-time staging cannot outlive its cold-load admission.
         _ = cuda_compute.releaseMemorillaRequestResources() catch @panic("Memorilla CUDA load cleanup failed; worker restart required");
@@ -1797,4 +1783,13 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
     try std.testing.expect(!a4bPartitionedDecode(true, 12, 1, false));
     try std.testing.expect(!a4bPartitionedDecode(true, 8, 9, null));
     try std.testing.expect(!a4bPartitionedDecode(false, 12, 1, true));
+}
+
+test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
+    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") != null or platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
+        platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") != null) return error.SkipZigTest;
+    const Config = @import("whisper.zig").Config;
+    const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
+    const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});
+    try std.testing.expectEqualDeep(seq2seq_policy.Seq2seq.reduced(), policy);
 }

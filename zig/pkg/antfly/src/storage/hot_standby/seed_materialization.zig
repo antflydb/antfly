@@ -21,6 +21,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const data_format = @import("../../common/data_format.zig");
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const raft_catalog = @import("../../raft/storage/catalog.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -159,7 +160,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         defer alloc.free(source_path);
         const metadata_store_root = try std.fs.path.join(alloc, &.{ metadata_root, "local-state" });
         defer alloc.free(metadata_store_root);
-        var metadata_store = try @import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
+        var metadata_store = try @import("../../metadata/storage/apply_store.zig").ApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
         defer metadata_store.deinit();
         try metadata_store.importHotStandbyCheckpoint(io, source_path, artifact.size_bytes);
         try verifyStandaloneMetadataTopology(alloc, &metadata_store, parsed.value);
@@ -286,7 +287,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         const relative = artifact.path["extensions/".len..];
         const destination = try std.fs.path.join(alloc, &.{ extension_root, relative });
         defer alloc.free(destination);
-        try copyFileDurably(io, source, destination);
+        try seed_files.copy(io, source, destination);
     }
 
     try fs_paths.syncDirPortable(io, request.live_installing_root);
@@ -428,17 +429,50 @@ pub fn validateRuntimeIdentity(
     defer catalog.deinit();
     const records = try catalog.catalog().listReplicas(alloc);
     defer raft_catalog.freeReplicaRecords(alloc, records);
-    if (records.len != topology.value.replicas.len) return error.LiveReplicaCatalogMismatch;
+    // Replay can create and retire tables after installation. Use the live
+    // durable catalog to decide whether a seeded shard is still expected.
+    const ApplyStore = @import("../../metadata/storage/apply_store.zig").ApplyStore;
+    const Provisioning = @import("../../metadata/restore_staging.zig").ProvisioningProjection;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var policy_snapshots = topology.value.catalog.policy_install_snapshots;
+    var live_projection: ?Provisioning = null;
+    defer if (live_projection) |*projection| projection.deinit(alloc);
+    if (topology.value.standalone_metadata != null) {
+        const metadata_root = try std.fs.path.join(alloc, &.{ live_root, "metadata/local-state" });
+        defer alloc.free(metadata_root);
+        var metadata_store = try ApplyStore.init(alloc, .{ .root_dir = metadata_root, .read_only = true });
+        defer metadata_store.deinit();
+        const revision = try metadata_store.standaloneRevision();
+        if (revision < topology.value.catalog.epoch) return error.SeedMetadataTopologyMismatch;
+        if (revision > topology.value.catalog.epoch) {
+            const group_id = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            live_projection = try metadata_store.captureProvisioningCatalog(alloc, group_id);
+            policy_snapshots = try metadata_store.captureServingPolicyInstallSnapshots(arena.allocator(), group_id);
+        }
+    }
+    if (live_projection == null and records.len != topology.value.replicas.len) return error.LiveReplicaCatalogMismatch;
 
+    for (records) |record| {
+        if (record.local_node_id != receipt.value.target_local_node_id or
+            record.replica_id != receipt.value.target_replica_id) return error.LiveReplicaCatalogMismatch;
+    }
     for (topology.value.replicas) |replica| {
-        var found = false;
-        for (records) |record| if (record.group_id == replica.group_id) {
-            found = true;
-            if (record.local_node_id != receipt.value.target_local_node_id or
-                record.replica_id != receipt.value.target_replica_id or
-                record.bootstrap_mode != .persisted) return error.LiveReplicaCatalogMismatch;
-        };
-        if (!found) return error.LiveReplicaCatalogMismatch;
+        if (live_projection) |projection| {
+            var still_owned = false;
+            for (projection.ranges) |range| {
+                if (range.group_id != replica.group_id) continue;
+                if (range.table_id != replica.identity_table_id or
+                    range.doc_identity_shard_id != replica.identity_shard_id or
+                    range.doc_identity_range_id != replica.identity_range_id) return error.SeedReplicaIdentityMismatch;
+                still_owned = true;
+                break;
+            }
+            if (!still_owned) continue;
+        }
+        for (records) |record| {
+            if (record.group_id == replica.group_id and record.bootstrap_mode == .persisted) break;
+        } else return error.LiveReplicaCatalogMismatch;
         const db_path = try std.fmt.allocPrint(alloc, "{s}/data/replicas/group-{d}/table-db", .{ live_root, replica.group_id });
         defer alloc.free(db_path);
         var db = try db_mod.DB.open(alloc, db_path, .{
@@ -451,7 +485,7 @@ pub fn validateRuntimeIdentity(
             .start_optional_runtimes = false,
         });
         defer db.close();
-        try verifyOpenedReplicaRowPolicy(alloc, &db, replica.identity_table_id, topology.value.catalog.policy_install_snapshots);
+        try verifyOpenedReplicaRowPolicy(alloc, &db, replica.identity_table_id, policy_snapshots);
     }
 }
 
@@ -517,7 +551,7 @@ fn policyInstallSnapshotsEqual(
     return std.mem.eql(u8, actual_json, expected_json);
 }
 
-fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore, topology: Topology) !void {
+fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/apply_store.zig").ApplyStore, topology: Topology) !void {
     const manager = @import("../../metadata/table_manager.zig");
     const group_id = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     if (try store.standaloneRevision() != topology.catalog.epoch) return error.SeedMetadataTopologyMismatch;
@@ -771,18 +805,10 @@ fn fileSha256HexAlloc(alloc: Allocator, io: std.Io, path: []const u8) ![]u8 {
     return encoded;
 }
 
-fn copyFileDurably(io: std.Io, source: []const u8, destination: []const u8) !void {
-    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io, .{
-        .make_path = true,
-        .replace = false,
-    });
-    try fs_paths.syncFileAndParentPortable(io, destination);
-}
-
 fn writeNewFileDurably(io: std.Io, path: []const u8, body: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return error.InvalidMaterializedPath;
     try fs_paths.createDirPathPortable(io, parent);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = seed_files.permissions });
     defer file.close(io);
     try file.writeStreamingAll(io, body);
     try file.sync(io);

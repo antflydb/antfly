@@ -184,6 +184,7 @@ pub fn parseAwsExport(alloc: std.mem.Allocator, raw: []const u8) !std.json.Parse
 /// Browser and assumed-role profiles must resolve to temporary credentials.
 /// Shared by CLI readiness checks and the runtime to prevent false success.
 pub fn validateTemporaryAwsExport(value: AwsExport, now: u64) !u64 {
+    if (value.AccessKeyId.len == 0 or value.SecretAccessKey.len == 0) return error.InvalidAwsCredentialExport;
     const expiration = try parseExpiration(value.Expiration orelse return error.InvalidAwsCredentialExport);
     if (expiration <= now) return error.AwsLoginRequired;
     const token = value.SessionToken orelse return error.InvalidAwsCredentialExport;

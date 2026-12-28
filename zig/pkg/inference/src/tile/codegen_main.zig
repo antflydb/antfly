@@ -25,6 +25,7 @@ const gpu = @import("antfly_tile").gpu;
 const whisper = @import("whisper_logits.zig");
 const gpu_model = @import("antfly_tile").gpu_model;
 const wgsl = @import("antfly_tile").wgsl;
+const web_attention = @import("attention_web.zig");
 const fexpr = @import("antfly_tile").fexpr;
 const whisper_model = @import("whisper_model.zig");
 
@@ -38,7 +39,10 @@ pub const files = [_]File{
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.metal", .data = gpu.renderMetal(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.msl.h", .data = gpu.renderMetalHeader(whisper.kernel, "antfly_tile_whisper_logits_partials_msl") },
     .{ .path = "src/ops/cuda/prototypes/gated_residual_streams_f32.cu", .data = gpu.license_header ++ @import("families/gated_residual_streams_f32.zig").source },
+    .{ .path = "src/ops/cuda/prototypes/transducer_step.cu", .data = gpu.license_header ++ "// Generated from zig/lib/tile/src/transducer_step.zig.\n#include <math.h>\n" ++ @import("antfly_tile").transducer_step.render(.cuda) },
     .{ .path = "src/ops/cuda/prototypes/head_norm_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").head_norm.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/block_decoder_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_decoder_bf16.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/bf16_rows_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").bf16_rows_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/causal_depthwise4_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_conv.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_relative_attention_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").decode_attention.online.cuda_source },
     .{ .path = "src/ops/cuda/kernels/causal_relative_gqa.cuh", .data = gpu.license_header ++ @import("antfly_tile").decode_attention.online.cuda_header },
@@ -55,6 +59,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/softcapped_cross_entropy_f32.cu", .data = gpu.license_header ++ @import("antfly_tile").cross_entropy.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },
     .{ .path = "src/ops/cuda/prototypes/quant_plane_f16.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").plane_source },
+    .{ .path = "src/ops/cuda/prototypes/grouped_bf16_matmul.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").grouped_bf16_source },
     .{ .path = "src/ops/cuda/prototypes/dense_bf16_projection_k16.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_projection.cuda_k16_source },
     .{ .path = "src/ops/cuda/prototypes/dense_q4_0_i8_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_q4_0_i8_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/pooled_key_selection.cu", .data = gpu.license_header ++ @import("families/pooled_key_selection.zig").source },
@@ -84,11 +89,14 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_rope.wgsl", .data = wgsl.renderRope("tile_rope") },
     .{ .path = "web/shaders/generated/tile_embed.wgsl", .data = wgsl.renderEmbed("tile_embed") },
     .{ .path = "web/shaders/generated/tile_argmax.wgsl", .data = wgsl.renderArgmax("tile_argmax") },
-    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention" }) },
-    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 }) },
+    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = web_attention.source(web_attention.flash) },
+    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = web_attention.source(web_attention.flash_decode) },
     .{ .path = "web/shaders/generated/tile_decode_attention.wgsl", .data = @import("antfly_tile").decode_attention.renderSource(.{ .name = "tile_decode_attention", .key = .f32, .value = .f32 }, .wgsl) },
-    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
-    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = web_attention.source(web_attention.relative_64) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = web_attention.source(web_attention.relative_128) },
+    .{ .path = "web/shaders/generated/tile_disentangled_attention.wgsl", .data = web_attention.source(web_attention.disentangled) },
+    .{ .path = "web/shaders/generated/tile_cached_attention_polar4.wgsl", .data = web_attention.source(web_attention.cached_polar4) },
+    .{ .path = "web/shaders/generated/tile_cached_attention_turbo3.wgsl", .data = web_attention.source(web_attention.cached_turbo3) },
 };
 
 /// Generated regions inside hand-maintained files, by family.

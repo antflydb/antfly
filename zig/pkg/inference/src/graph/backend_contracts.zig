@@ -1377,6 +1377,11 @@ pub const AttentionContext = struct {
     /// Used by Gemma 3 multimodal prefill to give image soft tokens
     /// bidirectional attention within the same image block.
     attn_or_mask: ?[]const u8 = null,
+    /// Ordered, disjoint `[first, end)` prompt positions whose rows see each
+    /// other on a sliding-window layer's prefill (an image's soft tokens):
+    /// a causal row inside a span also sees the span's later keys. Carried
+    /// with the attention call, so a plan holds it; null on global layers.
+    visible_spans: ?[]const [2]u32 = null,
     kv_cache: ?KvCacheView = null,
     kv_manager: ?*runtime.kv.manager.KvManager = null,
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
@@ -1425,8 +1430,11 @@ pub const RunGatedFfnResidualRequest = struct {
 pub const GatedFfnNoBiasRequest = struct {
     /// When present, project RMSNorm(input, weight + offset) and add the
     /// original input after the down projection. Decline the entire request
-    /// if either boundary cannot be honored.
-    pre_norm_residual: ?InputNorm = null,
+    /// if either boundary cannot be honored. Kept as flat fields so a plan
+    /// can carry the request (`preNormResidual` reads them as one).
+    pre_norm_weight: ?CT = null,
+    pre_norm_eps: f32 = 0,
+    pre_norm_offset: f32 = 0,
     input: CT,
     gate_weight: CT,
     up_weight: CT,
@@ -1437,6 +1445,17 @@ pub const GatedFfnNoBiasRequest = struct {
     activation: DecoderRuntimeActivationKind,
 
     pub const InputNorm = struct { weight: CT, eps: f32, offset: f32 = 0 };
+
+    pub fn preNormResidual(self: *const GatedFfnNoBiasRequest) ?InputNorm {
+        const weight = self.pre_norm_weight orelse return null;
+        return .{ .weight = weight, .eps = self.pre_norm_eps, .offset = self.pre_norm_offset };
+    }
+
+    pub fn setPreNormResidual(self: *GatedFfnNoBiasRequest, norm: ?InputNorm) void {
+        self.pre_norm_weight = if (norm) |value| value.weight else null;
+        self.pre_norm_eps = if (norm) |value| value.eps else 0;
+        self.pre_norm_offset = if (norm) |value| value.offset else 0;
+    }
 };
 
 pub const RunAttentionRequest = struct {

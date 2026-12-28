@@ -13,50 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `diffusiongemma-ops <model dir> <prompt> [--backend cuda] [--seed N]
+//! `diffusiongemma-ops <model dir> <prompt | @file> [--backend cuda] [--seed N]
 //! [--repeat N] [--full-generate] [--max-tokens N]`: loads one
-//! DiffusionGemma checkpoint and its tokenizer once, builds the *same*
-//! `architectures/diffusion_gemma.zig` `TextModel`, the *same* raw (no chat
-//! template, no BOS) prompt ids, the *same* causal prefill cache
-//! (`TextModel.encodePrompt`, read-only afterward and shared by both sides)
-//! and the *same* seeded initial canvas, then runs exactly one decoder
-//! refinement pass over that canvas through both forwards: the hand-built
-//! `TextModel.refine` (CUDA session) and the `ComputeBackend`-only
-//! `architectures/diffusion_gemma_ops.refine`. Prints each path's logits
-//! L2/mean and per-position argmax ids, diffs the argmax ids, and on a
-//! mismatch prints the first diverging canvas position. `--repeat N`
-//! (default 3) times N additional interleaved pairs of that single pass for
-//! a speed comparison (each pair reuses the same prefill cache; no sampling
-//! or canvas remask runs between repeats, so the N pairs measure the
-//! forward alone).
-//!
-//! `--full-generate` instead drives the production `pipelines/block_diffusion
-//! .generate` loop end to end (hand-built `TextRequest` vs.
-//! `OpsTextRequest`, both duck-typed over the same driver), sampling and
-//! committing blocks up to `--max-tokens`; this exercises the full
-//! prefill/sampler/block loop but is far slower per run (every refinement
-//! step until commit, up to `Refinement.Config.max_steps`), since the ops
-//! path's host-routed per-expert MoE does a host readback per layer per
-//! step. Use the default single-pass mode for routine correctness/speed
-//! evidence and `--full-generate` only to confirm the `OpsTextRequest`
-//! integration itself still produces a committed block.
-//!
-//! This is a controlled, in-process comparison (one loaded checkpoint, two
-//! forwards) rather than two separate CLI invocations: it isolates exactly
-//! the forward-computation difference between the hand-built and ops paths.
-//! Vision/video conditioning is out of scope for this phase -- only the
-//! plain-text request path is run here.
-//!
-//! `ANTFLY_DIFFUSIONGEMMA_OPS_TRACE=1` (optionally
-//! `ANTFLY_DIFFUSIONGEMMA_OPS_TRACE_LAYER=<n>`) prints the ops path's
-//! per-stage tensor statistics (sum/l2/first4) for every refinement pass.
-//!
-//! `--bisect-layers` isolates which single decoder layer first disagrees
-//! between the two forwards: it feeds the *same* input into the hand-built
-//! `Layer.forward` and the ops `layerForward` at every layer (always
-//! carrying the hand-built output forward as the reference for the next
-//! layer, so later layers' reports are not contaminated by earlier
-//! ops-side drift) and prints each layer's output L2 difference.
+//! DiffusionGemma checkpoint on the resident BF16 text path the server
+//! takes, then runs the same raw prompt (no chat template, no BOS) through
+//! the resident session's forward (`diffusion_gemma.TextModel`) and the
+//! planned forward (`diffusion_gemma_ops.Planned`). The default mode
+//! encodes the prompt on both (timed), runs one refinement pass over the
+//! same seeded canvas on each against its own prefix, and prints the logits'
+//! L2 difference, both argmax rows and `--repeat N` timed pairs.
+//! `--full-generate` drives `block_diffusion.generate` over both (the
+//! resident `TextRequest` and the planned `OpsTextRequest`, host sampler on
+//! the planned side) and prints both answers and timed pairs.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -151,7 +119,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return error.InvalidArguments;
     }
     const dir = args[0];
-    const prompt_text = args[1];
+    // `@path` reads the prompt from a file (long prompts exceed one argument).
+    const prompt_file = if (std.mem.startsWith(u8, args[1], "@")) try std.Io.Dir.cwd().readFileAlloc(io, args[1][1..], allocator, .limited(16 * 1024 * 1024)) else null;
+    defer if (prompt_file) |text| allocator.free(text);
+    const prompt_text = prompt_file orelse args[1];
     var backend: Backend = .cuda;
     var max_tokens: usize = block_diffusion.canvas_length;
     var seed: u64 = 17;
@@ -193,7 +164,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // Raw prompt text, no chat template, no BOS: a correctness/perf harness,
     // not a chat CLI, and it keeps both paths' prompt ids trivially
     // identical without pulling in manifest/chat-template machinery.
-    const encoding = diffusion_media.PromptEncoding{ .limit = 8192, .add_bos = false, .bos = "" };
+    const encoding = diffusion_media.PromptEncoding{ .limit = 131072, .add_bos = false, .bos = "" };
     const prompt_ids = try encoding.tokens(allocator, tokenizer, prompt_text);
     defer allocator.free(prompt_ids);
     if (prompt_ids.len == 0) return error.EmptyPrompt;
@@ -208,6 +179,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const cb = &opened.cb;
     const cuda_active = arithmetic.cudaActive(cb);
 
+    // Load the resident BF16 text path the server takes, so the planned
+    // forward borrows its expert banks.
+    const resident = if (comptime build_options.enable_cuda) arithmetic.residentTextQualified(store, 30, 8, opened.compute.ctx.info.compute_major, opened.compute.ctx.info.compute_minor) else false;
+    const previous_resident = arithmetic.setResidentText(resident);
+    defer _ = arithmetic.setResidentText(previous_resident);
     const now = @import("antfly_platform").time.monotonicNs;
     const load_started = now();
     var weights = try model.TextModel.loadGguf(cb, allocator, store);
@@ -218,154 +194,95 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         "diffusiongemma-ops: backend={s} layers={d} vocab={d} top_k={d} canonical_bf16={} cuda_active={} prompt_tokens={d} load_s={d:.2}\n",
         .{ @tagName(backend), weights.layers.len, weights.cfg.vocab_size, weights.cfg.num_experts_per_tok, canonical_bf16, cuda_active, prompt_ids.len, @as(f64, @floatFromInt(loaded - load_started)) / 1e9 },
     );
-    if (canonical_bf16 or cuda_active) {
-        std.debug.print(
-            "diffusiongemma-ops: WARNING this checkpoint has canonical_bf16={} cuda_active={}; the hand-built path may take CUDA BF16 fast-path kernels the ops path never uses, so bit-for-bit id equality is not expected to hold -- see the module doc comment in architectures/diffusion_gemma_ops.zig\n",
-            .{ canonical_bf16, cuda_active },
-        );
+    if (!diffusion_ops.supported(cb, &weights)) {
+        std.debug.print("diffusiongemma-ops: the planned forward needs grouped attention, device routes and resident BF16 expert banks (resident={})\n", .{resident});
+        return error.UnsupportedBackendOp;
     }
+    const planned = try diffusion_ops.Planned.create(allocator, cb.*, &weights);
+    defer planned.destroy();
 
     if (full_generate) {
-        try runFullGenerate(allocator, cb, &weights, prompt_ids, seed, max_tokens, repeat, now);
+        try runFullGenerate(allocator, cb, &weights, planned, tokenizer, prompt_ids, seed, max_tokens, repeat, now);
         return;
     }
-    if (bisect_layers) {
-        try runLayerBisect(allocator, cb, &weights, prompt_ids, seed);
-        return;
-    }
-    try runSinglePass(allocator, cb, &weights, prompt_ids, seed, repeat, now);
+    try runSinglePass(allocator, cb, &weights, planned, prompt_ids, seed, repeat, now, bisect_layers);
 }
 
-/// `--bisect-layers`: isolates which single decoder layer's forward first
-/// disagrees between the hand-built path and the ops path, instead of
-/// letting 30 layers of independent rounding accumulate (as `runSinglePass`
-/// does). Builds the same shared prefill and seeded canvas, computes the
-/// same starting hidden state via the ops path's own (already-compared,
-/// bit-identical-by-inspection) `embed`/`selfConditioning`, then for every
-/// layer feeds that *same* input into both `Layer.forward` (hand-built,
-/// `.decoder` side -- read-only on its cache argument, so safe to call
-/// per-layer outside the normal `refine` loop) and
-/// `diffusion_gemma_ops.layerForward` (ops), and reports each layer's
-/// output L2 difference. The reference hidden state carried into the next
-/// layer is always the hand-built output, so a later layer's report is not
-/// contaminated by an earlier layer's ops-side drift.
-fn reportL2(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, stage: []const u8, idx: usize, hand: ops.CT, ops_tensor: ops.CT) !void {
-    const hand_data = try cb.toFloat32(hand, allocator);
-    defer allocator.free(hand_data);
-    const ops_data = try cb.toFloat32(ops_tensor, allocator);
-    defer allocator.free(ops_data);
-    var sq_diff: f64 = 0;
-    var hand_sq: f64 = 0;
-    var ops_sq: f64 = 0;
-    for (hand_data, ops_data) |h, o| {
-        sq_diff += (@as(f64, h) - @as(f64, o)) * (@as(f64, h) - @as(f64, o));
-        hand_sq += @as(f64, h) * @as(f64, h);
-        ops_sq += @as(f64, o) * @as(f64, o);
+/// `--bisect-layers`: each decoder-side layer of the resident and the
+/// planned forward on the same input rows (the resident layer's previous
+/// output) against each forward's own prompt cache, so one layer's
+/// disagreement shows without the layers before it.
+fn relDiff(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, hand: anytype, other: @TypeOf(hand)) ![2]f64 {
+    try cb.synchronize();
+    const h = try cb.toFloat32(hand, allocator);
+    defer allocator.free(h);
+    const o = try cb.toFloat32(other, allocator);
+    defer allocator.free(o);
+    if (h.len != o.len) return error.InvalidShape;
+    var diff: f64 = 0;
+    var norm: f64 = 0;
+    for (h, o) |x, y| {
+        diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+        norm += @as(f64, x) * x;
     }
-    std.debug.print(
-        "diffusiongemma-ops: bisect layer={d} stage={s} l2_diff={e:.6} hand_l2={e:.6} ops_l2={e:.6} rel={e:.6}\n",
-        .{ idx, stage, @sqrt(sq_diff), @sqrt(hand_sq), @sqrt(ops_sq), @sqrt(sq_diff) / @max(@sqrt(hand_sq), 1e-12) },
-    );
+    return .{ @sqrt(diff / @max(norm, 1e-30)), @sqrt(norm) };
 }
 
-/// Every stage below is fed the hand-built path's *own* output from the
-/// previous stage on both sides, so each comparison isolates exactly one
-/// function's (ops vs. hand) own arithmetic -- no stage's report is
-/// contaminated by an earlier stage's disagreement. Mirrors the exact
-/// sequence in `Layer.afterAttention`: attentionResidual -> routerLogits ->
-/// selectRoutes -> RoutedExperts.forward -> sharedBranch -> finish ->
-/// one more BF16 round.
-fn runLayerBisect(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, prompt_ids: []const i64, seed: u64) !void {
-    const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
-    defer {
-        for (cache) |*entry| entry.deinit(cb);
-        allocator.free(cache);
-    }
-    @memset(cache, .{});
-    try weights.encodePrompt(cb, prompt_ids, cache, null, null);
-
-    var canvas: [block_diffusion.canvas_length]i64 = undefined;
-    var rng = std.Random.DefaultPrng.init(seed);
-    for (&canvas) |*id| id.* = rng.random().uintLessThan(u32, weights.cfg.vocab_size);
-
-    const embeddings = try diffusion_ops.embed(cb, weights, &canvas);
-    defer cb.free(embeddings);
-    const conditioned = try diffusion_ops.selfConditioning(cb, weights, embeddings, null, canvas.len);
-    var hidden = (try cb.tryRoundBf16F32(conditioned)) orelse return error.UnsupportedBackendOp;
-
-    for (weights.layers, cache, 0..) |layer, entry, idx| {
-        const normed_raw = try cb.rmsNorm(hidden, layer.input_norm, layer.ffn.width, layer.ffn.epsilon);
-        const normed = (try cb.tryRoundBf16F32(normed_raw)) orelse return error.UnsupportedBackendOp;
-        cb.free(normed_raw);
-        defer cb.free(normed);
-
-        const hand_attn = try layer.attention.forward(cb, normed, entry.prefix, entry.positions);
-        defer cb.free(hand_attn);
-        const ops_attn = try diffusion_ops.attentionForward(allocator, cb, layer.attention, normed, entry.prefix, canvas.len, entry.positions);
-        defer cb.free(ops_attn);
-        try reportL2(allocator, cb, "attention", idx, hand_attn, ops_attn);
-
-        const hand_res = try layer.ffn.attentionResidual(cb, hidden, hand_attn);
-        defer cb.free(hand_res);
-        const ops_res = try diffusion_ops.attentionResidual(cb, layer.ffn, hidden, hand_attn);
-        defer cb.free(ops_res);
-        try reportL2(allocator, cb, "residual", idx, hand_res, ops_res);
-
-        const hand_logits = try layer.ffn.routerLogits(cb, hand_res);
-        defer cb.free(hand_logits);
-        const ops_logits = try diffusion_ops.routerLogits(cb, layer.ffn, hand_res, canvas.len);
-        defer cb.free(ops_logits);
-        try reportL2(allocator, cb, "router_logits", idx, hand_logits, ops_logits);
-
-        const hand_routes = try layer.ffn.selectRoutes(cb, hand_logits);
-        defer allocator.free(hand_routes.expert_ids);
-        defer allocator.free(hand_routes.route_weights);
-        const ops_routes = try diffusion_ops.selectRoutes(cb, allocator, layer.ffn, hand_logits, canvas.len);
-        defer allocator.free(ops_routes.expert_ids);
-        defer allocator.free(ops_routes.route_weights);
-        var expert_mismatches: usize = 0;
-        for (hand_routes.expert_ids, ops_routes.expert_ids) |h, o| {
-            if (h != o) expert_mismatches += 1;
-        }
-        var weight_sq_diff: f64 = 0;
-        for (hand_routes.route_weights, ops_routes.route_weights) |h, o| weight_sq_diff += (@as(f64, h) - @as(f64, o)) * (@as(f64, h) - @as(f64, o));
-        std.debug.print(
-            "diffusiongemma-ops: bisect layer={d} stage=select_routes expert_id_mismatches={d}/{d} weight_l2_diff={e:.6}\n",
-            .{ idx, expert_mismatches, hand_routes.expert_ids.len, @sqrt(weight_sq_diff) },
-        );
-
-        const hand_routed = try layer.moe.forward(cb, layer.ffn.allocator, hand_res, hand_routes, null);
-        defer cb.free(hand_routed);
-        const ops_routed = try diffusion_ops.routedExpertsForward(cb, allocator, layer.moe, hand_res, hand_routes);
-        defer cb.free(ops_routed);
-        try reportL2(allocator, cb, "routed_experts", idx, hand_routed, ops_routed);
-
-        const hand_shared = try layer.ffn.sharedBranch(cb, hand_res);
-        defer cb.free(hand_shared);
-        const ops_shared = try diffusion_ops.sharedBranch(cb, layer.ffn, hand_res, canvas.len);
-        defer cb.free(ops_shared);
-        try reportL2(allocator, cb, "shared_branch", idx, hand_shared, ops_shared);
-
-        const hand_finish_raw = try layer.ffn.finish(cb, hand_res, hand_shared, hand_routed, .decoder);
-        const hand_final = (try cb.tryRoundBf16F32(hand_finish_raw)) orelse return error.UnsupportedBackendOp;
-        cb.free(hand_finish_raw);
-        const ops_finish_raw = try diffusion_ops.finishLayer(cb, layer.ffn, hand_res, hand_shared, hand_routed);
-        const ops_final = (try cb.tryRoundBf16F32(ops_finish_raw)) orelse return error.UnsupportedBackendOp;
-        cb.free(ops_finish_raw);
-        try reportL2(allocator, cb, "layer_out", idx, hand_final, ops_final);
-        cb.free(ops_final);
-
+/// The encoder side of `--bisect-layers`: each layer of both forwards on
+/// the same prompt rows from an empty prefix (the resident layer's previous
+/// output), so a layer's own disagreement shows without its cache's.
+fn bisectEncoderLayers(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, prompt_ids: []const i64) !void {
+    var hidden = try weights.embed(cb, prompt_ids);
+    defer cb.free(hidden);
+    for (weights.layers, 0..) |layer, index| {
+        var scratch: model.EncoderLayerCache = .{};
+        defer scratch.deinit(cb);
+        const hand = try layer.forward(cb, hidden, &scratch, .encoder, null);
+        errdefer cb.free(hand);
+        const planned_out = try planned.debugEncoderLayer(index, hidden, prompt_ids.len);
+        defer cb.free(planned_out);
+        const r = try relDiff(allocator, cb, hand, planned_out);
+        std.debug.print("diffusiongemma-ops: bisect encoder layer={d} sliding={} rel={e:.4} hand_l2={e:.4}\n", .{ index, layer.attention.sliding_window != 0, r[0], r[1] });
         cb.free(hidden);
-        hidden = hand_final; // carry the hand-built trajectory forward as ground truth
+        hidden = hand;
     }
-    cb.free(hidden);
+}
+
+fn bisectLayers(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, cache: []model.EncoderLayerCache, planned_cache: *const diffusion_ops.Cache, canvas: []const i64) !void {
+    const embeddings = try weights.embed(cb, canvas);
+    defer cb.free(embeddings);
+    const conditioned = try weights.conditioning.forward(cb, embeddings, null, canvas.len);
+    defer cb.free(conditioned);
+    var hidden = (try cb.tryRoundBf16F32(conditioned)) orelse return error.UnsupportedBackendOp;
+    defer cb.free(hidden);
+    for (weights.layers, cache, 0..) |layer, *entry, index| {
+        const hand = try layer.forward(cb, hidden, entry, .decoder, null);
+        errdefer cb.free(hand);
+        const planned_out = try planned.debugDecoderLayer(index, hidden, planned_cache);
+        defer cb.free(planned_out);
+        try cb.synchronize();
+        const h = try cb.toFloat32(hand, allocator);
+        defer allocator.free(h);
+        const o = try cb.toFloat32(planned_out, allocator);
+        defer allocator.free(o);
+        if (h.len != o.len) return error.InvalidShape;
+        var diff: f64 = 0;
+        var norm: f64 = 0;
+        for (h, o) |x, y| {
+            diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+            norm += @as(f64, x) * x;
+        }
+        std.debug.print("diffusiongemma-ops: bisect layer={d} sliding={} rel={e:.4} hand_l2={e:.4}\n", .{ index, layer.attention.sliding_window != 0, @sqrt(diff / @max(norm, 1e-30)), @sqrt(norm) });
+        cb.free(hidden);
+        hidden = hand;
+    }
 }
 
 /// Default mode: one causal prefill (shared, read-only, built once) and one
 /// decoder refinement pass over a seeded canvas, run through both forwards.
 /// Fast enough to repeat for a speed comparison without the production
 /// sampler/block loop's up-to-48-step-per-block cost.
-fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, prompt_ids: []const i64, seed: u64, repeat: usize, now: *const fn () u64) !void {
+fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, prompt_ids: []const i64, seed: u64, repeat: usize, now: *const fn () u64, bisect: bool) !void {
     const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
     defer {
         for (cache) |*entry| entry.deinit(cb);
@@ -374,23 +291,46 @@ fn runSinglePass(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, we
     @memset(cache, .{});
     const prefill_started = now();
     try weights.encodePrompt(cb, prompt_ids, cache, null, null);
+    try cb.synchronize();
     const prefill_ns = now() - prefill_started;
-    std.debug.print("diffusiongemma-ops: prefill_s={d:.3} (shared by both paths)\n", .{@as(f64, @floatFromInt(prefill_ns)) / 1e9});
+    var planned_cache = try diffusion_ops.Cache.init(allocator, weights.layers.len);
+    defer planned_cache.deinit(allocator, cb);
+    const planned_started = now();
+    try planned.encode(prompt_ids, &planned_cache, null);
+    try cb.synchronize();
+    const planned_ns = now() - planned_started;
+    std.debug.print("diffusiongemma-ops: prefill_s hand={d:.3} planned={d:.3}\n", .{ @as(f64, @floatFromInt(prefill_ns)) / 1e9, @as(f64, @floatFromInt(planned_ns)) / 1e9 });
+    // The same prompt again: the planned prefill replays its recording, so
+    // this separates host recording and dispatch from device time.
+    for (0..repeat) |again| {
+        var replay = try diffusion_ops.Cache.init(allocator, weights.layers.len);
+        defer replay.deinit(allocator, cb);
+        const replay_started = now();
+        try planned.encode(prompt_ids, &replay, null);
+        try cb.synchronize();
+        std.debug.print("diffusiongemma-ops: planned prefill replay={d} s={d:.3}\n", .{ again, @as(f64, @floatFromInt(now() - replay_started)) / 1e9 });
+    }
 
     var canvas: [block_diffusion.canvas_length]i64 = undefined;
     var rng = std.Random.DefaultPrng.init(seed);
     for (&canvas) |*id| id.* = rng.random().uintLessThan(u32, weights.cfg.vocab_size);
+    if (bisect) {
+        if (prompt_ids.len <= 8192) try bisectEncoderLayers(allocator, cb, weights, planned, prompt_ids);
+        try bisectLayers(allocator, cb, weights, planned, cache, &planned_cache, &canvas);
+    }
 
     var round: usize = 0;
     while (round <= repeat) : (round += 1) {
         const hand_started = now();
         const hand_logits = try weights.refine(cb, &canvas, cache, null, null);
         defer cb.free(hand_logits);
+        try cb.synchronize();
         const hand_ns = now() - hand_started;
 
         const ops_started = now();
-        const ops_logits = try diffusion_ops.refine(cb, allocator, weights, &canvas, cache, null);
+        const ops_logits = try planned.refine(&canvas, &planned_cache, null);
         defer cb.free(ops_logits);
+        try cb.synchronize();
         const ops_ns = now() - ops_started;
 
         if (round == 0) {
@@ -455,7 +395,7 @@ fn argmaxRow(row: []const f32) u32 {
 /// loop driving the hand-built `TextRequest` and `OpsTextRequest` duck-types
 /// over the same driver, end to end (prefill, refinement loop, sampler,
 /// block commit). Much slower per run than `runSinglePass`.
-fn runFullGenerate(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, prompt_ids: []const i64, seed: u64, max_tokens: usize, repeat: usize, now: *const fn () u64) !void {
+fn runFullGenerate(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *model.TextModel, planned: *diffusion_ops.Planned, tokenizer: anytype, prompt_ids: []const i64, seed: u64, max_tokens: usize, repeat: usize, now: *const fn () u64) !void {
     var hand_collector = Collector{ .allocator = allocator };
     defer hand_collector.deinit();
     var ops_collector = Collector{ .allocator = allocator };
@@ -464,7 +404,7 @@ fn runFullGenerate(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, 
     {
         var hand_request = try block_diffusion.TextRequest.init(allocator, cb, weights, prompt_ids, seed, .{ .context = &hand_collector, .publish = Collector.publish });
         defer hand_request.deinit();
-        var ops_request = try diffusion_ops.OpsTextRequest.init(allocator, cb, weights, prompt_ids, seed, .{ .context = &ops_collector, .publish = Collector.publish });
+        var ops_request = try diffusion_ops.OpsTextRequest.init(allocator, planned, prompt_ids, seed, .{ .context = &ops_collector, .publish = Collector.publish });
         defer ops_request.deinit();
 
         const hand_started = now();
@@ -484,6 +424,14 @@ fn runFullGenerate(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, 
             const divergence = firstDivergence(hand_collector.ids.items, ops_collector.ids.items);
             std.debug.print("diffusiongemma-ops: first diverging committed-id index={?d}\n", .{divergence});
         }
+        for ([_][]const u8{ "hand", "planned" }, [_][]const u32{ hand_collector.ids.items, ops_collector.ids.items }) |name, ids| {
+            const signed = try allocator.alloc(i32, ids.len);
+            defer allocator.free(signed);
+            for (signed, ids) |*dst, id| dst.* = @intCast(id);
+            const text = tokenizer.decode(allocator, signed) catch continue;
+            defer allocator.free(text);
+            std.debug.print("diffusiongemma-ops: {s}_text: {s}\n", .{ name, text });
+        }
     }
 
     // Interleaved speed pairs: fresh requests each round (cache/signal/rng
@@ -499,7 +447,7 @@ fn runFullGenerate(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, 
         _ = try block_diffusion.generate(&hand_request, max_tokens, &.{}, .{});
         const hand_ns = now() - hand_started;
 
-        var ops_request = try diffusion_ops.OpsTextRequest.init(allocator, cb, weights, prompt_ids, seed, .{ .context = &ops_collector, .publish = Collector.publish });
+        var ops_request = try diffusion_ops.OpsTextRequest.init(allocator, planned, prompt_ids, seed, .{ .context = &ops_collector, .publish = Collector.publish });
         defer ops_request.deinit();
         const ops_started = now();
         _ = try block_diffusion.generate(&ops_request, max_tokens, &.{}, .{});

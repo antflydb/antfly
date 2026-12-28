@@ -28,6 +28,9 @@ const native_engine = @import("boundary_engine.zig");
 const head = @import("boundary_device.zig");
 const adapter = @import("boundary_scorer_device.zig");
 pub const ExecutionPolicy = @import("boundary_device_math.zig").ExecutionPolicy;
+const Math = @import("boundary_device_math.zig").Context;
+const plan_mod = @import("../../plan/root.zig");
+const platform = @import("antfly_platform");
 
 /// Allocation-free preflight uses bounded stack storage for ragged lengths.
 pub const max_admission_batch = 64;
@@ -201,9 +204,10 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
 }
 
 fn checkBackend(cb: *const ops.ComputeBackend) !void {
-    if ((cb.kind() != .metal and cb.kind() != .cuda) or cb.vtable.regions.relative_boundary.device == null or cb.vtable.regions.relative_boundary.download == null)
+    const planned = Math.plannedBackend(cb);
+    if (!Math.supportedBackend(cb) or (!planned and cb.vtable.regions.relative_boundary.download == null))
         return error.UnsupportedGlinerBoundaryDevice;
-    if (cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
+    if (!planned and cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
     try cb.checkExecutionControl();
 }
 
@@ -223,7 +227,75 @@ pub fn runWindowsWithOutputAllocator(cb: *const ops.ComputeBackend, allocator: s
     return execute(true, cb, allocator, output_allocator, config, prepared, schemas, options);
 }
 
-fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) !(if (windows) WindowResult else Result) {
+/// Whether boundary requests run through a plan
+/// (`ANTFLY_INFERENCE_GLINER_PLAN`, on unless `0`; `ANTFLY_INFERENCE_PLAN=0`
+/// turns every plan off).
+pub fn planRequested() bool {
+    if (!plan_mod.requested()) return false;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_GLINER_PLAN") orelse return planned_by_default;
+    return !std.mem.eql(u8, value, "0");
+}
+
+pub var planned_by_default = false;
+
+/// The plans kept between boundary requests, shared by every boundary model
+/// of the process: a plan is checked out by its forward key, which names the
+/// model's configuration and the request's shapes.
+var plan_cache_lock: std.atomic.Mutex = .unlocked;
+var plan_cache: ?plan_mod.Cache = null;
+
+fn planCache() *plan_mod.Cache {
+    platform.sync.lockYielding(&plan_cache_lock);
+    defer plan_cache_lock.unlock();
+    if (plan_cache == null) plan_cache = plan_mod.Cache.init(std.heap.page_allocator, plan_mod.Cache.Limits.fromEnv());
+    return &plan_cache.?;
+}
+
+fn planKey(comptime windows: bool, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) u64 {
+    var hasher = std.hash.Wyhash.init(0x676c706c);
+    hasher.update(&.{@intFromBool(windows)});
+    hasher.update(std.mem.asBytes(&config.encoder.hidden_size));
+    hasher.update(std.mem.asBytes(&config.encoder.num_hidden_layers));
+    hasher.update(@tagName(options.precision));
+    hasher.update(@tagName(options.execution_policy));
+    hasher.update(std.mem.asBytes(&prepared.samples.len));
+    hasher.update(std.mem.asBytes(&prepared.sequence_length));
+    hasher.update(std.mem.asBytes(&prepared.word_width));
+    hasher.update(std.mem.asBytes(&prepared.query_width));
+    hasher.update(std.mem.asBytes(&schemas.len));
+    return hasher.final();
+}
+
+/// The request through a plan over `cb`: every boundary operation is one
+/// `ComputeBackend` entry (`boundary_device_math.Context.planned`). Null when
+/// the plan cannot represent the forward; the caller then runs it directly.
+fn executePlanned(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, options: Options) anyerror!?(if (windows) WindowResult else Result) {
+    const R = if (windows) WindowResult else Result;
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        output_allocator: std.mem.Allocator,
+        config: *const model.Config,
+        prepared: *const processor.PreparedBatch,
+        schemas: []const *const schema.CompiledSchema,
+        options: Options,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) anyerror!R {
+            return execute(windows, backend, f.allocator, f.output_allocator, f.config, f.prepared, f.schemas, f.options);
+        }
+
+        pub fn discard(_: @This(), result: R) void {
+            var owned = result;
+            owned.deinit();
+        }
+    };
+    const forward = Forward{ .allocator = allocator, .output_allocator = output_allocator, .config = config, .prepared = prepared, .schemas = schemas, .options = options };
+    return plan_mod.runOnce(allocator, cb.*, planCache(), planKey(windows, config, prepared, schemas, options), .hidden, Forward, forward);
+}
+
+fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, config: *const model.Config, prepared: *const processor.PreparedBatch, schemas: []const *const schema.CompiledSchema, requested_options: Options) anyerror!(if (windows) WindowResult else Result) {
+    if (!Math.plannedBackend(cb) and cb.hasBoundaryOps() and planRequested()) {
+        if (try executePlanned(windows, cb, allocator, output_allocator, config, prepared, schemas, requested_options)) |result| return result;
+    }
     var options = requested_options;
     options.backend = cb.kind();
     try checkBackend(cb);

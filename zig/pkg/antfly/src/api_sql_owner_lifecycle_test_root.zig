@@ -137,7 +137,7 @@ test {
     _ = @import("api/sql/testing/command_producer_test.zig");
     _ = @import("api/native_sql_lock_read.zig");
     _ = @import("system_catalog/server_call.zig");
-    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/storage/apply_store.zig");
     _ = @import("data/raft_batch.zig").consumer_tests;
 }
 

@@ -214,6 +214,119 @@ fn stepSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, input: CT)
     return device;
 }
 
+/// The tuned F32 projection kernels qualify at most this many rows; a
+/// longer projection runs as row chunks written into one output.
+pub const max_projection_rows = 16384;
+
+/// `linearNoBias` over any row count, in chunks of `max_projection_rows`.
+pub fn linearRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+    if (rows <= max_projection_rows) return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(out_dim) })) orelse
+        return cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    errdefer cb.free(output);
+    var start: usize = 0;
+    while (start < rows) : (start += max_projection_rows) {
+        const len = @min(max_projection_rows, rows - start);
+        const in_view = try cb.sliceRows2D(allocator, input, start, len, in_dim);
+        defer cb.free(in_view);
+        const out_view = try cb.sliceRows2D(allocator, output, start, len, out_dim);
+        defer cb.free(out_view);
+        try cb.linearNoBiasInto(allocator, in_view, weight, out_view, len, in_dim, out_dim);
+    }
+    return output;
+}
+
+/// `ComputeBackend.depthwiseGatedDelta` over packed sequences: the packed
+/// core (one dispatch per stage for every sequence), or the qualified core
+/// one sequence at a time where the packed kernels are missing. A projection
+/// runs after it. A request without `segments` declines, so single-sequence
+/// callers keep their paths.
+pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!?CT {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    if (request.segments.len == 0) return null;
+    try request.validate();
+    const geometry = request.geometry;
+    if (geometry.key_dim != 128 or geometry.value_dim != 128 or request.kernel != 4) return null;
+    const cb = self.computeBackend();
+    const n: usize = geometry.rows;
+    const count = request.segmentCount();
+    const kh: usize = geometry.key_heads;
+    const vh: usize = geometry.value_heads;
+    const width = vh * 128;
+    const meta = try self.allocator.alloc(u32, n + count * 2);
+    defer self.allocator.free(meta);
+    for (0..count) |i| {
+        const start, const len = request.segment(i);
+        for (0..len) |t| meta[start + t] = @intCast(t);
+        meta[n + 2 * i] = @intCast(start);
+        meta[n + 2 * i + 1] = @intCast(len);
+    }
+    const fields = .{
+        .mixed = request.mixed,
+        .z = request.z,
+        .beta = request.beta,
+        .a = request.a,
+        .conv_weight = request.conv_weight,
+        .a_log = request.a_log,
+        .dt_bias = request.dt_bias,
+        .norm_weight = request.norm_weight,
+        .meta = @as([]const u32, meta),
+        .tokens = n,
+        .rows = count,
+        .key_heads = kh,
+        .value_heads = vh,
+        .dim = @as(usize, 128),
+        .value_dim = @as(usize, 128),
+        .conv_kernel = @as(usize, 4),
+        .eps = request.eps,
+    };
+    const core = (try MetalCompute.glidePackedCore(&cb, fields)) orelse serial: {
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(width) })) orelse return null;
+        errdefer cb.free(output);
+        var state: MetalRecurrentState = .{};
+        defer state.deinit();
+        const channels = (2 * kh + vh) * 128;
+        for (0..count) |i| {
+            const start, const len = request.segment(i);
+            const views = [_]CT{
+                try cb.sliceRows2D(self.allocator, request.mixed, start, len, channels),
+                try cb.sliceRows2D(self.allocator, request.z, start, len, width),
+                try cb.sliceRows2D(self.allocator, request.beta, start, len, vh),
+                try cb.sliceRows2D(self.allocator, request.a, start, len, vh),
+                try cb.sliceRows2D(self.allocator, output, start, len, width),
+            };
+            defer for (views) |view| cb.free(view);
+            // Every sequence starts from a zero history.
+            state.reset();
+            const out = (try gatedDeltaLinearCore(&cb, &state, .{
+                .destination = @as(?CT, views[4]),
+                .mixed = views[0],
+                .z = views[1],
+                .beta = views[2],
+                .a = views[3],
+                .conv_weight = request.conv_weight,
+                .a_log = request.a_log,
+                .dt_bias = request.dt_bias,
+                .norm_weight = request.norm_weight,
+                .seq_len = len,
+                .key_heads = kh,
+                .value_heads = vh,
+                .dim = @as(usize, 128),
+                .value_dim = @as(usize, 128),
+                .conv_kernel = @as(usize, 4),
+                .eps = request.eps,
+            })) orelse return null;
+            cb.free(out);
+        }
+        break :serial output;
+    };
+    const matrix = request.projection orelse return core;
+    defer cb.free(core);
+    const projected = try linearRows(&cb, self.allocator, core, matrix, n, width, request.hidden);
+    defer cb.free(projected);
+    return try cb.add(projected, request.residual.?);
+}
+
 /// `ComputeBackend.gatedDeltaStep` over caller-owned state tensors. The core
 /// reads one conv history and writes the next, as in eager decode; it
 /// advances the recurrent matrix in place, so a distinct `recurrent_out`
@@ -468,4 +581,98 @@ fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.
     for (states[0], states[1]) |device_state, reference_state| {
         for (device_state, reference_state) |device, reference| try std.testing.expectApproxEqAbs(reference, device, 2e-4);
     }
+}
+
+test "Metal packed depthwise gated delta matches each sequence on the qualified core and adds its projection" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable() or !metal_runtime_mod.appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    const cb = compute.computeBackend();
+    const kh = 2;
+    const vh = 4;
+    const dim = 128;
+    const kernel = 4;
+    const hidden = 64;
+    const lengths = [_]usize{ 37, 3, 20 };
+    const n = lengths[0] + lengths[1] + lengths[2];
+    const channels = (2 * kh + vh) * dim;
+    const width = vh * dim;
+    var prng = std.Random.DefaultPrng.init(0x7ac7ed);
+    const random = prng.random();
+    var host: [8][]f32 = undefined;
+    const counts = [_]usize{ n * channels, n * width, n * vh, n * vh, channels * kernel, vh, vh, dim };
+    for (&host, counts) |*values, count| {
+        values.* = try allocator.alloc(f32, count);
+        for (values.*) |*v| v.* = (random.float(f32) * 2 - 1) * 0.5;
+    }
+    defer for (host) |values| allocator.free(values);
+    var tensors: [8]CT = undefined;
+    for (&tensors, host, 0..) |*tensor, values, i| tensor.* = if (i < 4)
+        try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(values.len / n) })
+    else
+        try cb.fromFloat32Shape(values, &.{@intCast(values.len)});
+    defer for (tensors) |tensor| cb.free(tensor);
+    const segments = [_]u32{ 0, lengths[0], lengths[0], lengths[1], lengths[0] + lengths[1], lengths[2] };
+    var request: ops.DepthwiseGatedDeltaRequest = .{
+        .mixed = tensors[0],
+        .z = tensors[1],
+        .beta = tensors[2],
+        .a = tensors[3],
+        .conv_weight = tensors[4],
+        .a_log = tensors[5],
+        .dt_bias = tensors[6],
+        .norm_weight = tensors[7],
+        .geometry = .{ .rows = n, .key_heads = kh, .value_heads = vh, .key_dim = dim, .value_dim = dim },
+        .kernel = kernel,
+        .eps = 1e-6,
+        .segments = &segments,
+    };
+    const packed_core = (try cb.depthwiseGatedDelta(&request)) orelse return error.SkipZigTest;
+    defer cb.free(packed_core);
+    const got = try cb.toFloat32(packed_core, allocator);
+    defer allocator.free(got);
+    var start: usize = 0;
+    for (lengths) |len| {
+        var views: [4]CT = undefined;
+        for (&views, tensors[0..4], [_]usize{ channels, width, vh, vh }) |*view, input, columns| view.* = try cb.sliceRows2D(allocator, input, start, len, columns);
+        defer for (views) |view| cb.free(view);
+        var state: MetalRecurrentState = .{};
+        defer state.deinit();
+        const alone = (try gatedDeltaLinearCore(&cb, &state, .{ .destination = @as(?CT, null), .mixed = views[0], .z = views[1], .beta = views[2], .a = views[3], .conv_weight = tensors[4], .a_log = tensors[5], .dt_bias = tensors[6], .norm_weight = tensors[7], .seq_len = len, .key_heads = @as(usize, kh), .value_heads = @as(usize, vh), .dim = @as(usize, dim), .value_dim = @as(usize, dim), .conv_kernel = @as(usize, kernel), .eps = @as(f32, 1e-6) })) orelse return error.SkipZigTest;
+        defer cb.free(alone);
+        const want = try cb.toFloat32(alone, allocator);
+        defer allocator.free(want);
+        for (want, got[start * width ..][0 .. len * width]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-4);
+        start += len;
+    }
+    const projection_values = try allocator.alloc(f32, hidden * width);
+    defer allocator.free(projection_values);
+    for (projection_values) |*v| v.* = (random.float(f32) * 2 - 1) * 0.05;
+    const residual_values = try allocator.alloc(f32, n * hidden);
+    defer allocator.free(residual_values);
+    for (residual_values) |*v| v.* = random.float(f32) * 2 - 1;
+    const projection = try cb.fromFloat32Shape(projection_values, &.{ hidden, width });
+    defer cb.free(projection);
+    const residual = try cb.fromFloat32Shape(residual_values, &.{ n, hidden });
+    defer cb.free(residual);
+    request.projection = projection;
+    request.residual = residual;
+    request.hidden = hidden;
+    const layer = (try cb.depthwiseGatedDelta(&request)).?;
+    defer cb.free(layer);
+    const out = try cb.toFloat32(layer, allocator);
+    defer allocator.free(out);
+    for (0..n) |row| for (0..hidden) |col| {
+        var sum: f64 = residual_values[row * hidden + col];
+        for (0..width) |k| sum += @as(f64, got[row * width + k]) * projection_values[col * width + k];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), out[row * hidden + col], 1e-3);
+    };
+    // Without segments the op leaves single-sequence callers their paths.
+    request.segments = &.{};
+    try std.testing.expect((try cb.depthwiseGatedDelta(&request)) == null);
 }

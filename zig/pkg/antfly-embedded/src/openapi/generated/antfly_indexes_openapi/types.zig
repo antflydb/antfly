@@ -3290,6 +3290,11 @@ pub const DocumentExtractionOcrConfig = struct {
     detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
+    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+    preserve_from: ?[]const u8 = null,
+    /// Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate.
+    compare_with: ?[]const []const u8 = null,
+    recovery_render: ?DocumentExtractionRenderConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -3305,6 +3310,9 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "recovery_generator", "recovery_generator", false },
         .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
+        .{ "preserve_from", "preserve_from", true },
+        .{ "compare_with", "compare_with", true },
+        .{ "recovery_render", "recovery_render", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3369,6 +3377,18 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.content_aware) |value| {
             try jw.objectField("content_aware");
+            try jw.write(value);
+        }
+        if (self.preserve_from) |value| {
+            try jw.objectField("preserve_from");
+            try jw.write(value);
+        }
+        if (self.compare_with) |value| {
+            try jw.objectField("compare_with");
+            try jw.write(value);
+        }
+        if (self.recovery_render) |value| {
+            try jw.objectField("recovery_render");
             try jw.write(value);
         }
         try jw.endObject();

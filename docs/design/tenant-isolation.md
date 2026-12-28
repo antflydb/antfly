@@ -442,6 +442,13 @@ the same immutable file, verifies the header and authenticates each page
 again before submission. Earlier committed pages must end on the saved
 checkpoint. Memory use scales with page size.
 
+The export RPC limits the number of rows. The Go SDK also limits the
+encoded row data in each snapshot frame to 1 MiB. When a response
+exceeds that size, the SDK validates all owners and physical keys before
+splitting rows in key order across frames. It advances the source cursor
+once per response. A single oversized row fails the export. Discard all
+partial output on failure.
+
 ### Bounded-memory incremental recovery
 
 The Go SDK can produce an encrypted increment from a verified page
@@ -483,6 +490,31 @@ absence and current grant. At most 128 inserts fit in a single event.
 Commit the rows, index changes, stream and checkpoint together. After a
 lost response the SDK reads progress and continues from the first missing
 key. A new grant, policy, archive or intervening write stops the operation.
+A checkpoint probe reads the stream head before the restore record. If
+a page commits between those two reads, the record can name a newer
+head. A read-only probe checks the archive, scope, total and progress
+bounds before reading the head once more. The second head must equal
+the checkpoint sequence. A head already ahead of the record indicates
+a conflict. Page writes always validate against their original head.
+
+The Go SDK validates the same checkpoint bounds for in-memory and
+streamed restores. Each acknowledged event accounts for one to 128 rows.
+The reported last key must match the committed prefix of the archive.
+A malformed response cannot advance the count returned to the caller.
+
+If a restore page receives the tenant endpoint's unavailable response
+(HTTP 503), the Go SDK makes one read-only checkpoint request. It can
+continue the current pass only when the archive, scope, total, stream
+head, row count and last key match the exact expected acknowledgement.
+An unchanged checkpoint returns the original unavailable error. A denied
+or conflicting checkpoint request stops the restore. The SDK never
+resubmits an uncertain page in that call.
+
+When `errors.Is(err, sdk.ErrTenantOperationUnavailable)` remains true,
+use the same immutable file, source, destination and key to restart with
+a bounded retry policy. The SDK verifies the input again and reads the
+durable checkpoint before submitting more pages. Do not blindly repeat
+the last SQL request. A denial or checkpoint conflict requires reconciliation.
 
 Pages become visible individually. Keep the destination inaccessible
 to consumers until verified. This protocol provides no atomic table
@@ -583,9 +615,9 @@ decisions clears the digest while preserving that epoch.
 The signed `antfly-grant-recovery-live-v1` envelope requires an online
 check. For each check the destination generates 32 random bytes and
 sends the 32-byte SHA-256 digest of the exact signed manifest followed
-by that nonce. The issuer signs the domain `antfly-grant-current-v1`,
-a NUL byte and the request only while the digest is current and
-unexpired. The destination checks the pinned key and a five-second
+by that nonce. The issuer signs the request with ML-DSA-87 and ASCII
+context `antfly-grant-current-v1` only while the digest is current and
+unexpired. The signed manifest uses context `antfly-grant-recovery-v1`. The destination checks the pinned key and a five-second
 deadline. It checks at startup, before each transaction and after final
 readback, including a retry with no writes. The recovery host never
 sends administrator credentials to the issuer.

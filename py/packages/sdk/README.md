@@ -127,6 +127,41 @@ apply to one client instance; the server enforces its own execution policy.
 - **Error Handling**: Comprehensive error handling with custom exceptions
 - **Auto-generated Client**: Based on OpenAPI specification for accuracy
 
+## Portable backups and encrypted document restore
+
+Encrypted document tables require the portable archive format.
+Use separate configured connections for writing and reading archives. The
+destination key policy ID selects an operator-configured key. The server
+holds the key material.
+
+```python
+from antfly import AntflyClient, BackupRequest, BackupRequestFormat, RestoreRequest
+
+with AntflyClient(base_url="https://antfly.example") as client:
+    archive = {"backup_id": "docs-2026-12-19", "location": "gs://my-bucket/docs"}
+    client.backup_table(
+        "docs",
+        BackupRequest(**archive, connection="writer", format_=BackupRequestFormat.PORTABLE),
+    )
+    job = client.restore_table(
+        "docs_recovered",
+        RestoreRequest(
+            **archive,
+            connection="reader",
+            destination_primary_key_policy_id="0123456789abcdef0123456789abcdef",
+        ),
+        idempotency_key="restore-docs-2026-12-19",
+    )
+    print(client.get_restore_job(job.job_id).phase)
+```
+
+After losing a restore response, resubmit the same restore request with the
+same idempotency key. For an ambiguous backup, inspect `BackupError.backup_id`
+and `BackupError.artifact_backup_id` before trying again.
+`backup_cluster(ClusterBackupRequest(...))` can return HTTP 200 with partial,
+failed, or ambiguous outcomes. Check `status` and `tables` before using
+`restore_cluster(ClusterRestoreRequest(...), idempotency_key=...)`.
+
 ## Native KV checkpoints
 
 The native Gemma 4 E4B CUDA route can export a binary checkpoint and resume it
@@ -267,6 +302,12 @@ Lookup raises `AntflyNotFoundError` only for HTTP 404; other HTTP errors retain
 persisted vectors, and `get_with_version()` returns the document and exact OCC
 version token. Ordered pagination must replay the response's `remote_snapshot`
 alongside `search_after`; `query()` exposes both.
+
+Managed document lookups redact protected fields by default. Use
+`client.get("records", "row-1", fields=["patient.*", "-patient.notes"], decrypt=True)`
+to request authorized patient fields except notes. `get_with_version()`
+takes the same options. Omitting `fields` with `decrypt=True` requests
+every field your roles permit. Pass each path as a separate list entry.
 
 `embed()`, `rerank()`, and `models()` provide bounded public inference JSON
 access. `request()` is the public authenticated transport for other `/db/v1/`

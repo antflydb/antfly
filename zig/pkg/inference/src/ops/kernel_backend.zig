@@ -71,9 +71,6 @@ pub const DenseDecoderServices = struct {
     hasPackedQkv: ?*const fn (*anyopaque, [3]usize, usize) anyerror!bool = null,
     prepareEmbeddingF32: ?*const fn (*anyopaque, *const anyopaque, CT) anyerror!bool = null,
     projectionInto: *const fn (*anyopaque, *const kernel_descriptor.Descriptor, []const CT, CT, ProjectionMode) anyerror!bool,
-    /// Optional query storage is borrowed, or null to allocate just the query.
-    /// K/V are written directly into the specified row of the cache banks.
-    projectionQkvCacheRow: ?*const fn (*anyopaque, *const ops.DecoderRuntimeApplyLinearQkvRequest, QkvCacheRow, ?CT) anyerror!?CT = null,
 };
 /// A receiver advertises the memory it can publish and how to initialize
 /// it before the first view escapes. Peer compatibility is context-specific.

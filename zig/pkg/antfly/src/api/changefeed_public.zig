@@ -763,10 +763,67 @@ fn finishAcknowledgedBootstrap(client: *config.Client, a: A, confirmed: control.
     };
 }
 
+/// A split may commit between preparing a consumer ACK and recording its
+/// outcome. Staging the successor conflicts with that pending control, while
+/// its old routing fence can no longer be used for ordinary maintenance.
+/// Only a verified split on the same predecessor may enter this path.
+fn settleSplitProgress(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, state: control.State, item: control.Root, request: Context) !void {
+    const pending = item.pending_control orelse return error.ChangefeedConflict;
+    const validated = try @import("../metadata/root_control_outcome.zig").validateRequest(a, state, item.namespace, pending.payload);
+    switch (validated.input.command) {
+        .acknowledge, .renew => {},
+        else => return error.ChangefeedConflict,
+    }
+    const route = try routes.findInstalled(item);
+    if (!std.mem.eql(u8, pending.payload.table, route.table_name)) return error.ChangefeedResynchronizationRequired;
+    var previous = try std.json.parseFromSlice(@TypeOf(route.fence), a, pending.payload.fence, .{});
+    defer previous.deinit();
+    if (previous.value.metadata_group_id != route.fence.metadata_group_id or
+        !std.meta.eql(previous.value.metadata_incarnation, route.fence.metadata_incarnation) or
+        previous.value.route.group_id != route.fence.route.group_id or
+        previous.value.table_id != route.fence.table_id) return error.ChangefeedResynchronizationRequired;
+    try source.validate(a, state, item.namespace, route.fence, route.table_name, request);
+    std.log.debug("reconciling pre-split {s} stage={s}", .{ @tagName(validated.input.command), @tagName(pending.stage) });
+    const operation: control.RootControlMutation = if (pending.stage == .prepared)
+        // A prepared command has no dispatch permission. Cancel only the
+        // exact sequence, leaving the durable ACK target for maintenance.
+        .{ .cancel_prepared = pending.sequence }
+    else operation: {
+        const observation = @import("../metadata/root_control_observation.zig");
+        const query = try observation.request(a, state, item.namespace);
+        const observed = try source.grants.read(a, route.fence, route.table_name, query, request);
+        if (try observation.resolve(a, state, item.namespace, observed)) |proof|
+            break :operation .{ .reconciled = proof };
+
+        // A split can invalidate the old fence after begin but before the
+        // owner sees the command. Only retry the immutable progress CAS if
+        // the predecessor still reports the exact prior value on that grant.
+        // An accepted receipt must never be replaced by another submission.
+        if (pending.stage != .dispatching or observed != .active) return error.MetadataMutationOutcomeUnknown;
+        const current = observed.active.consumer;
+        const unchanged = switch (validated.input.command) {
+            .acknowledge => |ack| current.acknowledged == ack.previous,
+            .renew => |lease| current.expires_at_seconds == lease.previous,
+            else => unreachable,
+        };
+        if (!unchanged) return error.ChangefeedConflict;
+        const result = try source.controls.execute(a, route.fence, route.table_name, validated.input, request);
+        try result.validate(validated.input);
+        if (!result.confirmed()) return error.MetadataMutationOutcomeUnknown;
+        if (result.outcome.? == .rejected) return result.outcome.?.rejected.asError();
+        // Settle against an independent grant read, never an inferred effect
+        // or a replacement receipt for the interrupted dispatch.
+        const after = try source.grants.read(a, route.fence, route.table_name, query, request);
+        const proof = (try observation.resolve(a, state, item.namespace, after)) orelse return error.MetadataMutationOutcomeUnknown;
+        break :operation .{ .reconciled = proof };
+    };
+    try change(client, a, state, .{ .root_control = .{ .namespace = item.namespace, .operation = operation } }, request);
+}
+
 pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, parsed: *control.Parsed, cursor: control.Digest, request: Context) !void {
     if (routes.validateInstalledRoutes(parsed.value)) |_| return else |err| {
-        if (err != error.ChangefeedResynchronizationRequired or parsed.value.phase != .streaming or source.split_cut == null)
-            return err;
+        if ((err != error.ChangefeedResynchronizationRequired and err != error.TopologyChanged) or
+            parsed.value.phase != .streaming or source.split_cut == null) return err;
     }
     _ = try parsed.value.contextAt(cursor);
     const now = clock.realtimeNs() / std.time.ns_per_s;
@@ -810,10 +867,18 @@ pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Sourc
             }
             return error.ChangefeedResynchronizationRequired;
         };
-        try change(client, a, state, mutation, request);
+        const expected = mutation.stage_split_handoff;
+        const predecessor = state.roots[try state.rootIndex(expected.namespace)];
+        if (predecessor.pending_control != null) {
+            try settleSplitProgress(client, a, source, routes, state, predecessor, request);
+            return error.TopologyChanged;
+        }
+        change(client, a, state, mutation, request) catch |err| {
+            std.log.debug("logical split admission failed err={s} reclaimed={} acknowledged={}", .{ @errorName(err), expected.handoff.cut.reclaimed, predecessor.acknowledged.sequence });
+            return err;
+        };
         var observed = try load(client, a, state.id, request);
         errdefer observed.deinit();
-        const expected = mutation.stage_split_handoff;
         const index = try observed.value.rootIndex(expected.namespace);
         if (observed.value.epoch != state.epoch or observed.value.revision <= state.revision or
             !std.meta.eql(observed.value.roots[index].split_handoff, @as(?control.SplitHandoff, expected.handoff)))
@@ -990,6 +1055,10 @@ fn RootPolicy(comptime Access: type) type {
 
         pub fn validateRoot(self: *@This(), state: control.State, namespace: control.Namespace, fence: metadata_api.CatalogRouteFence, table: []const u8, request: Context) !void {
             try self.source.validate(self.allocator, state, namespace, fence, table, request);
+        }
+
+        pub fn resolveRootFence(self: *@This(), state: control.State, namespace: control.Namespace, frozen: metadata_api.CatalogRouteFence, table: []const u8, request: Context) !metadata_api.CatalogRouteFence {
+            return self.source.resolveRootFence(self.allocator, state, namespace, frozen, table, request);
         }
 
         pub fn newAttempt(self: *@This(), _: control.State, _: control.Namespace, _: Context) !control.Id {
@@ -1171,10 +1240,17 @@ fn createMetadataEventFeed(a: A, policy: *Policy, meta: config.Port, key: []cons
                 const owners = source.?.artifact_owners orelse return error.ChangefeedCapabilityUnsupported;
                 const bytes = try scratch.alloc(u8, routes.roots.len * @sizeOf(u64));
                 for (routes.roots, 0..) |route, index| {
-                    const owner = try owners.read(scratch, route.fence, route.table_name, .{
+                    const query: @import("history_owner_operations.zig").Request = .{
                         .version = 1,
                         .expected_table_binding = route.table_binding,
-                    }, request);
+                    };
+                    const owner = owners.read(scratch, route.fence, route.table_name, query, request) catch |err| switch (err) {
+                        error.ChangefeedCapabilityUnsupported => try (@import("history_policy_provisioning.zig").Provisioner{
+                            .controls = source.?.controls,
+                            .owners = owners,
+                        }).ensure(scratch, route.fence, route.table_name, query, request),
+                        else => return err,
+                    };
                     std.mem.writeInt(u64, bytes[index * @sizeOf(u64) ..][0..8], owner.owner.root_generation, .big);
                 }
                 const encoder = std.base64.url_safe_no_pad.Encoder;
@@ -1770,43 +1846,14 @@ pub fn probeNativeFeedPressure(metadata: config.Port, source: source_api.Source,
     defer parsed.deinit();
     const state = parsed.value;
     const now = clock.realtimeNs() / std.time.ns_per_s;
-    if (!state.needsPressureProbe(now) or state.roots.len == 0) return;
-    const definition = state.definition.?;
-    var captured = try source.capturePhysical(a, definition, request);
-    defer captured.deinit();
-    const first = (now / 5) % state.roots.len;
-    var probes: usize = 0;
-    for (0..state.roots.len) |index| {
-        const item = state.roots[(first + index) % state.roots.len];
-        if (item.released or item.consumer_epoch == 0 or item.pending_control != null or isIcebergRoot(definition, item.namespace)) continue;
-        const route = captured.findInstalled(item) catch continue;
-        if (!leadership.isLocalLeader(route.fence.route.group_id)) continue;
-        if (probes == 4) break;
-        probes += 1;
-        const selected = for (definition.tables) |table| {
-            if (table.table_id == route.fence.table_id) break table;
-        } else return error.ChangefeedResynchronizationRequired;
-        const observed = try source.grants.read(a, route.fence, route.table_name, .{
-            .version = 1,
-            .identity = .{
-                .namespace = item.storageNamespace(),
-                .authority = state.authority,
-                .consumer = state.consumerId(),
-                .definition = definition.identity(),
-                .sequence = item.grant_sequence,
-                .policy_revision = selected.policy_revision,
-                .include_pressure = true,
-            },
-        }, request);
-        if (observed == .active and observed.active.holds_pressure_floor and
-            observed.active.consumer.epoch == item.consumer_epoch and
-            observed.active.consumer.acknowledged >= item.acknowledged.sequence)
-        {
-            // A client ACK or lease transition invalidates this revision.
-            try change(&client, a, state, .{ .reset = .quota }, request);
-            return;
+    const LocalRaftProbe = struct {
+        source: @TypeOf(leadership),
+        pub fn probeGroup(self: @This(), group: u64) bool {
+            return self.source.isLocalLeader(group);
         }
-    }
+    };
+    if (try @import("changefeed_pressure.zig").probe(source.catalog, source.grants, LocalRaftProbe{ .source = leadership }, a, state, now, request) != null)
+        try change(&client, a, state, .{ .reset = .quota }, request);
 }
 
 pub fn maintainNativeFeedWithSpool(metadata: config.Port, source: source_api.Source, io: std.Io, a: A, id: control.Id, spool_registry: ?@import("../metadata/pg_spool_artifacts.zig").Registry, catalog_owner: ?CatalogFeedOwner, request: Context) !void {
@@ -2029,8 +2076,8 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
             const grant = try observation.request(a, state, item.namespace);
             const frozen = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, pending.payload.fence, .{});
             defer frozen.deinit();
-            try policy.validateRoot(state, item.namespace, frozen.value, pending.payload.table, request);
-            if (try source.grants.read(a, frozen.value, pending.payload.table, grant, request) == .retired) {
+            const route = try policy.resolveRootFence(state, item.namespace, frozen.value, pending.payload.table, request);
+            if (try source.grants.read(a, route, pending.payload.table, grant, request) == .retired) {
                 // Retaining the pending intent makes a lost collection reply
                 // or process exit discoverable. Collection itself is safe to
                 // repeat and stops at the minimum ACK of the remaining grants.
@@ -2040,7 +2087,7 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
                     .operation = .submit,
                     .command = .{ .collect = .{ .namespace = item.storageNamespace(), .authority = state.authority, .max_frames = max_frames } },
                 };
-                const result = try source.controls.execute(a, frozen.value, pending.payload.table, command, request);
+                const result = try source.controls.execute(a, route, pending.payload.table, command, request);
                 try result.validate(command);
                 if (!result.confirmed()) return error.MetadataMutationOutcomeUnknown;
                 if (result.outcome.? == .rejected) return result.outcome.?.rejected.asError();

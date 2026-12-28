@@ -111,3 +111,18 @@ test "restore leadership preparation retries ambiguity without permitting mutati
     try std.testing.expect(!isRetryableLeadershipPreparationError(error.CorruptRestoreJobStore));
     try std.testing.expect(!isRetryableLeadershipPreparationError(error.RestoreJobPersistenceUnavailable));
 }
+
+/// The restore worker can lose its authority between routing and a job
+/// lookup. Only read requests can be retried on this evidence alone.
+pub fn retryRestoreRead(is_get: bool, err: anyerror) bool {
+    return is_get and (err == error.CatalogPublicationProofPending or isRetryableError(err));
+}
+
+test "restore polls retry incomplete catalog proofs without allowing mutation replay" {
+    for ([_]anyerror{ error.CatalogPublicationProofPending, error.MetadataSnapshotUnavailable, error.NotLeader }) |err| {
+        try std.testing.expect(retryRestoreRead(true, err));
+        try std.testing.expect(!retryRestoreRead(false, err));
+    }
+    try std.testing.expect(!retryRestoreRead(true, error.CorruptRestoreJobStore));
+    try std.testing.expect(!retryRestoreRead(true, error.MetadataMutationOutcomeUnknown));
+}

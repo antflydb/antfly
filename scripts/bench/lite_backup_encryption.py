@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Measure Lite archive export/restore or native snapshot key rotation on one synthetic database."""
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import random
+import secrets
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DEFAULT_TEXT_INDEX = "full_text_index_v0"
+
+
+def measure(
+    command, *, stdout=subprocess.DEVNULL, stderr=None, env=None, attempts=None
+):
+    # wait4 gives this child's peak RSS, independent of earlier, larger jobs.
+    start = time.monotonic()
+    with subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env) as process:
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+    cost = {
+        "seconds": time.monotonic() - start,
+        "cpu_seconds": usage.ru_utime + usage.ru_stime,
+        "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+    }
+    if attempts is not None:
+        attempts.append(cost)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return cost
+
+
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def index_term(index):
+    return f"backupcanary{index:08d}"
+
+
+def verified_text_count(status, rows):
+    matches = [
+        index
+        for index in status["stats"]["indexes"]
+        if index["name"] == DEFAULT_TEXT_INDEX
+    ]
+    if len(matches) != 1 or matches[0]["kind"] != "full_text":
+        raise ValueError(f"expected one full-text index named {DEFAULT_TEXT_INDEX}")
+    index = matches[0]
+    if (
+        index["doc_count"] != rows
+        or index["load_error"] is not None
+        or index["index_repair_id"] is not None
+        or index["repair_degraded"]
+    ):
+        raise ValueError(
+            f"{DEFAULT_TEXT_INDEX} incomplete: {index['doc_count']}/{rows} documents, "
+            f"load_error={index['load_error']}, repair_id={index['index_repair_id']}, "
+            f"degraded={index['repair_degraded']}"
+        )
+    return index["doc_count"]
+
+
+MAX_LATENCY_SAMPLES = 4096
+
+
+def text_request(index):
+    return {
+        "full_text_index": DEFAULT_TEXT_INDEX,
+        "full_text_search": {"match": index_term(index), "field": "term"},
+        "limit": 2,
+    }
+
+
+def measure_search_pass(db, probes, request_for=text_request):
+    """Time search calls, including decoding. Batch throughput includes validation."""
+    count = len(probes)
+    if not count:
+        raise ValueError("at least one index probe is required")
+    # Select the same positions on both passes without reducing result checks.
+    positions = None
+    if count > MAX_LATENCY_SAMPLES:
+        positions = set(random.Random(2011).sample(range(count), MAX_LATENCY_SAMPLES))
+    samples = []
+    started = time.monotonic_ns()
+    for position, index in enumerate(probes):
+        request = request_for(index)
+        before = time.monotonic_ns()
+        result = db.search(request)
+        elapsed = time.monotonic_ns() - before
+        if position == 0:
+            first_ns = elapsed
+        if positions is None or position in positions:
+            samples.append(elapsed)
+        hits = result["responses"][0]["hits"]["hits"]
+        ids = [hit["_id"] for hit in hits]
+        if ids != [str(index)]:
+            raise ValueError(
+                f"{request.get('indexes', DEFAULT_TEXT_INDEX)} returned {ids} for document {index}"
+            )
+        del hits, result
+    seconds = (time.monotonic_ns() - started) / 1e9
+    samples.sort()
+
+    def percentile(p):
+        # Nearest rank, also well-defined for a single search.
+        return samples[(p * len(samples) - 1) // 100] / 1e6
+
+    return seconds, {
+        "queries_per_second": count / seconds if seconds else None,
+        "first_query_ms": first_ns / 1e6,
+        "latency_samples": len(samples),
+        "p50_ms": percentile(50),
+        "p95_ms": percentile(95),
+        "p99_ms": percentile(99),
+    }
+
+
+class SearchProbes:
+    """Replay distinct row IDs without materializing a large sample."""
+
+    def __init__(self, rows, searches):
+        if not 0 < searches <= rows:
+            raise ValueError("invalid index search count")
+        self.rows = rows
+        self.searches = searches
+
+    def __len__(self):
+        return self.searches
+
+    def __iter__(self):
+        rng = random.Random(2008)
+        start = rng.randrange(self.rows)
+        step = rng.randrange(1, self.rows) if self.rows > 1 else 1
+        while math.gcd(step, self.rows) != 1:
+            step += 1
+        for i in range(self.searches):
+            yield (start + i * step) % self.rows
+
+
+def index_probes(rows, searches):
+    # Preserve the exact probe order and setup timing for smaller runs.
+    return (
+        random.Random(2008).sample(range(rows), searches)
+        if searches <= 65536
+        else SearchProbes(rows, searches)
+    )
+
+
+def measure_index_reads(
+    database, rows, searches, keyring=None, *, request_for=text_request
+):
+    import antfly_embedded as af
+
+    probes = index_probes(rows, searches)
+    started = time.monotonic()
+    with af.open(
+        database,
+        storage=af.Storage.LITE,
+        mode=af.OpenMode.READONLY,
+        file_keyring=keyring,
+    ) as db:
+        open_seconds = time.monotonic() - started
+        first_batch_seconds, first = measure_search_pass(db, probes, request_for)
+        repeat_batch_seconds, repeat = measure_search_pass(db, probes, request_for)
+    return {
+        "queries_per_batch": searches,
+        "open_seconds": open_seconds,
+        "first_batch_seconds": first_batch_seconds,
+        "repeat_batch_seconds": repeat_batch_seconds,
+        "first_pass": first,
+        "repeat_pass": repeat,
+    }
+
+
+def fixture_payload(index, size):
+    # The scan returns decimal IDs in lexicographic order. Regenerate any
+    # single value independently of insertion order and the preceding rows.
+    return base64.b64encode(random.Random(1977 + index).randbytes(size)).decode()
+
+
+def fixture_page_size(size, maximum):
+    encoded = 4 * ((size + 2) // 3) + 128
+    return max(1, min(maximum, (4 * 1024 * 1024) // encoded))
+
+
+def verify_fixture_pages(fetch, rows, size, indexed):
+    # A strictly increasing stream of N canonical IDs in [0, N) proves
+    # coverage without keeping a second copy of the fixture in memory.
+    start = ""
+    count = 0
+    limit = fixture_page_size(size, 512)
+    digits = len(str(rows - 1))
+    while True:
+        page = fetch(start, limit)
+        if not isinstance(page, list) or len(page) > limit:
+            raise ValueError("invalid scan page")
+        for row in page:
+            key = row["_id"]
+            if (
+                not isinstance(key, str)
+                or key <= start
+                or not key.isascii()
+                or not key.isdecimal()
+                or len(key) > digits
+                or (len(key) > 1 and key.startswith("0"))
+            ):
+                raise ValueError("invalid or unordered fixture document ID")
+            index = int(key)
+            if index >= rows:
+                raise ValueError("fixture document ID out of range")
+            if row["_source"]["payload"] != fixture_payload(index, size):
+                raise ValueError(f"document {key} differs from the generated fixture")
+            if indexed and row["_source"].get("term") != index_term(index):
+                raise ValueError(f"document {key} has an unexpected search term")
+            start = key
+            count += 1
+        if len(page) < limit:
+            break
+        del page, row
+    if count != rows:
+        raise ValueError(f"restored database omitted {rows - count} documents")
+
+
+def benchmark(args, root):
+    lite = [str(args.binary.resolve()), "lite"]
+    source = root / "source.aflite"
+    key = root / "key.json"
+    cipher_flags = ["--cipher", args.cipher] if args.cipher else []
+    file_cipher_flags = cipher_flags if args.rotation or args.encrypted_files else []
+
+    def keyring(path, name):
+        entry = {"id": name, "key": secrets.token_hex(32)}
+        if args.cipher:
+            entry["cipher"] = args.cipher
+        with path.open("x") as stream:
+            json.dump({"active": name, "keys": [entry]}, stream)
+
+    keyring(key, "archive")
+    source_credentials = []
+    destination_credentials = []
+    if args.rotation or args.encrypted_files:
+        source_key = root / "source-key.json"
+        keyring(source_key, "source")
+        source_credentials = ["--file-keyring", str(source_key)]
+    if args.encrypted_files and not args.rotation:
+        destination_key = root / "destination-key.json"
+        keyring(destination_key, "destination")
+        destination_credentials = ["--file-keyring", str(destination_key)]
+
+    def verify_index_reads(database, file_credentials, *, cli=lite):
+        if not args.index_searches:
+            return {}
+        with tempfile.TemporaryFile(dir=root) as report:
+            worker = measure(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--index-worker",
+                    str(database),
+                    str(args.rows),
+                    str(args.index_searches),
+                    *[str(path) for path in file_credentials[1:]],
+                ],
+                stdout=report,
+            )
+            report.seek(0)
+            # Check coverage after the timed reader so status cannot warm its caches.
+            status = json.loads(
+                subprocess.check_output([*cli, *file_credentials, "status", database])
+            )
+            return {
+                "indexed_read": {
+                    "verified_index_documents": verified_text_count(status, args.rows),
+                    **json.load(report),
+                    "process_peak_rss_bytes": worker["peak_rss_bytes"],
+                }
+            }
+
+    probes = {0, args.rows // 2, args.rows - 1}
+    subprocess.run(
+        [*lite, *source_credentials, "init", source, *file_cipher_flags],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if args.without_text_index or args.build_text_index_after_load:
+        subprocess.run(
+            [
+                *lite,
+                *source_credentials,
+                "index",
+                "drop",
+                source,
+                "--index",
+                DEFAULT_TEXT_INDEX,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    def verify_index_configuration(
+        database, file_credentials, *, cli=lite, expect_empty=False
+    ):
+        if not (
+            expect_empty or args.without_text_index or args.build_text_index_after_load
+        ):
+            return
+        indexes = json.loads(
+            subprocess.check_output(
+                [*cli, *file_credentials, "index", "list", database]
+            )
+        )
+        if expect_empty or args.without_text_index:
+            if indexes:
+                raise ValueError("the no-index fixture contains a configured index")
+        elif [index["name"] for index in indexes] != [DEFAULT_TEXT_INDEX]:
+            raise ValueError(
+                "the indexed fixture does not contain the expected text index"
+            )
+
+    verify_index_configuration(
+        source, source_credentials, expect_empty=args.build_text_index_after_load
+    )
+    batch = root / "batch.json"
+    batch_size = fixture_page_size(args.value_bytes, 64)
+    for start in range(0, args.rows, batch_size):
+        rows = {}
+        for index in range(start, min(start + batch_size, args.rows)):
+            rows[str(index)] = {"payload": fixture_payload(index, args.value_bytes)}
+            if args.index_searches:
+                rows[str(index)]["term"] = index_term(index)
+        with batch.open("w") as output:
+            json.dump({"inserts": rows}, output)
+        del rows
+        subprocess.run(
+            [*lite, *source_credentials, "batch", source, "--file", batch],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+    batch.unlink()
+    drain = [*lite, *source_credentials, "run-until-idle", source]
+    subprocess.run(drain, check=True, stdout=subprocess.DEVNULL)
+    source_index_cost = {}
+    if args.build_text_index_after_load:
+        primary_bytes = source.stat().st_size
+        index_file = root / "source-text-index.json"
+        index_file.write_text(
+            json.dumps(
+                {"name": DEFAULT_TEXT_INDEX, "kind": "full_text", "config_json": "{}"}
+            )
+        )
+        create = [
+            *lite,
+            *source_credentials,
+            "index",
+            "create",
+            source,
+            "--file",
+            index_file,
+        ]
+        if args.build_text_index_after_load == "deferred":
+            create.append("--deferred")
+        create_cost = measure(create)
+        drain_cost = measure(drain)
+        verify_index_configuration(source, source_credentials)
+        source_index_cost = {
+            "source_index_build": {
+                "mode": args.build_text_index_after_load,
+                "primary_file_bytes": primary_bytes,
+                "indexed_file_bytes": source.stat().st_size,
+                "create": create_cost,
+                "drain": drain_cost,
+                **verify_index_reads(source, source_credentials),
+            }
+        }
+
+    def lookup(database, index, file_credentials):
+        return json.loads(
+            subprocess.check_output(
+                [
+                    *lite,
+                    *file_credentials,
+                    "lookup",
+                    database,
+                    "--key",
+                    str(index),
+                    "--readonly",
+                ]
+            )
+        )
+
+    def verify_all_rows(database, file_credentials, *, cli=lite):
+        scan_file = root / "verify-scan.json"
+
+        def fetch(start, page_size):
+            scan_file.write_text(
+                json.dumps(
+                    {
+                        "from": start,
+                        "fields": ["payload", "term"]
+                        if args.index_searches
+                        else ["payload"],
+                        "include_documents": True,
+                        "limit": page_size,
+                    }
+                )
+            )
+            return json.loads(
+                subprocess.check_output(
+                    [*cli, *file_credentials, "scan", database, "--file", scan_file]
+                )
+            )["documents"]
+
+        verify_fixture_pages(fetch, args.rows, args.value_bytes, args.index_searches)
+
+    def verify(database, file_credentials=()):
+        if args.verify_all:
+            verify_all_rows(database, file_credentials)
+            return
+        for index in sorted(probes):
+            payload = fixture_payload(index, args.value_bytes)
+            doc = lookup(database, index, file_credentials)
+            if (
+                doc.get("found") is not True
+                or doc.get("_id") != str(index)
+                or doc.get("_source", {}).get("payload") != payload
+            ):
+                raise ValueError(f"document {index} differs from the generated fixture")
+
+    def verify_destination_key(database, *, cli=lite):
+        for credentials in ([], source_credentials):
+            probe = subprocess.run(
+                [*cli, *credentials, "lookup", database, "--key", "0", "--readonly"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                raise ValueError(
+                    "restored Lite file opened without its destination key"
+                )
+
+    verify(source, source_credentials)
+    samples = []
+    if args.restore_baseline or args.compare_file_encryption:
+        archive = root / "retained.afe"
+        credentials = ["--keyring", key]
+        subprocess.run(
+            [
+                *lite,
+                *source_credentials,
+                "backup",
+                source,
+                "--out",
+                archive,
+                *credentials,
+                *cipher_flags,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        before = archive_sha256(archive)
+        if args.restore_baseline:
+            variation = "build"
+            variants = (
+                ("baseline", [str(args.restore_baseline.resolve()), "lite"], True),
+                ("candidate", lite, True),
+            )
+        else:
+            variation = "file_encryption"
+            variants = (("plaintext", lite, False), ("encrypted", lite, True))
+        for trial in range(args.repeats):
+            order = variants if trial % 2 == 0 else reversed(variants)
+            for variant, cli, encrypted in order:
+                file_credentials = destination_credentials if encrypted else []
+                restore_cipher_flags = file_cipher_flags if encrypted else []
+                with tempfile.TemporaryDirectory(dir=root) as folder:
+                    destination = Path(folder)
+                    restored = destination / "restored.aflite"
+                    scratch = destination / "unusable-scratch"
+                    scratch.touch()
+                    cost = measure(
+                        [
+                            *cli,
+                            *file_credentials,
+                            "restore",
+                            archive,
+                            "--out",
+                            restored,
+                            "--staging-dir",
+                            scratch,
+                            *credentials,
+                            *restore_cipher_flags,
+                        ]
+                    )
+                    indexed_read = verify_index_reads(
+                        restored, file_credentials, cli=cli
+                    )
+                    verify_all_rows(restored, file_credentials, cli=cli)
+                    verify_index_configuration(restored, file_credentials, cli=cli)
+                    if encrypted:
+                        verify_destination_key(restored, cli=cli)
+                    if scratch.stat().st_size != 0:
+                        raise ValueError("the reserved staging path was modified")
+                    samples.append(
+                        {
+                            "trial": trial + 1,
+                            variation: variant,
+                            "restored_file_bytes": restored.stat().st_size,
+                            **cost,
+                            **indexed_read,
+                        }
+                    )
+        if archive_sha256(archive) != before:
+            raise ValueError("restore changed the retained archive")
+        return {
+            "cipher": args.cipher,
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "verified_values_per_output": args.rows,
+            "archive_bytes": archive.stat().st_size,
+            "archive_sha256": before,
+            "default_text_index": not args.without_text_index,
+            **source_index_cost,
+            "samples": samples,
+            "median_restore_seconds": {
+                variant: statistics.median(
+                    sample["seconds"]
+                    for sample in samples
+                    if sample[variation] == variant
+                )
+                for variant, _, _ in variants
+            },
+        }
+
+    if args.rotation:
+        target_key = root / "next.json"
+        keyring(target_key, "next")
+        modes = ("snapshot", "rewrap", "rekey")
+        for trial in range(args.repeats):
+            start = trial % len(modes)
+            for mode in modes[start:] + modes[:start]:
+                with tempfile.TemporaryDirectory(dir=root) as folder:
+                    output = Path(folder) / "copy.aflite"
+                    rotation = (
+                        ["--new-keyring", target_key] if mode != "snapshot" else []
+                    )
+                    cost = measure(
+                        [
+                            *lite,
+                            *source_credentials,
+                            mode,
+                            source,
+                            "--out",
+                            output,
+                            *rotation,
+                        ]
+                    )
+                    file_credentials = (
+                        ["--file-keyring", target_key]
+                        if rotation
+                        else source_credentials
+                    )
+                    indexed_read = verify_index_reads(output, file_credentials)
+                    verify(output, file_credentials)
+                    verify_index_configuration(output, file_credentials)
+                    samples.append(
+                        {
+                            "trial": trial + 1,
+                            "mode": mode,
+                            "output_bytes": output.stat().st_size,
+                            **cost,
+                            **indexed_read,
+                        }
+                    )
+        return {
+            "cipher": args.cipher,
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "verified_values_per_output": args.rows if args.verify_all else len(probes),
+            "source_bytes": source.stat().st_size,
+            "default_text_index": not args.without_text_index,
+            **source_index_cost,
+            "samples": samples,
+        }
+
+    modes = (("afb", None), ("afe", args.cipher))
+    for trial in range(args.repeats):
+        # Rotate the first export through the modes to balance source cache effects.
+        start = trial % len(modes)
+        for mode, archive_cipher in modes[start:] + modes[:start]:
+            with tempfile.TemporaryDirectory(dir=root) as folder:
+                destination = Path(folder)
+                archive = destination / f"backup.{mode}"
+                restored = destination / "restored.aflite"
+                credentials = ["--keyring", str(key)] if mode == "afe" else []
+                staging = destination
+                if mode == "afe" and args.encrypted_files:
+                    staging = destination / "unusable-scratch"
+                    staging.touch()
+                export = measure(
+                    [
+                        *lite,
+                        *source_credentials,
+                        "backup",
+                        source,
+                        "--out",
+                        archive,
+                        *credentials,
+                        *(["--cipher", archive_cipher] if archive_cipher else []),
+                    ]
+                )
+                archive_bytes = sum(
+                    p.stat().st_size
+                    for p in destination.glob("backup.*")
+                    if p.is_file()
+                )
+                restore = measure(
+                    [
+                        *lite,
+                        *destination_credentials,
+                        "restore",
+                        archive,
+                        "--out",
+                        restored,
+                        "--staging-dir",
+                        staging,
+                        *credentials,
+                        *file_cipher_flags,
+                    ]
+                )
+                verification = None
+                if args.compare_archive_formats and archive_cipher is not None:
+                    with tempfile.TemporaryFile(dir=destination) as report:
+                        verification = measure(
+                            [
+                                lite[0],
+                                "backup",
+                                "verify",
+                                "--input",
+                                archive,
+                                "--max-input-bytes",
+                                str(archive_bytes),
+                                *credentials,
+                            ],
+                            stdout=report,
+                        )
+                        report.seek(0)
+                        verified = json.load(report)
+                    if (
+                        verified["cipher"] != archive_cipher
+                        or verified["size_bytes"] != archive_bytes
+                        or verified["sha256"] != archive_sha256(archive)
+                    ):
+                        raise ValueError(
+                            "verified archive differs from the exported fixture"
+                        )
+                indexed_read = verify_index_reads(restored, destination_credentials)
+                verify(restored, destination_credentials)
+                verify_index_configuration(restored, destination_credentials)
+                if destination_credentials:
+                    verify_destination_key(restored)
+                sample = {
+                    "trial": trial + 1,
+                    "format": mode,
+                    "archive_bytes": archive_bytes,
+                    "restored_file_bytes": restored.stat().st_size,
+                    "export": export,
+                    "restore": restore,
+                    **indexed_read,
+                }
+                if args.compare_archive_formats:
+                    sample["archive_cipher"] = archive_cipher
+                    if verification is not None:
+                        sample["verify"] = verification
+                if args.inspect:
+                    with tempfile.TemporaryFile(dir=destination) as report:
+                        sample["inspect"] = measure(
+                            [
+                                str(args.binary.resolve()),
+                                "backup",
+                                "inspect",
+                                "--input",
+                                archive,
+                                "--staging-dir",
+                                staging,
+                                *credentials,
+                            ],
+                            stdout=report,
+                        )
+                        report.seek(0)
+                        inventory = json.load(report)
+                    if (
+                        not inventory["completeness"]["scan_complete"]
+                        or inventory["inventory"]["documents"] != args.rows
+                    ):
+                        raise ValueError(f"Incomplete inventory for {archive}")
+                if (
+                    mode == "afe"
+                    and args.encrypted_files
+                    and staging.stat().st_size != 0
+                ):
+                    raise ValueError("the reserved staging path was modified")
+                samples.append(sample)
+    operations = (
+        ("export", "restore", "inspect") if args.inspect else ("export", "restore")
+    )
+    if args.compare_archive_formats:
+        medians = {}
+        for mode, cipher in modes:
+            selected = [
+                row
+                for row in samples
+                if row["format"] == mode and row["archive_cipher"] == cipher
+            ]
+            medians[cipher or mode] = {
+                op: {
+                    "seconds": statistics.median(
+                        row[op]["seconds"] for row in selected
+                    ),
+                    "archive_mib_per_second": statistics.median(
+                        row["archive_bytes"] / (1024**2 * row[op]["seconds"])
+                        for row in selected
+                    ),
+                    "peak_rss_bytes": max(
+                        row[op]["peak_rss_bytes"] for row in selected
+                    ),
+                }
+                for op in (*operations, "verify")
+                if op in selected[0]
+            }
+        return {
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "encrypted_source_and_destination": args.encrypted_files,
+            "verified_values_per_output": args.rows,
+            "source_bytes": source.stat().st_size,
+            "default_text_index": not args.without_text_index,
+            "samples": samples,
+            **source_index_cost,
+            "archive_operation_costs": medians,
+        }
+    ratios = {}
+    for operation in operations:
+        times = {
+            mode: statistics.median(
+                row[operation]["seconds"] for row in samples if row["format"] == mode
+            )
+            for mode in ("afb", "afe")
+        }
+        ratios[operation] = times["afe"] / times["afb"]
+    return {
+        "cipher": args.cipher,
+        "rows": args.rows,
+        "raw_value_bytes_per_row": args.value_bytes,
+        "encrypted_source_and_destination": args.encrypted_files,
+        "verified_values_per_output": args.rows if args.verify_all else len(probes),
+        "samples": samples,
+        "default_text_index": not args.without_text_index,
+        **source_index_cost,
+        "median_encrypted_to_plain_time": ratios,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument(
+        "--restore-baseline",
+        type=Path,
+        help="Compare this earlier CLI with --binary on the same encrypted archive",
+    )
+    parser.add_argument(
+        "--work-dir",
+        required=True,
+        type=Path,
+        help="Parent for a private temporary fixture on the target volume",
+    )
+    comparison.add_argument(
+        "--compare-file-encryption",
+        action="store_true",
+        help="Restore one encrypted archive into plaintext and encrypted Lite files on the target volume",
+    )
+    comparison.add_argument(
+        "--compare-archive-formats",
+        action="store_true",
+        help="Compare AFB and AES-256-GCM AFE with the same protected Lite source and destination",
+    )
+    parser.add_argument(
+        "--rotation",
+        action="store_true",
+        help="Compare encrypted snapshot, wrapping-key rotation and data-key rotation",
+    )
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        help="Also measure offline inspection and verify the full document count",
+    )
+    parser.add_argument(
+        "--encrypted-files",
+        action="store_true",
+        help="Use independent file keys for the source and restored Lite files",
+    )
+    parser.add_argument(
+        "--verify-all",
+        action="store_true",
+        help="Check every generated document value in bounded pages outside the timing",
+    )
+    parser.add_argument(
+        "--cipher",
+        choices=("aes256-gcm",),
+        help="Set the archive, encrypted Lite file, and local key wrapper cipher",
+    )
+    parser.add_argument(
+        "--without-text-index",
+        action="store_true",
+        help="Disable the default text index for the source fixture",
+    )
+    parser.add_argument(
+        "--index-searches",
+        type=int,
+        default=0,
+        help="Verify this many indexed queries twice after a fresh SDK reopen of each output",
+    )
+    parser.add_argument(
+        "--build-text-index-after-load",
+        nargs="?",
+        const="deferred",
+        choices=("deferred", "inline"),
+        help="Time source full-text index creation and drain after loading unindexed documents",
+    )
+    parser.add_argument("--rows", type=int, default=512)
+    parser.add_argument("--value-bytes", type=int, default=1024)
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
+    if args.compare_archive_formats:
+        if args.rotation:
+            parser.error("--compare-archive-formats cannot be used with rotation")
+        args.cipher = "aes256-gcm"
+        args.encrypted_files = True
+        args.verify_all = True
+    if args.rotation and args.inspect:
+        parser.error("--inspect applies to portable archives")
+    if args.restore_baseline or args.compare_file_encryption:
+        if args.rotation or args.inspect:
+            parser.error("restore comparisons do not support rotation or inspection")
+        args.encrypted_files = True
+        args.verify_all = True
+    if min(args.rows, args.value_bytes, args.repeats) < 1:
+        parser.error("rows, value bytes and repeats must be positive")
+    if args.build_text_index_after_load:
+        if args.without_text_index:
+            parser.error("text index build timing requires an indexed workload")
+        if args.index_searches == 0:
+            args.index_searches = min(args.rows, 128)
+    if not 0 <= args.index_searches <= args.rows:
+        parser.error("--index-searches must be between zero and the row count")
+    if args.index_searches and args.without_text_index:
+        parser.error("--index-searches requires the text index")
+    artifacts = {"binary_sha256": args.binary}
+    if args.restore_baseline:
+        artifacts["baseline_binary_sha256"] = args.restore_baseline
+    if args.index_searches:
+        from antfly_embedded._library import find_library
+
+        library = find_library()
+        if library is None:
+            parser.error("Cannot identify the index reader library")
+        artifacts["reader_library_sha256"] = library
+
+    def fingerprints():
+        return {name: archive_sha256(path) for name, path in artifacts.items()}
+
+    before = fingerprints()
+    with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
+        report = benchmark(args, Path(directory).resolve())
+    if fingerprints() != before:
+        raise RuntimeError("A benchmark executable or library changed during the run")
+    report["payload_generator"] = "base64-mt19937-per-row-1977-v1"
+    report.update(before)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--index-worker"]:
+        database, rows, searches, *keyring = sys.argv[2:]
+        print(
+            json.dumps(
+                measure_index_reads(database, int(rows), int(searches), *keyring)
+            )
+        )
+    else:
+        main()

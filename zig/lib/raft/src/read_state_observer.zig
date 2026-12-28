@@ -20,12 +20,18 @@ pub const ReadStateObserver = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        /// Invoked after snapshot installation and committed entry application succeed.
+        on_applied: ?*const fn (*anyopaque, raft_engine.core.types.GroupId, u64) anyerror!void = null,
         on_read_states: *const fn (
             ptr: *anyopaque,
             group_id: raft_engine.core.types.GroupId,
             read_states: []const raft_engine.core.ReadState,
         ) anyerror!void,
     };
+
+    pub fn onApplied(self: ReadStateObserver, group_id: raft_engine.core.types.GroupId, index: u64) !void {
+        if (self.vtable.on_applied) |notify| try notify(self.ptr, group_id, index);
+    }
 
     pub fn onReadStates(
         self: ReadStateObserver,

@@ -20,6 +20,7 @@ const std = @import("std");
 const monotonicNs = @import("antfly_platform").time.monotonicNs;
 
 pub const model = @import("../architectures/diffusion_gemma.zig");
+const planned_forward = @import("../architectures/diffusion_gemma_ops.zig");
 
 pub const canvas_length = 256;
 pub const Tokens = [canvas_length]u32;
@@ -405,6 +406,10 @@ pub const TextRequest = struct {
     device_sampling: bool = false,
     device_signal: ?ops.CT = null,
     block_rotary: ?model.RotaryTableCache = null,
+    /// The planned forward (`diffusion_gemma_ops.Planned`) the session serves
+    /// from; null keeps the resident session's forward.
+    planned: ?*planned_forward.Planned = null,
+    planned_cache: ?planned_forward.Cache = null,
     sink: Sink,
 
     pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
@@ -419,6 +424,7 @@ pub const TextRequest = struct {
     }
 
     pub fn deinit(self: *TextRequest) void {
+        if (self.planned_cache) |*cache| cache.deinit(self.allocator, self.cb);
         if (self.block_rotary) |*tables| tables.deinit(self.cb);
         for (self.cache) |*entry| entry.deinit(self.cb);
         self.allocator.free(self.cache);
@@ -433,8 +439,29 @@ pub const TextRequest = struct {
     pub fn encodePrompt(self: *TextRequest) !void {
         model.tracePhase("begin", "prompt_prefill");
         defer model.tracePhase("end", "prompt_prefill");
+        if (self.planned) |planned| {
+            if (self.planned_cache == null) self.planned_cache = try planned_forward.Cache.init(self.allocator, self.weights.layers.len);
+            try self.encodePlannedPrompt(planned);
+            if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
+            return;
+        }
         try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
         if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
+    }
+
+    fn encodePlannedPrompt(self: *TextRequest, planned: *planned_forward.Planned) !void {
+        const vision = self.vision orelse return planned.encode(self.prompt, &self.planned_cache.?, null);
+        const starts = try vision.offsets(self.allocator, self.prompt);
+        defer self.allocator.free(starts);
+        const projected = vision.rows;
+        const resident = if (projected.source == .resident) projected.source.resident.rows else null;
+        const rows = resident orelse uploaded: {
+            var total: usize = 0;
+            for (projected.rows_per_item) |count| total += count;
+            break :uploaded try self.cb.ensureDeviceResidentOwned(try self.cb.fromFloat32Shape(projected.source.host, &.{ @intCast(total), @intCast(projected.width) }));
+        };
+        defer if (resident == null) self.cb.free(rows);
+        try planned.encode(self.prompt, &self.planned_cache.?, .{ .rows = rows, .starts = starts, .counts = projected.rows_per_item });
     }
 
     fn clearDeviceSignal(self: *TextRequest) void {
@@ -452,6 +479,7 @@ pub const TextRequest = struct {
         if (self.block_rotary) |*tables| tables.deinit(self.cb);
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
+        if (self.planned) |planned| return planned.encode(&ids, &self.planned_cache.?, null);
         try self.weights.encode(self.cb, &ids, self.cache, self.sink.control);
     }
 
@@ -474,6 +502,7 @@ pub const TextRequest = struct {
                 null;
             defer if (soft) |value| self.cb.free(value);
             self.clearDeviceSignal();
+            if (self.planned) |planned| break :logits try planned.refine(&ids, &self.planned_cache.?, soft);
             if (self.block_rotary) |*tables| break :logits try self.weights.refineWithRotaryTables(self.cb, &ids, self.cache, soft, self.sink.control, tables);
             break :logits try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
         };

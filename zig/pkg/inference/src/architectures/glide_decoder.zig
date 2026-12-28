@@ -21,8 +21,9 @@
 //! Rows are packed without padding into one [N, hidden] activation: every
 //! dense projection and FFN runs once over all N real tokens, attention is
 //! segment-restricted to each row's own keys, and each DeltaNet recurrence
-//! runs over its row's contiguous token range from a zero history. Metal uses
-//! one packed-core dispatch; CUDA launches each independent row. The
+//! runs over its row's contiguous token range from a zero history
+//! (`depthwiseGatedDelta` over the packed rows). Every call is a backend op,
+//! so the forward runs under a plan on every backend that has the ops. The
 //! final layer computes queries, attention and FFN only for the readout rows.
 //! Activations stay F32 end to end. CUDA stores projection weights and tensor
 //! core operands in F16 with F32 accumulation; Metal preserves BF16 weights.
@@ -30,8 +31,7 @@
 //! Debug knobs: ANTFLY_GLIDE_DECODER_PROFILE (timings),
 //! ANTFLY_GLIDE_DECODER_DUMP=<file> (per-layer readout rows, raw f32),
 //! ANTFLY_GLIDE_DECODER_ATTENTION=gemm|auto|flash,
-//! ANTFLY_GLIDE_DECODER_FRAME_LAYERS=<n>, ANTFLY_GLIDE_DECODER_SERIAL_CORE,
-//! ANTFLY_GLIDE_DECODER_NO_PRUNE.
+//! ANTFLY_GLIDE_DECODER_FRAME_LAYERS=<n>, ANTFLY_GLIDE_DECODER_NO_PRUNE.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -39,10 +39,6 @@ const platform = @import("antfly_platform");
 const ops = @import("../ops/ops.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const gpt_arch = @import("gpt.zig");
-const metal_compute_mod = @import("../ops/metal_compute.zig");
-const CudaLinearState = if (build_options.enable_cuda) @import("../ops/cuda/gated_delta.zig").State else struct {
-    fn deinit(_: *@This()) void {}
-};
 
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
@@ -94,16 +90,26 @@ pub fn featureRows(
     last_ffn_input: bool,
     midloop: bool,
 ) ![]f32 {
-    return textForward(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop, false);
+    return textForward(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, midloop);
 }
 
-/// For joint decisions keep all marker states resident through the final projection.
-pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, markers: []const i64) ![]f32 {
-    if (cb.kind() != .cuda) return error.UnsupportedGlideBackend;
-    return textForward(cb, allocator, config, input_ids, mask, batch, seq_len, markers, false, false, true);
+/// For joint decisions keep all marker states resident through the final
+/// projection. Every call is a backend op, so the forward runs under a plan
+/// (`PlanCompute`) on every backend that has the ops; the caller passes the
+/// plan's backend, or the backend itself when plans are off. `readout` is
+/// the head's `[max_options, hidden]` projection, uploaded where the
+/// backend holds no resident copy.
+pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, mask: []const i64, batch: usize, seq_len: usize, markers: []const i64, readout: []const f32) ![]f32 {
+    if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
+    if (batch == 0 or seq_len == 0 or input_ids.len != batch * seq_len or mask.len != batch * seq_len or
+        readout.len != glide.max_options * @as(usize, config.hidden_size)) return error.InvalidInputShape;
+    var plan = try Plan.init(allocator, input_ids, mask, batch, seq_len, markers);
+    defer plan.deinit(allocator);
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .project = true, .readout = readout };
+    return forward.run();
 }
 
-fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool, project: bool) ![]f32 {
+fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool) ![]f32 {
     if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
     if (batch == 0 or seq_len == 0 or (midloop and readout_index.len != batch) or
         input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
@@ -111,7 +117,7 @@ fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: 
     var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);
     defer plan.deinit(allocator);
 
-    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input, .midloop = midloop, .project = project };
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input, .midloop = midloop };
     return forward.run();
 }
 
@@ -212,6 +218,11 @@ const Plan = struct {
     /// Packed DeltaNet metadata: each token's row position, then every row's
     /// (start, length).
     core_meta: []u32,
+
+    /// Every row's (start, length) in the packed tokens.
+    fn segments(self: *const Plan) []const u32 {
+        return self.core_meta[self.tokens..];
+    }
 
     fn all(self: *const Plan) Queries {
         return .{ .count = self.tokens, .mrope_positions = self.mrope_positions, .ranges = self.ranges, .positions = self.positions };
@@ -360,8 +371,11 @@ fn attentionStrategy() @FieldType(ops.SegmentAttentionGrouped, "metal_strategy")
 }
 
 /// Mirrors the Metal grouped-attention planner: one query tile of scores
-/// over the widest row, packed K/V copies, and the query/output tiles.
-pub const gemm_attention_workspace_cap: usize = 256 * 1024 * 1024;
+/// over the widest row, packed K/V copies, and the query/output tiles. The
+/// GEMM route ran 16,384 Decider tokens in 17.7 s against the flash route's
+/// 32.9 s (M4 Max), so its bound (`metal_workspace_limit_bytes`) covers one
+/// KV head's 128-row tile over 262,144 keys.
+pub const gemm_attention_workspace_cap: usize = 2 * 1024 * 1024 * 1024;
 
 /// Packed token count above which a controlled forward submits its Metal frame
 /// every `long_forward_layers_per_frame` layers (an 8k-token 0.8B forward
@@ -384,12 +398,18 @@ pub fn attendsPerKvHead(kind: @import("../graph/backend_contracts.zig").BackendK
 
 test "only Metal attends a long Decider segment one KV head at a time" {
     // Decider's full-attention layers: 16 query heads over 4 KV heads of 256.
-    // At 16,384 tokens the grouped call outgrows the 256 MiB GEMM workspace.
-    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 8192, 8192, 16, 4, 256));
-    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 16384, 16384, 16, 4, 256));
+    // With a 128-row tile the grouped call needs 16 KiB per token plus 4 MiB,
+    // so past 130,816 tokens it outgrows the 2 GiB GEMM workspace; one KV
+    // head's call (4 KiB per token plus 1 MiB) fits up to 524,032 tokens.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 130816, 130816, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 130817, 130817, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 262144, 262144, 16, 4, 256));
+    try std.testing.expect(attendsPerKvHead(.metal, .gemm, 128, 524032, 524032, 16, 4, 256));
+    // Past that, even one KV head outgrows the workspace and the call is not split.
+    try std.testing.expect(!attendsPerKvHead(.metal, .gemm, 128, 524033, 524033, 16, 4, 256));
     // CUDA split this call too, so its cuDNN flash graph never ran past 8,192 keys.
-    try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 16384, 16384, 16, 4, 256));
-    try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 16384, 16384, 16, 4, 256));
+    try std.testing.expect(!attendsPerKvHead(.cuda, .gemm, 128, 262144, 262144, 16, 4, 256));
+    try std.testing.expect(!attendsPerKvHead(.metal, .flash, 128, 262144, 262144, 16, 4, 256));
 }
 
 const LayerStep = struct { layer: usize, save_input: bool = false, interpolate: bool = false };
@@ -434,6 +454,8 @@ const Forward = struct {
     midloop: bool = false,
     project: bool = false,
     initial_hidden: ?CT = null,
+    /// Host copy of the joint readout projection.
+    readout: []const f32 = &.{},
     name_buf: [256]u8 = undefined,
 
     fn weight(self: *Forward, layer: usize, comptime suffix: []const u8) !CT {
@@ -459,9 +481,13 @@ const Forward = struct {
     const max_projection_rows = 16384;
 
     fn linear(self: *Forward, input: CT, rows: usize, layer: usize, comptime suffix: []const u8, in_dim: usize, out_dim: usize) !CT {
-        const cb = self.cb;
         const w = try self.weight(layer, suffix);
-        defer cb.free(w);
+        defer self.cb.free(w);
+        return self.linearWith(input, rows, w, in_dim, out_dim);
+    }
+
+    fn linearWith(self: *Forward, input: CT, rows: usize, w: CT, in_dim: usize, out_dim: usize) !CT {
+        const cb = self.cb;
         if (rows <= max_projection_rows) return cb.linearNoBias(input, w, rows, in_dim, out_dim);
         const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(out_dim) })) orelse
             return cb.linearNoBias(input, w, rows, in_dim, out_dim);
@@ -502,12 +528,7 @@ const Forward = struct {
         };
         defer cb.free(hidden);
         if (profile.enabled) profile.embed_ns = Profile.now() - run_started;
-
-        var linear_states: [64]metal_compute_mod.MetalRecurrentState = @splat(.{});
-        defer for (&linear_states) |*state| state.deinit();
-        var cuda_states: [64]CudaLinearState = @splat(.{});
-        defer for (&cuda_states) |*state| state.deinit();
-        if (self.config.num_hidden_layers > linear_states.len) return error.UnsupportedGlideBackbone;
+        glide.trace.mark("forward embed");
 
         // One command-buffer frame for the whole stack: per-layer submit/wait
         // lets the GPU drop clocks between layers (2-4x slower, erratic).
@@ -548,7 +569,7 @@ const Forward = struct {
             // The readout needs only the final layer's readout rows: its
             // keys/values (or recurrence) still span every token.
             const prune = last and !platform.env.getenvBool("ANTFLY_GLIDE_DECODER_NO_PRUNE");
-            const next = try self.decoderLayer(hidden, layer, &linear_states[layer], &cuda_states[layer], prune);
+            const next = try self.decoderLayer(hidden, layer, prune);
             if (step.save_input) block_input = hidden else cb.free(hidden);
             hidden = next;
             if (step.interpolate) {
@@ -581,6 +602,7 @@ const Forward = struct {
             }
         }
 
+        glide.trace.mark("forward layers recorded");
         const tail_started = Profile.now();
         const rows = self.plan.readout_rows.len;
         const gathered = if (hidden_rows == rows and rows != n) hidden else try self.gatherReadout(hidden, hidden_size);
@@ -602,11 +624,18 @@ const Forward = struct {
         };
         defer cb.free(final);
         if (self.project) {
-            const weight_ct = try cb.getWeight(glide.readout_weight);
+            // CUDA loads the projection as a resident weight; other
+            // backends take the head's host copy.
+            const weight_ct = cb.getWeight(glide.readout_weight) catch |err| blk: {
+                if (err == error.OutOfMemory or self.readout.len == 0) return err;
+                break :blk try cb.fromFloat32Shape(self.readout, &.{ glide.max_options, @intCast(hidden_size) });
+            };
             defer cb.free(weight_ct);
             const logits = try cb.linearNoBias(final, weight_ct, rows, hidden_size, glide.max_options);
             defer cb.free(logits);
-            return cb.toFloat32(logits, self.allocator);
+            const host = try cb.toFloat32(logits, self.allocator);
+            glide.trace.mark("forward readback");
+            return host;
         }
         const out = try cb.toFloat32(final, self.allocator);
         if (dump_file) |file| {
@@ -645,7 +674,7 @@ const Forward = struct {
 
     /// One decoder layer over all packed tokens. With `prune`, only the
     /// readout rows leave the token mixer: the result is [batch, hidden].
-    fn decoderLayer(self: *Forward, hidden: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, cuda_state: *CudaLinearState, prune: bool) !CT {
+    fn decoderLayer(self: *Forward, hidden: CT, layer: usize, prune: bool) !CT {
         const cb = self.cb;
         const hidden_size: usize = self.config.hidden_size;
         const intermediate: usize = self.config.intermediate_size;
@@ -657,10 +686,7 @@ const Forward = struct {
             if (!self.config.layerUsesQwen35LinearAttention(layer)) {
                 break :blk try self.fullAttention(hidden, residual, layer, if (prune) self.plan.readout() else self.plan.all());
             }
-            const all_rows = try self.linearAttention(hidden, layer, state, cuda_state, residual);
-            if (!prune) break :blk all_rows;
-            defer cb.free(all_rows);
-            break :blk try self.gatherReadout(all_rows, hidden_size);
+            break :blk try self.linearAttentionOps(hidden, layer, residual, prune);
         };
         const Gather = struct {
             forward: *Forward,
@@ -675,7 +701,6 @@ const Forward = struct {
         defer cb.free(attn_res);
 
         const ffn_in = normalized: {
-            if (cb.kind() != .cuda) break :normalized try self.layerNorm(attn_res, layer, "post_attention_layernorm.weight");
             const norm = try self.weight(layer, "post_attention_layernorm.weight");
             defer cb.free(norm);
             const gate_weight = try self.weight(layer, "mlp.gate_proj.weight");
@@ -686,7 +711,9 @@ const Forward = struct {
             defer cb.free(down_weight);
             var request = ops.GatedFfnNoBiasRequest{
                 .input = attn_res,
-                .pre_norm_residual = .{ .weight = norm, .eps = self.config.norm_eps, .offset = self.config.norm_weight_offset },
+                .pre_norm_weight = norm,
+                .pre_norm_eps = self.config.norm_eps,
+                .pre_norm_offset = self.config.norm_weight_offset,
                 .gate_weight = gate_weight,
                 .up_weight = up_weight,
                 .down_weight = down_weight,
@@ -698,7 +725,7 @@ const Forward = struct {
             if (try cb.gatedFfnNoBias(&request)) |output| return output;
             request.input = try self.normPlusOne(attn_res, norm, hidden_size);
             errdefer cb.free(request.input);
-            request.pre_norm_residual = null;
+            request.setPreNormResidual(null);
             if (try cb.gatedFfnNoBias(&request)) |output| {
                 defer cb.free(output);
                 const result = try cb.add(output, attn_res);
@@ -743,42 +770,72 @@ const Forward = struct {
         const expected_rotary: usize = @intFromFloat(@as(f32, @floatFromInt(head_dim)) * self.config.rope_partial_factor);
         if (rotary_dim == 0 or rotary_dim != expected_rotary) return error.UnsupportedGlideRope;
 
-        if (comptime build_options.enable_cuda) {
-            if (fused != null and cb.isDirect(.cuda) and head_dim == 256 and m == n and n >= 1024) {
-                if (try self.fullAttentionCuda(hidden, layer, queries, heads, kv_heads)) |out| {
-                    fused.?.* = true;
-                    return out;
-                }
-            }
-        }
         const normed = try self.layerNorm(hidden, layer, "input_layernorm.weight");
         defer cb.free(normed);
         const query_input = if (m == n) normed else try self.gatherReadout(normed, hidden_size);
         defer if (query_input != normed) cb.free(query_input);
-        const split = blk: {
-            const projected = try self.linear(query_input, m, layer, "self_attn.q_proj.weight", hidden_size, q_dim * 2);
-            defer cb.free(projected);
-            break :blk try cb.splitPerHeadGate(projected, m, heads, head_dim);
+        // Every query row: one staged input for Q, K and V where the
+        // backend shares it (`linearNoBiasQkv` declines otherwise).
+        const shared: ?ops.LinearNoBiasTripleResult = if (m != n) null else blk: {
+            const op = cb.vtable.linearNoBiasQkv orelse break :blk null;
+            const qw = try self.weight(layer, "self_attn.q_proj.weight");
+            defer cb.free(qw);
+            const kw = try self.weight(layer, "self_attn.k_proj.weight");
+            defer cb.free(kw);
+            const vw = try self.weight(layer, "self_attn.v_proj.weight");
+            defer cb.free(vw);
+            break :blk try op(cb.ptr, normed, qw, kw, vw, n, hidden_size, q_dim * 2, kv_dim);
         };
-        defer cb.free(split.gate);
+        var k_raw: ?CT = if (shared) |r| r.second else null;
+        defer if (k_raw) |t| cb.free(t);
+        var v_shared: ?CT = if (shared) |r| r.third else null;
+        defer if (v_shared) |t| cb.free(t);
+        // Query and gate interleave per head: [q_h | g_h] for every head.
+        const projected = if (shared) |r| r.first else try self.linear(query_input, m, layer, "self_attn.q_proj.weight", hidden_size, q_dim * 2);
+        defer cb.free(projected);
+        var gate: ?CT = null;
+        defer if (gate) |g| cb.free(g);
         const q = blk: {
+            if (try self.headNormMrope(projected, layer, "self_attn.q_norm.weight", m, heads, head_dim, 2 * head_dim, queries.mrope_positions)) |fused_q| break :blk fused_q;
+            const split = try cb.splitPerHeadGate(projected, m, heads, head_dim);
+            gate = split.gate;
             defer cb.free(split.query);
             break :blk try self.headNormRope(split.query, layer, "self_attn.q_norm.weight", heads, head_dim, m, queries.mrope_positions);
         };
         defer cb.free(q);
         const k = blk: {
-            const raw = try self.linear(normed, n, layer, "self_attn.k_proj.weight", hidden_size, kv_dim);
+            const raw = k_raw orelse try self.linear(normed, n, layer, "self_attn.k_proj.weight", hidden_size, kv_dim);
+            k_raw = null;
             defer cb.free(raw);
+            if (try self.headNormMrope(raw, layer, "self_attn.k_norm.weight", n, kv_heads, head_dim, head_dim, self.plan.mrope_positions)) |fused_k| break :blk fused_k;
             break :blk try self.headNormRope(raw, layer, "self_attn.k_norm.weight", kv_heads, head_dim, n, self.plan.mrope_positions);
         };
         defer cb.free(k);
-        const v = try self.linear(normed, n, layer, "self_attn.v_proj.weight", hidden_size, kv_dim);
+        const v = v_shared orelse try self.linear(normed, n, layer, "self_attn.v_proj.weight", hidden_size, kv_dim);
+        v_shared = null;
         defer cb.free(v);
 
         const attended = try self.segmentAttention(q, k, v, heads, kv_heads, head_dim, queries);
+        // Every query row with its residual: the gate, the output
+        // projection and the residual in one backend call where it has one.
+        if (fused != null and m == n) {
+            const ow = try self.weight(layer, "self_attn.o_proj.weight");
+            defer cb.free(ow);
+            if (try cb.interleavedGateProjection(&.{ .input = attended, .gates = projected, .weight = ow, .residual = hidden, .rows = m, .heads = heads, .head_dim = head_dim, .hidden = hidden_size })) |out| {
+                cb.free(attended);
+                fused.?.* = true;
+                return out;
+            }
+        }
         const gated = blk: {
             defer cb.free(attended);
-            const sig = try cb.sigmoid(split.gate);
+            const g = gate orelse split: {
+                const split = try cb.splitPerHeadGate(projected, m, heads, head_dim);
+                cb.free(split.query);
+                gate = split.gate;
+                break :split split.gate;
+            };
+            const sig = try cb.sigmoid(g);
             defer cb.free(sig);
             break :blk try cb.multiply(attended, sig);
         };
@@ -786,41 +843,25 @@ const Forward = struct {
         return self.linear(gated, m, layer, "self_attn.o_proj.weight", q_dim, hidden_size);
     }
 
-    fn fullAttentionCuda(self: *Forward, hidden: CT, layer: usize, queries: Queries, heads: usize, kv_heads: usize) !?CT {
-        const cb = self.cb;
-        const n = self.plan.tokens;
+    /// `headNormRope` as one backend call over the first `head_dim` values
+    /// of every `stride`-wide head, or null where the backend has none.
+    fn headNormMrope(self: *Forward, input: CT, layer: usize, comptime norm_suffix: []const u8, rows: usize, heads: usize, head_dim: usize, stride: usize, mrope_positions: []const u32) !?CT {
         const cfg = self.config;
-        const ow = try self.weight(layer, "self_attn.o_proj.weight");
-        defer cb.free(ow);
-        const plan = (try @import("../ops/cuda/gated_projection.zig").Residual.bind(cb, hidden, ow, n, heads * 256, cfg.hidden_size)) orelse return null;
-        const norm = try self.weight(layer, "input_layernorm.weight");
-        defer cb.free(norm);
-        const qkv = blk: {
-            const names = .{ "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight" };
-            var weights: [3]CT = undefined;
-            var loaded: usize = 0;
-            defer for (weights[0..loaded]) |matrix| cb.free(matrix);
-            inline for (names, 0..) |name, i| {
-                weights[i] = try self.weight(layer, name);
-                loaded += 1;
-            }
-            const project = @import("../ops/cuda/families/qwen35/glide/compute.zig").sharedProjections;
-            break :blk (try project(3, cb, hidden, .{ .weight = norm, .eps = cfg.norm_eps, .offset = cfg.norm_weight_offset }, weights, .{ heads * 512, kv_heads * 256, kv_heads * 256 }, n, cfg.hidden_size)) orelse return null;
-        };
-        defer for (qkv) |value| cb.free(value);
-        // Read each interleaved query in place and leave its gate available
-        // for the output projection. K has no adjacent gate.
-        const qw = try self.weight(layer, "self_attn.q_norm.weight");
-        defer cb.free(qw);
-        const kw = try self.weight(layer, "self_attn.k_norm.weight");
-        defer cb.free(kw);
-        const q = try plan.headNormRope(qkv[0], qw, heads, true, queries.mrope_positions, cfg.mrope_section, cfg.rope_theta, cfg.norm_eps, cfg.norm_weight_offset);
-        defer cb.free(q);
-        const k = try plan.headNormRope(qkv[1], kw, kv_heads, false, self.plan.mrope_positions, cfg.mrope_section, cfg.rope_theta, cfg.norm_eps, cfg.norm_weight_offset);
-        defer cb.free(k);
-        const attended = try self.segmentAttention(q, k, qkv[2], heads, kv_heads, 256, queries);
-        defer cb.free(attended);
-        return try plan.run(attended, .{ .interleaved_sigmoid = qkv[0] });
+        const w = try self.weight(layer, norm_suffix);
+        defer self.cb.free(w);
+        return self.cb.headNormMrope(&.{
+            .input = input,
+            .norm_weight = w,
+            .rows = rows,
+            .heads = heads,
+            .head_dim = head_dim,
+            .stride = stride,
+            .positions = mrope_positions,
+            .sections = cfg.mrope_section,
+            .theta = cfg.rope_theta,
+            .eps = cfg.norm_eps,
+            .offset = cfg.norm_weight_offset,
+        });
     }
 
     /// Per-head (1 + w) RMSNorm, then partial M-RoPE over the rotary prefix
@@ -861,12 +902,13 @@ const Forward = struct {
             .num_kv_heads = kv_heads,
             .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
             .metal_strategy = attentionStrategy(),
+            .metal_workspace_limit_bytes = gemm_attention_workspace_cap,
             .control = cb.execution_control,
         };
-        // Keep the dense route inside its 256 MiB workspace: a 128-query tile
-        // halves the score block (rows up to ~32k tokens), and splitting by
-        // KV head halves it again (~64k). Beyond that the flash route, which
-        // needs no N^2 workspace, covers any key span.
+        // Keep the dense route inside its workspace: a 128-query tile halves
+        // the score block, and splitting by KV head divides it again. Beyond
+        // that the flash route, which needs no N^2 workspace, covers any key
+        // span.
         var span: usize = 0;
         for (self.plan.lengths) |len| span = @max(span, len);
         const default_tile: usize = if (queries.count <= 512) 512 else 256;
@@ -933,103 +975,43 @@ const Forward = struct {
         return joined;
     }
 
-    fn linearAttention(self: *Forward, hidden: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, cuda_state: *CudaLinearState, fused: ?*bool) !CT {
+    /// The Gated DeltaNet token mixer as backend ops: the four input
+    /// projections (one staged input where the backend shares it), then
+    /// `depthwiseGatedDelta` over every packed row. Unpruned, the op also
+    /// takes the output projection and the residual (`fused` is set); pruned,
+    /// only the readout rows are projected.
+    fn linearAttentionOps(self: *Forward, hidden: CT, layer: usize, fused: ?*bool, prune: bool) !CT {
         const cb = self.cb;
-        const hidden_size: usize = self.config.hidden_size;
-        const key_heads: usize = self.config.qwen35_linear_num_key_heads;
-        const value_heads: usize = self.config.qwen35_linear_num_value_heads;
-        const key_head_dim: usize = self.config.qwen35_linear_key_head_dim;
-        const value_head_dim: usize = self.config.qwen35_linear_value_head_dim;
-        const conv_kernel: usize = self.config.qwen35_linear_conv_kernel_dim;
-        const key_dim = key_heads * key_head_dim;
-        const value_dim = value_heads * value_head_dim;
-        const conv_dim = key_dim * 2 + value_dim;
-
-        if (comptime build_options.enable_metal) {
-            if (cb.kind() == .metal) {
-                const normed = try self.layerNorm(hidden, layer, "input_layernorm.weight");
-                defer cb.free(normed);
-                return self.linearAttentionMetal(normed, layer, state, .{
-                    .hidden_size = hidden_size,
-                    .key_heads = key_heads,
-                    .value_heads = value_heads,
-                    .key_head_dim = key_head_dim,
-                    .value_head_dim = value_head_dim,
-                    .conv_kernel = conv_kernel,
-                    .value_dim = value_dim,
-                    .conv_dim = conv_dim,
-                });
-            }
-        }
-        if (comptime build_options.enable_cuda) {
-            if (cb.kind() == .cuda) return self.linearAttentionCuda(hidden, layer, cuda_state, .{
-                .hidden_size = hidden_size,
-                .key_heads = key_heads,
-                .value_heads = value_heads,
-                .key_head_dim = key_head_dim,
-                .value_head_dim = value_head_dim,
-                .conv_kernel = conv_kernel,
-                .value_dim = value_dim,
-                .conv_dim = conv_dim,
-            }, fused);
-        }
-        return error.GlideDecoderRequiresGpu;
-    }
-
-    const LinearDims = struct {
-        hidden_size: usize,
-        key_heads: usize,
-        value_heads: usize,
-        key_head_dim: usize,
-        value_head_dim: usize,
-        conv_kernel: usize,
-        value_dim: usize,
-        conv_dim: usize,
-    };
-
-    fn linearAttentionCudaProjections(self: *Forward, hidden: CT, layer: usize, dims: LinearDims) ![4]CT {
-        const names = .{ "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight" };
-        const widths = [_]usize{ dims.conv_dim, dims.value_dim, dims.value_heads, dims.value_heads };
+        const cfg = self.config;
         const n = self.plan.tokens;
-        const norm = try self.weight(layer, "input_layernorm.weight");
-        defer self.cb.free(norm);
-        const normed = normalized: {
-            if (n > max_projection_rows or (n < 256 and dims.hidden_size != 5120 and !(dims.hidden_size == 2560 and n >= 128)))
-                break :normalized try self.normPlusOne(hidden, norm, dims.hidden_size);
+        const hidden_size: usize = cfg.hidden_size;
+        const key_heads: usize = cfg.qwen35_linear_num_key_heads;
+        const value_heads: usize = cfg.qwen35_linear_num_value_heads;
+        const value_dim = value_heads * @as(usize, cfg.qwen35_linear_value_head_dim);
+        const conv_dim = key_heads * @as(usize, cfg.qwen35_linear_key_head_dim) * 2 + value_dim;
+        const names = .{ "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight" };
+        const widths = [_]usize{ conv_dim, value_dim, value_heads, value_heads };
+        const normed = try self.layerNorm(hidden, layer, "input_layernorm.weight");
+        defer cb.free(normed);
+        var projections: [4]CT = undefined;
+        var made: usize = 0;
+        defer for (projections[0..made]) |t| cb.free(t);
+        {
             var weights: [4]CT = undefined;
             var loaded: usize = 0;
-            defer for (weights[0..loaded]) |weight_ct| self.cb.free(weight_ct);
+            defer for (weights[0..loaded]) |w| cb.free(w);
             inline for (names, 0..) |name, i| {
                 weights[i] = try self.weight(layer, name);
                 loaded += 1;
             }
-            const project = @import("../ops/cuda/cuda_compute.zig").CudaCompute.glideDeltaProjections;
-            if (try project(self.cb, hidden, .{ .weight = norm, .eps = self.config.norm_eps, .offset = self.config.norm_weight_offset }, weights, widths, n, dims.hidden_size)) |result| return result;
-            const value = try self.normPlusOne(hidden, norm, dims.hidden_size);
-            errdefer self.cb.free(value);
-            if (try project(self.cb, value, null, weights, widths, n, dims.hidden_size)) |result| {
-                self.cb.free(value);
-                return result;
+            if (try cb.linearNoBiasQuad(normed, &weights, n, hidden_size, &widths)) |r| {
+                projections = .{ r.first, r.second, r.third, r.fourth };
+                made = 4;
+            } else for (weights, widths) |w, width| {
+                projections[made] = try self.linearWith(normed, n, w, hidden_size, width);
+                made += 1;
             }
-            break :normalized value;
-        };
-        defer self.cb.free(normed);
-        var result: [4]CT = undefined;
-        var initialized: usize = 0;
-        errdefer for (result[0..initialized]) |value| self.cb.free(value);
-        inline for (names, 0..) |name, i| {
-            result[i] = try self.linear(normed, n, layer, name, dims.hidden_size, widths[i]);
-            initialized += 1;
         }
-        return result;
-    }
-
-    fn linearAttentionCuda(self: *Forward, hidden: CT, layer: usize, state: *CudaLinearState, dims: LinearDims, fused: ?*bool) !CT {
-        const cb = self.cb;
-        const n = self.plan.tokens;
-        const projections = try self.linearAttentionCudaProjections(hidden, layer, dims);
-        defer for (0..projections.len) |i| cb.free(projections[projections.len - 1 - i]);
-        const mixed, const z, const beta, const a = projections;
         const conv_w = try self.weight(layer, "linear_attn.conv1d.weight");
         defer cb.free(conv_w);
         const a_log = try self.weight(layer, "linear_attn.A_log");
@@ -1038,156 +1020,43 @@ const Forward = struct {
         defer cb.free(dt_bias);
         const norm_w = try self.weight(layer, "linear_attn.norm.weight");
         defer cb.free(norm_w);
-        const Residual = @import("../ops/cuda/gated_projection.zig").Residual;
-        const matrix = if (fused != null and n >= 1024) try self.weight(layer, "linear_attn.out_proj.weight") else null;
-        defer if (matrix) |weight_ct| cb.free(weight_ct);
-        const projection: ?Residual = opt: {
-            const plan = (try Residual.bind(cb, hidden, matrix orelse break :opt null, n, dims.value_dim, dims.hidden_size)) orelse break :opt null;
-            for (self.plan.lengths) |len| {
-                if (!@import("../ops/cuda/gated_delta_core.zig").canStartChunk(plan.compute, len, dims.key_heads, dims.value_heads)) break :opt null;
-            }
-            break :opt plan;
-        };
-        const core = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(dims.value_dim) })) orelse return error.GlideDeltaNetCoreUnavailable;
-        defer cb.free(core);
-        for (self.plan.starts, self.plan.lengths) |start, len| {
-            try cb.checkExecutionControl();
-            const mixed_row = try cb.sliceRows2D(self.allocator, mixed, start, len, dims.conv_dim);
-            defer cb.free(mixed_row);
-            const z_row = try cb.sliceRows2D(self.allocator, z, start, len, dims.value_dim);
-            defer cb.free(z_row);
-            const beta_row = try cb.sliceRows2D(self.allocator, beta, start, len, dims.value_heads);
-            defer cb.free(beta_row);
-            const a_row = try cb.sliceRows2D(self.allocator, a, start, len, dims.value_heads);
-            defer cb.free(a_row);
-            const destination = try cb.sliceRows2D(self.allocator, core, start, len, dims.value_dim);
-            defer cb.free(destination);
-            // Packed sequences are independent, including their convolution
-            // history and DeltaNet state. A previous row must never leak in.
-            state.reset();
-            const out = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCore(cb, state, .{
-                .destination = @as(?CT, destination),
-                // This row's QKV projection has no readers after its prefix
-                // convolution; the chunk workspace may consume that storage.
-                .glide_consume_mixed = true,
-                .defer_chunk_norm = projection != null,
-                .mixed = mixed_row,
-                .z = z_row,
-                .beta = beta_row,
-                .a = a_row,
-                .conv_weight = conv_w,
-                .a_log = a_log,
-                .dt_bias = dt_bias,
-                .norm_weight = norm_w,
-                .seq_len = len,
-                .key_heads = dims.key_heads,
-                .value_heads = dims.value_heads,
-                .dim = dims.key_head_dim,
-                .value_dim = dims.value_head_dim,
-                .conv_kernel = dims.conv_kernel,
-                .eps = self.config.norm_eps,
-            })) orelse return error.GlideDeltaNetCoreUnavailable;
-            cb.free(out);
-        }
-        if (projection) |plan| {
+        const out_w = try self.weight(layer, "linear_attn.out_proj.weight");
+        defer cb.free(out_w);
+        const project = fused != null and !prune;
+        const result = (try cb.depthwiseGatedDelta(&.{
+            .mixed = projections[0],
+            .z = projections[1],
+            .beta = projections[2],
+            .a = projections[3],
+            .conv_weight = conv_w,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .norm_weight = norm_w,
+            .geometry = .{
+                .rows = @intCast(n),
+                .key_heads = @intCast(key_heads),
+                .value_heads = @intCast(value_heads),
+                .key_dim = @intCast(cfg.qwen35_linear_key_head_dim),
+                .value_dim = @intCast(cfg.qwen35_linear_value_head_dim),
+            },
+            .kernel = @intCast(cfg.qwen35_linear_conv_kernel_dim),
+            .eps = cfg.norm_eps,
+            .segments = self.plan.segments(),
+            .projection = if (project) out_w else null,
+            .residual = if (project) hidden else null,
+            .hidden = if (project) hidden_size else 0,
+            .consume_mixed = true,
+        })) orelse return error.GlideDeltaNetCoreUnavailable;
+        if (project) {
             fused.?.* = true;
-            return plan.run(core, .{ .rms_silu = .{ .z = z, .norm = state.weights[3], .eps = self.config.norm_eps } });
+            return result;
         }
-        return self.linear(core, n, layer, "linear_attn.out_proj.weight", dims.value_dim, dims.hidden_size);
-    }
-
-    fn linearAttentionMetal(self: *Forward, normed: CT, layer: usize, state: *metal_compute_mod.MetalRecurrentState, dims: LinearDims) !CT {
-        const cb = self.cb;
-        const n = self.plan.tokens;
-        const hidden_size = dims.hidden_size;
-        const key_heads = dims.key_heads;
-        const value_heads = dims.value_heads;
-        const key_head_dim = dims.key_head_dim;
-        const value_head_dim = dims.value_head_dim;
-        const conv_kernel = dims.conv_kernel;
-        const value_dim = dims.value_dim;
-        const conv_dim = dims.conv_dim;
-
-        const mixed = try self.linear(normed, n, layer, "linear_attn.in_proj_qkv.weight", hidden_size, conv_dim);
-        defer cb.free(mixed);
-        const z = try self.linear(normed, n, layer, "linear_attn.in_proj_z.weight", hidden_size, value_dim);
-        defer cb.free(z);
-        const beta = try self.linear(normed, n, layer, "linear_attn.in_proj_b.weight", hidden_size, value_heads);
-        defer cb.free(beta);
-        const a = try self.linear(normed, n, layer, "linear_attn.in_proj_a.weight", hidden_size, value_heads);
-        defer cb.free(a);
-
-        const conv_w = try self.weight(layer, "linear_attn.conv1d.weight");
-        defer cb.free(conv_w);
-        const a_log = try self.weight(layer, "linear_attn.A_log");
-        defer cb.free(a_log);
-        const dt_bias = try self.weight(layer, "linear_attn.dt_bias");
-        defer cb.free(dt_bias);
-        const norm_w = try self.weight(layer, "linear_attn.norm.weight");
-        defer cb.free(norm_w);
-
-        // All rows in one dispatch per stage; the per-row path remains for
-        // devices without the packed kernels.
-        if (!platform.env.getenvBool("ANTFLY_GLIDE_DECODER_SERIAL_CORE")) {
-            if (try metal_compute_mod.MetalCompute.glidePackedCore(cb, .{
-                .mixed = mixed,
-                .z = z,
-                .beta = beta,
-                .a = a,
-                .conv_weight = conv_w,
-                .a_log = a_log,
-                .dt_bias = dt_bias,
-                .norm_weight = norm_w,
-                .meta = @as([]const u32, self.plan.core_meta),
-                .tokens = n,
-                .rows = self.plan.batch,
-                .key_heads = key_heads,
-                .value_heads = value_heads,
-                .dim = key_head_dim,
-                .value_dim = value_head_dim,
-                .conv_kernel = conv_kernel,
-                .eps = self.config.norm_eps,
-            })) |packed_core| {
-                defer cb.free(packed_core);
-                return self.linear(packed_core, n, layer, "linear_attn.out_proj.weight", value_dim, hidden_size);
-            }
-        }
-        const core = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(value_dim) })) orelse return error.GlideDecoderRequiresMetal;
-        defer cb.free(core);
-        for (self.plan.starts, self.plan.lengths) |start, len| {
-            const mixed_row = try cb.sliceRows2D(self.allocator, mixed, start, len, conv_dim);
-            defer cb.free(mixed_row);
-            const z_row = try cb.sliceRows2D(self.allocator, z, start, len, value_dim);
-            defer cb.free(z_row);
-            const beta_row = try cb.sliceRows2D(self.allocator, beta, start, len, value_heads);
-            defer cb.free(beta_row);
-            const a_row = try cb.sliceRows2D(self.allocator, a, start, len, value_heads);
-            defer cb.free(a_row);
-            const destination = try cb.sliceRows2D(self.allocator, core, start, len, value_dim);
-            defer cb.free(destination);
-            // Every row starts from a zero history.
-            state.reset();
-            const out = (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, state, .{
-                .destination = @as(?CT, destination),
-                .mixed = mixed_row,
-                .z = z_row,
-                .beta = beta_row,
-                .a = a_row,
-                .conv_weight = conv_w,
-                .a_log = a_log,
-                .dt_bias = dt_bias,
-                .norm_weight = norm_w,
-                .seq_len = len,
-                .key_heads = key_heads,
-                .value_heads = value_heads,
-                .dim = key_head_dim,
-                .value_dim = value_head_dim,
-                .conv_kernel = conv_kernel,
-                .eps = self.config.norm_eps,
-            })) orelse return error.GlideDeltaNetCoreUnavailable;
-            cb.free(out);
-        }
-        return self.linear(core, n, layer, "linear_attn.out_proj.weight", value_dim, hidden_size);
+        const rows_in = if (prune) blk: {
+            defer cb.free(result);
+            break :blk try self.gatherReadout(result, value_dim);
+        } else result;
+        defer cb.free(rows_in);
+        return self.linearWith(rows_in, if (prune) self.plan.readout_rows.len else n, out_w, value_dim, hidden_size);
     }
 };
 
@@ -1222,10 +1091,10 @@ test "GLiDE decoder plan rejects left padding and out-of-row readouts" {
 
 test "GLiDE dense attention workspace stays within the Metal cap for long rows" {
     // 8 query heads, 2 KV heads, head_dim 256 (GLiDE-0.8B).
-    try std.testing.expect(gemmAttentionWorkspace(256, 20000, 20000, 8, 2, 256) <= gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(256, 30000, 30000, 8, 2, 256) > gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(128, 30000, 30000, 8, 2, 256) <= gemm_attention_workspace_cap);
-    try std.testing.expect(gemmAttentionWorkspace(128, 40000, 40000, 8, 2, 256) > gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(256, 160000, 160000, 8, 2, 256) <= gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(256, 180000, 180000, 8, 2, 256) > gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(128, 250000, 250000, 8, 2, 256) <= gemm_attention_workspace_cap);
+    try std.testing.expect(gemmAttentionWorkspace(128, 270000, 270000, 8, 2, 256) > gemm_attention_workspace_cap);
 }
 
 test "GLiDE CUDA joint marker queries keep original positions and only their own keys" {

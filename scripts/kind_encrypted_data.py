@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise encrypted data recovery and rolling rewrap on a local kind cluster."""
+
+import base64
+import errno
+import json
+import secrets
+import sys
+import time
+from urllib.error import URLError
+from urllib.parse import quote
+
+from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
+from recovery.evidence import data_root_id
+from recovery.kind import main, rotation_scripts
+from recovery.kind_receipts import (
+    DataProgress,
+    checked_groups,
+    data_targets,
+    data_roster,
+)
+from recovery.replica_roster import (
+    VoterReportsPending,
+    placement_digest,
+    stable_catalog_sample,
+)
+from recovery.quepaxa import (
+    CheckpointPrefixes,
+    Shard,
+    applied_checkpoint,
+    data_store_count,
+)
+
+DATA = (4, 5, 6)
+ROLES = ("wal", "primary", "data")
+
+
+class DataDrill(Drill):
+    diagnostic_nodes = (*NODES, *DATA)
+    shards = 1
+
+    def __init__(self, kubeconfig, cluster, image):
+        super().__init__(kubeconfig, cluster, image)
+        self.data_roots = {}
+        self.applied_indexes = {}
+        self.checkpoint_prefixes = CheckpointPrefixes()
+
+    @property
+    def prefixes(self):
+        return ("",) if self.shards == 1 else ("0:", "8:", "z:")
+
+    def group_fields(self):
+        if self.shards == 1:
+            return {"group": self.groups[0]}
+        return {"groups": list(self.groups)}
+
+    def create(self, kind, name, **fields):
+        # Use the same PVC, init container and port forwarding as catalog voters.
+        if kind == "Secret" and "profile" in fields["stringData"]:
+            keys = fields["stringData"]
+            profile = json.loads(keys["profile"])
+            profile.update(initial_placement=True, initial_placement_backend="quepaxa")
+            keys["profile"] = json.dumps(profile)
+        super().create(kind, name, **fields)
+
+    def voter_pod(self, node, generation, *, rotation_step=None):
+        fields = super().voter_pod(node, generation, rotation_step=rotation_step)
+        name = f"voter-{node}"
+        if name in self.endpoints:
+            spec = fields["spec"]
+            container = spec["containers"][0]
+            node = name.split("-")[1]
+            host = self.endpoints[name]
+            command = [
+                CLI,
+                "data",
+                "--node-id",
+                node,
+                "--store-id",
+                node,
+                "--store-role",
+                "data",
+                "--config",
+                "/current/config",
+                "--auth",
+                "true",
+                "--health",
+                "false",
+                "--api-host",
+                "0.0.0.0",
+                "--api-port",
+                "9011",
+                "--api-advertise-url",
+                f"http://{host}:9011",
+                "--raft-host",
+                "0.0.0.0",
+                "--raft-port",
+                "9010",
+                "--raft-advertise-url",
+                f"http://{host}:9010",
+                "--data-dir",
+                "/disk/data",
+                "--replica-root-dir",
+                "/disk/replicas",
+                "--replica-catalog-path",
+                "/disk/catalog.txt",
+                "--snapshot-root-dir",
+                "/disk/snapshots",
+                "--quepaxa-data",
+            ]
+            for peer in self.peers.values():
+                command.extend(["--metadata-api", peer["orchestration_url"]])
+            container["command"] = command
+            container["env"] = [
+                {
+                    "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
+                    "value": f"/current/{role}",
+                }
+                for role in (*ROLES, "data_snapshot")
+            ]
+            container["env"].append(
+                {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
+            )
+        return fields
+
+    def start(self):
+        self.api.credentials.update(
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="kind-data-settings",
+        )
+        self.endpoints = {}
+        self.provision()
+        for node in NODES:
+            self.connect(node)
+        self.check()
+        self.scope = secrets.token_hex(16)
+        transfer = keyring("transfer")
+        config = json.dumps(
+            {
+                "metadata": {
+                    "orchestration_urls": {
+                        n: p["orchestration_url"] for n, p in self.peers.items()
+                    },
+                    "raft_urls": {n: p["raft_url"] for n, p in self.peers.items()},
+                },
+                "replication_factor": 3,
+                "default_shards_per_table": 1,
+            }
+        )
+        for node in DATA:
+            name = f"voter-{node}"
+            self.create(
+                "Service",
+                name,
+                spec={
+                    "selector": {"voter": name},
+                    "publishNotReadyAddresses": True,
+                    "ports": [
+                        {"name": "peer", "port": 9010},
+                        {"name": "admin", "port": 9011},
+                    ],
+                },
+            )
+            self.endpoints[name] = run(
+                self.kube + ["get", "service", name, "-o", "jsonpath={.spec.clusterIP}"]
+            )
+            self.create(
+                "PersistentVolumeClaim",
+                name,
+                spec={
+                    "storageClassName": "standard",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "2Gi"}},
+                },
+            )
+            for generation in (1, 2):
+                keys = {role: keyring(f"{node}-{role}-{generation}") for role in ROLES}
+                keys.update(config=config, data_snapshot=transfer)
+                self.create("Secret", f"{name}-{generation}", stringData=keys)
+            self.launch(node, 1)
+        for node in DATA:
+            self.connect(node)
+        self.wait_for_registration()
+
+    def wait_for_registration(self):
+        # A ready pod and its forwarding socket can precede admission of the
+        # store report. Retry only the read, leaving table creation single-shot.
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            try:
+                status, body = request(
+                    self.api,
+                    NODES[0],
+                    "POST",
+                    "/internal/v1/catalog/linearizable-snapshot",
+                    {},
+                )
+            except (TimeoutError, URLError, ConnectionError):
+                status = 503
+            if status == 200:
+                live = {
+                    int(store["store_id"])
+                    for store in json.loads(body)["stores"]
+                    if store["live"] is True and store["status_generation"]
+                }
+                if live == set(DATA):
+                    return
+            elif status not in (409, 503):
+                raise RuntimeError(f"data registration check failed with HTTP {status}")
+            time.sleep(0.5)
+        raise TimeoutError("waiting for live data store reports")
+
+    def call(self, node, suffix, body=None, *, request_deadline=None):
+        password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
+        auth = base64.b64encode(f"admin:{password}".encode()).decode()
+        return request(
+            self.api,
+            node,
+            "GET" if body is None else "POST",
+            "/db/v1/tables/" + self.table + suffix,
+            body,
+            signed=False,
+            headers={"Authorization": "Basic " + auth},
+            request_deadline=request_deadline,
+        )
+
+    def placement(self):
+        status, body = request(
+            self.api, 1, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+        )
+        if status != 200:
+            return None
+        snap = json.loads(body)
+        ranges = sorted(
+            (r for r in snap["ranges"] if int(r["table_id"]) == self.table_id),
+            key=lambda r: r["start_key"],
+        )
+        if len(ranges) != self.shards:
+            return None
+        groups = checked_groups([int(r["group_id"]) for r in ranges])
+        bounds = tuple((r["start_key"], r["end_key"]) for r in ranges)
+        if (
+            bounds[0][0] != ""
+            or bounds[-1][1] is not None
+            or any(left[1] != right[0] for left, right in zip(bounds, bounds[1:]))
+            or getattr(self, "bounds", bounds) != bounds
+        ):
+            raise RuntimeError("invalid or changed shard ranges")
+        for prefix, (start, end) in zip(self.prefixes, bounds, strict=True):
+            if start > prefix + "row0" or (end is not None and end <= prefix + "row8"):
+                raise RuntimeError("probe keys outside their shard")
+        self.bounds = bounds
+        (physical,) = [
+            row["name"]
+            for row in snap["tables"]
+            if int(row["table_id"]) == self.table_id
+        ]
+        if getattr(self, "physical", physical) != physical:
+            raise RuntimeError("physical table changed during rotation")
+        self.physical = physical
+        for group in groups:
+            voters = [
+                int(p["record"]["local_node_id"])
+                for p in snap.get("placement_intents", [])
+                if int(p["record"]["group_id"]) == group
+            ]
+            if sorted(voters) != list(DATA):
+                return None
+        return groups
+
+    def observe_placement(self, offline=None):
+        roster = data_roster(self.groups)
+        # The full local group report cache can live for 60 seconds. Allow
+        # a refresh and catalog propagation without extending write budgets.
+        deadline = time.monotonic() + 120
+        delay = 0.4
+        reason = "not started"
+        while time.monotonic() < deadline:
+            snapshots = []
+            try:
+                for node in NODES:
+                    status, body = request(
+                        self.api,
+                        node,
+                        "POST",
+                        "/internal/v1/catalog/linearizable-snapshot",
+                        {},
+                        request_deadline=deadline,
+                    )
+                    if status in (409, 503):
+                        raise VoterReportsPending("catalog not ready")
+                    if status != 200:
+                        raise RuntimeError(f"unexpected catalog status {status}")
+                    snapshots.append(json.loads(body))
+                placement, reports = stable_catalog_sample(
+                    self.incarnation,
+                    roster,
+                    snapshots,
+                    backend="quepaxa",
+                    offline=offline,
+                )
+            except (
+                TimeoutError,
+                URLError,
+                ConnectionError,
+                VoterReportsPending,
+            ) as exc:
+                # Log only the missing group IDs, never full catalog responses.
+                missing = {}
+                for endpoint, snap in zip(NODES, snapshots):
+                    statuses = {
+                        store["store_id"]: {
+                            r["group_id"] for r in store.get("group_statuses", [])
+                        }
+                        for store in snap["stores"]
+                    }
+                    for peer in DATA:
+                        if peer != offline and (
+                            absent := set(self.groups) - statuses.get(peer, set())
+                        ):
+                            missing[endpoint, peer] = sorted(absent)
+                detail = (
+                    f"{type(exc).__name__} at catalog {node}, missing groups {missing}"
+                )
+                if reason != detail:
+                    print(detail, file=sys.stderr, flush=True)
+                    reason = detail
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                delay = min(3, delay * 2)
+                continue
+            if placement != getattr(self, "data_placement", placement):
+                raise RuntimeError("kind placement generation changed")
+            self.data_placement = placement
+            return reports
+        raise TimeoutError(f"waiting for complete kind voter placements: {reason}")
+
+    def check_rows(self, node, *, local=False):
+        for key, expected in self.docs.items():
+            deadline = time.monotonic() + 45
+            while True:
+                try:
+                    if local:
+                        (group,) = [
+                            group
+                            for prefix, group in zip(
+                                self.prefixes, self.groups, strict=True
+                            )
+                            if key.startswith(prefix)
+                        ]
+                        path = (
+                            f"/internal/v1/groups/{group}/tables/"
+                            f"{quote(self.physical, safe='')}/documents/{key}?read_consistency=stale"
+                        )
+                        status, raw = request(
+                            self.api, node, "GET", path, request_deadline=deadline
+                        )
+                    else:
+                        status, raw = self.call(
+                            node, "/documents/" + key, request_deadline=deadline
+                        )
+                except URLError as exc:
+                    if (
+                        getattr(exc.reason, "errno", None) != errno.EADDRNOTAVAIL
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(1)
+                    continue
+                if status == 200 and json.loads(raw).get("body") == expected:
+                    break
+                if status not in (404, 409, 503) or time.monotonic() > deadline:
+                    raise RuntimeError(
+                        (node, key, status, "document verification failed")
+                    )
+                time.sleep(0.35)
+
+    def write(self, node):
+        suffix = "row" + str(len(self.docs) // self.shards)
+        inserts = {
+            prefix + suffix: {"body": "private" + secrets.token_hex(18)}
+            for prefix in self.prefixes
+        }
+        deadline = time.monotonic() + 45
+        while True:
+            status, raw = self.call(
+                node,
+                "/batch",
+                {"inserts": inserts, "sync_level": "write"},
+                # A multi-shard commit can outlast the default read timeout.
+                # A lost response is ambiguous and must propagate to the caller.
+                request_deadline=deadline,
+            )
+            if status in (200, 201):
+                break
+            if time.monotonic() > deadline or (status, raw.strip()) not in [
+                (503, b"write unavailable"),
+                (409, b"batch transaction conflicted"),
+            ]:
+                raise RuntimeError((node, status, "write failed"))
+            time.sleep(0.4)
+        self.docs.update((key, row["body"]) for key, row in inserts.items())
+        for current in DATA:
+            if current in self.forwards:
+                self.check_rows(current)
+
+    def stores(self, node, *, capture=None):
+        root = "/disk/replicas"
+
+        def read(path):
+            out = run(
+                self.kube + ["exec", f"voter-{node}", "--", "base64", root + "/" + path]
+            )
+            return base64.b64decode(out)
+
+        identity = data_root_id(read("root_identity.checkpoint")).hex()
+        if self.data_roots.get(node, identity) != identity or any(
+            other != node and root_id == identity
+            for other, root_id in self.data_roots.items()
+        ):
+            raise RuntimeError("changed or duplicate voter root")
+        applications = {}
+        indexes = {}
+        cursors = {}
+        for group in self.groups:
+            cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
+            app, index = applied_checkpoint(cursor, group)
+            if index < self.applied_indexes.get((node, group), 0):
+                raise RuntimeError("voter checkpoint regressed")
+            self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
+            cursors[str(group)] = cursor.hex()
+            applications[group] = app
+            indexes[node, group] = index
+        if applications != getattr(self, "applications", applications):
+            raise RuntimeError("inconsistent WAL application")
+        targets = data_targets(
+            node, self.incarnation.encode().hex(), applications, identity
+        )
+        self.applications = applications
+        self.data_roots[node] = identity
+        self.applied_indexes.update(indexes)
+        if capture is not None:
+            capture[str(node)] = cursors
+        return targets
+
+    def capture_data_checkpoints(self):
+        capture = {}
+        for node in DATA:
+            self.stores(node, capture=capture)
+        return capture
+
+    def rotation(self, node):
+        if node in NODES:
+            return super().rotation(node)
+        return rotation_scripts(CLI, self.targets)
+
+    def verify_fleet(self):
+        verified = super().verify_fleet()
+        if self.placement() != self.groups:
+            raise RuntimeError("unexpected shard placement")
+        for voter in DATA:
+            if voter not in self.forwards:
+                raise RuntimeError(f"data voter {voter} unavailable")
+            self.check_rows(voter, local=True)
+        return dict(
+            verified,
+            **self.group_fields(),
+            local_rows_per_voter=len(self.docs),
+            placement_reports=self.observe_placement(),
+        )
+
+    def rotate(self, node):
+        print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
+        name = f"voter-{node}"
+        captures = {"before": {}, "during": {}}
+        placements = {"before": self.observe_placement()}
+        for voter in DATA:
+            targets = self.stores(voter, capture=captures["before"])
+            if voter == node:
+                self.targets = targets
+        self.disconnect(node)
+        run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.write(next(n for n in DATA if n != node))
+        for voter in DATA:
+            if voter != node:
+                self.check_rows(voter, local=True)
+                self.stores(voter, capture=captures["during"])
+        placements["during"] = self.observe_placement(offline=node)
+        receipts = self.restart_rotation(node, self.targets)
+        self.check_rows(node, local=True)
+        placements["after"] = self.observe_placement()
+        captures["after"] = self.capture_data_checkpoints()
+        DataProgress(self.applications).restart(captures, node)
+        self.write(node)
+        self.complete_rotation(node, receipts)
+        self.checkpoints[-1].update(
+            data_checkpoints=captures, placement_reports=placements
+        )
+
+    def cold_reopen(self):
+        # Drain each projection before removing quorum. No peer can supply
+        # missing rows or a replacement snapshot during the cold checks.
+        for node in DATA:
+            self.check_rows(node, local=True)
+            self.disconnect(node)
+        names = [f"voter-{node}" for node in DATA]
+        run(self.kube + ["delete", "pod", *names, "--wait=true"])
+        run(
+            self.kube
+            + ["delete", "secret", *(name + "-1" for name in names), "--wait=true"]
+        )
+        verified = []
+        for node in DATA:
+            print(f"Cold reopening data voter {node}", file=sys.stderr, flush=True)
+            name = f"voter-{node}"
+            self.launch(node, 2)
+            self.connect(node)
+            if self.pvc_uid(node) != self.claims[node]:
+                raise RuntimeError("data PVC replaced")
+            capture = {}
+            self.verify_envelopes(node, self.stores(node, capture=capture))
+            self.check_rows(node, local=True)
+            verified.append(
+                dict(
+                    voter=node,
+                    pvc_uid=self.claims[node],
+                    local_rows=len(self.docs),
+                    data_checkpoints=capture,
+                )
+            )
+            self.disconnect(node)
+            run(self.kube + ["delete", "pod", name, "--wait=true"])
+        return verified
+
+    def exercise(self):
+        self.start()
+        self.docs = {}
+        self.table = "recovery_" + secrets.token_hex(5)
+        status, body = self.call(4, "", {"num_shards": self.shards})
+        if status not in (200, 201):
+            raise RuntimeError((status, body[:300]))
+        self.table_id = int(json.loads(body)["table_id"])
+        deadline = time.monotonic() + 90
+        while True:
+            self.groups = self.placement()
+            if self.groups:
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("data voter placement")
+            time.sleep(0.5)
+        self.claims = {node: self.pvc_uid(node) for node in self.diagnostic_nodes}
+        self.receipts = self.snapshot(1)
+        if int(self.receipts[self.physical]) != self.table_id:
+            raise RuntimeError("unexpected table identity")
+        self.check()
+        # Placement intents can precede an admitted voter set. Do not issue
+        # the first multi-shard write until every serving voter has reported.
+        self.observe_placement()
+        self.write(4)
+        self.verify_fleet()
+        for node in DATA:
+            self.rotate(node)
+        if len(self.evidence) != len(DATA) * data_store_count(len(self.groups)):
+            raise RuntimeError("incomplete data rotation")
+        self.rotate_catalog(write_during_rotation=False)
+        isolated = self.cold_reopen()
+        recovery = self.recover_catalog(self.claims)
+        if self.placement() != self.groups:
+            raise RuntimeError("placement changed before data startup")
+        # Restore quorum with only generation two mounted. Require a fresh
+        # commit and local convergence after independent recovery.
+        for node in DATA:
+            self.launch(node, 2)
+        for node in DATA:
+            self.connect(node)
+            self.check_rows(node)
+        self.write(DATA[0])
+        final = self.verify_fleet()
+        return {
+            "audit": "kind-data-rotation",
+            "status": "verified",
+            "binary_sha256": self.binary,
+            **self.group_fields(),
+            "writes": len(self.docs),
+            "rolling_checks": self.checkpoints,
+            "rotation_restarts": self.restarts,
+            "offline_writes": len(DATA) * self.shards,
+            "rotations": [e for e in self.evidence if e["voter"] in DATA],
+            "catalog_rotations": [e for e in self.evidence if e["voter"] in NODES],
+            "cold_catalog": recovery,
+            "isolated_reopens": isolated,
+            "post_recovery_writes": self.shards,
+            "data_placement": self.data_placement,
+            "placement_sha256": placement_digest(
+                self.incarnation, data_roster(self.groups), self.data_placement
+            ),
+            "post_recovery_placement": final["placement_reports"],
+            "post_recovery_checkpoints": self.capture_data_checkpoints(),
+        }
+
+
+def drill(kubeconfig, cluster, image, *, shards=1):
+    """Rotate encrypted QuePaxa shards on three Kubernetes nodes."""
+    scenario = DataDrill(kubeconfig, cluster, image)
+    scenario.shards = shards
+    return scenario.execute()
+
+
+if __name__ == "__main__":
+    main(drill, data=True)

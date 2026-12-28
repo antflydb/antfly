@@ -101,6 +101,8 @@ fn fatalItemFailure(err: anyerror) bool {
 const inference_config = @import("../common/config.zig");
 const connection_runtime = @import("../generating/connection_runtime.zig");
 
+const DerivedRelease = @import("../storage/db/types.zig").SearchRequest.DerivedRelease;
+
 pub const Runtime = struct {
     registry: *const registry_mod.Registry,
     resolution_allocator: std.mem.Allocator = std.heap.smp_allocator,
@@ -114,6 +116,8 @@ pub const Runtime = struct {
     http: *httpx.Client,
     io: std.Io,
     context: ?execution.RequestContext = null,
+    derived_release: ?DerivedRelease = null,
+    release_failure: ?anyerror = null,
     secret_store: ?*secrets.FileStore = null,
     antfly_provider: ?managed.AntflyProvider = null,
     provider_runtime: ?*managed.ProviderRuntime = null,
@@ -303,17 +307,23 @@ pub const Runtime = struct {
         return caps;
     }
     fn constrainedRuntime(self: *Runtime, cache: *remote_capabilities.Cache) constrained_runtime.Runtime {
-        return .{ .http = self.http, .cache = cache, .options = .{
-            .antfly_provider = self.antfly_provider,
-            .provider_runtime = self.provider_runtime,
-            .secret_store = self.secret_store,
-            .inference_api_key = self.antfly_api_key,
-            .max_response_bytes = max_response_bytes,
-            .source_table = self.source_table,
-            .execution = .{ .routing = .{ .source_table = self.source_table } },
-            .request_context = self.context,
-            .limits = self.limits,
-        } };
+        return .{
+            .http = self.http,
+            .cache = cache,
+            .options = .{
+                .antfly_provider = self.antfly_provider,
+                .provider_runtime = self.provider_runtime,
+                .secret_store = self.secret_store,
+                .inference_api_key = self.antfly_api_key,
+                .max_response_bytes = max_response_bytes,
+                .source_table = self.source_table,
+                .execution = .{ .routing = .{ .source_table = self.source_table } },
+                .request_context = self.context,
+                // Planning, execution and renewed leases use the same grant.
+                .authorization = if (self.derived_release != null) .{ .context = self, .check_fn = authorizeGeneration } else .{},
+                .limits = self.limits,
+            },
+        };
     }
     pub fn evaluateGeneratedPartial(self: *Runtime, a: std.mem.Allocator, name: []const u8, requests: []const decisions.Request) !GeneratedBatch {
         if (requests.len == 0) return error.InvalidDecisionSpecification;
@@ -335,11 +345,13 @@ pub const Runtime = struct {
         }
         self.estimated_input_tokens = estimated;
         self.reserved_rows += requests.len;
+        try self.checkRelease();
         const result = try self.generateBatchPartial(a, cfg, requests, cfg.max_input_tokens - self.input_tokens);
         self.rows += requests.len;
         self.input_tokens +|= result.input_tokens;
         self.output_tokens +|= result.output_tokens;
         self.batches +|= result.calls;
+        try self.checkRelease();
         try checkpoint(self);
         if (self.input_tokens > cfg.max_input_tokens)
             _ = try failedPartial(.{ .values = result.values, .failures = result.failures }, error.DecisionLimitExceeded, true);
@@ -361,6 +373,20 @@ pub const Runtime = struct {
     fn batchHasImages(requests: []const decisions.Request) bool {
         for (requests) |request| if (request.input.imageCount() > 0) return true;
         return false;
+    }
+
+    fn authorizeInvocation(ptr: *anyopaque) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        try self.checkRelease();
+    }
+
+    fn authorizeGeneration(ptr: *const anyopaque) anyerror!void {
+        try authorizeInvocation(@constCast(ptr));
+    }
+
+    pub fn admissionGuard(self: *Runtime) ?quotas.AdmissionGuard {
+        if (self.derived_release == null) return null;
+        return .{ .ptr = self, .check = authorizeInvocation };
     }
 
     fn generateBatchPartial(self: *Runtime, a: std.mem.Allocator, cfg: decisions.DeciderConfig, requests: []const decisions.Request, remaining_input_tokens: u64) !GeneratedBatch {
@@ -525,6 +551,7 @@ pub const Runtime = struct {
             } }, try quotas.Policy.fromConfig(cfg.rate_limit));
             defer quota.release();
             var reservation: quotas.TokenReservation = .{ .limiter = quota.limiter(), .input_tokens = try estimateInputTokens(cfg, self.request.input, payload) };
+            reservation.admission_guard = self.runtime.admissionGuard();
             defer if (reservation.reported_usage) |usage| {
                 self.usage = .{ .input_tokens = usage.input_tokens, .output_tokens = usage.output_tokens };
             };
@@ -621,6 +648,17 @@ pub const Runtime = struct {
         try self.provider().validateRequests(a, requests);
         return self.evaluateCore(a, requests, true);
     }
+    // The coordinator owns the grant. Worker checkpoints can run concurrently
+    // and must never invoke its borrowed callback. Latch failures so a cascade
+    // cannot turn revocation into a retry or a fallback answer.
+    fn checkRelease(self: *Runtime) !void {
+        if (self.release_failure) |err| return err;
+        if (self.derived_release) |release| release.revalidate() catch |err| {
+            self.release_failure = err;
+            return err;
+        };
+    }
+
     fn evaluate(ptr: *anyopaque, a: std.mem.Allocator, requests: []const decisions.Request) ![]const decisions.Json {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         const result = try self.evaluateCore(a, requests, false);
@@ -632,7 +670,12 @@ pub const Runtime = struct {
         // Cascades dispatch before admission: their stages re-enter here as
         // ordinary deciders and take their own leases and quotas.
         for (requests) |request| {
-            if ((try self.registry.getDeciderConfig(request.decider)).decision_method == .cascade) return self.evaluateWithCascades(a, requests, preserve_failures);
+            if ((try self.registry.getDeciderConfig(request.decider)).decision_method == .cascade) {
+                const outcome = self.evaluateWithCascades(a, requests, preserve_failures);
+                // Partial evaluation must not turn revocation into a per-row failure.
+                if (self.release_failure) |err| return err;
+                return outcome;
+            }
         }
         if (requests.len > 0 and registry_mod.Registry.isCascadeStageName(requests[0].decider)) {
             // Only the cascade runner submits internal stages, one stage at a
@@ -680,6 +723,10 @@ pub const Runtime = struct {
             if (policy.tokens_per_minute != 0 and estimate > policy.tokens_per_minute) return error.DecisionLimitExceeded;
             estimated = std.math.add(u64, estimated, estimate) catch return error.DecisionLimitExceeded;
             if (estimated > cfg.max_input_tokens) return error.DecisionLimitExceeded;
+            // Guard callbacks borrow coordinator state. Only unguarded
+            // decisions may enter the worker pool. Compatible embedding
+            // and generated batches retain their packed dispatch below.
+            if (self.derived_release != null) batch_size = 1;
             batch_size = @min(batch_size, cfg.batch_size);
         }
         self.estimated_input_tokens +|= estimated - budget.estimated_input_tokens;
@@ -697,10 +744,12 @@ pub const Runtime = struct {
                 compatible = compatible and std.mem.eql(u8, request.decider, requests[0].decider) and std.mem.eql(u8, request.source_table, requests[0].source_table) and std.mem.eql(u8, bytes, question_bytes);
             }
             if (compatible and first.embedder != null) {
+                try self.checkRelease();
                 const partial = try @import("embedding_decisions.zig").batchPartial(a, self, first, requests);
                 self.input_tokens +|= partial.input_tokens;
                 budget.input_tokens +|= partial.input_tokens;
                 self.batches += 1;
+                try self.checkRelease();
                 for (partial.values, partial.failures, out, failures, requests) |value, failure, *dest, *failed, request| {
                     if (value) |response| {
                         dest.* = response;
@@ -715,12 +764,14 @@ pub const Runtime = struct {
                 return .{ .values = out, .failures = failures };
             }
             if (compatible) {
+                try self.checkRelease();
                 const partial = try self.generateBatchPartial(a, first, requests, first.max_input_tokens - budget.input_tokens);
                 self.rows += requests.len;
                 self.input_tokens +|= partial.input_tokens;
                 budget.input_tokens +|= partial.input_tokens;
                 self.output_tokens +|= partial.output_tokens;
                 self.batches +|= partial.calls;
+                try self.checkRelease();
                 try checkpoint(ptr);
                 if (budget.input_tokens > first.max_input_tokens)
                     return failedPartial(.{ .values = out, .failures = failures, .item_usage = partial.item_usage }, error.DecisionLimitExceeded, preserve_failures);
@@ -751,6 +802,7 @@ pub const Runtime = struct {
                     return .{ .values = out, .failures = failures, .item_usage = item_usage };
                 }
             }
+            try self.checkRelease();
             const jobs = try a.alloc(Job, end - begin);
             defer a.free(jobs);
             var initialized: usize = 0;
@@ -797,6 +849,7 @@ pub const Runtime = struct {
             }
             // Account every completed sibling before any failure or budget
             // decision. Never submit another window once a limit is exceeded.
+            try self.checkRelease();
             if (fatal_failure) |err| return err;
             if (dispatch_failure) |err|
                 return failedPartial(.{ .values = out, .failures = failures, .item_usage = item_usage }, err, preserve_failures);
@@ -1581,6 +1634,32 @@ test "decision functions partial batches preserve siblings order and failed usag
     try std.testing.expectEqual(@as(u64, 2), runtime.batches);
     try std.testing.expectEqual(@as(u64, 2), runtime.rows);
     try std.testing.expectEqual(@as(u64, 3), runtime.reserved_rows);
+    // Revoke between the outer window check and physical admission.
+    // A partial caller must see the original denial and no paid response.
+    const Guard = struct {
+        checks: usize = 0,
+        calls: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks > 1) return error.Forbidden;
+        }
+        fn decide(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?execution.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.UnexpectedProviderCall;
+        }
+    };
+    var guard = Guard{};
+    var guarded_provider = runtime.antfly_provider.?;
+    guarded_provider.ptr = &guard;
+    guarded_provider.decide_json = Guard.decide;
+    var guarded = Runtime{ .registry = &registry, .http = &client, .io = io, .antfly_provider = guarded_provider, .derived_release = DerivedRelease.init(&guard, Guard.check) };
+    defer guarded.deinit();
+    try std.testing.expectError(error.Forbidden, guarded.evaluatePartial(alloc, &requests));
+    try std.testing.expectEqual(@as(usize, 2), guard.checks);
+    try std.testing.expectEqual(@as(usize, 0), guard.calls);
+    try std.testing.expectEqual(@as(u64, 0), guarded.input_tokens);
     // The same preflight keeps native providers text-only even in a mixed batch.
     requests[2].input = try decisions.Input.fromJson(try std.json.parseFromSliceLeaky(decisions.Json, alloc,
         \\[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/a.png"}]}]
@@ -1963,6 +2042,10 @@ test "decision functions native generated batches pack media limits and preserve
     try registry.registerDeciderConfig("vision", .{ .decision_method = .generated, .generator = .{ .provider = .antfly, .model = "vision", .url = "" }, .probabilities = .verdict_only, .max_image_input_tokens = 100 });
     const Fake = struct {
         calls: usize = 0,
+        fn allowFirstWindow(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls > 0) return error.Forbidden;
+        }
         fn generate(ptr: *anyopaque, alloc: std.mem.Allocator, bytes: []const u8, _: ?execution.RequestContext) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -2000,6 +2083,28 @@ test "decision functions native generated batches pack media limits and preserve
     try std.testing.expect(result.values[0] != null and result.values[1] != null);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqual(@as(u64, 20), runtime.input_tokens);
+
+    // Each image group forces its own physical provider call. Revocation
+    // during the first call must prevent dispatch of the second group.
+    var guarded_fake = Fake{};
+    var guarded_provider = runtime.antfly_provider.?;
+    guarded_provider.ptr = &guarded_fake;
+    var guarded = Runtime{
+        .registry = &registry,
+        .resolution_allocator = a,
+        .http = &client,
+        .io = std.testing.io,
+        .antfly_provider = guarded_provider,
+        .derived_release = DerivedRelease.init(&guarded_fake, Fake.allowFirstWindow),
+    };
+    defer guarded.deinit();
+    const windows = [2]decisions.Request{
+        .{ .decider = "vision", .questions = questions, .input = input },
+        .{ .decider = "vision", .questions = questions, .input = input },
+    };
+    try std.testing.expectError(error.Forbidden, guarded.evaluatePartial(scratch, &windows));
+    try std.testing.expectEqual(@as(usize, 1), guarded_fake.calls);
+
     for (0..4) |_| try parts.array.append(image);
     const large = try decisions.Input.fromJson(raw);
     const partial = try runtime.evaluatePartial(scratch, &.{ .{ .decider = "vision", .questions = questions, .input = large }, .{ .decider = "vision", .questions = questions, .input = .{ .text = "Valid sibling" } } });
@@ -2232,6 +2337,62 @@ test "decision functions generated statement renews revoked leases without chang
         }
         group.cancel(io);
         if (failure) |err| return err;
+    }
+}
+
+test "decision functions discovery honors revocation before model activation and retries" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(a, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Fixture = struct {
+        var revoked = std.atomic.Value(bool).init(false);
+        fn check(_: *anyopaque) !void {
+            if (revoked.load(.acquire)) return error.Forbidden;
+        }
+        fn catalog(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("photos", req.header("X-Antfly-Source-Table") orelse return error.MissingScope);
+            revoked.store(true, .release);
+        }
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) void {
+            while (true) server.handleOne() catch |err| {
+                if (err != error.Canceled and err != error.Cancelled) failure.* = err;
+                return;
+            };
+        }
+    };
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    try registry.registerDeciderConfig("judge", .{ .decision_method = .generated, .generator = .{ .provider = .antfly, .model = "vision", .url = "" }, .probabilities = .verdict_only });
+    for ([_]u16{ 200, 503 }) |status| {
+        var server = try httpx.TestServer.start(a, io, &.{
+            .{ .path = "/ai/v1/models", .assert_request = Fixture.catalog, .respond = .{
+                .status = status,
+                .headers = &.{.{ .name = remote_capabilities.model_activation_header, .value = "supported" }},
+                .body = "{\"generators\":{}}",
+            } },
+            .{ .method = .POST, .path = "/ai/v1/models/instances" },
+        });
+        defer server.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        defer group.cancel(io);
+        try group.concurrent(io, Fixture.serve, .{ &server, &failure });
+        var client = httpx.Client.initWithConfig(a, io, .{ .retry_policy = .{ .max_retries = 1 } });
+        defer client.deinit();
+        var runtime = Runtime{ .registry = &registry, .resolution_allocator = a, .http = &client, .io = io, .antfly_url = server.baseUrl(), .derived_release = DerivedRelease.init(&server, Fixture.check) };
+        defer runtime.deinit();
+        Fixture.revoked.store(false, .release);
+        try std.testing.expectError(error.Forbidden, runtime.resolveGenerator("judge", "photos", true));
+        try std.testing.expectEqual(error.Forbidden, runtime.release_failure.?);
+        // Regrant cannot revive a request that already observed revocation.
+        Fixture.revoked.store(false, .release);
+        try std.testing.expectError(error.Forbidden, runtime.resolveGenerator("judge", "photos", true));
+        try std.testing.expectEqual(@as(usize, 0), runtime.resolved_generators.items.len);
+        group.cancel(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+        try std.testing.expectEqual(@as(usize, 0), server.routeHitCount(1));
     }
 }
 
@@ -2585,6 +2746,20 @@ test "decision provider embedding similarity batches and deduplicates named embe
     try std.testing.expect(!std.mem.eql(u8, results[0].object.get("answers").?.array.items[0].object.get("prototype_set_hash").?.string, classified_answer.object.get("prototype_set_hash").?.string));
     runtime.antfly_provider.?.embed_dense_texts_with_context = null;
     try std.testing.expectError(error.UnsupportedEmbeddingTaskType, runtime.provider().evaluateBatch(a, &.{request}));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    runtime.antfly_provider.?.embed_dense_texts_with_context = Fake.dense;
+    const Gate = struct {
+        checks: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            gate.checks += 1;
+            if (gate.checks == 2) return error.Forbidden;
+        }
+    };
+    var gate = Gate{};
+    runtime.derived_release = DerivedRelease.init(&gate, Gate.check);
+    try std.testing.expectError(error.Forbidden, runtime.evaluatePartial(a, &.{ request, request }));
+    try std.testing.expectEqual(@as(usize, 2), gate.checks);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 

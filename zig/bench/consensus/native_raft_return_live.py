@@ -18,6 +18,7 @@ from pathlib import Path
 from hosted_agent_recovery import MetadataCluster
 from hosted_catalog_recovery import (
     await_ready,
+    enroll_store_roots,
     json_request,
     request,
     service_token,
@@ -184,6 +185,13 @@ def return_test(metadata, data, fixture, root):
             "source and enrolled destinations",
         )
         assert {store["node_id"] for store in source["stores"]} == set(SOURCE + TARGET)
+        enroll_store_roots(
+            cluster,
+            metadata.with_name("antfly"),
+            source["status"]["metadata_incarnation"],
+            {node: root / f"voter-{node}" for node in TARGET},
+            (1, 2, 3),
+        )
         shard = source["ranges"][0]["group_id"]
         data_processes = {}
 
@@ -463,15 +471,24 @@ def return_test(metadata, data, fixture, root):
             {"native_raft_return_cutover": command},
         )
         assert status == 403, (status, body)
-        signature = ready[0]["signature"]
-        altered = list(signature.encode() if isinstance(signature, str) else signature)
+        proof = ready[0]["proof"]
+        classical = proof["signature"]
+        altered = list(classical.encode() if isinstance(classical, str) else classical)
         altered[0] ^= 1
-        assert not cutover(
-            cluster,
-            1,
-            {**command, "ready": [{**ready[0], "signature": altered}, *ready[1:]]},
-        )
-        assert placement(cluster, 1, SOURCE, "quepaxa_genesis")
+        signature = proof["mldsa87"]
+        assert len(signature) == 6170
+        changed = ("A" if signature[0] != "A" else "B") + signature[1:]
+        for forged in (
+            {**proof, "signature": altered},
+            {**proof, "mldsa87": changed},
+            ready[1]["proof"],
+        ):
+            assert not cutover(
+                cluster,
+                1,
+                {**command, "ready": [{**ready[0], "proof": forged}, *ready[1:]]},
+            )
+            assert placement(cluster, 1, SOURCE, "quepaxa_genesis")
         assert cutover(cluster, 1, command)
         assert cutover(cluster, 2, command)
         assert placement(cluster, 3, TARGET, "native_raft_return")

@@ -2772,6 +2772,8 @@ test "public api split integration backs up drops and restores a table" {
 test "public api standalone-like integration backs up drops and restores a table" {
     const internal_service_secret = "standalone-e2e-internal-service-secret-v1";
     const internal_service_issuer = "standalone-e2e";
+    const setting_secret = "standalone-e2e-setting-authority-secret-v1";
+    const setting_issuer = "standalone-e2e-settings";
     const process_alloc = platform.allocator.processAllocator(std.testing.allocator);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2835,6 +2837,10 @@ test "public api standalone-like integration backs up drops and restores a table
         // placement as a colocated replica-root responsibility.
         .observe_local_replica_root = true,
         .api_server_cfg = .{
+            .node_config = &node_config,
+            .deployment_mode = .distributed,
+            .setting_authority_secret = setting_secret,
+            .setting_authority_issuer = setting_issuer,
             .internal_service_secret = internal_service_secret,
             .internal_service_issuer = internal_service_issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
@@ -2869,6 +2875,10 @@ test "public api standalone-like integration backs up drops and restores a table
     const metadata_api = try metadata_server.adminBaseUri(std.testing.allocator);
     defer std.testing.allocator.free(metadata_api);
 
+    // The distributed runtime reserves its node-local session store for
+    // transactions. Persist restore jobs independently across the table drop.
+    const restore_jobs_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/restore-jobs", .{tmp.sub_path});
+    defer std.testing.allocator.free(restore_jobs_path);
     var data_server = try data_runtime.DataServer.initFromMetadataApiUrl(process_alloc, .{
         .replica_root_dir = data_replica_root,
         .replica_catalog_path = data_replica_catalog_path,
@@ -2881,8 +2891,11 @@ test "public api standalone-like integration backs up drops and restores a table
             // This fixture has distinct metadata and data runtimes. Exercise
             // the metadata-owned atomic topology restore path even though
             // both processes happen to live in this test binary.
+            .restore_job_store_path = restore_jobs_path,
             .deployment_mode = .distributed,
             .node_config = &node_config,
+            .setting_authority_secret = setting_secret,
+            .setting_authority_issuer = setting_issuer,
             .internal_service_secret = internal_service_secret,
             .internal_service_issuer = internal_service_issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
@@ -3018,7 +3031,10 @@ test "public api standalone-like integration backs up drops and restores a table
     const lifecycle_reads_after_drop = data_server.remoteMetadataLifecycleLinearizableReadsForTest();
     try std.testing.expect(lifecycle_reads_after_drop > lifecycle_reads_before_drop);
 
-    const restore_uri = try raft_routes.Routes.join(std.testing.allocator, base_uri, "/db/v1/tables/docs/restore");
+    // The metadata public listener owns the replicated restore job and
+    // dispatches validation and staging to the data owner. Keep ordinary
+    // table traffic on the data listener across the restore.
+    const restore_uri = try raft_routes.Routes.join(std.testing.allocator, metadata_api, "/db/v1/tables/docs/restore");
     defer std.testing.allocator.free(restore_uri);
     var restore_resp = try executor.executor().execute(std.testing.allocator, .{
         .method = .POST,
@@ -3027,6 +3043,9 @@ test "public api standalone-like integration backs up drops and restores a table
         .body = transfer_body,
     });
     defer restore_resp.deinit(std.testing.allocator);
+    if (restore_resp.status != 202) {
+        std.debug.print("standalone-like restore status={d} body={s}\n", .{ restore_resp.status, restore_resp.body });
+    }
     try std.testing.expectEqual(@as(u16, 202), restore_resp.status);
     var accepted_restore = try parseJsonBodyIgnoreUnknown(
         struct {
@@ -3041,7 +3060,7 @@ test "public api standalone-like integration backs up drops and restores a table
     const restore_job_uri = try std.fmt.allocPrint(
         std.testing.allocator,
         "{s}/db/v1/restore/jobs/{s}",
-        .{ base_uri, accepted_restore.value.job_id },
+        .{ metadata_api, accepted_restore.value.job_id },
     );
     defer std.testing.allocator.free(restore_job_uri);
 

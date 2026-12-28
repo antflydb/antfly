@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public authenticated Cypher through real metadata/data Raft owners."""
+"""Public authenticated Cypher through replicated metadata and data owners."""
 
 import base64
 import hashlib
@@ -40,6 +40,7 @@ from conftest import (
     ready_index_status,
 )
 from cypher_qualification_retry import retry_allowed
+from helpers import wait_until
 
 three_by_three_backup_cluster = test_backup_restore.three_by_three_backup_cluster
 
@@ -57,6 +58,8 @@ def cypher_principal_authority(monkeypatch):
 
 def _policy_publication_diagnostics(cluster, endpoint):
     policy_diagnostics = []
+    if cluster.backend == "quepaxa":
+        endpoint = cluster.metadata_admin_urls[0]
     leader = urlsplit(endpoint)
     try:
         snapshot = cluster.metadata_snapshot(
@@ -123,12 +126,32 @@ def _policy_publication_diagnostics(cluster, endpoint):
     return policy_diagnostics
 
 
+def _cypher_public_endpoint(cluster):
+    if cluster.backend == "quepaxa":
+        return cluster.data_urls[0]
+    leader = urlsplit(cluster.metadata_leader_public_url())
+    return f"{leader.scheme}://{leader.hostname}:{leader.port}"
+
+
+def _metadata_work_owner_index(cluster):
+    if cluster.backend == "raft":
+        leader = urlsplit(cluster.metadata_leader_public_url())
+        return cluster.metadata_admin_ports.index(leader.port)
+    owner = wait_until(
+        cluster.quepaxa_metadata_work_owner_once,
+        timeout_s=30,
+        ready_when=lambda index: index is not None,
+    )
+    assert owner is not None, cluster.debug_logs()
+    return owner
+
+
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_postimage_policy_on_replicated_owners(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     for name, expected in (
         (
             "verify_cypher_postimage_policy.py",
@@ -161,11 +184,11 @@ def test_authenticated_cypher_postimage_policy_on_replicated_owners(
         assert expected in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_storage_contract_on_replicated_owners(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
     script = (
         Path(__file__).resolve().parents[2]
         / "scripts"
@@ -176,7 +199,7 @@ def test_authenticated_cypher_storage_contract_on_replicated_owners(
             sys.executable,
             str(script),
             "--url",
-            f"{leader.scheme}://{leader.hostname}:{leader.port}",
+            _cypher_public_endpoint(cluster),
         ],
         env={
             **os.environ,
@@ -193,12 +216,14 @@ def test_authenticated_cypher_storage_contract_on_replicated_owners(
     assert "Authenticated lossless Cypher storage contract passed" in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_mutations_on_replicated_owners(
     three_by_three_backup_cluster,  # noqa: F811
 ):
     _verify_cypher_mutations(three_by_three_backup_cluster, contract="mutations")
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("preexisting_producers", [False, True])
 def test_authenticated_cypher_producer_postimages_on_replicated_owners(
     preexisting_producers,
@@ -212,8 +237,7 @@ def test_authenticated_cypher_producer_postimages_on_replicated_owners(
 
 
 def _verify_cypher_mutations(cluster, *, contract, preexisting_producers=False):
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     script = (
         Path(__file__).resolve().parents[2] / "scripts" / "verify_cypher_mutations.py"
     )
@@ -307,12 +331,12 @@ def _verify_cypher_mutations(cluster, *, contract, preexisting_producers=False):
     assert f"Authenticated Cypher {contract} contract passed" in result.stdout
 
 
+@test_backup_restore._replication_backends(auth_enabled=True)
 def test_authenticated_cypher_across_replicated_owner_nodes(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    endpoint = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    endpoint = _cypher_public_endpoint(cluster)
     script = Path(__file__).resolve().parents[2] / "scripts" / "verify_cypher_http.py"
     receipt_file = cluster.root / "cypher-write-receipt.json"
     result = subprocess.run(
@@ -411,31 +435,30 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
                 return result
             except urllib.error.HTTPError as error:
                 assert error.code == 503 and time.monotonic() < deadline, (
-                    base,
-                    error.code,
-                    error.read().decode(),
-                    cluster.debug_logs(),
+                    f"{base} {error.code} {error.read().decode()}\n{cluster.debug_logs()}"
                 )
             except (TimeoutError, ConnectionError):
                 assert time.monotonic() < deadline, (base, cluster.debug_logs())
             time.sleep(0.1)
 
-    # Reads must work on every metadata replica, without routing to an owner.
-    for base in cluster.metadata_admin_urls:
-        receipt(base)
+    if cluster.backend == "quepaxa":
+        receipt_urls = cluster.data_urls
+    else:
+        receipt_urls = cluster.metadata_admin_urls
+    for url in receipt_urls:
+        receipt(url)
 
-    owner_index = cluster.metadata_admin_ports.index(leader.port)
+    owner_index = _metadata_work_owner_index(cluster)
     owner = cluster.metadata_procs[owner_index]
     owner.kill()
     owner.wait(timeout=15)
-    for index, base in enumerate(cluster.metadata_admin_urls):
-        if index != owner_index:
-            receipt(base)
+    for index, url in enumerate(receipt_urls):
+        if cluster.backend == "quepaxa" or index != owner_index:
+            receipt(url)
 
-    # A committed request ID is globally reserved after leader failover, even
-    # when submitted against a different graph and the original table is gone.
-    new_leader = urlsplit(cluster.metadata_leader_public_url())
-    base = f"{new_leader.scheme}://{new_leader.hostname}:{new_leader.port}"
+    # A committed request ID is globally reserved after metadata failover,
+    # including on a different graph after the original table is removed.
+    base = _cypher_public_endpoint(cluster)
     table = "cypher_failover_" + uuid.uuid4().hex
     graph = table + "_graph"
     created_table = created_graph = False
@@ -514,10 +537,11 @@ def test_authenticated_cypher_across_replicated_owner_nodes(
     cluster.restart_crashed_node(
         metadata=True, index=owner_index, startup_timeout_s=120.0
     )
-    for base in cluster.metadata_admin_urls:
-        receipt(base)
+    for url in receipt_urls:
+        receipt(url)
 
 
+@test_backup_restore._replication_backends(auth_enabled=True, data_voters=4)
 def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
     three_by_three_backup_cluster, progressive_openai_embedder
 ):
@@ -526,11 +550,20 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
     entered, released = threading.Event(), threading.Event()
     original_vector = embedder._vector_for_text
     marker = "beta cypher-failover-barrier"
+    replacement_vectors = {
+        "visibility replacement 0": [0.0, 0.0, 1.0],
+        "visibility replacement 1": [0.8, 0.0, 0.6],
+        "visibility replacement 2": [0.0, 0.8, 0.6],
+        "visibility replacement 3": [0.8, 0.0, -0.6],
+    }
 
     def vector(text):
         if marker in text:
             entered.set()
             assert released.wait(90), "embedding visibility barrier was not released"
+        for body, replacement in replacement_vectors.items():
+            if body in text:
+                return replacement
         return original_vector(text)
 
     embedder._vector_for_text = vector
@@ -538,9 +571,8 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         "Basic "
         + base64.b64encode(f"admin:{AUTH_BOOTSTRAP_PASSWORD}".encode()).decode()
     )
-    leader = urlsplit(cluster.metadata_leader_public_url())
-    base = f"{leader.scheme}://{leader.hostname}:{leader.port}"
-    owner_index = cluster.metadata_admin_ports.index(leader.port)
+    base = _cypher_public_endpoint(cluster)
+    owner_index = _metadata_work_owner_index(cluster)
     table = "cypher_commit_fault_" + uuid.uuid4().hex
     graph = table + "_graph"
     transaction_id = uuid.uuid4().hex
@@ -553,9 +585,10 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         accepted=(200, 201, 202, 204),
         timeout=30,
         retry_aborted=False,
+        endpoint=None,
     ):
         request = urllib.request.Request(
-            base + "/db/v1" + path,
+            (endpoint or base) + "/db/v1" + path,
             data=None if body is None else json.dumps(body).encode(),
             headers={
                 "Authorization": authorization,
@@ -589,8 +622,17 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         return json.loads(content) if content else None
 
     try:
-        call(f"/tables/{table}", {"num_shards": 2})
+        created = call(f"/tables/{table}", {"num_shards": 2})
         created_table = True
+        cluster.table_ids[table] = int(created["table_id"])
+        # Each shard has three replicas and four available ingress nodes.
+        # The direct batch loop therefore includes an ingress without a mount.
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=2, replica_count=3
+            ),
+            timeout_s=60,
+        ), cluster.debug_logs()
         call(
             f"/tables/{table}/indexes/semantic_idx",
             {
@@ -632,11 +674,14 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
         created_graph = True
         readiness_deadline = time.monotonic() + 30
         while True:
-            readiness = call(
-                f"/graphs/{graph}/query",
-                {"query": "MATCH (n) RETURN n LIMIT 0"},
-                accepted=(200, 409, 503),
-            )
+            try:
+                readiness = call(
+                    f"/graphs/{graph}/query",
+                    {"query": "MATCH (n) RETURN n LIMIT 0"},
+                    accepted=(200, 409, 503),
+                )
+            except TimeoutError as error:
+                raise AssertionError(cluster.debug_logs()) from error
             if readiness.get("complete"):
                 break
             assert time.monotonic() < readiness_deadline, (
@@ -684,8 +729,7 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
                 )
             except (OSError, ConnectionError, TimeoutError):
                 pass
-        new_leader = urlsplit(cluster.metadata_leader_public_url())
-        base = f"{new_leader.scheme}://{new_leader.hostname}:{new_leader.port}"
+        base = _cypher_public_endpoint(cluster)
         deadline = time.monotonic() + 90
         while True:
             result = call(
@@ -697,7 +741,7 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
                 assert result["durable"] is True, result
                 break
             assert result.get("disposition") != "aborted", result
-            assert time.monotonic() < deadline, (result, cluster.debug_logs())
+            assert time.monotonic() < deadline, f"{result!r}\n{cluster.debug_logs()}"
             time.sleep(0.2)
         nodes = call(
             f"/graphs/{graph}/query",
@@ -711,6 +755,60 @@ def test_cypher_receipt_recovers_owner_loss_during_index_visibility(
             },
         )
         assert {row[0]["value"] for row in ranked["rows"]} == {"a", "c"}, ranked
+
+        # Check each replacement before dispatching the next. A committed
+        # pending receipt calls for read-only polling, with no mutation replay.
+        key = "visibility-ack"
+        for endpoint, body in zip(cluster.data_urls, replacement_vectors, strict=True):
+            receipt = call(
+                f"/tables/{table}/batch",
+                {
+                    "sync_level": "full_index",
+                    "inserts": {key: {"id": key, "body": body}},
+                },
+                accepted=(200, 202, 204),
+                retry_aborted=True,
+                endpoint=endpoint,
+            )
+            if receipt is not None:
+                assert receipt.get("status", "committed") in (
+                    "committed",
+                    "committed_pending",
+                ), receipt
+            document = call(
+                f"/tables/{table}/documents/{key}?consistency=read_index",
+                method="GET",
+                endpoint=endpoint,
+                accepted=(200,),
+            )
+            assert document["body"] == body, document
+
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    ranked = call(
+                        f"/graphs/{graph}/query",
+                        {
+                            "query": f"CALL antfly.search('{table}', {{query:$query,mode:'semantic',indexes:['semantic_idx'],limit:1}}) YIELD node RETURN node.id",
+                            "parameters": {"query": body},
+                        },
+                        accepted=(200, 503),
+                        timeout=5,
+                    )
+                except TimeoutError as error:
+                    assert time.monotonic() < deadline, (
+                        endpoint,
+                        body,
+                        receipt,
+                        cluster.debug_logs(),
+                    )
+                    ranked = {"timeout": str(error)}
+                if ranked.get("complete") and ranked.get("rows") == [
+                    [{"type": "string", "value": key}]
+                ]:
+                    break
+                assert time.monotonic() < deadline, (ranked, cluster.debug_logs())
+                time.sleep(0.2)
     finally:
         released.set()
         if crashed:

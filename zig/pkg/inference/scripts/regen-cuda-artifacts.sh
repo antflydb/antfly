@@ -238,7 +238,7 @@ required_symbols=(
   antfly_im2col_nct_k3_s2_p1_f32
   antfly_im2col_ntc_k3_s2_p1_f32
   antfly_gemma4_vision_norm_rope_f32
-  antfly_gemma4_vision_attention_registers
+  antfly_attention_register_tiles_f16_d64
   antfly_linear_gemma4_q4_0_bf16_raw
   antfly_audio_logmel_f32
   antfly_audio_fft512_f32
@@ -324,10 +324,17 @@ required_symbols=(
   antfly_embedding_gemma2_scale_device_f32_bf16
   antfly_embedding_gemma2_accumulate_f32
   antfly_embedding_gemma2_accumulate_bf16_boundary_f32
-  antfly_gliner_encoder_attention_f32
+  antfly_attention_window_rows_f32
   antfly_gliner_qkv_rope_f32
-  antfly_gliner_encoder_attention_tc_f16
-  antfly_gliner_encoder_attention_tc_f16_m64
+  antfly_attention_window_tiles_f16_d64
+  antfly_attention_window_tiles_f16_m64_d64
+  antfly_flash_attention_unmasked_f16_hd64_w8
+  antfly_head_major_attention_f32
+  antfly_window_rows_warp_f32
+  antfly_attention_tiles_bf16_d64_token_major
+  antfly_attention_tiles_bf16_d64_head_major
+  antfly_attention_tiles_bf16_d72_token_major
+  antfly_attention_tiles_bf16_d72_head_major
   antfly_gliner_boundary_attention_f32
   antfly_gliner25_attention_softmax_f32_v2
   antfly_gliner25_attention_pointer_views_f32_v1
@@ -341,8 +348,6 @@ required_symbols=(
   antfly_gliner_boundary_attention_tc_f16
   antfly_gliner_boundary_attention_tc_f16_m64
   antfly_gliner_boundary_attention_tc_f16_compact
-  antfly_laya_local_attention_f32
-  antfly_laya_attention_warp_f32
   antfly_laya_packed_geglu_f32
   antfly_laya_action_features_f32
   antfly_fill_f32
@@ -363,10 +368,14 @@ required_symbols=(
   antfly_embedding_lookup_f16_weight_f32
   antfly_embedding_lookup_i32_bf16_weight_f32
   antfly_embedding_lookup_i32_f16_weight_f32
-  antfly_attention_f32_block
+  antfly_attention_dense_rows_f32_token_major
+  antfly_attention_dense_rows_f32_head_major
+  antfly_attention_dense_threads_f32_token_major
+  antfly_attention_dense_threads_f32_head_major
   antfly_qwen3vl_vision_attention_tc_bf16_m32n16
-  antfly_attention_f32_bert_prefill_s256_hd64_q16
-  antfly_attention_f32_bert_prefill_s256_hd64_mma
+  antfly_attention_exact_rows_f32_d64
+  antfly_attention_exact_query_tile8_f32_d64
+  antfly_attention_exact_query_tile16_f32_d64
   antfly_cross_attention_f32
   antfly_cross_attention_q1_f32
   antfly_token_to_nchw_f32
@@ -397,7 +406,10 @@ required_symbols=(
   antfly_short_row_matmul_f32
   antfly_tiled_row_matmul_f32
   antfly_wide_tiled_row_matmul_f32
-  antfly_head_major_attention_f32
+  antfly_attention_region_rows_f32_head_major
+  antfly_attention_region_rows_f32_head_major_key_columns
+  antfly_attention_score_softmax_f32_t32
+  antfly_attention_score_softmax_f32_t1024
   antfly_primitive_reduce_f32
   antfly_primitive_broadcast_f32
   antfly_layer_norm_backward_f32
@@ -492,13 +504,11 @@ required_symbols=(
   antfly_gqa_attention_decode_turboquant_f32
   antfly_kv_write_suffix_turboquant_f32
   antfly_gemma4_mtp_preproject_f32
-  antfly_gemma4_mtp_masked_select_f32
-  antfly_gemma4_mtp_centroid_scores_hidden_f32
-  antfly_gemma4_mtp_centroid_topk_u32
+  antfly_cluster_screen_scores
+  antfly_cluster_screen_select
+  antfly_cluster_screen_candidates
+  antfly_cluster_screen_final
   antfly_probability_top8_f32_128
-  antfly_gemma4_mtp_restricted_lm_head_scores_f32
-  antfly_gemma4_mtp_reduce_token_scores_f32
-  antfly_gemma4_mtp_masked_argmax_f32
   antfly_gemma4_mtp_verify_commit_u32
   antfly_linear_q8_0_argmax_rows_stage1_tile4
   antfly_linear_q4_0_argmax_rows_stage1_tile4
@@ -612,6 +622,19 @@ required_symbols=(
 # Retire unreachable epilogues and the duplicate GELU export. Model adapters
 # share one GELU product; no-bias and Q4_K/Q8 epilogues remain reachable.
 retired_symbols=(
+  antfly_flash_attention_unmasked_f16_hd64_w4
+  antfly_attention_f32_bert_prefill_s256_hd64
+  antfly_attention_f32_bert_prefill_s256_hd64_q8
+  antfly_attention_f32_bert_prefill_s256_hd64_q16
+  antfly_attention_f32_bert_prefill_s256_hd64_mma
+  antfly_attention_f32
+  antfly_attention_f32_block
+  antfly_laya_local_attention_f32
+  antfly_gemma4_vision_attention_registers
+  antfly_gliner_encoder_attention_tc_f16
+  antfly_gliner_encoder_attention_tc_f16_m64
+  antfly_gliner_encoder_attention_f32
+  antfly_laya_attention_warp_f32
   antfly_embedding_gemma2_gelu_ple_bf16
   antfly_linear_q4_0_bias_f32_tc_hmma
   antfly_linear_q4_0_bias_gelu_f32_tc_hmma
@@ -619,6 +642,12 @@ retired_symbols=(
   antfly_linear_q4_0_bias_f32_tc_hmma_bf16
   antfly_linear_q4_0_bias_gelu_f32_tc_hmma_bf16
   antfly_linear_q4_0_bias_add_f32_tc_hmma_bf16
+  antfly_gemma4_mtp_masked_select_f32
+  antfly_gemma4_mtp_centroid_scores_hidden_f32
+  antfly_gemma4_mtp_centroid_topk_u32
+  antfly_gemma4_mtp_restricted_lm_head_scores_f32
+  antfly_gemma4_mtp_reduce_token_scores_f32
+  antfly_gemma4_mtp_masked_argmax_f32
 )
 
 check_required_symbols() {

@@ -210,6 +210,7 @@ pub fn graphHydrateRequestHasResolvedDocFilter(req: distributed_graph.GraphHydra
 pub fn graphHydrateSearchRequest(req: distributed_graph.GraphHydrateRequest) db_mod.types.SearchRequest {
     return .{
         .query = .{ .match_all = {} },
+        .recorded_context_audience = req.recorded_context_audience,
         .filter_query_json = req.filter_query_json,
         .exclusion_query_json = req.exclusion_query_json,
         .include_stored = req.include_stored,
@@ -3505,6 +3506,13 @@ pub fn encodeQueryRequestWithOptions(
     if (req.index_alias_fences.len != 0) {
         try appendJsonFieldName(alloc, &out, &first, "_index_alias_fences");
         const encoded = try std.json.Stringify.valueAlloc(alloc, req.index_alias_fences, .{});
+        defer alloc.free(encoded);
+        try out.appendSlice(alloc, encoded);
+    }
+    if (req.recorded_context_audience) |audience| {
+        try audience.validate();
+        try appendJsonFieldName(alloc, &out, &first, db_mod.types.RecordedContextAudience.wire_field);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, audience, .{});
         defer alloc.free(encoded);
         try out.appendSlice(alloc, encoded);
     }

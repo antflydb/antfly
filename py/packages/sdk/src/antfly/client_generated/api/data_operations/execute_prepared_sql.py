@@ -66,7 +66,9 @@ def sync_detailed(
 
      Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes
     when its durable record is loaded; a later close or expiry does not cancel that already admitted
-    execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+    execution. Mutation outcomes with a managed write ticket can be observed or retried using the same
+    ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another
+    submission.
 
     Args:
         prepared_id (str):
@@ -103,7 +105,9 @@ def sync(
 
      Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes
     when its durable record is loaded; a later close or expiry does not cancel that already admitted
-    execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+    execution. Mutation outcomes with a managed write ticket can be observed or retried using the same
+    ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another
+    submission.
 
     Args:
         prepared_id (str):
@@ -134,7 +138,9 @@ async def asyncio_detailed(
 
      Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes
     when its durable record is loaded; a later close or expiry does not cancel that already admitted
-    execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+    execution. Mutation outcomes with a managed write ticket can be observed or retried using the same
+    ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another
+    submission.
 
     Args:
         prepared_id (str):
@@ -168,7 +174,9 @@ async def asyncio(
 
      Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes
     when its durable record is loaded; a later close or expiry does not cancel that already admitted
-    execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+    execution. Mutation outcomes with a managed write ticket can be observed or retried using the same
+    ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another
+    submission.
 
     Args:
         prepared_id (str):

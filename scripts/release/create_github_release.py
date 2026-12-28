@@ -26,7 +26,7 @@ import json
 import mimetypes
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -36,20 +36,22 @@ from verify_release_ledger import verify_payload
 
 API_BASE = "https://api.github.com"
 UPLOAD_BASE = "https://uploads.github.com"
+UPLOAD_TIMEOUT = 300
+STARTER_GRACE = timedelta(minutes=10)
 
 
 class GitHubError(RuntimeError):
     pass
 
 
-def read_response(request: Request) -> bytes:
+def read_response(request: Request, *, timeout: int = 60) -> bytes:
     """Retry interrupted reads, never replay a possibly committed mutation."""
     method = request.get_method()
     attempts = 3 if method == "GET" else 1
     for attempt in range(attempts):
         delay = 2**attempt
         try:
-            with urlopen(request, timeout=60) as response:
+            with urlopen(request, timeout=timeout) as response:
                 return response.read()
         except HTTPError as exc:
             retryable = exc.code in {408, 429, 500, 502, 503, 504}
@@ -105,21 +107,24 @@ def request_json(
     return json.loads(payload)
 
 
-def request_bytes(
-    method: str, url: str, token: str, data: bytes, content_type: str
-) -> dict:
-    req = Request(
-        url,
-        data=data,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "Content-Type": content_type,
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        method=method,
-    )
-    return json.loads(read_response(req))
+def post_asset(url: str, token: str, asset: Path) -> None:
+    # GitHub expects a fixed-length body. Stream large archives instead of
+    # buffering a second copy, and give the upload its own socket timeout.
+    content_type = mimetypes.guess_type(asset.name)[0] or "application/octet-stream"
+    with asset.open("rb") as src:
+        req = Request(
+            url,
+            data=src,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "Content-Type": content_type,
+                "Content-Length": str(os.fstat(src.fileno()).st_size),
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="POST",
+        )
+        read_response(req, timeout=UPLOAD_TIMEOUT)
 
 
 def download_bytes(url: str, token: str) -> bytes:
@@ -176,13 +181,31 @@ def get_release_by_tag(repo: str, tag: str, token: str) -> dict | None:
 
 def with_complete_assets(repo: str, release: dict, token: str) -> dict:
     release_id = release.get("id")
-    if not isinstance(release_id, int):
+    if type(release_id) is not int or release_id <= 0:
         raise GitHubError("GitHub release has no numeric id")
     complete = dict(release)
     complete["assets"] = paginated_github_api(
         repo, f"/releases/{release_id}/assets", token
     )
     return complete
+
+
+def refresh_release(repo: str, release: dict, token: str) -> dict:
+    current = github_api("GET", repo, f"/releases/{release['id']}", token)
+    if not isinstance(current, dict) or any(
+        current.get(key) != release[key]
+        for key in ("id", "tag_name", "target_commitish", "draft")
+    ):
+        raise GitHubError("GitHub release identity changed during asset upload")
+    # The inline release assets can omit incomplete uploads.
+    return with_complete_assets(repo, current, token)
+
+
+def find_asset(release: dict, name: str) -> dict | None:
+    matches = [item for item in release["assets"] if item.get("name") == name]
+    if len(matches) > 1:
+        raise GitHubError(f"duplicate GitHub release asset: {name}")
+    return matches[0] if matches else None
 
 
 def reconcile_release_asset_names(
@@ -209,8 +232,10 @@ def reconcile_release_asset_names(
     unexpected_ids: set[int] = set()
     for asset in unexpected:
         asset_id = asset.get("id")
-        if not isinstance(asset_id, int):
+        if type(asset_id) is not int or asset_id <= 0:
             raise GitHubError("unledgered GitHub release asset has no numeric id")
+        if asset.get("state") != "uploaded":
+            raise GitHubError("refusing to remove unledgered incomplete GitHub upload")
         github_api("DELETE", repo, f"/releases/assets/{asset_id}", token)
         unexpected_ids.add(asset_id)
         print(f"removed unledgered GitHub release asset: {asset.get('name')}")
@@ -228,6 +253,14 @@ def create_or_update_release(repo: str, tag: str, token: str, payload: dict) -> 
         assert isinstance(created, dict)
         print(f"created GitHub release draft for {tag}")
         return created
+
+    # Never retarget an existing draft to make a stale upload look eligible
+    # for cleanup. Published mirrors may have a historical branch target.
+    if release.get("draft") and (
+        release.get("tag_name") != tag
+        or release.get("target_commitish") != payload["target_commitish"]
+    ):
+        raise GitHubError("GitHub draft does not match the requested tag and commit")
 
     # Publishing is a one-way state transition. Recovery may repair missing
     # assets on an existing release, but must never hide it by returning it to
@@ -303,6 +336,8 @@ def sha256(path: Path) -> str:
 
 
 def existing_asset_sha256(existing: dict, token: str) -> str:
+    if existing.get("state") != "uploaded":
+        raise GitHubError(f"GitHub release asset is incomplete: {existing.get('name')}")
     digest = existing.get("digest")
     if isinstance(digest, str) and digest.startswith("sha256:"):
         return digest.removeprefix("sha256:")
@@ -310,6 +345,32 @@ def existing_asset_sha256(existing: dict, token: str) -> str:
     if not isinstance(url, str) or not url:
         raise GitHubError(f"release asset {existing.get('name')} has no download URL")
     return hashlib.sha256(download_bytes(url, token)).hexdigest()
+
+
+def check_starter(release: dict, entry: dict, asset: Path) -> None:
+    # A failed POST can leave the declared Content-Length in size, even when
+    # no bytes are downloadable. Never infer an abandoned upload from size.
+    if (
+        release.get("draft") is not True
+        or release.get("published_at") is not None
+        or release.get("immutable")
+        or type(entry.get("id")) is not int
+        or entry["id"] <= 0
+        or entry.get("state") != "starter"
+        or entry.get("digest") is not None
+        or type(entry.get("size")) is not int
+        or entry["size"] not in (0, asset.stat().st_size)
+    ):
+        raise GitHubError(f"unsafe to remove incomplete GitHub upload: {asset.name}")
+    try:
+        updated = datetime.fromisoformat(entry.get("updated_at"))
+    except (TypeError, ValueError) as exc:
+        raise GitHubError(f"invalid upload timestamp: {asset.name}") from exc
+    if updated.tzinfo is None or datetime.now(timezone.utc) - updated < STARTER_GRACE:
+        raise GitHubError(
+            f"GitHub upload may still be active: {asset.name}. "
+            "Retry the failed promotion after 10 minutes."
+        )
 
 
 def upload_asset(
@@ -320,36 +381,78 @@ def upload_asset(
     replace_assets: bool,
     immutable_assets: bool,
     repair_assets: bool = False,
-) -> None:
-    release_id = release["id"]
-    for existing in release.get("assets", []):
-        if existing.get("name") == asset.name:
-            if immutable_assets or repair_assets:
-                local_digest = sha256(asset)
-                remote_digest = existing_asset_sha256(existing, token)
-                if local_digest == remote_digest:
-                    print(
-                        f"immutable GitHub release asset already matches: {asset.name}"
-                    )
-                    return
-                if immutable_assets:
-                    raise SystemExit(
-                        f"immutable release asset differs: {asset.name}\n"
-                        f"GitHub: {remote_digest}\nlocal:  {local_digest}"
-                    )
-                print(f"repairing corrupt GitHub release asset: {asset.name}")
-                github_api("DELETE", repo, f"/releases/assets/{existing['id']}", token)
-                break
-            if not replace_assets:
-                raise SystemExit(f"release asset already exists: {asset.name}")
-            github_api("DELETE", repo, f"/releases/assets/{existing['id']}", token)
-            break
+) -> str:
+    local_digest = sha256(asset)
+    existing = find_asset(release, asset.name)
+    if existing is not None:
+        if not (immutable_assets or repair_assets or replace_assets):
+            raise SystemExit(f"release asset already exists: {asset.name}")
+        if existing.get("state") == "starter":
+            # The prepare job serializes mutations. Recheck the same draft
+            # and asset ID immediately before removing an old placeholder.
+            check_starter(release, existing, asset)
+            current = refresh_release(repo, release, token)
+            latest = find_asset(current, asset.name)
+            if latest is None or latest.get("id") != existing["id"]:
+                raise GitHubError(f"GitHub upload changed: {asset.name}")
+            if latest.get("state") == "uploaded":
+                if existing_asset_sha256(latest, token) != local_digest:
+                    raise GitHubError(f"completed upload differs: {asset.name}")
+                return local_digest
+            check_starter(current, latest, asset)
+            if latest["updated_at"] != existing["updated_at"]:
+                raise GitHubError(f"GitHub upload changed: {asset.name}")
+            print(f"removing abandoned draft GitHub upload: {asset.name}")
+        elif existing.get("state") != "uploaded":
+            raise GitHubError(f"unknown GitHub upload state: {asset.name}")
+        elif not replace_assets:
+            remote_digest = existing_asset_sha256(existing, token)
+            if local_digest == remote_digest:
+                print(f"immutable GitHub release asset already matches: {asset.name}")
+                return local_digest
+            if immutable_assets:
+                raise SystemExit(
+                    f"immutable release asset differs: {asset.name}\n"
+                    f"GitHub: {remote_digest}\nlocal:  {local_digest}"
+                )
+            print(f"repairing corrupt GitHub release asset: {asset.name}")
+        github_api("DELETE", repo, f"/releases/assets/{existing['id']}", token)
 
     query = urlencode({"name": asset.name})
-    url = f"{UPLOAD_BASE}/repos/{repo}/releases/{release_id}/assets?{query}"
-    content_type = mimetypes.guess_type(asset.name)[0] or "application/octet-stream"
-    request_bytes("POST", url, token, asset.read_bytes(), content_type)
-    print(f"uploaded GitHub release asset: {asset.name}")
+    url = f"{UPLOAD_BASE}/repos/{repo}/releases/{release['id']}/assets?{query}"
+    try:
+        post_asset(url, token, asset)
+    except GitHubError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, HTTPError) and cause.code < 500 and cause.code != 408:
+            raise
+        # The server may have committed the POST before losing the response.
+        # Reconcile once, never replay a mutation or delete an active upload.
+        current = find_asset(refresh_release(repo, release, token), asset.name)
+        if (
+            current is None
+            or current.get("state") != "uploaded"
+            or existing_asset_sha256(current, token) != local_digest
+        ):
+            raise GitHubError(
+                f"could not confirm GitHub upload: {asset.name}. "
+                "Retry the failed promotion after 10 minutes."
+            ) from exc
+        print(f"verified GitHub upload after lost response: {asset.name}")
+    else:
+        print(f"uploaded GitHub release asset: {asset.name}")
+    return local_digest
+
+
+def verify_uploaded_assets(
+    release: dict, expected: dict[str, str], token: str, exact_assets: bool
+) -> None:
+    if exact_assets and len(release["assets"]) != len(expected):
+        raise GitHubError("GitHub release asset inventory differs after upload")
+    for name, digest in expected.items():
+        item = find_asset(release, name)
+        if item is None or existing_asset_sha256(item, token) != digest:
+            raise GitHubError(f"GitHub release asset differs after upload: {name}")
 
 
 def main() -> int:
@@ -455,6 +558,10 @@ def main() -> int:
         create_or_update_release(args.repo, args.tag, token, payload),
         token,
     )
+    if release.get("tag_name") != args.tag or (
+        release.get("draft") and release.get("target_commitish") != args.commit
+    ):
+        raise GitHubError("GitHub release does not match the requested tag and commit")
     if args.exact_assets or args.repair_assets:
         release = reconcile_release_asset_names(
             args.repo,
@@ -464,8 +571,9 @@ def main() -> int:
             args.repair_assets,
         )
 
+    expected = {}
     for asset in assets:
-        upload_asset(
+        expected[asset.name] = upload_asset(
             args.repo,
             release,
             asset,
@@ -477,16 +585,8 @@ def main() -> int:
     # Payload names are unique, so uploads do not require a refreshed inventory
     # before processing the next name. Refresh once by the identity we own;
     # draft tag lookups can return 404 and force repository-wide release scans.
-    refreshed = github_api("GET", args.repo, f"/releases/{release['id']}", token)
-    if not isinstance(refreshed, dict) or (
-        refreshed.get("id") != release["id"] or refreshed.get("tag_name") != args.tag
-    ):
-        raise GitHubError("GitHub release identity changed during asset upload")
-    refreshed = with_complete_assets(args.repo, refreshed, token)
-    if args.exact_assets:
-        actual_names = {asset.get("name") for asset in refreshed["assets"]}
-        if actual_names != {asset.name for asset in assets}:
-            raise GitHubError("GitHub release asset inventory differs after upload")
+    refreshed = refresh_release(args.repo, release, token)
+    verify_uploaded_assets(refreshed, expected, token, args.exact_assets)
     return 0
 
 

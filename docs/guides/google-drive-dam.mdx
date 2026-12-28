@@ -1,0 +1,226 @@
+---
+title: "Turn Google Drive into a DAM"
+description: "A Drive folder synced into one Antfly table, where every file is findable by what it shows, the words inside it, and its metadata"
+order: 19
+---
+
+<Questions>
+- How do I use Google Drive as a digital asset management system?
+- How do I search Google Drive images by what they look like?
+- How do I sync a Google Drive folder into Antfly?
+- How do I find assets similar to an image I already have?
+- How do I filter Drive files by type and date in a search?
+</Questions>
+
+## The Result
+
+Your team keeps its assets in a Drive folder and wants what a digital asset management (DAM) system gives it. Sync that folder into an Antfly table and you find a file by describing it, narrowed by type and date:
+
+```bash
+curl -X POST http://127.0.0.1:8080/db/v1/tables/assets/query \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": {"bool": {"filter": [
+      {"prefix": {"field": "mime_type", "prefix": "image/"}},
+      {"range": {"modified_at": {"gte": "2026-01-01T00:00:00Z"}}}
+    ]}},
+    "retrievers": {
+      "looks": {"semantic": {"index": "asset_visual", "text": "a helicopter carrying groceries"}}
+    },
+    "fields": ["filename", "source_path", "mime_type", "modified_at"],
+    "limit": 5
+  }'
+```
+
+The closest match comes first, with the folder path and the metadata you asked for (response trimmed to the first hit):
+
+```json
+{
+  "hits": {
+    "total": {"value": 4, "relation": "exact"},
+    "hits": [
+      {
+        "_id": "Campaigns/Fall/helicopter-grocery.png",
+        "_score": 0.7632169127464294,
+        "_source": {
+          "filename": "helicopter-grocery.png",
+          "source_path": "Campaigns/Fall/helicopter-grocery.png",
+          "mime_type": "image/png",
+          "modified_at": "2026-12-24T14:22:05.326801Z"
+        }
+      }
+    ]
+  }
+}
+```
+
+## Before You Start
+
+Antfly running in standalone mode, Go 1.26 or later, and a Google Cloud OAuth client of type "Desktop app" downloaded as `client_secret.json` with the Drive API enabled on its project:
+
+```bash
+curl -fsS http://127.0.0.1:8080/db/v1/status && go version && test -f client_secret.json && echo ready
+```
+
+## Build It
+
+### 1. Build docsaf and Authorize Drive
+
+`docsaf` is the sync tool in the Antfly repository. It reads a Drive folder and writes one row per file. Build it from a checkout:
+
+```bash
+git clone https://github.com/antflydb/antfly.git
+(cd antfly/go/pkg/docsaf && go build -o docsaf ./cmd/docsaf)
+export PATH="$PWD/antfly/go/pkg/docsaf:$PATH"
+```
+
+Authorize read-only access. This prints a URL to open, then caches a refresh token:
+
+```bash
+docsaf auth google-drive --client-secret ./client_secret.json
+```
+
+A service account works too: share the folder with it and pass its JSON key to `sync` with `--drive-credentials`.
+
+### 2. Pull the Models
+
+One model embeds text, images, and audio into the same vector space. A second reads the text in scans and photos:
+
+```bash
+antfly inference pull google/embeddinggemma-2:bf16-safetensors-bundle-v1
+antfly inference pull lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9
+```
+
+### 3. Sync the Folder
+
+```bash
+docsaf sync --source google-drive \
+  --drive-folder https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz \
+  --inline-content \
+  --url http://127.0.0.1:8080/db/v1 \
+  --table assets --create-table \
+  --embedding-model google/embeddinggemma-2:bf16-safetensors-bundle-v1 \
+  --embedding-dims 768 \
+  --ocr-config-json '{"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"}'
+```
+
+`--create-table` builds three indexes: `document_units` extracts each file, `document_text` is full-text search over the extracted chunks, and `document_vectors` embeds those chunks. Extraction reads text from PDFs, Office documents, and HTML, and reads images with the OCR model.
+
+The walk is recursive and includes shared drives. Google Docs arrive as HTML and Slides as PDF. Sheets, Drawings, Sites, and shortcuts are skipped. Each file travels inline in one request, so a file over roughly 35 MiB, or one Drive refuses to export, stops the sync. Keep those outside the folder.
+
+Each row carries the metadata Drive already knows:
+
+| Field | Holds |
+|---|---|
+| `id`, `source_path` | The path inside the folder, such as `Campaigns/Fall/hero.png` |
+| `filename`, `mime_type`, `size_bytes`, `modified_at` | The file's name, type, size, and last change. A Google Doc reports `text/html` and no size |
+| `sha256` | A content hash, the same for two copies of one file |
+| `metadata.drive_file_id` | The Drive file ID, for linking back |
+| `url` | The file itself, inline |
+
+### 4. Index What Each Asset Looks and Sounds Like
+
+Extraction covers the words in a file. A second index embeds the file itself, so a photo with no text in it is still findable:
+
+```bash
+antfly index create --table assets \
+  --index asset_visual \
+  --type embeddings \
+  --coverage-policy best_effort \
+  --template '{{#if url}}{{media url=url}}{{/if}}' \
+  --embedder '{
+    "provider": "antfly",
+    "model": "google/embeddinggemma-2:bf16-safetensors-bundle-v1"
+  }' \
+  --distance-metric cosine
+
+antfly index wait --table assets --index asset_visual --until searchable-artifacts=1 --timeout 20m
+```
+
+The wait returns once the first asset is searchable, and the rest follow. The embedder takes images and audio. `best_effort` records every other file type, PDFs included, as a failed embedding and keeps indexing the rest, so the index reports degraded while those files are still found through their text.
+
+### 5. Query It
+
+**By description.** The request in [The Result](#the-result) is this pattern.
+
+**By the words inside.** A text retriever searches the extracted chunks. Each hit is a chunk: `text` is the passage, and `hierarchy.parent_doc_key` is the file it came from:
+
+```bash
+curl -X POST http://127.0.0.1:8080/db/v1/tables/assets/query \
+  -H 'Content-Type: application/json' \
+  -d '{"retrievers": {"text": {"text": {"query": {"query": "holiday campaign brief"}}}}, "fields": ["text"], "limit": 5}'
+```
+
+**By both at once.** Name two retrievers and fuse them. Weights are keyed by retriever name:
+
+```bash
+curl -X POST http://127.0.0.1:8080/db/v1/tables/assets/query \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "retrievers": {
+      "words": {"text": {"query": {"query": "packaging mockup"}}},
+      "looks": {"semantic": {"index": "asset_visual", "text": "packaging mockup"}}
+    },
+    "fusion": {"method": "rrf", "weights": {"words": 0.5, "looks": 1.0}},
+    "fields": ["filename", "source_path", "mime_type"],
+    "limit": 10
+  }'
+```
+
+**By an asset you already have.** Send an image URL as the query and embed it with the index's own model:
+
+```bash
+curl -X POST http://127.0.0.1:8080/db/v1/tables/assets/query \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "retrievers": {"similar": {"semantic": {
+      "index": "asset_visual",
+      "text": "https://images.example.com/reference.jpg",
+      "template": "{{remoteMedia url=this}}"
+    }}},
+    "fields": ["filename", "source_path"],
+    "limit": 10
+  }'
+```
+
+For a local file, send a `data:` URI as `text` with the template `{{media url=this}}`.
+
+**By facet.** Count what a search matched by type:
+
+```bash
+curl -X POST http://127.0.0.1:8080/db/v1/tables/assets/query \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "retrievers": {"looks": {"semantic": {"index": "asset_visual", "text": "packaging mockup"}}},
+    "aggregations": {"types": {"type": "terms", "field": "mime_type"}},
+    "fields": ["filename"],
+    "limit": 10
+  }'
+```
+
+Keep `fields` narrow on every request. The `url` field holds the whole file.
+
+## Tradeoffs
+
+The decision you own is how the file bytes reach Antfly, and how often you sync. `--inline-content` copies every file into the table, which is what lets Antfly read a private folder, and it means the table grows with the folder. Without it each row holds a Drive viewer link, which is a web page and not the file, so keep the flag unless you mirror the folder somewhere Antfly can fetch.
+
+Sync has no change cursor. Each run lists and downloads the whole folder, then merges: unchanged files are skipped, changed files are replaced, and rows whose file left the folder are deleted. The merge deletes every row in the table that the folder did not contain, so give each folder its own table. A row's ID is the file's path, so a renamed or moved file becomes a new row.
+
+The metadata is what Drive reports. Nothing here reads EXIF, image dimensions, or clip duration.
+
+## Use Agent Skills
+
+Everything above is also encoded in the [Antfly skill](https://github.com/antflydb/antfly-skills),
+so a coding agent can execute this guide for you:
+
+```bash
+npx skills add antflydb/antfly-skills
+```
+
+Then prompt it with the outcome, for example "sync my Drive folder of brand assets into an Antfly table and let me search it by description, file type, and date", and use this page to judge the result.
+
+## Next Steps
+
+- [Multimodal Embeddings](/docs/guides/multimodal), for reranking image results and the other ways to embed media.
+- [Index PDFs and Scanned Documents](/docs/guides/index-documents), to pick a reader and see which pages were read with OCR.
+- [Tune Hybrid Search](/docs/guides/hybrid-search), to weight words against appearance and prune weak matches.

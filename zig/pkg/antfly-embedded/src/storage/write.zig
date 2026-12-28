@@ -415,6 +415,7 @@ pub const ManagedDbOpenOptions = struct {
     replication_async_batch_mirror: ?db_mod.ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?db_mod.ReplicationAsyncMetadataMirror = null,
     staged_generation: ?*const (if (control_only_storage_sources) anyopaque else db_mod.generation_lifecycle.StagedGeneration) = null,
+    portable_restore_keys: ?*const backup_restore.RestoreRecipientKeys = null,
     /// Immutable native backend decision retained by PreparedRestore. Only
     /// repair execution policy and owned enrichment providers may be layered
     /// over this plan; storage topology remains the one admitted at the live
@@ -455,7 +456,15 @@ pub fn configureRestoreOwnerDb(alloc: std.mem.Allocator, db: *db_mod.DB, bootstr
         }
         if (progress.value.phase == .published) {
             if (allow_canceled) return error.RestoreStagingScopeChanged;
-            try db.installRestoreStagingBootstrap(alloc, bootstrap);
+            // A published owner can split, merge or evolve its schema. Its
+            // immutable bootstrap authenticates the original reservation.
+            // Never reinstall those historical bounds over the live owner.
+            const staging_contract = @import("db/restore_staging_contract.zig");
+            const stored = (try db.core.getStoreValue(alloc, staging_contract.bootstrap_key)) orelse return error.RestoreStagingScopeChanged;
+            defer alloc.free(stored);
+            const expected = try bootstrap.encode(alloc);
+            defer alloc.free(expected);
+            if (!std.mem.eql(u8, stored, expected)) return error.RestoreStagingScopeChanged;
             return;
         }
     } else {
@@ -764,7 +773,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
             // Resolve policy first, then open once. Separate DB-valued switch
             // branches reserve a large return slot per branch in Debug, which
             // can overflow the bounded transition task stack.
-            const resolved_options: db_mod.OpenOptions = resolve_options: {
+            var resolved_options: db_mod.OpenOptions = resolve_options: {
                 if (open_options.native_restore_open_plan) |native_plan| {
                     if (open_mode != .restore_repair) return error.InvalidNativeRestoreOpenMode;
                     const staged_generation = open_options.staged_generation orelse
@@ -1068,6 +1077,11 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                         },
                 };
             };
+            if (open_options.portable_restore_keys) |keys| {
+                if (open_mode != .restore_repair or open_options.staged_generation == null or open_options.native_restore_open_plan != null)
+                    return error.InvalidGenerationTransition;
+                keys.configure(&resolved_options, false);
+            }
             unclaimed_enrichment = null;
             return try db_mod.DB.open(allocator, db_path, resolved_options);
         }
@@ -1990,6 +2004,7 @@ pub fn openStorageKernelRestoreDb(
             .schema_json_before_index_load = schema_json,
             .staged_generation = prepared_restore.stagedGeneration(),
             .native_restore_open_plan = prepared_restore.nativeOpenPlan(),
+            .portable_restore_keys = if (prepared_restore.nativeOpenPlan() == null) prepared_restore.recipient_keys else null,
         },
     );
 }
@@ -2181,7 +2196,11 @@ pub fn reconcileStorageKernelOwnerDbControlled(
         .indexes_pending = provisioned.indexes_pending,
     };
     if (provisioned.indexes_pending != 0) {
-        _ = try db.advanceGeneratedArtifactCleanupPage(target_index_name);
+        _ = db.advanceGeneratedArtifactCleanupPage(target_index_name) catch |err| switch (err) {
+            // The owner stays open so ordered catalog withdrawal can apply.
+            error.IndexArtifactCleanupPending => .busy,
+            else => return err,
+        };
     }
 
     // A published restore generation carries a durable phase marker whose
@@ -2283,7 +2302,148 @@ pub fn repairStorageKernelOwnerDb(
         .repair_pending
     else
         .complete;
+    // Finishing the durable build intent does not cover writes committed
+    // during that build. Keep the schema scheduler polling until the local
+    // text projection catches up. Re-arm even an unchanged worker target
+    // after a dependency wait, without blocking under the owner lease.
+    if (result.state == .complete and advance_index_repair) {
+        if (target_index_name) |name| {
+            const entry = db.core.textIndexEntry(name) orelse return result;
+            if (entry.source_artifact_names.len != 0 or entry.chunk_name != null) return result;
+            const resident = db.executor.appliedSequence(name) orelse return result;
+            const applied = @max(resident, try db.core.loadAppliedSequence(alloc, name));
+            const target = try db.managedIndexReplayTargetSequence(alloc, name, .full_text, applied);
+            if (target > applied) {
+                db.executor.notifyIndexes(target, &.{name});
+                result.state = .repair_pending;
+            }
+        }
+    }
     return result;
+}
+
+test "storage owner reports targeted text replay after the build intent retires" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/replay-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .executor = .{ .backend = .manual }, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const name = "full_text_index_v1";
+    try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"text\":\"late\"}" }}, .sync_level = .write });
+    const pending = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.repair_pending, pending.state);
+    try std.testing.expectEqual(0, pending.repair_attempted);
+    try db.runDerivedUntilTargets(db.core.nextDerivedSequence(), &.{name});
+    const done = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.complete, done.state);
+}
+
+test "storage owner restarts a superseded initial text snapshot without skipping replay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "full_text_index_v1";
+    const repair_id = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    var fired = false;
+    db.shadow_index_repair_hook = .{
+        .ptr = &fired,
+        .after_snapshot_build = struct {
+            fn supersede(ptr: *anyopaque, owner: *db_mod.DB, _: []const u8, _: u64) !void {
+                const invoked: *bool = @ptrCast(ptr);
+                invoked.* = true;
+                const pinned = owner.core.nextDerivedSequence();
+                try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"text\":\"repaired page\"}" }}, .sync_level = .write });
+                try std.testing.expectEqual(pinned + 1, owner.core.nextDerivedSequence());
+                return error.ReplayDocumentNotVisible;
+            }
+        }.supersede,
+    };
+    const interrupted = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    db.shadow_index_repair_hook = null;
+    try std.testing.expect(fired);
+    try std.testing.expect(!interrupted.repaired);
+    {
+        var state = try db.loadIndexRepairState(alloc);
+        defer state.deinit(alloc);
+        const intent = state.entries.items[0].intent;
+        try std.testing.expectEqual(.preflight, intent.phase);
+        try std.testing.expectEqual(0, intent.failure_streak);
+        try std.testing.expectEqual(0, intent.next_retry_at_ms);
+        try std.testing.expectEqual(0, intent.candidate_applied_sequence);
+        try std.testing.expect(intent.candidate_relative_path == null);
+    }
+    const resumed = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    try std.testing.expect(resumed.repaired);
+    // Schema acknowledgment requires the replacement to cover the new row
+    // version. A cleared intent alone cannot prove the snapshot was rebuilt.
+    const done = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{});
+    try std.testing.expectEqual(.complete, done.state);
+    for ([_][]const u8{ "first", "repaired", "second" }, [_]usize{ 0, 1, 1 }) |term, expected| {
+        var result = try db.search(alloc, .{ .index_name = name, .full_text = .{ .match = .{ .field = "text", .text = term } } });
+        defer result.deinit();
+        try std.testing.expectEqual(expected, result.hits.len);
+    }
+}
+
+test "storage owner preserves transient cancellation across a durable text build" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "full_text_index_v1";
+    const repair_id = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    const CancelOnce = struct {
+        db: *db_mod.DB,
+        fired: bool = false,
+
+        fn requested(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fired) return false;
+            var state = self.db.loadIndexRepairState(std.testing.allocator) catch return false;
+            defer state.deinit(std.testing.allocator);
+            for (state.entries.items) |entry| {
+                if (entry.intent.phase != .building) continue;
+                self.fired = true;
+                return true;
+            }
+            return false;
+        }
+    };
+    var cancel = CancelOnce{ .db = &db };
+    const interrupted = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{
+        .cancel_check = .{ .ptr = &cancel, .is_requested = CancelOnce.requested },
+    });
+    try std.testing.expect(cancel.fired);
+    try std.testing.expect(interrupted.deferred);
+    try std.testing.expectEqual(0, interrupted.next_retry_at_ms);
+    {
+        var state = try db.loadIndexRepairState(alloc);
+        defer state.deinit(alloc);
+        const intent = state.entries.items[0].intent;
+        try std.testing.expectEqual(0, intent.failure_streak);
+        try std.testing.expectEqual(0, intent.next_retry_at_ms);
+        try std.testing.expect(intent.last_error == null);
+    }
+    const resumed = try db.advanceIndexRepairIntent(alloc, repair_id.?, .{});
+    try std.testing.expect(resumed.repaired);
 }
 
 test "storage owner reports a resumable full text repair page as pending work" {
@@ -2481,7 +2641,10 @@ pub fn runGraphMetricMaintenanceOrActionJsonAlloc(
     if (parsed.value.index_name.len == 0 or parsed.value.metric_name.len == 0 or parsed.value.action.len == 0) {
         return error.InvalidGraphMetricAction;
     }
-    var status = try applyGraphMetricActionToDb(
+    var status = if (parsed.value.control) |control| blk: {
+        if (!std.mem.eql(u8, parsed.value.action, "apply_catalog_control")) return error.InvalidGraphMetricAction;
+        break :blk try db.applyGraphMetricControl(alloc, parsed.value.index_name, parsed.value.metric_name, control);
+    } else try applyGraphMetricActionToDb(
         alloc,
         db,
         parsed.value.index_name,
@@ -2549,17 +2712,9 @@ pub fn exportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *db_m
     var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
     var file_open = true;
     defer if (file_open) file.close(io);
-    const spool_path = try std.fmt.allocPrint(alloc, "{s}.spool", .{tmp_path});
-    defer alloc.free(spool_path);
-    defer if (std.fs.path.isAbsolute(spool_path))
-        std.Io.Dir.deleteFileAbsolute(io, spool_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, spool_path) catch {};
-    var spool_file = try fs_paths.createFilePortable(io, spool_path, .{ .read = true, .truncate = true });
-    defer spool_file.close(io);
     var buf: [64 * 1024]u8 = undefined;
     var writer = file.writer(io, &buf);
-    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .file = spool_file }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
+    const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .directory = std.fs.path.dirname(path) orelse "." }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
     if (sealed) |source|
         try source.db.exportBackupCohortPortable(source.handle, &writer.interface, options, source.cancellation)
     else

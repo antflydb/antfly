@@ -195,6 +195,7 @@ pub const Cursor = struct {
         seek_at_or_before: *const fn (*anyopaque, []const u8) anyerror!?Entry,
         set_upper_bound: ?*const fn (*anyopaque, ?[]const u8) void = null,
         set_keys_only: ?*const fn (*anyopaque) void = null,
+        set_verified_keys: ?*const fn (*anyopaque) void = null,
         set_length_only: ?*const fn (*anyopaque) void = null,
         last_value_len: ?*const fn (*anyopaque) usize = null,
         bound_persisted_run_block_residency: ?*const fn (*anyopaque) void = null,
@@ -243,6 +244,12 @@ pub const Cursor = struct {
     /// Call before the first move. Unsupported adapters retain normal reads.
     pub fn setKeysOnly(self: *Cursor) void {
         if (self.vtable.set_keys_only) |set| set(self.ptr);
+    }
+
+    /// Validation consumes every value but does not need its bytes. Keep
+    /// normal full reads for adapters without a verifying traversal.
+    pub fn setVerifiedKeys(self: *Cursor) void {
+        if (self.vtable.set_verified_keys) |set| set(self.ptr);
     }
 
     /// Use lengths without loading external values when the backend can
@@ -639,6 +646,7 @@ pub const ReadTxn = struct {
         open_cursor: *const fn (Allocator, *anyopaque) anyerror!Cursor,
         fork_read: ?*const fn (Allocator, *anyopaque) anyerror!ReadTxn = null,
         open_read_scope: ?*const fn (Allocator, *anyopaque) anyerror!ReadScope = null,
+        snapshot_prefix_cache_key: ?*const fn (*anyopaque, []const u8, []u8) ?[]const u8 = null,
         read_prefix_page: ?*const fn (*anyopaque, Allocator, []const u8, ?[]const u8, usize) anyerror![]Entry = null,
         count_prefix: ?*const fn (*anyopaque, []const u8) anyerror!u64 = null,
     };
@@ -650,6 +658,12 @@ pub const ReadTxn = struct {
     pub fn snapshotCacheKey(self: *const ReadTxn, dst: []u8) ?[]const u8 {
         const key = self.vtable.snapshot_cache_key orelse return null;
         return BoundaryAbi.call("snapshot_cache_key", self.boundary_dispatch, key, .{ self.ptr, dst }) catch null;
+    }
+
+    /// Proof scoped to keys beginning with prefix in this read transaction.
+    pub fn snapshotPrefixCacheKey(self: *const ReadTxn, prefix: []const u8, dst: []u8) ?[]const u8 {
+        const key = self.vtable.snapshot_prefix_cache_key orelse return null;
+        return BoundaryAbi.call("snapshot_prefix_cache_key", self.boundary_dispatch, key, .{ self.ptr, prefix, dst }) catch null;
     }
 
     /// True only for immutable pinned views that permit cached delivery now.
@@ -831,6 +845,14 @@ pub const CurrentScanTxn = struct {
     }
 };
 
+/// Immutable bytes independent of transaction lifetime. Release the owner
+/// exactly once. A backend may decline a pin and leave copying to the caller.
+pub const PinnedValue = struct {
+    bytes: []const u8,
+    owner: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
 pub const NamespaceReadTxn = struct {
     allocator: Allocator,
     ptr: *anyopaque,
@@ -842,8 +864,14 @@ pub const NamespaceReadTxn = struct {
         get: *const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror![]const u8,
         get_many_sorted: ?*const fn (*anyopaque, backend_types.Namespace, []const []const u8, []?[]const u8) anyerror!void = null,
         open_cursor: ?*const fn (Allocator, *anyopaque, backend_types.Namespace) anyerror!Cursor = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    pub fn pinValue(self: *NamespaceReadTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceReadTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -1028,8 +1056,22 @@ pub const NamespaceWriteTxn = struct {
         /// pending-mutation list (today, `.native_catalog`). See
         /// `NamespaceWriteTxn.pendingMutations`.
         pending_mutations: ?*const fn (Allocator, *anyopaque) anyerror![]const PendingMutation = null,
+        try_adopt: ?*const fn (*anyopaque, backend_types.Namespace, []const u8, Allocator, *[]u8) anyerror!bool = null,
+        pin_value: ?*const fn (*anyopaque, backend_types.Namespace, []const u8) anyerror!?PinnedValue = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    /// False leaves the allocation untouched. On error the caller still
+    /// owns the slot unless it was cleared by the backend.
+    pub fn tryAdopt(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) !bool {
+        const adopt = self.vtable.try_adopt orelse return false;
+        return try BoundaryAbi.call("try_adopt", self.boundary_dispatch, adopt, .{ self.ptr, namespace, key, owner, bytes });
+    }
+
+    pub fn pinValue(self: *NamespaceWriteTxn, namespace: backend_types.Namespace, key: []const u8) !?PinnedValue {
+        const pin = self.vtable.pin_value orelse return null;
+        return try BoundaryAbi.call("pin_value", self.boundary_dispatch, pin, .{ self.ptr, namespace, key });
+    }
 
     pub fn abort(self: *NamespaceWriteTxn) void {
         self.vtable.abort(self.allocator, self.ptr);
@@ -1512,6 +1554,19 @@ pub const Store = struct {
     /// Reads and computation outside a write transaction remain concurrent.
     write_gate: ?*std.atomic.Mutex = null,
     write_serialization: WriteSerialization = .unsupported,
+    /// Borrowed from the DB executor. A native sleep on its only thread
+    /// would prevent the current writer from running to commit or abort.
+    write_gate_io: ?std.Io = null,
+
+    fn lockWriteGate(self: *Store) void {
+        const gate = self.write_gate orelse return;
+        if (gate.tryLock()) return;
+        const io = self.write_gate_io orelse return platform.sync.lockYielding(gate);
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        // A zero duration can complete inline on cooperative executors.
+        while (!gate.tryLock()) io.sleep(.fromMicroseconds(100), .awake) catch std.atomic.spinLoopHint();
+    }
 
     pub fn writeSerialization(self: *const Store) WriteSerialization {
         return if (self.write_gate != null) .intrinsic else self.write_serialization;
@@ -1651,7 +1706,18 @@ pub const Store = struct {
     }
 
     pub fn beginWrite(self: *Store) !WriteTxn {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+        self.lockWriteGate();
+        return self.openWriteWithGate();
+    }
+
+    /// Skip this attempt if another transaction holds the serialization gate.
+    /// The underlying backend open can still perform I/O.
+    pub fn tryBeginWrite(self: *Store) !?WriteTxn {
+        if (self.write_gate) |mutex| if (!mutex.tryLock()) return null;
+        return try self.openWriteWithGate();
+    }
+
+    fn openWriteWithGate(self: *Store) !WriteTxn {
         errdefer if (self.write_gate) |mutex| mutex.unlock();
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
         txn.write_gate = self.write_gate;
@@ -1659,7 +1725,7 @@ pub const Store = struct {
     }
 
     pub fn beginBatch(self: *Store) !Batch {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+        self.lockWriteGate();
         errdefer if (self.write_gate) |mutex| mutex.unlock();
         var batch = try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
         batch.write_gate = self.write_gate;
@@ -1668,7 +1734,7 @@ pub const Store = struct {
 
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Batch {
         if (self.vtable.begin_batch_with_options) |begin_batch_with_options| {
-            if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+            self.lockWriteGate();
             errdefer if (self.write_gate) |mutex| mutex.unlock();
             var batch = try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin_batch_with_options, .{ self.allocator, self.ptr, options });
             batch.write_gate = self.write_gate;
@@ -1953,6 +2019,10 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             unbox(ptr).handle.setKeysOnly();
         }
 
+        fn setVerifiedKeys(ptr: *anyopaque) void {
+            unbox(ptr).handle.setVerifiedKeys();
+        }
+
         fn setLengthOnly(ptr: *anyopaque) void {
             unbox(ptr).handle.setLengthOnly();
         }
@@ -1979,6 +2049,7 @@ fn cursorFromWithParent(allocator: Allocator, handle: anytype, parent: ?ParentRe
             .seek_at_or_before = vt.seekAtOrBefore,
             .set_upper_bound = if (@hasDecl(Handle, "setUpperBound")) vt.setUpperBound else null,
             .set_keys_only = if (@hasDecl(Handle, "setKeysOnly")) vt.setKeysOnly else null,
+            .set_verified_keys = if (@hasDecl(Handle, "setVerifiedKeys")) vt.setVerifiedKeys else null,
             .set_length_only = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.setLengthOnly else null,
             .last_value_len = if (@hasDecl(Handle, "setLengthOnly") and @hasDecl(Handle, "lastValueLen")) vt.lastValueLen else null,
             .bound_persisted_run_block_residency = if (@hasDecl(Handle, "boundPersistedRunBlockResidency")) vt.boundPersistedRunBlockResidency else null,
@@ -1999,6 +2070,10 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
     const vt = struct {
         fn unbox(ptr: *anyopaque) *ParentBox(Handle) {
             return @ptrCast(@alignCast(ptr));
+        }
+
+        fn snapshotPrefixCacheKey(ptr: *anyopaque, prefix: []const u8, dst: []u8) ?[]const u8 {
+            return unbox(ptr).handle.snapshotPrefixCacheKey(prefix, dst);
         }
 
         fn snapshotCacheKey(ptr: *anyopaque, dst: []u8) ?[]const u8 {
@@ -2073,6 +2148,7 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
         .ptr = box_ptr,
         .identity = newReadTransactionIdentity(),
         .vtable = &.{
+            .snapshot_prefix_cache_key = if (@hasDecl(Handle, "snapshotPrefixCacheKey")) vt.snapshotPrefixCacheKey else null,
             .snapshot_cache_key = if (@hasDecl(Handle, "snapshotCacheKey")) vt.snapshotCacheKey else null,
             .decoded_results_namespace = if (@hasDecl(Handle, "decodedResultsNamespace")) vt.decodedResultsNamespace else null,
             .can_reuse_decoded_results = if (@hasDecl(Handle, "canReuseDecodedResults")) vt.canReuseDecodedResults else null,
@@ -2215,6 +2291,10 @@ pub fn namespaceReadTxnFrom(
             unbox(ptr).requestAbort();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
@@ -2247,6 +2327,7 @@ pub fn namespaceReadTxnFrom(
         .ptr = box_ptr,
         .vtable = &.{
             .abort = vt.abort,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = vt.getManySorted,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,
@@ -2380,12 +2461,20 @@ pub fn namespaceWriteTxnFrom(
             try unbox(ptr).commit();
         }
 
+        fn pinValue(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror!?PinnedValue {
+            return try unbox(ptr).handle.pinValue(try mapNamespace(namespace), key);
+        }
+
         fn get(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8) anyerror![]const u8 {
             return try unbox(ptr).handle.get(try mapNamespace(namespace), key);
         }
 
         pub fn getManySorted(ptr: *anyopaque, namespace: backend_types.Namespace, keys: []const []const u8, values: []?[]const u8) anyerror!void {
             try unbox(ptr).handle.getManySorted(try mapNamespace(namespace), keys, values);
+        }
+
+        fn tryAdopt(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, owner: Allocator, bytes: *[]u8) anyerror!bool {
+            return try unbox(ptr).handle.tryAdopt(try mapNamespace(namespace), key, owner, bytes);
         }
 
         fn put(ptr: *anyopaque, namespace: backend_types.Namespace, key: []const u8, value: []const u8) anyerror!void {
@@ -2427,9 +2516,11 @@ pub fn namespaceWriteTxnFrom(
         .vtable = &.{
             .abort = vt.abort,
             .commit = vt.commit,
+            .pin_value = if (@hasDecl(Handle, "pinValue")) vt.pinValue else null,
             .get = vt.get,
             .get_many_sorted = if (@hasDecl(Handle, "getManySorted")) vt.getManySorted else null,
             .put = vt.put,
+            .try_adopt = if (@hasDecl(Handle, "tryAdopt")) vt.tryAdopt else null,
             .append_put = if (@hasDecl(Handle, "appendPut")) vt.appendPut else null,
             .delete = vt.delete,
             .open_cursor = if (@hasDecl(Handle, "openCursor")) vt.openCursor else null,
@@ -3268,6 +3359,8 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expectEqualStrings("a", (try current_scan_cur.first()).?.key);
 
     var write = try store.beginWrite();
+    try std.testing.expect(!gate.tryLock());
+    try std.testing.expect(try store.tryBeginWrite() == null);
     try std.testing.expect(!gate.tryLock());
     try write.put("k", "w");
     try std.testing.expectEqualStrings("w", try write.get("k"));

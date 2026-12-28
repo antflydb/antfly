@@ -1810,13 +1810,22 @@ pub fn build(b: *std.Build) void {
     // The real-checkpoint parity test links the complete session loader.
     // Keep it out of the smaller operator regression test closure.
     inline for (.{
-        .{ "glide", "GLiDE CUDA", 9, "Run focused GLiDE CUDA qualification and operator regressions" },
-        .{ "decider", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+        .{ "glide-cuda", "GLiDE CUDA", 9, "Run focused GLiDE CUDA qualification and operator regressions" },
+        .{ "decider-cuda", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+        .{ "decider-metal", "Decider Metal", 12, "Check Perplexity Decider on Metal against an upstream text fixture" },
+        .{ "lightonocr3", "LightOnOCR3", 12, "Check the LightOnOCR-3 tower, reader and plan paths (build with install-test-lightonocr3, run under the GPU lock)" },
     }) |suite| {
         const cuda_tests = b.addTest(.{
-            .name = suite[0] ++ "-cuda-tests",
+            .name = suite[0] ++ "-tests",
             .max_rss = suite[2] * 1024 * 1024 * 1024,
-            .filters = if (std.mem.eql(u8, suite[0], "glide")) &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" } else &.{suite[1]},
+            .filters = if (std.mem.eql(u8, suite[0], "glide-cuda"))
+                &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" }
+            else if (std.mem.eql(u8, suite[0], "decider-metal"))
+                &.{ suite[1], "Metal packed depthwise gated delta" }
+            else if (std.mem.eql(u8, suite[0], "lightonocr3"))
+                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE" }
+            else
+                &.{suite[1]},
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/test_glide_cuda.zig"),
                 .target = target,
@@ -1829,7 +1838,9 @@ pub fn build(b: *std.Build) void {
         while (imports.next()) |entry|
             cuda_tests.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
         configureNativeTool(b, cuda_tests, target, enable_system_blas, blas_root, false);
-        b.step("test-" ++ suite[0] ++ "-cuda", suite[3]).dependOn(&b.addRunArtifact(cuda_tests).step);
+        b.step("test-" ++ suite[0], suite[3]).dependOn(&b.addRunArtifact(cuda_tests).step);
+        // Build without running, for a run under a host's GPU lock.
+        b.step("install-test-" ++ suite[0], "Install the " ++ suite[1] ++ " test binary").dependOn(&b.addInstallArtifact(cuda_tests, .{}).step);
     }
     // GLiDE config, prompt, token-wrap and public-contract tests without the
     // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
@@ -2067,11 +2078,13 @@ pub fn build(b: *std.Build) void {
     // timeline and plan tests always run; ONNX parity, plan conformance and
     // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the
     // default model path) names the weights.
-    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet windowed TDT", "a write op that still answers bool defers like a void write", "hashOperand recurses into a nested plain struct", "elementView" } });
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet device TDT decoder", "a write op that still answers bool defers like a void write", "hashOperand recurses into a nested plain struct", "elementView" } });
     const run_shot_tests = b.addRunArtifact(shot_tests);
     run_shot_tests.has_side_effects = true;
     b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
     b.step("test-plan", "Qualify plan execution: deferred segments, rewrites, guides and memory planning").dependOn(&run_shot_tests.step);
+    // Build without running, for a run under a host's GPU lock.
+    b.step("install-test-plan", "Install the plan execution test binary as zig-out/bin/plan-tests").dependOn(&b.addInstallArtifact(shot_tests, .{ .dest_sub_path = "plan-tests" }).step);
     const run_video_model_tests = b.addRunArtifact(video_model_tests);
     // Device availability and producer/consumer lifetimes must be checked on
     // each qualification run, even when the executable itself is cached.

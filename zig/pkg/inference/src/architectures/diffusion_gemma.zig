@@ -1469,17 +1469,19 @@ pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?Layer
 fn flashCanvasAttention(cb: *const ops.ComputeBackend, query: CT, prefix: ?LayerKv, canvas: LayerKv) !?CT {
     if (comptime !@import("build_options").enable_cuda) return null;
     if (cb.kind() != .cuda or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_CANVAS_ATTENTION", true)) return null;
-    const cuda = @import("../ops/cuda/cuda_compute.zig");
-    var segments: [2]cuda.KvSegment = undefined;
+    var keys: [2]CT = undefined;
+    var values: [2]CT = undefined;
     var count: usize = 0;
     if (prefix) |cached| {
-        segments[0] = .{ .key = cached.key, .value = cached.value };
+        keys[0] = cached.key;
+        values[0] = cached.value;
         count = 1;
     }
-    segments[count] = .{ .key = canvas.key, .value = canvas.value };
+    keys[count] = canvas.key;
+    values[count] = canvas.value;
     count += 1;
     // DiffusionGemma sets the QK scale to one for both attention types.
-    const mixed = (try cuda.headMajorUnmaskedFlashAttention(cb, query, segments[0..count], 1.0)) orelse return null;
+    const mixed = (try headMajorAttention(cb, query, keys[0..count], values[0..count], false, 0, &.{})) orelse return null;
     return try publishBf16(cb, mixed);
 }
 
@@ -1507,7 +1509,7 @@ pub const VisionPrompt = struct {
     end_id: i64,
     rows: @import("../execution/decoder_prefill.zig").ProjectedInputRows,
 
-    fn offsets(self: VisionPrompt, allocator: std.mem.Allocator, ids: []const i64) ![]usize {
+    pub fn offsets(self: VisionPrompt, allocator: std.mem.Allocator, ids: []const i64) ![]usize {
         const starts = try allocator.alloc(usize, self.rows.rows_per_item.len);
         errdefer allocator.free(starts);
         var cursor: usize = 0;
@@ -1691,7 +1693,7 @@ fn flashTextAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: 
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     if (q[1] < flash_text_attention_min_rows) return null;
     // DiffusionGemma sets the QK scale to one for both attention types.
-    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttention(cb, query, key, value, window, 1.0)) orelse return null;
+    const mixed = (try headMajorAttention(cb, query, &.{key}, &.{value}, true, window, &.{})) orelse return null;
     return try publishBf16(cb, mixed);
 }
 
@@ -1708,8 +1710,28 @@ fn flashMediaAttention(cb: *const ops.ComputeBackend, allocator: std.mem.Allocat
     const spans = try allocator.alloc([2]u32, mask.vision.starts.len);
     defer allocator.free(spans);
     for (spans, mask.vision.starts, mask.vision.counts) |*span, start, count| span.* = .{ std.math.cast(u32, start) orelse return null, std.math.cast(u32, start + count) orelse return null };
-    const mixed = (try @import("../ops/cuda/cuda_compute.zig").headMajorCausalFlashAttentionSpans(cb, query, key, value, mask.window, 1.0, spans)) orelse return null;
+    const mixed = (try headMajorAttention(cb, query, &.{key}, &.{value}, true, mask.window, spans)) orelse return null;
     return try publishBf16(cb, mixed);
+}
+
+/// Head-major attention through the backend's grouped attention op, scale
+/// one (DiffusionGemma's QK scale for both attention types).
+fn headMajorAttention(cb: *const ops.ComputeBackend, query: CT, keys: []const CT, values: []const CT, causal: bool, window: usize, spans: []const [2]u32) !?CT {
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, keys[0])) orelse return error.InvalidShape;
+    return cb.groupedAttention(&.{
+        .query = query,
+        .keys = keys,
+        .values = values,
+        .rows = @intCast(q[1]),
+        .heads = @intCast(q[0]),
+        .kv_heads = @intCast(k[0]),
+        .dim = @intCast(q[2]),
+        .causal = causal,
+        .window = window,
+        .spans = spans,
+        .head_major_operands = true,
+    });
 }
 
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
@@ -2492,7 +2514,7 @@ pub const TextModel = struct {
         return cb.multiply(x, scalar);
     }
 
-    fn embed(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64) !CT {
+    pub fn embed(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64) !CT {
         if (ids.len == 0) return error.InvalidShape;
         for (ids) |id| if (id < 0 or id >= self.cfg.vocab_size) return error.InvalidTokenId;
         const raw = try cb.embeddingLookup(self.embedding, ids, ids.len, self.cfg.hidden_size);

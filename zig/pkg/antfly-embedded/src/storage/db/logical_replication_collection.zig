@@ -102,11 +102,10 @@ pub fn stage(a: A, namespace: Namespace, txn: anytype, permission: wire.GcPermis
         terminal_position = .{ .raft = terminal.position };
         try keys.append(a, try outbox.terminalKey(a, reference.transaction_id));
         const header = try outbox.collectionHeader(a, txn, reference);
-        const raw_header = try txn.get(try contract.headerKey(a, reference.owner, reference.participant));
         const locator = (try outbox.forTransaction(a, txn, reference.transaction_id, reference.owner, reference.namespace)) orelse return error.InvalidLogicalOutbox;
         if (!locator.reference.sameLogical(reference)) return error.InvalidLogicalOutbox;
         try keys.append(a, try contract.transactionKey(a, reference.transaction_id));
-        std.crypto.hash.Blake3.hash(raw_header, &header_digest, .{});
+        header_digest = try outbox.collectionHeaderDigest(a, header, reference);
         const prefix = try contract.prefix(a, reference.owner, reference.participant);
         var cursor = try txn.openCursor();
         {
@@ -173,7 +172,13 @@ pub fn stage(a: A, namespace: Namespace, txn: anytype, permission: wire.GcPermis
         }
     } else {
         const prior = marker.?;
-        if (!std.mem.eql(u8, &try prior.digest(a), &permission.purged_digest.?)) return error.InvalidLogicalOutbox;
+        // readObservation validated this replica's purge. The accepted Raft
+        // reporter can be another voter, but every other field (including
+        // the exact purge term and index) must match its signed observation.
+        var reported = prior;
+        reported.physical_root_incarnation = permission.purged.?.physical_root_incarnation;
+        if (!std.meta.eql(reported, permission.purged.?) or
+            !std.mem.eql(u8, &try reported.digest(a), &permission.purged_digest.?)) return error.InvalidLogicalOutbox;
         header_digest = prior.header_digest;
     }
     const position: positions.Position = .{ .raft = ordered };

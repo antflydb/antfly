@@ -23,6 +23,9 @@ pub const internal_lookup_control_max_body_bytes: usize = 16 << 20;
 /// Transport admission shared by native and linked-kernel registrars. Resolve
 /// before buffering so a SQL request cannot consume the much larger batch cap.
 pub fn publicPostBodyLimit(path: []const u8) ?usize {
+    const replay = @import("native_restore_replay.zig");
+    if (std.mem.eql(u8, path, replay.path)) return replay.max_request_bytes;
+    if (std.mem.eql(u8, path, replay.completion_path) or std.mem.eql(u8, path, replay.progress_path)) return replay.max_completion_request_bytes;
     if (isInternalSourcePlanPath(path)) return 2 * 1024 * 1024;
     if (isInternalHistoryControlPath(path) or isInternalHistoryPagePath(path) or isInternalHistoryBootstrapPagePath(path) or isInternalHistoryGrantPath(path) or isInternalHistoryResolutionPath(path) or isInternalHistoryPublicationPath(path) or isInternalHistoryArtifactPath(path) or isInternalHistoryOwnerPath(path) or isInternalHistoryDecisionPath(path)) return 4096;
     if (isInternalDocumentReadPath(path)) return @import("antfly_public_limits").max_document_read_body_bytes;
@@ -36,7 +39,7 @@ pub fn publicPostBodyLimit(path: []const u8) ?usize {
 /// Metadata's ordinary listener cap is smaller than document admission. Keep
 /// privacy control parity with the public API without widening other routes.
 pub fn privacyMutationBodyLimit(raw_path: []const u8) ?usize {
-    if (!privacyPath(raw_path, "/privacy", true) and !privacyPath(raw_path, "/privacy/scans", true)) return null;
+    if (!tablePathWithSuffix(raw_path, "/privacy", true) and !tablePathWithSuffix(raw_path, "/privacy/scans", true)) return null;
     return @import("antfly_public_limits").max_request_body_bytes;
 }
 
@@ -164,12 +167,12 @@ pub fn isInternalDocumentReadPath(path: []const u8) bool {
 }
 
 pub fn isPrivacyFindingsPath(path: []const u8) bool {
-    return privacyPath(path, "/privacy/findings", false);
+    return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
 // Match both public table address forms without allocation or percent decoding.
 // Encoded slashes remain one name component; extra/empty segments never match.
-fn privacyPath(raw: []const u8, suffix: []const u8, internal: bool) bool {
+fn tablePathWithSuffix(raw: []const u8, suffix: []const u8, internal: bool) bool {
     const path = if (std.mem.startsWith(u8, raw, "/db/v1/")) raw[6..] else if (internal and std.mem.startsWith(u8, raw, "/internal/v1/")) raw[12..] else raw;
     if (!std.mem.endsWith(u8, path, suffix)) return false;
     var parts = std.mem.splitScalar(u8, path[0 .. path.len - suffix.len], '/');
@@ -212,7 +215,65 @@ pub fn isPublicRestorePath(path: []const u8) bool {
         const job = relative["/restore/jobs/".len..];
         return job.len != 0 and std.mem.indexOfScalar(u8, job, '/') == null;
     }
-    return Routes.matchTableRestore(relative) != null;
+    return tablePathWithSuffix(path, Routes.restore_suffix, false);
+}
+
+/// Match both the generated route pattern and a concrete request. The
+/// authenticated handler parses the ID and checks the transaction principal.
+pub fn isTransactionStatusPath(path: []const u8) bool {
+    const prefix = "/db/v1/transactions/";
+    const suffix = "/status";
+    if (path.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return false;
+    return std.mem.indexOfScalar(u8, path[prefix.len .. path.len - suffix.len], '/') == null;
+}
+
+test "restore worker routes transaction status without mounting session mutations" {
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/:transaction_id/status"));
+    try std.testing.expect(isTransactionStatusPath("/db/v1/transactions/0123456789abcdef0123456789abcdef/status"));
+    for ([_][]const u8{ "/db/v1/transactions//status", "/db/v1/transactions/id/commit", "/db/v1/transactions/id/extra/status", "/internal/v1/transactions/id/status" }) |path| {
+        try std.testing.expect(!isTransactionStatusPath(path));
+    }
+}
+
+/// SQL rewrite submission and its receipt endpoint run on the restore worker.
+pub fn isRestoreWorkerPath(path: []const u8) bool {
+    return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
+}
+
+pub fn isPrivacyControlPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/internal/v1/tables/") and privacyMutationBodyLimit(path) != null;
+}
+
+pub fn isSecretCatalogPath(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "/db/v1/")) return false;
+    const relative = path["/db/v1".len..];
+    return std.mem.eql(u8, relative, Routes.secrets) or Routes.matchSecretPath(relative) != null;
+}
+
+pub fn isAgentCatalogPath(path: []const u8) bool {
+    const jobs = "/db/v1/agents/research/jobs";
+    return std.mem.eql(u8, path, jobs) or std.mem.startsWith(u8, path, jobs ++ "/") or std.mem.eql(u8, path, Routes.mcp_v1);
+}
+
+/// Used by the restore worker's route manifest and request gate.
+pub fn isPublicTableSchemaPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/db/v1/") and tablePathWithSuffix(path, "/schema", false);
+}
+
+test "restore worker routes table restores through both catalog addresses" {
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/tables/:tableName/restore"));
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/restore"));
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/sales/namespaces/public/tables/q%2F1/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/db/v1/databases/sales/namespaces//tables/q/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/db/v1/tables/q/extra/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/internal/v1/tables/q/restore"));
+}
+
+test "restore worker schema routing accepts both public table addresses" {
+    try std.testing.expect(isPublicTableSchemaPath("/db/v1/tables/:tableName/schema"));
+    try std.testing.expect(isPublicTableSchemaPath("/db/v1/databases/d/namespaces/n/tables/t%2F1/schema"));
+    try std.testing.expect(!isPublicTableSchemaPath("/db/v1/tables/t/extra/schema"));
+    try std.testing.expect(!isPublicTableSchemaPath("/internal/v1/tables/t/schema"));
 }
 
 pub const Routes = struct {
@@ -294,6 +355,9 @@ pub const Routes = struct {
     pub const batch_suffix = "/batch";
     pub const routed_batch_suffix = "/batch-routed-v1";
     pub const identified_batch_suffix = "/batch-identified-v1";
+    pub const windowed_batch_suffix = "/batch-windowed-v1";
+    pub const windowed_batch_key_suffix = "/batch-window-key-v1";
+    pub const graph_request_claim_suffix = "/graph-request-claim-v1";
     pub const source_plan_control_suffix = "/source-plan/control-v1";
     pub const source_plan_observe_suffix = "/source-plan/observe-v1";
     pub const source_scope_control_suffix = "/source-scope/control-v1";

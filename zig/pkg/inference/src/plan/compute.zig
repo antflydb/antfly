@@ -60,6 +60,15 @@ const VTable = ComputeBackend.VTable;
 /// One entry of the backend interface.
 pub const Op = traits.Op;
 
+/// The entry a plan is running on this thread, for a backend's diagnostics
+/// (`runningOpName`).
+threadlocal var running_op: ?Op = null;
+
+/// The name of the plan entry being run now, or "none" outside one.
+pub fn runningOpName() []const u8 {
+    return if (running_op) |op| @tagName(op) else "none";
+}
+
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 const handle_magic: u64 = 0x504c414e_48444c45; // "PLANHDLE"
@@ -454,6 +463,15 @@ pub const Options = struct {
     /// when the backend has no frames, one is already open, or `executor`
     /// brackets segments itself.
     frames: bool = false,
+    /// A borrowed attention call (`segmentAttention`, its grouped form) runs
+    /// inside the open command frame instead of ending it: the segment
+    /// before it is handed to the device without a wait and the segment
+    /// after it continues the frame, which is submitted at the next host
+    /// read or the forward's end. Off, every borrowed call costs a submit,
+    /// a wait and an idle device while the next segment is encoded (ten
+    /// frames a Decider forward). Only with `frames`, for backends whose
+    /// frames batch submissions (Metal).
+    carry_frames: bool = false,
     /// A Metal frame lets single rows and short row counts take the
     /// parallel row kernels (`decoderRuntimeSetParallelRowKernels`). An
     /// encoder whose eager forward runs without them turns this off, so its
@@ -481,6 +499,16 @@ pub const Options = struct {
     /// default: then a tensor that is not the plan's is an error, which
     /// also catches tensors of a destroyed plan.
     adopt_foreign: bool = false,
+    /// Defer an optional entry nothing has answered yet as if it will answer
+    /// (instead of ending the segment to ask it), and plan the device memory
+    /// of a key's first forward. The first forward then makes the calls and
+    /// allocations a guided one makes, so it records both the plan and the
+    /// planned memory, and the key's second forward replays them. An entry
+    /// that declines surfaces as `error.PlanDiverged` and is asked from then
+    /// on, so a caller retries the forward once. For forwards whose optional
+    /// entries the backend takes (shapes that never repeat, such as prompt
+    /// chunks, then pay one recording instead of two).
+    assume_optional_answers: bool = false,
     /// What architecture code sees of the wrapped backend's
     /// `VTable.regions`. `hidden`: nothing, so it takes its generic
     /// fallbacks (for models converted to plans). `fallback`: the regions
@@ -490,6 +518,12 @@ pub const Options = struct {
     regions: RegionPolicy = .hidden,
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
+    /// Place the forward's device allocations in the backend's planned
+    /// arena (`regions.plan_segment.begin_forward`), which recorded segments
+    /// need. A forward whose segments run unframed can turn it off, so its
+    /// activations go back to the backend's own allocator after it instead
+    /// of staying in an arena sized to its peak.
+    device_arena: bool = true,
 };
 
 const plan_magic = "ANTPLAN\x00";
@@ -628,10 +662,18 @@ pub const PlanCompute = struct {
     /// False while the backend records this forward's device allocations
     /// (`regions.plan_segment.begin_forward`): its segments run unframed.
     frames_ready: bool = true,
+    /// The backend's temporaries scope (`plan_segment.begin_temporaries`)
+    /// is open for the current forward.
+    temporaries_open: bool = false,
     /// The open frame is the backend's `regions.plan_segment`.
     segment_submission: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
+    /// A command frame left open across a borrowed call (`carry_frames`):
+    /// the next segment continues it.
+    carried_frame: bool = false,
+    /// The segment being flushed ends before a borrowed call.
+    flush_for_borrowed: bool = false,
     /// Calls between handing a command frame's encoded part to the device
     /// (`streamInterval`); null until first asked.
     stream_interval: ?usize = null,
@@ -653,6 +695,9 @@ pub const PlanCompute = struct {
 
     opaque_by_op: [op_count]u64 = @splat(0),
     eager_by_op: [op_count]u64 = @splat(0),
+    /// What ended the pending segment (`ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS`).
+    flush_cause: []const u8 = "?",
+    trace_segments_forward: ?u64 = null,
     profile_calls: [op_count]u64 = @splat(0),
     profile_ns: [op_count]u64 = @splat(0),
     /// `ANTFLY_INFERENCE_PLAN_PROFILE_SYNC=1` with profiling (`noteProfile`).
@@ -836,6 +881,7 @@ pub const PlanCompute = struct {
     /// A view into a settled plan. Ownership stays with the plan handle.
     pub fn borrow(self: *PlanCompute, tensor: CT) !CT {
         const handle = try handleOf(tensor);
+        self.flush_cause = "borrow";
         if (handle.pending or handle.pending_uses != 0) try self.flush();
         return handle.inner orelse error.PlanValueUnavailable;
     }
@@ -851,6 +897,7 @@ pub const PlanCompute = struct {
     pub fn detach(self: *PlanCompute, tensor: CT) !CT {
         const handle = try handleOf(tensor);
         if (handle.persistent or handle.external) return error.PlanForeignTensor;
+        self.flush_cause = "detach";
         if (handle.pending or handle.pending_uses != 0) try self.flush();
         const inner = handle.inner orelse return error.PlanValueUnavailable;
         self.destroyHandle(handle);
@@ -1012,9 +1059,12 @@ pub const PlanCompute = struct {
         // replay them: an unguided forward allocates cold.
         self.frames_ready = self.inner.vtable.regions.plan_segment.begin_forward == null;
         self.stats.forwards += 1;
+        if (!self.temporaries_open) if (self.inner.vtable.regions.plan_segment.begin_temporaries) |begin_temporaries| {
+            self.temporaries_open = begin_temporaries(self.inner.ptr);
+        };
         // The arena follows guided forwards only: an unguided forward runs
         // optional operators at once and allocates in a different order.
-        if (self.guide != null) self.beginArenas(key);
+        if (self.guide != null or self.options.assume_optional_answers) self.beginArenas(key);
         if (self.guide == null) self.lifetimes.reset();
         if (self.options.capture_listing) self.listing_text.clearRetainingCapacity();
     }
@@ -1024,13 +1074,16 @@ pub const PlanCompute = struct {
         defer if (self.options.profile) {
             self.stats.forward_ns += monotonicNs() -| self.forward_start;
         };
+        self.flush_cause = "end";
         self.flush() catch |err| {
             self.endArenas(false);
+            self.endTemporaries();
             return err;
         };
         const key = self.key orelse return;
         self.key = null;
         self.endArenas(true);
+        self.endTemporaries();
         const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
         if (complete) {
             self.stats.guided_forwards += 1;
@@ -1047,21 +1100,31 @@ pub const PlanCompute = struct {
 
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
+        if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);
         self.nodes.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
         self.deferred_error = null;
         if (self.key != null) self.endArenas(false);
+        self.endTemporaries();
         self.key = null;
+    }
+
+    fn endTemporaries(self: *PlanCompute) void {
+        if (!self.temporaries_open) return;
+        self.temporaries_open = false;
+        if (self.inner.vtable.regions.plan_segment.end_temporaries) |end_temporaries| end_temporaries(self.inner.ptr);
     }
 
     fn beginArenas(self: *PlanCompute, key: u64) void {
         if (self.options.arena) |arena| arena.begin(key);
+        if (!self.options.device_arena) return;
         if (self.inner.vtable.regions.plan_segment.begin_forward) |begin_forward| self.frames_ready = begin_forward(self.inner.ptr, key);
     }
 
     fn endArenas(self: *PlanCompute, keep: bool) void {
         if (self.options.arena) |arena| arena.end(keep);
+        if (!self.options.device_arena) return;
         if (self.inner.vtable.regions.plan_segment.end_forward) |end_forward| end_forward(self.inner.ptr, keep);
     }
 
@@ -1465,6 +1528,9 @@ pub const PlanCompute = struct {
     /// write or retain a caller-owned page table or visibility mask. Only
     /// the schedule escapes.
     fn runBorrowedAttention(self: *PlanCompute, comptime op: Op, args: Wrapper(op).Arguments) !?CT {
+        self.flush_cause = @tagName(op);
+        self.flush_for_borrowed = op != .gqaPagedAttention;
+        defer self.flush_for_borrowed = false;
         try self.flush();
         defer _ = self.scratch.reset(.retain_capacity);
         var stored = args;
@@ -1483,6 +1549,7 @@ pub const PlanCompute = struct {
         var segment = [_]*Node{&node};
         self.stats.nodes += 1;
         self.stats.segments += 1;
+        if (self.traceSegments()) std.log.info("plan segment trace: forward={d} borrowed {s}", .{ self.stats.forwards, @tagName(op) });
         const ordinal = self.segment_ordinal;
         self.segment_ordinal +%= 1;
         const scheduled = try self.prepareSegment(ordinal, &segment);
@@ -1500,9 +1567,13 @@ pub const PlanCompute = struct {
     pub fn flush(self: *PlanCompute) !void {
         if (self.deferred_error) |err| {
             self.deferred_error = null;
+            if (self.carried_frame) self.cancelFrame();
             return err;
         }
-        if (self.nodes.items.len == 0) return;
+        if (self.nodes.items.len == 0) {
+            if (self.carried_frame and !self.flush_for_borrowed) try self.submitCarried();
+            return;
+        }
         const flush_start = if (self.options.profile) monotonicNs() else 0;
         defer {
             self.nodes.clearRetainingCapacity();
@@ -1512,6 +1583,10 @@ pub const PlanCompute = struct {
         self.stats.segments += 1;
         const ordinal = self.segment_ordinal;
         self.segment_ordinal +%= 1;
+        if (self.traceSegments()) std.log.info("plan segment trace: forward={d} ordinal={d} nodes={d} first={s} last={s} cause={s}", .{
+            self.stats.forwards, ordinal, self.nodes.items.len, @tagName(self.nodes.items[0].op), @tagName(self.nodes.items[self.nodes.items.len - 1].op), self.flush_cause,
+        });
+        self.flush_cause = "?";
 
         const nodes = self.prepareSegment(ordinal, self.nodes.items) catch |err| {
             for (self.nodes.items) |node| self.discard(node);
@@ -1539,7 +1614,11 @@ pub const PlanCompute = struct {
         const may_frame = self.options.frames and self.key != null and self.frames_ready and self.options.executor.begin_segment == null and !skip and !self.frameRefused(ordinal);
         // Uploads read only host data, so they can run before the frame
         // opens: a device recording (a CUDA graph) cannot hold host copies.
-        if (may_frame) for (nodes) |node| {
+        // They run first in every run of a keyed forward, framed or not, so
+        // the forward allocates in one order: the arena layout recorded
+        // unframed is the one a framed run replays.
+        const hoist_uploads = self.options.frames and self.key != null and self.options.executor.begin_segment == null;
+        if (hoist_uploads) for (nodes) |node| {
             if (node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
             self.runNode(node) catch |err| {
                 for (nodes) |other| if (!other.done) self.discard(other);
@@ -1566,7 +1645,15 @@ pub const PlanCompute = struct {
                 }
             }
         }
-        const framed = may_frame and self.beginFrame(nodes, &frame);
+        const continued = self.carried_frame;
+        if (continued) {
+            // The carried frame takes this segment; its compute scope was
+            // closed for the borrowed call.
+            self.carried_frame = false;
+            self.frame_scope = self.inner.decoderRuntimeBeginPlannedComputeScope() catch false;
+            if (self.frame_scope and self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(true);
+        }
+        const framed = continued or (may_frame and self.beginFrame(nodes, &frame));
         errdefer if (framed) self.cancelFrame();
 
         var failure: ?anyerror = null;
@@ -1640,6 +1727,14 @@ pub const PlanCompute = struct {
             }
             return err;
         }
+        if (framed and self.options.carry_frames and self.flush_for_borrowed and !self.segment_submission and !self.pipelined) {
+            // Hand the device what is encoded and keep the frame for the
+            // borrowed call and the segment after it.
+            self.endFrameScope();
+            self.inner.decoderRuntimeStreamFrame();
+            self.carried_frame = true;
+            return;
+        }
         if (framed) {
             const outputs: ?[]const CT = if (frame.relaunchable) self.frameOutputs(survivors) else null;
             const submit_start = if (self.options.profile) monotonicNs() else 0;
@@ -1679,6 +1774,18 @@ pub const PlanCompute = struct {
     /// a planned decode step has been timed with it.
     fn streamAheadEnabled() bool {
         return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", false);
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
+    /// plan's `n`th forward: its size, its first and last call, and what
+    /// ended it.
+    fn traceSegments(self: *PlanCompute) bool {
+        if (self.trace_segments_forward == null) {
+            const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS") orelse "";
+            self.trace_segments_forward = std.fmt.parseInt(u64, value, 10) catch 0;
+        }
+        const forward = self.trace_segments_forward.?;
+        return forward != 0 and self.stats.forwards == forward;
     }
 
     fn relaunchDiagEnabled() bool {
@@ -1929,7 +2036,16 @@ pub const PlanCompute = struct {
         return staged;
     }
 
+    /// Submit a frame carried past a borrowed call (`carry_frames`) when no
+    /// segment follows it before a host read or the forward's end.
+    fn submitCarried(self: *PlanCompute) !void {
+        self.carried_frame = false;
+        try self.submitFrame(null);
+        self.stats.frames += 1;
+    }
+
     fn cancelFrame(self: *PlanCompute) void {
+        self.carried_frame = false;
         if (self.segment_submission) {
             self.segment_submission = false;
             if (self.inner.vtable.regions.plan_segment.cancel) |cancel| cancel(self.inner.ptr) catch {};
@@ -2041,6 +2157,8 @@ pub const PlanCompute = struct {
     }
 
     fn runNode(self: *PlanCompute, node: *Node) anyerror!void {
+        running_op = node.op;
+        defer running_op = null;
         if (!self.options.profile) return node.exec(self, node);
         const start = monotonicNs();
         defer self.noteProfile(node.op, start);
@@ -2428,7 +2546,7 @@ pub const PlanCompute = struct {
     fn expectNull(self: *PlanCompute, sig: u64, shape: u64) ?bool {
         if (self.guard(sig)) |recorded| return recorded;
         if (self.key == null) return null;
-        return switch (self.outcomes.get(shape) orelse return null) {
+        return switch (self.outcomes.get(shape) orelse return if (self.options.assume_optional_answers) false else null) {
             .declined => true,
             .answered => false,
             .mixed => null,
@@ -2644,6 +2762,15 @@ fn paramKind(comptime T: type) ParamKind {
 /// A request struct passed by const pointer whose fields are themselves
 /// tensors, plain values or slices of plain values. It is copied when the
 /// call is deferred, so the caller's struct need not outlive the call.
+fn requestHoldsTensor(comptime T: type) bool {
+    const S = @typeInfo(T).pointer.child;
+    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
+        .tensor, .opt_tensor, .tensors, .opt_tensors => return true,
+        else => {},
+    };
+    return false;
+}
+
 fn isRequest(comptime T: type) bool {
     @setEvalBranchQuota(200_000);
     const info = @typeInfo(T);
@@ -2906,6 +3033,14 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
+    if (behavior == .immediate) {
+        inline for (info.param_types[1..]) |param| switch (comptime paramKind(param.?)) {
+            .tensor, .opt_tensor, .tensors, .opt_tensors => @compileError("an immediate entry reads no tensor: " ++ name),
+            .request => if (comptime requestHoldsTensor(param.?)) @compileError("an immediate entry reads no tensor: " ++ name),
+            else => {},
+        };
+        return .eager;
+    }
     if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
     const exempt_view = comptime traits.entry(op).device_view;
@@ -3305,8 +3440,9 @@ fn Wrapper(comptime op: Op) type {
                 const handle = PlanCompute.handleOf(args[1]) catch break :blk false;
                 if (!handle.persistent) self.readback = handle;
                 break :blk handle.persistent;
-            } else false;
+            } else comptime traits.entry(op).behavior == .immediate;
             defer self.readback = null;
+            if (!settled) self.flush_cause = name;
             if (!settled) self.flush() catch |err| {
                 if (fallible) return err;
                 self.deferred_error = err;
@@ -3588,6 +3724,12 @@ fn Wrapper(comptime op: Op) type {
                 .lazy => return lazy(self, &args),
                 .effect => return effect(self, &args),
                 .eager => {
+                    // A frame that holds its buffers (Metal) takes a host
+                    // copy as one more command; run outside it, the copy
+                    // would be a command buffer and a wait of its own.
+                    if (comptime traits.entry(op).behavior == .immediate) {
+                        if (self.inner.traits().frames_hold_buffers) return lazy(self, &args);
+                    }
                     const sig = signature(self, &args) catch |err| {
                         if (fallible) return err;
                         self.deferred_error = err;

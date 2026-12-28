@@ -2065,7 +2065,6 @@ class RuntimeCacheTest(unittest.TestCase):
                                 "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
                                 "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
                                 "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
-                                "src/ops/cuda/kernels/gemma4_vision_attention.cuh",
                                 "src/graph/quant_kernel_compiler.zig",
                                 "src/graph/quant_matmul.zig",
                                 "src/gguf/tensor_types.zig",
@@ -2088,7 +2087,6 @@ class RuntimeCacheTest(unittest.TestCase):
                     for header in (
                         "gemma4_q4_prefill.cuh",
                         "gemma4_vision_norm_rope.cuh",
-                        "gemma4_vision_attention.cuh",
                     ):
                         before_header = self.probe(output, label).split()
                         header_source = self.own(

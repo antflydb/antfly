@@ -41,7 +41,7 @@ const Entry = struct {
     incoming_records: []const Table,
     owner: *preparation.Owner,
     settings: ?*local.sql_setting_catalog.View = null,
-    columns: local.system_catalog_column_identities.State,
+    columns: ?local.system_catalog_column_identities.State,
     incoming_tables: []const u64,
     incoming_stamp: @FieldType(domain.QualifiedIncomingForeignKeys, "stamp"),
     coverage_revision: u64,
@@ -470,9 +470,31 @@ pub const Broker = struct {
         entry.check = try @import("../execution/policy_evaluation.zig").Evaluation.initForWrite(self.a, self.root.server, self.root.context, binding, identity.username, token.?, self.root.setting_overlay);
         return entry.check;
     }
+    fn columnRegistry(a: A, raw: ?[]const u8, has_state: bool) !?local.system_catalog_column_identities.State {
+        if (raw) |bytes| return (try local.system_catalog_column_identities.State.decode(a, bytes)).value;
+        // A released table may predate the registry. Only the pinned schema
+        // with no trigger state can prove that no UPDATE OF selector exists.
+        // Even an empty persisted trigger generation requires stable IDs.
+        if (has_state) return invalidSnapshot("snapshot_column_identities");
+        return null;
+    }
+
+    fn untrackedUpdates(a: A, binding: catalog.Table, names: []const []const u8) ![]const u64 {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(a);
+        for (names) |name| {
+            const column = try binding.column(name);
+            if (!std.mem.eql(u8, name, column.name)) return error.UndefinedColumn;
+            if ((try seen.getOrPut(a, name)).found_existing) return error.DuplicateSqlColumn;
+        }
+        // Preserve update names for policies without fabricating durable IDs.
+        return &.{};
+    }
+
     fn updateIds(self: *Broker, entry: *const Entry, names: []const []const u8) ![]const u64 {
+        const registry = entry.columns orelse return untrackedUpdates(self.a, entry.binding, names);
         const ids = try self.a.alloc(u64, names.len);
-        for (names, ids) |name, *id| id.* = for (entry.columns.columns) |column| {
+        for (names, ids) |name, *id| id.* = for (registry.columns) |column| {
             if (std.mem.eql(u8, name, column.name)) break column.id;
         } else return error.UndefinedColumn;
         std.mem.sort(u64, ids, {}, std.sort.asc(u64));
@@ -510,15 +532,16 @@ pub const Broker = struct {
         const definition = resolved.binding.query_definition orelse return invalidSnapshot("snapshot_definition");
         if (resolved.binding.table_id != record.table_id or !std.mem.eql(u8, resolved.binding.name, record.name) or !std.mem.eql(u8, definition.schema_json, record.schema_json)) return error.CatalogGenerationChanged;
         self.root.revision = snapshot.revision;
-        const raw_columns = resolved.column_identities_json orelse return invalidSnapshot("snapshot_column_identities");
-        const columns = (try local.system_catalog_column_identities.State.decode(self.a, raw_columns)).value;
-        if (columns.table_id != record.table_id or columns.epoch.version != view.version() or !std.mem.eql(u8, &columns.epoch.digest, &(view.validator().?.source_digest orelse return error.CatalogGenerationChanged))) return error.CatalogGenerationChanged;
+        const columns = try columnRegistry(self.a, resolved.column_identities_json, state != null);
         const binding: catalog.Table = .{ .logical_relation_id = resolved.binding.logical_relation_id, .id = record.table_id, .physical_name = record.name, .schema_json = record.schema_json, .schema_version = view.version(), .sql_persistence = resolved.binding.sql_persistence, .has_triggers = if (state) |value| value.entries.len != 0 else false, .trigger_functions_active = resolved.binding.sql_trigger_functions_active, .has_incoming_foreign_keys = resolved.binding.sql_trigger_functions_active and snapshot.incoming_stamp.active_count != 0, .incoming_foreign_keys = if (resolved.binding.sql_trigger_functions_active) .{ .coverage_revision = snapshot.coverage_revision, .stamp = snapshot.incoming_stamp } else null, .storage_mode = if (view.storageMode() == .relational) .relational else .document, .columns = try preparation.deriveColumns(self.a, view), .scope = .{ .database = source.target.database, .namespace = source.target.namespace, .name = source.target.table, .revision = snapshot.revision } };
-        for (binding.columns) |column| {
-            const stored = for (columns.columns) |candidate| {
-                if (std.mem.eql(u8, candidate.name, column.name)) break candidate;
-            } else return error.CatalogGenerationChanged;
-            if (!std.mem.eql(u8, &stored.signature, &try column.identitySignature(self.a))) return error.CatalogGenerationChanged;
+        if (columns) |registry| {
+            if (registry.table_id != record.table_id or registry.epoch.version != view.version() or !std.mem.eql(u8, &registry.epoch.digest, &(view.validator().?.source_digest orelse return error.CatalogGenerationChanged))) return error.CatalogGenerationChanged;
+            for (binding.columns) |column| {
+                const stored = for (registry.columns) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, column.name)) break candidate;
+                } else return error.CatalogGenerationChanged;
+                if (!std.mem.eql(u8, &stored.signature, &try column.identitySignature(self.a))) return error.CatalogGenerationChanged;
+            }
         }
         var capture_root = self.root.*;
         capture_root.database = source.target.database;
@@ -769,4 +792,15 @@ test "SQL trigger demanded division retains its native client error and PostgreS
     try std.testing.expect(local.schema_relational_expression_errors.isInvalidInput(native));
     try std.testing.expectEqualStrings("22012", local.sql_errors.describe(native).code);
     try std.testing.expectEqualStrings(local.sql_errors.describe(error.SqlDivisionByZero).code, local.sql_errors.describe(native).code);
+}
+
+test "released raw preparation accepts an absent registry only without trigger state" {
+    const a = std.testing.allocator;
+    try std.testing.expect(try Broker.columnRegistry(a, null, false) == null);
+    try std.testing.expectError(error.InvalidSqlBackendResponse, Broker.columnRegistry(a, null, true));
+    if (Broker.columnRegistry(a, "{}", false)) |_| return error.TestUnexpectedResult else |_| {}
+    const binding: catalog.Table = .{ .id = 7, .physical_name = "rows", .schema_version = 1, .columns = &.{.{ .name = "body", .path = "body", .type = .string }} };
+    try std.testing.expectEqual(0, (try Broker.untrackedUpdates(a, binding, &.{"body"})).len);
+    try std.testing.expectError(error.UndefinedColumn, Broker.untrackedUpdates(a, binding, &.{"unknown"}));
+    try std.testing.expectError(error.DuplicateSqlColumn, Broker.untrackedUpdates(a, binding, &.{ "body", "body" }));
 }

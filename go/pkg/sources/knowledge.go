@@ -122,6 +122,8 @@ func checkNativeEntityBinding(e EntityBinding, idx nativeSearchIndex) error {
 	return nil
 }
 
+var errResolverObservationIncomplete = errors.New("native graph resolver observation incomplete")
+
 func checkNativeKnowledgeGraph(k *KnowledgeDeclaration, g GraphBinding, idx nativeSearchIndex) error {
 	if err := checkKnowledgeGraph(k, g, idx.Config); err != nil {
 		return err
@@ -147,7 +149,7 @@ func checkNativeKnowledgeGraph(k *KnowledgeDeclaration, g GraphBinding, idx nati
 		matched[r.Name] = true
 	}
 	if len(matched) != len(declared) {
-		return fmt.Errorf("native graph resolver observation incomplete")
+		return errResolverObservationIncomplete
 	}
 	return nil
 }

@@ -117,6 +117,73 @@ pub const LoadedModel = struct {
     }
 };
 
+/// The language-model weight prefix a safetensors checkpoint actually uses,
+/// probed once from its tensor names: the config's (`model.language_model`
+/// for a multimodal export), none (a text-only export's `model.layers.*`),
+/// or `language_model` (bare `language_model.*`). Every weight then resolves
+/// under that one prefix (`gpt.getModelWeight` never falls back per name).
+/// Null when no checkpoint names are readable or none of them match: the
+/// config's prefix stands.
+fn checkpointWeightPrefix(allocator: std.mem.Allocator, model_path: []const u8, configured: []const u8) !?[]const u8 {
+    const names = (try checkpointTensorNames(allocator, model_path)) orelse return null;
+    defer allocator.free(names);
+    return checkpointWeightPrefixFromNames(names, configured);
+}
+
+/// `checkpointWeightPrefix` over the bytes that list a checkpoint's tensor
+/// names (a safetensors header or an index's weight map).
+fn checkpointWeightPrefixFromNames(names: []const u8, configured: []const u8) ?[]const u8 {
+    const Candidate = struct { prefix: []const u8, probe: []const u8 };
+    var configured_probe: [256]u8 = undefined;
+    const configured_name = std.fmt.bufPrint(&configured_probe, "\"{s}.embed_tokens.weight\"", .{configured}) catch return null;
+    if (std.mem.indexOf(u8, names, configured_name) != null) return configured;
+    const candidates = [_]Candidate{
+        .{ .prefix = "model.language_model", .probe = "\"model.language_model.embed_tokens.weight\"" },
+        .{ .prefix = "", .probe = "\"model.embed_tokens.weight\"" },
+        .{ .prefix = "language_model", .probe = "\"language_model.embed_tokens.weight\"" },
+    };
+    for (candidates) |candidate| {
+        if (std.mem.indexOf(u8, names, candidate.probe) != null) return candidate.prefix;
+    }
+    return null;
+}
+
+/// The bytes naming a safetensors checkpoint's tensors: the index's weight
+/// map, else the single file's JSON header. Null without either.
+fn checkpointTensorNames(allocator: std.mem.Allocator, model_path: []const u8) !?[]u8 {
+    const index_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors.index.json", .{model_path});
+    defer allocator.free(index_path);
+    if (c_file.readFileMax(allocator, index_path, 64 * 1024 * 1024)) |bytes| return bytes else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    }
+    const single_path = try std.fmt.allocPrint(allocator, "{s}/model.safetensors", .{model_path});
+    defer allocator.free(single_path);
+    const length_bytes = c_file.readRegion(allocator, single_path, 0, 8) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer allocator.free(length_bytes);
+    if (length_bytes.len != 8) return null;
+    const header_len = std.mem.readInt(u64, length_bytes[0..8], .little);
+    if (header_len == 0 or header_len > 256 * 1024 * 1024) return null;
+    return c_file.readRegion(allocator, single_path, 8, @intCast(header_len)) catch |err| switch (err) {
+        error.OutOfMemory => err,
+        else => null,
+    };
+}
+
+test "a checkpoint's weight prefix is the naming its tensors use" {
+    const multimodal = "{\"model.language_model.embed_tokens.weight\":{},\"model.visual.blocks.0.attn.qkv.weight\":{}}";
+    const text_only = "{\"model.embed_tokens.weight\":{},\"model.layers.0.input_layernorm.weight\":{}}";
+    const bare = "{\"language_model.embed_tokens.weight\":{},\"visual.blocks.0.attn.qkv.weight\":{}}";
+    try std.testing.expectEqualStrings("model.language_model", checkpointWeightPrefixFromNames(multimodal, "model.language_model").?);
+    try std.testing.expectEqualStrings("", checkpointWeightPrefixFromNames(text_only, "model.language_model").?);
+    try std.testing.expectEqualStrings("language_model", checkpointWeightPrefixFromNames(bare, "model.language_model").?);
+    try std.testing.expectEqualStrings("vlm.model.language_model", checkpointWeightPrefixFromNames("{\"vlm.model.language_model.embed_tokens.weight\":{}}", "vlm.model.language_model").?);
+    try std.testing.expect(checkpointWeightPrefixFromNames("{\"lm_head.weight\":{}}", "model.language_model") == null);
+}
+
 pub fn detectArchitecture(allocator: std.mem.Allocator, model_path: []const u8, mf: manifest_mod.ModelManifest) !ArchConfig {
     return detectArchitectureWithGgufFile(allocator, model_path, mf, null);
 }
@@ -222,6 +289,8 @@ pub fn detectArchitectureWithGgufFile(
                             else => {},
                         }
                     }
+                } else if (cfg.weight_prefix.len != 0) {
+                    if (try checkpointWeightPrefix(allocator, model_path, cfg.weight_prefix)) |prefix| cfg.weight_prefix = prefix;
                 }
                 return .{ .gpt = cfg };
             }

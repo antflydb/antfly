@@ -371,26 +371,27 @@ pub fn stripUnitFingerprintWithOptions(alloc: std.mem.Allocator, stored: []const
 /// representation unless a key-shaped token decodes to a private marker, which
 /// fails closed.
 pub fn publicArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
-    var first_non_whitespace: usize = 0;
-    while (first_non_whitespace < stored.len and std.ascii.isWhitespace(stored[first_non_whitespace])) : (first_non_whitespace += 1) {}
-    if (first_non_whitespace == stored.len or stored[first_non_whitespace] != '{') {
-        return try alloc.dupe(u8, stored);
-    }
-    if (!objectContainsPrivateFieldToken(stored)) {
-        return try alloc.dupe(u8, stored);
-    }
+    return (try sanitizedArtifactPayloadAlloc(alloc, stored)) orelse try alloc.dupe(u8, stored);
+}
+
+/// Returns owned replacement bytes only when sanitization changed the
+/// payload. A null result allows a short-lived reader to borrow the input.
+pub fn sanitizedArtifactPayloadAlloc(alloc: std.mem.Allocator, stored: []const u8) !?[]u8 {
+    if (!objectContainsPrivateFieldToken(stored)) return null;
 
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{}) catch
-        return error.InvalidDocumentExtractionState;
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentExtractionState,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionState;
     if (parsed.value.object.get(unit_fingerprint_field) == null and
         parsed.value.object.get(grouped_unit_revision_envelope_field) == null and
         parsed.value.object.get("_resolution_work") == null)
     {
-        return try alloc.dupe(u8, stored);
+        return null;
     }
     stripPublicInternalFieldsValue(scratch.allocator(), &parsed.value);
     return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
@@ -409,19 +410,20 @@ fn objectContainsPrivateFieldToken(stored: []const u8) bool {
     if (index == stored.len or stored[index] != '{') return false;
     index += 1;
 
-    while (index < stored.len) {
-        if (stored[index] == '"') {
-            const content_start = index + 1;
-            if (jsonQuotedAsciiEnd(stored, content_start, unit_fingerprint_field) orelse
-                jsonQuotedAsciiEnd(stored, content_start, grouped_unit_revision_envelope_field) orelse
-                jsonQuotedAsciiEnd(stored, content_start, "_resolution_work")) |closing_quote|
-            {
-                var after = closing_quote + 1;
-                while (after < stored.len and std.ascii.isWhitespace(stored[after])) : (after += 1) {}
-                if (after < stored.len and stored[after] == ':') return true;
-            }
+    while (std.mem.indexOfScalarPos(u8, stored, index, '"')) |quote| {
+        index = quote + 1;
+        // Every reserved name starts with an underscore, literal or
+        // Unicode-escaped. Keep probing at every quote in malformed text.
+        if (index == stored.len) break;
+        if (stored[index] != '_' and stored[index] != '\\') continue;
+        if (jsonQuotedAsciiEnd(stored, index, unit_fingerprint_field) orelse
+            jsonQuotedAsciiEnd(stored, index, grouped_unit_revision_envelope_field) orelse
+            jsonQuotedAsciiEnd(stored, index, "_resolution_work")) |closing_quote|
+        {
+            var after = closing_quote + 1;
+            while (after < stored.len and std.ascii.isWhitespace(stored[after])) : (after += 1) {}
+            if (after < stored.len and stored[after] == ':') return true;
         }
-        index += 1;
     }
     return false;
 }
@@ -574,6 +576,9 @@ test "public artifact payload sanitizer preserves opaque values and strips every
     try std.testing.expectEqualStrings(opaque_payload, unchanged);
 
     const ordinary_json = "{ \"text\": \"_artifact_unit_fingerprint\" }";
+    var refused = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expect((try sanitizedArtifactPayloadAlloc(refused.allocator(), ordinary_json)) == null);
+    try std.testing.expectError(error.OutOfMemory, sanitizedArtifactPayloadAlloc(refused.allocator(), "{\"_artifact_unit_fingerprint\":\"internal\"}"));
     const unchanged_json = try publicArtifactPayloadAlloc(alloc, ordinary_json);
     defer alloc.free(unchanged_json);
     try std.testing.expectEqualStrings(ordinary_json, unchanged_json);

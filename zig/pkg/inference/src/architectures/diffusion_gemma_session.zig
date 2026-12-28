@@ -340,6 +340,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         device: Device,
         bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
+        /// The planned text forward over `weights` (the default where the
+        /// backend supports it; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` turns it
+        /// off); null serves from the resident forward.
+        planned: ?*planned_forward.Planned = null,
         source_provider: ?mps.Provider = null,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
@@ -485,6 +489,12 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const previous_site = enterMemorySite(.weights);
             defer _ = enterMemorySite(previous_site);
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
+            if (planned_forward.requested() and planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
+                errdefer self.weights.deinit(&self.device.computeBackend());
+                self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
+                if (self.projector) |projector| try self.planned.?.attachProjector(projector);
+                std.log.info("diffusion text forward: planned, tower {s}", .{if (self.planned.?.hasTower()) "planned" else "resident"});
+            }
             return self.asSession();
         }
 
@@ -503,7 +513,18 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (limit > cfg.max_position_embeddings) return error.PromptTooLong;
             const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
             const has_media = prepared.video != null or prepared.images.items.len != 0;
-            var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length), has_media);
+            const aligned_output = std.mem.alignForward(usize, limit, diffusion.canvas_length);
+            // The planned forward charges its own phases (the plan's measured
+            // peaks or the forward's tensor bounds); the media phase runs
+            // before the text phases, so it is charged against them, not added.
+            if (self.planned) |planned| {
+                var estimate = try planned.estimate(reserved, aligned_output, has_media, prepared.workspace);
+                estimate.host_metadata_bytes +|= prepared.host;
+                if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
+                if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
+                return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
+            }
+            var estimate = try self.memory.requestEstimate(cfg, reserved, aligned_output, has_media);
             if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg, has_media);
             const text_scratch = estimate.scratch_bytes;
             if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
@@ -528,6 +549,13 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
             if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
                 std.log.info("diffusion admission prompt_rows={d} kv={d} scratch={d} (text {d}, source arithmetic {d}, media {d}) host={d} (media {d})", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, text_scratch, source_scratch, prepared.workspace, estimate.host_metadata_bytes, prepared.host });
+            return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
+        }
+
+        fn generateAdmitted(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink, estimate: @import("../runtime/tier/memory.zig").Estimate, has_media: bool) !diffusion.Generation {
+            const reserved = estimate.prompt_tokens;
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+                std.log.info("diffusion admitted {s} prompt_rows={d} kv={d} scratch={d} host={d}", .{ if (self.planned != null) "planned" else "resident", reserved, estimate.kv_bytes, estimate.scratch_bytes, estimate.host_metadata_bytes });
             var waiter: Scheduler.Waiter = .{};
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);
@@ -550,7 +578,13 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer _ = enterMemorySite(previous_site);
             var temporaries: MediaTemporaries = if (comptime backend_kind == .cuda) .widen(&self.device, has_media) else .{};
             errdefer if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
-            var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
+            const planned_tower = if (self.planned) |planned| planned.hasTower() else false;
+            var images = if (prepared.images.items.len == 0)
+                null
+            else if (planned_tower)
+                try self.planned.?.projectImages(a, prepared.images.items, .torchvision_bicubic)
+            else
+                try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic);
             defer if (images) |*rows| rows.deinit();
             if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
             var clip = if (prepared.video) |bytes| try video_pipeline.encode(&cb, .{
@@ -573,6 +607,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             _ = enterMemorySite(.kv_cache);
             var request = try diffusion.TextRequest.init(a, &cb, &self.weights, final_ids, 17, controlled);
             defer request.deinit();
+            request.planned = self.planned;
             const features = if (images) |*rows| rows.promptRows() else if (clip) |*v| v.images.promptRows() else null;
             if (features) |rows| request.vision = .{
                 .start_id = try multimodal.singleTokenId(a, tokenizer, "<|image>"),
@@ -604,6 +639,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const previous_resident = self.enterResidentText();
             defer _ = arithmetic.setResidentText(previous_resident);
+            if (self.planned) |planned| planned.destroy();
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
             if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
@@ -627,6 +663,7 @@ fn enterMemorySite(site: MemorySite) MemorySite {
 const generation = @import("../pipelines/generation.zig");
 const channels = @import("../pipelines/gemma4_channels.zig");
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
+const planned_forward = @import("diffusion_gemma_ops.zig");
 
 const Output = struct {
     allocator: std.mem.Allocator,

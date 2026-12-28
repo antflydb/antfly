@@ -34,7 +34,7 @@ const ctx = @import("enrichment/context_sources.zig");
 const store = @import("enrichment/context_dependency_store.zig");
 const notices = @import("enrichment/context_notices.zig");
 const internal_keys = @import("../internal_keys.zig");
-const artifact_ids = @import("artifact_ids.zig");
+const document_revision = @import("../document_mutation_revision.zig");
 const artifact_codec = @import("enrichment/artifact_codec.zig");
 const command_mod = @import("enrichment/context_dependency_command.zig");
 const named = @import("../named_callback.zig");
@@ -67,32 +67,47 @@ pub const StoreReader = struct {
     primary: *docstore_mod.DocStore,
     probe: Txn,
     scan: ?Txn = null,
+    leased: bool = false,
+    payloads: std.heap.ArenaAllocator,
 
     pub fn init(primary: *docstore_mod.DocStore) !StoreReader {
-        return .{ .primary = primary, .probe = try primary.beginProbeTxn() };
+        return .{ .primary = primary, .probe = try primary.beginProbeTxn(), .payloads = .init(primary.alloc) };
     }
 
     pub fn deinit(self: *StoreReader) void {
         if (self.scan) |*txn| txn.abort();
         self.probe.abort();
+        self.payloads.deinit();
         self.* = undefined;
     }
 
     pub fn reader(self: *StoreReader) store.Reader {
-        return .{ .ptr = self, .get_fn = getImpl, .scan_fn = scanImpl };
+        return .{ .ptr = self, .view_fn = viewImpl, .scan_fn = scanImpl };
     }
 
-    fn getImpl(p: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+    // Each lookup can pin a block or materialize an external vector. The
+    // next operation ends the previous view, even when the probe lives for
+    // a full batch. Backends with transaction-scoped views release on abort.
+    fn endView(self: *StoreReader) !void {
+        if (!self.leased) return;
+        _ = try self.probe.releasePhysicalProbeResults();
+        if (self.probe.payload_session != null) _ = self.payloads.reset(.{ .retain_with_limit = 64 * 1024 });
+        self.leased = false;
+    }
+
+    fn viewImpl(p: *anyopaque, key: []const u8) anyerror!?[]const u8 {
         const self: *StoreReader = @ptrCast(@alignCast(p));
-        const value = self.probe.get(key) catch |err| switch (err) {
+        try self.endView();
+        self.leased = true;
+        return self.probe.getLeasedWithScratch(key, self.payloads.allocator()) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        return try alloc.dupe(u8, value);
     }
 
     fn scanImpl(p: *anyopaque, lower: []const u8, upper: []const u8, visitor: store.Reader.Visitor) anyerror!void {
         const self: *StoreReader = @ptrCast(@alignCast(p));
+        try self.endView();
         if (self.scan == null) self.scan = try self.primary.beginCurrentScanTxn();
         var cursor = try self.scan.?.openCursor();
         defer cursor.close();
@@ -131,7 +146,7 @@ pub fn stageForBatch(
     if (writes.len == 0 and deletes.len == 0 and graph_writes.len == 0 and graph_deletes.len == 0 and graph_artifact_keys.len == 0) return;
     const declared = try manager.contextDeclarationsAlloc(alloc);
     defer alloc.free(declared);
-    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
+    var specs = try buildSourcesLocked(alloc, manager, declared);
     defer specs.deinit();
 
     var txn_reader = try StoreReader.init(primary);
@@ -146,14 +161,11 @@ pub fn stageForBatch(
         var rows_arena = std.heap.ArenaAllocator.init(alloc);
         defer rows_arena.deinit();
         for (writes) |w| if (isUserDocumentKey(w.key)) {
-            // Logical row: document fields plus the generated artifacts read
-            // by dependents (unchanged by this write, so read as committed).
-            const next = if (specs.artifact_names.len == 0) w.value else try logicalRowAlloc(rows_arena.allocator(), reader, manager, w.key, w.value, &specs);
-            try changes.append(alloc, .{ .key = w.key, .next = next });
+            try changes.append(alloc, .{ .key = w.key, .next = w.value });
         };
         for (deletes) |k| if (isUserDocumentKey(k)) try changes.append(alloc, .{ .key = k, .next = null });
         const complete = try shadowsComplete(alloc, reader, specs.fields_digest);
-        const staged = try notices.planStageNotices(alloc, reader, &plan, &specs, manager.context_table_id, sequence, 0, changes.items, complete);
+        const staged = try notices.planStageRows(alloc, reader, &plan, &specs, specs.table_id, sequence, 0, changes.items, complete, ShadowProjection{});
         var edges = std.ArrayListUnmanaged(notices.EdgeChange).empty;
         defer edges.deinit(alloc);
         inline for (.{ graph_writes, graph_deletes }) |list| for (list) |e| try edges.append(alloc, .{ .graph_index = e.index_name, .source = e.source, .target = e.target, .edge_type = e.edge_type });
@@ -197,20 +209,345 @@ pub fn stageForBatch(
 // Generated data as context input
 // ---------------------------------------------------------------------------
 
+const Artifact = notices.SourceSpecs.Artifact;
+
+fn classifyArtifacts(manager: anytype, names: []const []const u8, artifacts: []Artifact) void {
+    for (names, artifacts) |name, *artifact| {
+        artifact.* = .{ .kind = if (manager.getEnrichment(.asset, name) != null)
+            .asset
+        else if (manager.getEnrichment(.embedding, name) != null)
+            .embedding
+        else if (manager.getEnrichment(.chunk, name) != null)
+            .chunk
+        else
+            .missing };
+    }
+}
+
+/// Resolve field paths once for the entire batch. Selecting a parent
+/// consumes its full value even when another binding selects a child.
+fn artifactFields(a: Allocator, fields: []const []const u8, name: []const u8) ![]const []const u8 {
+    var paths = std.ArrayListUnmanaged([]const u8).empty;
+    for (fields) |field| {
+        const target = ctx.artifactOfField(field) orelse continue;
+        if (!std.mem.eql(u8, name, target)) continue;
+        const end = ctx.artifacts_prefix.len + name.len;
+        if (field.len == end) return &.{};
+        try paths.append(a, field[end + 1 ..]);
+    }
+    return paths.items;
+}
+
+fn buildSourcesLocked(alloc: Allocator, manager: anytype, declared: []const notices.DeclaredConfig) !notices.SourceSpecs {
+    var specs = try notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
+    errdefer specs.deinit();
+    if (specs.artifact_names.len != 0) {
+        const a = specs.configs[0].arena.allocator();
+        const artifacts = try a.alloc(Artifact, specs.artifact_names.len);
+        classifyArtifacts(manager, specs.artifact_names, artifacts);
+        for (specs.artifact_names, artifacts) |name, *artifact| {
+            artifact.fields = try artifactFields(a, specs.union_fields, name);
+        }
+        specs.artifacts = artifacts;
+    }
+    return specs;
+}
+
 /// `{"<artifact>": value|null}` for a row's generated artifacts. Asset bytes
 /// render as parsed JSON (or a JSON string), chunk streams as an array of
 /// payloads in chunk order, and document embeddings as a vector.
 pub fn artifactValuesJsonAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8) ![]u8 {
+    var local: [ctx.max_fields]Artifact = undefined;
+    const artifacts = if (names.len <= local.len) local[0..names.len] else try alloc.alloc(Artifact, names.len);
+    defer if (names.len > local.len) alloc.free(artifacts);
+    {
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        classifyArtifacts(manager, names, artifacts);
+    }
     var reader = try StoreReader.init(primary);
     defer reader.deinit();
-    return artifactValuesFromReaderAlloc(alloc, reader.reader(), manager, doc_key, names);
+    return artifactValuesFromReaderAlloc(alloc, reader.reader(), doc_key, names, artifacts, null);
 }
 
-fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8) !void {
-    const public = try @import("../hierarchy_navigation.zig").publicArtifactPayloadAlloc(alloc, raw);
-    defer alloc.free(public);
+/// Both point reads and prefix scans run on the same storage transaction.
+/// The caller owns the arena used for the response and its source identities.
+pub fn captureArtifactInputs(a: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64, include_rows: bool) !@import("context_host_wire.zig").CapturedArtifactRowEvidence {
+    const artifacts = try a.alloc(Artifact, names.len);
+    manager.catalog_mutex.lockShared();
+    defer manager.catalog_mutex.unlockShared();
+    classifyArtifacts(manager, names, artifacts);
+    var snapshot = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer snapshot.abort();
+    var reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    var audience: InputAudience = .{ .own_table_id = own_table_id, .rows_complete = include_rows };
+    const values = try artifactValuesFromReaderAlloc(a, reader.reader(), doc_key, names, artifacts, .{ .manager = manager, .audience = &audience });
+    std.mem.sort([]const u8, audience.identities.keys(), {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    const Row = @import("context_host_wire.zig").CapturedArtifactRowEvidence.Row;
+    const wire_rows = if (audience.qualifiedRows()) |rows| blk: {
+        const wire = try a.alloc(Row, rows.len);
+        for (rows, wire) |row, *dst| dst.* = .fromBound(row);
+        break :blk wire;
+    } else null;
+    return .{
+        .capture = .{
+            .values_json = values,
+            .inherited_source_table_ids = audience.identities.keys(),
+            .complete = audience.complete,
+        },
+        .rows = wire_rows,
+    };
+}
+
+const InputAudience = struct {
+    own_table_id: u64,
+    identities: std.StringArrayHashMapUnmanaged(void) = .empty,
+    complete: bool = true,
+    rows_complete: bool = false,
+    rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
+    row_key_bytes: usize = 0,
+
+    fn qualifiedRows(self: *InputAudience) ?[]const store.BoundSourceRow {
+        if (!self.complete or !self.rows_complete or self.rows.items.len == 0) return null;
+        const canonical = store.canonicalizeBoundSourceRows(self.rows.items) orelse return null;
+        self.rows.items.len = canonical.len;
+        return canonical;
+    }
+
+    fn addRows(self: *InputAudience, a: Allocator, fields: std.json.ObjectMap, declaration: *const ctx.Config, frontier: std.json.ObjectMap) !void {
+        if (!self.rows_complete or !self.complete) return;
+        const proven_rows = (try store.exactProducerRowsAlloc(a, fields, frontier, declaration, self.own_table_id)) orelse {
+            self.rows_complete = false;
+            return;
+        };
+        defer a.free(proven_rows);
+        try self.appendRows(a, proven_rows);
+        if (self.rows_complete) try self.appendRows(a, try store.manifestInheritedRowsAlloc(a, fields));
+    }
+
+    fn appendRows(self: *InputAudience, a: Allocator, rows: []const store.BoundSourceRow) !void {
+        // Bound the aggregate proof independently of the artifact payloads.
+        if (self.rows.items.len +| rows.len > store.max_inherited_rows) {
+            self.rows_complete = false;
+            return;
+        }
+        for (rows) |row| {
+            self.row_key_bytes +|= row.key.len;
+            if (self.row_key_bytes > store.max_inherited_row_key_bytes) {
+                self.rows_complete = false;
+                return;
+            }
+            try self.rows.append(a, .{
+                .table_id = try a.dupe(u8, row.table_id),
+                .key = try a.dupe(u8, row.key),
+                .row_digest = row.row_digest,
+            });
+        }
+    }
+
+    fn add(self: *InputAudience, a: Allocator, raw_identity: []const u8) !void {
+        var buffer: [store.max_server_table_identity_len]u8 = undefined;
+        if (raw_identity.len == 0 and self.own_table_id == 0) return;
+        const identity = if (raw_identity.len == 0) store.formatServerTableIdentity(&buffer, self.own_table_id) else raw_identity;
+        if (store.parseServerTableIdentity(identity) == null) {
+            self.complete = false;
+            return;
+        }
+        if (!self.identities.contains(identity)) try self.identities.put(a, try a.dupe(u8, identity), {});
+    }
+
+    fn captureAsset(self: *InputAudience, a: Allocator, reader: store.Reader, doc_key: []const u8, cfg: anytype, payload: []const u8) !void {
+        const encoded = (try store.loadBoundManifest(a, reader, doc_key, cfg.name, payload)) orelse {
+            self.complete = false;
+            return;
+        };
+        defer a.free(encoded);
+        var manifest = try store.decodeManifestAlloc(a, encoded);
+        defer manifest.deinit();
+        const fields = manifest.value().object;
+        const frontier = fields.get("frontier") orelse return error.InvalidDependencyState;
+        if (frontier != .string or frontier.string.len == 0) return error.InvalidDependencyState;
+        var sources = try std.json.parseFromSlice(std.json.Value, a, frontier.string, .{});
+        defer sources.deinit();
+        if (sources.value != .object) return error.InvalidDependencyState;
+        if (!try store.publicationAudienceQualified(a, reader, cfg.name, sources.value.object.keys()))
+            self.complete = false;
+        for (sources.value.object.keys(), sources.value.object.values()) |identity, position| {
+            if (position != .string) return error.InvalidDependencyState;
+            try self.add(a, identity);
+        }
+        const inherited = fields.get("inherited_source_table_ids");
+        if (inherited) |ids| {
+            for (ids.array.items) |identity| try self.add(a, identity.string);
+            if (!self.rows_complete or !fields.contains("inherited_rows")) {
+                self.rows_complete = false;
+                return;
+            }
+        }
+        // Reproducing the direct scope requires the declaration bound to
+        // this output and no unrecorded auxiliary producer inputs.
+        if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
+            cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0 or cfg.group_source_json.len != 0)
+        {
+            if (inherited == null) self.complete = false;
+            self.rows_complete = false;
+            return;
+        }
+        var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+        defer declaration.deinit();
+        const digest = fields.get("config_digest") orelse return error.InvalidDependencyState;
+        if (digest != .string) return error.InvalidDependencyState;
+        const captured_digest = store.parseRevision(digest.string) orelse return error.InvalidDependencyState;
+        if (!std.mem.eql(u8, &captured_digest, &declaration.digest())) {
+            if (inherited == null) self.complete = false;
+            self.rows_complete = false;
+            return;
+        }
+        if (inherited == null) {
+            for (declaration.sources) |src| {
+                if (src.artifact_names.len != 0 or src.kind == .search or
+                    (src.kind == .graph and src.graph.include_generated)) self.complete = false;
+            }
+        }
+        try self.addRows(a, fields, &declaration, sources.value.object);
+    }
+};
+
+test "artifact input capture qualifies the source audience of the exact bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        entries: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        fn view(ptr: *anyopaque, key: []const u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.entries.get(key);
+        }
+
+        fn scan(ptr: *anyopaque, start: []const u8, end: []const u8, visitor: store.Reader.Visitor) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var entries = self.entries.iterator();
+            while (entries.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.mem.order(u8, key, start) == .lt or std.mem.order(u8, key, end) != .lt) continue;
+                if (!try visitor.visit_fn(visitor.ptr, key, entry.value_ptr.*)) return;
+            }
+        }
+    };
+    var fixture: Fixture = .{};
+    const reader: store.Reader = .{ .ptr = &fixture, .view_fn = Fixture.view, .scan_fn = Fixture.scan };
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"source","key_from":"/ref"},"fields":["title"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:10";
+    const config = .{ .name = "summary", .context_sources_json = try declaration.canonicalJsonAlloc(a), .source_artifact_name = "", .neighbor_context_json = "", .prior_context_json = "", .group_source_json = "" };
+    const payload = "bound source input";
+    var digest: store.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
+    try fixture.entries.put(a, try store.stateKeyAlloc(a, "row", config.name), try store.encodeStateAlloc(a, .{ .published_version = 1 }));
+    const history_key = try store.historyKeyAlloc(a, "row", config.name, 1);
+    var manifest: store.Manifest = .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(0),
+        .config_digest = declaration.digest(),
+        .frontier = "{\"srv:10\":\"position\"}",
+        .output_digest = digest,
+    };
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    const prefix = try store.publicationAudiencePrefixAlloc(a, config.name);
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, "srv:10" }), "");
+
+    var legacy: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try legacy.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(legacy.complete);
+    try std.testing.expectEqualStrings("srv:10", legacy.identities.keys()[0]);
+    try std.testing.expect(legacy.qualifiedRows() == null);
+
+    var row: store.ManifestInput = .{
+        .source = "peer",
+        .table_id = "srv:10",
+        .key = "peer:1",
+        .revision = @splat(1),
+        .row_digest = store.sourceRowDigest("{\"title\":\"from source\"}"),
+    };
+    manifest.inputs = (&row)[0..1];
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    var capture: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try capture.captureAsset(a, reader, "row", config, payload);
+    try capture.captureAsset(a, reader, "row", config, payload);
+    const qualified = capture.qualifiedRows().?;
+    try std.testing.expectEqual(@as(usize, 1), qualified.len);
+    try std.testing.expectEqualStrings("srv:10", qualified[0].table_id);
+    try std.testing.expectEqualStrings("peer:1", qualified[0].key);
+    try std.testing.expectEqual(row.row_digest.?, qualified[0].row_digest);
+
+    row.row_digest = store.sourceRowDigest("{\"title\":\"different capture\"}");
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    try capture.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(capture.qualifiedRows() == null);
+
+    var replacement: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try replacement.captureAsset(a, reader, "row", config, "replacement");
+    try std.testing.expect(!replacement.complete);
+    try std.testing.expectEqual(@as(usize, 0), replacement.identities.count());
+    try std.testing.expect(replacement.qualifiedRows() == null);
+
+    var chained_decl = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"source","key_from":"/ref"},"fields":["_artifacts.previous"]}}
+    , "");
+    defer chained_decl.deinit();
+    @constCast(&chained_decl.sources[0]).table_id = "srv:10";
+    var chained_cfg = config;
+    chained_cfg.context_sources_json = try chained_decl.canonicalJsonAlloc(a);
+    manifest.config_digest = chained_decl.digest();
+    manifest.inherited_source_table_ids = &.{"srv:9"};
+    const ancestor: store.BoundSourceRow = .{
+        .table_id = "srv:9",
+        .key = "grandparent:1",
+        .row_digest = store.sourceRowDigest("{\"title\":\"original ancestor\"}"),
+    };
+    manifest.inherited_rows = &.{ancestor};
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, "srv:9" }), "");
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+
+    var chained: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try chained.captureAsset(a, reader, "row", chained_cfg, payload);
+    try std.testing.expect(chained.complete);
+    const chain_rows = chained.qualifiedRows().?;
+    try std.testing.expectEqual(@as(usize, 2), chain_rows.len);
+    try std.testing.expectEqualStrings(row.key, chain_rows[0].key);
+    try std.testing.expectEqualDeep(ancestor, chain_rows[1]);
+
+    var changed_config: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try changed_config.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(changed_config.complete);
+    try std.testing.expect(changed_config.qualifiedRows() == null);
+
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, store.missing_restored_audience }), "");
+    var restored: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try restored.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(!restored.complete);
+    try std.testing.expect(restored.qualifiedRows() == null);
+}
+
+fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8, fields: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
+    const public = (try @import("../hierarchy_navigation.zig").sanitizedArtifactPayloadAlloc(arena.allocator(), raw)) orelse raw;
+    if (fields.len != 0) {
+        // Select after removing private metadata. Opaque text, missing
+        // fields and non-objects have no descendants to project.
+        const value = try ctx.readShadowRow(arena.allocator(), public, fields) orelse return;
+        if (value.object.count() != 0) try ctx.appendCanonicalValue(alloc, out, value);
+        return;
+    }
     if (std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), public, .{})) |value| {
         try ctx.appendCanonicalValue(alloc, out, value);
     } else |err| {
@@ -219,27 +556,39 @@ fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: [
     }
 }
 
-fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, names: []const []const u8) ![]u8 {
+fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, doc_key: []const u8, names: []const []const u8, artifacts: []const Artifact, capture: anytype) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '{');
-    for (names, 0..) |name, i| {
-        if (i != 0) try out.append(alloc, ',');
+    for (names, artifacts) |name, artifact| {
+        const kind = artifact.kind;
+        if (comptime @TypeOf(capture) != @TypeOf(null)) {
+            if (kind != .asset) capture.audience.complete = false;
+        }
+        if (artifact.fields.len != 0 and kind != .asset) continue;
+        const before = out.items.len;
+        if (before != 1) try out.append(alloc, ',');
         try ctx.appendJsonString(alloc, &out, name);
         try out.append(alloc, ':');
         const start = out.items.len;
-        if (manager.getEnrichment(.asset, name) != null) {
+        if (kind == .asset) {
             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", name);
             defer alloc.free(key);
-            if (try reader.get(alloc, key)) |raw| {
-                defer alloc.free(raw);
-                try appendPayloadValue(alloc, &out, raw);
+            if (comptime @TypeOf(capture) != @TypeOf(null)) {
+                const cfg = capture.manager.getEnrichment(.asset, name) orelse return error.InvalidDependencyState;
+                // Manifest reads invalidate borrowed values from this transaction.
+                if (try reader.get(alloc, key)) |raw| {
+                    defer alloc.free(raw);
+                    try capture.audience.captureAsset(alloc, reader, doc_key, cfg, raw);
+                    try appendPayloadValue(alloc, &out, raw, artifact.fields);
+                } else capture.audience.complete = false;
+            } else if (try reader.view(key)) |raw| {
+                try appendPayloadValue(alloc, &out, raw, artifact.fields);
             }
-        } else if (manager.getEnrichment(.embedding, name) != null) {
+        } else if (kind == .embedding) {
             const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, name);
             defer alloc.free(key);
-            if (try reader.get(alloc, key)) |raw| {
-                defer alloc.free(raw);
+            if (try reader.view(key)) |raw| {
                 if (artifact_codec.denseEmbeddingVectorView(raw) catch null) |vector| {
                     try out.append(alloc, '[');
                     for (vector, 0..) |f, j| {
@@ -249,41 +598,73 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
                     try out.append(alloc, ']');
                 }
             }
-        } else if (manager.getEnrichment(.chunk, name) != null) {
+        } else if (kind == .chunk) {
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", name);
             defer alloc.free(prefix);
-            const record_prefix = try std.mem.concat(alloc, u8, &.{ prefix, &.{internal_keys.chunk_record_kind} });
-            defer alloc.free(record_prefix);
             const Collect = struct {
                 alloc: Allocator,
                 out: *std.ArrayListUnmanaged(u8),
-                count: usize = 0,
-                fn visit(p: *anyopaque, _: []const u8, value: []const u8) anyerror!bool {
+                start: usize,
+                fn visit(p: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+                    // A vector derived from a chunk shares its key prefix.
+                    if (!internal_keys.isChunkArtifactRecordKey(key)) return true;
                     const self: *@This() = @ptrCast(@alignCast(p));
-                    if (self.count != 0) try self.out.append(self.alloc, ',');
-                    try appendPayloadValue(self.alloc, self.out, value);
-                    self.count += 1;
-                    return self.count < 4096;
+                    if (self.out.items.len != self.start + 1) try self.out.append(self.alloc, ',');
+                    try appendPayloadValue(self.alloc, self.out, value, &.{});
+                    // A member cannot render a chunk array larger than the
+                    // maximum source budget. Never publish a partial array.
+                    // Stop normally so replicated readers record the prefix
+                    // that establishes the overflow before returning the error.
+                    return self.out.items.len - self.start < ctx.max_max_bytes;
                 }
             };
             try out.append(alloc, '[');
-            var collect = Collect{ .alloc = alloc, .out = &out };
-            try reader.scanPrefix(alloc, record_prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+            var collect = Collect{ .alloc = alloc, .out = &out, .start = start };
+            // Unit-backed chunks have a unit ID before the chunk ordinal.
+            // Scan the named stream once and filter its records in key order.
+            try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+            if (out.items.len - start >= ctx.max_max_bytes) return error.ContextBudgetExceeded;
             try out.append(alloc, ']');
         }
-        if (out.items.len == start) try out.appendSlice(alloc, "null");
+        if (out.items.len == start) {
+            if (artifact.fields.len == 0) try out.appendSlice(alloc, "null") else out.shrinkRetainingCapacity(before);
+        }
     }
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
 
-/// Document JSON plus `_artifacts` (the read artifacts), as one logical row.
-fn logicalRowAlloc(a: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, doc_json: []const u8, specs: *const notices.SourceSpecs) ![]const u8 {
-    var row = try ctx.readShadowRow(a, doc_json, specs.union_fields) orelse return doc_json;
-    const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc_key, specs.artifact_names);
-    try row.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
-    return std.json.Stringify.valueAlloc(a, row, .{});
-}
+/// Read generated inputs only after the planner knows it needs this
+/// row. No materialized document or artifact tree survives the row.
+const ShadowProjection = struct {
+    /// Generated-only changes do not supply a primary write. Reuse a
+    /// covered shadow or read the stored row under its original schema.
+    generated: ?*@import("catalog/index_manager.zig").IndexManager = null,
+
+    pub fn project(self: ShadowProjection, a: Allocator, reader: store.Reader, specs: *const notices.SourceSpecs, change: notices.RowChange, previous: ?[]const u8) !?std.json.Value {
+        const raw = if (self.generated) |manager| load: {
+            if (previous) |shadow| if (shadow.len >= 32 and std.mem.eql(u8, shadow[0..32], &specs.fields_digest)) {
+                break :load shadow[32..];
+            };
+            const key = try internal_keys.documentKeyAlloc(a, change.key);
+            if (try reader.get(a, key)) |doc| break :load doc;
+            key[key.len - 1] = internal_keys.relational_row_kind;
+            const packed_row = (try reader.get(a, key)) orelse return null;
+            break :load try manager.materializeStoredValueAlloc(a, key, packed_row);
+        } else change.next orelse return null;
+        var row = try ctx.readShadowRow(a, raw, specs.union_fields) orelse return null;
+        if (specs.artifact_names.len == 0) return row;
+
+        const values = try artifactValuesFromReaderAlloc(a, reader, change.key, specs.artifact_names, specs.artifacts, null);
+        const projected = try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{});
+        if (projected.object.count() != 0) {
+            try row.object.put(a, "_artifacts", projected);
+        } else {
+            _ = row.object.swapRemove("_artifacts");
+        }
+        return row;
+    }
+};
 
 /// Graph edge artifacts (field-derived or generated) as edge changes.
 fn appendDerivedEdgesAlloc(a: Allocator, edges: *std.ArrayListUnmanaged(notices.EdgeChange), list_alloc: Allocator, keys: []const []const u8) !void {
@@ -335,6 +716,31 @@ const reconcile_position = PageCursor{ .key = meta_prefix ++ "reconcile_cursor",
 const shadow_position = PageCursor{ .key = meta_prefix ++ "shadows_cursor", .generation_key = meta_prefix ++ "shadows_generation" };
 const reconcile_settled_key = "\x00\x00__metadata__:context_dependency:reconcile_settled";
 
+/// Positions and settled markers only describe the receiver's old range.
+/// Invalidate before importing anything. A partial transfer or retry must
+/// never leave the old cursor pointing beyond unprocessed donor rows.
+pub fn resetMergeProgress(alloc: Allocator, donor: store.Reader, receiver: *docstore_mod.DocStore) !void {
+    const current = receiver.get(alloc, shadows_complete_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    defer if (current) |value| alloc.free(value);
+    const keep_complete = if (current) |value| blk: {
+        const incoming = (try donor.get(alloc, shadows_complete_key)) orelse break :blk false;
+        defer alloc.free(incoming);
+        break :blk std.mem.eql(u8, value, incoming);
+    } else true;
+    const keys = [_][]const u8{
+        shadow_position.key,
+        shadow_position.generation_key,
+        reconcile_position.key,
+        reconcile_position.generation_key,
+        reconcile_settled_key,
+        shadows_complete_key,
+    };
+    try receiver.putBatch(&.{}, if (keep_complete) keys[0 .. keys.len - 1] else &keys);
+}
+
 /// Several recovery pages or topology changes can run at the same replay
 /// position. Reserve the next outbox sequence with the page itself. Each
 /// lane uses its own ordinal range (separate from pre-upgrade entries) and
@@ -363,7 +769,7 @@ pub const MaintenanceOutbox = enum(u32) {
 };
 
 fn readsGenerated(manager: anytype, batch: anytype) bool {
-    if (!manager.hasContextDependents() or !manager.contextReadsGenerated()) return false;
+    if (!manager.contextReadsGenerated()) return false;
     return batch.changed_artifact_keys.len != 0 or batch.deleted_keys.len != 0 or batch.graph_writes.len != 0;
 }
 
@@ -411,8 +817,45 @@ pub fn captureSources(alloc: Allocator, manager: anytype, apply: anytype) !notic
     defer apply.unlockSharedFrom(@returnAddress());
     const declared = try manager.contextDeclarationsAlloc(alloc);
     defer alloc.free(declared);
-    return notices.buildSourceSpecs(alloc, manager.context_table_id, declared);
+    return buildSourcesLocked(alloc, manager, declared);
 }
+
+/// Borrow encoded document prefixes from the replay batch. Only decode
+/// distinct owners of referenced streams, even for large chunk fan-outs.
+const GeneratedInputs = struct {
+    prefixes: []const []const u8 = &.{},
+    rows: []const notices.RowChange = &.{},
+    edges: []const []const u8 = &.{},
+
+    fn collect(a: Allocator, scratch: Allocator, specs: *const notices.SourceSpecs, batch: anytype) !GeneratedInputs {
+        if (specs.isEmpty() or (specs.artifact_names.len == 0 and !specs.generated_edges)) return .{};
+        var docs = std.StringArrayHashMapUnmanaged(void).empty;
+        var edges = std.ArrayListUnmanaged([]const u8).empty;
+        var name_scratch = std.ArrayListUnmanaged(u8).empty;
+        defer name_scratch.deinit(scratch);
+        inline for (.{ batch.changed_artifact_keys, batch.deleted_keys }) |keys| for (keys) |key| {
+            if (internal_keys.isGraphEdgeArtifactKey(key)) {
+                if (specs.generated_edges) try edges.append(a, key);
+                continue;
+            }
+            if (specs.artifact_names.len == 0 or !internal_keys.isInternalUserKey(key)) continue;
+            const term = internal_keys.findComponentTerminator(key, 1) orelse continue;
+            const prefix = key[0 .. term + 2];
+            if (docs.contains(prefix)) continue;
+            const stream = (try internal_keys.decodeArtifactNameScratch(&name_scratch, scratch, key)) orelse continue;
+            for (specs.artifact_names) |name| if (std.mem.eql(u8, name, stream)) {
+                try docs.put(a, prefix, {});
+                break;
+            };
+        };
+        const rows = try a.alloc(notices.RowChange, docs.count());
+        for (docs.keys(), rows) |prefix, *row| {
+            const body = prefix[1 .. prefix.len - 2];
+            row.* = .{ .key = try internal_keys.decodeBodyView(body) orelse try internal_keys.decodeBodyAlloc(a, body), .next = null };
+        }
+        return .{ .prefixes = docs.keys(), .rows = rows, .edges = edges.items };
+    }
+};
 
 /// Stage notices for artifacts and generated edges changed by a committed
 /// generated record. Next values are the shadow's document fields with the
@@ -421,7 +864,11 @@ pub fn stageGenerated(alloc: Allocator, primary: *docstore_mod.DocStore, manager
     var specs = try captureSources(alloc, manager, apply);
     defer specs.deinit();
     const replicated = manager.context_replication != null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const inputs = try GeneratedInputs.collect(arena.allocator(), alloc, &specs, batch);
     const Pass = struct {
+        inputs: GeneratedInputs,
         manager: @TypeOf(manager),
         specs: *const notices.SourceSpecs,
         sequence: u64,
@@ -431,65 +878,29 @@ pub fn stageGenerated(alloc: Allocator, primary: *docstore_mod.DocStore, manager
         marker: ?[]const u8,
         fn run(p: *anyopaque, alloc_: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
-            try planGenerated(alloc_, reader, plan, self.manager, self.specs, self.sequence, self.batch);
+            try planGenerated(alloc_, reader, plan, self.manager, self.specs, self.sequence, self.batch, self.inputs);
             if (self.marker) |key| try plan.delete(key);
         }
     };
-    var pass = Pass{ .manager = manager, .specs = &specs, .sequence = sequence, .batch = batch, .marker = if (replicated) null else marker };
+    var pass = Pass{ .inputs = inputs, .manager = manager, .specs = &specs, .sequence = sequence, .batch = batch, .marker = if (replicated) null else marker };
     // Replicated: the leader proposes the shadows and notices so every
     // replica applies the same plan (followers never stage them locally).
-    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run });
+    try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .generated_prefixes = inputs.prefixes });
     // A collector only queues the proposal. Until it applies a crash or
     // conflict still needs the intent, which reconciliation will settle.
     if (replicated and active_collector == null) try primary.putBatch(&.{}, &.{marker});
 }
 
-fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, manager: anytype, specs: *const notices.SourceSpecs, sequence: u64, batch: anytype) !void {
-    if (specs.isEmpty() or (specs.artifact_names.len == 0 and !specs.generated_edges)) return;
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var docs = std.StringArrayHashMapUnmanaged(void).empty;
-    var edge_keys = std.ArrayListUnmanaged([]const u8).empty;
-    inline for (.{ batch.changed_artifact_keys, batch.deleted_keys }) |keys| for (keys) |key| {
-        if (internal_keys.isGraphEdgeArtifactKey(key)) {
-            try edge_keys.append(a, key);
-            continue;
-        }
-        const ref = (artifact_ids.decodeArtifactRefAlloc(a, key) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        }) orelse continue;
-        for (specs.artifact_names) |name| if (std.mem.eql(u8, name, ref.name)) {
-            try docs.put(a, ref.document_id, {});
-            break;
-        };
-    };
-    var changes = std.ArrayListUnmanaged(notices.RowChange).empty;
-    for (docs.keys()) |doc| {
-        const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc, specs.artifact_names);
-        const shadow = try reader.get(a, try notices.shadowKeyAlloc(a, doc));
-        var base: std.json.Value = load: {
-            if (shadow) |raw| if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {
-                if (try ctx.readShadowRow(a, raw[32..], specs.union_fields)) |row| break :load row;
-            };
-            // A shadow for a previous declaration cannot supply the newly
-            // consumed fields. Reproject the document under the new spec.
-            const doc_key = try internal_keys.documentKeyAlloc(a, doc);
-            if (try reader.get(a, doc_key)) |raw| {
-                if (try ctx.readShadowRow(a, raw, specs.union_fields)) |row| break :load row;
-            }
-            break :load .{ .object = .empty };
-        };
-        try base.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
-        try changes.append(a, .{ .key = doc, .next = try std.json.Stringify.valueAlloc(a, base, .{}) });
-    }
+fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, manager: anytype, specs: *const notices.SourceSpecs, sequence: u64, batch: anytype, inputs: GeneratedInputs) !void {
+    if (inputs.rows.len == 0 and !specs.generated_edges) return;
     const complete = try shadowsComplete(alloc, reader, specs.fields_digest);
-    const staged = try notices.planStageNotices(alloc, reader, plan, specs, specs.table_id, sequence, 0x4000_0000, changes.items, complete);
+    const staged = try notices.planStageRows(alloc, reader, plan, specs, specs.table_id, sequence, 0x4000_0000, inputs.rows, complete, ShadowProjection{ .generated = manager });
     if (specs.generated_edges) {
         var edges = std.ArrayListUnmanaged(notices.EdgeChange).empty;
         defer edges.deinit(alloc);
-        try appendDerivedEdgesAlloc(a, &edges, alloc, edge_keys.items);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        try appendDerivedEdgesAlloc(arena.allocator(), &edges, alloc, inputs.edges);
         for (batch.graph_writes) |e| try edges.append(alloc, .{ .graph_index = e.index_name, .source = e.source, .target = e.target, .edge_type = e.edge_type, .artifact_derived = true });
         _ = try notices.planStageEdgeNotices(alloc, plan, specs, specs.table_id, sequence, staged.next_ordinal, edges.items);
     }
@@ -553,7 +964,6 @@ pub const ScannedPage = struct {
 /// the next pass after the deferred proposal applied).
 pub fn reconcilePage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, sequence: u64, page: ScannedPage, done: bool, markers: *const PendingMarkers) !void {
     const Pass = struct {
-        manager: @TypeOf(manager),
         specs: *const notices.SourceSpecs,
         rows: []const notices.RowChange,
         sequence: u64,
@@ -561,14 +971,11 @@ pub fn reconcilePage(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
         markers: *const PendingMarkers,
         fn run(p: *anyopaque, a: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
             if (!self.specs.isEmpty()) {
-                const changes = try logicalPage(arena.allocator(), reader, self.manager, self.specs, self.rows);
                 const lane = MaintenanceOutbox.reconcile;
                 const seq = try lane.reserve(a, reader, plan, self.sequence);
                 const complete = try shadowsComplete(a, reader, self.specs.fields_digest);
-                const staged = try notices.planStageNotices(a, reader, plan, self.specs, self.specs.table_id, seq, @backingInt(lane), changes, complete);
+                const staged = try notices.planStageRows(a, reader, plan, self.specs, self.specs.table_id, seq, @backingInt(lane), self.rows, complete, ShadowProjection{});
                 if (self.done and self.markers.edges and self.specs.generated_edges)
                     try notices.planRecoverGeneratedEdges(a, plan, self.specs, seq, staged.next_ordinal);
             }
@@ -576,18 +983,8 @@ pub fn reconcilePage(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             if (self.done) try plan.put(reconcile_settled_key, &self.markers.digest);
         }
     };
-    var pass = Pass{ .manager = manager, .specs = specs, .rows = page.rows, .sequence = sequence, .done = done, .markers = markers };
+    var pass = Pass{ .specs = specs, .rows = page.rows, .sequence = sequence, .done = done, .markers = markers };
     try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .page = page });
-}
-
-fn logicalPage(a: Allocator, reader: store.Reader, manager: anytype, specs: *const notices.SourceSpecs, rows: []const notices.RowChange) ![]const notices.RowChange {
-    if (specs.artifact_names.len == 0) return rows;
-    const result = try a.alloc(notices.RowChange, rows.len);
-    for (rows, result) |row, *dest| dest.* = .{
-        .key = row.key,
-        .next = if (row.next) |raw| try logicalRowAlloc(a, reader, manager, row.key, raw, specs) else null,
-    };
-    return result;
 }
 
 /// Freeze a bounded set of replica-local crash intents BEFORE scanning the
@@ -691,26 +1088,30 @@ pub fn shadowResumeAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, spec
 
 /// Write the page, its cursor and the covered field digest atomically for
 /// local and replicated owners alike.
-pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, page: ScannedPage, persist_cursor: bool, complete: bool) !usize {
+pub fn backfillShadowPage(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, specs: *const notices.SourceSpecs, page: ScannedPage, complete: bool) !usize {
     if (specs.isEmpty()) return 0;
     const Pass = struct {
-        manager: @TypeOf(manager),
         specs: *const notices.SourceSpecs,
         rows: []const notices.RowChange,
-        persist_cursor: bool,
         complete: bool,
         written: usize = 0,
         fn run(p: *anyopaque, a: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(p));
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            const logical = try logicalPage(arena.allocator(), reader, self.manager, self.specs, self.rows);
-            self.written = try notices.planBackfillShadows(a, reader, plan, self.specs, logical);
-            if (self.persist_cursor) try shadow_position.stage(plan, self.specs.fields_digest, if (self.complete) null else self.rows[self.rows.len - 1].key);
-            if (self.complete) try plan.put(shadows_complete_key, &self.specs.fields_digest);
+            self.written = try notices.planBackfillRows(a, reader, plan, self.specs, self.rows, ShadowProjection{});
+            try shadow_position.stage(plan, self.specs.fields_digest, if (self.complete) null else self.rows[self.rows.len - 1].key);
+            if (self.complete) {
+                try plan.put(shadows_complete_key, &self.specs.fields_digest);
+            } else if (self.written != 0) {
+                // A partial pass can overwrite shadows from the last
+                // completed declaration. Reverting to it must rescan.
+                if (try reader.get(a, shadows_complete_key)) |old| {
+                    defer a.free(old);
+                    if (!std.mem.eql(u8, old, &self.specs.fields_digest)) try plan.delete(shadows_complete_key);
+                }
+            }
         }
     };
-    var pass = Pass{ .manager = manager, .specs = specs, .rows = page.rows, .persist_cursor = persist_cursor, .complete = complete };
+    var pass = Pass{ .specs = specs, .rows = page.rows, .complete = complete };
     try planAndCommit(alloc, primary, manager, .{ .ptr = &pass, .plan_fn = Pass.run, .page = page });
     return pass.written;
 }
@@ -759,12 +1160,23 @@ fn SourceCache(comptime Manager: type) type {
         fn lookupFn(p: *anyopaque, artifact: []const u8, spec: ctx.Digest) ?*const ctx.Source {
             const self: *@This() = @ptrCast(@alignCast(p));
             if (self.configs.getPtr(artifact)) |c| return c.findSpec(spec);
-            const entry = self.manager.getEnrichment(.asset, artifact) orelse return null;
-            if (entry.context_sources_json.len == 0) return null;
-            const config = ctx.parseStoredJson(self.alloc, entry.context_sources_json) catch return null;
-            self.configs.put(self.alloc, entry.name, config) catch {
-                var c = config;
-                c.deinit();
+            // A catalog writer can be waiting for dependency work. On
+            // contention skip residual pruning and invalidate conservatively.
+            if (!self.manager.catalog_mutex.tryLockShared()) return null;
+            var config = blk: {
+                defer self.manager.catalog_mutex.unlockShared();
+                const entry = self.manager.getEnrichment(.asset, artifact) orelse return null;
+                if (entry.context_sources_json.len == 0) return null;
+                break :blk ctx.parseStoredJson(self.alloc, entry.context_sources_json) catch return null;
+            };
+            // Both the catalog entry and the decoded notice may disappear
+            // before the next lookup. Own the key with the parsed sources.
+            const name = config.arena.allocator().dupe(u8, artifact) catch {
+                config.deinit();
+                return null;
+            };
+            self.configs.put(self.alloc, name, config) catch {
+                config.deinit();
                 return null;
             };
             return self.configs.getPtr(artifact).?.findSpec(spec);
@@ -961,9 +1373,9 @@ pub fn deleteOutboxEntries(alloc: Allocator, primary: *docstore_mod.DocStore, ke
 pub fn ackOutbox(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, keys: []const []const u8, values: []const []const u8, acks: []const []const u8) !void {
     if (keys.len == 0) return;
     const replication = manager.context_replication orelse return deleteOutboxEntries(alloc, primary, keys, values);
-    if (!replication.isOwner()) return error.ContextDependencyNotOwner;
     // Deferred: the host acknowledges after it delivered.
     if (active_collector != null) return;
+    if (!replication.isOwner()) return error.ContextDependencyNotOwner;
     if (acks.len != keys.len) return error.InvalidContextDependencyCommand;
     manager.lockContextProposals();
     defer manager.unlockContextProposals();
@@ -1023,6 +1435,8 @@ pub const Replication = struct {
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, command: command_mod.Command) anyerror!void,
     /// Whether this replica currently leads the group.
     is_owner_fn: *const fn (ptr: *anyopaque) bool,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, []const u8, command_mod.Command) anyerror!void = null,
 
     pub fn propose(self: Replication, alloc: Allocator, command: command_mod.Command) !void {
         return NativeBoundary.call("propose", self.callback_dispatch, self.propose_fn, .{ self.ptr, alloc, command });
@@ -1038,6 +1452,7 @@ pub const Replication = struct {
 /// outputs of a superseded pass.
 pub const Planner = struct {
     page: ?ScannedPage = null,
+    generated_prefixes: []const []const u8 = &.{},
     ptr: *anyopaque,
     plan_fn: *const fn (ptr: *anyopaque, alloc: Allocator, reader: store.Reader, plan: *store.Plan) anyerror!void,
     reset_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) void = null,
@@ -1109,6 +1524,21 @@ pub const Collector = struct {
 
 pub threadlocal var active_collector: ?*Collector = null;
 
+/// Local generated plans run after releasing apply. Observe each owner
+/// before any point read or shared chunk scan. Primary, artifact and
+/// shadow mutations advance this revision atomically, even across ABA.
+const GeneratedGuard = struct {
+    const Read = struct { key: document_revision.Key, revision: u64 };
+    reads: []Read,
+
+    fn validate(ptr: *anyopaque, _: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
+        const self: *const GeneratedGuard = @ptrCast(@alignCast(ptr));
+        for (self.reads) |read| {
+            if (try document_revision.load(txn, read.key) != read.revision) return error.ContextDependencyConflict;
+        }
+    }
+};
+
 /// Plan and commit one context-dependency change. Locally: under the
 /// dependency lock, as one atomic batch. Replicated: only on the leader, as
 /// a proposal carrying the exact effects and the recorded read set, which
@@ -1116,7 +1546,6 @@ pub threadlocal var active_collector: ?*Collector = null;
 /// re-plans. Followers never mutate dependency state.
 pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, planner: Planner) !void {
     if (manager.context_replication) |replication| {
-        if (!replication.isOwner()) return error.ContextDependencyNotOwner;
         if (active_collector) |collector| {
             // Deferred: one plan, proposed by the host after the owner call.
             var state = try StoreReader.init(primary);
@@ -1135,6 +1564,9 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             try collector.addCommand(command);
             return;
         }
+        const work: ?[]u8 = if (replication.begin_work_fn) |begin| try begin(replication.ptr, alloc) else null;
+        defer if (work) |scope| alloc.free(scope);
+        if (work == null and !replication.isOwner()) return error.ContextDependencyNotOwner;
         manager.lockContextProposals();
         defer manager.unlockContextProposals();
         var attempt: usize = 0;
@@ -1147,13 +1579,19 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
             if (planner.page) |page| try page.checkRows(alloc, &recorder);
             var plan = store.Plan.init(alloc);
             defer plan.deinit();
-            try planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan);
+            planner.plan_fn(planner.ptr, alloc, recorder.reader(), &plan) catch |err| {
+                if (err != error.ContextDependencyConflict or planner.page != null or attempt + 1 == max_plan_attempts) return err;
+                continue;
+            };
             if (plan.isEmpty()) return;
             var command = try recorder.commandAlloc(&plan);
             var rebuilds_arena = std.heap.ArenaAllocator.init(alloc);
             defer rebuilds_arena.deinit();
             if (planner.rebuilds_fn) |rebuilds| command.rebuilds = try command_mod.rebuildsAlloc(rebuilds_arena.allocator(), rebuilds(planner.ptr));
-            try replication.propose(alloc, command);
+            if (work) |scope| {
+                const submit = replication.propose_work_fn orelse return error.ContextDependencyNotOwner;
+                try submit(replication.ptr, alloc, scope, command);
+            } else try replication.propose(alloc, command);
             var check = try StoreReader.init(primary);
             defer check.deinit();
             if (try command_mod.wasApplied(alloc, check.reader(), command)) return;
@@ -1162,16 +1600,35 @@ pub fn planAndCommit(alloc: Allocator, primary: *docstore_mod.DocStore, manager:
     }
     manager.lockContextDependencies();
     defer manager.unlockContextDependencies();
-    var state = try StoreReader.init(primary);
-    defer state.deinit();
-    var plan = store.Plan.init(alloc);
-    defer plan.deinit();
-    try planner.plan_fn(planner.ptr, alloc, state.reader(), &plan);
-    // Rebuilds become durable intents in the same commit as the state they
-    // follow from (the debounce entries they drain, the notices they apply),
-    // so a crash before the caller journals them never loses one.
-    if (planner.rebuilds_fn) |rebuilds| try planRebuildIntents(alloc, &plan, rebuilds(planner.ptr));
-    try commitPlan(alloc, primary, &plan, planner.page);
+    var generated = GeneratedGuard{ .reads = try alloc.alloc(GeneratedGuard.Read, planner.generated_prefixes.len) };
+    defer alloc.free(generated.reads);
+    for (planner.generated_prefixes, generated.reads) |prefix, *read| {
+        read.key = document_revision.keyForPhysical(prefix) orelse return error.InvalidInternalUserKey;
+    }
+    var page = planner.page;
+    for (0..max_plan_attempts) |attempt| {
+        var state = try StoreReader.init(primary);
+        defer state.deinit();
+        for (generated.reads) |*read| read.revision = try document_revision.load(&state.probe, read.key);
+        var plan = store.Plan.init(alloc);
+        defer plan.deinit();
+        try planner.plan_fn(planner.ptr, alloc, state.reader(), &plan);
+        // Journal a durable intent in the same commit as the dependency state.
+        if (planner.rebuilds_fn) |rebuilds| try planRebuildIntents(alloc, &plan, rebuilds(planner.ptr));
+        const guard: ?docstore_mod.DocStore.TransactionalGuard = if (page) |*scanned|
+            .{ .ptr = scanned, .validate = ScannedPage.validate }
+        else if (generated.reads.len != 0)
+            .{ .ptr = &generated, .validate = GeneratedGuard.validate }
+        else
+            null;
+        commitPlan(alloc, primary, &plan, guard) catch |err| {
+            if (err != error.ContextDependencyConflict or generated.reads.len == 0 or attempt + 1 == max_plan_attempts) return err;
+            if (planner.reset_fn) |reset| reset(planner.ptr, alloc);
+            continue;
+        };
+        return;
+    }
+    unreachable;
 }
 
 fn planRebuildIntents(alloc: Allocator, plan: *store.Plan, refs: []const enrichment_types.GeneratedEnrichmentRef) !void {
@@ -1184,13 +1641,12 @@ fn planRebuildIntents(alloc: Allocator, plan: *store.Plan, refs: []const enrichm
     }
 }
 
-fn commitPlan(alloc: Allocator, primary: *docstore_mod.DocStore, plan: *const store.Plan, scanned: ?ScannedPage) !void {
+fn commitPlan(alloc: Allocator, primary: *docstore_mod.DocStore, plan: *const store.Plan, guard: ?docstore_mod.DocStore.TransactionalGuard) !void {
     if (plan.isEmpty()) return;
     const writes = try alloc.alloc(docstore_mod.KVPair, plan.puts.count());
     defer alloc.free(writes);
     for (plan.puts.keys(), plan.puts.values(), writes) |key, value, *w| w.* = .{ .key = key, .value = value };
-    if (scanned) |page| {
-        var guard = page;
-        _ = try primary.putBatchWithPromotionsReplayAndBuiltWrite(null, writes, plan.deletes.keys(), &.{}, null, null, .{ .ptr = &guard, .validate = ScannedPage.validate });
+    if (guard) |check| {
+        _ = try primary.putBatchWithPromotionsReplayAndBuiltWrite(null, writes, plan.deletes.keys(), &.{}, null, null, check);
     } else try primary.putBatch(writes, plan.deletes.keys());
 }

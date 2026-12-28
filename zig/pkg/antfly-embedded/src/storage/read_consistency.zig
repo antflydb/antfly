@@ -174,7 +174,7 @@ pub const ReadSafetyBarrier = struct {
         try self.vtable.wait_read_safe(self.ptr, group_id, request_ctx);
     }
     pub fn waitReadSafeControlled(self: ReadSafetyBarrier, group_id: u64, request_ctx: []const u8, controls: Controls) !void {
-        if (controls.cancellation.isCancelled()) return error.Canceled;
+        try controls.cancellation.check();
         if (controls.timeout_ms == 0) return error.Timeout;
         if (self.vtable.wait_read_safe_controlled) |wait| {
             try wait(self.ptr, group_id, request_ctx, controls);
@@ -183,7 +183,7 @@ pub const ReadSafetyBarrier = struct {
             // Production quorum owners expose the controlled capability.
             try self.waitReadSafe(group_id, request_ctx);
         }
-        if (controls.cancellation.isCancelled()) return error.Canceled;
+        try controls.cancellation.check();
     }
 };
 
@@ -403,6 +403,37 @@ pub const FeatureReads = struct {
         try self.prepareScanWithConsistency(group_id, from_key, to_key, opts, .read_index);
     }
 };
+
+test "storage.read_consistency. scoped expiry at a read barrier preserves the deadline error" {
+    const Fixture = struct {
+        expired: bool = false,
+        calls: usize = 0,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.expired) return error.DeadlineExceeded;
+        }
+
+        fn wait(ptr: *anyopaque, _: u64, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.expired = true;
+        }
+    };
+    var fixture: Fixture = .{};
+    const barrier: ReadSafetyBarrier = .{
+        .ptr = &fixture,
+        .vtable = &.{ .wait_read_safe = Fixture.wait },
+    };
+    const controls: ReadSafetyBarrier.Controls = .{
+        .cancellation = .{ .ptr = &fixture, .check_fn = Fixture.check },
+    };
+
+    try std.testing.expectError(error.DeadlineExceeded, barrier.waitReadSafeControlled(1, "", controls));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectError(error.DeadlineExceeded, barrier.waitReadSafeControlled(1, "", controls));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
 
 test "native local frozen cut proves actual sequence and owner without inventing raft positions" {
     const descriptor: @import("../common/topology_records.zig").RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 4 };

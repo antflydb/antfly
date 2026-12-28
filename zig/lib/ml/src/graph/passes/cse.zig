@@ -168,6 +168,37 @@ pub fn eliminate(allocator: std.mem.Allocator, graph: *const Graph) !CseResult {
 
 // ── Hashing ───────────────────────────────────────────────────────────
 
+/// Hashes a value through its defined parts only: a tagged union's active
+/// tag and payload, a struct's fields, an array's elements. The bytes of a
+/// union past its active payload and a struct's padding are undefined, so
+/// hashing the raw bytes made equal ops hash apart and CSE nondeterministic.
+/// Floats hash by bit pattern; pointers and slices by address, as
+/// `std.meta.eql` compares them.
+fn hashValue(h: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names) |name| hashValue(h, @field(value, name)),
+        .@"union" => |info| {
+            if (info.tag_type == null) @compileError("CSE cannot hash an untagged union: " ++ @typeName(T));
+            std.hash.autoHash(h, std.meta.activeTag(value));
+            switch (value) {
+                inline else => |payload| hashValue(h, payload),
+            }
+        },
+        .array => for (value) |element| hashValue(h, element),
+        .optional => if (value) |inner| {
+            std.hash.autoHash(h, true);
+            hashValue(h, inner);
+        } else std.hash.autoHash(h, false),
+        .float => std.hash.autoHash(h, @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(value))),
+        .pointer => |info| if (info.size == .slice) {
+            std.hash.autoHash(h, @intFromPtr(value.ptr));
+            std.hash.autoHash(h, value.len);
+        } else std.hash.autoHash(h, @intFromPtr(value)),
+        else => std.hash.autoHash(h, value),
+    }
+}
+
 fn nodeHash(n: *const Node, redirect: []const NodeId) u64 {
     var h = std.hash.Wyhash.init(0xa7b3c1d9);
 
@@ -177,7 +208,7 @@ fn nodeHash(n: *const Node, redirect: []const NodeId) u64 {
         // active discriminator and its typed result for training regions.
         std.hash.autoHash(&h, n.op.fused_training);
         std.hash.autoHash(&h, n.output_shape);
-    } else h.update(std.mem.asBytes(&n.op));
+    } else hashValue(&h, n.op);
 
     // Hash resolved inputs.
     for (n.getInputs()) |inp| {
@@ -196,7 +227,7 @@ fn nodesEqual(graph: *const Graph, a_id: NodeId, b_id: NodeId, redirect: []const
     if (a.op == .fused_training or b.op == .fused_training) {
         if (a.op != .fused_training or b.op != .fused_training or
             a.op.fused_training != b.op.fused_training or !std.meta.eql(a.output_shape, b.output_shape)) return false;
-    } else if (!std.mem.eql(u8, std.mem.asBytes(&a.op), std.mem.asBytes(&b.op))) return false;
+    } else if (!std.meta.eql(a.op, b.op)) return false;
 
     // Same number of inputs?
     if (a.num_inputs != b.num_inputs) return false;

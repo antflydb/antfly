@@ -52,7 +52,15 @@ NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 # these public models when the generator follows the schema's field order.
 KEYWORD_ONLY_FIELDS = {
     "inference_read_request": ("task", "detector"),
-    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware", "detector"),
+    "document_extraction_ocr_config": (
+        "caption_format",
+        "caption_revision",
+        "content_aware",
+        "detector",
+        "preserve_from",
+        "compare_with",
+        "recovery_render",
+    ),
     "aggregation_request": ("from_",),
     "extraction_object": ("extraction_provenance",),
     "extraction_response": ("model_attribution",),

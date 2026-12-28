@@ -1314,6 +1314,48 @@ test "source control bounds accepted backlog without weakening original pending 
     try std.testing.expect(state.pending != null);
 }
 
+pub fn cutoverAuthorityMatches(
+    record: anytype,
+    expected: @TypeOf(record),
+) bool {
+    return record.table_id == expected.table_id and
+        record.source_ordinal == expected.source_ordinal and
+        record.cutover_intent_id == expected.cutover_intent_id and
+        record.cutover_authority_id == expected.cutover_authority_id and
+        std.mem.eql(
+            u8,
+            &record.cutover_config_fingerprint,
+            &expected.cutover_config_fingerprint,
+        ) and
+        std.mem.eql(
+            u8,
+            &record.cutover_provider_identity,
+            &expected.cutover_provider_identity,
+        ) and
+        std.mem.eql(u8, record.source_kind, expected.source_kind) and
+        std.mem.eql(u8, record.external_table, expected.external_table) and
+        std.mem.eql(u8, record.slot_name, expected.slot_name) and
+        std.mem.eql(u8, record.publication_name, expected.publication_name);
+}
+
+pub fn cutoverRetirementMatches(
+    record: anytype,
+    expected: @TypeOf(record),
+) bool {
+    return record.retired_cutover_authority_id ==
+        expected.retired_cutover_authority_id and
+        std.mem.eql(
+            u8,
+            record.retired_slot_name,
+            expected.retired_slot_name,
+        ) and
+        std.mem.eql(
+            u8,
+            record.retired_publication_name,
+            expected.retired_publication_name,
+        );
+}
+
 /// Bind scoped admission to the exact managed slot incarnation as well as
 /// the PostgreSQL instance. A new cutover on the same instance needs a handoff.
 pub fn nativeSourceProviderBinding(status: anytype) ![32]u8 {
@@ -1353,6 +1395,8 @@ pub fn nativeBootstrapSourceId(table_id: u64, ordinal: u32, definition: Digest) 
 /// its writer transaction before closing legacy intake.
 pub const ProducerCounts = std.StringHashMapUnmanaged(usize);
 
+pub const routeStorageTable = @import("antfly_local_sources").api_stored_destination_authorization.routeStorageTable;
+
 pub fn nativeProducerCounts(a: A, scratch: A, tables: anytype, context: anytype) !ProducerCounts {
     var counts: ProducerCounts = .empty;
     for (tables) |table| {
@@ -1371,9 +1415,8 @@ pub fn nativeProducerCounts(a: A, scratch: A, tables: anytype, context: anytype)
             if (routes != .array) return error.InvalidSourceControl;
             for (routes.array.items) |route| {
                 if (route != .object) return error.InvalidSourceControl;
-                const target = route.object.get("target_table") orelse return error.InvalidSourceControl;
-                if (target != .string or target.string.len == 0) return error.InvalidSourceControl;
-                try countNativeProducer(a, &counts, target.string);
+                const target = routeStorageTable(route) catch return error.InvalidSourceControl;
+                try countNativeProducer(a, &counts, target);
             }
         }
     }
@@ -1399,9 +1442,8 @@ pub fn sourceMayWriteNativeDestination(source: std.json.Value, default_table: []
     var may_write = false;
     for (routes.array.items) |route| {
         if (route != .object) return error.InvalidReplicationSourceConfig;
-        const target = route.object.get("target_table") orelse return error.InvalidReplicationSourceConfig;
-        if (target != .string or target.string.len == 0) return error.InvalidReplicationSourceConfig;
-        may_write = may_write or std.mem.eql(u8, target.string, destination);
+        const target = try routeStorageTable(route);
+        may_write = may_write or std.mem.eql(u8, target, destination);
     }
     return may_write;
 }
@@ -1538,11 +1580,20 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void
 }
 
 pub fn mutateOnServiceConfirmed(svc: anytype, a: A, write: Write, request: anytype, comptime return_state: bool) !?std.json.Parsed(State) {
+    return mutateObservedOnService(svc, a, write, request, return_state, {});
+}
+
+pub fn mutateOnServiceGuarded(svc: anytype, a: A, write: Write, request: anytype, guard: anytype) !void {
+    _ = try mutateObservedOnService(svc, a, write, request, false, guard);
+}
+
+fn mutateObservedOnService(svc: anytype, a: A, write: Write, request: anytype, comptime return_state: bool, guard: anytype) !?std.json.Parsed(State) {
     try write.validate();
     try request.ensureActive();
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, requiredProtocol(write.mutation));
     try svc.ensureLinearizableReadWithContext(request);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    if (comptime @TypeOf(guard) != void) try guard.check(a, store, svc.metadata_group_id);
     const bytes = try store.getSourceControl(a, svc.metadata_group_id, write.table_id, write.source_id);
     defer a.free(bytes);
     var before = try parse(a, bytes);
@@ -1564,8 +1615,13 @@ pub fn mutateOnServiceConfirmed(svc: anytype, a: A, write: Write, request: anyty
     const expected = try encode(arena.allocator(), next);
     const command = try encodeWrite(arena.allocator(), write);
     try request.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_source_control = command });
-    svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    const Service = @TypeOf(svc.*);
+    if (comptime @hasDecl(Service, "commitSourceControlWithContext")) {
+        try svc.commitSourceControlWithContext(command, request);
+    } else {
+        const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_source_control = command });
+        svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    }
     const observed = try store.getSourceControl(a, svc.metadata_group_id, write.table_id, write.source_id);
     defer a.free(observed);
     if (!std.mem.eql(u8, expected, observed)) return error.MetadataMutationOutcomeUnknown;

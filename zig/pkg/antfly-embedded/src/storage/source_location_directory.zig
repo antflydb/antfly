@@ -17,7 +17,9 @@
 //! remain authoritative. Queries never allocate while holding this mutex.
 const std = @import("std");
 const lsm = @import("lsm_backend/mod.zig");
-const publication = @import("generation_publication.zig");
+const source_control = @import("source_vector_control.zig");
+const Control = source_control.Buffer;
+const max_directory_bytes = source_control.Name.SOURCE_DIRECTORY.maxPayloadBytes();
 
 pub const Directory = struct {
     pub const Location = struct { generation: u64, shard: u32 };
@@ -25,6 +27,7 @@ pub const Directory = struct {
     mutex: std.atomic.Mutex = .unlocked,
     entries: std.AutoHashMap([32]u8, Location),
     generation: u64 = 0,
+    owner: ?lsm.WalProtection = null,
     bytes_written: u64 = 0,
     dirty_entries: u64 = 0,
     publications: u64 = 0,
@@ -38,6 +41,7 @@ pub const Directory = struct {
         return self;
     }
     pub fn deinit(self: *Directory) void {
+        if (self.owner) |*scope| scope.deinit();
         self.entries.deinit();
         self.alloc.destroy(self);
     }
@@ -111,8 +115,10 @@ pub const Directory = struct {
     pub fn load(self: *Directory, storage: lsm.Storage, root: []const u8) !void {
         const path = try std.fs.path.join(self.alloc, &.{ root, "SOURCE_DIRECTORY" });
         defer self.alloc.free(path);
-        const bytes = try storage.readFileAlloc(self.alloc, path, 256 * 1024 * 1024);
-        defer self.alloc.free(bytes);
+        const owner = if (self.owner) |*scope| scope else null;
+        var data = try Control.read(self.alloc, storage, path, owner, max_directory_bytes);
+        defer data.deinit();
+        const bytes = data.bytes;
         if (bytes.len < 48 or !std.mem.eql(u8, bytes[0..8], "AFVSDR01") or (bytes.len - 48) % 44 != 0) return error.InvalidSourceDirectory;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes[40..], &digest, .{});
@@ -127,8 +133,12 @@ pub const Directory = struct {
     pub fn save(self: *Directory, storage: lsm.Storage, root: []const u8) !void {
         self.lock();
         defer self.mutex.unlock();
-        const bytes = try self.alloc.alloc(u8, 48 + @as(usize, self.entries.count()) * 44);
-        defer self.alloc.free(bytes);
+        const owner = if (self.owner) |*scope| scope else null;
+        const size = try std.math.add(usize, 48, try std.math.mul(usize, self.entries.count(), 44));
+        if (size > max_directory_bytes) return error.SourceDirectoryTooLarge;
+        var data = try Control.init(self.alloc, owner, size);
+        defer data.deinit();
+        const bytes = data.bytes;
         @memcpy(bytes[0..8], "AFVSDR01");
         std.mem.writeInt(u64, bytes[40..48], self.generation, .little);
         var it = self.entries.iterator();
@@ -141,7 +151,7 @@ pub const Directory = struct {
         std.crypto.hash.sha2.Sha256.hash(bytes[40..], bytes[8..40], .{});
         const path = try std.fs.path.join(self.alloc, &.{ root, "SOURCE_DIRECTORY" });
         defer self.alloc.free(path);
-        try publication.publishControlFile(self.alloc, storage, path, bytes);
+        try data.publish(storage, path, owner);
         self.bytes_written += bytes.len;
         self.publications += 1;
         self.dirty_entries = 0;

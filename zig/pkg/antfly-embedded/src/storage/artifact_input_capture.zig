@@ -37,6 +37,12 @@ fn stageReplayFrontier(txn: anytype, key: []const u8, sequence: ?u64) !void {
     } else if (previous != null) try txn.delete(key);
 }
 
+pub const DagMergeCopy = struct {
+    source: @import("db/merge_page_contract.zig").Source,
+    receiver: @import("db/doc_identity_namespace.zig").Namespace,
+    transition_id: u64,
+};
+
 pub const Capture = struct {
     /// Borrowed only for this physical writer attempt. Set by trusted ingress,
     /// never inferred from stored artifact flags or imported metadata.
@@ -44,7 +50,7 @@ pub const Capture = struct {
     allocator: ?std.mem.Allocator = null,
     checked: bool = false,
     selected: ?publication.Authority = null,
-    documents: std.StringHashMapUnmanaged(void) = .empty,
+    documents: std.StringHashMapUnmanaged(bool) = .empty,
     artifacts: std.StringHashMapUnmanaged(void) = .empty,
     artifact_owners: std.StringHashMapUnmanaged(void) = .empty,
     raft_marker: ?[16]u8 = null,
@@ -59,10 +65,14 @@ pub const Capture = struct {
     dag_publication_fenced: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
+    dag_merge_copy: ?DagMergeCopy = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
     dag_rows: dag_effects.FieldPreimages = .empty,
     dag_source_mutation: bool = false,
+    /// Borrowed for one reclamation page after checking the tombstone and
+    /// installed catalogs in this same writer.
+    retired_graph_index: ?[]const u8 = null,
     dag_fence_changed: bool = false,
     staging: bool = false,
     staged: bool = false,
@@ -203,7 +213,7 @@ pub const Capture = struct {
             }
             return;
         }
-        if (keys.isStoredDocumentRowKey(key)) {
+        if (self.dag_merge_copy == null and keys.isStoredDocumentRowKey(key)) {
             const bound = self.dag_field_bindings orelse try publication.LocalDagBinding.hasFieldBindings(txn);
             self.dag_field_bindings = bound;
             if (bound and !self.dag_rows.contains(key)) {
@@ -221,7 +231,11 @@ pub const Capture = struct {
                 self.dag_graph_key_bytes += key.len + size;
             }
         }
-        if (keys.isGraphEdgeArtifactKey(key)) {
+        const retired_graph_artifact = if (self.retired_graph_index) |name|
+            value == null and keys.matchesGraphArtifactIndexName(key, name)
+        else
+            false;
+        if (self.dag_merge_copy == null and !retired_graph_artifact and keys.isGraphEdgeArtifactKey(key)) {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
@@ -268,7 +282,9 @@ pub const Capture = struct {
             defer if (owned) alloc.free(document);
             const owner = try self.artifact_owners.getOrPut(alloc, document);
             if (!owner.found_existing) owned = false;
-            if (self.selected == null) return;
+            // A withdrawn graph name has no live publication revision to
+            // advance. Keep the intent and DAG source fences for reclamation.
+            if (self.selected == null or retired_graph_artifact) return;
             // Chunk reconstruction pages fence an entire root/unit stream,
             // including insertions and deletions beyond their current cursor.
             // The manifest need not exist: its revision is a prefix witness,
@@ -302,6 +318,8 @@ pub const Capture = struct {
         errdefer alloc.free(document);
         const result = try self.documents.getOrPut(alloc, document);
         if (result.found_existing) alloc.free(document);
+        if (!result.found_existing) result.value_ptr.* = false;
+        if (value == null and keys.isStoredDocumentRowKey(key)) result.value_ptr.* = true;
     }
 
     /// Collect the final topology-relevant preimages and afterimages from
@@ -386,7 +404,13 @@ pub const Capture = struct {
             if (self.dag_fence_changed) return error.GraphConstraintBusy;
             try DagSourceFence.requireWritable(txn);
         }
-        if (self.dag_expected_source) |expected| {
+        if (self.dag_merge_copy) |copy| {
+            // Only the ordered merge page planner can supply a copy
+            // witness. Its rows already contributed to the surviving
+            // authority. Recheck the binding within this physical commit.
+            if (self.dag_expected_source != null or copy.source.dag_enrollment == null) return error.InvalidMergePage;
+            try copy.source.requireDagReceiver(self.allocator orelse std.heap.page_allocator, txn, copy.transition_id, copy.receiver, .ordered);
+        } else if (self.dag_expected_source) |expected| {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
             var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
@@ -523,11 +547,27 @@ pub const Capture = struct {
         // helpers. Keep projection frontiers in this same writer transaction.
         // An unsequenced mutation invalidates the shortcut conservatively.
         if (self.documents.count() != 0) try stageReplayFrontier(txn, &keys.primary_source_revision_key, replay_sequence);
-        var iter = self.documents.keyIterator();
-        while (iter.next()) |document| {
+        const Layout = @import("db/artifact_coverage_layout.zig").Layout;
+        var layout: ?Layout = null;
+        defer if (layout) |*value| value.deinit();
+        var iter = self.documents.iterator();
+        while (iter.next()) |entry| {
+            const document = entry.key_ptr;
             try txn.put(&publication.inputRevisionKey(expected.namespace, document.*), &encoded);
             try txn.put(&publication.materializationRevisionKey(expected.namespace, document.*), &materialization);
             _ = try @import("db/artifact_producer_obligations.zig").mark(self.allocator orelse return error.ArtifactCatalogCorrupt, txn, expected, document.*, position);
+            if (entry.value_ptr.*) {
+                // A delete can be followed by a replacement in this same
+                // transaction. Validate absence of both row representations.
+                const alloc = self.allocator orelse return error.ArtifactCatalogCorrupt;
+                const tombstone = publication.capturePrimaryTombstoneSource(alloc, txn, expected.namespace, document.*) catch |err| switch (err) {
+                    error.EnrichmentSourceChanged => continue,
+                    else => return err,
+                };
+                defer alloc.free(tombstone.document_key);
+                if (layout == null) layout = try Layout.prepare(alloc, try @import("db/artifact_inventory.zig").catalogs(txn), expected);
+                try layout.?.retire(alloc, txn, tombstone.document_key);
+            }
         }
         var invalidated = self.invalidate_empty_windows.keyIterator();
         while (invalidated.next()) |key| txn.delete(key) catch |err| switch (err) {
@@ -578,7 +618,43 @@ pub const Capture = struct {
 
 test "ordered artifact inventory input capture requires same transaction authority and distinguishes native clocks" {
     const Fake = struct {
+        const Cursor = struct {
+            const Row = struct { key: []const u8, value: []const u8 };
+            store: *const Store,
+            key: ?[]const u8 = null,
+
+            pub fn seekAtOrAfter(self: *@This(), lower: []const u8) !?Row {
+                return self.seek(lower, true);
+            }
+
+            pub fn next(self: *@This()) !?Row {
+                return self.seek(self.key orelse return null, false);
+            }
+
+            fn seek(self: *@This(), lower: []const u8, inclusive: bool) ?Row {
+                var best: ?Row = null;
+                var entries = self.store.values.iterator();
+                while (entries.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    const order = std.mem.order(u8, key, lower);
+                    if (order == .lt or (order == .eq and !inclusive)) continue;
+                    if (best) |row| if (std.mem.order(u8, key, row.key) != .lt) continue;
+                    best = .{ .key = key, .value = entry.value_ptr.* };
+                }
+                self.key = if (best) |row| row.key else null;
+                return best;
+            }
+
+            pub fn close(_: *@This()) void {}
+        };
+
+        const Store = @This();
         values: std.StringHashMap([]u8),
+
+        pub fn openPhysicalCursorAdapter(self: *const Store) !Cursor {
+            return .{ .store = self };
+        }
+
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.values.fetchRemove(key)) |entry| {
                 std.testing.allocator.free(entry.key);
@@ -688,6 +764,14 @@ test "ordered artifact inventory input capture requires same transaction authori
         try chunk_capture.touch(alloc, &txn, extraction_head, null);
         // Head and member changes deduplicate the same stream witness.
         try std.testing.expectEqual(@as(usize, 8), chunk_capture.artifacts.count());
+        // A vector attached to a media window advances its own producer's
+        // scope and replay frontier, including for binary stream names.
+        const window = try keys.mediaWindowKeyAlloc(alloc, unit_zero, 9);
+        defer alloc.free(window);
+        const vector = try keys.derivedEmbeddingArtifactKeyAlloc(alloc, window, "v\x00s");
+        defer alloc.free(vector);
+        try chunk_capture.touch(alloc, &txn, vector, null);
+        try std.testing.expect(chunk_capture.artifacts.contains(vector));
         try std.testing.expectEqual(@as(usize, 1), chunk_capture.artifact_owners.count());
         if (kind == .raft) {
             var marker: [16]u8 = undefined;
@@ -700,6 +784,13 @@ test "ordered artifact inventory input capture requires same transaction authori
         const chunks_frontier = try keys.artifactSourceRevisionKeyAlloc(alloc, "chunks");
         defer alloc.free(chunks_frontier);
         try std.testing.expectEqual(@as(u64, 41), std.mem.readInt(u64, (try txn.get(chunks_frontier))[0..8], .big));
+        const vector_frontier = try keys.artifactSourceRevisionKeyAlloc(alloc, "v\x00s");
+        defer alloc.free(vector_frontier);
+        try std.testing.expectEqual(@as(u64, 41), std.mem.readInt(u64, (try txn.get(vector_frontier))[0..8], .big));
+        try std.testing.expectEqualDeep(
+            try publication.artifactRevision(&txn, namespace, vector),
+            try publication.producerScopeRevision(&txn, namespace, "doc", "v\x00s"),
+        );
         // Artifact publication cannot impersonate a primary write.
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
         const reopened_work = (try obligations.lookupWork(alloc, &txn, active, "doc")).?;
@@ -774,6 +865,22 @@ test "ordered artifact inventory input capture requires same transaction authori
 
         // A direct physical primary deletion, outside a DB append helper,
         // still fences consumers at its exact replay sequence.
+        // No embedding artifact exists for a skipped source. The primary
+        // delete must withdraw its credit even without a producer mutation.
+        const inventory = @import("db/artifact_inventory.zig");
+        const epoch = @import("db/artifact_coverage_epoch.zig");
+        const catalog = "AIDX\x02\x00\x00\x00\x01\x00\x00\x00" ++
+            "\x01\x00\x00\x00g\x01\x02\x00\x00\x00{}\x07\x00\x00\x00\x00\x00\x00\x00";
+        try txn.put(inventory.index_key, catalog);
+        var layout = try @import("db/artifact_coverage_layout.zig").Layout.prepare(alloc, .{ .indexes = catalog }, active);
+        defer layout.deinit();
+        try std.testing.expect(try layout.initializeEmpty(&txn));
+        const skip_key = try epoch.marker(alloc, active, "g", 7, "doc");
+        defer alloc.free(skip_key);
+        const skip_count = try epoch.counter(alloc, active, "g", 7, "skipped");
+        defer alloc.free(skip_count);
+        try txn.put(skip_key, "skipped");
+        try txn.put(skip_count, &.{ 2, 0, 0, 0, 0, 0, 0, 0 });
         var deletion: Capture = .{};
         defer deletion.deinit(alloc);
         std.mem.writeInt(u64, &replay_next, 44, .little);
@@ -789,6 +896,9 @@ test "ordered artifact inventory input capture requires same transaction authori
             try deletion.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
         }
         try deletion.stage(&txn, false);
+        try std.testing.expectError(error.NotFound, txn.get(skip_key));
+        try layout.retire(alloc, &txn, "doc");
+        try std.testing.expectEqual(@as(u64, 1), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(skip_count)));
         try std.testing.expectEqual(@as(u64, 43), std.mem.readInt(u64, (try txn.get(&keys.primary_source_revision_key))[0..8], .big));
         // The earlier unsequenced write to the same stream revoked its
         // marker; a later primary event cannot manufacture that proof.
@@ -797,6 +907,9 @@ test "ordered artifact inventory input capture requires same transaction authori
         // An unsequenced replacement must revoke the scoped shortcut.
         var replacement: Capture = .{};
         defer replacement.deinit(alloc);
+        try txn.put(skip_key, "skipped");
+        try txn.put(skip_count, &.{ 2, 0, 0, 0, 0, 0, 0, 0 });
+        try replacement.touch(alloc, &txn, document, null);
         try replacement.touch(alloc, &txn, document, "replacement");
         try txn.put(document, "replacement");
         if (kind == .raft) {
@@ -806,6 +919,8 @@ test "ordered artifact inventory input capture requires same transaction authori
             try replacement.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
         }
         try replacement.stage(&txn, false);
+        try std.testing.expectEqualStrings("skipped", try txn.get(skip_key));
+        try std.testing.expectEqual(@as(u64, 2), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(skip_count)));
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
 
         // Seed-only replacement and removal leave the primary row unchanged.

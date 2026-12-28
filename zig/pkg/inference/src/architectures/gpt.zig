@@ -1120,6 +1120,8 @@ pub const DecodeContext = struct {
     sliding_window: usize = 0,
     attn_or_mask: ?[]const u8 = null,
     frame_visibility_on_sliding_layers: bool = false,
+    /// Visible spans of a prompt's sliding-window prefill (`AttentionContext.visible_spans`).
+    visible_spans: ?[]const [2]u32 = null,
     kv_cache: ?KvCacheView = null,
     kv_manager: ?*runtime.kv.manager.KvManager = null,
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
@@ -1212,6 +1214,59 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
         if (plan) |p| {
             try std.testing.expect(p.stats.guided_forwards >= 1);
             std.debug.print("gpt plain kv plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.segments, p.stats.nodes, p.stats.eager_calls });
+        }
+    }
+}
+
+test "GPT greedy planned steps choose the eager argmax with and without the fused head" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
+}
+
+test "GPT greedy planned steps choose the eager argmax with and without the fused head on CUDA" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
+}
+
+fn checkGreedyTokenSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0, 1, 1 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |fused| {
+        var cache = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        const forward_cb = plan.backend();
+        {
+            const ctx = DecodeContext{ .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .plain_kv = &cache };
+            plan.begin(plan_mod.key("gpt-greedy-prefill", &.{2}));
+            const logits = try forward(&forward_cb, a, cfg, ids[0..2], 1, 2, &ctx);
+            a.free(logits);
+            try plan.end();
+            cache.positions = 2;
+        }
+        for (2..ids.len) |position| {
+            const ctx = DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &cache };
+            plan.beginStep(plan_mod.key("gpt-greedy-step", &.{@intFromBool(fused)}), position, position + 1);
+            const chosen = (try forwardGreedyTokenTensor(&forward_cb, a, cfg, .{ .id = ids[position] }, 1, &ctx, fused)) orelse {
+                plan.abandon();
+                return error.SkipZigTest;
+            };
+            const token = try plan.detach(chosen);
+            try plan.end();
+            defer cb.free(token);
+            const got = try resolveGreedyDeviceTokenTensor(&cb, a, token);
+            const want = try fixture.eager(cb, cfg, ids[0 .. position + 1]);
+            defer a.free(want);
+            try std.testing.expectEqual(activations.argmaxSuppressedInPlace(want, cfg.suppressTokenIds()), got);
+            cache.positions += 1;
         }
     }
 }
@@ -1503,6 +1558,47 @@ pub fn forwardLogitsTensor(
         &deepseek_v4_decode_context_storage,
     );
     return (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, effective_decode_context, ple_vectors)).logits;
+}
+
+/// The final-norm hidden rows of `input_ids` (the LM head's input), with the
+/// same arithmetic `forwardLogitsTensor` takes before its head. A speculative
+/// verify step keeps these rows: the row that chose a token is the drafter's
+/// next input.
+pub fn forwardFinalHiddenRows(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+) !CT {
+    const hidden_size = config.hidden_size;
+    const query_seq_len = actualQuerySeqLen(seq_len, decode_context);
+    const total = batch * query_seq_len;
+    const embed_w = try getEmbeddingWeight(cb, config);
+    defer cb.free(embed_w);
+    const embedded = try cb.embeddingLookup(embed_w, input_ids, total, hidden_size);
+    const hidden = try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, total, hidden_size);
+    const ple_vectors = try computePleVectors(cb, allocator, config, input_ids, hidden, total);
+    defer if (ple_vectors) |pv| cb.free(pv);
+    const result = try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors);
+    return result.hidden;
+}
+
+/// The final-norm hidden rows of prepared input embeddings and their
+/// per-layer inputs (`forwardFinalHiddenRows` after its lookups).
+pub fn forwardFinalHiddenRowsFromEmbeddings(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    hidden: CT,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    ple_vectors: ?CT,
+) !CT {
+    return (try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors)).hidden;
 }
 
 /// Run embeddings and transformer layers for KV/cache side effects without
@@ -1829,7 +1925,11 @@ pub const StepInput = union(enum) { id: i64, tensor: CT };
 
 /// One greedy decode step (batch 1, one query row) that leaves its token on
 /// the device, where the next step's embedding reads it, so no host read
-/// sits between steps. Null when the backend has no device argmax.
+/// sits between steps. With `fused_head`, the head and the argmax run as
+/// one backend entry where the backend has one for the head's storage
+/// (CUDA's fused Q6_K/Q4_0 head, which A4B's eager decode takes), else as
+/// the projection then `argmaxTokenTensor`. Null when the backend has no
+/// device argmax.
 pub fn forwardGreedyTokenTensor(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -1837,10 +1937,25 @@ pub fn forwardGreedyTokenTensor(
     input: StepInput,
     seq_len: usize,
     decode_context: ?*const DecodeContext,
+    fused_head: bool,
 ) !?CT {
-    const logits = switch (input) {
-        .id => |id| try forwardLogitsTensor(cb, allocator, config, &[_]i64{id}, 1, seq_len, decode_context),
-        .tensor => |token| logits: {
+    const hidden_result = switch (input) {
+        .id => |id| hidden: {
+            const ids = [_]i64{id};
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            const embedded = try cb.embeddingLookup(embed_w, &ids, 1, config.hidden_size);
+            const hidden = try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, 1, config.hidden_size);
+            const ple_vectors = computePleVectors(cb, allocator, config, &ids, hidden, 1) catch |err| {
+                cb.free(hidden);
+                return err;
+            };
+            defer if (ple_vectors) |pv| cb.free(pv);
+            var deepseek_v4_decode_context_storage: DecodeContext = undefined;
+            const effective_decode_context = deepSeekV4DecodeContextWithInputIds(config, &ids, 1, seq_len, actualQuerySeqLen(seq_len, decode_context), decode_context, &deepseek_v4_decode_context_storage);
+            break :hidden try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, effective_decode_context, ple_vectors);
+        },
+        .tensor => |token| hidden: {
             const embed_w = try getEmbeddingWeight(cb, config);
             defer cb.free(embed_w);
             const hidden = (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, token, 1, config.hidden_size)) orelse return null;
@@ -1849,11 +1964,25 @@ pub fn forwardGreedyTokenTensor(
                 return err;
             };
             defer if (ple_vectors) |pv| cb.free(pv);
-            break :logits (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors)).logits;
+            break :hidden try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors);
         },
     };
+    defer cb.free(hidden_result.hidden);
+    if (fused_head and fusedGreedyHeadEnabled()) {
+        if (try tryGreedyLastTokenTensorFastPathFromFinalHidden(cb, config, hidden_result)) |token| return token;
+    }
+    const lm_w = try getLmHeadWeight(cb, config);
+    defer cb.free(lm_w);
+    const logits = try cb.linearNoBias(hidden_result.hidden, lm_w, hidden_result.total_rows, config.hidden_size, config.vocab_size);
     defer cb.free(logits);
     return cb.argmaxTokenTensor(logits, config.vocab_size, config.suppressTokenIds());
+}
+
+/// `ANTFLY_GPT_FUSED_GREEDY_HEAD=0` keeps a greedy step's head and argmax
+/// apart (`forwardGreedyTokenTensor`).
+fn fusedGreedyHeadEnabled() bool {
+    if (comptime is_freestanding) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_GPT_FUSED_GREEDY_HEAD", true);
 }
 
 pub fn forwardGreedyLastTokenTensorOnlyFromTokenTensor(
@@ -8342,7 +8471,15 @@ fn decoderBlockImpl(
     var qk_already_roped = paged_heads != null or projected.prepared_rope;
     var fused_q_rope: ?CT = null;
     var fused_k_rope: ?CT = null;
-    if (paged_heads == null and !shares_kv and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    // A Gemma 4 assistant's layers read their keys from the target's donor
+    // layers: only the queries take the fused norm, RoPE and scale. Without
+    // it each layer reshapes its normed queries through the host and scales
+    // them in a call of its own, two segment breaks a layer under a plan.
+    // Planned steps only (`plain_kv`), which read the donor rows and take
+    // no keys.
+    const fuse_queries_only = shares_kv and config.gemma4_mtp_assistant and
+        decode_context != null and decode_context.?.plain_kv != null;
+    if (paged_heads == null and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
@@ -8350,6 +8487,10 @@ fn decoderBlockImpl(
         const q_scale = if (config.global_head_dim != 0) @sqrt(@as(f32, @floatFromInt(head_dim))) else 1.0;
         fused_q_rope = try maybeApplyQKHeadNormRope(cb, allocator, config, Q, total, num_heads * head_dim, layer, "q", head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, total, consecutive_pairs, q_scale, &name_buf);
         if (fused_q_rope == null) break :fused_blk;
+        if (fuse_queries_only) {
+            qk_already_roped = true;
+            break :fused_blk;
+        }
         fused_k_rope = try maybeApplyQKHeadNormRope(cb, allocator, config, K, total, num_kv_heads * head_dim, layer, "k", head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, total, consecutive_pairs, 1.0, &name_buf);
         if (fused_k_rope == null) {
             if (fused_q_rope) |tensor| freeTensorWithCleanup(cb, tensor, raw_overrides.cleanup);
@@ -10206,6 +10347,12 @@ fn reshape2dOwnedWithCleanup(
 
     const reshaped = (try cb.reshape2d(tensor, rows, cols)) orelse return error.ReshapeFailed;
     defer freeTensorWithCleanup(cb, reshaped, cleanup);
+    // A planned step copies the rows on the device: the host round trip
+    // ends a plan segment (a Gemma 4 assistant's normed queries, whose
+    // clone the Metal backend declines, broke every draft layer's segment).
+    if (decode_context) |dc| if (dc.plain_kv != null or dc.plain_kv_batch != null) {
+        return try cb.sliceRows2D(allocator, reshaped, 0, rows, cols);
+    };
     return try cloneTensorMaterialized(cb, allocator, reshaped);
 }
 
@@ -13026,9 +13173,12 @@ fn setLayerAttentionWindow(attention: *ops.AttentionContext, config: Config, lay
     attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
     // Gemma 4 applies frame visibility on sliding layers. Global layers
     // retain the causal mask for every modality.
-    if (attention.sliding_window == 0) if (decode_context) |context| {
-        if (context.frame_visibility_on_sliding_layers) attention.attn_or_mask = null;
-    };
+    if (attention.sliding_window == 0) {
+        attention.visible_spans = null;
+        if (decode_context) |context| {
+            if (context.frame_visibility_on_sliding_layers) attention.attn_or_mask = null;
+        }
+    }
 }
 
 test "Gemma 4 frame visibility is omitted only on global layers" {
@@ -13046,6 +13196,20 @@ test "Gemma 4 frame visibility is omitted only on global layers" {
     setLayerAttentionWindow(&sliding, cfg, 0, &decode);
     try std.testing.expectEqual(@as(usize, 1024), sliding.sliding_window);
     try std.testing.expectEqualSlices(u8, &mask, sliding.attn_or_mask.?);
+}
+
+test "Gemma 4 visible spans travel to sliding layers' attention calls only" {
+    const cfg = Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024, .sliding_window_pattern = 2 };
+    const spans = [_][2]u32{ .{ 3, 9 }, .{ 12, 20 } };
+    const decode = DecodeContext{ .total_sequence_len = 24, .query_sequence_len = 24, .kv_sequence_len = 24, .visible_spans = &spans };
+    var sliding = attentionContext(24, &decode);
+    setLayerAttentionWindow(&sliding, cfg, 0, &decode);
+    try std.testing.expectEqual(@as(usize, 1024), sliding.sliding_window);
+    try std.testing.expectEqualSlices([2]u32, &spans, sliding.visible_spans.?);
+    var global = attentionContext(24, &decode);
+    setLayerAttentionWindow(&global, cfg, 1, &decode);
+    try std.testing.expectEqual(@as(usize, 0), global.sliding_window);
+    try std.testing.expect(global.visible_spans == null);
 }
 
 fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.AttentionContext {
@@ -13072,6 +13236,7 @@ fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.A
         .decoder_runtime_resident_kv_position_offset = dc.decoder_runtime_resident_kv_position_offset,
         .sliding_window = dc.sliding_window,
         .attn_or_mask = dc.attn_or_mask,
+        .visible_spans = dc.visible_spans,
         .kv_manager = dc.kv_manager,
         .kv_storage = dc.kv_storage,
         .kv_batch = dc.kv_batch,
@@ -15289,10 +15454,7 @@ pub fn getModelWeight(cb: *const ComputeBackend, config: Config, name: []const u
     if (config.weight_prefix.len != 0 and std.mem.startsWith(u8, name, "model.")) {
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
-        return cb.getWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => getModelWeightUnprefixedFallback(cb, name),
-            else => err,
-        };
+        return cb.getWeight(prefixed);
     }
     return getModelWeightUnprefixedFallback(cb, name);
 }
@@ -15303,10 +15465,7 @@ pub fn getModelEmbeddingWeight(cb: *const ComputeBackend, config: Config, name: 
     if (config.weight_prefix.len != 0 and std.mem.startsWith(u8, name, "model.")) {
         var buf: [256]u8 = undefined;
         const prefixed = try maybePrefixedModelName(config, name, &buf);
-        return cb.getEmbeddingWeight(prefixed) catch |err| switch (err) {
-            error.MissingWeight, error.WeightNotFound => getModelEmbeddingWeightUnprefixed(cb, name),
-            else => err,
-        };
+        return cb.getEmbeddingWeight(prefixed);
     }
     return getModelEmbeddingWeightUnprefixed(cb, name);
 }
@@ -18273,11 +18432,12 @@ test "GPT weight lookup missing aliases tying and optional bias preserve exact l
         probe = .{ .paths = &.{ "model.layers.0.block_sparse_moe.packed.w1.weight", "layers.0.block_sparse_moe.packed.w1.weight", "model.layers.0.block_sparse_moe.experts.0.w1.weight" }, .failures = &.{ missing, missing, null } };
         cb.free((try optionalMoeExpertWeight(&cb, cfg, 0, 0, "w1", &name)).?);
         try probe.check(3, 0);
-        probe = .{ .paths = &.{ "language.norm.weight", "model.norm.weight", "norm.weight" }, .failures = &.{ missing, missing, null } };
+        // A prefixed name that is missing stays missing.
+        probe = .{ .paths = &.{"language.norm.weight"}, .failures = &.{missing} };
         var prefixed = cfg;
         prefixed.weight_prefix = "language";
-        cb.free(try getModelWeight(&cb, prefixed, "model.norm.weight"));
-        try probe.check(3, 0);
+        try std.testing.expectError(missing, getModelWeight(&cb, prefixed, "model.norm.weight"));
+        try probe.check(1, 0);
         probe = .{ .paths = &.{ "model.layers.0.block_sparse_moe.gate.input_scale", "layers.0.block_sparse_moe.gate.input_scale" }, .failures = &.{ missing, missing } };
         try std.testing.expectEqual(input, try scaleMoeRouterInput(&cb, cfg, input, 4, 0, &name, true));
         try probe.check(2, 0);

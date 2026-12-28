@@ -26,7 +26,7 @@ const reads = native.storage_db_group_source_reads;
 const work = native.storage_db_group_source_worker;
 const Member = native.storage_db_group_sources.Member;
 const A = std.mem.Allocator;
-pub fn collect(job: anytype, a: A, definition: work.Definition, partition: native.storage_db_group_source_index.Partition, ordinal: i64, routes: catalog.RoutedSpanSnapshot, io: std.Io, comptime check: anytype) !work.FanIn {
+pub fn collect(job: anytype, a: A, definition: work.Definition, partition: native.storage_db_group_source_index.Partition, ordinal: i64, routes: catalog.RoutedSpanSnapshot, io: std.Io, comptime check: anytype, comptime lookup: anytype) !work.FanIn {
     const Job = @TypeOf(job);
     const Task = struct {
         job: Job,
@@ -49,8 +49,7 @@ pub fn collect(job: anytype, a: A, definition: work.Definition, partition: nativ
         fn read(self: *@This()) !void {
             const owned = self.arena.allocator();
             const route = self.routes.routes[self.route_index];
-            var source = self.job.server.read_source.source();
-            source.route_fence = self.routes.fenceAt(self.route_index);
+            const fence = self.routes.fenceAt(self.route_index);
             var query = contract.Query{ .action = .partition, .artifact = self.definition.artifact, .definition = self.definition.definition, .group = self.partition.group, .segment = self.partition.segment, .cell = self.partition.cell, .ordinal = self.ordinal, .max_bytes = contract.max_partition_bytes };
             var revision: ?u64 = null;
             var members: std.ArrayList(Member) = .empty;
@@ -58,9 +57,9 @@ pub fn collect(job: anytype, a: A, definition: work.Definition, partition: nativ
             while (true) {
                 try check(self.job);
                 const request = try std.json.Stringify.valueAlloc(owned, query, .{});
-                var response = (try source.lookupGroupLocal(owned, route.group_id, self.job.table, "", .{ .group_source_query_json = request, .execution_deadline_ns = self.job.budget.deadline_ns, .execution_io = self.job.budget.io, .cancellation = .fromAtomic(&self.job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
-                defer response.deinit(owned);
-                const page = try std.json.parseFromSliceLeaky(reads.SourcePage, owned, response.json, .{ .allocate = .alloc_always });
+                const response = try lookup(self.job, owned, fence, "", request, .read_index);
+                defer owned.free(response);
+                const page = try std.json.parseFromSliceLeaky(reads.SourcePage, owned, response, .{ .allocate = .alloc_always });
                 var namespace: [24]u8 = undefined;
                 std.mem.writeInt(u64, namespace[0..8], route.identity_namespace.table_id, .big);
                 std.mem.writeInt(u64, namespace[8..16], route.identity_namespace.shard_id, .big);

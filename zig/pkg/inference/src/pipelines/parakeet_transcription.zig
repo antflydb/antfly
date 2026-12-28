@@ -37,10 +37,28 @@ pub const Pipeline = struct {
     /// Without it a window is one segment with its own bounds.
     timestamps: bool = false,
 
+    /// The windows after the one transcribed next (`expectAhead`).
+    ahead: [max_ahead][]const f32 = undefined,
+    ahead_count: usize = 0,
+
+    /// Windows told ahead at most: with the coming one, a decode batch.
+    pub const max_ahead = @import("../architectures/parakeet.zig").max_tdt_batch - 1;
+
     /// Names the window after the one transcribed next, so its encoder
     /// forward overlaps that one's decode. Null for none.
     pub fn expectNext(self: *Pipeline, samples: ?[]const f32) void {
         self.next = samples;
+    }
+
+    /// Names the windows after the one transcribed next: when the model
+    /// holds none of them prepared, the coming call encodes them all and
+    /// decodes them in one batch with its own, and the calls that carry
+    /// them find their results waiting.
+    pub fn expectAhead(self: *Pipeline, windows: []const []const f32) void {
+        const count = @min(windows.len, max_ahead);
+        @memcpy(self.ahead[0..count], windows[0..count]);
+        self.ahead_count = count;
+        self.next = if (count != 0) windows[0] else null;
     }
 
     pub fn encodePromptText(_: *Pipeline, allocator: std.mem.Allocator, prompt: []const u8) ![]i32 {
@@ -75,6 +93,8 @@ pub const Pipeline = struct {
         // again by its own call: the copy does not outlive this one.
         const expected = self.next;
         self.next = null;
+        const ahead = self.ahead[0..self.ahead_count];
+        self.ahead_count = 0;
         var next_preprocess: ?@import("../backends/session.zig").RunPermit = null;
         defer if (next_preprocess) |*permit| permit.deinit();
         const next_resampled = if (expected) |next| if (rate != sample_rate and next.len <= @as(u64, sample_rate) * parakeet_session.window_seconds) ahead: {
@@ -91,14 +111,37 @@ pub const Pipeline = struct {
         const Tensor = backends.Tensor;
         // Once named, the owner goes with every window: the last one still
         // claims its forward.
-        const next_values: []const f32 = next_pcm orelse pcm[0..0];
+        // Several windows ahead go as one buffer and their lengths, at the
+        // model's rate only (a resampled recording names just the next).
+        var lengths: [max_ahead]i64 = undefined;
+        const joined: ?[]f32 = if (ahead.len > 1 and rate == sample_rate and self.ahead_owner != 0) join: {
+            var total: usize = 0;
+            for (ahead) |window| {
+                if (window.len > @as(u64, rate) * parakeet_session.window_seconds) break :join null;
+                total += window.len;
+            }
+            const bytes = total * @sizeOf(f32);
+            if (bytes > self.max_decode_working_bytes) break :join null;
+            const buffer = scratch.alloc(f32, total) catch break :join null;
+            var at: usize = 0;
+            for (ahead, lengths[0..ahead.len]) |window, *length| {
+                @memcpy(buffer[at..][0..window.len], window);
+                at += window.len;
+                length.* = @intCast(window.len);
+            }
+            break :join buffer;
+        } else null;
+        defer if (joined) |buffer| scratch.free(buffer);
+        const next_values: []const f32 = joined orelse next_pcm orelse pcm[0..0];
         const inputs = [_]Tensor{
             Tensor.borrowFloat32(scratch, "pcm", &.{ 1, @intCast(pcm.len) }, pcm),
             Tensor.borrowInt64(scratch, "output_token_limit", &.{1}, &.{limit}),
             Tensor.borrowFloat32(scratch, "next_pcm", &.{ 1, @intCast(next_values.len) }, next_values),
             Tensor.borrowInt64(scratch, "ahead_owner", &.{1}, &.{@as(i64, @bitCast(self.ahead_owner))}),
+            Tensor.borrowInt64(scratch, "next_lengths", &.{@intCast(ahead.len)}, lengths[0..ahead.len]),
         };
-        const outputs = runInTurn(self.session, inputs[0..if (self.ahead_owner == 0) 2 else 4], scratch, self.control) catch |err| {
+        const input_count: usize = if (self.ahead_owner == 0) 2 else if (joined != null) 5 else 4;
+        const outputs = runInTurn(self.session, inputs[0..input_count], scratch, self.control) catch |err| {
             if (err == error.InferenceOutputTokensExceeded) self.tokens_remaining = 0;
             return err;
         };

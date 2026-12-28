@@ -28,8 +28,7 @@ class RestoreJobResult:
 
         Attributes:
             restore (RestoreJobResultRestore | Unset): Present for a single-table restore result.
-            durability (RestoreJobResultDurability | Unset): Present when table publication is visible but filesystem
-                durability could not be confirmed.
+            durability (RestoreJobResultDurability | Unset): Table publication durability reported by the restore worker.
             status (RestoreJobResultStatus | Unset): Aggregate terminal status for a cluster restore.
             triggered_table_count (int | Unset):
             committed_table_count (int | Unset):

@@ -52,6 +52,7 @@ fn writeMode(value: anytype, stream: anytype, comptime compact: bool) @TypeOf(st
             try stream.endObject();
         },
         .@"union" => |info| {
+            if (@hasDecl(T, "nativeJsonProjection")) return writeMode(value.nativeJsonProjection(), stream, compact);
             if (info.tag_type == null) @compileError("integrity commands require tagged unions");
             try stream.beginObject();
             switch (value) {

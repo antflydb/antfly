@@ -18,7 +18,9 @@
 //! Canonical plan identity for a single QuePaxa data-group transition.
 const std = @import("std");
 const group_ids = @import("antfly_local_sources").common_group_ids;
-const Genesis = @import("initial_placement.zig").Genesis;
+const initial = @import("initial_placement.zig");
+const Genesis = initial.Genesis;
+const identity = @import("../replication/quepaxa_table_identity.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 pub const max_bytes = 128 * 1024;
@@ -65,6 +67,7 @@ pub const RepairQuery = struct {
     pub const Pool = struct { tenant_id: []const u8, node_ids: []const u64, partition_only: bool = false };
     after: ?[]const u8 = null,
     failures: []const StoreObservation = &.{},
+    rebalance: bool = false,
     // Local planning input. Never included in a committed plan or
     // interpreted at replica apply. Only reserved pools need to cross
     // the storage ABI. Keep credentials and request limits out of it.
@@ -126,6 +129,13 @@ pub const Plan = struct {
     predecessor_epoch: u64,
     predecessor: []const Genesis.Member,
     successor: []const Genesis.Member,
+    fk_reservation: @FieldType(Genesis, "fk_reservation") = null,
+    restore_origin: ?identity.RestoreOrigin = null,
+    split_reservation: @FieldType(Genesis, "split_reservation") = null,
+
+    pub fn jsonStringify(self: Plan, writer: anytype) !void {
+        try @import("initial_placement.zig").writePlacementJson(self, writer, &.{ "fk_reservation", "restore_origin", "split_reservation" });
+    }
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Plan) {
         if (bytes.len > max_bytes) return error.InvalidSuccessorPlan;
@@ -140,8 +150,10 @@ pub const Plan = struct {
             std.mem.allEqual(u8, &self.metadata_incarnation, 0) or
             self.application == 0 or self.predecessor_epoch == 0 or
             self.predecessor_epoch == std.math.maxInt(u64)) return error.InvalidSuccessorPlan;
+        if (self.restore_origin) |restored| restored.validateFor(self.table_id, self.group) catch
+            return error.InvalidSuccessorPlan;
         for ([_][]const Genesis.Member{ self.predecessor, self.successor }) |members| {
-            (Genesis{ .group_id = self.group, .table_id = self.table_id, .members = members }).validate() catch
+            self.assignment(members).validate() catch
                 return error.InvalidSuccessorPlan;
         }
         for (self.successor) |next| {
@@ -153,22 +165,45 @@ pub const Plan = struct {
         }
     }
 
+    pub fn applicationFor(self: Plan, table: []const u8) !u64 {
+        if (self.fk_reservation) |proof|
+            return identity.initialForeignKey(self.metadata_group, self.metadata_incarnation, self.table_id, table, proof);
+        if (self.restore_origin) |restored|
+            return restored.applicationId(self.metadata_group, self.metadata_incarnation, self.table_id, table);
+        if (self.split_reservation) |proof|
+            return identity.splitDestination(self.metadata_group, self.metadata_incarnation, self.table_id, table, proof, self.group);
+        return identity.routed(self.metadata_group, self.metadata_incarnation, self.table_id, table);
+    }
+
+    pub fn assignment(self: Plan, members: []const Genesis.Member) Genesis {
+        return .{
+            .group_id = self.group,
+            .table_id = self.table_id,
+            .members = members,
+            .fk_reservation = self.fk_reservation,
+            .restore_reservation = if (self.restore_origin) |origin| origin.reservation else null,
+            .split_reservation = self.split_reservation,
+        };
+    }
+
     pub fn matchesGenesis(self: Plan, genesis: Genesis) bool {
         return self.predecessor_epoch == 1 and self.matchesPredecessor(genesis);
     }
 
-    pub fn matchesPredecessor(self: Plan, assignment: Genesis) bool {
-        return self.matchesRoster(self.predecessor, assignment);
+    pub fn matchesPredecessor(self: Plan, genesis: Genesis) bool {
+        return self.matchesRoster(self.predecessor, genesis);
     }
 
     /// Check the complete ordered physical assignments, not just the voter IDs.
-    pub fn matchesSuccessor(self: Plan, assignment: Genesis) bool {
-        return self.matchesRoster(self.successor, assignment);
+    pub fn matchesSuccessor(self: Plan, genesis: Genesis) bool {
+        return self.matchesRoster(self.successor, genesis);
     }
 
     fn matchesRoster(self: Plan, members: []const Genesis.Member, genesis: Genesis) bool {
         if (self.table_id != genesis.table_id or self.group != genesis.group_id or
-            genesis.fk_reservation != null or genesis.restore_reservation != null or
+            !std.meta.eql(self.fk_reservation, genesis.fk_reservation) or
+            !std.meta.eql(self.assignment(members).restore_reservation, genesis.restore_reservation) or
+            !std.meta.eql(self.split_reservation, genesis.split_reservation) or
             members.len != genesis.members.len) return false;
         for (members, genesis.members) |expected, observed| {
             if (!std.meta.eql(expected, observed)) return false;
@@ -194,6 +229,25 @@ pub const Plan = struct {
                 writeInt(&hash, u128, member.root_incarnation);
                 hash.update(&member.root_public_key);
             }
+        }
+        if (self.fk_reservation) |proof| {
+            hash.update("initial-foreign-key-v1");
+            hash.update(&proof.plan_id);
+            hash.update(&proof.plan_digest);
+            writeInt(&hash, u64, proof.range_id);
+        }
+        if (self.restore_origin) |restored| {
+            hash.update("published-restore-v1");
+            hash.update(&restored.reservation.plan_id);
+            hash.update(&restored.reservation.plan_digest);
+            hash.update(&restored.scope_digest);
+            writeInt(&hash, u64, restored.target.range_id);
+        }
+        if (self.split_reservation) |split| {
+            hash.update("published-split-v1");
+            writeInt(&hash, u64, split.transition_id);
+            writeInt(&hash, u64, split.attempt_epoch);
+            writeInt(&hash, u64, split.source_group_id);
         }
         return hash.finalResult();
     }
@@ -253,7 +307,7 @@ pub const Serving = struct {
     ready: ReadyCut,
 
     pub fn genesis(self: Serving) Genesis {
-        return .{ .group_id = self.plan.group, .table_id = self.plan.table_id, .members = self.plan.successor };
+        return self.plan.assignment(self.plan.successor);
     }
 
     pub fn validate(self: Serving) !void {
@@ -264,19 +318,25 @@ pub const Serving = struct {
 
 pub const ReadyReceipt = struct {
     node_id: u64,
-    signature: [64]u8,
+    proof: @import("detached_proof.zig").ConsensusProof,
+
+    // Base64 public key, two signatures and JSON framing. This is separate
+    // from the small command sent to request staging.
+    pub const max_response_bytes = 12 * 1024;
 
     /// The caller holds the replica root and has verified durable application.
-    pub fn sign(ready: ReadyCut, member: Genesis.Member, root: signing.State) !ReadyReceipt {
+    pub fn sign(ready: ReadyCut, member: Genesis.Member, root: signing.State, pq: *const signing.PqIdentity) !ReadyReceipt {
         try ready.validate();
-        if (member.root_incarnation != root.root_incarnation or
+        if (member.root_incarnation != root.root_incarnation or pq.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &member.root_public_key, &root.public_key)) return error.WrongReplicaRoot;
-        return .{ .node_id = member.node_id, .signature = try root.sign(&ready.message(member.node_id)) };
+        return .{ .node_id = member.node_id, .proof = try @import("detached_proof.zig").ConsensusProof.sign(.quepaxa_successor_readiness, root, pq, ready.message(member.node_id)) };
     }
 
-    pub fn verify(self: ReadyReceipt, ready: ReadyCut, member: Genesis.Member) !void {
+    /// Checks cryptographic possession. The catalog separately pins the
+    /// supplied ML-DSA verifier to this physical root before publication.
+    pub fn verify(self: *const ReadyReceipt, ready: ReadyCut, member: Genesis.Member) !void {
         if (self.node_id != member.node_id) return error.InvalidSuccessorReadiness;
-        signing.verify(member.root_public_key, &ready.message(self.node_id), self.signature) catch
+        self.proof.verify(.quepaxa_successor_readiness, member.root_public_key, ready.message(self.node_id)) catch
             return error.InvalidSuccessorReadiness;
     }
 };
@@ -299,7 +359,7 @@ pub const Readiness = struct {
         if (self.receipts.len <= plan.successor.len / 2) return error.IncompleteSuccessorReadiness;
         if (self.receipts.len > plan.successor.len) return error.InvalidSuccessorReadiness;
         var seen: [255]bool = @splat(false);
-        for (self.receipts) |receipt| {
+        for (self.receipts) |*receipt| {
             const index = for (plan.successor, 0..) |member, index| {
                 if (receipt.node_id == member.node_id) break index;
             } else return error.InvalidSuccessorReadiness;
@@ -314,4 +374,57 @@ fn writeInt(hash: *Hash, comptime T: type, value: T) void {
     var bytes: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &bytes, value, .big);
     hash.update(&bytes);
+}
+
+test "QuePaxa successor plan binds published restore scope and preserves ordinary wire" {
+    const a = std.testing.allocator;
+    const members = [_]Genesis.Member{
+        .{ .node_id = 1, .store_id = 1, .root_incarnation = 11, .root_public_key = @splat(1) },
+        .{ .node_id = 2, .store_id = 2, .root_incarnation = 12, .root_public_key = @splat(2) },
+        .{ .node_id = 3, .store_id = 3, .root_incarnation = 13, .root_public_key = @splat(3) },
+        .{ .node_id = 4, .store_id = 4, .root_incarnation = 14, .root_public_key = @splat(4) },
+    };
+    var plan: Plan = .{
+        .metadata_group = group_ids.main_metadata_group_id,
+        .metadata_incarnation = @splat('a'),
+        .table_id = 42,
+        .group = 13,
+        .application = 9,
+        .predecessor_epoch = 1,
+        .predecessor = members[0..3],
+        .successor = members[1..],
+    };
+    const plain = try std.json.Stringify.valueAlloc(a, plan, .{});
+    defer a.free(plain);
+    for ([_][]const u8{ "fk_reservation", "restore_origin", "split_reservation" }) |field|
+        try std.testing.expect(std.mem.indexOf(u8, plain, field) == null);
+
+    plan.restore_origin = .{
+        .reservation = .{ .plan_id = @splat(6), .plan_digest = @splat(7) },
+        .scope_digest = @splat(5),
+        .target = .{ .table_id = 42, .shard_id = 13, .range_id = 1 },
+    };
+    const wire = try std.json.Stringify.valueAlloc(a, plan, .{});
+    defer a.free(wire);
+    const parsed = try Plan.decode(a, wire);
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(plan, parsed.value);
+
+    const ready = try ReadyCut.init(plan, .{ .index = 12, .hash = @splat(8) });
+    var serving: Serving = .{ .plan = plan, .ready = ready };
+    try serving.validate();
+    const next = serving.genesis();
+    try std.testing.expectEqualDeep(plan.restore_origin.?.reservation, next.restore_reservation.?);
+    try std.testing.expect(plan.matchesSuccessor(next));
+    serving.plan.restore_origin.?.reservation.plan_digest[0] ^= 1;
+    try std.testing.expect(!serving.plan.matchesSuccessor(next));
+    try std.testing.expectError(error.InvalidSuccessorReadiness, serving.validate());
+    serving.plan = plan;
+    serving.plan.restore_origin.?.scope_digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidSuccessorReadiness, serving.validate());
+    plan.restore_origin.?.scope_digest = @as([32]u8, @splat(0));
+    try std.testing.expectError(error.InvalidSuccessorPlan, plan.validate());
+    plan.restore_origin.?.scope_digest = @as([32]u8, @splat(5));
+    plan.fk_reservation = .{ .plan_id = @splat(6), .plan_digest = @splat(7), .child_table_id = 42, .range_id = 1 };
+    try std.testing.expectError(error.InvalidSuccessorPlan, plan.validate());
 }

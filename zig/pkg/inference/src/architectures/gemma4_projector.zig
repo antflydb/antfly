@@ -1137,6 +1137,9 @@ const ProjectorWeights = struct {
     /// The model-owned store when the request has one (its clamp-bound
     /// cache); null for callers that bring a bare GGUF store.
     owner: ?*ProjectorStore,
+    /// Run the Gemma 4 tower's backend ops even for a DiffusionGemma store
+    /// whose own requests take the source arithmetic (`PlannedTowerWeights`).
+    ops_tower: bool = false,
     entries: std.StringHashMapUnmanaged(CT) = .empty,
     compact_bf16_projections: std.StringHashMapUnmanaged(@import("../backends/metal_tensor.zig").MetalTensor) = .empty,
 
@@ -1145,12 +1148,12 @@ const ProjectorWeights = struct {
     }
 
     fn metalDiffusionSource(self: *const ProjectorWeights) bool {
-        return self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
+        return !self.ops_tower and self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
             @import("diffusion_gemma_mps_reference.zig").active();
     }
 
     fn diffusionSource(self: *const ProjectorWeights) bool {
-        return self.cb.kind() == .cuda and self.owner != null and self.owner.?.diffusion_source;
+        return !self.ops_tower and self.cb.kind() == .cuda and self.owner != null and self.owner.?.diffusion_source;
     }
 
     fn source(self: *const ProjectorWeights) ProjectorWeightSource {
@@ -2423,6 +2426,36 @@ fn encodeProjectedImagesWithWeights(
         .batches_executed = batches_executed,
         .max_batch_executed = max_batch_executed,
     };
+}
+
+/// The tower's weights for forwards that run on another backend than the one
+/// that holds them (a `PlanCompute` wrapping it): loaded once, on the wrapped
+/// backend, by the first request and borrowed by every later one. The tower
+/// takes the Gemma 4 backend ops (`ops_tower`), never the source arithmetic.
+pub const PlannedTowerWeights = struct {
+    weights: ProjectorWeights,
+
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore) PlannedTowerWeights {
+        var weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
+        weights.ops_tower = true;
+        return .{ .weights = weights };
+    }
+
+    pub fn deinit(self: *PlannedTowerWeights) void {
+        self.weights.deinit();
+    }
+};
+
+/// `encodeProjectedImagesWithResample` with the tower's operations on
+/// `forward` (a plan over the backend that holds `weights`).
+pub fn encodeProjectedImagesThrough(
+    forward: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    weights: *PlannedTowerWeights,
+    images: []const []const u8,
+    resample: ?image.Resample,
+) !ProjectedImages {
+    return encodeProjectedImagesWithWeights(forward, allocator, &weights.weights, images, resample);
 }
 
 pub fn encodeProjectedAudio(
@@ -9981,11 +10014,16 @@ fn loadProjectorLinearWeight(
                     const use_projector_weight = compute.gemma4.e4b_sm89_qualified or compute.gemma4.projector_precision != .standard or compute.gemma4.projector_lossless_f16;
                     if (use_projector_weight and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_COMPACT", true))
                         return compute.uploadProjectorWeight(&loaded.tensor);
-                    // The resident A4B tower's linears take the vendor GEMM on the
-                    // stored 16-bit weights instead of a widened F32 copy.
-                    if (std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
+                    // The tower's linears take the vendor GEMM on the stored
+                    // 16-bit weights instead of a widened F32 copy: the resident
+                    // A4B tower's, and every tower stored as BF16 (a BF16 GEMM
+                    // reads the weight as stored; widening it bought only an F32
+                    // input, at twice the weight bytes; DiffusionGemma's invoice
+                    // projection 737 to 578 ms on the GB10).
+                    // (The source tower, `compact`, keeps its own matrices.)
+                    if (!compact and std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
                         "ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS",
-                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute),
+                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute) or loaded.tensor.dtype == .bf16,
                     )) {
                         const kept = try compute.uploadProjectorWeight(&loaded.tensor);
                         @import("../ops/cuda/cuda_compute.zig").tensorFromCt(kept).gemma4_projector_weight = false;

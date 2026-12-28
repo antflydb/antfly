@@ -215,6 +215,42 @@ const storageOwnerContextConfigureRemoteContentSecurity = server_api.storageOwne
 const storageOwnerContextCacheKindStats = server_api.storageOwnerContextCacheKindStats;
 const storageOwnerContextMetrics = server_api.storageOwnerContextMetrics;
 
+test "storage owner runtime status enforces standalone Lite file key enrollment" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key);
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(key).?, "rows.aflite" });
+    defer a.free(path);
+    const request: kernel_runtime_services.Request = .{
+        .context = .{ .storage_kind = .lite, .storage_path = .fromSlice(path) },
+        .lite_file_keyring = .fromSlice(key),
+    };
+    var ptr: ?*anyopaque = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&request, &ptr));
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(ptr));
+    // Even a current caller claiming the V1 layout cannot make the owner
+    // inspect its optional V2 keyring or silently adopt this encrypted file.
+    var previous = request;
+    previous.version = 1;
+    try std.testing.expect(storageOwnerContextCreateWithRuntime(&previous, &ptr) != .ok);
+    try std.testing.expectEqual(null, ptr);
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&request, &ptr));
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(ptr));
+    var malformed = request;
+    malformed.lite_file_keyring.ptr = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.invalid_argument, storageOwnerContextCreateWithRuntime(&malformed, &ptr));
+    try std.testing.expectEqual(null, ptr);
+    malformed.lite_file_keyring = .{ .ptr = key.ptr, .len = 0 };
+    try std.testing.expectEqual(kernel_owner_abi.Status.invalid_argument, storageOwnerContextCreateWithRuntime(&malformed, &ptr));
+    try std.testing.expectEqual(null, ptr);
+}
+
 test "storage owner context generates independent native relation execution epochs" {
     var first: ?*anyopaque = null;
     try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreate(&.{}, &first));
@@ -2847,6 +2883,43 @@ test "lite status marks index inventory unavailable during apply contention" {
     antfly_buffer_free(&status);
 }
 
+test "storage owner runtime status reports real query-time block reclamation through the context" {
+    const mib = 1024 * 1024;
+    var context: ?*anyopaque = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&.{ .memory_limit_bytes = 128 * mib }, &context));
+    defer std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(context)) catch unreachable;
+    const owner = asStorageOwnerContext(context).?;
+    const cache = &owner.resources.lsm_cache;
+    const manager = &owner.resources.resource_manager;
+    const soft = manager.sliceStats(.lsm_block_table_cache).soft_limit_bytes;
+    try std.testing.expect(soft > 0 and soft <= 64 * mib);
+    const len = 16 * 1024;
+    for (0..@as(usize, @intCast(soft / len))) |i| {
+        const data = try cache.allocator.alloc(u8, len);
+        @memset(data, @truncate(i));
+        var block = try cache.putRunTableBlock("linked-trim", 1, 1, i * len, len, data);
+        block.release();
+    }
+    manager.post_ingest_reclaim = true;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.beginForegroundQuery();
+    defer manager.finishForegroundQuery();
+    manager.post_ingest_read_trim = false;
+    try std.testing.expectEqual(0, server_api.storageOwnerContextTrimDuringQueries(context));
+    var before: kernel_owner_abi.ContextMetricsResult = .{};
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextMetrics(context, &before));
+    try std.testing.expect(before.lsm_cache_data_block_used_bytes > soft - soft / 8);
+    manager.post_ingest_read_trim = true;
+    const freed = server_api.storageOwnerContextTrimDuringQueries(context);
+    try std.testing.expect(freed > 0);
+    var after: kernel_owner_abi.ContextMetricsResult = .{};
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextMetrics(context, &after));
+    try std.testing.expectEqual(freed, after.read_trim_bytes);
+    try std.testing.expectEqual(before.lsm_cache_data_block_used_bytes - freed, after.lsm_cache_data_block_used_bytes);
+    try std.testing.expectEqual(before.lsm_cache_data_block_peak_used_bytes, after.lsm_cache_data_block_peak_used_bytes);
+    try std.testing.expect(after.lsm_run_table_block.peak_used_bytes > after.lsm_run_table_block.used_bytes);
+}
+
 test "storage owner runtime status distinguishes absent and busy source vectors" {
     const alloc = std.testing.allocator;
     var test_tmp = try TestDirectory.init("storage-owner-source-status-busy");
@@ -2855,8 +2928,11 @@ test "storage owner runtime status distinguishes absent and busy source vectors"
         const path = try tempTestPath(alloc, test_tmp.path(), if (with_source) "with-source" else "without-source");
         defer alloc.free(path);
         defer cleanupTestDir(path);
+        // The caller receives an owner-independent buffer. Releasing it
+        // via the ABI has to leave the owner allocation ledger balanced.
+        var owner = std.testing.FailingAllocator.init(std.heap.c_allocator, .{});
         var handle = Handle{
-            .alloc = alloc,
+            .alloc = owner.allocator(),
             .db = try db_mod.DB.open(alloc, path, .{
                 .table_storage = .{ .dense_embeddings = if (with_source) .vector_store else .primary_lsm },
                 .start_index_workers = false,
@@ -2889,7 +2965,8 @@ test "storage owner runtime status distinguishes absent and busy source vectors"
             &.{ .table_name = .fromSlice("docs") },
             &response,
         ));
-        defer alloc.free(response.ptr.?[0..@intCast(response.len)]);
+        defer storageOwnerBufferDestroy(&response);
+        try std.testing.expectEqual(owner.allocated_bytes, owner.freed_bytes);
         const Status = struct { source_vectors: ?struct { retained_payloads: u64 } = null };
         var parsed = try std.json.parseFromSlice(Status, alloc, response.ptr.?[0..@intCast(response.len)], .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -9928,6 +10005,31 @@ test "capi SQL document ranked hydration pins old primary bytes and retires each
     };
     try Fixture.run(std.testing.allocator, false);
     try Fixture.run(std.testing.allocator, true);
+}
+
+test "storage owner cold retirement response outlives its scratch allocator" {
+    var directory = try TestDirectory.init("cold-retirement-response");
+    defer directory.cleanup();
+    const ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 7 };
+    var db = try db_mod.DB.open(std.testing.allocator, directory.path(), .{ .identity_namespace = ns, .start_optional_runtimes = false });
+    defer db.close();
+    const token = try std.json.Stringify.valueAlloc(std.testing.allocator, ns, .{});
+    defer std.testing.allocator.free(token);
+    var scratch: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var output: kernel_owner_abi.OwnedBytes = .{};
+    try hiddenRestoreJson(fixed.allocator(), &db, &.{
+        .operation = .inspect_initial_child_retirement,
+        .table_id = ns.table_id,
+        .snapshot_token = .fromSlice(token),
+    }, &output);
+    try std.testing.expect(!fixed.ownsPtr(output.ptr.?));
+    defer storageOwnerBufferDestroy(&output);
+    @memset(&scratch, 0);
+    const State = @import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState;
+    var decoded = try std.json.parseFromSlice(State, std.testing.allocator, output.slice(), .{});
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .unprovisioned);
 }
 
 test "storage owner remote content source refreshes policy and retains in-flight snapshots (#1221)" {

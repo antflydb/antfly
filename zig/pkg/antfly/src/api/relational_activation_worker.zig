@@ -33,6 +33,46 @@ pub const runPage = shared.runPage;
 const recordFailure = shared.recordFailure;
 const AdaptiveBudget = shared.AdaptiveBudget;
 
+/// A native owner may atomically install a single-table page. Cross-table
+/// FK effects need a durable decision even when both stores share one node.
+fn requiresExternalDecision(requests: []const contract.TableCommitRequest) bool {
+    if (requests.len < 2) return false;
+    for (requests) |request| if (request.sql_persistence != null) return true;
+    return false;
+}
+
+pub fn activationWriter(server: *@import("http_server.zig").ApiHttpServer) writes.TableWriteSource {
+    const Adapter = struct {
+        fn rejectBatch(_: *anyopaque, _: Allocator, _: []const u8, _: @import("antfly_local_sources").storage_db_types.BatchRequest) anyerror!?void {
+            return error.InvalidConstraintActivation;
+        }
+
+        fn commit(ptr: *anyopaque, alloc: Allocator, requests: []const contract.TableCommitRequest, sync: @import("antfly_local_sources").storage_db_types.SyncLevel, cancellation: CancellationToken) anyerror!?contract.CommitOutcome {
+            const host: *@import("http_server.zig").ApiHttpServer = @ptrCast(@alignCast(ptr));
+            const writer = host.table_writes orelse return error.ConstraintActivationUnavailable;
+            if (!requiresExternalDecision(requests)) return writer.commitBatchWithCancellation(alloc, requests, sync, cancellation);
+            if (sync != .write) return error.InvalidConstraintActivation;
+            return @import("sql/session/prepared_coordinator.zig").commitActivationPage(host, alloc, .{
+                .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s,
+                .cancellation = cancellation,
+            }, requests);
+        }
+    };
+    return .{ .ptr = server, .vtable = &.{ .batch = Adapter.rejectBatch, .commit_batch_with_cancellation = Adapter.commit } };
+}
+
+const unlogged = records.RelationPersistence.Descriptor{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1, .owner = null };
+
+test "distributed txn activation uses metadata authority only across stores with native participants" {
+    var requests = [_]contract.TableCommitRequest{ .{ .table_name = "child" }, .{ .table_name = "parent" } };
+    try std.testing.expect(!requiresExternalDecision(&requests));
+    requests[1].sql_persistence = unlogged;
+    try std.testing.expect(requiresExternalDecision(&requests));
+    try std.testing.expect(!requiresExternalDecision(requests[1..]));
+    requests[0].sql_persistence = unlogged;
+    try std.testing.expect(requiresExternalDecision(&requests));
+}
+
 test "distributed txn activation failure publication atomically guards child and missing parent" {
     const alloc = std.testing.allocator;
     const integrity = @import("antfly_local_sources").storage_db_relational_integrity_contract;
@@ -56,7 +96,9 @@ test "distributed txn activation failure publication atomically guards child and
             try std.testing.expectEqual(@as(?[32]u8, @splat(4)), requests[0].predicates[0].expected_content_digest);
             try std.testing.expectEqual(if (self.partial) activation.State.validating else activation.State.invalid, (try activation.Progress.decode(requests[0].relational_activation.?.next)).state);
             try std.testing.expectEqual(self.partial, requests[0].relational_activation.?.diagnostic);
+            try std.testing.expect(requests[0].sql_persistence == null);
             if (!self.partial) {
+                try std.testing.expectEqualDeep(unlogged, requests[1].sql_persistence.?);
                 try std.testing.expectEqual(@as(usize, 1), requests[1].integrity.len);
                 try std.testing.expectEqual(.guard, requests[1].integrity[0].kind);
                 try std.testing.expectEqual(null, requests[1].integrity[0].expected_value);
@@ -65,6 +107,10 @@ test "distributed txn activation failure publication atomically guards child and
             if (self.race) return .{ .conflict = .{ .table_name = "parents", .key = "claim", .message = "parent inserted after absence read" } };
             return .{ .committed = .{ .participant_count = 2 } };
         }
+    };
+    const tables = [_]records.TableRecord{
+        .{ .table_id = 2, .name = "parents", .sql_persistence = unlogged },
+        .{ .table_id = 1, .name = "children" },
     };
     for (0..3) |scenario| {
         const race = scenario == 1;
@@ -76,14 +122,14 @@ test "distributed txn activation failure publication atomically guards child and
             .{ .table_name = "parents", .integrity_commands = &.{.{ .address = address, .operation = .{ .attach = .{ .child_table = "children", .child_key = "c", .constraint_name = "fk", .constraint_generation = @splat(5) } } }} },
         } };
         defer prepared.deinit();
-        const result = recordFailure(alloc, reader, writer, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = expected, .next = expected }, "ForeignKeyParentMissing", .{});
+        const result = recordFailure(alloc, reader, writer, &tables, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = expected, .next = expected }, "ForeignKeyParentMissing", .{});
         if (race) try std.testing.expectError(error.ConstraintActivationChanged, result) else try result;
         if (fixture.partial) {
             var diagnosed = progress;
             diagnosed.failure = "ForeignKeyParentMissing";
             const unchanged = try diagnosed.encode(alloc);
             defer alloc.free(unchanged);
-            try recordFailure(alloc, reader, writer, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = unchanged, .next = unchanged }, "ForeignKeyParentMissing", .{});
+            try recordFailure(alloc, reader, writer, &tables, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = unchanged, .next = unchanged }, "ForeignKeyParentMissing", .{});
             try std.testing.expectEqual(@as(usize, 1), fixture.commits);
         }
     }
@@ -131,8 +177,14 @@ test "distributed txn activation worker adapts pages and atomically publishes na
             db: *db_mod.DB,
             attempts: u8 = 0,
             reduced: bool = false,
+            cancel_after_lookup: bool = false,
+            canceled: bool = false,
             quota_once: bool = expression_fault,
             quota_failures: usize = 0,
+            fn isCanceled(raw: *const anyopaque) bool {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                return self.canceled;
+            }
             fn lookup(ptr: *anyopaque, allocator: Allocator, _: []const u8, key: []const u8, opts: types.LookupOptions, consistency: read_gate.ReadConsistency) !?reads.LookupResponse {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 try std.testing.expectEqual(read_gate.ReadConsistency.read_index, consistency);
@@ -148,6 +200,7 @@ test "distributed txn activation worker adapts pages and atomically publishes na
                     if (request.value.max_rows == 1) self.reduced = true;
                 }
                 const result = (try self.db.lookup(allocator, key, opts)) orelse return null;
+                if (self.cancel_after_lookup) self.canceled = true;
                 return .{ .json = result.json, .version = result.version orelse try self.db.getTimestamp(allocator, key), .expected_content_digest = result.expected_content_digest };
             }
             fn scan(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: types.ScanOptions, _: read_gate.ReadConsistency) !?reads.ScanResponse {
@@ -161,12 +214,17 @@ test "distributed txn activation worker adapts pages and atomically publishes na
             }
             fn commit(ptr: *anyopaque, _: Allocator, requests: []const contract.TableCommitRequest, _: types.SyncLevel, cancellation: CancellationToken) !?contract.CommitOutcome {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
+                try std.testing.expect(!self.canceled);
+                if (requests[0].relational_activation) |command| {
+                    if (command.retry) try std.testing.expect(cancellation.ptr != null);
+                }
                 try cancellation.check();
                 try std.testing.expectEqual(@as(usize, 1), requests.len);
                 const request = requests[0];
                 if (expression_fault) try std.testing.expect((try activation.Progress.decode(request.relational_activation.?.next)).state != .invalid);
                 if (!request.relational_repair) {
                     try std.testing.expect(request.relational_activation != null);
+                    try std.testing.expectEqualDeep(@as(?records.RelationPersistence.Descriptor, unlogged), request.sql_persistence);
                     try std.testing.expectEqual(@as(usize, 0), request.writes.len);
                     try std.testing.expectEqual(@as(usize, 0), request.deletes.len);
                 }
@@ -197,7 +255,7 @@ test "distributed txn activation worker adapts pages and atomically publishes na
         var fixture: Fixture = .{ .db = &db };
         const reader: reads.TableReadSource = .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = Fixture.scan, .query = Fixture.query } };
         const writer: writes.TableWriteSource = .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .commit_batch_with_cancellation = Fixture.commit } };
-        const tables = [_]records.TableRecord{.{ .table_id = 300, .name = "rows", .placement_role = "data", .schema_json = declaration }};
+        const tables = [_]records.TableRecord{.{ .table_id = 300, .name = "rows", .placement_role = "data", .schema_json = declaration, .sql_persistence = unlogged }};
         const owners = [_]records.RangeRecord{.{ .group_id = 301, .table_id = 300, .start_key = "" }};
         for (0..8) |_| {
             const progressed = runPage(alloc, reader, writer, &tables, &owners, owners[0]) catch |err| {
@@ -258,6 +316,13 @@ test "distributed txn activation worker adapts pages and atomically publishes na
             const still_owned = (try db.core.getStoreValue(alloc, &address.claimKey())).?;
             defer alloc.free(still_owned);
             try std.testing.expectEqualStrings("a", (try integrity.Claim.decode(&address.claimKey(), still_owned)).parent_key);
+            fixture.cancel_after_lookup = true;
+            var interrupted = control;
+            interrupted.cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.isCanceled };
+            try std.testing.expectError(error.Canceled, @import("relational_constraint_recovery.zig").retry(alloc, reader, writer, &tables, &owners, .{ .table_name = "rows", .relational_schema_version = 2 }, interrupted));
+            try std.testing.expect(fixture.canceled);
+            fixture.cancel_after_lookup = false;
+            fixture.canceled = false;
             try @import("relational_constraint_recovery.zig").retry(alloc, reader, writer, &tables, &owners, .{ .table_name = "rows", .relational_schema_version = 2 }, control);
             // Retrying again does not reset a healthy in-progress cursor.
             try @import("relational_constraint_recovery.zig").retry(alloc, reader, writer, &tables, &owners, .{ .table_name = "rows", .relational_schema_version = 2 }, control);
@@ -381,7 +446,7 @@ test "distributed txn MATCH PARTIAL diagnostic admits guarded deletion and corre
         try std.testing.expectEqualStrings("", progress.failure);
         // A stale repair cannot bypass healthy coverage after the diagnostic
         // has been cleared, even though it was planned before publication.
-        try std.testing.expectError(error.InvalidConstraintActivation, writer.commitBatchWithCancellation(alloc, repair.tables, .write, .none));
+        try std.testing.expectError(error.ConstraintActivationChanged, writer.commitBatchWithCancellation(alloc, repair.tables, .write, .none));
     }
 }
 

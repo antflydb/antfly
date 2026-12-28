@@ -1,0 +1,638 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A speculative round as one planned forward on the target's backend.
+//!
+//! The drafter's weights are served by the target's backend under a name
+//! prefix (`ComputeBackend.attachCompanionWeights`), so one plan holds the
+//! drafts and the verify, and the draft chain stays on the device: each
+//! draft's token is a device tensor (`argmaxTokenTensor`, or the cluster
+//! screen's `clusterScreenedArgmaxTensor`) whose embedding feeds the next
+//! draft and the verify. The round reads the host once, for the verify's
+//! choices and the drafts.
+//!
+//! Draft: a Gemma 4 assistant step reads the target's donor layers over the
+//! views through the rows before the newest token (at `start`, its row not
+//! yet written) and queries its position, as llama.cpp's shared-KV Gemma 4
+//! drafts do. Every draft queries that same position; the first takes the
+//! hidden state that chose the newest token.
+//!
+//! Verify: the newest token and the `k` drafts run as `k + 1` rows, row `i` a
+//! one-row decode step at position `start + i` (`plain_kv_batch` over copies
+//! of the views): it writes its key and value row and attends through it.
+//! Each row's embedding and per-layer input are computed as the planned
+//! greedy step computes them (one token tensor each), and a backend whose
+//! wide rows compute what its single rows do then gives each row the token
+//! the planned greedy step would. The row that chose the next token is the
+//! drafter's next input.
+//!
+//! `ANTFLY_INFERENCE_SPECULATION_NEWEST_ROW_FIRST=1` runs the newest token as
+//! a one-row step of its own first, and the drafts read its row.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const gpt_arch = @import("../architectures/gpt.zig");
+const gpt_mod = @import("../models/gpt.zig");
+const plan_mod = @import("../plan/root.zig");
+const activations = @import("../backends/activations.zig");
+const ComputeBackend = ops.ComputeBackend;
+const CT = ops.CT;
+
+/// Most rows a verify takes: the newest token and up to 16 drafts.
+pub const max_rows = 17;
+
+/// Most drafts a round verifies for `target`. A mixture-of-experts target's
+/// verify over five or more rows left greedy's ids on Metal (26B-A4B, k = 4
+/// and 5, row-invariant Q4_0 products included) while four rows kept them;
+/// its rounds stop at three drafts until the cause is found.
+pub fn maxDrafts(target: gpt_mod.Config) usize {
+    return if (target.usesMoe()) 3 else max_rows - 1;
+}
+
+/// Roles of a round's inputs, which are new tensors every round.
+const newest_role: u64 = 1;
+const activation_role: u64 = 2;
+
+/// The name prefix the drafter's weights are served under.
+pub const companion_prefix = "mtp.";
+
+/// A Gemma 4 assistant as the target's backend sees it.
+pub const Assistant = struct {
+    /// Layers mapped to the target's donor layers; model weights under
+    /// `companion_prefix` (`weight_prefix`).
+    config: gpt_mod.Config,
+    /// Score the head over the best centroid clusters.
+    screened: bool,
+    /// Prefix of the assistant's own (non-model) weight names on the
+    /// backend that runs it.
+    name_prefix: []const u8 = companion_prefix,
+
+    pub fn init(mapped: gpt_mod.Config, screened: bool) Assistant {
+        var config = mapped;
+        config.weight_prefix = companion_prefix ++ "model";
+        return .{ .config = config, .screened = screened };
+    }
+};
+
+pub const Round = struct {
+    rows: usize = 0,
+    /// The target's greedy token after each row.
+    choices: [max_rows]u32 = undefined,
+    drafts: [max_rows - 1]i64 = undefined,
+    /// The drafts' device tokens, detached from the plan; read after it ends.
+    draft_tokens: [max_rows - 1]?CT = @splat(null),
+    /// The target's choices as device tokens (the planned greedy step's
+    /// argmax), detached from the plan; read after it ends. Null where the
+    /// backend has no device argmax and `choices` was read in the round.
+    choice_tokens: [max_rows]?CT = @splat(null),
+    /// Leading drafts that equal the target's choices.
+    matched: usize = 0,
+    /// Final-norm hidden state of the row that chose the token after the
+    /// accepted drafts (the newest token's row, or verify row `matched - 1`);
+    /// the next round's activation.
+    activation: CT,
+    /// The verify rows' hidden states until the drafts are read.
+    verify_hidden: ?CT = null,
+    /// The newest token ran as verify row 0 (`newestRowFirst` off): then
+    /// `activation` holds every verify row until `finish` keeps row `matched`.
+    folded: bool = false,
+};
+
+/// `ANTFLY_INFERENCE_SPECULATION_NEWEST_ROW_FIRST=1` runs the newest token
+/// as a one-row step of its own before the drafts, which then read its row.
+/// By default the drafts read the rows before it, as llama.cpp's shared-KV
+/// Gemma 4 drafts do (the KV through `pos0 - 1`, the query at `pos0`), and
+/// the newest token is verify row 0: one target batch a round instead of a
+/// step and a batch.
+fn newestRowFirst() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_SPECULATION_NEWEST_ROW_FIRST");
+}
+
+/// Drafts the target's choices accept, before the first that differs.
+pub fn matchedDrafts(drafts: []const i64, choices: []const u32) usize {
+    for (drafts, 0..) |draft, i| {
+        if (draft < 0 or choices[i] != @as(u32, @intCast(draft))) return i;
+    }
+    return drafts.len;
+}
+
+/// One round: `k` drafts after `newest` (at `start`, whose row is not
+/// written yet), from `activation` (the hidden state that chose `newest`,
+/// on the target's backend), then the verify of all `k + 1` rows.
+pub fn round(
+    plan: *plan_mod.PlanCompute,
+    target: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: *const gpt_mod.Config,
+    assistant: *const Assistant,
+    cache: *const gpt_arch.PlainKvCache,
+    newest: i64,
+    start: usize,
+    k: usize,
+    activation: CT,
+    suppress: []const i32,
+) !Round {
+    if (k + 1 > max_rows or start == 0) return error.InvalidSpeculativeK;
+    var positions: [max_rows]u64 = undefined;
+    for (0..k + 1) |i| positions[i] = start + i;
+    const value = std.math.cast(i32, newest) orelse return error.InvalidTokenId;
+    const uploaded = (try target.fromConstantBytes(std.mem.asBytes(&value), .i32, &.{1})) orelse return error.UnsupportedBackend;
+    defer target.free(uploaded);
+    var backend = plan.backend();
+    const fold = !newestRowFirst();
+    // The verify's few-row products compute each row as the one-row step
+    // does (Metal Q4_0 over five or more rows otherwise takes a wider
+    // schedule whose sums differ: 26B-A4B, k = 4, left greedy's ids).
+    target.decoderRuntimeSetRowInvariantKernels(true);
+    defer target.decoderRuntimeSetRowInvariantKernels(false);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.beginDynamic(plan_mod.key("speculative-round", &.{ k, @intFromBool(assistant.screened), @intFromBool(fold) }), positions[0 .. k + 1]);
+        const failure: anyerror = blk: {
+            var out = roundForward(&backend, plan, allocator, config.*, assistant, cache, uploaded, start, k, activation, suppress, fold) catch |err| break :blk err;
+            plan.end() catch |err| {
+                target.free(out.activation);
+                if (out.verify_hidden) |t| target.free(t);
+                for (out.draft_tokens) |token| if (token) |t| target.free(t);
+                for (out.choice_tokens) |token| if (token) |t| target.free(t);
+                break :blk err;
+            };
+            return finish(target, allocator, config.*, &out, k);
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        if (failure == error.PlanDiverged and attempt == 0) continue;
+        return failure;
+    }
+}
+
+fn roundForward(
+    backend: *const ComputeBackend,
+    plan: *plan_mod.PlanCompute,
+    allocator: std.mem.Allocator,
+    config: gpt_mod.Config,
+    assistant: *const Assistant,
+    cache: *const gpt_arch.PlainKvCache,
+    newest_upload: CT,
+    start: usize,
+    k: usize,
+    activation_in: CT,
+    suppress: []const i32,
+    fold: bool,
+) !Round {
+    if (fold) return foldedRoundForward(backend, plan, allocator, config, assistant, cache, newest_upload, start, k, activation_in, suppress);
+    const rows = k + 1;
+    const hidden_size: usize = config.hidden_size;
+    const vocab: usize = config.vocab_size;
+    const embed_w = try gpt_arch.getEmbeddingWeight(backend, config);
+    defer backend.free(embed_w);
+
+    // Row tokens and their scaled embeddings: the newest token's, then each
+    // draft's as it is chosen.
+    var tokens: [max_rows]?CT = @splat(null);
+    var embeddings: [max_rows]?CT = @splat(null);
+    defer for (tokens, embeddings) |token, embedding| {
+        if (token) |t| backend.free(t);
+        if (embedding) |e| backend.free(e);
+    };
+    tokens[0] = try plan.adoptAs(newest_upload, newest_role);
+    embeddings[0] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens[0].?, 1, hidden_size) catch |err| return stage("newest embedding", err)) orelse return error.UnsupportedBackend;
+
+    const lm_w = try gpt_arch.getLmHeadWeight(backend, config);
+    defer backend.free(lm_w);
+    var out = Round{ .rows = rows, .activation = undefined };
+    errdefer for (out.draft_tokens) |token| if (token) |t| plan.inner.free(t);
+    errdefer for (out.choice_tokens) |token| if (token) |t| plan.inner.free(t);
+
+    // The newest token: one row, as the planned greedy step runs it.
+    var newest_view = cache.*;
+    newest_view.positions = start;
+    const newest_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &newest_view };
+    const newest_ple = gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens[0].?, embeddings[0].?, 1) catch |err| return stage("per-layer inputs", err);
+    defer if (newest_ple) |t| backend.free(t);
+    const newest_input = try backend.sliceRows2D(allocator, embeddings[0].?, 0, 1, hidden_size);
+    const newest_hidden = gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, newest_input, 1, 1, &newest_ctx, newest_ple) catch |err| return stage("newest row", err);
+    var newest_kept = false;
+    defer if (!newest_kept) backend.free(newest_hidden);
+    const newest_logits = try backend.linearNoBias(newest_hidden, lm_w, 1, hidden_size, vocab);
+    defer backend.free(newest_logits);
+
+    // Drafts: each queries the newest token's position through its row.
+    var draft_view = cache.*;
+    draft_view.positions = start;
+    const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
+    // A different tensor every round: named by its role, as the newest
+    // token is, so one recorded round guides the next. Named by the tensor
+    // (`adopt`), every round diverged from the record at the assistant's
+    // input concat and ran unguided, one segment per call.
+    var chain = try plan.adoptAs(activation_in, activation_role);
+    var owns_chain = false;
+    defer if (owns_chain) backend.free(chain);
+    for (0..k) |i| {
+        const next = draftStep(backend, allocator, config, assistant, embeddings[i].?, chain, &draft_ctx) catch |err| return stage("draft", err);
+        if (owns_chain) backend.free(chain);
+        chain = next.activation;
+        owns_chain = true;
+        tokens[i + 1] = next.token;
+        embeddings[i + 1] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, next.token, 1, hidden_size) catch |err| return stage("draft embedding", err)) orelse return error.UnsupportedBackend;
+    }
+
+    // Verify: per-row embeddings and per-layer inputs, as the greedy step
+    // computes them, joined into one batch of one-row steps.
+    var verify_logits: ?CT = null;
+    defer if (verify_logits) |t| backend.free(t);
+    var verify_hidden: ?CT = null;
+    errdefer if (verify_hidden) |t| backend.free(t);
+    if (k > 0) {
+        var ples: [max_rows]?CT = @splat(null);
+        defer for (ples) |ple| if (ple) |t| backend.free(t);
+        for (1..rows) |i| ples[i] = gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens[i].?, embeddings[i].?, 1) catch |err| return stage("per-layer inputs", err);
+        const input = joinRows(backend, allocator, embeddings[1..rows], hidden_size) catch |err| return stage("join rows", err);
+        const ple_input: ?CT = if (ples[1] != null) try joinRows(backend, allocator, ples[1..rows], config.ple_hidden_size * config.num_hidden_layers) else null;
+        defer if (ple_input) |t| backend.free(t);
+        var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+        var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
+        for (0..k) |i| {
+            copies[i] = cache.*;
+            copies[i].positions = start + 1 + i;
+            views[i] = &copies[i];
+        }
+        const verify_ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..k] };
+        verify_hidden = gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, input, k, 1, &verify_ctx, ple_input) catch |err| return stage("verify layers", err);
+        verify_logits = try backend.linearNoBias(verify_hidden.?, lm_w, k, hidden_size, vocab);
+    }
+
+    // The choices stay on the device, so the round ends no segment before
+    // its last call; `finish` reads them with the drafts.
+    if (try backend.argmaxTokenTensor(newest_logits, vocab, suppress)) |token| {
+        out.choice_tokens[0] = try plan.detach(token);
+        for (1..rows) |row| {
+            const logits_row = try backend.sliceRows2D(allocator, verify_logits.?, row - 1, 1, vocab);
+            defer backend.free(logits_row);
+            const chosen = (try backend.argmaxTokenTensor(logits_row, vocab, suppress)) orelse return error.UnsupportedBackend;
+            out.choice_tokens[row] = try plan.detach(chosen);
+        }
+    } else {
+        try greedyRows(backend, allocator, newest_logits, 1, vocab, suppress, out.choices[0..1]);
+        if (verify_logits) |logits| try greedyRows(backend, allocator, logits, k, vocab, suppress, out.choices[1..rows]);
+    }
+    for (0..k) |i| {
+        out.draft_tokens[i] = try plan.detach(tokens[i + 1].?);
+        tokens[i + 1] = null;
+    }
+    // The activation row is chosen once the drafts are read (`round`):
+    // keep every row's hidden state until then.
+    out.activation = try plan.detach(newest_hidden);
+    newest_kept = true;
+    if (verify_hidden) |t| {
+        out.verify_hidden = try plan.detach(t);
+        verify_hidden = null;
+    }
+    return out;
+}
+
+/// `roundForward` with the newest token as verify row 0: the drafts read
+/// the rows before it and query its position, then `k + 1` one-row steps
+/// verify the newest token and the drafts.
+fn foldedRoundForward(
+    backend: *const ComputeBackend,
+    plan: *plan_mod.PlanCompute,
+    allocator: std.mem.Allocator,
+    config: gpt_mod.Config,
+    assistant: *const Assistant,
+    cache: *const gpt_arch.PlainKvCache,
+    newest_upload: CT,
+    start: usize,
+    k: usize,
+    activation_in: CT,
+    suppress: []const i32,
+) !Round {
+    const rows = k + 1;
+    const hidden_size: usize = config.hidden_size;
+    const vocab: usize = config.vocab_size;
+    const embed_w = try gpt_arch.getEmbeddingWeight(backend, config);
+    defer backend.free(embed_w);
+    var tokens: [max_rows]?CT = @splat(null);
+    var embeddings: [max_rows]?CT = @splat(null);
+    defer for (tokens, embeddings) |token, embedding| {
+        if (token) |t| backend.free(t);
+        if (embedding) |e| backend.free(e);
+    };
+    tokens[0] = try plan.adoptAs(newest_upload, newest_role);
+    embeddings[0] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens[0].?, 1, hidden_size) catch |err| return stage("newest embedding", err)) orelse return error.UnsupportedBackend;
+    const lm_w = try gpt_arch.getLmHeadWeight(backend, config);
+    defer backend.free(lm_w);
+    var out = Round{ .rows = rows, .activation = undefined, .folded = true };
+    errdefer for (out.draft_tokens) |token| if (token) |t| plan.inner.free(t);
+    errdefer for (out.choice_tokens) |token| if (token) |t| plan.inner.free(t);
+
+    // Drafts: each queries the newest token's position over the rows
+    // before it.
+    var draft_view = cache.*;
+    draft_view.positions = start - 1;
+    const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
+    var chain = try plan.adoptAs(activation_in, activation_role);
+    var owns_chain = false;
+    defer if (owns_chain) backend.free(chain);
+    for (0..k) |i| {
+        const next = draftStep(backend, allocator, config, assistant, embeddings[i].?, chain, &draft_ctx) catch |err| return stage("draft", err);
+        if (owns_chain) backend.free(chain);
+        chain = next.activation;
+        owns_chain = true;
+        tokens[i + 1] = next.token;
+        embeddings[i + 1] = (gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, next.token, 1, hidden_size) catch |err| return stage("draft embedding", err)) orelse return error.UnsupportedBackend;
+    }
+
+    // Verify: the newest token and the drafts, row `i` a one-row step at
+    // `start + i`.
+    var ples: [max_rows]?CT = @splat(null);
+    defer for (ples) |ple| if (ple) |t| backend.free(t);
+    for (0..rows) |i| ples[i] = gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens[i].?, embeddings[i].?, 1) catch |err| return stage("per-layer inputs", err);
+    // The forward takes the joined rows.
+    const input = joinRows(backend, allocator, embeddings[0..rows], hidden_size) catch |err| return stage("join rows", err);
+    const ple_input: ?CT = if (ples[0] != null) try joinRows(backend, allocator, ples[0..rows], config.ple_hidden_size * config.num_hidden_layers) else null;
+    defer if (ple_input) |t| backend.free(t);
+    var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+    var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
+    for (0..rows) |i| {
+        copies[i] = cache.*;
+        copies[i].positions = start + i;
+        views[i] = &copies[i];
+    }
+    const verify_ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
+    const verify_hidden = gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, input, rows, 1, &verify_ctx, ple_input) catch |err| return stage("verify layers", err);
+    var hidden_kept = false;
+    defer if (!hidden_kept) backend.free(verify_hidden);
+    const verify_logits = try backend.linearNoBias(verify_hidden, lm_w, rows, hidden_size, vocab);
+    defer backend.free(verify_logits);
+
+    for (0..rows) |row| {
+        const logits_row = try backend.sliceRows2D(allocator, verify_logits, row, 1, vocab);
+        defer backend.free(logits_row);
+        if (try backend.argmaxTokenTensor(logits_row, vocab, suppress)) |chosen| {
+            out.choice_tokens[row] = try plan.detach(chosen);
+        } else try greedyRows(backend, allocator, logits_row, 1, vocab, suppress, out.choices[row..][0..1]);
+    }
+    for (0..k) |i| {
+        out.draft_tokens[i] = try plan.detach(tokens[i + 1].?);
+        tokens[i + 1] = null;
+    }
+    out.activation = try plan.detach(verify_hidden);
+    hidden_kept = true;
+    return out;
+}
+
+/// The greedy token of each of `rows` logits rows.
+fn greedyRows(backend: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, rows: usize, vocab: usize, suppress: []const i32, out: []u32) !void {
+    if (backend.argmaxRowsSuppress(logits, 0, rows, vocab, suppress, allocator) catch |err| return stage("argmax", err)) |picked| {
+        defer allocator.free(picked);
+        if (picked.len != rows) return error.UnexpectedOutputShape;
+        @memcpy(out[0..rows], picked);
+        return;
+    }
+    const values = try backend.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    for (0..rows) |row| {
+        const scores = values[row * vocab ..][0..vocab];
+        for (suppress) |id| if (id >= 0 and @as(usize, @intCast(id)) < vocab) {
+            scores[@intCast(id)] = -std.math.inf(f32);
+        };
+        out[row] = @intCast(activations.argmax(scores));
+    }
+}
+
+/// Read the drafts on the target's backend, match them, and keep the
+/// hidden row that chose the next token.
+fn finish(target: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, out: *Round, k: usize) !Round {
+    const newest_hidden = out.activation;
+    defer target.free(newest_hidden);
+    defer if (out.verify_hidden) |t| target.free(t);
+    defer for (&out.draft_tokens) |*token| if (token.*) |t| {
+        target.free(t);
+        token.* = null;
+    };
+    defer for (&out.choice_tokens) |*token| if (token.*) |t| {
+        target.free(t);
+        token.* = null;
+    };
+    for (0..k + 1) |i| if (out.choice_tokens[i]) |device| {
+        const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, device) catch |err| return stage("choice token read", err);
+        if (token >= config.vocab_size) return error.InvalidModelOutput;
+        out.choices[i] = @intCast(token);
+    };
+    for (0..k) |i| {
+        const token = gpt_arch.resolveGreedyDeviceTokenTensor(target, allocator, out.draft_tokens[i].?) catch |err| return stage("draft token read", err);
+        if (token >= config.vocab_size) return error.InvalidModelOutput;
+        out.drafts[i] = @intCast(token);
+    }
+    out.matched = matchedDrafts(out.drafts[0..k], out.choices[0..k]);
+    out.activation = if (out.folded)
+        try target.sliceRows2D(allocator, newest_hidden, out.matched, 1, config.hidden_size)
+    else if (out.matched == 0)
+        try target.sliceRows2D(allocator, newest_hidden, 0, 1, config.hidden_size)
+    else
+        try target.sliceRows2D(allocator, out.verify_hidden.?, out.matched - 1, 1, config.hidden_size);
+    var done = out.*;
+    done.verify_hidden = null;
+    return done;
+}
+
+/// Name the round's failing stage in the log, then fail with its error.
+fn stage(name: []const u8, err: anyerror) anyerror {
+    if (err != error.PlanDiverged) std.log.warn("speculative round: {s} failed: {s}", .{ name, @errorName(err) });
+    return err;
+}
+
+/// Rows joined in order into a new tensor; the parts stay the caller's.
+fn joinRows(backend: *const ComputeBackend, allocator: std.mem.Allocator, parts: []const ?CT, width: usize) !CT {
+    var joined = try backend.sliceRows2D(allocator, parts[0].?, 0, 1, width);
+    errdefer backend.free(joined);
+    for (parts[1..], 1..) |part, i| {
+        const both = try backend.concatRows2D(allocator, joined, part.?, i, 1, width);
+        backend.free(joined);
+        joined = both;
+    }
+    return joined;
+}
+
+/// One eager assistant step over `view` (reading rows [0, `length`)) at
+/// position `position`, for comparing backends in diagnosis. Returns the
+/// draft token and the L2 norm of the projected activation.
+pub fn debugDraftToken(
+    backend: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    target: gpt_mod.Config,
+    assistant: *const Assistant,
+    view: *const gpt_arch.PlainKvCache,
+    position: usize,
+    length: usize,
+    embedding: CT,
+    activation: CT,
+) !struct { token: usize, norm: f32 } {
+    var copy = view.*;
+    copy.positions = length - 1;
+    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &copy };
+    const step = try draftStep(backend, allocator, target, assistant, embedding, activation, &ctx);
+    defer backend.free(step.activation);
+    const token = try gpt_arch.resolveGreedyDeviceTokenTensor(backend, allocator, step.token);
+    backend.free(step.token);
+    const values = try backend.toFloat32(step.activation, allocator);
+    defer allocator.free(values);
+    var sum: f64 = 0;
+    for (values) |v| sum += @as(f64, v) * v;
+    return .{ .token = token, .norm = @floatCast(@sqrt(sum)) };
+}
+
+const DraftStep = struct { token: CT, activation: CT };
+
+/// One assistant step: concat(embedding, activation) through
+/// `pre_projection`, the assistant's layers over the target's donor KV, the
+/// head's greedy token on the device, and `post_projection` for the chain.
+fn draftStep(
+    backend: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    target: gpt_mod.Config,
+    assistant: *const Assistant,
+    embedding: CT,
+    activation: CT,
+    ctx: *const gpt_arch.DecodeContext,
+) !DraftStep {
+    const cfg = assistant.config;
+    const backbone: usize = target.hidden_size;
+    const draft_hidden: usize = cfg.hidden_size;
+    const vocab: usize = cfg.vocab_size;
+    const joined = try backend.concat(embedding, activation, 1, backbone, backbone);
+    defer backend.free(joined);
+    var name_buf: [128]u8 = undefined;
+    const pre_w = try backend.getWeight(try std.fmt.bufPrint(&name_buf, "{s}pre_projection.weight", .{assistant.name_prefix}));
+    defer backend.free(pre_w);
+    const input = try backend.linearNoBias(joined, pre_w, 1, backbone * 2, draft_hidden);
+    const hidden = try gpt_arch.forwardFinalHiddenLastRowFromEmbeddingsWithLayer0Overrides(backend, allocator, cfg, input, .{}, 1, ctx.total_sequence_len, ctx, null);
+    defer backend.free(hidden);
+    const post_w = try backend.getWeight(try std.fmt.bufPrint(&name_buf, "{s}post_projection.weight", .{assistant.name_prefix}));
+    defer backend.free(post_w);
+    const projected = try backend.linearNoBias(hidden, post_w, 1, draft_hidden, backbone);
+    errdefer backend.free(projected);
+    const lm_w = try gpt_arch.getEmbeddingWeight(backend, cfg);
+    defer backend.free(lm_w);
+    const token = token: {
+        if (assistant.screened) screen: {
+            const centroids = backend.getWeight(std.fmt.bufPrint(&name_buf, "{s}masked_embedding.centroids.weight", .{assistant.name_prefix}) catch break :screen) catch break :screen;
+            defer backend.free(centroids);
+            const ordering = backend.getWeight(std.fmt.bufPrint(&name_buf, "{s}masked_embedding.token_ordering", .{assistant.name_prefix}) catch break :screen) catch break :screen;
+            defer backend.free(ordering);
+            const clusters: usize = cfg.mtp_num_centroids;
+            if (try backend.clusterScreenedArgmaxTensor(&.{
+                .hidden = hidden,
+                .vocab_weight = lm_w,
+                .centroid_weight = centroids,
+                .ordering = ordering,
+                .hidden_size = draft_hidden,
+                .vocab_size = vocab,
+                .clusters = clusters,
+                .top_k = @min(@as(usize, cfg.mtp_centroid_intermediate_top_k), clusters),
+            })) |chosen| break :token chosen;
+        }
+        const logits = try backend.linearNoBias(hidden, lm_w, 1, draft_hidden, vocab);
+        defer backend.free(logits);
+        break :token (try backend.argmaxTokenTensor(logits, vocab, &.{})) orelse return error.UnsupportedBackend;
+    };
+    return .{ .token = token, .activation = projected };
+}
+
+test "matched drafts stop at the first draft the target does not choose" {
+    const choices = [_]u32{ 5, 7, 9, 11 };
+    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{ 4, 7, 9 }, &choices));
+    try std.testing.expectEqual(@as(usize, 2), matchedDrafts(&.{ 5, 7, 1 }, &choices));
+    try std.testing.expectEqual(@as(usize, 3), matchedDrafts(&.{ 5, 7, 9 }, &choices));
+    try std.testing.expectEqual(@as(usize, 0), matchedDrafts(&.{}, &choices));
+}
+
+/// A verify's rows (one-row steps over copies of one sequence's views, as
+/// `roundForward` runs them) give each row's logits what sequential one-row
+/// planned steps give.
+fn checkVerifyRowsMatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const fixture = @import("testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0 };
+    const prompt = 2;
+    const rows = ids.len - prompt;
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    const vocab: usize = cfg.vocab_size;
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+
+    var stepped: [rows * 2]f32 = undefined;
+    {
+        var cache = try gpt_arch.PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        var backend = plan.backend();
+        const prefill_ctx = gpt_arch.DecodeContext{ .total_sequence_len = prompt, .query_sequence_len = prompt, .kv_sequence_len = prompt, .plain_kv = &cache };
+        a.free(try gpt_arch.forward(&cb, a, cfg, ids[0..prompt], 1, prompt, &prefill_ctx));
+        cache.positions = prompt;
+        for (0..rows) |row| {
+            const position = prompt + row;
+            const ctx = gpt_arch.DecodeContext{ .total_sequence_len = position + 1, .query_sequence_len = 1, .kv_sequence_len = position + 1, .plain_kv = &cache };
+            plan.beginStep(plan_mod.key("verify-test-step", &.{}), position, position + 1);
+            const logits = try gpt_arch.forward(&backend, a, cfg, ids[position..][0..1], 1, 1, &ctx);
+            defer a.free(logits);
+            try plan.end();
+            @memcpy(stepped[row * vocab ..][0..vocab], logits[0..vocab]);
+            cache.positions = position + 1;
+        }
+    }
+    {
+        var cache = try gpt_arch.PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        const plan = try plan_mod.PlanCompute.create(a, cb, options);
+        defer plan.destroy();
+        var backend = plan.backend();
+        const prefill_ctx = gpt_arch.DecodeContext{ .total_sequence_len = prompt, .query_sequence_len = prompt, .kv_sequence_len = prompt, .plain_kv = &cache };
+        a.free(try gpt_arch.forward(&cb, a, cfg, ids[0..prompt], 1, prompt, &prefill_ctx));
+        var copies: [rows]gpt_arch.PlainKvCache = undefined;
+        var views: [rows]*const gpt_arch.PlainKvCache = undefined;
+        var positions: [rows]u64 = undefined;
+        for (0..rows) |row| {
+            copies[row] = cache;
+            copies[row].positions = prompt + row;
+            views[row] = &copies[row];
+            positions[row] = prompt + row;
+        }
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+        plan.beginDynamic(plan_mod.key("verify-test-rows", &.{rows}), &positions);
+        const logits = try gpt_arch.forward(&backend, a, cfg, ids[prompt..], rows, 1, &ctx);
+        defer a.free(logits);
+        try plan.end();
+        // Same positions and causality; dense F32 projections over several
+        // rows may associate their sums differently from one row, so the
+        // fixture's logits agree to rounding (a quantized row GEMV that takes
+        // its rows on the grid agrees bit for bit; checked on the model).
+        for (0..rows * vocab) |i| try std.testing.expectApproxEqAbs(stepped[i], logits[i], 1e-4);
+    }
+}
+
+test "speculative verify rows follow one-row planned steps" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("testing/decoder.zig").populate, checkVerifyRowsMatchSteps);
+}
+
+test "speculative verify rows follow one-row planned steps on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("testing/decoder.zig").populate, checkVerifyRowsMatchSteps);
+}

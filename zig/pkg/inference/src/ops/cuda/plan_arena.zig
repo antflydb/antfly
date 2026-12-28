@@ -47,6 +47,14 @@ fn enabled() bool {
     return !std.mem.eql(u8, value, "0");
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, each growth of the arena and the
+/// temporary cache beside it.
+fn noteGrow(old: usize, new: usize, cache_before: usize, cache_after: usize) void {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    std.log.info("cuda plan arena: grows {d} to {d} bytes; temporary cache {d} to {d} bytes", .{ old, new, cache_before, cache_after });
+}
+
 fn compute(ctx: *anyopaque) *CudaCompute {
     return @ptrCast(@alignCast(ctx));
 }
@@ -56,7 +64,14 @@ const Owner = struct {
 
     pub fn grow(owner: Owner, bytes: usize) ?u64 {
         const self = owner.self;
+        const before = self.temp_buffers.bytes;
+        // A replayed forward places what earlier forwards cached as idle
+        // temporaries: give those back first, so the device holds the arena
+        // instead of both (the Decider at 8,192 tokens held about 1 GiB of
+        // each; Whisper large-v3's planned peak stacked the same way).
+        cuda_compute.trimTemporaryCache(self, 0) catch {};
         const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
+        noteGrow(self.plan_arena.buffer.len, bytes, before, self.temp_buffers.bytes);
         var old = self.plan_arena.buffer;
         self.plan_arena.buffer = grown;
         if (old.ptr != 0) cuda_compute.retireDeviceBuffer(self, &old);
@@ -75,7 +90,19 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     if (state.planner == null) state.planner = .init(self.allocator, buffer_mod.DeviceBuffer.allocation_alignment);
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
+    if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
     return !planner.recording();
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first forwards whose layout
+/// could not be replayed (the buffer too small while places are live).
+var idle_logged: u8 = 0;
+fn noteIdle(planner: *const layout.Planner, key: u64) void {
+    if (idle_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    idle_logged += 1;
+    std.log.info("cuda plan arena: forward {x} not replayed: buffer {d} bytes, {d} places live", .{ key, planner.stats.buffer_bytes, planner.live.items.len });
 }
 
 pub fn endForward(ctx: *anyopaque, keep: bool) void {
@@ -92,8 +119,31 @@ pub fn forgetForward(ctx: *anyopaque, key: u64) void {
     if (state.planner) |*planner| planner.forget(key);
 }
 
+/// A keyed plan forward opens request high-water reuse of its idle
+/// temporaries (`request_high_water.zig`) where the model enabled it: what a
+/// replayed forward does not place in the arena, and every allocation of a
+/// forward that is unguided or still recorded, stays cached under the
+/// forward's in-use peak instead of going back to the driver.
+pub fn beginTemporaries(ctx: *anyopaque) bool {
+    const self = compute(ctx);
+    if (!self.request_high_water.enabled or self.request_high_water.active or self.resident_training_cache or
+        self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    cuda_compute.beginHighWaterRequest(self);
+    return self.request_high_water.active;
+}
+
+pub fn endTemporaries(ctx: *anyopaque) void {
+    cuda_compute.endHighWaterRequest(compute(ctx));
+}
+
 pub fn stats(self: *CudaCompute) Stats {
     return if (self.plan_arena.planner) |planner| planner.stats else .{};
+}
+
+/// Whether a replayed forward places its allocations in the arena now.
+pub fn active(self: *CudaCompute) bool {
+    const planner = if (self.plan_arena.planner) |*planner| planner else return false;
+    return !planner.idle();
 }
 
 /// A place for an allocation of a replayed forward, or null to allocate it
@@ -116,7 +166,7 @@ pub fn place(self: *CudaCompute, len: usize) ?buffer_mod.DeviceBuffer {
 pub fn record(self: *CudaCompute, buffer: buffer_mod.DeviceBuffer, len: usize) void {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return;
-    plan_frame.noteOrdinaryAllocation(self);
+    plan_frame.noteOrdinaryAllocation(self, len);
     if (!planner.recording() or buffer.ptr == 0) return;
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
@@ -129,13 +179,13 @@ pub fn release(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
     const state = &self.plan_arena;
     const planner = if (state.planner) |*planner| planner else return false;
     if (!planner.owns(buffer.ptr) and !planner.recording()) {
-        plan_frame.noteOrdinaryRelease(self);
+        plan_frame.noteOrdinaryRelease(self, buffer.len);
         return false;
     }
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
     if (!planner.release(buffer.ptr)) {
-        plan_frame.noteOrdinaryRelease(self);
+        plan_frame.noteOrdinaryRelease(self, buffer.len);
         return false;
     }
     plan_frame.noteRelease(self, buffer.ptr);

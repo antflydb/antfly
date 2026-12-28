@@ -186,9 +186,14 @@ test "retirement resumes bounded catalog sweeps and preserves re-added live defi
     try std.testing.expectEqualStrings("2", try txn.get(old_key));
 }
 
-pub fn invalidate(a: A, txn: anytype) !void {
+/// Replicas may install sibling enrichments separately or in one catalog
+/// refresh, even before the table identity is available for pinning. Restart
+/// the sweep on every change, but advance the durable removal fence only
+/// once per removed definition, independent of DDL batching. The page
+/// generation includes the catalog digest to fence changes to the plan.
+pub fn refreshCatalog(a: A, txn: anytype, removed_sources: u64) !void {
     var progress = try load(a, txn, 0);
-    progress.incarnation = try std.math.add(u64, progress.incarnation, 1);
+    progress.incarnation = try std.math.add(u64, progress.incarnation, removed_sources);
     progress.cursor = "";
     progress.done = false;
     try txn.put(progress_key, try std.json.Stringify.valueAlloc(a, progress, .{}));

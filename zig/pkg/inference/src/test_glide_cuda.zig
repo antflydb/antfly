@@ -64,6 +64,16 @@ test "GLiDE CUDA focused test closure" {
     _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
 }
 
+// The suite's filters drop the closure above, and with it the imports'
+// tests; this closure's name passes the LightOnOCR-3 suite's filter.
+test "LightOnOCR3 focused test closure" {
+    _ = @import("architectures/qwen3vl_projector.zig");
+    _ = @import("architectures/gpt.zig");
+    _ = @import("execution/planned_batch.zig");
+    _ = @import("plan/root.zig");
+    _ = @import("ops/cuda/cuda_compute.zig");
+}
+
 test "GLiDE CUDA decoder training row sums retain the small residual in the reference warp order" {
     const std = @import("std");
     const program = @import("ops/resident_program_ops.zig");
@@ -246,6 +256,22 @@ test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal w
 }
 
 test "Decider CUDA v1.2 joint token and probability parity" {
+    try deciderParity(.cuda);
+}
+
+test "Decider Metal focused test closure" {
+    _ = @import("ops/metal/gated_delta_core.zig");
+}
+
+test "Decider Metal v1.2 joint token and probability parity" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    try deciderParity(.metal);
+}
+
+/// The joint Decider on `backend` against an upstream fixture: token ids,
+/// decision flips and the largest probability difference, then optional
+/// timings (`ANTFLY_DECIDER_BENCH_RUNS`).
+fn deciderParity(backend: @import("backends/backends.zig").BackendType) !void {
     const std = @import("std");
     const env = @import("antfly_platform").env;
     const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
@@ -280,8 +306,9 @@ test "Decider CUDA v1.2 joint token and probability parity" {
         for (case.markers) |marker| try std.testing.expectEqual(glide.marker_id, ids[marker]);
     }
     var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
-    manager.preferred_backends = &.{.cuda};
-    manager.required_backend = .cuda;
+    const preferred = [_]@TypeOf(backend){backend};
+    manager.preferred_backends = &preferred;
+    manager.required_backend = backend;
     const session = try manager.loadModel(dir);
     defer session.close();
     // Only the short middle state fits all three questions. The other two
@@ -357,6 +384,8 @@ test "Decider CUDA v1.2 joint token and probability parity" {
     if (env.getenv("ANTFLY_DECIDER_BENCH_RUNS")) |raw| {
         const runs = try std.fmt.parseInt(usize, raw, 10);
         if (runs == 0 or runs > 1000) return error.InvalidBenchmarkRuns;
+        // Plan stats (`ANTFLY_INFERENCE_PLAN_STATS=1`) log at info.
+        if (env.getenvBool("ANTFLY_DECIDER_TEST_LOG")) std.testing.log_level = .info;
         const samples = try a.alloc(u64, runs);
         const batches = if (states.len == 1) states.len else states.len + 1;
         for (0..batches) |i| {
@@ -365,6 +394,8 @@ test "Decider CUDA v1.2 joint token and probability parity" {
             for (0..runs + 3) |iteration| {
                 var output = std.heap.ArenaAllocator.init(gpa);
                 defer output.deinit();
+                // `ANTFLY_GLIDE_TRACE=1` prints each request's host stages.
+                glide.trace.begin();
                 const start = std.Io.Timestamp.now(std.testing.io, .awake);
                 const result = try pipeline.execute(output.allocator(), gpa, session, tok, &config, batch, questions, null, .{});
                 const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;

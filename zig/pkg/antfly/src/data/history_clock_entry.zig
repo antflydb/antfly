@@ -38,7 +38,7 @@ pub const Entry = struct {
             owner.schema_json.len > 1024 * 1024 or owner.indexes_json.len > 1024 * 1024 or
             owner.restore != null or owner.restore_bootstrap_json.len != 0 or owner.initial_child_bootstrap_json.len != 0 or
             owner.restore_cancel_recovery or owner.restore_ha_replay) return error.InvalidReplicatedBatch;
-        if (owner.table_storage) |storage| if (storage.engine != .local) return error.InvalidReplicatedBatch;
+        try owner.requireRaftLocalPrimary();
     }
 
     pub fn rowBatch(self: Entry, a: std.mem.Allocator) !batch_api.OwnedBatchRequest {
@@ -110,6 +110,17 @@ test "data raft history control entry clock requires apply decoding and preserve
     try std.testing.expectEqual(entry.history_commit_time_ns, applied.batch.history_commit_time_ns.?);
     try std.testing.expectEqualDeep(entry.storage_owner, applied.batch.storage_owner_descriptor.?.view());
     try std.testing.expectEqualStrings("x", applied.batch.batch.req.writes[0].key);
+    const identity = @import("../replication/request_identity.zig");
+    const fingerprint = identity.digest(bytes);
+    const admitted = try identity.addToBatch(a, fingerprint, bytes);
+    defer a.free(admitted);
+    var admitted_entry = try raft.decodeForApply(a, admitted);
+    defer admitted_entry.deinit(a);
+    try std.testing.expectEqual(entry.history_commit_time_ns, admitted_entry.batch.history_commit_time_ns.?);
+    try std.testing.expectEqualStrings("x", admitted_entry.batch.batch.req.writes[0].key);
+    admitted["{\"request_digest\":\"".len] = 'g';
+    try std.testing.expectError(error.InvalidRequestIdentity, raft.decodeForApply(a, admitted));
+
     var identified = try raft.decodeReturnedRows(a, bytes);
     defer identified.deinit(a);
     try std.testing.expectEqual(entry.history_commit_time_ns, identified.history_commit_time_ns.?);

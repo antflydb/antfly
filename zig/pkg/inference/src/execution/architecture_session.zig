@@ -5735,9 +5735,24 @@ pub const WhisperNativeDecoder = struct {
         };
         var forward = plan.backend();
         forward.execution_control = self.cb.backend.execution_control;
-        // One plan per step width: the cache position and live length vary
-        // from step to step as inputs, not as part of the key.
-        plan.beginDynamic(plan_mod.key("whisper-step", &.{tokens.len}), &.{ self.cache.positions, self.cache.positions + tokens.len });
+        // One plan per step width and kind of choice: the cache position and
+        // live length vary from step to step as inputs, not as part of the
+        // key. The choice's fixed operands (how many ids are suppressed,
+        // whether the no-speech probe is read) change only at the first
+        // free token, which gets its own plan instead of re-recording the
+        // steady one.
+        const choice: [3]usize = switch (output) {
+            .stats => |request| .{ 1 + @as(usize, request.params.suppress_count), request.params.probe_id, request.params.ts_begin },
+            else => .{ 0, 0, 0 },
+        };
+        const key = plan_mod.key("whisper-step", &.{ tokens.len, choice[0], choice[1], choice[2] });
+        // A single token after the prompt is a decode step: the backend reads
+        // its cache row and live length from the device, so one recording
+        // relaunches for every step.
+        if (tokens.len == 1 and self.cache.positions != 0)
+            plan.beginStep(key, self.cache.positions, self.cache.positions + 1)
+        else
+            plan.beginDynamic(key, &.{ self.cache.positions, self.cache.positions + tokens.len });
         const result = whisper_arch.decoderStepCachedWithWorkspace(&forward, self.allocator, self.config, tokens, &self.cache, output, workspace) catch |err| {
             plan.abandon();
             if (err == error.PlanUnsupportedOp or err == error.PlanDiverged) {
@@ -5772,6 +5787,11 @@ pub const WhisperNativeDecoder = struct {
     /// Enter or leave pipelined decoding (`.pipelined` steps); false when
     /// the backend cannot keep a step in flight.
     pub fn setPipelined(self: *WhisperNativeDecoder, enabled: bool) bool {
+        // A pipelined step embeds the token the previous one chose on the
+        // device; a table the device lookup cannot read (a quantized one)
+        // keeps synchronous steps.
+        const backend = &self.cb.backend;
+        if (enabled and backend.vtable.embeddingDeviceTokenTable != null and !backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model)) return false;
         return whisper_arch.setPipelinedDecode(&self.cb.backend, &self.cache, enabled);
     }
 
@@ -6459,11 +6479,16 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     self.weights = try whisper_arch.PreparedDecoderWeights.initWithSource(cb, metadata.allocator(), config, true, .{ .expected_data = data, .domain = domain });
     if (cb.kind() == .native) try NativeCompute.stampHeldF32WeightSources(cb, data, self.weights.?.fetcher.handles.items);
     trace.mark("cold.weights");
-    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) return false;
+    // On Metal the program is the decoder: a model it cannot serve is an error.
+    if (cb.kind() == .metal and !try self.weights.?.prepareMetalSchedulePayload(cb, data, config)) {
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: schedule payload declined\n", .{});
+        return error.MissingPreparedWhisperSchedule;
+    }
     trace.mark("cold.schedule_payload");
     const schedule = @import("dense_decoder_schedule.zig");
     const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    const source = (try whisper_arch.PreparedSingleToken.specSource(cb, data, config, geometry.encoder_rows, &self.weights.?, 1, false)) orelse return false;
+    const source = (try whisper_arch.PreparedSingleToken.specSource(cb, data, config, geometry.encoder_rows, &self.weights.?, 1, false)) orelse
+        return if (cb.kind() == .metal) error.MissingPreparedWhisperSchedule else false;
     const header = source.header();
     const shared_lookup = domain != null and schedule.sharedBackingSupported(arch.allocator);
     var preparation = try selectDensePreparationForSpec(if (shared_lookup) &arch.dense_decoder_definitions else null, &header, &source, domain, current);
@@ -6506,7 +6531,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     self.program = (whisper_arch.PreparedSingleToken.init(cb, data, metadata.allocator(), config, self.encoder.?, geometry.encoder_rows, &self.weights.?, &preparation, spec, if (owned_spec) |*storage| storage else null) catch |err| {
         if (err == error.OutOfMemory) if (preparation.shared) |shared| return shared.admissionError() orelse err;
         return err;
-    }) orelse return false;
+    }) orelse return if (cb.kind() == .metal) error.MissingPreparedWhisperSchedule else false;
     trace.mark("cold.program_init");
     const definition = self.program.?.schedule.definition;
     if (preparation.cached == null) if (definition.shared) |shared| {
@@ -6532,6 +6557,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     try self.program.?.schedule.setHostWorkspaceAllocator(allocator);
     trace.mark("cold.initial_phase");
     if (trace.enabled) std.debug.print("whisper_setup: initial rows={?d} source={} prepared={}\n", .{ initial_rows, initial_source != null, self.program.?.initial != null });
+    if (trace.enabled) std.debug.print("whisper_setup: metadata host_bytes={d} retained_definition_bytes={d} nodes={d}\n", .{ metadata.admittedAmounts().host_scratch_bytes, whisperRetainedDefinitionHostBytes(session) catch 0, self.program.?.schedule.definition.graph.nodeCount() });
     var requirements = @import("prepared_storage_admission.zig").Builder{ .allocator = metadata.allocator() };
     defer requirements.deinit();
     if (session.run_admission) |policy| {
@@ -6665,9 +6691,20 @@ pub fn whisperRetainedDefinitionHostBytes(session: Session) !usize {
     return std.math.add(usize, decode_bytes, initial_bytes);
 }
 
+/// On Metal the planned decoder is the only decoder of an F32, float16 or
+/// quantized checkpoint: a declined program is the request's error, never a
+/// non-plan decoder. (A
+/// session or encoder the program cannot be prepared for at all, such as a
+/// foreign resident encoder, still prepares no program.)
 fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, observation: *WhisperConstructionObservation, options: IncrementalDecoderAdapter.PreparationOptions) !?*ColdNativeWhisper {
+    const planned_only = session.backend() == .metal;
     const cold = prepareColdNativeWhisperWithInitial(session, allocator, control, config, geometry, base, encoder, options.expected_initial_query_rows) catch |err| {
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP")) std.debug.print("whisper_setup: planned decoder declined ({s})\n", .{@errorName(err)});
         observation.program.error_name = @import("diagnostics.zig").Text.init(@errorName(err));
+        if (planned_only) {
+            observation.program.outcome = .failed;
+            return err;
+        }
         switch (err) {
             error.UnsupportedDenseSchedule, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {
                 observation.program.outcome = .declined;
@@ -9067,7 +9104,8 @@ fn runGlideReadout(
     errdefer allocator.free(result);
     const logits = if (head.config.joint and image_count == 0) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
-        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
+        if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
+        break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, shape, readout_index, images[0..image_count], false, null);
         defer allocator.free(hidden_rows);
@@ -9084,6 +9122,53 @@ fn runGlideReadout(
     glide_mod.trace.mark("readout head");
     result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(glide_mod.max_options) }, logits);
     return result;
+}
+
+/// A GLiDE or Decider decoder forward through a plan kept between requests
+/// (one per input shape): every call is a backend op, the plan defers them
+/// into segments and replays a shape's device allocations from its arena
+/// once it has seen that shape; its temporaries otherwise stay cached under
+/// the forward's in-use peak (`plan_segment.begin_temporaries`). Null when
+/// plans are off (`ANTFLY_INFERENCE_PLAN=0`) or the forward needed an entry
+/// plans cannot represent; the caller then runs the same forward on `cb`.
+fn runPlannedDecoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, comptime Forward: type, forward: Forward) !?[]f32 {
+    if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
+    const cache = try planCache(self);
+    glide_mod.trace.mark("plan cache");
+    // A long forward gains nothing from CUDA graphs, and its chunked
+    // recurrence and staged projections run outside captures.
+    if (try plan_mod.runOnceUncaptured(allocator, cb.*, cache, key, .fallback, Forward, forward)) |result| {
+        glide_mod.trace.mark("planned forward");
+        if (plan_mod.stats_requested()) std.debug.print("decider plan: forward through a plan ({d} idle plans, {d} hits, {d} misses)\n", .{ cache.idleCount(), cache.stats.hits, cache.stats.misses });
+        return result;
+    }
+    if (plan_mod.stats_requested()) std.debug.print("decider plan: unsupported entry; the forward runs on the backend directly\n", .{});
+    self.plans_unsupported.store(true, .monotonic);
+    return null;
+}
+
+fn runPlannedJoint(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, head: *const glide_mod.Head, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64) !?[]f32 {
+    const batch, const seq_len, const rows = shape;
+    const Forward = struct {
+        config: @import("../models/gpt.zig").Config,
+        allocator: std.mem.Allocator,
+        ids: []const i64,
+        mask: []const i64,
+        batch: usize,
+        seq_len: usize,
+        markers: []const i64,
+        readout: []const f32,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+            return glide_decoder.jointLogits(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.markers, f.readout);
+        }
+
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
+    const forward = Forward{ .config = self.arch_config.gpt, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .markers = readout_index, .readout = head.readout };
+    return runPlannedDecoder(self, cb, allocator, plan_mod.key("decider-joint", &.{ batch, seq_len, rows }), Forward, forward);
 }
 
 /// Extract one frozen feature per decision with the same padded layout and
@@ -9130,6 +9215,9 @@ pub fn glideFeatureRowsWithProjections(session: Session, cb: *ops.ComputeBackend
 }
 
 fn prepareGlideReadout(cb: *ops.ComputeBackend, shape: [3]usize) !void {
+    // The readout's geometry selects GB10's long-request cache budget and
+    // retires idle buffers of another geometry; the request's temporaries
+    // stay under its in-use peak whether or not a plan runs the forward.
     if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
 }
@@ -9140,16 +9228,41 @@ fn finishGlideReadout(cb: *ops.ComputeBackend) void {
 }
 
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const VisionProjections) ![]f32 {
+    const batch, const seq_len, _ = shape;
     if (images.len > 0) {
         if (self.arch_config != .gpt or cb.kind() != .cuda or !(self.glide_head.?.config.midloop or self.glide_head.?.config.joint)) return error.UnsupportedGlideImages;
         return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, shape[0], readout_index, images, last_ffn_input, self.glide_head.?.config.midloop, projections);
     }
-    const batch, const seq_len, _ = shape;
-    return switch (self.arch_config) {
-        .modern_bert => |cfg| glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
-        .gpt => |cfg| glide_decoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, self.glide_head.?.config.midloop),
+    switch (self.arch_config) {
+        .modern_bert => |cfg| return glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
+        .gpt => |cfg| {
+            const midloop = self.glide_head.?.config.midloop;
+            const Forward = struct {
+                config: @import("../models/gpt.zig").Config,
+                allocator: std.mem.Allocator,
+                ids: []const i64,
+                mask: []const i64,
+                batch: usize,
+                seq_len: usize,
+                readout: []const i64,
+                last_ffn_input: bool,
+                midloop: bool,
+
+                pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+                    return glide_decoder.featureRows(backend, f.allocator, f.config, f.ids, f.mask, f.batch, f.seq_len, f.readout, f.last_ffn_input, f.midloop);
+                }
+
+                pub fn discard(f: @This(), result: []f32) void {
+                    f.allocator.free(result);
+                }
+            };
+            const forward = Forward{ .config = cfg, .allocator = allocator, .ids = input_ids, .mask = attention_mask, .batch = batch, .seq_len = seq_len, .readout = readout_index, .last_ffn_input = last_ffn_input, .midloop = midloop };
+            const key = plan_mod.key("glide-readout", &.{ batch, seq_len, readout_index.len, @intFromBool(last_ffn_input), @intFromBool(midloop) });
+            if (try runPlannedDecoder(self, cb, allocator, key, Forward, forward)) |rows| return rows;
+            return forward.run(cb);
+        },
         else => return error.UnsupportedGlideBackbone,
-    };
+    }
 }
 
 fn countRightPaddedTokens(mask: []const i64, batch: usize, seq_len: usize) !usize {
@@ -11280,7 +11393,8 @@ test "GLiDE CUDA image workspace includes the actual score tile and retains the 
 /// as planned workspace; it never materializes [B, T, hidden] outputs.
 /// The Qwen3.5 decoder's gated-DeltaNet layers peak near 20 hidden widths per
 /// token (mixed QKV, conv scratch, z/core/out, residual) and its full
-/// attention adds a bounded workspace of up to 256 MiB.
+/// attention adds a bounded workspace (256 MiB on CUDA, the GEMM route's
+/// bound on Metal).
 fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@import("../backends/session.zig").RunGeometry {
     const Dims = struct { hidden: usize, intermediate: usize, decoder: bool, heads: usize = 0, kv_heads: usize = 0, head_dim: usize = 0 };
     const dims: Dims = switch (self.arch_config) {
@@ -11310,7 +11424,8 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
     // 3 B*T^2 per row (batch * sequence^2 bounds the sum over rows) keeps the
     // estimate above every measurement: 1.39 / 3.1 / 8.35 GB.
     // The dense attention planner's workspace (one query tile of scores over
-    // the widest row plus packed K/V and Q/O tiles) is capped at 256 MiB, but
+    // the widest row plus packed K/V and Q/O tiles) is capped at 256 MiB on
+    // CUDA and at `glide_decoder.gemm_attention_workspace_cap` on Metal, but
     // short rows need only a few MiB, so they are not charged the cap.
     const attention: usize = if (dims.decoder and self.backend_type == .cuda) blk: {
         // Bound both tile sizes: a shorter row in a mixed batch can use a
@@ -11338,7 +11453,7 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
             }
         }
         const fixed = @max(64 * 1024 * 1024, std.math.add(usize, state_bytes, 32 * 1024 * 1024) catch return error.ResourceLimitExceeded);
-        break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, glide_decoder.gemm_attention_workspace_cap)) catch return error.ResourceLimitExceeded;
+        break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, 256 * 1024 * 1024)) catch return error.ResourceLimitExceeded;
     } else if (dims.decoder) blk: {
         const square = mul(usize, sequence, sequence) catch return error.ResourceLimitExceeded;
         const tile = @min(tokens, 512);

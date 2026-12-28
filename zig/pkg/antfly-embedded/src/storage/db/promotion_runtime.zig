@@ -284,6 +284,20 @@ fn isPromotableDecision(decision: resolver_lib.Decision) bool {
     };
 }
 
+const PromotionSink = struct {
+    sink: EntitySink,
+    work: ?EntitySink.WorkToken = null,
+
+    fn publish(self: PromotionSink, gpa: Allocator, scratch: Allocator, resolution_key: []const u8, entries: []const EntityUpsert) !void {
+        const work = self.work orelse return self.sink.upsertBatch(gpa, entries);
+        // The artifact key binds the source document. Its group and physical
+        // table are supplied by the storage-owner bridge.
+        const source = (try internal_keys.parseResolutionArtifactKeyAlloc(scratch, resolution_key)) orelse
+            return error.InvalidEntityPromotionDocument;
+        try self.sink.upsertOwnedBatch(gpa, entries, .{ .key = source.doc_key, .work = work });
+    }
+};
+
 /// Read the resolution artifact at `resolution_key` and upsert a canonical
 /// entity document for each canonical decision through `sink`. Review-band
 /// decisions stay durable in the resolution artifact/review queue but are not
@@ -296,7 +310,7 @@ pub fn processResolutionArtifact(
     resolution_key: []const u8,
     sink: EntitySink,
 ) !usize {
-    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, sink, null, null);
+    return processResolutionArtifactWithCatalog(gpa, store, resolution_key, .{ .sink = sink }, null, null);
 }
 
 // Validate the durable intent even on recovery, when the catalog or
@@ -335,7 +349,7 @@ fn processResolutionArtifactWithCatalog(
     gpa: Allocator,
     store: resolver_lib.ArtifactStore,
     resolution_key: []const u8,
-    sink: EntitySink,
+    sink: PromotionSink,
     resolver_configs: ?[]const ResolverConfig,
     access: ?DestinationAccess,
 ) !usize {
@@ -374,7 +388,7 @@ fn processResolutionArtifactWithCatalog(
             var receipt = try parsePromotedKeysState(a, intent.pending.receipt);
             defer receipt.deinit(a);
             try checkEntries(a, resolution_key, intent.pending.entries);
-            try sink.upsertBatch(gpa, intent.pending.entries);
+            try sink.publish(gpa, a, resolution_key, intent.pending.entries);
             try store.put(state_key, intent.pending.receipt);
             prior_raw = try a.dupe(u8, intent.pending.receipt);
         }
@@ -439,7 +453,7 @@ fn processResolutionArtifactWithCatalog(
         };
     }
     const scope: ?[]const u8 = if (curation_config) |cfg| enabled: {
-        if (!try sink.supportsCuration()) return error.EntityCurationUnavailable;
+        if (!try sink.sink.supportsCuration()) return error.EntityCurationUnavailable;
         break :enabled try curationScope(a, store, cfg.name);
     } else null;
 
@@ -568,7 +582,7 @@ fn processResolutionArtifactWithCatalog(
     else
         try std.json.Stringify.valueAlloc(a, PromotionIntent{ .version = 2, .external_principal = external_principal, .pending = pending }, .{});
     try store.put(state_key, intent);
-    try sink.upsertBatch(gpa, entries.items);
+    try sink.publish(gpa, a, resolution_key, entries.items);
     // Replace the admitted intent only after the batch commits. A crash or
     // lost reply now re-emits its exact bytes before diffing a newer artifact.
     try store.put(state_key, state_value);
@@ -582,14 +596,14 @@ pub fn processRecordKeys(
     changed_artifact_keys: []const []const u8,
     sink: EntitySink,
 ) !void {
-    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, sink, null, null);
+    return try processRecordKeysMaybeSink(gpa, store, changed_artifact_keys, .{ .sink = sink }, null, null);
 }
 
 fn processRecordKeysMaybeSink(
     gpa: std.mem.Allocator,
     store: resolver_lib.ArtifactStore,
     changed_artifact_keys: []const []const u8,
-    sink: ?EntitySink,
+    sink: ?PromotionSink,
     resolver_configs: ?[]const ResolverConfig,
     access: ?DestinationAccess,
 ) !void {
@@ -628,7 +642,7 @@ pub fn catchUpWindow(
     from_sequence: u64,
     max_records: usize,
 ) !u64 {
-    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, sink, from_sequence, max_records, null, null);
+    const result = try catchUpWindowMaybeSink(gpa, replay_source, store, .{ .sink = sink }, from_sequence, max_records, null, null);
     return result.max_seen;
 }
 
@@ -636,7 +650,7 @@ fn catchUpWindowMaybeSink(
     gpa: Allocator,
     replay_source: replay_source_mod.Source,
     store: resolver_lib.ArtifactStore,
-    sink: ?EntitySink,
+    sink: ?PromotionSink,
     from_sequence: u64,
     max_records: usize,
     catalog: ?*IndexManager,
@@ -645,7 +659,7 @@ fn catchUpWindowMaybeSink(
     const Ctx = struct {
         gpa: Allocator,
         store: resolver_lib.ArtifactStore,
-        sink: ?EntitySink,
+        sink: ?PromotionSink,
         catalog: ?*IndexManager,
         access: ?DestinationAccess,
         resolver_configs: ?[]ResolverConfig = null,
@@ -939,7 +953,10 @@ pub const PromotionRuntime = struct {
                     self.alloc,
                     self.replay_source,
                     das.artifactStore(),
-                    sink,
+                    .{ .sink = sink, .work = sink.acquirePromotionWork() catch |err| switch (err) {
+                        error.NotLeader, error.ShardWorkChanged => return,
+                        else => return err,
+                    } },
                     // from_sequence is exclusive (records with seq > from), matching
                     // the derived workers, which pass their applied_sequence.
                     applied,
@@ -1058,7 +1075,7 @@ pub const DomainReplayFixture = if (@import("builtin").is_test) struct {
             try self.data.put(outcome.resolution_key, bytes);
         }
         self.capture.lost_replies = @intFromBool(lose_reply);
-        _ = try processResolutionArtifactWithCatalog(a, self.data.store(), outcome.resolution_key, self.capture.sink(), &.{cfg}, null);
+        _ = try processResolutionArtifactWithCatalog(a, self.data.store(), outcome.resolution_key, .{ .sink = self.capture.sink() }, &.{cfg}, null);
     }
 } else void;
 
@@ -2023,6 +2040,14 @@ test "PromotionRuntime compiles end-to-end" {
 }
 
 test "processRecordKeys checks delegated writes on admission and pending retry" {
+    try checkDelegatedPromotion(false);
+}
+
+test "promotion retry requires both live destination access and current work" {
+    try checkDelegatedPromotion(true);
+}
+
+fn checkDelegatedPromotion(owned: bool) !void {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2048,7 +2073,29 @@ test "processRecordKeys checks delegated writes on admission and pending retry" 
     try map.put(key, sample_resolution);
     var capture = CaptureSink{ .alloc = a, .lost_replies = 1 };
     defer capture.deinit();
-    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access));
+    const Owner = struct {
+        capture: *CaptureSink,
+        current: EntitySink.WorkToken = @splat(1),
+
+        fn rejectUnowned(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) anyerror!void {
+            return error.MissingPromotionWork;
+        }
+
+        fn publish(ptr: *anyopaque, alloc: Allocator, entries: []const EntityUpsert, source: EntitySink.PromotionSource) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try testing.expectEqualStrings("doc:a", source.key);
+            if (!std.meta.eql(source.work, self.current)) return error.ShardWorkChanged;
+            try self.capture.sink().upsertBatch(alloc, entries);
+        }
+
+        const vtable = EntitySink.VTable{ .upsert = rejectUnowned, .upsert_owned_batch = publish };
+    };
+    var owner = Owner{ .capture = &capture };
+    var publisher: PromotionSink = if (owned)
+        .{ .sink = .{ .ptr = &owner, .vtable = &Owner.vtable }, .work = owner.current }
+    else
+        .{ .sink = capture.sink() };
+    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, publisher, &.{cfg}, access));
     try testing.expectEqual(@as(usize, 0), capture.batch_calls);
 
     const now: i64 = @intCast(@divFloor(std.Io.Timestamp.now(file.io, .real).nanoseconds, std.time.ns_per_s));
@@ -2066,12 +2113,18 @@ test "processRecordKeys checks delegated writes on admission and pending retry" 
     const policy_key = @import("../../common/destination_policy.zig").key;
     var entry = try file.put(a, policy_key, raw);
     defer entry.deinit(a);
-    try testing.expectError(error.HttpConnectionClosing, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access));
+    try testing.expectError(error.HttpConnectionClosing, processResolutionArtifactWithCatalog(a, map.store(), key, publisher, &.{cfg}, access));
     try testing.expect(try file.delete(policy_key));
-    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{}, access));
+    try testing.expectError(error.StoredDestinationAuthorizationRevoked, processResolutionArtifactWithCatalog(a, map.store(), key, publisher, &.{}, access));
     try testing.expectEqual(@as(usize, 1), capture.batch_calls);
     var restored = try file.put(a, policy_key, raw);
     defer restored.deinit(a);
-    _ = try processResolutionArtifactWithCatalog(a, map.store(), key, capture.sink(), &.{cfg}, access);
+    if (owned) {
+        owner.current = @splat(2);
+        try testing.expectError(error.ShardWorkChanged, processResolutionArtifactWithCatalog(a, map.store(), key, publisher, &.{cfg}, access));
+        try testing.expectEqual(@as(usize, 1), capture.batch_calls);
+        publisher.work = owner.current;
+    }
+    _ = try processResolutionArtifactWithCatalog(a, map.store(), key, publisher, &.{cfg}, access);
     try testing.expectEqual(@as(usize, 2), capture.batch_calls);
 }

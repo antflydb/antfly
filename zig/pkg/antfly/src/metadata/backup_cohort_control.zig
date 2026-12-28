@@ -17,7 +17,7 @@
 const std = @import("std");
 const metadata_service = @import("service.zig");
 const operation = @import("antfly_local_sources").api_operation;
-const store_mod = @import("storage/raft_apply_store.zig");
+const store_mod = @import("storage/apply_store.zig");
 
 pub fn compareAndSet(svc: anytype, alloc: std.mem.Allocator, write: store_mod.BackupCohortWrite, request: operation.RequestContext) !void {
     try request.ensureActive();

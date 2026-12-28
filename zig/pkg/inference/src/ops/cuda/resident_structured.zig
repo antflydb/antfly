@@ -638,6 +638,60 @@ pub fn glinerBoundaryDevice(ctx: *anyopaque, request: *const boundary.Request) a
     const self = backend(ctx);
     if (self.kernels.gliner25_boundary_f32 == null) return error.CudaKernelUnavailable;
     if (try self.ctx.streamCaptureActive()) return error.ResidentTrainingExternalFrame;
+    return boundaryRequest(ctx, request);
+}
+
+/// The planned boundary entries (`ComputeBackend.boundaryUpload` and the
+/// entries after it): the same requests as `glinerBoundaryDevice`, on the
+/// backend's stream, inside a plan segment's frame when one records.
+fn boundaryPlanned(ctx: *anyopaque, request: boundary.Request) !CT {
+    if (backend(ctx).kernels.gliner25_boundary_f32 == null) return error.CudaKernelUnavailable;
+    return boundaryRequest(ctx, &request);
+}
+
+pub fn boundaryUpload(ctx: *anyopaque, call: *const boundary.UploadCall) anyerror!CT {
+    if (call.float_values) |values| {
+        if (call.integer_values != null) return error.InvalidBoundaryDeviceShape;
+        return boundaryPlanned(ctx, .{ .upload_f32 = .{ .values = values, .shape = call.shape } });
+    }
+    return boundaryPlanned(ctx, .{ .upload_i32 = .{ .values = call.integer_values orelse return error.InvalidBoundaryDeviceShape, .shape = call.shape } });
+}
+
+pub fn boundaryWeight(ctx: *anyopaque, call: *const boundary.WeightCall) anyerror!CT {
+    const self = backend(ctx);
+    return switch (call.source) {
+        .resident => boundaryPlanned(ctx, .{ .load_f32_weight = .{ .name = call.name, .shape = call.shape } }),
+        .derived => error.UnsupportedGlinerBoundaryDevice,
+        .activation => boundaryPlanned(ctx, .{ .resident_f32 = .{ .input = call.input orelse return error.InvalidBoundaryDeviceShape, .source_precision = if (call.half_input) .f16 else .f32 } }),
+        .matrix => boundaryPlanned(ctx, .{ .load_matrix = .{ .name = call.name, .rows = call.rows, .columns = call.columns, .precision = call.precision } }),
+        .checkpoint => blk: {
+            const original = try api.acquireWeight(self, call.name);
+            defer api.freeTensor(self, original);
+            if (!std.mem.eql(i64, tensor(original).shape, call.shape)) return error.InvalidGlinerBoundaryWeightShape;
+            break :blk boundaryPlanned(ctx, .{ .resident_f32 = .{ .input = original, .allow_host_weight = true } });
+        },
+    };
+}
+
+pub fn boundaryLinear(ctx: *anyopaque, call: *const boundary.LinearCall) anyerror!CT {
+    if (call.precision == .f32) return boundaryPlanned(ctx, .{ .linear = .{ .input = call.input, .weight = call.weight, .bias = call.bias, .rows = call.rows, .in_dim = call.in_dim, .out_dim = call.out_dim } });
+    return boundaryPlanned(ctx, .{ .linear_reduced = .{ .input = call.input, .weight = call.weight, .bias = call.bias, .rows = call.rows, .in_dim = call.in_dim, .out_dim = call.out_dim, .precision = call.precision } });
+}
+
+pub fn boundaryEmbedding(ctx: *anyopaque, call: *const boundary.EmbeddingCall) anyerror!CT {
+    return boundaryPlanned(ctx, .{ .embedding_reduced = .{ .weight = call.weight, .ids = call.ids, .vocabulary = call.vocabulary, .width = call.width, .precision = call.precision } });
+}
+
+pub fn boundaryKernel(ctx: *anyopaque, call: *const boundary.KernelCall) anyerror!CT {
+    return boundaryPlanned(ctx, .{ .kernel = try call.kernel() });
+}
+
+pub fn relativeBoundaryAttention(ctx: *anyopaque, call: *const boundary.RelativeAttentionCall) anyerror!CT {
+    return boundaryPlanned(ctx, .{ .kernel = try call.kernel() });
+}
+
+fn boundaryRequest(ctx: *anyopaque, request: *const boundary.Request) anyerror!CT {
+    const self = backend(ctx);
     return switch (request.*) {
         .upload_f32 => |r| upload(self, f32, r.values, r.shape, .{}),
         .upload_i32 => |r| upload(self, i32, r.values, r.shape, .{}),

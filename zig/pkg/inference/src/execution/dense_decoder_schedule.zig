@@ -722,6 +722,11 @@ pub fn authorSemanticGraph(builder: *Builder) !SemanticNodes {
     return .{ .token_node = token_node, .position_node = position_node, .output_node = hidden };
 }
 
+/// `ANTFLY_DENSE_SCHEDULE_TRACE=1` names why a schedule was declined.
+fn denseTrace(comptime fmt: []const u8, args: anytype) void {
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_DENSE_SCHEDULE_TRACE")) std.debug.print("dense_schedule: " ++ fmt ++ "\n", args);
+}
+
 // These facts come from the actual accepted backend, not fabricated planned
 // predecessor planes. The retained state/input owner outlives this schedule.
 pub fn residentPlane(cb: *const ops.ComputeBackend, value: CT) !@import("storage_ownership.zig").Plane {
@@ -817,7 +822,10 @@ pub const Schedule = struct {
                 break :fallback try fresh.createPool(a, &self.graph, &.{&self.backend}, self.descriptors);
             },
             else => return err,
-        }) orelse return error.UnsupportedDenseSchedule;
+        }) orelse {
+            denseTrace("pool declined", .{});
+            return error.UnsupportedDenseSchedule;
+        };
         errdefer if (private_pool) |pool| pool.deinit();
         private_pool.?.coverage_graph = &self.graph;
         private_pool.?.coverage_reachable = self.analysis.reachable;
@@ -825,9 +833,15 @@ pub const Schedule = struct {
         private_pool.?.native_frame_dispatch = self.backend.kind() == .native;
         private_pool.?.cuda_frame_dispatch = self.backend.kind() == .cuda;
         private_pool.?.metal_frame_dispatch = self.backend.kind() == .metal;
-        self.selected = (try physical.Pool.preparePrivateDecoderSourcesConsuming(&private_pool, immutable, bindings)) orelse return error.UnsupportedDenseSchedule;
+        self.selected = (try physical.Pool.preparePrivateDecoderSourcesConsuming(&private_pool, immutable, bindings)) orelse {
+            denseTrace("sources declined", .{});
+            return error.UnsupportedDenseSchedule;
+        };
         errdefer self.selected.release();
-        if (self.selected.pool.payload_coverage != .complete) return error.UnsupportedDenseSchedule;
+        if (self.selected.pool.payload_coverage != .complete) {
+            denseTrace("payload coverage {s}", .{@tagName(self.selected.pool.payload_coverage)});
+            return error.UnsupportedDenseSchedule;
+        }
         // The model advances a complete QKV as one step. Every installed
         // region must match the exact contiguous authored step interval.
         var step: usize = 0;

@@ -804,6 +804,30 @@
     "bf16": false
   },
   {
+    "family": "bf16_rows_projection",
+    "file": "bf16_rows_projection.ptx",
+    "entry": "antfly_bf16_rows_projection_f32_split8",
+    "producer": "bf16_rows_projection.cu",
+    "exports": [
+      "antfly_bf16_rows_projection_f32_split8",
+      "antfly_bf16_rows_projection_f32_split8_tiles4",
+      "antfly_bf16_rows_projection_f32_split32",
+      "antfly_bf16_rows_projection_bf16_split8",
+      "antfly_bf16_rows_projection_bf16_split8_tiles4",
+      "antfly_bf16_rows_projection_bf16_split32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "merged_lora_q8",
     "file": "merged_lora_q8.ptx",
     "entry": "antfly_merged_lora_bf16_q8_0",
@@ -1020,6 +1044,29 @@
     "bf16": false
   },
   {
+    "family": "grouped_bf16_matmul",
+    "file": "grouped_bf16_matmul.ptx",
+    "entry": "antfly_bf16_grouped_mm",
+    "producer": "grouped_bf16_matmul.cu",
+    "exports": [
+      "antfly_bf16_grouped_mm",
+      "antfly_bf16_grouped_mm_staged",
+      "antfly_bf16_grouped_gated_mm",
+      "antfly_bf16_grouped_weighted_mm",
+      "antfly_bf16_route_sum"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
     "family": "paged_causal_prefill_f16_m128n64",
     "file": "paged_causal_prefill_f16_m128n64.ptx",
     "entry": "antfly_paged_causal_prefill_f16_d128_m128n64",
@@ -1100,6 +1147,31 @@
     ],
     "target": 121,
     "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "transducer_step",
+    "file": "transducer_step.ptx",
+    "entry": "antfly_lstm_step_masked_f32",
+    "producer": "transducer_step.cu",
+    "exports": [
+      "antfly_lstm_step_masked_f32",
+      "antfly_transducer_joint_input_f32",
+      "antfly_transducer_greedy_advance_f32",
+      "antfly_lstm_step_masked_f16w",
+      "antfly_transducer_joint_input_f16w",
+      "antfly_transducer_greedy_advance_f16t",
+      "antfly_transducer_joint_head_f16w"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 256,
     "shared": 0,
     "hidden": 0,
     "wide": 0,

@@ -115,7 +115,11 @@ func start() error {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || token == "" {
 		return errors.New("provide -url and ANTFLY_INDEXER_TOKEN")
 	}
-	c, err := sdk.NewAntflyClientWithToken(*base, &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token)
+	client := sdk.NewHybridTLSHTTPClient(nil)
+	defer client.CloseIdleConnections()
+	client.Timeout = 30 * time.Second
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c, err := sdk.NewAntflyClientWithToken(*base, client, token)
 	if err != nil {
 		return err
 	}

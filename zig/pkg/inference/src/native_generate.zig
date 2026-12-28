@@ -86,6 +86,17 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
+/// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
+/// drafts only as opted-in planned rounds; otherwise the request decodes as planned
+/// greedy steps and the assistant is not loaded at all.
+fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
+    if (!draft_cfg.gemma4_mtp_assistant or generation.plannedSpeculationOptIn()) return false;
+    if (opts.backend != .metal and opts.backend != .cuda) return false;
+    if (!std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
+    if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
+    return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
+}
+
 const Options = struct {
     model_dir: []const u8,
     prompt: []const u8,
@@ -345,12 +356,17 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (try selectsDiffusionGemma(allocator, opts.model_dir)) return runDiffusionText(allocator, io, opts);
 
     var preflight_draft_gpt_config: ?gpt_mod.Config = null;
-    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal and opts.speculation_policy == .auto) blk: {
+    const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal or opts.backend == .cuda) blk: {
         const draft_model_dir = opts.draft_model orelse break :blk null;
-        var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
+        const metal_auto = opts.backend == .metal and opts.speculation_policy == .auto;
+        // Outside Metal auto the draft's config only decides the planned
+        // route; a draft it cannot read is loaded as before.
+        var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
-        const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-        if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
+        const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
+        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+            shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
+        {
             preflight_draft_gpt_config = draft_cfg;
             break :blk null;
         }
@@ -831,6 +847,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         !config.speculation_requested and
         opts.video_path == null and opts.image_count == 0 and
         opts.audio_count == 0;
+    config.planned_speculation = generation.plannedSpeculationRequested(switch (backend_kind) {
+        .cuda => .cuda,
+        .metal => .metal,
+        .native => .native,
+    }, gpt_config, draft_gpt_config, config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
         if (compiled_whole_model_route or live_whole_model_route)
             .metal_whole_model
@@ -2446,24 +2467,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_mtp_counts: preproject_fused_hits={d} preproject_fused_f32_weight_hits={d} preproject_fused_bf16_weight_hits={d} preproject_fused_f16_weight_hits={d} preproject_fused_fallbacks={d} masked_select_fused_hits={d} masked_select_fused_f32_weight_hits={d} masked_select_fused_bf16_weight_hits={d} masked_select_fused_f16_weight_hits={d} masked_select_fused_fallbacks={d} masked_select_hidden_fused_hits={d} masked_select_hidden_fused_bf16_hits={d} masked_select_hidden_multiblock_hits={d} masked_select_hidden_fused_fallbacks={d} masked_argmax_hits={d} masked_argmax_fallbacks={d} verify_device_hits={d} verify_device_fallbacks={d} verify_result_downloads={d} verify_choice_downloads={d}\n",
+                    "cuda_mtp_counts: preproject_fused_hits={d} preproject_fused_f32_weight_hits={d} preproject_fused_bf16_weight_hits={d} preproject_fused_f16_weight_hits={d} preproject_fused_fallbacks={d} verify_device_hits={d} verify_device_fallbacks={d} verify_result_downloads={d} verify_choice_downloads={d}\n",
                     .{
                         cuda_stats.mtp_preproject_fused_hits,
                         cuda_stats.mtp_preproject_fused_f32_weight_hits,
                         cuda_stats.mtp_preproject_fused_bf16_weight_hits,
                         cuda_stats.mtp_preproject_fused_f16_weight_hits,
                         cuda_stats.mtp_preproject_fused_fallbacks,
-                        cuda_stats.mtp_masked_select_fused_hits,
-                        cuda_stats.mtp_masked_select_fused_f32_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_bf16_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_f16_weight_hits,
-                        cuda_stats.mtp_masked_select_fused_fallbacks,
-                        cuda_stats.mtp_masked_select_hidden_fused_hits,
-                        cuda_stats.mtp_masked_select_hidden_fused_bf16_hits,
-                        cuda_stats.mtp_masked_select_hidden_multiblock_hits,
-                        cuda_stats.mtp_masked_select_hidden_fused_fallbacks,
-                        cuda_stats.mtp_masked_argmax_hits,
-                        cuda_stats.mtp_masked_argmax_fallbacks,
                         cuda_stats.mtp_verify_commit_device_hits,
                         cuda_stats.mtp_verify_commit_device_fallbacks,
                         cuda_stats.mtp_verify_commit_result_downloads,
@@ -2496,7 +2506,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (draft_model) |loaded_draft| {
                 if (session_factory.getCudaRuntimeStats(loaded_draft.session)) |draft_cuda_stats| {
                     print(
-                        "draft_cuda_counts: launches={d} syncs={d} upload_syncs={d} download_syncs={d} linear={d} argmax={d} h2d={d} d2h={d} cross_backend_copies={d} cross_backend_bytes={d} cross_backend_event_records={d} cross_backend_event_waits={d} cross_backend_sync_fallbacks={d} mtp_preproject_fused_hits={d} mtp_preproject_fused_fallbacks={d} mtp_masked_select_fused_hits={d} mtp_masked_select_fused_fallbacks={d} mtp_masked_select_hidden_fused_hits={d} mtp_masked_select_hidden_multiblock_hits={d} mtp_masked_select_hidden_fused_fallbacks={d} mtp_masked_argmax_hits={d} mtp_masked_argmax_fallbacks={d} device_kv_attempts={d} device_kv_successes={d} device_kv_reads={d} device_kv_writes={d} device_kv_fail_read={d} device_kv_fail_shape={d}\n",
+                        "draft_cuda_counts: launches={d} syncs={d} upload_syncs={d} download_syncs={d} linear={d} argmax={d} h2d={d} d2h={d} cross_backend_copies={d} cross_backend_bytes={d} cross_backend_event_records={d} cross_backend_event_waits={d} cross_backend_sync_fallbacks={d} mtp_preproject_fused_hits={d} mtp_preproject_fused_fallbacks={d} device_kv_attempts={d} device_kv_successes={d} device_kv_reads={d} device_kv_writes={d} device_kv_fail_read={d} device_kv_fail_shape={d}\n",
                         .{
                             draft_cuda_stats.kernel_launches,
                             draft_cuda_stats.stream_syncs,
@@ -2513,13 +2523,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             draft_cuda_stats.cross_backend_sync_fallbacks,
                             draft_cuda_stats.mtp_preproject_fused_hits,
                             draft_cuda_stats.mtp_preproject_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_select_fused_hits,
-                            draft_cuda_stats.mtp_masked_select_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_select_hidden_fused_hits,
-                            draft_cuda_stats.mtp_masked_select_hidden_multiblock_hits,
-                            draft_cuda_stats.mtp_masked_select_hidden_fused_fallbacks,
-                            draft_cuda_stats.mtp_masked_argmax_hits,
-                            draft_cuda_stats.mtp_masked_argmax_fallbacks,
                             draft_cuda_stats.device_kv_attempts,
                             draft_cuda_stats.device_kv_successes,
                             draft_cuda_stats.device_kv_reads,
@@ -3439,17 +3442,6 @@ fn cudaStatsCompactJson(
         \\"mtp_preproject_fused_bf16_weight_hits":{d},
         \\"mtp_preproject_fused_f16_weight_hits":{d},
         \\"mtp_preproject_fused_fallbacks":{d},
-        \\"mtp_masked_select_fused_hits":{d},
-        \\"mtp_masked_select_fused_f32_weight_hits":{d},
-        \\"mtp_masked_select_fused_bf16_weight_hits":{d},
-        \\"mtp_masked_select_fused_f16_weight_hits":{d},
-        \\"mtp_masked_select_fused_fallbacks":{d},
-        \\"mtp_masked_select_hidden_fused_hits":{d},
-        \\"mtp_masked_select_hidden_fused_bf16_hits":{d},
-        \\"mtp_masked_select_hidden_multiblock_hits":{d},
-        \\"mtp_masked_select_hidden_fused_fallbacks":{d},
-        \\"mtp_masked_argmax_hits":{d},
-        \\"mtp_masked_argmax_fallbacks":{d},
         \\"mtp_verify_commit_device_hits":{d},
         \\"mtp_verify_commit_device_fallbacks":{d},
         \\"mtp_verify_commit_result_downloads":{d},
@@ -3462,17 +3454,6 @@ fn cudaStatsCompactJson(
             stats.mtp_preproject_fused_bf16_weight_hits,
             stats.mtp_preproject_fused_f16_weight_hits,
             stats.mtp_preproject_fused_fallbacks,
-            stats.mtp_masked_select_fused_hits,
-            stats.mtp_masked_select_fused_f32_weight_hits,
-            stats.mtp_masked_select_fused_bf16_weight_hits,
-            stats.mtp_masked_select_fused_f16_weight_hits,
-            stats.mtp_masked_select_fused_fallbacks,
-            stats.mtp_masked_select_hidden_fused_hits,
-            stats.mtp_masked_select_hidden_fused_bf16_hits,
-            stats.mtp_masked_select_hidden_multiblock_hits,
-            stats.mtp_masked_select_hidden_fused_fallbacks,
-            stats.mtp_masked_argmax_hits,
-            stats.mtp_masked_argmax_fallbacks,
             stats.mtp_verify_commit_device_hits,
             stats.mtp_verify_commit_device_fallbacks,
             stats.mtp_verify_commit_result_downloads,
@@ -8979,8 +8960,12 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     };
     defer sink.ids.deinit(allocator);
     const loaded_at = platform.time.monotonicNs();
+    const planned_forward = @import("architectures/diffusion_gemma_ops.zig");
+    const planned = if (planned_forward.requested() and planned_forward.supported(cb, &weights)) try planned_forward.Planned.create(allocator, cb.*, &weights) else null;
+    defer if (planned) |p| p.destroy();
     var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
     defer request.deinit();
+    request.planned = planned;
     if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
     const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
     if (projected_rows) |rows| {

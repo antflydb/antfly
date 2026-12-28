@@ -252,6 +252,7 @@ pub const SegmentShared = struct {
     /// Visibility cells and physical readers may have independent owners.
     allocator: Allocator,
     residency_mutex: std.atomic.Mutex = .unlocked,
+    text_ownership: @import("storage/text_ownership.zig").Cache = .{},
     stored_key_directory_lock: std.atomic.Mutex = .unlocked,
     stored_key_directories: [2]?*StoredKeyDirectory = @splat(null),
     stored_key_directory_flights: [2]?*StoredKeyDirectoryFlight = @splat(null),
@@ -700,6 +701,7 @@ pub const SegmentEntry = struct {
     }
 
     fn destroyShared(alloc: Allocator, shared: *SegmentShared) void {
+        shared.text_ownership.deinit();
         if (shared.stored_key_directory_manager) |manager| manager.unregisterReclaimer(shared.stored_key_directory_reclaimer);
         for (shared.stored_key_directories) |slot| {
             if (slot) |directory| directory.release();
@@ -1450,6 +1452,20 @@ test "optional numeric range cursor ordinal spill preserves newest mappings acro
     try frontier.put(a, 1, prefix ++ "absent");
     try frontier.put(a, 2, prefix ++ "zz");
     try frontier.put(a, 3, prefix);
+    // Force the on-disk key directory even for this tiny segment. Inspect
+    // its unlinked handle before the first read can populate the page cache.
+    projection.key_ranges[0] = try projection.buildKeySpill(a, snapshot, lease.entry, 0, .{});
+    const keys = &projection.key_file.?;
+    try keys.flush();
+    const io = keys.manager.io;
+    var raw: [5 * (prefix.len + 1)]u8 = undefined;
+    try std.testing.expectEqual(raw.len, keys.size);
+    try std.testing.expectEqual(raw.len, try keys.file.readPositionalAll(io, &raw, 0));
+    try std.testing.expect(std.mem.indexOf(u8, &raw, prefix) == null);
+    try keys.file.writePositionalAll(io, &.{raw[0] ^ 1}, 0);
+    try std.testing.expectError(error.InvalidSqlSpill, snapshot.collectSortKeyFrontierDocNumsAlloc(a, frontier, .{}, &projection));
+    try std.testing.expect(!projection.spill_disabled);
+    try keys.file.writePositionalAll(io, raw[0..1], 0);
     var key_matches = try snapshot.collectSortKeyFrontierDocNumsAlloc(a, frontier, .{}, &projection);
     defer key_matches.deinit();
     try std.testing.expectEqual(@as(usize, 1), key_matches.ordinals.count());
@@ -4184,6 +4200,13 @@ pub const IndexWriter = struct {
         /// A kept segment given a private cell, at its position among the
         /// carried segments, with the cell it replaced (restored on abort).
         pub const Fork = struct { position: u32, previous: *SegmentShared };
+
+        /// Borrow the newly prepared readers in replacement order until
+        /// publish or abort. Carried entries belong to the previous snapshot.
+        pub fn addedSegments(self: *const PreparedSegmentReplacement) []const SegmentEntry {
+            std.debug.assert(self.active);
+            return self.snapshot.segments[self.carried_count..];
+        }
 
         /// Publishes an unlocked preparation if the writer still serves the
         /// snapshot it was built from; otherwise discards it. The lock is

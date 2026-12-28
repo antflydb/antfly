@@ -80,6 +80,9 @@ from .auth_subject_kind import AuthSubjectKind
 from .autocomplete_query import AutocompleteQuery
 from .backup_already_exists_conflict import BackupAlreadyExistsConflict
 from .backup_already_exists_conflict_code import BackupAlreadyExistsConflictCode
+from .backup_decoder_unavailable_error import BackupDecoderUnavailableError
+from .backup_decoder_unavailable_error_code import BackupDecoderUnavailableErrorCode
+from .backup_decoder_unavailable_error_error import BackupDecoderUnavailableErrorError
 from .backup_info import BackupInfo
 from .backup_info_format import BackupInfoFormat
 from .backup_info_table_selectors_item import BackupInfoTableSelectorsItem
@@ -2699,6 +2702,11 @@ from .sql_column_type import SQLColumnType
 from .sql_connection_open_request import SQLConnectionOpenRequest
 from .sql_connection_response import SQLConnectionResponse
 from .sql_diagnostic import SQLDiagnostic
+from .sql_managed_write_request import SQLManagedWriteRequest
+from .sql_managed_write_request_action import SQLManagedWriteRequestAction
+from .sql_managed_write_result import SQLManagedWriteResult
+from .sql_managed_write_result_outcome import SQLManagedWriteResultOutcome
+from .sql_managed_write_result_state import SQLManagedWriteResultState
 from .sql_mutation_outcome import SQLMutationOutcome
 from .sql_named_domain_base import SQLNamedDomainBase
 from .sql_named_domain_base_kind import SQLNamedDomainBaseKind
@@ -2773,6 +2781,7 @@ from .storage_runtime_status_engine import StorageRuntimeStatusEngine
 from .storage_status import StorageStatus
 from .store_root_enrollment_identity import StoreRootEnrollmentIdentity
 from .store_root_enrollment_request import StoreRootEnrollmentRequest
+from .store_root_mldsa_87_binding import StoreRootMldsa87Binding
 from .stream_transcription_audio_format import StreamTranscriptionAudioFormat
 from .stt_config import STTConfig
 from .stt_provider import STTProvider
@@ -3034,6 +3043,9 @@ __all__ = (
     "AutocompleteQuery",
     "BackupAlreadyExistsConflict",
     "BackupAlreadyExistsConflictCode",
+    "BackupDecoderUnavailableError",
+    "BackupDecoderUnavailableErrorCode",
+    "BackupDecoderUnavailableErrorError",
     "BackupInfo",
     "BackupInfoFormat",
     "BackupInfoTableSelectorsItem",
@@ -5401,6 +5413,11 @@ __all__ = (
     "SQLDDLReceipt",
     "SQLDDLReceiptState",
     "SQLDiagnostic",
+    "SQLManagedWriteRequest",
+    "SQLManagedWriteRequestAction",
+    "SQLManagedWriteResult",
+    "SQLManagedWriteResultOutcome",
+    "SQLManagedWriteResultState",
     "SQLMutationOutcome",
     "SQLNamedDomainBase",
     "SQLNamedDomainBaseKind",
@@ -5473,6 +5490,7 @@ __all__ = (
     "StorageStatus",
     "StoreRootEnrollmentIdentity",
     "StoreRootEnrollmentRequest",
+    "StoreRootMldsa87Binding",
     "StreamTranscriptionAudioFormat",
     "STTConfig",
     "STTProvider",

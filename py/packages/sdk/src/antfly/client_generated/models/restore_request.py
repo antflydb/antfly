@@ -25,6 +25,9 @@ class RestoreRequest:
         connection (str): ID of a configured `external_io` connection with `restore.read`.
             Object locations enforce bucket and prefix scopes; filesystem URI
             paths resolve beneath the connection root.
+        destination_primary_key_policy_id (str | Unset): Restore an encrypted native document backup into a new table in
+            default.public using this operator-configured destination key policy. The job pins the published backup
+            generation and rejects a destination already reserved for a different restore.
         routine_mappings (list[RestoreRoutineMapping] | Unset): Explicit immutable routine identity handoff for trigger
             attachments.
             Cross-catalog restores require a mapping for every referenced trigger
@@ -37,6 +40,7 @@ class RestoreRequest:
     backup_id: str
     location: str
     connection: str
+    destination_primary_key_policy_id: str | Unset = UNSET
     routine_mappings: list[RestoreRoutineMapping] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -45,6 +49,8 @@ class RestoreRequest:
         location = self.location
 
         connection = self.connection
+
+        destination_primary_key_policy_id = self.destination_primary_key_policy_id
 
         routine_mappings: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.routine_mappings, Unset):
@@ -62,6 +68,8 @@ class RestoreRequest:
                 "connection": connection,
             }
         )
+        if destination_primary_key_policy_id is not UNSET:
+            field_dict["destination_primary_key_policy_id"] = destination_primary_key_policy_id
         if routine_mappings is not UNSET:
             field_dict["routine_mappings"] = routine_mappings
 
@@ -78,6 +86,8 @@ class RestoreRequest:
 
         connection = d.pop("connection")
 
+        destination_primary_key_policy_id = d.pop("destination_primary_key_policy_id", UNSET)
+
         _routine_mappings = d.pop("routine_mappings", UNSET)
         routine_mappings: list[RestoreRoutineMapping] | Unset = UNSET
         if _routine_mappings is not UNSET:
@@ -91,6 +101,7 @@ class RestoreRequest:
             backup_id=backup_id,
             location=location,
             connection=connection,
+            destination_primary_key_policy_id=destination_primary_key_policy_id,
             routine_mappings=routine_mappings,
         )
 

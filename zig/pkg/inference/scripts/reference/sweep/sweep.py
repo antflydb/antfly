@@ -77,6 +77,21 @@ def gpu_util():
         return "?"
 
 
+def wait_quiet_gpu(samples=3, ceiling=5, limit_s=1800):
+    """Wait for `samples` consecutive utilization readings at or below
+    `ceiling`% (other tenants share the GPU), at most `limit_s` seconds.
+    Returns what was seen, for the log."""
+    start, run, seen = time.time(), 0, []
+    while time.time() - start < limit_s:
+        u = gpu_util()
+        seen = (seen + [u])[-samples:]
+        run = run + 1 if u.isdigit() and int(u) <= ceiling else 0
+        if run >= samples:
+            return f"after {time.time() - start:.0f} s ({','.join(seen)}%)"
+        time.sleep(2)
+    return f"NOT quiet after {limit_s} s (last {','.join(seen)}%)"
+
+
 def session_pids(sid):
     out = []
     for d in os.listdir("/proc"):
@@ -683,6 +698,8 @@ def main():
             if a.arms:
                 arms = [x for x in arms if x.name in a.arms.split(",")]
             for arm in arms:
+                quiet = wait_quiet_gpu()
+                log(f"  {arm.name}: GPU quiet {quiet}")
                 if isinstance(arm, TorchArm):
                     util0 = gpu_util()
                     res, mem = arm.run_all(cases, a.quick)

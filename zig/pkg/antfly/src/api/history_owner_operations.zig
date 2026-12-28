@@ -71,7 +71,13 @@ pub const Port = struct {
         try fence.validate();
         try input.validate(@splat(0));
         if (table.len == 0 or table.len > 1024) return error.InvalidCatalogRouteFence;
-        const result = try Boundary.call("read", self.boundary_dispatch, self.read_fn, .{ self.ptr, a, fence, table, input, bounded });
+        // Catalog placement can precede the local mount. This operation only
+        // reads owner evidence, so an absent group cannot establish either
+        // ownership or lack of history support. Requalify on a fresh read.
+        const result = Boundary.call("read", self.boundary_dispatch, self.read_fn, .{ self.ptr, a, fence, table, input, bounded }) catch |err| switch (err) {
+            error.UnknownGroup => return error.ReadUnavailable,
+            else => return err,
+        };
         try bounded.ensureActive();
         try result.validate(input, fence);
         return result;
@@ -111,6 +117,7 @@ test "history owner ingress binds catalog identity and native observation" {
     const a = std.testing.allocator;
     const Fixture = struct {
         owner: @FieldType(Reply, "owner"),
+        failure: ?anyerror = null,
         changed: bool = false,
         cancelled: std.atomic.Value(bool) = .init(false),
         cancel_after: bool = false,
@@ -118,6 +125,7 @@ test "history owner ingress binds catalog identity and native observation" {
         fn read(ptr: *anyopaque, _: std.mem.Allocator, _: metadata.CatalogRouteFence, _: []const u8, _: Request, _: operation.RequestContext) !Reply {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
+            if (self.failure) |err| return err;
             var result: Reply = .{ .owner = self.owner, .observation = try wire.Reply.init(.{ .owner = self.owner }, .{ .term = 2, .index = 3 }, 1024) };
             if (self.changed) result.owner.table_binding[0] ^= 1;
             if (self.cancel_after) self.cancelled.store(true, .release);
@@ -142,6 +150,13 @@ test "history owner ingress binds catalog identity and native observation" {
     const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
     defer a.free(encoded);
     try std.testing.expectEqualDeep(reply, try decodeReply(a, encoded, input, fence));
+    fixture.failure = error.UnknownGroup;
+    try std.testing.expectError(error.ReadUnavailable, execute(port, a, 17, "docs", body, context));
+    try std.testing.expectEqual(503, ErrorResponse.fromError(error.ReadUnavailable).status());
+    fixture.failure = error.UnexpectedHttpStatus;
+    try std.testing.expectError(error.UnexpectedHttpStatus, execute(port, a, 17, "docs", body, context));
+    try std.testing.expectEqual(500, ErrorResponse.fromError(error.UnexpectedHttpStatus).status());
+    fixture.failure = null;
     fixture.changed = true;
     try std.testing.expectError(error.TopologyChanged, execute(port, a, 17, "docs", body, context));
     fixture.changed = false;

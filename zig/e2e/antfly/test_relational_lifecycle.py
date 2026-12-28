@@ -18,16 +18,22 @@
 import json
 
 import pytest
+import requests
 import test_auth as auth
-from helpers import wait_until
+from catalog_mutations import create_catalog_table
+from conftest import internal_service_headers
+from helpers import read_committed_document, wait_until
 from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_relational_sessions import _schema
 
 auth_api = auth.auth_api
+three_by_three_backup_cluster = _cluster_fixture
 
 
-def _constraint_status(api, table):
-    path = f"/tables/{table}/constraints/status"
+def _constraint_status(api, table, prefix="/tables"):
+    path = f"{prefix}/{table}/constraints/status"
     # AuthApi exposes raw HTTP through request_raw; the stateful fixture's
     # existing helper is named _request.
     response = (
@@ -35,7 +41,9 @@ def _constraint_status(api, table):
         if hasattr(api, "request_raw")
         else api._request("GET", path)
     )
-    if response.status_code == 404 or (
+    # A gateway can lose its read proof during schema installation. Only
+    # poll this read within the caller's deadline. Never repeat the DDL.
+    if response.status_code in (404, 503, 504) or (
         response.status_code == 409
         and "constraint schema or ownership changed; refresh and retry" in response.text
     ):
@@ -44,9 +52,11 @@ def _constraint_status(api, table):
     return response.json()
 
 
-def _enforced(api, table):
+def _enforced(api, table, prefix="/tables"):
     assert wait_until(
-        lambda: (_constraint_status(api, table) or {}).get("state") == "enforced",
+        lambda: (
+            (_constraint_status(api, table, prefix) or {}).get("state") == "enforced"
+        ),
         timeout_s=30,
         retry_not_found=True,
     )
@@ -152,45 +162,201 @@ def test_cascade_session_keeps_logical_authorization(auth_api, permissions):
 
 @pytest.mark.parametrize("drop", [False, True])
 def test_constraint_retirement_completes_and_survives_restart(stateful_api, drop):
-    api = stateful_api
-    api.post("/tables/retiring", {"schema": _schema()})
-    _enforced(api, "retiring")
-    api.post("/tables/retiring/batch", {"inserts": {"row": {"id": 1}}})
+    _assert_constraint_retirement(stateful_api, drop)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_constraint_retirement(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    prefix = "/tables"
+    if scoped:
+        replicated_api.post("/databases/retire_test", {})
+        prefix = "/databases/retire_test/namespaces/public/tables"
+    _assert_constraint_retirement(
+        replicated_api, False, prefix, three_by_three_backup_cluster
+    )
+
+
+@both_replication_backends
+def test_distributed_retirement_retry_after_owner_loss(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    path = "/tables/retry_retirement"
+    api.post(path, {"num_shards": 1, "schema": _schema()})
+    read_committed_document(api, f"{path}/documents/row", 404)
+    _enforced(api, "retry_retirement")
+    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
+    target = _schema()
+    target.pop("unique_constraints")
+    worker = cluster.wait_for_metadata_work_owner()
+    response = api._request(
+        "POST",
+        f"{path}/constraints/retire",
+        {"schema_version": 0, "target_schema": target},
+    )
+    assert response.status_code == 202, response.text
+
+    def replace(index, before, after):
+        return requests.put(
+            f"{cluster.metadata_admin_urls[index]}/internal/v1/tables/{before['name']}/definition",
+            json={"expected": before, "definition": after},
+            headers=internal_service_headers(),
+            timeout=15,
+        )
+
+    # Publish the worker's singleton page failure against the actual job.
+    # If progress won the comparison, use the new cursor only for setup.
+    def fail_page():
+        snapshot = cluster.metadata_snapshot_response(worker, request_timeout_s=5)
+        # This poll has not submitted the page failure. A busy quorum may
+        # decline the snapshot while the actual worker advances its cursor.
+        if snapshot.status_code == 503:
+            return None
+        snapshot.raise_for_status()
+        (started,) = snapshot.json()["tables"]
+        if not started.get("relational_retirement_json"):
+            return None
+        job = json.loads(started["relational_retirement_json"])
+        assert job["phase"] not in ("ready", "published"), job
+        job["failure"] = "TransactionTooLarge"
+        failed = {**started, "relational_retirement_json": json.dumps(job)}
+        result = replace(worker, started, failed)
+        if result.status_code == 409:
+            return None
+        assert result.status_code == 202, result.text
+        return started, failed
+
+    pair = wait_until(fail_page, timeout_s=15, interval_s=0.05)
+    assert pair is not None, cluster.debug_logs()
+    started, failed = pair
+    cluster.metadata_procs[worker].kill()
+    cluster.metadata_procs[worker].wait(timeout=10)
+    successor = cluster.wait_for_metadata_work_owner()
+    assert successor != worker
+    cluster.restart_crashed_node(metadata=True, index=worker)
+
+    def paused():
+        status = _constraint_status(api, "retry_retirement") or {}
+        return (status.get("retirement") or {}).get("failure") == "TransactionTooLarge"
+
+    assert wait_until(paused, timeout_s=30)
+    # Replay the old gateway's unversioned clear against the exact failed job.
+    rejected = replace(cluster.wait_for_metadata_work_owner(), failed, started)
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+    assert paused()
+    response = api._request("POST", f"{path}/constraints/retry", {"schema_version": 0})
+    assert response.status_code == 202, response.text
+    stale = replace(cluster.wait_for_metadata_work_owner(), started, failed)
+    assert stale.status_code == 409, stale.text
+
+    def finished():
+        status = _constraint_status(api, "retry_retirement") or {}
+        return (
+            status.get("schema_version") == 1
+            and status.get("state") == "enforced"
+            and status.get("retirement") is None
+        )
+
+    assert wait_until(finished, timeout_s=60), cluster.debug_logs()[-5000:]
+    assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
+
+
+def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
+    path = f"{prefix}/retiring"
+
+    def restart(client):
+        if cluster is None:
+            client.restart_server()
+            return client
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        recovered = type(client)(client.s, cluster.data_api_urls[1], None)
+        assert read_committed_document(recovered, f"{path}/documents/row") == {"id": 1}
+        return recovered
+
+    if cluster is None:
+        api.post(path, {"schema": _schema()})
+    else:
+        created = create_catalog_table(api.s, api.url + path, {"schema": _schema()})
+        assert created.status_code in (200, 201, 202), created.text
+        read_committed_document(api, f"{path}/documents/row", 404)
+    _enforced(api, "retiring", prefix)
+    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
+    assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
     target = _schema()
     target.pop("unique_constraints")
     body = {
         "schema_version": 0,
         **({"drop": True} if drop else {"target_schema": target}),
     }
-    response = api._request("POST", "/tables/retiring/constraints/retire", body)
-    assert response.status_code == 202, response.text
+    response = api._request("POST", f"{path}/constraints/retire", body)
+    if response.status_code != 202:
+        pytest.fail(
+            f"Retirement returned {response.status_code} {response.text} "
+            f"{dict(response.headers)}\n{(cluster or api).debug_logs()}"
+        )
     if drop:
         # Retirement prepares a durable drop proof; deletion still requires
         # the explicit DELETE authorized by the public lifecycle contract.
         def ready_to_drop():
-            status = _constraint_status(api, "retiring") or {}
+            status = _constraint_status(api, "retiring", prefix) or {}
             return (status.get("retirement") or {}).get("phase") == "ready_to_drop"
 
-        assert wait_until(ready_to_drop, timeout_s=60), api.debug_logs()[-5000:]
-        api.restart_server()
+        assert wait_until(ready_to_drop, timeout_s=60), (cluster or api).debug_logs()[
+            -5000:
+        ]
+        api = restart(api)
         assert ready_to_drop()
-        api.delete("/tables/retiring")
+        api.delete(path)
 
     def published():
-        response = api._request("GET", "/tables/retiring")
+        response = api._request("GET", path)
         if drop:
             return response.status_code == 404
         assert response.status_code == 200, response.text
         return response.json()["schema"]["version"] == 1
 
-    assert wait_until(published, timeout_s=60), api.debug_logs()[-5000:]
-    api.restart_server()
+    assert wait_until(published, timeout_s=60), (cluster or api).debug_logs()[-5000:]
+    api = restart(api)
     assert published()
     if not drop:
         # Claims were drained and policy published, not merely hidden in status.
-        api.post("/tables/retiring/batch", {"inserts": {"duplicate": {"id": 1}}})
-        assert api.get("/tables/retiring/documents/row") == {"id": 1}
-        assert api.get("/tables/retiring/documents/duplicate") == {"id": 1}
+        api.post(f"{path}/batch", {"inserts": {"duplicate": {"id": 1}}})
+        assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
+        assert read_committed_document(api, f"{path}/documents/duplicate") == {"id": 1}
+
+        if cluster is not None:
+            # The quorum must accept writes before the offline voter returns.
+            # Removing the old layout requires every host's schema report.
+            cluster.restart_crashed_node(metadata=False, index=0)
+
+        # Schema publication precedes removal of the old read layout. After
+        # cold recovery the owner must finish both cleanup steps.
+        def finalized():
+            status = _constraint_status(api, "retiring", prefix)
+            return (
+                status is not None
+                and status.get("schema_version") == 1
+                and status.get("state") == "enforced"
+                and status.get("retirement") is None
+            )
+
+        assert wait_until(finalized, timeout_s=60), (
+            _constraint_status(api, "retiring", prefix),
+            [
+                snapshot.get("schema_progresses")
+                for snapshot in cluster.metadata_snapshots()
+                if snapshot is not None
+            ]
+            if cluster is not None
+            else None,
+            (cluster or api).debug_logs()[-5000:],
+        )
 
 
 @pytest.mark.parametrize(
@@ -232,29 +398,82 @@ def test_retirement_preserves_exact_schema_numbers(
 
 
 def test_check_only_activation_repair_and_retry(stateful_api):
-    api = stateful_api
+    _assert_check_repair(stateful_api)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_check_repair(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    prefix = "/tables"
+    if scoped:
+        replicated_api.post("/databases/repair_test", {})
+        prefix = "/databases/repair_test/namespaces/public/tables"
+    _assert_check_repair(replicated_api, prefix, cluster=three_by_three_backup_cluster)
+
+
+def _assert_check_repair(api, prefix="/tables", *, cluster=None):
     schema = _schema()
     schema.pop("unique_constraints")
-    api.post("/tables/checks", {"schema": schema})
-    api.post("/tables/checks/batch", {"inserts": {"old": {"id": -1}}})
+    api.post(f"{prefix}/checks", {"schema": schema})
+    if cluster is not None:
+        read_committed_document(api, f"{prefix}/checks/documents/old", 404)
+    # Keep the DDL gateway free to lag the writer. Reading every replica
+    # before the PUT would mask a schema install overtaking row replay.
+    writer = type(api)(api.s, cluster.data_api_urls[1], None) if cluster else api
+    writer.post(f"{prefix}/checks/batch", {"inserts": {"old": {"id": -1}}})
+    assert read_committed_document(writer, f"{prefix}/checks/documents/old") == {
+        "id": -1
+    }
     schema["checks"] = [{"name": "positive", "column": "id", "op": "gt", "value": 0}]
-    api.put("/tables/checks/schema", schema)
-    assert wait_until(
-        lambda: (_constraint_status(api, "checks") or {}).get("state") == "invalid",
-        timeout_s=30,
+    try:
+        api.put(f"{prefix}/checks/schema", schema)
+    except requests.HTTPError as exc:
+        # A lost schema response may follow a committed transition. Preserve
+        # the first failure and the voters' observations without resubmitting.
+        if cluster is not None:
+            exc.add_note(cluster.debug_logs()[-24000:])
+        raise
+
+    def constraint_invalid(client):
+        status = _constraint_status(client, "checks", prefix)
+        if not status or status.get("schema_version") != 1:
+            return False
+        assert status["state"] != "enforced", (
+            status,
+            (cluster or api).debug_logs()[-18000:],
+        )
+        return status["state"] == "invalid"
+
+    observers = (
+        [type(api)(api.s, base, None) for base in cluster.data_api_urls]
+        if cluster
+        else [api]
     )
+    for observer in observers:
+        assert wait_until(
+            lambda observer=observer: constraint_invalid(observer), timeout_s=30
+        ), (
+            _constraint_status(observer, "checks", prefix),
+            api.get(f"{prefix}/checks")["schema"],
+            (cluster or api).debug_logs()[-12000:],
+        )
+        assert read_committed_document(observer, f"{prefix}/checks/documents/old") == {
+            "id": -1
+        }
     # Repair and retry retain the caller's exact schema fence.
     stale = api._request(
-        "POST", "/tables/checks/constraints/retry", {"schema_version": 0}
+        "POST", f"{prefix}/checks/constraints/retry", {"schema_version": 0}
     )
     assert stale.status_code == 409, stale.text
-    rows = api._request("POST", "/tables/checks/rows/query", {"fields": ["id"]})
+    rows = api._request("POST", f"{prefix}/checks/rows/query", {"fields": ["id"]})
     assert rows.status_code == 200, rows.text
     old = json.loads(rows.text.strip())
     assert old["row"] == {"id": -1}
     repaired = api._request(
         "POST",
-        "/tables/checks/constraints/repair",
+        f"{prefix}/checks/constraints/repair",
         {
             "schema_version": 1,
             "mutations": [
@@ -264,13 +483,142 @@ def test_check_only_activation_repair_and_retry(stateful_api):
         },
     )
     assert repaired.status_code in (200, 201), repaired.text
+    assert read_committed_document(api, f"{prefix}/checks/documents/old") == {"id": 1}
     response = api._request(
-        "POST", "/tables/checks/constraints/retry", {"schema_version": 1}
+        "POST", f"{prefix}/checks/constraints/retry", {"schema_version": 1}
     )
     assert response.status_code == 202, response.text
-    _enforced(api, "checks")
+    if cluster is None:
+        _enforced(api, "checks", prefix)
+    else:
+        from test_online_merge_recovery import wait_for_constraint_activation
+
+        wait_for_constraint_activation(cluster, api.s, "checks", tables_path=prefix)
     invalid = api._request(
-        "POST", "/tables/checks/batch", {"inserts": {"bad": {"id": -1}}}
+        "POST", f"{prefix}/checks/batch", {"inserts": {"bad": {"id": -1}}}
     )
     assert invalid.status_code in (400, 409), invalid.text
-    assert api.get("/tables/checks/documents/old") == {"id": 1}
+    read_committed_document(api, f"{prefix}/checks/documents/bad", 404)
+    assert read_committed_document(api, f"{prefix}/checks/documents/old") == {"id": 1}
+
+
+@both_replication_backends
+def test_distributed_index_repair_proof_survives_restart(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    schema = _schema()
+    schema.pop("unique_constraints")
+    schema["relational_indexes"] = [{"name": "by_id", "keys": [{"column": "id"}]}]
+    table = "/tables/repair_rows"
+    path = table + "/indexes/by_id"
+    scoped = "/databases/default/namespaces/public" + path
+    api.post(table, {"num_shards": 1, "schema": schema})
+    read_committed_document(api, table + "/documents/doc", 404)
+    api.post(table + "/batch", {"inserts": {"doc": {"id": 1}}})
+    assert read_committed_document(api, table + "/documents/doc") == {"id": 1}
+
+    def ready(client, address):
+        def poll():
+            response = client._request("GET", address)
+            if response.status_code in (404, 409, 503, 504):
+                return None
+            response.raise_for_status()
+            status = response.json()["status"]["relational_index"]
+            assert status["state"] != "failed", status
+            return status if status["state"] == "ready" else None
+
+        result = wait_until(poll, timeout_s=45)
+        assert result is not None, cluster.debug_logs()
+        assert len(result["ranges"]) == 1, result
+        return result
+
+    initial = ready(api, path)
+    owner = initial["ranges"][0]
+    proof = _index_proof(initial)
+    # Only a failed owner may be retried. Repair may rebuild a healthy owner.
+    assert api._request("POST", path + "/retry", proof).status_code == 409
+    accepted = api.post(path + "/repair", proof)
+    assert accepted["acknowledged_groups"] == [owner["group_id"]]
+    rebuilt = ready(api, scoped)["ranges"][0]
+    assert int(rebuilt["maintenance_epoch"]) == int(owner["maintenance_epoch"]) + 1
+    assert rebuilt["last_maintenance_request"]
+
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    recovered = type(api)(api.s, cluster.data_api_urls[1], None)
+    assert read_committed_document(recovered, table + "/documents/doc") == {"id": 1}
+    assert recovered.post(scoped + "/repair", proof) == accepted
+    assert recovered._request("POST", scoped + "/retry", proof).status_code == 409
+    current = ready(recovered, path)["ranges"][0]
+    assert current["maintenance_epoch"] == rebuilt["maintenance_epoch"]
+    assert current["last_maintenance_request"] == rebuilt["last_maintenance_request"]
+
+
+def _index_proof(initial):
+    owner = initial["ranges"][0]
+    fields = (
+        "group_id",
+        "generation",
+        "slot",
+        "owner",
+        "comparison",
+        "progress_digest",
+        "maintenance_epoch",
+    )
+    return {
+        "table_id": initial["table_id"],
+        "schema_version": initial["schema_version"],
+        "owners": [{key: owner[key] for key in fields}],
+    }
+
+
+@both_replication_backends
+def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicated_api):
+    api = replicated_api
+    cluster = three_by_three_backup_cluster
+    schema = _schema()
+    schema.pop("unique_constraints")
+    schema["document_schemas"]["row"]["schema"]["properties"]["s"] = {"type": "string"}
+    table = "/tables/retry_rows"
+    api.post(table, {"num_shards": 1, "schema": schema})
+    read_committed_document(api, table + "/documents/doc", 404)
+    # Backfill adds framing to the 1 MiB column, exceeding the stored key limit.
+    row = {"id": 1, "s": "x" * (1024 * 1024)}
+    api.post(table + "/batch", {"inserts": {"doc": row}})
+    assert read_committed_document(api, table + "/documents/doc") == row
+    schema["relational_indexes"] = [{"name": "by_s", "keys": [{"column": "s"}]}]
+    api.put(table + "/schema", schema)
+    path = table + "/indexes/by_s"
+    scoped = "/databases/default/namespaces/public" + path
+
+    def failed():
+        response = api._request("GET", path)
+        if response.status_code in (404, 409, 503, 504):
+            return None
+        response.raise_for_status()
+        status = response.json()["status"]["relational_index"]
+        return status if status["state"] == "failed" else None
+
+    status = wait_until(failed, timeout_s=45)
+    assert status, (api.get(path), cluster.debug_logs())
+    owner = status["ranges"][0]
+    assert owner["failure"] == "key_too_large"
+    proof = _index_proof(status)
+    # A gateway timeout can follow durable admission. The exact owner proof
+    # identifies the maintenance transaction. Never refresh it on replay.
+    alternate = type(api)(api.s, cluster.data_api_urls[1], None)
+    reply = api._request("POST", path + "/retry", proof)
+    if reply.status_code == 504:
+        reply = alternate._request("POST", path + "/retry", proof)
+    assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+    accepted = reply.json()
+    assert accepted["acknowledged_groups"] == [owner["group_id"]]
+    assert alternate.post(scoped + "/retry", proof) == accepted
+    again = wait_until(failed, timeout_s=45)
+    assert again is not None, cluster.debug_logs()
+    observed = again["ranges"][0]
+    assert observed["failure"] == "key_too_large"
+    assert int(observed["maintenance_epoch"]) == int(owner["maintenance_epoch"]) + 1
+    assert observed["last_maintenance_request"]

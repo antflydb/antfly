@@ -46,6 +46,17 @@ pub const PackedQkvResult = struct {
     value: CT,
 };
 
+/// `PackedQkvRequest` as a plan-recordable call (`boundaryPackedQkv`).
+pub const PackedQkvCall = struct {
+    input: CT,
+    packed_weight: CT,
+    query_bias: CT,
+    key_bias: CT,
+    value_bias: CT,
+    rows: usize,
+    hidden: usize,
+};
+
 pub const FusedFfnRequest = struct {
     input: CT,
     residual: CT,
@@ -295,6 +306,109 @@ pub const Request = union(enum) {
     linear_reduced: struct { input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, precision: WeightPrecision },
     embedding_reduced: struct { weight: CT, ids: []const i64, vocabulary: usize, width: usize, precision: WeightPrecision },
     kernel: Kernel,
+};
+
+/// The boundary operations as `ComputeBackend` entries (`boundaryUpload`,
+/// `boundaryWeight`, `boundaryLinear`, `boundaryEmbedding`, `boundaryKernel`,
+/// `relativeBoundaryAttention`). Each call is a request of tensors, plain
+/// values and slices, so a forward written against them is recorded and run
+/// by `PlanCompute` like any other operator. Each computes exactly what the
+/// matching `Request` computes, on the same kernels.
+pub const UploadCall = struct {
+    /// Exactly one of the two is set.
+    float_values: ?[]const f32 = null,
+    integer_values: ?[]const i32 = null,
+    shape: []const i32,
+};
+
+pub const WeightSource = enum(u8) {
+    /// A checkpoint tensor, as an F32 device tensor (`resident_f32` over the
+    /// session's weight, or `load_f32_weight` with `resident`).
+    checkpoint,
+    /// The model's immutable prepared owner (`load_f32_weight`).
+    resident,
+    /// A prepared owner's derived table (`load_f32_derived`).
+    derived,
+    /// A reduced-precision matrix in its checkpoint encoding (`load_matrix`).
+    matrix,
+    /// `input`, an activation another stage produced, as a strict F32 device
+    /// tensor of its own (`resident_f32`; `half_input` converts F16).
+    activation,
+};
+
+pub const WeightCall = struct {
+    source: WeightSource,
+    name: []const u8 = "",
+    shape: []const i64 = &.{},
+    derived: DerivedKey = .relative_normalized,
+    rows: usize = 0,
+    columns: usize = 0,
+    precision: WeightPrecision = .f32,
+    input: ?CT = null,
+    half_input: bool = false,
+};
+
+/// `linear` (F32 `weight`) or `linear_reduced` (`precision` other than F32).
+pub const LinearCall = struct {
+    input: CT,
+    weight: CT,
+    bias: CT,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    precision: WeightPrecision = .f32,
+};
+
+pub const EmbeddingCall = struct {
+    weight: CT,
+    ids: []const i64,
+    vocabulary: usize,
+    width: usize,
+    precision: WeightPrecision,
+};
+
+pub const KernelCall = struct {
+    kind: Kind,
+    inputs: []const ?CT,
+    dims: [8]u32 = @splat(0),
+    scalars: [4]f32 = @splat(0),
+
+    pub fn kernel(self: *const KernelCall) !Kernel {
+        if (self.inputs.len > max_inputs) return error.InvalidBoundaryDeviceShape;
+        var result = Kernel{ .kind = self.kind, .dims = self.dims, .scalars = self.scalars };
+        for (self.inputs, 0..) |input, i| result.inputs[i] = input;
+        _ = try result.layout();
+        return result;
+    }
+};
+
+/// DeBERTa disentangled attention over one request's rows. `query`, `key`
+/// and `value` are [batch * sequence, heads * head_dim]; `relative_query`
+/// and `relative_key` are [relative_rows, heads * head_dim];
+/// `relative_ids` (i32, 2 * sequence - 1) maps a relative offset to its row;
+/// `mask` (i32, batch * sequence) is the attention mask.
+pub const RelativeAttentionCall = struct {
+    query: CT,
+    key: CT,
+    value: CT,
+    relative_query: CT,
+    relative_key: CT,
+    relative_ids: CT,
+    mask: CT,
+    batch: usize,
+    sequence: usize,
+    heads: usize,
+    head_dim: usize,
+    relative_rows: usize,
+
+    pub fn kernel(self: *const RelativeAttentionCall) !Kernel {
+        var result = Kernel{ .kind = .deberta_attention };
+        const dims = [_]usize{ self.batch, self.sequence, self.heads, self.head_dim, self.relative_rows };
+        for (dims, 0..) |value, i| result.dims[i] = std.math.cast(u32, value) orelse return error.InvalidBoundaryDeviceShape;
+        result.inputs[0..7].* = .{ self.query, self.key, self.value, self.relative_query, self.relative_key, self.relative_ids, self.mask };
+        _ = try result.layout();
+        return result;
+    }
 };
 
 /// Numeric values form the private Zig/MSL ABI. Keep the implementation in

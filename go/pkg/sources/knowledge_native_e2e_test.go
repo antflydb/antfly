@@ -413,6 +413,24 @@ func TestNativeSourceKnowledgePrivateDomains(t *testing.T) {
 	check(1, true)
 }
 
+// Index creation acknowledges the catalog change. Before testing access or
+// recovery, require the graph and resolver to serve the declared namespace.
+func waitForKnowledgeIndex(t *testing.T, ctx context.Context, p *Publisher, src Source) {
+	t.Helper()
+	b := Binding{ID: src.ID, Table: src.Table, Knowledge: src.Knowledge}
+	require.EventuallyWithT(t, func(attempt *assert.CollectT) {
+		status := ObserveKnowledge(ctx, p, b, src.Knowledge.Audience)
+		require.Len(attempt, status.Graphs, len(src.Knowledge.Graphs))
+		require.Len(attempt, status.Entities, len(src.Knowledge.Entities))
+		for _, graph := range status.Graphs {
+			require.EqualValues(attempt, "ready", graph.State, "%+v", graph)
+		}
+		for _, entity := range status.Entities {
+			require.EqualValues(attempt, "ready", entity.State, "%+v", entity)
+		}
+	}, 30*time.Second, 200*time.Millisecond)
+}
+
 func TestNativeSourceKnowledgeSharedDomains(t *testing.T) {
 	testSharedKnowledgeOwner(t, false)
 }
@@ -470,6 +488,9 @@ func testSharedKnowledgeOwner(t *testing.T, restarted bool) {
 						map[string]any{"id": "external-claim", "source": "a", "target": profile.Sources[(i+1)%3].Knowledge.Entities[0].Namespace + "org/acme", "type": "WORKS_FOR"},
 					}},
 			}
+		}
+		for _, src := range profile.Sources {
+			waitForKnowledgeIndex(t, ctx, p, src)
 		}
 		_, err = p.call(ctx, "POST", tablePath(s.Table)+"/batch", map[string]any{"inserts": rows, "sync_level": "write"})
 		require.NoError(t, err)

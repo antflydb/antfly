@@ -124,7 +124,7 @@ pub fn sharedProjections(comptime count: usize, cb: *const ops.ComputeBackend, i
     if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
-        rows == 0 or rows > 16384 or (rows < 256 and hidden != 5120 and !(self.glide.grouped_chunk16 and rows >= 128)) or
+        rows == 0 or rows > sharedRowLimit() or (rows < 256 and hidden != 5120 and !(self.glide.grouped_chunk16 and rows >= 128)) or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS")) return null;
     const input = tensorFromCt(input_ct);
@@ -152,6 +152,35 @@ pub fn sharedProjections(comptime count: usize, cb: *const ops.ComputeBackend, i
     }
     self.stats.f16_cublaslt_activation_staging_calls += 1;
     return result;
+}
+
+/// Rows the staged F16 projections and the residual output projection
+/// (`gated_projection.Residual`) take: every row the recurrence takes
+/// (262,144). They were first qualified to 16,384; past it the Decider
+/// projected each weight from its own F32-to-F16 conversion, and staging
+/// the input once took 38,912 tokens from 8.06 to 7.08 s with the same
+/// probabilities. `ANTFLY_GLIDE_CUDA_SHARED_ROWS` lowers it.
+pub fn sharedRowLimit() usize {
+    const raw = platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_SHARED_ROWS") orelse return 262144;
+    return @min(raw, 262144);
+}
+
+/// `ComputeBackend.linearNoBiasQuad`: the four projections stage their
+/// shared input once (`sharedProjections`).
+pub fn linearNoBiasQuadOp(ctx: *anyopaque, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) anyerror!?ops.LinearNoBiasQuadResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (weights.len != 4 or out_dims.len != 4) return error.InvalidTensorShape;
+    const cb = self.computeBackend();
+    const out = (try sharedProjections(4, &cb, input, null, weights[0..4].*, out_dims[0..4].*, rows, in_dim)) orelse return null;
+    return .{ .first = out[0], .second = out[1], .third = out[2], .fourth = out[3] };
+}
+
+/// `linearNoBiasQkv` of a GLiDE context: one staged input for the three.
+pub fn linearNoBiasQkvShared(self: *CudaCompute, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) !?ops.LinearNoBiasTripleResult {
+    if (!self.glide.cuda) return null;
+    const cb = self.computeBackend();
+    const out = (try sharedProjections(3, &cb, input, null, .{ q_weight, k_weight, v_weight }, .{ q_out_dim, kv_out_dim, kv_out_dim }, rows, in_dim)) orelse return null;
+    return .{ .first = out[0], .second = out[1], .third = out[2] };
 }
 
 // The 13.0 Lt heuristic picks a faster FP16 gate/up algorithm on SM121
@@ -191,7 +220,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
         try ensureCount(weight, weight_count);
         if (weight.buffer.ptr == 0 or weight.buffer.len < weight_count * 2) return error.InvalidShape;
     }
-    if (!try prepareProjectionInput(self, input, request.pre_norm_residual, rows, hidden)) return null;
+    if (!try prepareProjectionInput(self, input, request.preNormResidual(), rows, hidden)) return null;
     // Scratch is bounded by a row tile, independent of packed batch length.
     // Gate/up share one input conversion and the F32 activation never escapes.
     // Larger decoder weights exceed L4's cache; larger row tiles amortize
@@ -234,7 +263,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
         const count = @min(tile, rows - first);
         const source = try input.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
         const target = try output.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
-        try stageProjectionInput(self, staged, source, request.pre_norm_residual, count, hidden);
+        try stageProjectionInput(self, staged, source, request.preNormResidual(), count, hidden);
         if (blocked) {
             const panels = gated_projection.Panels{
                 .rows = count,
@@ -253,7 +282,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
             try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, gate_up, count, hidden, intermediate);
             try self.glide.activation.run(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(count * intermediate));
         }
-        if (request.pre_norm_residual != null) {
+        if (request.preNormResidual() != null) {
             try self.cublaslt.?.matmulF16WeightResidualF32Out(&self.ctx, target, activated, down.buffer, source, workspace, count, intermediate, hidden);
         } else {
             try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, target, activated, down.buffer, workspace, count, intermediate, hidden);

@@ -106,6 +106,130 @@ fn verifyIncrementalXref(alloc: std.mem.Allocator) !void {
     if (observer.seen != 1) return error.UnexpectedPageCount;
 }
 
+// Exercise a full-page alternate on an inherited /Rotate, with the real
+// coordinator, renderer, PNG transport and review-only candidate writer.
+const ReviewCase = enum { candidate, conflicting, stale_geometry };
+
+fn verifyRotatedReview(alloc: std.mem.Allocator, bytes: []const u8, saved: document_extraction.Unit, primary: []const u8, alternate: []const u8, dpi: u16, expected: ReviewCase) !void {
+    const Reader = struct {
+        calls: usize = 0,
+        width: u32,
+        height: u32,
+        model: []const u8,
+        response: []const u8,
+
+        fn read(ptr: *anyopaque, a: std.mem.Allocator, req: asset_producer.Request) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (req.media.len != 1 or std.mem.indexOf(u8, req.config_json, self.model) == null or std.mem.indexOf(u8, req.config_json, "grounding") != null) return error.WrongRecoveryRequest;
+            const png = req.media[0].bytes;
+            if (png.len < 24 or !std.mem.startsWith(u8, png, "\x89PNG") or std.mem.readInt(u32, png[16..20], .big) != self.width or std.mem.readInt(u32, png[20..24], .big) != self.height) return error.WrongRecoveryDimensions;
+            return a.dupe(u8, self.response);
+        }
+
+        fn memory(_: *anyopaque, _: std.mem.Allocator, _: []const asset_producer.Request) !inference_work.InvocationMemoryPlan {
+            return .{ .attachment_transport = .borrowed_binary, .fixed_bytes = 4096, .allocator_limit_bytes = 4096, .max_result_bytes_per_item = 4096, .max_result_bytes = 4096 };
+        }
+    };
+    // The alternate must corroborate any trusted identifiers, even on a
+    // rotated page. Limit this replay to the short primary fixture texts.
+    if (saved.text.len > 1024) return error.InvalidReviewPage;
+    const line = try std.fmt.allocPrint(alloc, "Additional table evidence for review\n{s}", .{if (expected == .conflicting) "ABCD00000013" else saved.text});
+    defer alloc.free(line);
+    const response = try std.json.Stringify.valueAlloc(alloc, .{.{ .text = line }}, .{});
+    defer alloc.free(response);
+    var reader = Reader{ .width = saved.ocr_rendered_width.?, .height = saved.ocr_rendered_height.?, .model = alternate, .response = response };
+    const producer = asset_producer.Producer{ .ptr = &reader, .vtable = &.{ .produce = Reader.read, .invocation_memory_for_requests = Reader.memory } };
+    const recipe = try std.json.Stringify.valueAlloc(alloc, .{ .provider = "antfly", .model = primary, .prompt = "grounding" }, .{});
+    defer alloc.free(recipe);
+    var unit = saved;
+    unit.grounded_page_json = try alloc.dupe(u8, saved.grounded_page_json.?);
+    defer alloc.free(unit.grounded_page_json.?);
+    unit.extraction_warning = if (saved.extraction_warning) |w| try alloc.dupe(u8, w) else null;
+    defer if (unit.extraction_warning) |w| alloc.free(w);
+    try enrichment_runtime.runNativePdfReviewIntegration(alloc, bytes, producer, @import("storage/memory_budget.zig").smartResourceBudgets(0).options, .{
+        .ocr_enabled = true,
+        .ocr_mode = .auto,
+        .content_aware = true,
+        .pinned_ocr_reader = true,
+        .ocr_model = primary,
+        .ocr_prompt = "grounding",
+        .ocr_executor = .reader,
+        .ocr_config_json = recipe,
+        .ocr_render_dpi = dpi,
+        .ocr_render_resolution = .model_input,
+        .ocr_max_rendered_dimension = 1600,
+        .ocr_max_rendered_pixels = 2_000_000,
+        .ocr_recovery_model = alternate,
+        .max_ocr_recovery_regions = 4,
+        .pdf_decode_limits = .{ .max_working_set_bytes = 32 * 1024 * 1024, .max_decoded_stream_bytes = 32 * 1024 * 1024 },
+    }, &unit);
+    if (!std.mem.eql(u8, saved.text, unit.text) or document_extraction.pageTasks(unit).?.ocr != .partial) return error.ChangedPrimary;
+    var counts = document_extraction.QualityCounts{};
+    counts.record(unit);
+    if (counts.summary.needs_review != 1 or counts.summary.retryable_pages != 0) return error.InvalidReviewSelection;
+    if (expected == .stale_geometry) {
+        if (reader.calls != 0 or unit.ocr_recovery != null or
+            !std.mem.eql(u8, unit.extraction_warning orelse "", "; region_recovery=unsupported_geometry; region_calls=0")) return error.MissingGeometryDiagnostic;
+        return;
+    }
+    if (reader.calls != 1 or unit.ocr_recovery == null or unit.ocr_recovery.?.calls != 1 or unit.ocr_recovery.?.route != .quality_retry) {
+        std.debug.print("Recovery calls {d}, diagnostic {s}\n", .{ reader.calls, unit.extraction_warning orelse "none" });
+        return error.MissingRecoveryInvocation;
+    }
+    if (expected == .conflicting) {
+        if (unit.ocr_recovery.?.outcome != .rejected or !std.mem.eql(u8, unit.grounded_page_json.?, saved.grounded_page_json.?)) return error.UnsafeReviewCandidate;
+        return;
+    }
+    if (unit.ocr_recovery.?.outcome != .review or std.mem.indexOf(u8, unit.grounded_page_json.?, "Additional table evidence") == null) {
+        std.debug.print("Recovery outcome {s}, diagnostic {s}\n", .{ @tagName(unit.ocr_recovery.?.outcome), unit.extraction_warning orelse "none" });
+        return error.MissingRecoveryCandidate;
+    }
+}
+
+fn verifyReviewFixtures(alloc: std.mem.Allocator, io: std.Io) !void {
+    const pdf = fixture.empty_ruled_grid_pdf;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pdf, &digest, .{});
+    var hex = std.fmt.bytesToHex(digest, .lower);
+    var saved = document_extraction.Unit{
+        .unit_id = @constCast("page:8"),
+        .unit_type = @constCast("page"),
+        .page_number = 8,
+        .source_sha256 = &hex,
+        .page_bbox = .{ 0, -18, 64, 64 },
+        .page_rotation = 90,
+        .ocr_rendered_width = 82,
+        .ocr_rendered_height = 64,
+        .text = @constCast("| partial |"),
+        .method = @constCast("ocr_text"),
+        .ocr_attempted = true,
+        .ocr_used = true,
+        .extraction_status = @constCast("completed"),
+        .ocr_output_quality = @constCast("{}"),
+        .grounded_page_json = @constCast("{\"width\":82,\"height\":64,\"reader\":\"primary\"}"),
+    };
+    try verifyRotatedReview(alloc, pdf, saved, "primary", "alternate", 72, .candidate);
+    saved.native_text_diagnostics = .{ .has_nontext_visual = true };
+    saved.text = @constCast("ABCD00000012");
+    try verifyRotatedReview(alloc, pdf, saved, "primary", "alternate", 72, .conflicting);
+    saved.ocr_rendered_width = 81;
+    try verifyRotatedReview(alloc, pdf, saved, "primary", "alternate", 72, .stale_geometry);
+    const path = std.c.getenv("ANTFLY_TEST_ROTATED_REVIEW") orelse return;
+    const input = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(path), alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(input);
+    const Row = struct { pdf: []const u8, unit: document_extraction.Unit, primary: []const u8, alternate: []const u8 };
+    var rows = try std.json.parseFromSlice([]const Row, alloc, input, .{});
+    defer rows.deinit();
+    if (rows.value.len == 0) return error.MissingReviewFixtures;
+    for (rows.value) |row| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, row.pdf, alloc, .limited(64 * 1024 * 1024));
+        defer alloc.free(bytes);
+        try verifyRotatedReview(alloc, bytes, row.unit, row.primary, row.alternate, 150, .candidate);
+    }
+    std.debug.print("Verified {d} rotated review fixtures\n", .{rows.value.len});
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -129,6 +253,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try verifyEmptyRuledTables(alloc);
+    try verifyReviewFixtures(alloc, io_impl.io());
     try verifyIncrementalXref(alloc);
     const LocalReaderBoundary = struct {
         read_calls: std.atomic.Value(usize) = .init(0),

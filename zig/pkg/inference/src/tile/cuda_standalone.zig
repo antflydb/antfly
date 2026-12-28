@@ -162,6 +162,16 @@ pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_f
 
 pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
 pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
+pub const transducer_step_entries = .{
+    .step = "antfly_lstm_step_masked_f32",
+    .joint = "antfly_transducer_joint_input_f32",
+    .advance = "antfly_transducer_greedy_advance_f32",
+    .step_f16 = "antfly_lstm_step_masked_f16w",
+    .joint_f16 = "antfly_transducer_joint_input_f16w",
+    .advance_f16 = "antfly_transducer_greedy_advance_f16t",
+    .head_f16 = "antfly_transducer_joint_head_f16w",
+};
+pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
     .mean = "antfly_indexed_block_mean_f32",
     .score = "antfly_pooled_relu_dot_f32_warp32",
@@ -392,6 +402,15 @@ pub const block_decoder_bf16_entries = .{
     .target_argmax_tiles = "antfly_softcapped_argmax_rows_f32_tiles",
     .argmax_merge = "antfly_argmax_merge_tiles_f32",
 };
+pub const bf16_rows_projection_entries = .{
+    .f32_split8 = "antfly_bf16_rows_projection_f32_split8",
+    .f32_split8_tiles4 = "antfly_bf16_rows_projection_f32_split8_tiles4",
+    .f32_split32 = "antfly_bf16_rows_projection_f32_split32",
+    .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
+    .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
+    .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
+};
+pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
@@ -636,6 +655,9 @@ pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
+pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum" };
+pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
+
 /// Entries of the `lib/tile` causal paged prefill (`prefill_attention.PagedCausal`).
 pub const paged_causal_tiles_entries = .{ .d128 = "antfly_paged_causal_prefill_f16_d128_m128n64", .d256 = "antfly_paged_causal_prefill_f16_d256_m64n64" };
 pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n64", "paged_causal_prefill_f16_m128n64.ptx", "paged_causal_prefill_f16_m128n64.cu", 80, paged_causal_tiles_entries, &.{ "--fmad=false", "-std=c++17" });
@@ -666,4 +688,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };

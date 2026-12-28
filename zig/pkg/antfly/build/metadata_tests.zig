@@ -95,7 +95,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-metadata-scope-retirement-test", "Verify exact ancestor retirement membership and native cold capture").dependOn(&scope_retirement_run.step);
     const graph_logical_contract = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "graph preparation binds nonce", "SQL logical relation", "SQL relation OID", "SQL trigger logical identity", "SQL trigger restore takes logical identity", "SQL trigger frame uses stable logical identity", "metadata module compiles", "metadata storage module compiles" },
+        .filters = &.{ "SQL prepared graph request", "graph preparation binds nonce", "SQL logical relation", "SQL relation OID", "SQL trigger logical identity", "SQL trigger restore takes logical identity", "SQL trigger frame uses stable logical identity", "metadata module compiles", "metadata storage module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const graph_logical_contract_run = addFilteredTestRunArtifact(b, graph_logical_contract);
@@ -247,14 +247,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, query_artifact_tests).step);
     const online_merge_driver_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "metadata.online_merge_driver.", "metadata module compiles" },
+        .filters = &.{ "metadata.online_merge_driver.", "metadata transition driver DAG cutover", "metadata raft apply store online merge DAG cutover", "metadata module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-online-merge-driver-test", "Run bounded online merge probes, authority and preparation contracts")
         .dependOn(&addFilteredTestRunArtifact(b, online_merge_driver_tests).step);
     const backup_cohort_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "backup cohort", "metadata module compiles", "metadata storage module compiles" },
+        .filters = &.{ "backup cohort", "native restore manifest requirement", "metadata module compiles", "metadata storage module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-backup-cohort-test", "Run durable backup cohort admission and recovery contracts").dependOn(&addFilteredTestRunArtifact(b, backup_cohort_tests).step);
@@ -275,6 +275,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const store_root_signing_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "store root PQ migration pins authority",
+            "store-root enrollment requires cluster admin",
+            "store root enrollment activates the newest supported proof policy",
+            "SQL relation lifetime native routing keeps session issuers separate",
+            "SQL relation lifetime native local routing bypasses active raft replicas",
+            "initial child root receipt requires enrollment",
+            "initial child ML-DSA policy survives Raft snapshots",
+            "store-root PQ pin lookup requires exact administrative HTTP authority",
             "table listing omits control-only store and runtime capabilities",
             "store-root readiness returns only an exact durable v17 activation",
             "store registration preserves physical replica root identity",

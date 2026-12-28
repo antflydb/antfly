@@ -83,6 +83,7 @@ pub const Catalog = struct {
             .routing_snapshot = routingSnapshot,
             .linearizable_routing_snapshot = routingSnapshot,
             .free_routing_snapshot = freeRoutingSnapshot,
+            .route_fence = routeFence,
             .restore_scope_for_group = restoreScopeForGroup,
             .restore_plan_for_group = restorePlanForGroup,
             .requires_linearizable_publication_fence = true,
@@ -158,6 +159,22 @@ pub const Catalog = struct {
     fn freeRoutingSnapshot(_: *anyopaque, snapshot: *metadata.CatalogRoutingSnapshot) void {
         snapshot.* = undefined;
     }
+
+    fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata.CatalogRouteFence {
+        const self = cast(ptr);
+        try self.verify();
+        const range = for (self.snapshot.ranges) |range| {
+            if (range.group_id == group_id) break range;
+        } else return null;
+        const table = for (self.snapshot.tables) |table| {
+            if (table.table_id == range.table_id) break table;
+        } else return error.RestoreStagingScopeChanged;
+        // The hosted participant router needs the hidden generation's native
+        // delivery address. The wire request still carries the restore scope.
+        const selected = try routing.routedGroupIdSnapshotUntil(self.alloc, self.source(), table.name, group_id, null);
+        return selected.fence() orelse error.RestoreStagingScopeChanged;
+    }
+
     fn restorePlanForGroup(ptr: *anyopaque, name: []const u8, group_id: u64) !?[16]u8 {
         _ = try restoreScopeForGroup(ptr, name, group_id);
         return cast(ptr).plan_id;
@@ -662,4 +679,62 @@ test "distributed txn staged mixed restore rebuilds fresh FK claims with durable
         fixture.active = false;
         try std.testing.expectError(error.RestoreStagingScopeChanged, private_catalog.source().restoreScopeForGroup("parent", 200));
     }
+}
+
+test "distributed txn staged native owner routing uses an active private catalog and never admits a public participant" {
+    const Fixture = struct {
+        active: bool = true,
+        fn verify(raw: *anyopaque, _: [16]u8, _: [32]u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.active;
+        }
+    };
+    var state = Fixture{};
+    var records = [_]tables.TableRecord{.{
+        .table_id = 100,
+        .name = "prior_image",
+        .placement_role = "data",
+        .schema_json = "{}",
+        .sql_persistence = .{
+            .kind = .unlogged,
+            .owner_node_id = 4,
+            .owner_store_id = 8,
+            .generation_instance = @splat(9),
+            .data_generation = 2,
+        },
+    }};
+    var ranges = [_]tables.RangeRecord{.{ .group_id = 200, .range_id = 201, .table_id = 100, .start_key = "", .doc_identity_shard_id = 200, .doc_identity_range_id = 201 }};
+    const scope: Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 10, .shard_id = 20, .range_id = 21 },
+        .target_namespace = .{ .table_id = 100, .shard_id = 200, .range_id = 201 },
+        .target_schema_digest = @splat(3),
+        .empty_generation = true,
+    };
+    const alloc = std.testing.allocator;
+    var catalog = try Catalog.init(alloc, .{
+        .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat(1), .metrics = .{} },
+        .tables = &records,
+        .ranges = &ranges,
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    }, &.{.{ .group_id = 200, .scope = scope }}, .{ .ptr = &state, .verify = Fixture.verify });
+    const source = catalog.source();
+    const route = source.vtable.route_fence.?;
+    try std.testing.expect(try route(source.ptr, 20) == null);
+    var fence = (try route(source.ptr, 200)).?;
+    try fence.validate();
+    try std.testing.expectEqual(@as(u64, 4), fence.route.execution.native_local.owner_node_id);
+    try std.testing.expectEqual(@as(u64, 201), fence.route.identity_namespace.range_id);
+    // The route is only for dispatch. A different plan, or even the correct
+    // plan without a Boot/initialized proof, must fail before participation.
+    try std.testing.expectError(error.RestoreStagingScopeChanged, source.pinNativeRestoreParticipant(alloc, "prior_image", &fence, scope.digest(), @splat(7), null));
+    try std.testing.expectError(error.SqlRelationOwnerChanged, source.pinNativeRestoreParticipant(alloc, "prior_image", &fence, scope.digest(), scope.plan_id, null));
+    try std.testing.expect(fence.native_participant == null);
+    state.active = false;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, route(source.ptr, 200));
 }

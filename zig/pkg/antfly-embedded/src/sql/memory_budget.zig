@@ -47,6 +47,9 @@ peak: usize = 0,
 /// Request regions may retain freed backing buffers. In this mode frees and
 /// shrinks never refund admission, and remap may only resize in place.
 monotonic: bool = false,
+/// A managed join can retain private cells in operator buffers. Do not
+/// release or relocate backing storage until its contents have been erased.
+erase_on_free: bool = false,
 spent: usize = 0,
 exhausted: bool = false,
 /// Backing allocation failures are distinct from policy denials. A recovered
@@ -416,6 +419,7 @@ fn resizeMode(comptime scratch: bool, ptr: *anyopaque, bytes: []u8, alignment: s
     self.lock();
     defer self.mutex.unlock();
     const backing = if (scratch) reclaimingAllocator(self.backing) else self.backing;
+    if (self.erase_on_free and len < bytes.len) return false;
     if (!self.admit(len -| bytes.len)) return false;
     if (!backing.rawResize(bytes, alignment, len, ra)) {
         self.releaseAdmission(len -| bytes.len);
@@ -436,8 +440,9 @@ fn remapMode(comptime scratch: bool, ptr: *anyopaque, bytes: []u8, alignment: st
     self.lock();
     defer self.mutex.unlock();
     const backing = if (scratch) reclaimingAllocator(self.backing) else self.backing;
+    if (self.erase_on_free and len < bytes.len) return null;
     if (!self.admit(len -| bytes.len)) return null;
-    const result = if (self.monotonic) blk: {
+    const result = if (self.monotonic or self.erase_on_free) blk: {
         // A moving remap may leave the old allocation in a parent arena.
         // Force allocator fallback to reserve the complete replacement.
         if (!backing.rawResize(bytes, alignment, len, ra)) {
@@ -464,6 +469,7 @@ fn freeMode(comptime scratch: bool, ptr: *anyopaque, bytes: []u8, alignment: std
     if (!reuse) self.lock();
     defer if (!reuse) self.mutex.unlock();
     const backing = if (scratch) reclaimingAllocator(self.backing) else self.backing;
+    if (self.erase_on_free) std.crypto.secureZero(u8, bytes);
     backing.rawFree(bytes, alignment, ra);
     self.releaseAdmission(bytes.len);
     self.account(bytes.len, 0);

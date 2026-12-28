@@ -72,6 +72,13 @@ pub const RoutedStateMachine = struct {
             self.data_state_machine;
         try target.applyReady(group_id, snapshot, committed_entries, read_states);
         if (self.read_state_observer) |observer| {
+            // A follower can receive the quorum proof before the corresponding
+            // entries. Report apply-only Ready batches to pending readers too.
+            if (committed_entries.len != 0) {
+                try observer.onApplied(group_id, committed_entries[committed_entries.len - 1].index);
+            } else if (snapshot) |installed| {
+                try observer.onApplied(group_id, installed.metadata.index);
+            }
             if (read_states.len > 0) {
                 try observer.onReadStates(group_id, read_states);
             }

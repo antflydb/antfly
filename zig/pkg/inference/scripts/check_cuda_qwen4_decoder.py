@@ -740,7 +740,9 @@ def check_experts(cuda, module, ggml, rows, bits, k, frozen=None):
     for ex in range(experts - 1):
         members[ex] = np.arange(rows) * 8 + ex
     members[experts - 1, :19] = np.arange(19) * 24 + experts - 1
-    groups = [ex + (i << 8) for ex in range(experts) for i in range((counts[ex] + 7) // 8)]
+    groups = [
+        ex + (i << 8) for ex in range(experts) for i in range((counts[ex] + 7) // 8)
+    ]
     descriptors = np.asarray([len(groups), *groups], dtype=np.int32)
     guard = bytes([0xA5]) * 256
     with ExitStack() as cleanup:

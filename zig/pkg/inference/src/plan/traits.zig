@@ -34,6 +34,12 @@ pub const Entry = struct {
         borrowed, // Settle producers before translating nested operands.
         free,
         weight,
+        // Reads host data only, no tensor: runs at once on the wrapped
+        // backend without ending the pending segment, so a host upload never
+        // lands inside a segment's frame (a CUDA graph refuses host copies).
+        // On a backend whose frames hold buffers (Metal) it stays a node of
+        // the segment, where the frame takes the copy.
+        immediate,
     } = .ordinary,
     trace: ?[]const u8 = null,
     tensor: ?@import("ml").graph.calls.Instruction = null,
@@ -52,7 +58,9 @@ pub fn entry(comptime op: Op) Entry {
         .freeTensor => .{ .behavior = .free, .trace = "freeTensor" },
         .getWeight => .{ .behavior = .weight, .trace = "getWeight" },
         .acquireWeight => .{ .trace = "getWeight" },
-        .prefetchWeightHint => .{ .trace = "prefetchWeightHint" },
+        // A host-side hint by name: it reads no tensor, so it runs at once
+        // without ending the pending segment.
+        .prefetchWeightHint => .{ .behavior = .query, .trace = "prefetchWeightHint" },
         .drainPrefetchBudget => .{ .trace = "drainPrefetchBudget" },
         .embeddingLookupTensor => .{ .tensor = .fused_embedding_lookup },
         .scaledDotProductAttentionFull => .{ .tensor = .fused_sdpa },
@@ -79,6 +87,11 @@ pub fn entry(comptime op: Op) Entry {
         .relativePositionBias => .{ .trace = "relativePositionBiasOp" },
         .disentangledRelativeAttention => .{ .trace = "debertaOp" },
         .disentangledRelativeAttentionBackward => .{ .trace = "debertaBackwardOp" },
+        .compactDebertaRelativeProjectionEnabled => .{ .behavior = .query },
+        .boundaryUpload => .{ .behavior = .immediate },
+        .boundaryWeight, .boundaryLinear, .boundaryEmbedding, .boundaryKernel, .relativeBoundaryAttention, .boundaryFusedFfn => .{ .behavior = .pure },
+        .boundaryFusedFfnAvailable => .{ .behavior = .query },
+        .stageReadback => .{ .behavior = .pure },
         .windowedSelfAttention => .{ .trace = "windowedSelfAttentionOp" },
         .channelSelfAttention => .{ .trace = "channelSelfAttentionOp" },
         .segmentAttention => .{ .behavior = .borrowed, .tensor = .fused_segment_attention, .trace = "segmentAttentionOp" },
@@ -152,6 +165,11 @@ pub fn entry(comptime op: Op) Entry {
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
         .copyElements => .{ .behavior = .write },
+        .softcappedSumArgmax => .{ .behavior = .write },
+        .transducerGreedyAdvance => .{ .behavior = .write },
+        .lstmStepMasked => .{ .behavior = .write },
+        .transducerJointInput => .{ .behavior = .pure },
+        .transducerJointHead => .{ .behavior = .pure },
         // `ElementViewRequest` holds a tensor and three scalars, nothing
         // host-borrowed; Metal and CUDA both answer a device view that
         // retains its own reference to the parent's backing (metal_tensor's
@@ -210,6 +228,9 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         // fields move once a page, by value.
         .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
         .logScaledHeadNorm => &.{"position"},
+        // A block drafter's position and its live key count.
+        .headRmsRope => &.{"start"},
+        .blockGqaAttention => &.{"key_count"},
         else => &.{},
     };
 }

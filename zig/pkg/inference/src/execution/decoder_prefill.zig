@@ -1662,6 +1662,9 @@ pub const Runtime = struct {
             } else if (self.usesCompiledEmbeddings(request.route)) {
                 // The whole-model runtime takes the spans with each chunk.
                 debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
+            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.traits().attention_visible_spans) {
+                // Each chunk's attention calls carry them (`DecodeContext.visible_spans`).
+                debugGenerationStage("prefill visible spans with each attention call count={d}", .{spans.len});
             } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
                 spans_on_backend = true;
                 debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
@@ -1700,11 +1703,20 @@ pub const Runtime = struct {
                 return self.runEmbeddingChunks(embeddings, request, bounded_rows);
             };
         }
+        if (request.route == .ordinary_last_row and request.plan.chunk_rows != 0 and request.sequence_length > request.plan.chunk_rows and
+            request.positions != null and request.attention_mask == null and request.visible_spans == null and
+            request.deepstack_embeddings == null and request.deepstack_layer_count == 0 and self.state.isPaged())
+        {
+            owned = false;
+            defer cb.free(embeddings);
+            return self.runPositionedChunks(embeddings, request, request.plan.chunk_rows);
+        }
         var state = BorrowedDecodeStateRuntime.init(self.state);
         var decode = state.makeDecodeContext(request.sequence_length, request.sequence_length);
         try self.forward.context.bindDecoderCleanup(&decode);
         decode.attn_or_mask = request.attention_mask;
         decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
+        if (!spans_on_backend and cb.traits().attention_visible_spans) decode.visible_spans = request.visible_spans;
         decode.mrope_positions = request.positions;
         decode.qwen3vl_visual_mask = request.visual_mask;
         decode.qwen3vl_deepstack_embeddings = request.deepstack_embeddings;
@@ -1716,6 +1728,42 @@ pub const Runtime = struct {
             .ordinary_last_row => .{ .last_logits = try gpt_arch.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(cb, self.forward.context.allocator, self.forward.context.gpt_config.*, embeddings, .{}, 1, request.sequence_length, &decode, null) },
         };
     }
+    /// A positioned (M-RoPE) prompt in chunks of `rows`: each chunk carries
+    /// its rows of the three position axes and the visual mask, and appends to
+    /// the KV and recurrent state the earlier chunks wrote. Only the last
+    /// chunk computes logits. The whole window is reserved before entry.
+    fn runPositionedChunks(self: *Runtime, embeddings: ops.CT, request: EmbeddingRequest, rows: usize) !Output {
+        const cb = self.forward.context.cb;
+        const a = self.forward.context.allocator;
+        const config = self.forward.context.gpt_config.*;
+        const seq = request.sequence_length;
+        const positions = request.positions.?;
+        if (positions.len != try std.math.mul(usize, seq, 3)) return error.InvalidQwen3VlMropeShape;
+        if (request.visual_mask) |mask| if (mask.len != seq) return error.InvalidPreparedPrompt;
+        const chunk_positions = try a.alloc(u32, try std.math.mul(usize, rows, 3));
+        defer a.free(chunk_positions);
+        var state = BorrowedDecodeStateRuntime.init(self.state);
+        var start: usize = 0;
+        while (start < seq) {
+            if (cb.execution_control) |active| try active.check();
+            const count = @min(rows, seq - start);
+            const end = start + count;
+            for (0..3) |axis| @memcpy(chunk_positions[axis * count ..][0..count], positions[axis * seq + start ..][0..count]);
+            var decode = state.makeDecodeContext(end, count);
+            if (decode.kv_position_offset != 0 or decode.attention_mode == .full_recompute) return error.UnsupportedShape;
+            decode.kv_sequence_len = end;
+            decode.mrope_positions = chunk_positions[0 .. 3 * count];
+            decode.qwen3vl_visual_mask = if (request.visual_mask) |mask| mask[start..end] else null;
+            try self.forward.context.bindDecoderCleanup(&decode);
+            const part = try cb.sliceRows2D(a, embeddings, start, count, config.hidden_size);
+            if (end == seq) return .{ .last_logits = try gpt_arch.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(cb, a, config, part, .{}, 1, end, &decode, null) };
+            const result = try gpt_arch.forwardFinalHiddenWithSharedKvOutput(cb, a, config, part, .{}, 1, end, &decode, null, null, null, .all);
+            cb.free(result.hidden);
+            start = end;
+        }
+        return error.InvalidPreparedPrompt;
+    }
+
     /// The complete logical window is admitted before entry. Only bounded
     /// activation rows execute at once, with absolute positions and the KV
     /// extent restricted to the initialized prefix of those reserved pages.
@@ -1776,6 +1824,7 @@ pub const Runtime = struct {
                 }
             }
             decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
+            if (cb.traits().attention_visible_spans) decode.visible_spans = request.visible_spans;
 
             try self.forward.context.bindDecoderCleanup(&decode);
             if (chunk.final) {

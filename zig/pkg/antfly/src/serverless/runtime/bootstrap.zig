@@ -51,6 +51,7 @@ const cache_budget = @import("antfly_cache_budget");
 pub const BootstrapConfig = struct {
     pub const S3Options = object_store_support.S3Options;
     pub const GcsOptions = object_store_support.GcsOptions;
+    pub const AzureOptions = object_store_support.AzureOptions;
 
     sql_execution_gc: ?@import("../sql/collector.zig").Collector = null,
 
@@ -76,6 +77,7 @@ pub const BootstrapConfig = struct {
     catalog_uri: []const u8,
     s3_options: [5]?S3Options = .{ null, null, null, null, null },
     gcs_options: [5]?GcsOptions = .{ null, null, null, null, null },
+    azure_options: [5]?AzureOptions = .{ null, null, null, null, null },
     query_cache_dir: ?[]const u8 = null,
     query_cache_max_bytes: u64 = 4 * 1024 * 1024 * 1024,
     query_cache_payload_max_bytes: u64 = 64 * 1024 * 1024,
@@ -285,6 +287,73 @@ const GcsClientPool = struct {
     }
 };
 
+const AzureClientPool = struct {
+    const Entry = struct {
+        options: object_store_support.AzureOptions,
+        /// Account authority from the URI, empty for a bare container.
+        authority: []u8,
+        impl: *objectstore.Azure.Client,
+    };
+
+    alloc: Allocator,
+    io: std.Io,
+    entries: std.ArrayListUnmanaged(Entry) = .empty,
+
+    pub fn deinit(self: *AzureClientPool) void {
+        for (self.entries.items) |entry| {
+            entry.impl.deinit();
+            self.alloc.destroy(entry.impl);
+            self.alloc.free(entry.authority);
+        }
+        self.entries.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    fn getOrCreate(self: *AzureClientPool, maybe_options: ?object_store_support.AzureOptions, bucket: []const u8) !objectstore.Client {
+        const options = maybe_options orelse object_store_support.AzureOptions{};
+        const authority = bucket[objectstore.Azure.containerName(bucket).len..];
+        for (self.entries.items) |entry| {
+            if (azureOptionsEql(entry.options, options) and std.mem.eql(u8, entry.authority, authority)) return entry.impl.client();
+        }
+        try self.entries.ensureUnusedCapacity(self.alloc, 1);
+        const owned_authority = try self.alloc.dupe(u8, authority);
+        errdefer self.alloc.free(owned_authority);
+        const impl = try self.alloc.create(objectstore.Azure.Client);
+        errdefer self.alloc.destroy(impl);
+        impl.* = blk: {
+            var cfg = try object_store_support.azureConfigAlloc(self.alloc, bucket, options, self.io);
+            errdefer cfg.deinit(self.alloc);
+            break :blk try objectstore.Azure.Client.init(self.alloc, cfg);
+        };
+        self.entries.appendAssumeCapacity(.{ .options = options, .authority = owned_authority, .impl = impl });
+        return impl.client();
+    }
+};
+
+fn azureOptionsEql(a: object_store_support.AzureOptions, b: object_store_support.AzureOptions) bool {
+    if (!optionalStringEql(a.account, b.account) or !optionalStringEql(a.endpoint, b.endpoint)) return false;
+    if (a.credentials.source != b.credentials.source) return false;
+    inline for (common_config.Config.azure_credential_fields) |name| {
+        if (!optionalStringEql(@field(a.credentials, name), @field(b.credentials, name))) return false;
+    }
+    return true;
+}
+
+test "serverless Azure client pool separates accounts and credentials" {
+    const alloc = std.testing.allocator;
+    var pool = AzureClientPool{ .alloc = alloc, .io = std.testing.io };
+    defer pool.deinit();
+    var key = "a2V5".*;
+    var other_key = "b3RoZXI=".*;
+    const options: object_store_support.AzureOptions = .{ .credentials = .{ .source = .shared_key, .account_key = &key } };
+    const first = try pool.getOrCreate(options, "data@acct.dfs.core.windows.net");
+    const shared = try pool.getOrCreate(options, "logs@acct.dfs.core.windows.net");
+    const account = try pool.getOrCreate(options, "data@other.dfs.core.windows.net");
+    const credential = try pool.getOrCreate(.{ .credentials = .{ .source = .shared_key, .account_key = &other_key } }, "data@acct.dfs.core.windows.net");
+    try std.testing.expect(first.ptr == shared.ptr);
+    try std.testing.expect(first.ptr != account.ptr and first.ptr != credential.ptr);
+}
+
 test "serverless S3 client pool has a finite retained-worker ceiling" {
     var pool = try S3ClientPool.init(std.testing.allocator);
     defer pool.deinit();
@@ -297,12 +366,33 @@ test "serverless S3 client pool has a finite retained-worker ceiling" {
 
 fn s3OptionsEql(a: object_store_support.S3Options, b: object_store_support.S3Options) bool {
     return optionalStringEql(a.endpoint, b.endpoint) and
+        optionalStringEql(a.sse_kms_key_id, b.sse_kms_key_id) and
         optionalStringEql(a.region, b.region) and
         optionalStringEql(a.access_key_id, b.access_key_id) and
         optionalStringEql(a.secret_access_key, b.secret_access_key) and
         optionalStringEql(a.session_token, b.session_token) and
         credentialSourceEql(a.credential_source, b.credential_source) and
         a.use_ssl == b.use_ssl and a.addressing_style == b.addressing_style;
+}
+
+test "serverless S3 client pool isolates lanes with different storage keys" {
+    var pool = try S3ClientPool.init(std.testing.allocator);
+    defer pool.deinit();
+    var options: object_store_support.S3Options = .{
+        .endpoint = "s3.example.test",
+        .region = "us-east-1",
+        .access_key_id = "writer",
+        .secret_access_key = "fixture",
+    };
+    const bucket_default = try pool.getOrCreate(options);
+    options.sse_kms_key_id = "alias/wal";
+    const wal = try pool.getOrCreate(options);
+    try std.testing.expect(wal.ptr != bucket_default.ptr);
+    try std.testing.expect((try pool.getOrCreate(options)).ptr == wal.ptr);
+    options.sse_kms_key_id = "alias/artifacts";
+    const artifacts = try pool.getOrCreate(options);
+    try std.testing.expect(artifacts.ptr != wal.ptr);
+    try std.testing.expectEqual(@as(usize, 3), pool.entries.items.len);
 }
 
 fn gcsOptionsEql(a: object_store_support.GcsOptions, b: object_store_support.GcsOptions) bool {
@@ -383,7 +473,7 @@ fn s3TargetAlloc(alloc: Allocator, uri: []const u8) !?OwnedS3Target {
             alloc.free(value);
             break :blk null;
         },
-        .gcs => |*value| blk: {
+        .gcs, .azure => |*value| blk: {
             value.deinit(alloc);
             break :blk null;
         },
@@ -401,7 +491,7 @@ fn gcsTargetAlloc(alloc: Allocator, uri: []const u8) !?OwnedGcsTarget {
             alloc.free(value);
             break :blk null;
         },
-        .s3 => |*value| blk: {
+        .s3, .azure => |*value| blk: {
             value.deinit(alloc);
             break :blk null;
         },
@@ -412,10 +502,16 @@ fn gcsTargetAlloc(alloc: Allocator, uri: []const u8) !?OwnedGcsTarget {
     };
 }
 
+fn azureTargetAlloc(alloc: Allocator, uri: []const u8) !?remote_uri.BucketPath {
+    if (remote_uri.azureLocation(uri) == null) return null;
+    return try remote_uri.bucketPathFromAzureUriAlloc(alloc, uri);
+}
+
 pub const OwnedStack = struct {
     alloc: Allocator,
     s3_client_pool: S3ClientPool,
     gcs_client_pool: GcsClientPool,
+    azure_client_pool: AzureClientPool,
     artifacts_impl: artifacts_object_store.ObjectStore,
     artifacts: artifacts_mod.ArtifactStore,
     manifests_impl: manifest_object_store.ObjectStore,
@@ -453,6 +549,13 @@ pub const OwnedStack = struct {
     status: RuntimeStatus,
     handler: api_mod.HttpHandler,
 
+    fn azureLaneClient(self: *OwnedStack, cfg: BootstrapConfig, lane: usize, bucket: []const u8) !objectstore.Client {
+        const options = cfg.azure_options[lane];
+        const client = try self.azure_client_pool.getOrCreate(options, bucket);
+        try ensureConfiguredBucket(client, bucket, if (options) |value| value.create_bucket else false);
+        return client;
+    }
+
     pub fn init(self: *OwnedStack, alloc: Allocator, cfg: BootstrapConfig, io: std.Io) !void {
         try validateConfig(alloc, cfg);
         self.alloc = alloc;
@@ -467,6 +570,8 @@ pub const OwnedStack = struct {
         errdefer self.s3_client_pool.deinit();
         self.gcs_client_pool = GcsClientPool.init(alloc, self.s3_client_pool.io_impl.io());
         errdefer self.gcs_client_pool.deinit();
+        self.azure_client_pool = .{ .alloc = alloc, .io = self.s3_client_pool.io_impl.io() };
+        errdefer self.azure_client_pool.deinit();
         self.read_states = .{};
         self.resident_points = .{};
         self.resident_points_enabled = cfg.resident_points;
@@ -481,6 +586,8 @@ pub const OwnedStack = struct {
         defer if (artifacts_target) |*target| target.deinit(alloc);
         var artifacts_gcs_target = try gcsTargetAlloc(alloc, cfg.artifacts_uri);
         defer if (artifacts_gcs_target) |*target| target.deinit(alloc);
+        var artifacts_azure_target = try azureTargetAlloc(alloc, cfg.artifacts_uri);
+        defer if (artifacts_azure_target) |*target| target.deinit(alloc);
         self.artifacts_impl = if (cfg.native_location) |location| blk: {
             const prefix = try std.fmt.allocPrint(alloc, "{s}/artifacts", .{location.prefix});
             defer alloc.free(prefix);
@@ -493,6 +600,9 @@ pub const OwnedStack = struct {
             const client = try self.gcs_client_pool.getOrCreate(cfg.gcs_options[0]);
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[0]));
             break :blk try artifacts_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
+        } else if (artifacts_azure_target) |target| blk: {
+            const client = try self.azureLaneClient(cfg, 0, target.bucket);
+            break :blk try artifacts_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try artifacts_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.artifacts_uri, cfg.s3_options[0]);
         self.artifacts = self.artifacts_impl.artifactStore();
         self.artifacts.canonical_point_bodies = cfg.point_read_blocks;
@@ -503,6 +613,8 @@ pub const OwnedStack = struct {
         defer if (manifests_target) |*target| target.deinit(alloc);
         var manifests_gcs_target = try gcsTargetAlloc(alloc, cfg.manifests_uri);
         defer if (manifests_gcs_target) |*target| target.deinit(alloc);
+        var manifests_azure_target = try azureTargetAlloc(alloc, cfg.manifests_uri);
+        defer if (manifests_azure_target) |*target| target.deinit(alloc);
         self.manifests_impl = if (cfg.native_location) |location| blk: {
             const prefix = try std.fmt.allocPrint(alloc, "{s}/manifests", .{location.prefix});
             defer alloc.free(prefix);
@@ -515,6 +627,9 @@ pub const OwnedStack = struct {
             const client = try self.gcs_client_pool.getOrCreate(cfg.gcs_options[1]);
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[1]));
             break :blk try manifest_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
+        } else if (manifests_azure_target) |target| blk: {
+            const client = try self.azureLaneClient(cfg, 1, target.bucket);
+            break :blk try manifest_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try manifest_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.manifests_uri, cfg.s3_options[1]);
         self.manifests = self.manifests_impl.manifestStore();
         errdefer self.manifests.deinit();
@@ -523,6 +638,8 @@ pub const OwnedStack = struct {
         defer if (wal_target) |*target| target.deinit(alloc);
         var wal_gcs_target = try gcsTargetAlloc(alloc, cfg.wal_uri);
         defer if (wal_gcs_target) |*target| target.deinit(alloc);
+        var wal_azure_target = try azureTargetAlloc(alloc, cfg.wal_uri);
+        defer if (wal_azure_target) |*target| target.deinit(alloc);
         self.wal_impl = if (cfg.native_location) |location| blk: {
             const prefix = try std.fmt.allocPrint(alloc, "{s}/wal", .{location.prefix});
             defer alloc.free(prefix);
@@ -534,6 +651,9 @@ pub const OwnedStack = struct {
         } else if (wal_gcs_target) |target| blk: {
             const client = try self.gcs_client_pool.getOrCreate(cfg.gcs_options[2]);
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[2]));
+            break :blk try wal_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
+        } else if (wal_azure_target) |target| blk: {
+            const client = try self.azureLaneClient(cfg, 2, target.bucket);
             break :blk try wal_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try wal_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.wal_uri, cfg.s3_options[2]);
         self.wal = self.wal_impl.walStore();
@@ -559,6 +679,8 @@ pub const OwnedStack = struct {
         defer if (progress_target) |*target| target.deinit(alloc);
         var progress_gcs_target = try gcsTargetAlloc(alloc, cfg.progress_uri);
         defer if (progress_gcs_target) |*target| target.deinit(alloc);
+        var progress_azure_target = try azureTargetAlloc(alloc, cfg.progress_uri);
+        defer if (progress_azure_target) |*target| target.deinit(alloc);
         self.progress_impl = if (cfg.native_location) |location| blk: {
             const prefix = try std.fmt.allocPrint(alloc, "{s}/progress", .{location.prefix});
             defer alloc.free(prefix);
@@ -570,6 +692,9 @@ pub const OwnedStack = struct {
         } else if (progress_gcs_target) |target| blk: {
             const client = try self.gcs_client_pool.getOrCreate(cfg.gcs_options[3]);
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[3]));
+            break :blk try progress_object_store.ObjectProgressStore.initWithClient(alloc, client, target.bucket, target.prefix);
+        } else if (progress_azure_target) |target| blk: {
+            const client = try self.azureLaneClient(cfg, 3, target.bucket);
             break :blk try progress_object_store.ObjectProgressStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try progress_object_store.ObjectProgressStore.initRemoteUriWithS3Options(alloc, cfg.progress_uri, cfg.s3_options[3]);
         self.progress = self.progress_impl.progressStore();
@@ -586,6 +711,8 @@ pub const OwnedStack = struct {
         defer if (catalog_target) |*target| target.deinit(alloc);
         var catalog_gcs_target = try gcsTargetAlloc(alloc, cfg.catalog_uri);
         defer if (catalog_gcs_target) |*target| target.deinit(alloc);
+        var catalog_azure_target = try azureTargetAlloc(alloc, cfg.catalog_uri);
+        defer if (catalog_azure_target) |*target| target.deinit(alloc);
         self.catalog_impl = if (cfg.native_location) |location| blk: {
             const prefix = try std.fmt.allocPrint(alloc, "{s}/catalog", .{location.prefix});
             defer alloc.free(prefix);
@@ -597,6 +724,9 @@ pub const OwnedStack = struct {
         } else if (catalog_gcs_target) |target| blk: {
             const client = try self.gcs_client_pool.getOrCreate(cfg.gcs_options[4]);
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[4]));
+            break :blk try catalog_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
+        } else if (catalog_azure_target) |target| blk: {
+            const client = try self.azureLaneClient(cfg, 4, target.bucket);
             break :blk try catalog_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try catalog_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.catalog_uri, cfg.s3_options[4]);
         self.catalog_store = self.catalog_impl.catalogStore();
@@ -823,6 +953,7 @@ pub const OwnedStack = struct {
         self.wal.deinit();
         self.manifests.deinit();
         self.artifacts.deinit();
+        self.azure_client_pool.deinit();
         self.gcs_client_pool.deinit();
         self.s3_client_pool.deinit();
         self.* = undefined;
@@ -869,7 +1000,7 @@ pub fn validateConfig(alloc: Allocator, cfg: BootstrapConfig) !void {
         defer switch (parsed) {
             .file => |value| alloc.free(value),
             .gcs => |*value| value.deinit(alloc),
-            .s3 => |*value| value.deinit(alloc),
+            .s3, .azure => |*value| value.deinit(alloc),
         };
 
         switch (parsed) {
@@ -881,6 +1012,10 @@ pub fn validateConfig(alloc: Allocator, cfg: BootstrapConfig) !void {
             .s3 => {
                 var s3_cfg = try object_store_support.s3ConfigAlloc(alloc, cfg.s3_options[lane_index]);
                 s3_cfg.deinit(alloc);
+            },
+            .azure => |value| {
+                var azure_cfg = try object_store_support.azureConfigAlloc(alloc, value.bucket, cfg.azure_options[lane_index], null);
+                azure_cfg.deinit(alloc);
             },
         }
     }
@@ -933,7 +1068,7 @@ fn targetFromUriAlloc(alloc: Allocator, lane: []const u8, uri: []const u8) !api_
     defer switch (parsed) {
         .file => |value| alloc.free(value),
         .gcs => |*value| value.deinit(alloc),
-        .s3 => |*value| value.deinit(alloc),
+        .s3, .azure => |*value| value.deinit(alloc),
     };
 
     return switch (parsed) {
@@ -954,6 +1089,13 @@ fn targetFromUriAlloc(alloc: Allocator, lane: []const u8, uri: []const u8) !api_
             .lane = try alloc.dupe(u8, lane),
             .uri = try alloc.dupe(u8, uri),
             .backend = .s3,
+            .bucket = try alloc.dupe(u8, value.bucket),
+            .prefix = try alloc.dupe(u8, value.prefix),
+        },
+        .azure => |value| .{
+            .lane = try alloc.dupe(u8, lane),
+            .uri = try alloc.dupe(u8, uri),
+            .backend = .az,
             .bucket = try alloc.dupe(u8, value.bucket),
             .prefix = try alloc.dupe(u8, value.prefix),
         },

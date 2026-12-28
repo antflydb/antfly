@@ -516,6 +516,10 @@ pub const TranscriptionPipeline = struct {
         const temperatures = [_]f32{ 0.0, 0.2, 0.4, 0.6, 0.8, 1.0 };
         var chosen: ?Attempt = null;
         defer if (chosen) |*attempt| attempt.deinit(allocator);
+        // The best attempt the guards failed, kept in case every later
+        // attempt fails as well (below).
+        var best_failed: ?Attempt = null;
+        defer if (best_failed) |*attempt| attempt.deinit(allocator);
         // One decoder serves every attempt at this window: a retry rewinds
         // it to the end of the prompt instead of preparing another.
         var window_decoder: WindowDecoder = .{};
@@ -541,7 +545,7 @@ pub const TranscriptionPipeline = struct {
                 for (tokens[0..@min(tokens.len, 10)]) |token| std.debug.print("{d} ", .{token});
                 std.debug.print("\n", .{});
             }
-            replaceChosenAttempt(allocator, &chosen, attempt);
+            self.replaceKeepingBest(&chosen, &best_failed, attempt);
             last_failed = needs_fallback;
             if (!needs_fallback) break;
             // A window that can take timestamps retries with them from the
@@ -578,7 +582,7 @@ pub const TranscriptionPipeline = struct {
             if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
                 std.debug.print("whisper_attempt: timestamped temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={}\n", .{ temperatures[0], attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
             }
-            replaceChosenAttempt(allocator, &chosen, attempt);
+            self.replaceKeepingBest(&chosen, &best_failed, attempt);
             resume_sampled = needs_fallback;
         };
         if (resume_sampled) for (temperatures[1..], 1..) |temperature, attempt_index| {
@@ -592,9 +596,30 @@ pub const TranscriptionPipeline = struct {
             if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
                 std.debug.print("whisper_attempt: temperature={d:.1} tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} retry={} after a timestamped attempt\n", .{ temperature, attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, needs_fallback });
             }
-            replaceChosenAttempt(allocator, &chosen, attempt);
+            self.replaceKeepingBest(&chosen, &best_failed, attempt);
             if (!needs_fallback) break;
         };
+        // A conditioned window that stops at the context limit has more
+        // speech than the decode budget the previous text leaves it (the
+        // prefix takes up to half the context). It is decoded once more
+        // greedily without the previous text, with the whole context, as
+        // the reference long-form transcribers decode windows that their
+        // conditioning would cut (PyTorch's `generate` does not condition
+        // by default). The unconditioned attempt is kept when it passes the
+        // guards and decodes more of the window.
+        if (prompt_prefix.len > 0 and chosen.?.termination == .context_limit and self.output_token_budget.remaining != 0) {
+            observation.beginAttempt();
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, false, enc_seq_len, enc_mask, &.{}, temperatures[0], 0, &timing, &device_waiter);
+            observation.completeAttempt();
+            errdefer attempt.deinit(allocator);
+            const passes = attempt.compression_ratio <= self.config.compression_ratio_threshold and
+                attempt.avg_logprob >= self.config.logprob_threshold;
+            const longer = attempt.termination == .eos or attempt.generated.items.len > chosen.?.generated.items.len;
+            if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+                std.debug.print("whisper_attempt: unconditioned temperature=0.0 tokens={d} termination={s} avg_logprob={d:.3} compression={d:.2} kept={}\n", .{ attempt.generated.items.len, @tagName(attempt.termination), attempt.avg_logprob, attempt.compression_ratio, passes and longer });
+            }
+            if (passes and longer) self.replaceKeepingBest(&chosen, &best_failed, attempt) else attempt.deinit(allocator);
+        }
         window_decoder.deinit(allocator, &timing);
         if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
             const tokens = chosen.?.generated.items;
@@ -605,6 +630,17 @@ pub const TranscriptionPipeline = struct {
             }
             std.debug.print("\n", .{});
         }
+        // When every attempt failed the guards, the window keeps the
+        // failed attempt with the best average log-probability among those
+        // that do not repeat (faster-whisper's choice), not the last
+        // high-temperature draw: a dense window's greedy attempt just under
+        // the log-probability threshold holds its words, the last draw a few
+        // stray ones.
+        if (!self.passesGuards(&chosen.?)) if (best_failed) |best| if (best.avg_logprob > chosen.?.avg_logprob) {
+            const last = chosen.?;
+            chosen = best;
+            best_failed = last;
+        };
         var result = try self.finishWindow(&chosen.?, windowDurationMs(samples.len, sample_rate, context_seconds), timing, self.output_token_budget.consumed - consumed_before);
         observation.accept(&result);
         result.decode_observation = observation.*;
@@ -753,6 +789,27 @@ pub const TranscriptionPipeline = struct {
             self.generated.deinit(allocator);
         }
     };
+
+    fn passesGuards(self: *const TranscriptionPipeline, attempt: *const Attempt) bool {
+        return attempt.compression_ratio <= self.config.compression_ratio_threshold and
+            attempt.avg_logprob >= self.config.logprob_threshold;
+    }
+
+    /// `replaceChosenAttempt` that keeps the replaced attempt in `best` when
+    /// it does not repeat and has the best average log-probability so far.
+    fn replaceKeepingBest(self: *const TranscriptionPipeline, chosen: *?Attempt, best: *?Attempt, next: Attempt) void {
+        const allocator = self.allocator;
+        if (chosen.*) |previous| {
+            var replaced = previous;
+            const usable = replaced.compression_ratio <= self.config.compression_ratio_threshold and
+                (if (best.*) |current| replaced.avg_logprob > current.avg_logprob else true);
+            if (usable) {
+                if (best.*) |*old| old.deinit(allocator);
+                best.* = replaced;
+            } else replaced.deinit(allocator);
+        }
+        chosen.* = next;
+    }
 
     fn replaceChosenAttempt(allocator: std.mem.Allocator, chosen: *?Attempt, next: Attempt) void {
         if (chosen.*) |*previous| previous.deinit(allocator);
@@ -1554,6 +1611,31 @@ test "transcription initial pipeline error cannot decline after actual decoder p
 }
 test "transcription lookahead error cannot publish after actual decoder projection" {
     try checkTranscriptionPendingFault(2, 1, null, null, null);
+}
+
+test "transcription keeps the best non-repeating failed attempt when every attempt fails" {
+    const a = std.testing.allocator;
+    var task = TranscriptionPipeline.init(a, undefined, undefined, undefined, .{ .vocab_size = 4, .max_length = 4, .eos_token_id = 3 });
+    const Make = struct {
+        fn attempt(allocator: std.mem.Allocator, logprob: f32, compression: f32, tokens: usize) !TranscriptionPipeline.Attempt {
+            var generated = std.ArrayListUnmanaged(i32).empty;
+            try generated.appendNTimes(allocator, 1, tokens);
+            return .{ .generated = generated, .detected_language = null, .no_speech_prob = 0, .avg_logprob = logprob, .compression_ratio = compression, .temperature = 0 };
+        }
+    };
+    var chosen: ?TranscriptionPipeline.Attempt = null;
+    defer if (chosen) |*attempt| attempt.deinit(a);
+    var best: ?TranscriptionPipeline.Attempt = null;
+    defer if (best) |*attempt| attempt.deinit(a);
+    // Greedy: just under the log-probability threshold, does not repeat.
+    task.replaceKeepingBest(&chosen, &best, try Make.attempt(a, -1.01, 2.0, 121));
+    // A repeating attempt with a better log-probability is never kept.
+    task.replaceKeepingBest(&chosen, &best, try Make.attempt(a, -0.2, 10.6, 224));
+    // The last draw, worse.
+    task.replaceKeepingBest(&chosen, &best, try Make.attempt(a, -4.8, 1.1, 18));
+    try std.testing.expect(!task.passesGuards(&chosen.?));
+    try std.testing.expectEqual(@as(usize, 121), best.?.generated.items.len);
+    try std.testing.expect(best.?.avg_logprob > chosen.?.avg_logprob);
 }
 
 test "transcription selected fallback cannot inherit previous attempt EOS termination" {

@@ -341,6 +341,7 @@ test {
     _ = @import("q4_q8_projection.zig");
     _ = @import("q6_q8_head.zig");
     _ = @import("gated_delta_step.zig");
+    _ = @import("transducer_step.zig");
     _ = @import("head_norm.zig");
     _ = @import("causal_conv.zig");
     _ = @import("decode_attention_online.zig");
@@ -348,6 +349,8 @@ test {
     _ = @import("residual.zig");
     _ = @import("cross_entropy.zig");
     _ = @import("row_rms_bf16.zig");
+    _ = @import("block_decoder_bf16.zig");
+    _ = @import("bf16_rows_projection.zig");
     _ = @import("q4_0_tiled_projection.zig");
     _ = @import("sdpa_f32_hd72.zig");
     _ = @import("sdpa_f32_tensor.zig");

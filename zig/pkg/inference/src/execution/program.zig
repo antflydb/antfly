@@ -17,6 +17,7 @@
 //! selection, tensor storage, serving policy, or weight materialization here.
 const std = @import("std");
 const ml = @import("ml");
+const platform = @import("antfly_platform");
 const interpreter = @import("../graph/interpreter.zig");
 const NodeId = ml.graph.NodeId;
 
@@ -204,8 +205,21 @@ test "ModelProgram mutable binding roles clean up every preparation allocation f
             try std.testing.expect(program.mutable_parameters.?[program.bindings[0].node_id]);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Prepare.run, .{ &graph, x });
+    // std.testing.allocator (SafeAllocator) grows a block in place only while
+    // it is the last block in its bucket and the bucket has room. It never
+    // reuses memory, so whether a growth fits depends on where earlier tests
+    // left the bucket fill and on the bucket size (the page size). The
+    // counting run and a failure-injection run then disagree on how many
+    // allocate/copy/free fallbacks ArrayList growth takes, and the check
+    // reports NondeterministicMemoryUsage. Advance the fill to many positions
+    // so the allocation count must hold wherever the bucket happens to be.
+    for (0..bucket_position_probes) |shift| {
+        a.free(try a.alloc(u8, 1 + shift * 8));
+        try platform.allocator.checkAllAllocationFailures(a, Prepare.run, .{ &graph, x });
+    }
 }
+
+const bucket_position_probes = 64;
 
 test "ModelProgram normalized ownership preserves original nodes without another optimizer and all OOM" {
     const Case = struct {
@@ -226,7 +240,7 @@ test "ModelProgram normalized ownership preserves original nodes without another
             try std.testing.expect(program.mutable_parameters.?[input]);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "ModelProgram metadata identity never reads stateless allocator context" {

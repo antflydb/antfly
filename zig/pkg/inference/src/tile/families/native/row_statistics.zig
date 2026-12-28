@@ -69,10 +69,6 @@ pub const cuda_include_scalar256 = struct {
 pub const cuda_include_scalar_block = struct {
     pub const source_0 = cudaIncludeTree("partial", "blockDim.x", null, "tid", false);
 };
-pub const cuda_include_block_attention = struct {
-    pub const source_0 = cudaIncludeTree("scratch", "128u", null, "tid", false);
-    pub const source_1 = @This().source_0;
-};
 pub const cuda_include_score_softmax = struct {
     pub const source_0 = cudaIncludeTree("reduce", "blockDim.x", null, "lane", true);
     pub const source_1 = cudaIncludeTree("reduce", "blockDim.x", null, "lane", false);

@@ -23,6 +23,7 @@ const routes = @import("routes.zig");
 pub const HttpDriverConfig = struct {
     /// Exclusive sender capacity borrowed from the enclosing runtime owner.
     sender_io: ?std.Io = null,
+    batch_delivery: ?BatchDelivery = null,
     request_timeout_ms: u32 = 5_000,
     max_batch_bytes: usize = common_http.default_max_request_bytes,
     async_send_queue_max: usize = 4096,
@@ -64,6 +65,14 @@ pub const SendBatch = struct {
     base_uri: []const u8,
     body: []const u8,
     content_type: []const u8,
+};
+
+pub const BatchDelivery = struct {
+    ptr: *anyopaque,
+    send: *const fn (*anyopaque, SendBatch, common.RequestExecutor, u32) anyerror!void,
+    /// The owning Raft group retries unacknowledged messages without
+    /// retaining a second queue of failed transport frames.
+    discard_failed_frames: bool = false,
 };
 
 pub const HttpFrameDriver = struct {
@@ -189,6 +198,7 @@ pub const HttpFrameDriver = struct {
 
     fn sendBatchWithExecutor(self: *HttpFrameDriver, batch: SendBatch, executor: common.RequestExecutor) !void {
         if (batch.body.len > self.cfg.max_batch_bytes) return error.BatchTooLarge;
+        if (self.cfg.batch_delivery) |delivery| return delivery.send(delivery.ptr, batch, executor, self.cfg.request_timeout_ms);
         var uri_stack_buf: [256]u8 = undefined;
         const uri, const uri_owned = blk: {
             const joined = routes.Routes.joinInto(&uri_stack_buf, batch.base_uri, routes.Routes.raft_batch) catch |err| switch (err) {
@@ -291,7 +301,8 @@ pub const HttpFrameDriver = struct {
                 _ = self.metrics.failed.fetchAdd(1, .monotonic);
                 self.mutex.lockUncancelable(self.io);
                 self.completePeerLocked(frame.peer_id);
-                if (err == error.BatchTooLarge or self.closing) {
+                const discard = if (self.cfg.batch_delivery) |delivery| delivery.discard_failed_frames else false;
+                if (err == error.BatchTooLarge or self.closing or discard) {
                     _ = self.metrics.dropped.fetchAdd(1, .monotonic);
                     self.releaseRetentionLocked(owned);
                     owned.deinit(self.alloc);

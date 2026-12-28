@@ -25,25 +25,18 @@ const Context = @import("../../../../api/operation.zig").RequestContext;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 const errors: checkpoints.Errors = .{ .invalid = error.InvalidSchemaValidationJob, .scope_changed = error.SchemaValidationRuntimeRecoveryRequired };
-const magic = "ASRA\x01\x00\x00\x00";
+const progress_proof: checkpoints.Progress = .schema;
+const overhead = checkpoints.Progress.overhead;
+const magic = "ASRA\x02\x00\x00\x00";
 const max_header = contract.max_header + 2048;
 const max_cursor = @import("../indexes/limits.zig").max_cursor_key_bytes;
-const max_checkpoint = 80 + max_header + max_cursor;
+const max_checkpoint = overhead + max_header + max_cursor;
 const Header = struct {
     signing_root: u128,
     physical_root: u128,
     summary: job.RowAudit.Summary,
     complete: bool,
 };
-
-fn message(bytes: []const u8) Digest {
-    var state = std.crypto.hash.Blake3.init(.{});
-    state.update("antfly/schema-validation-root-row-checkpoint/v1");
-    state.update(bytes);
-    var result: Digest = undefined;
-    state.final(&result);
-    return result;
-}
 
 pub const Evidence = struct {
     signing_root: u128,
@@ -58,6 +51,7 @@ pub const Guard = struct {
     io: std.Io,
     root_dir: []const u8,
     root: signing.State,
+    pq_key_id: Digest,
     path: []u8,
     directory: std.Io.Dir,
     lock: std.Io.File,
@@ -81,23 +75,23 @@ pub const Guard = struct {
         const json = try std.json.Stringify.valueAlloc(self.alloc, value, .{});
         defer self.alloc.free(json);
         if (json.len > max_header) return error.InvalidSchemaValidationJob;
-        const bytes = try self.alloc.alloc(u8, 80 + json.len + progress.after.len);
+        const bytes = try self.alloc.alloc(u8, overhead + json.len + progress.after.len);
         errdefer self.alloc.free(bytes);
         @memcpy(bytes[0..8], magic);
         std.mem.writeInt(u32, bytes[8..12], @intCast(json.len), .little);
         std.mem.writeInt(u32, bytes[12..16], @intCast(progress.after.len), .little);
         @memcpy(bytes[16..][0..json.len], json);
         @memcpy(bytes[16 + json.len ..][0..progress.after.len], progress.after);
-        @memcpy(bytes[bytes.len - 64 ..], &try self.root.sign(&message(bytes[0 .. bytes.len - 64])));
+        try progress_proof.seal(self, bytes);
         return bytes;
     }
     fn decode(self: *const @This(), bytes: []const u8) !job.RowAudit.Progress {
-        if (bytes.len < 80 or bytes.len > max_checkpoint or !std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidSchemaValidationJob;
+        if (bytes.len < overhead or bytes.len > max_checkpoint or !std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidSchemaValidationJob;
         const json_len = std.mem.readInt(u32, bytes[8..12], .little);
         const cursor_len = std.mem.readInt(u32, bytes[12..16], .little);
-        if (json_len > max_header or cursor_len > max_cursor or @as(u64, json_len) + cursor_len + 80 != bytes.len) return error.InvalidSchemaValidationJob;
+        if (json_len > max_header or cursor_len > max_cursor or @as(u64, json_len) + cursor_len + overhead != bytes.len) return error.InvalidSchemaValidationJob;
         // Authenticate before allocating or parsing the header/cursor.
-        signing.verify(self.root.public_key, &message(bytes[0 .. bytes.len - 64]), bytes[bytes.len - 64 ..][0..64].*) catch return error.InvalidSchemaValidationJob;
+        progress_proof.authenticate(self.pq_key_id, bytes) catch return error.InvalidSchemaValidationJob;
         var parsed = std.json.parseFromSlice(Header, self.alloc, bytes[16..][0..json_len], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSchemaValidationJob,
@@ -160,6 +154,8 @@ pub fn open(alloc: A, io: std.Io, root_dir: []const u8, signing_root: u128, phys
     try context.ensureActive();
     if (physical_root == 0) return error.SchemaValidationRuntimeRecoveryRequired;
     const header = try audit.header.digest();
-    const opened = try checkpoints.open(alloc, io, root_dir, signing_root, @import("../../online_source_contract.zig").namespaceBytes(audit.header.binding.fence.namespace), ".schema-validation-audits", context, errors);
-    return .{ .alloc = opened.alloc, .io = opened.io, .root_dir = opened.root_dir, .root = opened.root, .path = opened.path, .directory = opened.directory, .lock = opened.lock, .context = opened.context, .physical_root = physical_root, .expected_header = header, .expected_cut = audit.snapshot_cut };
+    var opened = try checkpoints.open(alloc, io, root_dir, signing_root, @import("../../online_source_contract.zig").namespaceBytes(audit.header.binding.fence.namespace), ".schema-validation-audits-v2", context, errors);
+    errdefer checkpoints.close(&opened);
+    const pq_key_id = try checkpoints.Progress.pin(&opened);
+    return .{ .pq_key_id = pq_key_id, .alloc = opened.alloc, .io = opened.io, .root_dir = opened.root_dir, .root = opened.root, .path = opened.path, .directory = opened.directory, .lock = opened.lock, .context = opened.context, .physical_root = physical_root, .expected_header = header, .expected_cut = audit.snapshot_cut };
 }

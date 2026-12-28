@@ -174,6 +174,7 @@ jobs:
           go-version: ${{ steps.toolchain.outputs.go_version }}
           cache: true
           cache-dependency-path: |
+            go/pkg/identity/go.sum
             go/pkg/sdk/go.sum
             go/pkg/sources/go.sum
             examples/grepstein/go.sum
@@ -210,7 +211,7 @@ jobs:
       # compiler; formatting alone can use the lightweight static download.
       - name: Install Nix for native checks
         if: steps.scopes.outputs.sdk == 'true' || steps.scopes.outputs.memory == 'true' || steps.scopes.outputs.sources == 'true' || steps.scopes.outputs.release == 'true'
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ steps.toolchain.outputs.zig_nixpkgs_revision }}.tar.gz
 
@@ -293,6 +294,17 @@ jobs:
       - name: Check portable source ingestion
         if: steps.scopes.outputs.sources == 'true' || steps.scopes.outputs.sdk == 'true'
         run: scripts/ci/check.sh sources
+
+      - name: Check portable enterprise identity
+        if: steps.scopes.outputs.sdk == 'true'
+        working-directory: go/pkg/identity
+        run: |
+          GOWORK=off go vet ./...
+          GOWORK=off go test -race ./...
+          uv run --no-project --with openapi-spec-validator==0.9.0 python ../../../scripts/ci/check_identity_contract.py
+          cd ../../../zig
+          # The identity root includes the OAuth tests and their shared wire limits.
+          zig test pkg/antfly/src/identity_test.zig
 
       - name: Check memory
         if: steps.scopes.outputs.memory == 'true' && steps.scopes.outputs.sdk != 'true'

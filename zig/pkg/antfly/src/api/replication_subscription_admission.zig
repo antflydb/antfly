@@ -128,6 +128,7 @@ pub const SnapshotSigner = struct {
     identity: @import("../metadata/store_root_enrollment.zig").Identity,
     reporter: u64,
     root: local.storage_db_root_signing_identity.State,
+    pq: *const local.storage_db_root_signing_identity.PqIdentity,
 };
 
 pub const SnapshotPageInput = struct {
@@ -168,7 +169,7 @@ pub fn sealSnapshotPage(a: A, store: *artifacts.ArtifactStore, attempt: Attempt,
     const attestation = @import("../metadata/replication_initialization_attestation.zig");
     const expected = try attestation.expectedPage(attempt.metadata_group, attempt.incarnation, command.input.identity.replication_source.?, command.input.identity.plan_digest);
     try cancellation.check();
-    command.page_proof = try attestation.Proof.sign(expected, signer.identity, signer.reporter, signer.root);
+    command.page_proof = try attestation.Proof.signHybrid(expected, signer.identity, signer.reporter, signer.root, signer.pq);
     return command;
 }
 
@@ -193,7 +194,7 @@ fn describeMember(a: A, attempt: Attempt, member: Member, ordinal: u16) !Permit 
     const part = member.participant;
     const route = part.route;
     const ns = route.route.identity_namespace;
-    if (route.metadata_group_id != attempt.metadata_group or route.route.execution != .raft or part.sql_locks != null or
+    if (route.metadata_group_id != attempt.metadata_group or route.route.execution != .replicated or part.sql_locks != null or
         part.schema_version != member.intent.schema_version) return error.InvalidCatalogMutation;
     try (payload.FrozenIntent{ .transaction = attempt.txn_id, .topology_epoch = route.topology_epoch, .intent = member.intent }).validate();
     if (std.mem.allEqual(u8, &member.schema_digest, 0))
@@ -232,6 +233,7 @@ fn describeMember(a: A, attempt: Attempt, member: Member, ordinal: u16) !Permit 
         .policy_epoch = member.policy_epoch,
         .pregrant_body_digest = witnesses.body,
         .request_digest = witnesses.request,
+        .ordered_image = if (member.image) |image| image.physical_root_incarnation == Permit.orderedImageIncarnation(custody_digest) else true,
     };
 }
 

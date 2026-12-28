@@ -20,6 +20,13 @@ const db_mod = @import("antfly_local_sources").storage_db_db;
 const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const handoff = @import("antfly_local_sources").storage_db_empty_generation_handoff;
 
+fn provisionAuditVerifier(root: []const u8) !@import("antfly_local_sources").storage_db_relational_schema_root_contract.PqPublicKey {
+    const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var pq = try keys.preparePqIdentity(std.testing.allocator, std.testing.io, root);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    return pq.verifier();
+}
+
 test "storage owner Raft schema controls cross the checked archive and recover terminal replay" {
     const a = std.testing.allocator;
     const local = @import("antfly_local_sources");
@@ -262,7 +269,8 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             checkpoint = "bounded full-image audit through archive";
             const wire_contract = local.storage_db_relational_schema_root_contract;
             const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
-            const audit_root: client.Owner.SchemaAuditRoot = .{ .dir = root, .incarnation = signing.root_incarnation, .public_key = signing.public_key };
+            const pq_public = try provisionAuditVerifier(root);
+            const audit_root: client.Owner.SchemaAuditRoot = .{ .dir = root, .incarnation = signing.root_incarnation, .public_key = signing.public_key, .verifier = .{ .pinned = &pq_public } };
             var bad_response: abi.OwnedBytes = .{};
             try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_owner_schema_audit_json(peer.handle, &.{ .version = abi.abi_version - 1, .inputs = .{ .ptr = @ptrFromInt(1), .len = 48 } }, &bad_response, &failure));
             try std.testing.expect(bad_response.ptr == null and bad_response.len == 0);
@@ -273,7 +281,14 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             var foreign_binding = binding;
             foreign_binding.fence.namespace.range_id += 1;
             try std.testing.expectError(error.IdentityNamespaceMismatch, peer.stepSchemaOwnerAudit("rows", foreign_binding, candidate.inputs, audit_root, .{}, .{}));
-            const initial = try peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, audit_root, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+            const Unavailable = struct {
+                fn load(_: std.mem.Allocator, _: std.Io, _: []const u8, _: u128) !wire_contract.PqPublicKey {
+                    return error.StoreRootEnrollmentChanged;
+                }
+            };
+            var unavailable = audit_root;
+            unavailable.verifier = .{ .prepared = .{ .alloc = a, .io = std.testing.io, .load = Unavailable.load } };
+            const initial = try peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, unavailable, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
             // A tiny first turn cannot pass row coverage off as complete
             // transaction/debt/history coverage. Resume on a NEW owner.
             try std.testing.expect(initial == .pending);
@@ -302,6 +317,12 @@ test "storage owner Raft schema controls cross the checked archive and recover t
             var wrong_root = audit_root;
             wrong_root.public_key[0] ^= 1;
             try std.testing.expectError(error.InvalidSchemaValidationJob, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, wrong_root, .{}, .{}));
+            var wrong_public = pq_public;
+            wrong_public[0] ^= 1;
+            var wrong_pq = audit_root;
+            wrong_pq.verifier = .{ .pinned = &wrong_public };
+            try std.testing.expectError(error.InvalidSchemaValidationJob, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, wrong_pq, .{}, .{}));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, peer.stepSchemaOwnerAudit("rows", binding, candidate.inputs, unavailable, .{}, .{}));
             // Audit and proof-sidecar writes cannot advance the data log or
             // change the schema job, even when a frontend rejects the proof.
             try std.testing.expectEqualDeep(observed, try peer.raftSchemaOwnerObservation("rows", binding, .{}));
@@ -461,9 +482,10 @@ test "storage owner native schema controls cross the checked archive without syn
             }
         } else return error.NativeSchemaValidationDidNotFinish;
         const signing = try local.storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, path);
+        const pq_public = try provisionAuditVerifier(path);
         var image_qualified = false;
         for (0..64) |iteration| {
-            const audited = try owner.stepSchemaOwnerAudit("rows", binding, if (iteration == 0) candidate.inputs else "", .{ .dir = path, .incarnation = signing.root_incarnation, .public_key = signing.public_key }, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
+            const audited = try owner.stepSchemaOwnerAudit("rows", binding, if (iteration == 0) candidate.inputs else "", .{ .dir = path, .incarnation = signing.root_incarnation, .public_key = signing.public_key, .verifier = .{ .pinned = &pq_public } }, .{ .records = 1, .time_ns = std.time.ns_per_s }, .{});
             try std.testing.expect(audited != .needs_inputs);
             if (audited == .complete) {
                 try audited.complete.verify(signing.public_key);
@@ -765,4 +787,103 @@ test "storage owner handoff receipt survives shared-context hidden to public reo
     var parsed = try std.json.parseFromSlice(?staging.GenerationAdmissionReceipt, alloc, result.bytes(), .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(u64, 11), (parsed.value orelse return error.GenerationHandoffInstallMissing).applied_index);
+}
+
+test "storage owner QuePaxa enrollment reopens current and frozen cuts under distinct local keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    const source_path = try std.fs.path.join(scratch, &.{ root, "source" });
+    const source_projection = try std.fs.path.join(scratch, &.{ root, "source-projection" });
+    const destination = try std.fs.path.join(scratch, &.{ root, "destination" });
+    const target_path = try std.fs.path.join(scratch, &.{ destination, "group-8181", "table-db" });
+    try tmp.dir.createDirPath(io, "destination/group-8181");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wire.json", .data =
+        \\{"active":"wire","keys":[{"id":"wire","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = @splat(19), .keyring_path = try tmp.dir.realPathFileAlloc(io, "wire.json", scratch) };
+    const disk_keyring = try tmp.dir.realPathFileAlloc(io, "disk.json", scratch);
+
+    const local = @import("antfly_local_sources");
+    const ns: local.storage_db_doc_identity.Namespace = .{ .table_id = 81, .shard_id = 8181, .range_id = 8181 };
+    const opts: db_mod.OpenOptions = .{ .identity_namespace = ns, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const progress = try @import("frozen_transfer_fixture.zig").prepare(scratch, source_path, ns, opts);
+    const binding = progress.scope.frozen_base.?;
+    {
+        var db = try db_mod.DB.open(a, source_path, opts);
+        defer db.close();
+        try @import("server_db_adapter.zig").applyOrdered(&db, .{ .timestamp_ns = 1, .writes = &.{.{ .key = "row", .value = "{}" }} }, .{ .term = 2, .index = 5 });
+        try db.core.store.put(staging.key, try progress.encode(scratch));
+        try db.core.store.put("snapshot-transfer-fixture", "current");
+    }
+    {
+        var context: client.Context = .{};
+        try context.ensure();
+        defer context.deinit();
+        var donor = try client.Owner.open(.{ .context = context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 });
+        defer donor.deinit();
+        try @import("quepaxa_enrollment_fixture.zig").install(scratch, &donor, context.handle, source_projection, transfer, destination, target_path, disk_keyring);
+    }
+    // Reconstruct the local owner's identity after both contexts and the
+    // transfer provider have closed. Neither cut may depend on the donor.
+    const root_id = try local.storage_db_root_identity.load(a, io, destination);
+    var incarnation: [16]u8 = undefined;
+    std.mem.writeInt(u128, &incarnation, root_id.incarnation, .little);
+    const mount = try local.common_directory_key_mount.Mount.init(a, .{
+        .owner = try std.fmt.allocPrint(scratch, "antfly/quepaxa/table-root/v1/{s}", .{std.fmt.bytesToHex(incarnation, .lower)}),
+        .keyring_path = disk_keyring,
+        .index_format = local.common_directory_key.IndexFormat.current,
+    });
+    defer mount.deinit();
+    var primary_owner: [64]u8 = undefined;
+    const primary = mount.table(8181, &primary_owner);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/quepaxa/frozen-primary/v1\x00");
+    hash.update(&primary_owner);
+    const frozen_owner = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    var history = mount.root();
+    history.owner = &frozen_owner;
+    const installed = try local.storage_db_relational_frozen_contract.installedPathAlloc(scratch, target_path, binding.scope);
+    var read = opts;
+    read.open_mode = .query_readonly;
+    read.primary_only_readonly = true;
+    read.primary_backend.lsm.directory_key = primary;
+    read.frozen_directory_key = history;
+    hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/quepaxa/change-journal/v1\x00");
+    hash.update(&primary_owner);
+    const journal_owner = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    var journal = mount.root();
+    journal.owner = &journal_owner;
+    read.change_journal_directory_key = journal;
+
+    const envelope = local.common_directory_key;
+    const owners = [_]envelope.Managed{ primary, history, journal };
+    const directories = [_][]const u8{ target_path, installed, try std.fs.path.join(scratch, &.{ target_path, "change_journal" }) };
+    for (directories, 0..) |dir, index| {
+        const path = try std.fs.path.join(scratch, &.{ dir, "directory.key" });
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(envelope.max_envelope_bytes));
+        for (owners, 0..) |candidate, owner_index| {
+            if (owner_index != index) {
+                try std.testing.expectError(error.CorruptInput, envelope.open(a, candidate, encoded));
+                continue;
+            }
+            var material = try envelope.open(a, candidate, encoded);
+            material.deinit();
+        }
+    }
+    var restored = try db_mod.DB.open(a, target_path, read);
+    defer restored.close();
+    var retained = try restored.openPublishedFrozenImage(binding, .none);
+    defer retained.close();
+    try std.testing.expectEqualStrings("current", try restored.core.store.get(scratch, "snapshot-transfer-fixture"));
+    try std.testing.expectEqualStrings("historical", try retained.core.store.get(scratch, "snapshot-transfer-fixture"));
 }

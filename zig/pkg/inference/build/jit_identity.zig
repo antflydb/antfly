@@ -103,7 +103,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
             "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
             "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
             "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
-            "src/ops/cuda/kernels/gemma4_vision_attention.cuh",
             "src/graph/kernel_jit.zig",
             "src/graph/quant_kernel_compiler.zig",
             "src/graph/quant_kernel_cuda_renderer.zig",
@@ -135,8 +134,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/backends/metal_param_abi.h",
         "src/backends/metal_gdn_source.h",
         "src/backends/metal_buffer_observation.h",
-        "src/backends/metal_mtp_head.h",
-        "src/backends/metal_mtp_head_impl.h",
         "src/ops/metal/generated/tile_whisper_logits_partials.msl.h",
     };
     const cuda_dependencies = [_][]const u8{
@@ -253,7 +250,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/kernels/vision_bf16_attention_m32n16.cuh",
         "src/ops/cuda/kernels/q6_q8_tile8_partials.cuh",
         "src/ops/cuda/kernels/quant_argmax_publish.cuh",
-        "src/ops/cuda/kernels/block_local_attention.cuh",
         "src/ops/cuda/kernels/primitive_gather.cuh",
         "src/ops/cuda/kernels/primitive_scatter.cuh",
         "src/ops/cuda/kernels/dense_fast_attention_online.cuh",
@@ -313,7 +309,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
             "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
             "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
             "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
-            "src/ops/cuda/kernels/gemma4_vision_attention.cuh",
             "src/graph/quant_kernel_compiler.zig",
             "src/graph/quant_matmul.zig",
             "src/gguf/tensor_types.zig",

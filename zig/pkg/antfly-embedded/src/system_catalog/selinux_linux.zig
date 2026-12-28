@@ -98,7 +98,7 @@ pub const LinuxPolicy = struct {
     pub const Connection = struct {
         policy: *LinuxPolicy,
         socket: c_int,
-        key: *const std.crypto.sign.Ed25519.KeyPair,
+        key: *const labels.MLDSA87.KeyPair,
 
         pub fn ingress(self: *Connection) labels.KernelRelabel.Ingress {
             return .{ .ptr = self, .approve = approve };
@@ -120,7 +120,7 @@ pub const LinuxPolicy = struct {
                 .authority_epoch = authority.epoch,
                 .previous = labels.KernelRelabel.labelDigest(cut.previous),
                 .proposed = labels.KernelRelabel.labelDigest(cut.proposed),
-            }, cut.previous, cut.proposed, self.key.*);
+            }, cut.previous, cut.proposed, self.key);
         }
     };
 
@@ -135,7 +135,7 @@ pub const LinuxPolicy = struct {
         cut: labels.KernelRelabel,
         previous: ?[]const u8,
         proposed: ?[]const u8,
-        key: std.crypto.sign.Ed25519.KeyPair,
+        key: *const labels.MLDSA87.KeyPair,
     ) !labels.KernelRelabel.Approval {
         const peer = try self.peerContext(allocator, socket);
         defer allocator.free(peer);
@@ -262,7 +262,7 @@ test "live SELinux authorizes a Unix peer and rejects invalid or denied table la
     const accepted = try listener.accept(io);
     defer accepted.close(io);
 
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(19));
+    const key = try labels.MLDSA87.KeyPair.generateDeterministic(@splat(19));
     var connection: LinuxPolicy.Connection = .{ .policy = &policy, .socket = accepted.socket.handle, .key = &key };
     const ingress = connection.ingress();
     const authority: labels.KernelRelabel.Authority = .{ .verifier = key.public_key.toBytes(), .policy = generation, .epoch = 3 };

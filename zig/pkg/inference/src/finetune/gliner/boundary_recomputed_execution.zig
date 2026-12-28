@@ -64,12 +64,11 @@ fn check(control: ?Control) !void {
 }
 fn bytes(shape: Shape, primitive: primitive_ops.Limits) !usize {
     if (shape.dtype != .f32 or shape.rank_ > 8) return error.InvalidRecomputeGradient;
-    for (shape.bounds[0..shape.rank_]) |bound| if (bound != 0) return error.InvalidRecomputeGradient;
+    if (shape.hasBounds()) return error.InvalidRecomputeGradient;
     return mul(try primitive_ops.shapeElements(i64, shape.dims[0..shape.rank_], primitive), 4);
 }
 fn equalShape(left: Shape, right: Shape) bool {
-    return left.rank_ <= 8 and right.rank_ <= 8 and left.eq(right) and
-        std.mem.eql(i64, left.bounds[0..left.rank_], right.bounds[0..right.rank_]);
+    return left.rank_ <= 8 and right.rank_ <= 8 and left.eq(right) and Shape.boundsEq(left, right);
 }
 fn validateBuilt(built: *const graph.Built) !void {
     const source = built.regional.source;

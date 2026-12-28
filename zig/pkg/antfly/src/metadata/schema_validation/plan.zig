@@ -164,6 +164,8 @@ pub const Plan = struct {
     metadata_group_id: u64,
     metadata_incarnation: local.metadata_incarnation.MetadataClusterIncarnation,
     id: [16]u8,
+    /// Only admission checks the live command. Recovery uses the immutable plan.
+    schema_command_fence: ?@import("../../system_catalog/command_fence.zig").Fence = null,
     table_guard: ?local.system_catalog_domain.RelationMutationGuard = null,
     before: records.TableRecord,
     after: records.TableRecord,
@@ -196,7 +198,8 @@ pub const Plan = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const skip = (comptime std.mem.eql(u8, field, "additional_tables")) and self.additional_tables.len == 0 or
+            const skip = (comptime std.mem.eql(u8, field, "schema_command_fence")) and self.schema_command_fence == null or
+                (comptime std.mem.eql(u8, field, "additional_tables")) and self.additional_tables.len == 0 or
                 (comptime std.mem.eql(u8, field, "type_change")) and self.type_change == null or
                 (comptime std.mem.eql(u8, field, "sequence_change")) and self.sequence_change == null or
                 (comptime std.mem.eql(u8, field, "retirement_root")) and self.retirement_root == null or
@@ -211,6 +214,14 @@ pub const Plan = struct {
     }
 
     fn requireBoundedShape(self: Plan) !void {
+        if (self.schema_command_fence) |fence| {
+            try fence.validate();
+            inline for (.{ self.type_change, self.sequence_change }) |change| {
+                if (change) |value| if (value.request.admission.command_fence) |nested| {
+                    if (!std.meta.eql(fence, nested)) return error.InvalidGenerationPublication;
+                };
+            }
+        }
         // Subtractive dependency changes belong to the complete owning-table
         // retirement cohort, never an independent validation publication.
         if ((self.selection == .dependent_object_retirement) != (self.retirement_root != null)) return error.InvalidGenerationPublication;
@@ -325,6 +336,10 @@ pub const Plan = struct {
         } else if (self.selection == .partition_membership) {
             try writer.writer.writeByte(0);
             try std.json.Stringify.value(.{ .additional_tables = self.additional_tables, .partition_guards = self.partition_guards.? }, .{}, &writer.writer);
+        }
+        if (self.schema_command_fence) |fence| {
+            try writer.writer.writeByte(0);
+            try std.json.Stringify.value(.{ .schema_command_fence = fence }, .{}, &writer.writer);
         }
         for (self.owners) |owner| {
             var binding = owner.binding;
@@ -685,6 +700,33 @@ const Fixture = struct {
         tables.freeTable(self.alloc, self.after);
     }
 };
+
+test "schema validation publication binds the SQL command without changing legacy plans" {
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init(a);
+    defer fixture.deinit();
+    var plan = fixture.plan();
+    var legacy = try Prepared.init(a, plan);
+    defer legacy.deinit();
+    const wire = @import("../schema_reader_wire.zig");
+    try std.testing.expect(!wire.requiresSchemaCommandFence(legacy.encoded));
+    plan.schema_command_fence = .{
+        .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 },
+        .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) },
+        .principal = @splat(5),
+        .database = 1,
+        .standalone = false,
+    };
+    var fenced = try Prepared.init(a, plan);
+    defer fenced.deinit();
+    try std.testing.expect(wire.requiresSchemaCommandFence(fenced.encoded));
+    var decoded = try parse(a, fenced.encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(plan.schema_command_fence, decoded.value.schema_command_fence);
+    try std.testing.expect(!std.meta.eql(try plan.digest(), try fixture.plan().digest()));
+    decoded.value.schema_command_fence.?.command.sequence += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, decoded.value.requireProgress(a, fenced.head, fenced.owners));
+}
 
 test "schema validation publication immutable plan binds exact successor cohort and recovery ledger" {
     const a = std.testing.allocator;

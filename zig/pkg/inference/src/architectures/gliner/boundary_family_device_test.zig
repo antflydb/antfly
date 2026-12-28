@@ -157,10 +157,23 @@ fn expectReference(checkpoint: pipeline.FamilyCheckpoint, reference: pipeline.Fa
 }
 
 fn parity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
-    try deviceParity(checkpoint, .metal);
+    try deviceParity(checkpoint, .metal, false);
 }
 
-fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device: enum { metal, cuda }) !void {
+/// A CUDA session over the pinned checkpoint with exact F32 arithmetic: the
+/// pinned captures are F32, and F32 boundary models otherwise take the F16
+/// tensor-core boundary attention and TF32 projections
+/// (`cuda_weights.zig`), whose outputs differ past these tolerances.
+fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
+    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
+    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
+    defer for (names) |name| {
+        _ = unsetenv(name);
+    };
+    return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
+}
+
+fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device: enum { metal, cuda }, comptime planned: bool) !void {
     if (device == .metal) {
         if (comptime !build_options.enable_metal) return error.SkipZigTest;
         if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -206,13 +219,20 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
     defer if (device == .metal) metal.deinitSharedNativeProvider(&store);
     var backend: metal.MetalCompute = if (device == .metal) try metal.MetalCompute.init(a, &store, null) else undefined;
     defer if (device == .metal) backend.deinit();
-    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32) else null;
+    const session: ?@import("../../backends/session.zig").Session = if (device == .cuda) try exactF32CudaSession(a, directory) else null;
     defer if (session) |value| value.close();
     if (session) |value| try std.testing.expectEqual(.cuda, value.backend());
-    var cb = if (device == .metal) backend.computeBackend() else try factory.getComputeBackend(session.?, a);
-    defer if (device == .cuda) cb.deinit();
+    var direct = if (device == .metal) backend.computeBackend() else try factory.getComputeBackend(session.?, a);
+    defer if (device == .cuda) direct.deinit();
+    const plan_mod = @import("../../plan/root.zig");
+    const planner: ?*plan_mod.PlanCompute = if (planned) try plan_mod.PlanCompute.create(a, direct, plan_mod.optionsFor(&direct)) else null;
+    defer if (planner) |value| value.destroy();
+    var cb = if (planner) |value| value.backend() else direct;
+    if (planned) try std.testing.expect(@import("boundary_device_math.zig").Context.plannedBackend(&cb));
 
-    for (capture.value.requests) |request| {
+    for (capture.value.requests, 0..) |request, request_index| {
+        if (planner) |value| value.begin(request_index);
+        defer if (planner) |value| value.end() catch |err| std.debug.panic("plan end: {s}", .{@errorName(err)});
         const cuda_before = if (comptime device == .cuda and build_options.enable_cuda) factory.getCudaRuntimeStats(session.?).? else {};
         errdefer std.debug.print("{s} resident family device case: {s}\n", .{ checkpoint.profile, request.id });
         var schema = try schema_mod.compile(a, request.native_schema_json, .{});
@@ -264,7 +284,7 @@ fn deviceParity(comptime checkpoint: pipeline.FamilyCheckpoint, comptime device:
         if (comptime device == .cuda and build_options.enable_cuda) {
             const after = factory.getCudaRuntimeStats(session.?).?;
             try std.testing.expect(after.kernel_launches > cuda_before.kernel_launches);
-            try std.testing.expectEqual(cuda_before.to_float32_calls, after.to_float32_calls);
+            if (!planned) try std.testing.expectEqual(cuda_before.to_float32_calls, after.to_float32_calls);
             std.debug.print("gliner_family_cuda case={s} launches={d} host_tensor_fallbacks=0\n", .{ request.id, after.kernel_launches - cuda_before.kernel_launches });
         }
     }
@@ -657,13 +677,31 @@ test "GLiNER2.5 multilingual Decide public wire capture Metal resident parity" {
 
 // Each capture keeps its own artifact, token, logit and decoded-output pins.
 test "GLiNER2.5 multilingual frozen CUDA family profiles" {
+    try cudaFamilyProfiles(false);
+}
+
+// The same captures through a plan over the backend (the planned boundary
+// entries, regions hidden).
+test "GLiNER2.5 multilingual frozen CUDA family profiles on plans" {
+    try cudaFamilyProfiles(true);
+}
+
+test "GLiNER2.5 multilingual v1 exact family capture Metal resident parity on plans" {
+    try deviceParity(pipeline.multilingual_family_checkpoints[0], .metal, true);
+}
+
+test "GLiNER2.5 multilingual Decide exact family capture Metal resident parity on plans" {
+    try deviceParity(pipeline.multilingual_family_checkpoints[1], .metal, true);
+}
+
+fn cudaFamilyProfiles(comptime planned: bool) !void {
     inline for (0..pipeline.multilingual_family_checkpoints.len) |i| {
-        try deviceParity(pipeline.multilingual_family_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_endpoint_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_classification_floor_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_general_classification_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_general_entity_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_clean_entity_short_checkpoints[i], .cuda);
-        try deviceParity(pipeline.multilingual_source_word_floor_checkpoints[i], .cuda);
+        try deviceParity(pipeline.multilingual_family_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_endpoint_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_classification_floor_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_general_classification_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_general_entity_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_clean_entity_short_checkpoints[i], .cuda, planned);
+        try deviceParity(pipeline.multilingual_source_word_floor_checkpoints[i], .cuda, planned);
     }
 }

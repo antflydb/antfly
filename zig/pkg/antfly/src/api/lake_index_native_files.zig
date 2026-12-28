@@ -250,7 +250,14 @@ pub fn publishBytes(out: A, path: []const u8, bytes: []const u8, store: *stores.
     return .{ .path = try out.dupe(u8, path), .bytes = bytes.len, .chunks = chunks, .origin = if (reuse) |old| if (try old.lookup(store.*, path, cancellation)) |prior| prior.origin else null else null };
 }
 /// Mutable native WALs are captured only through their retained committed tip.
-pub fn publishPrefix(a: A, out: A, source: Storage, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !File {
+/// Test source for reuse paths that must not issue a physical read.
+pub const NoReads = struct {
+    pub fn readFileRangeAlloc(_: NoReads, _: A, _: []const u8, _: u64, _: usize) ![]u8 {
+        return error.UnexpectedSourceRead;
+    }
+};
+
+pub fn publishPrefix(a: A, out: A, source: anytype, physical: []const u8, relative: []const u8, size: u64, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !File {
     const budget = OutputBudget.from(output_budget);
     if (!validPath(relative)) return error.InvalidNativeLakeFiles;
     const n = std.math.cast(usize, size / chunk_bytes + @intFromBool(size % chunk_bytes != 0)) orelse return error.NativeLakeFilesTooLarge;
@@ -299,9 +306,13 @@ pub const Extent = struct {
 };
 pub fn checkpointExtents(out: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, prefix: []const u8) ![]Extent {
     if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_sizes.len != checkpoint.run_ids.len) return error.InvalidNativeLakeFiles;
-    const result = try out.alloc(Extent, checkpoint.run_ids.len + 1);
-    result[0] = .{ .path = try std.fmt.allocPrint(out, "{s}manifest.bin", .{prefix}), .bytes = checkpoint.manifest_bytes.len, .data = checkpoint.manifest_bytes };
-    for (checkpoint.run_paths, checkpoint.run_ids, checkpoint.run_sizes, result[1..]) |physical, id, size, *extent| {
+    const controls = checkpoint.controlFileCount();
+    const result = try out.alloc(Extent, checkpoint.run_ids.len + controls);
+    for (result[0..controls], 0..) |*extent, i| {
+        const control = checkpoint.controlFile(i);
+        extent.* = .{ .path = try std.fmt.allocPrint(out, "{s}{s}", .{ prefix, control.name }), .bytes = control.bytes.len, .data = control.bytes };
+    }
+    for (checkpoint.run_paths, checkpoint.run_ids, checkpoint.run_sizes, result[controls..]) |physical, id, size, *extent| {
         extent.* = .{ .path = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, id }), .physical = physical, .bytes = size };
     }
     sortExtents(result);
@@ -380,10 +391,14 @@ pub fn publishExtentDelta(a: A, out: A, source: Storage, before: []const Extent,
 pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !Root {
     const budget = OutputBudget.from(output_budget);
     const scope = store.upload_scope orelse return error.InvalidArtifactUploadScope;
-    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len >= 8192) return error.InvalidNativeLakeFiles;
-    const files = try out.alloc(File, checkpoint.run_paths.len + 1);
-    files[0] = try publishBytes(out, "manifest.bin", checkpoint.manifest_bytes, store, cancellation, budget, reuse);
-    for (checkpoint.run_paths, checkpoint.run_ids, files[1..]) |physical, id, *file| {
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len > 8192 - controls) return error.InvalidNativeLakeFiles;
+    const files = try out.alloc(File, checkpoint.run_paths.len + controls);
+    for (files[0..controls], 0..) |*file, i| {
+        const control = checkpoint.controlFile(i);
+        file.* = try publishBytes(out, control.name, control.bytes, store, cancellation, budget, reuse);
+    }
+    for (checkpoint.run_paths, checkpoint.run_ids, files[controls..]) |physical, id, *file| {
         const relative = try std.fmt.allocPrint(out, "runs/{d}.tbl", .{id});
         const size = try checkpoint.storage.fileSize(physical);
         file.* = try publishPrefix(a, out, checkpoint.storage, physical, relative, size, store, cancellation, budget, reuse);
@@ -401,23 +416,26 @@ pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_back
 /// One batch owns at most 32 file descriptors; neither file count nor chunk
 /// count requires an inline generation root. The prefix is part of each key.
 pub fn publishCheckpointPaged(a: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, prior: Root, prefix: []const u8, store: *stores.ArtifactStore, token: Cancellation, output_budget: anytype, reuse: ?Reuse) !Root {
-    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len >= std.math.maxInt(u32)) return error.InvalidNativeLakeFiles;
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len > std.math.maxInt(u32) - controls) return error.InvalidNativeLakeFiles;
     var result = prior;
     const budget = OutputBudget.from(output_budget);
     var first: usize = 0;
-    while (first < checkpoint.run_paths.len + 1) {
+    while (first < checkpoint.run_paths.len + controls) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const out = arena.allocator();
-        const end = @min(first + 32, checkpoint.run_paths.len + 1);
+        const end = @min(first + 32, checkpoint.run_paths.len + controls);
         const changes = try out.alloc(native_directory.FileChange, end - first);
         for (changes, first..) |*change, ordinal| {
             try token.check();
-            var file = if (ordinal == 0)
-                try publishBytes(out, try std.fmt.allocPrint(out, "{s}manifest.bin", .{prefix}), checkpoint.manifest_bytes, store, token, budget, reuse)
-            else source: {
-                const physical = checkpoint.run_paths[ordinal - 1];
-                const name = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, checkpoint.run_ids[ordinal - 1] });
+            var file = if (ordinal < controls) control: {
+                const item = checkpoint.controlFile(ordinal);
+                const name = try std.fmt.allocPrint(out, "{s}{s}", .{ prefix, item.name });
+                break :control try publishBytes(out, name, item.bytes, store, token, budget, reuse);
+            } else source: {
+                const physical = checkpoint.run_paths[ordinal - controls];
+                const name = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, checkpoint.run_ids[ordinal - controls] });
                 break :source try publishPrefix(a, out, checkpoint.storage, physical, name, try checkpoint.storage.fileSize(physical), store, token, budget, reuse);
             };
             file = try native_directory.pageFile(a, out, store, prior.domain, file, token, budget.work);
@@ -745,35 +763,61 @@ pub const Reader = struct {
     const vtable: Storage.VTable = .{ .list_file_names_alloc = list, .list_directory_names_alloc = directories, .create_dir_path = create, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .sync_contents_absolute = syncContents, .write_file_absolute = write, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = erase, .now_ns = now, .root_identity_alloc = identity };
 };
 
-/// Restore a private mutable candidate through authenticated bounded reads.
-/// Final publication still pins a new native checkpoint and catalog CAS.
-pub fn materialize(a: A, io: std.Io, root: Root, store: stores.ArtifactStore, target: []const u8, context: local.serverless_query_lake_read_context.Context, cancellation: Cancellation) !void {
-    try root.validate();
-    var reader: Reader = .{ .root = root, .prefix = "/native-lake-seed", .store = store, .context = context, .cancellation = cancellation, .scratch = a };
-    defer reader.deinit();
-    const buffer = try a.alloc(u8, chunk_bytes);
-    defer a.free(buffer);
-    var budget: u64 = 1024 * 1024 * 1024;
-    var metadata = std.heap.ArenaAllocator.init(a);
-    defer metadata.deinit();
-    for (try native_directory.entries(metadata.allocator(), root, store, cancellation)) |file| {
-        try context.ensureActive();
-        try cancellation.check();
-        try stores.chargeReadBudget(&budget, file.bytes);
-        const destination = try std.fmt.allocPrint(a, "{s}/{s}", .{ target, file.path });
-        defer a.free(destination);
-        if (std.fs.path.dirname(destination)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-        const output = try std.Io.Dir.cwd().createFile(io, destination, .{ .permissions = .fromMode(0o600) });
-        defer output.close(io);
-        const input = try std.fmt.allocPrint(a, "{s}/{s}", .{ reader.prefix, file.path });
-        defer a.free(input);
-        var offset: u64 = 0;
-        while (offset < file.bytes) {
-            const bytes = buffer[0..@min(buffer.len, file.bytes - offset)];
-            try reader.storage().readFileRangeInto(a, input, offset, bytes);
-            try output.writePositionalAll(io, bytes, offset);
-            offset += bytes.len;
-        }
+/// Every writable native build owns disposable encrypted local storage.
+/// Only a seeded candidate can read from the immutable generation.
+pub fn candidateStorage(a: A, seed: ?Root, store: stores.ArtifactStore, path: []const u8, context: local.serverless_query_lake_read_context.Context, cancellation: Cancellation) !Storage.Lease {
+    if (seed) |root| {
+        const overlay = try Overlay.create(a, root, store, path, context, cancellation);
+        defer overlay.release();
+        return overlay.storage().acquireLease();
+    }
+    const scratch = try local.storage_lsm_backend.ScratchStorage.init(a, context.io orelse return error.UnsupportedSqlExecution);
+    defer scratch.deinit();
+    return scratch.storage().acquireLease();
+}
+
+test "external lake managed directory checkpoint retains the wrapped key in inline and paged roots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const out = arena.allocator();
+    var directory = try local.common_test_directory.TestDirectory.init("managed-lake-cut");
+    defer directory.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, directory.path());
+    const key_path = try std.fs.path.join(out, &.{ directory.path(), "ring.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data =
+        \\{"active":"test","keys":[{"id":"test","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    const objects = try std.fs.path.join(out, &.{ directory.path(), "artifacts" });
+    const config = Fs.Protection{ .owner = "managed-lake/17", .provider = ring.provider() };
+    var fs = try Fs.createProtected(a, objects, config);
+    defer fs.deinit();
+    var store = fs.artifactStore();
+    store.upload_scope = .{ .domain = @splat(7), .attempt = @splat(3) };
+    const path = try std.fs.path.join(out, &.{ directory.path(), "index" });
+    var backend = try local.storage_lsm_backend.Backend.open(a, path, .{ .directory_key = .{ .provider = ring.provider(), .io = io, .owner = "index/17" } });
+    defer backend.close();
+    var checkpoint = try backend.pinNativeCheckpoint();
+    defer checkpoint.deinit();
+    const envelope = checkpoint.directory_key_envelope.?;
+    const extents = try checkpointExtents(out, &checkpoint, "");
+    try std.testing.expectEqualStrings("directory.key", extents[0].path);
+    try std.testing.expectEqualSlices(u8, envelope, extents[0].data.?);
+    try std.testing.expectEqualStrings("manifest.bin", extents[1].path);
+    var budget: u64 = 8 * 1024 * 1024;
+    const inline_root = try publishCheckpoint(a, out, &checkpoint, &store, .none, &budget, null);
+    const paged_root = try publishCheckpointPaged(a, &checkpoint, .{ .version = 2, .domain = inline_root.domain }, "", &store, .none, &budget, null);
+    var recovery = try Fs.openProtected(a, objects, config);
+    defer recovery.deinit();
+    for ([_]Root{ inline_root, paged_root }) |root| {
+        var reader = Reader{ .root = root, .prefix = "/lake", .store = recovery.artifactStore(), .context = .{}, .scratch = a };
+        defer reader.deinit();
+        const remote = try reader.storage().readFileAlloc(a, "/lake/directory.key", envelope.len);
+        defer a.free(remote);
+        try std.testing.expectEqualSlices(u8, envelope, remote);
     }
 }
 
@@ -824,8 +868,13 @@ test "external lake immutable native files reopen sparse checkpoints through aut
     {
         const candidate_path = try std.fmt.allocPrint(ca, "{s}/candidate", .{directory.path()});
         try std.Io.Dir.cwd().createDirPath(std.testing.io, candidate_path);
-        const candidate = try Overlay.create(a, range_root, store, candidate_path, .{}, .none);
+        const candidate = try Overlay.create(a, range_root, store, candidate_path, .{ .io = std.testing.io }, .none);
         defer candidate.release();
+        try std.testing.expect(candidate.storage().privateScratchDirectory("fallback") == null);
+        const parent = std.fs.path.dirname(candidate_path).?;
+        try candidate.storage().syncParentAbsolute(parent);
+        try std.testing.expectError(error.InvalidNativeLakeFileRoot, candidate.storage().fileSize(parent));
+        try std.testing.expectError(error.InvalidNativeLakeFileRoot, candidate.storage().syncParentAbsolute("/unrelated"));
         const remote_file = try std.fmt.allocPrint(ca, "{s}/range.bin", .{candidate_path});
         const moved_file = try std.fmt.allocPrint(ca, "{s}/moved.bin", .{candidate_path});
         try std.testing.expectError(error.FileNotFound, candidate.native.storage().fileSize(remote_file));
@@ -838,6 +887,14 @@ test "external lake immutable native files reopen sparse checkpoints through aut
         try candidate.storage().appendFileAbsolute(a, remote_file, "tail", false);
         try std.testing.expectEqual(payload.len + 4, try candidate.storage().fileSize(remote_file));
         try candidate.storage().renameAbsolute(remote_file, moved_file);
+        const sealed = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, moved_file, a, .limited(payload.len + 4096));
+        defer a.free(sealed);
+        try std.testing.expect(sealed.len > payload.len + 4);
+        try std.testing.expect(std.mem.indexOf(u8, sealed, payload[0..128]) == null);
+        const moved_tail = try candidate.storage().readFileRangeAlloc(a, moved_file, payload.len - 2, 6);
+        defer a.free(moved_tail);
+        try std.testing.expectEqualSlices(u8, payload[payload.len - 2 ..], moved_tail[0..2]);
+        try std.testing.expectEqualStrings("tail", moved_tail[2..]);
         try std.testing.expectError(error.FileNotFound, candidate.storage().fileSize(remote_file));
         try candidate.storage().deleteFileAbsolute(moved_file);
         try std.testing.expectError(error.FileNotFound, candidate.storage().fileSize(moved_file));
@@ -1020,7 +1077,7 @@ test "external lake immutable native files reopen dense posting authority withou
 /// namespace. Every base read still checks the current producer's proof.
 pub const Overlay = struct {
     allocator: A,
-    native: local.storage_lsm_backend.NativeStorage,
+    native: *local.storage_lsm_backend.ScratchStorage,
     base: Reader,
     mutex: std.atomic.Mutex = .unlocked,
     references: std.atomic.Value(usize) = .init(1),
@@ -1031,7 +1088,7 @@ pub const Overlay = struct {
         try root.validate();
         const self = try a.create(Overlay);
         errdefer a.destroy(self);
-        self.* = .{ .allocator = a, .native = try .init(a, .threaded), .base = .{ .root = root, .prefix = path, .store = store, .context = context, .cancellation = cancellation, .scratch = a, .navigation = .{ .allocator = a }, .max_block_bytes = 8 * 1024 * 1024 } };
+        self.* = .{ .allocator = a, .native = try local.storage_lsm_backend.ScratchStorage.init(a, context.io orelse return error.UnsupportedSqlExecution), .base = .{ .root = root, .prefix = path, .store = store, .context = context, .cancellation = cancellation, .scratch = a, .navigation = .{ .allocator = a }, .max_block_bytes = 8 * 1024 * 1024 } };
         return self;
     }
     pub fn release(self: *Overlay) void {
@@ -1060,7 +1117,9 @@ pub const Overlay = struct {
     }
     fn check(self: *Overlay, path: []const u8) !void {
         try self.base.check();
-        if (!std.mem.startsWith(u8, path, self.base.prefix) or (path.len != self.base.prefix.len and path[self.base.prefix.len] != '/') or std.mem.indexOf(u8, path, "/../") != null) return error.InvalidNativeLakeFileRoot;
+        const root = self.base.prefix;
+        if (std.mem.eql(u8, path, root)) return;
+        if (!std.mem.startsWith(u8, path, root) or path[root.len] != '/' or !validPath(path[root.len + 1 ..])) return error.InvalidNativeLakeFileRoot;
     }
     fn hidden(self: *Overlay, path: []const u8) bool {
         var iterator = self.deleted.keyIterator();
@@ -1092,15 +1151,19 @@ pub const Overlay = struct {
         const len = try source.fileSize(path);
         try stores.chargeReadBudget(&self.materialized_bytes, len);
         if (std.fs.path.dirname(path)) |parent| try self.native.storage().createDirPath(parent);
-        try self.native.storage().writeFileAbsolute(path, "");
-        errdefer self.native.storage().deleteFileAbsolute(path) catch {};
+        var sink = try self.native.storage().beginAtomicWrite(self.allocator, path);
+        try self.copyInto(source, path, len, &sink);
+        try sink.finish();
+    }
+    fn copyInto(self: *Overlay, source: Storage, path: []const u8, len: u64, sink: *local.storage_lsm_backend_storage_io.AtomicWriteSink) !void {
+        errdefer sink.abort();
         const buffer = try self.allocator.alloc(u8, chunk_bytes);
         defer self.allocator.free(buffer);
         var offset: u64 = 0;
         while (offset < len) {
             const bytes = buffer[0..@min(buffer.len, len - offset)];
             try source.readFileRangeInto(self.allocator, path, offset, bytes);
-            try self.native.storage().appendFileAbsolute(self.allocator, path, bytes, false);
+            try sink.appendSlice(bytes);
             offset += bytes.len;
         }
     }
@@ -1191,6 +1254,16 @@ pub const Overlay = struct {
     }
     fn syncParent(raw: *anyopaque, path: []const u8) !void {
         const self = from(raw);
+        // LSM syncRootParents walks up to the filesystem root. The private
+        // candidate is disposable. Its parent and ancestors have no entries
+        // to publish on its behalf. Never forward those paths to the host.
+        if (path.len <= self.base.prefix.len) {
+            try self.base.check();
+            var ancestor: ?[]const u8 = self.base.prefix;
+            while (ancestor) |dir| : (ancestor = std.fs.path.dirname(dir)) {
+                if (std.mem.eql(u8, path, dir)) return;
+            }
+        }
         try self.check(path);
         try self.native.storage().syncParentAbsolute(path);
     }
@@ -1259,7 +1332,7 @@ pub const Overlay = struct {
     fn now(raw: *anyopaque) u64 {
         return from(raw).native.storage().nowNs();
     }
-    const vtable: Storage.VTable = .{ .begin_atomic_write = atomicWrite, .list_file_names_alloc = list, .list_directory_names_alloc = directories, .acquire_lease = acquire, .create_dir_path = createDir, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .write_file_absolute = write, .append_file_absolute = append, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = eraseTree, .sync_contents_absolute = syncContents, .sync_parent_absolute = syncParent, .root_identity_alloc = identity, .now_ns = now, .rename_is_atomic = true, .supports_native_path_locks = true };
+    const vtable: Storage.VTable = .{ .private_scratch_directory = local.storage_lsm_backend.ScratchStorage.noDirectScratch, .begin_atomic_write = atomicWrite, .list_file_names_alloc = list, .list_directory_names_alloc = directories, .acquire_lease = acquire, .create_dir_path = createDir, .read_file_alloc = readAll, .read_file_range_alloc = readRange, .read_file_range_into = readInto, .file_size = size, .write_file_absolute = write, .append_file_absolute = append, .rename_absolute = rename, .delete_file_absolute = erase, .delete_tree = eraseTree, .sync_contents_absolute = syncContents, .sync_parent_absolute = syncParent, .root_identity_alloc = identity, .now_ns = now, .rename_is_atomic = true, .supports_native_path_locks = true };
 };
 
 test "external lake native chunk flights overlap distinct loads and share identical loads" {
@@ -1391,7 +1464,7 @@ test "external lake cumulative output charges new chunks while generation limits
     for (0..100) |_| {
         generation = payload.len;
         // No source read or put is possible with an exhausted work budget.
-        const next = try publishPrefix(a, out, undefined, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse);
+        const next = try publishPrefix(a, out, NoReads{}, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse);
         try std.testing.expectEqualStrings(first.chunks[0].artifact_id, next.chunks[0].artifact_id);
         try std.testing.expectEqual(@as(u64, 0), generation);
         generation = payload.len;
@@ -1399,7 +1472,7 @@ test "external lake cumulative output charges new chunks while generation limits
         try std.testing.expectEqual(@as(u64, 0), work);
     }
     generation = payload.len - 1;
-    try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishPrefix(a, out, undefined, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse));
+    try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishPrefix(a, out, NoReads{}, "unused", "runs/1.tbl", payload.len, &store, .none, budget, reuse));
     generation = payload.len;
     try std.testing.expectError(error.ArtifactReadBudgetExceeded, publishBytes(out, "runs/2.tbl", payload, &store, .none, budget, reuse));
 }
@@ -1517,7 +1590,7 @@ test "external lake native publication chunk waves overlap preserve order reuse 
     const before_noop = fixture.puts.load(.acquire);
     generation = bytes.len;
     work = 0;
-    const unchanged = try publishPrefix(a, out, undefined, "unread", "manifest.bin", bytes.len, &store, .none, OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
+    const unchanged = try publishPrefix(a, out, NoReads{}, "unread", "manifest.bin", bytes.len, &store, .none, OutputBudget{ .generation = &generation, .work = &work }, .{ .root = paged });
     try std.testing.expect(prefix.chunk_root.?.eql(unchanged.chunk_root.?));
     try std.testing.expectEqual(before_noop, fixture.puts.load(.acquire));
     // Required inline publication retains the same chunk identities and order.
@@ -1619,4 +1692,112 @@ test "external lake execution missing native chunks remain artifact failures" {
         reader = .{ .root = root, .prefix = "/missing", .store = store, .context = .{}, .scratch = a };
         try std.testing.expectError(error.LakeIndexArtifactUnavailable, reader.storage().readFileRangeAlloc(a, "/missing/manifest.bin", 0, 8));
     }
+}
+
+test "external lake protected filesystem artifacts seal staged uploads and authenticate scoped ranges after reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fs = @import("../serverless/artifacts/fs_store.zig").FsStore;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const parent = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const root = try std.fs.path.join(a, &.{ parent, "objects" });
+    defer a.free(root);
+    const key = try std.fs.path.join(a, &.{ parent, "key" });
+    defer a.free(key);
+    try dir.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key };
+    const config = Fs.Protection{ .provider = ring.provider(), .owner = "tenant/42/lake" };
+    const payload = try a.alloc(u8, 300001);
+    defer a.free(payload);
+    @memset(payload, 57);
+    const marker = "protected document identifiers and text";
+    @memcpy(payload[4098..][0..marker.len], marker);
+    const scope = stores.UploadScope{ .domain = @splat(3), .attempt = @splat(4) };
+    var meta = blk: {
+        var fs = try Fs.createProtected(a, root, config);
+        defer fs.deinit();
+        var store = fs.artifactStore();
+        for ([_][]const u8{ "", "small", payload }) |bytes| {
+            var item = try store.put(bytes);
+            defer item.deinit(a);
+            const body = try store.getVerifiedAllocWithCancellation(item.artifact_id, item.byte_len, item.checksum, .none);
+            defer a.free(body);
+            try std.testing.expectEqualSlices(u8, bytes, body);
+        }
+        break :blk try store.putScoped(scope, payload, .none);
+    };
+    defer meta.deinit(a);
+    try std.testing.expectError(error.PathAlreadyExists, Fs.createProtected(a, root, config));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.initExisting(a, root));
+    try std.testing.expectError(error.CorruptInput, Fs.openProtected(a, root, .{ .provider = ring.provider(), .owner = "tenant/43/lake" }));
+    var fs = try Fs.openProtected(a, root, config);
+    defer fs.deinit();
+    try std.testing.expectEqualStrings("a", fs.keyDependency().?.key_id);
+    var store = fs.artifactStore();
+    var stale = try Fs.openProtected(a, root, config);
+    defer stale.deinit();
+    try dir.dir.writeFile(io, .{ .sub_path = "replacement", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}
+    });
+    const new_path = try std.fs.path.join(a, &.{ parent, "replacement" });
+    defer a.free(new_path);
+    var successor = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = new_path };
+    const next = Fs.Protection{ .provider = successor.provider(), .owner = config.owner };
+    try std.testing.expectError(error.InvalidArtifactOwner, fs.rewrap(.{ .provider = successor.provider(), .owner = "other" }));
+    try fs.rewrap(next);
+    try std.testing.expectEqualStrings("b", fs.keyDependency().?.key_id);
+    try std.testing.expectError(error.StaleArtifactEnvelope, stale.rewrap(config));
+    try std.testing.expectError(error.Unavailable, Fs.openProtected(a, root, config));
+    var restored = try Fs.openProtected(a, root, next);
+    defer restored.deinit();
+    const restored_body = try restored.getAlloc(a, meta.artifact_id);
+    defer a.free(restored_body);
+    try std.testing.expectEqualSlices(u8, payload, restored_body);
+    try dir.dir.deleteFile(io, "replacement");
+    // The mounted root must not consult the provider again on ordinary I/O.
+    try dir.dir.deleteFile(io, "key");
+    var repeated = try store.putScoped(scope, payload, .none);
+    defer repeated.deinit(a);
+    try std.testing.expectEqualStrings(meta.artifact_id, repeated.artifact_id);
+    var stat = try store.stat(meta.artifact_id);
+    defer stat.deinit(a);
+    try std.testing.expectEqual(payload.len, stat.byte_len);
+    const suffix = try stores.storageSuffixAlloc(a, meta.artifact_id);
+    defer a.free(suffix);
+    const path = try std.fs.path.join(a, &.{ root, suffix });
+    defer a.free(path);
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(400000));
+    defer a.free(wire);
+    try std.testing.expect(wire.len > payload.len);
+    try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    var budget: u64 = 9000;
+    const range = try store.getVerifiedRangeAllocWithBudget(a, meta.artifact_id, meta.byte_len, meta.checksum, 4098, marker.len, .none, &budget);
+    defer a.free(range);
+    try std.testing.expectEqualStrings(marker, range);
+    try std.testing.expect(budget < 9000 - 8192);
+    try std.testing.expectError(error.ArtifactReadBudgetExceeded, store.getVerifiedRangeAllocWithBudget(a, meta.artifact_id, meta.byte_len, meta.checksum, 4098, marker.len, .none, &budget));
+    try store.verifyContentWithCancellationUsingAllocator(a, meta.artifact_id, meta.byte_len, meta.checksum, .none);
+    var alt = scope;
+    alt.attempt = @splat(5);
+    var other = try store.putScoped(alt, payload, .none);
+    defer other.deinit(a);
+    const other_suffix = try stores.storageSuffixAlloc(a, other.artifact_id);
+    defer a.free(other_suffix);
+    const other_path = try std.fs.path.join(a, &.{ root, other_suffix });
+    defer a.free(other_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other_path, .data = wire });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.getAlloc(other.artifact_id));
+    wire[14] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = wire });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.getRangeAlloc(meta.artifact_id, 21, 1));
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.verifyContentWithCancellationUsingAllocator(a, meta.artifact_id, meta.byte_len, meta.checksum, .none));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = payload });
+    try std.testing.expectError(error.ArtifactIntegrityMismatch, store.stat(meta.artifact_id));
+    try dir.dir.deleteFile(io, "objects/artifact.key");
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.init(a, root));
+    try std.testing.expectError(error.FileNotFound, Fs.openProtected(a, root, next));
 }

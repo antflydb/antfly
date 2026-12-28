@@ -32,6 +32,17 @@ pub const Seq2seq = struct {
     cross_schedule: CrossSchedule = .legacy,
     encoder_attention: Precision = .f32,
     vendor_attention: bool = true,
+    /// One-row F32-weight projections take the warp row-pair GEMV instead of
+    /// the one-thread-per-output kernel (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR=0`
+    /// restores it).
+    f32_rowpair: bool = true,
+    /// F16 encoder self-attention takes the one-pass tensor-core flash kernel
+    /// (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION=0` restores the
+    /// shared-score tile kernel).
+    flash_attention: bool = true,
+    /// Released KV banks are kept for the next window of the same size
+    /// (`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE=0` frees them at once).
+    kv_reuse: bool = true,
 
     pub fn reduced() Seq2seq {
         return .{ .im2col = true, .residual_sum = true, .projection_schedule = .rowpair_epilogue, .projections = .f16, .encoder_attention = .f16, .cross_kv = .f16, .cross_schedule = .split_kv_128 };
@@ -55,7 +66,46 @@ pub const SplitAttention = struct {
         if (chunk_count <= 1 or chunk_count > 128) return null;
         return .{ .chunk_size = chunk_size, .chunk_count = chunk_count };
     }
+
+    /// The kernels' flag for a chunk size that follows the live length.
+    pub const live_flag: usize = 0x8000_0000;
+
+    /// A split whose chunk size the kernels take from the live length, as
+    /// `select` over that length would (`antfly_split_chunk_size`), with a
+    /// grid of chunks for `capacity` (at least two; the ones past the live
+    /// keys stay empty). Windowed layers keep `select`'s fixed size: their
+    /// visible span stays within one window.
+    pub fn live(capacity: usize, configured: usize, warp_f16: bool, windowed: bool) ?SplitAttention {
+        if (capacity == 0 or configured == 0) return null;
+        const minimum: usize = @max(configured, if (warp_f16) (if (windowed) @as(usize, 64) else 128) else configured);
+        if (windowed) {
+            const chunk_size = @max(minimum, std.math.divCeil(usize, capacity, 128) catch return null);
+            const chunk_count = std.math.divCeil(usize, capacity, chunk_size) catch return null;
+            return .{ .chunk_size = chunk_size, .chunk_count = std.math.clamp(chunk_count, 2, 128) };
+        }
+        const chunk_count = std.math.divCeil(usize, capacity, minimum) catch return null;
+        return .{ .chunk_size = minimum | live_flag, .chunk_count = std.math.clamp(chunk_count, 2, 128) };
+    }
 };
+
+test "a live split partitions like select over the live length" {
+    // Past 16,384 keys select grows the chunk with the length; the live
+    // split's grid covers the capacity at the minimum size, which bounds
+    // every live partition's chunk count.
+    const at_capacity = SplitAttention.live(40_000, 64, true, false).?;
+    try std.testing.expectEqual(@as(usize, 128 | SplitAttention.live_flag), at_capacity.chunk_size);
+    try std.testing.expectEqual(@as(usize, 128), at_capacity.chunk_count);
+    for ([_]usize{ 300, 16_384, 16_385, 31_775, 40_000 }) |length| {
+        const eager = SplitAttention.select(length, 64, true, false).?;
+        const grown = @max(@as(usize, 128), (length + 127) / 128);
+        try std.testing.expectEqual(eager.chunk_size, grown);
+        try std.testing.expect(eager.chunk_count <= at_capacity.chunk_count);
+    }
+    // One chunk's worth of keys still gets two, the second empty.
+    try std.testing.expectEqual(@as(usize, 2), SplitAttention.live(100, 64, true, false).?.chunk_count);
+    try std.testing.expectEqual(@as(usize, 2), SplitAttention.live(100, 64, true, true).?.chunk_count);
+    try std.testing.expectEqual(@as(usize, 64), SplitAttention.live(100, 64, true, true).?.chunk_size);
+}
 
 pub const Policy = struct {
     seq2seq: Seq2seq = .{},
@@ -80,6 +130,9 @@ pub const Policy = struct {
         var seq2seq: Seq2seq = if (seq2seq_f16) .reduced() else .{};
         seq2seq.im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq.im2col);
         seq2seq.vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", seq2seq.vendor_attention);
+        seq2seq.f32_rowpair = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR", seq2seq.f32_rowpair);
+        seq2seq.flash_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION", seq2seq.flash_attention);
+        seq2seq.kv_reuse = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE", seq2seq.kv_reuse);
         return .{
             .seq2seq = seq2seq,
             .temp_cache_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB"),

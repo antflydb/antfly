@@ -65,6 +65,7 @@ pub const DeploymentMode = enum {
     }
 };
 
+pub const primary_key_policy = @import("primary_key_policy.zig");
 pub const TenantProfile = @import("tenant_profile.zig").Profile;
 pub const TenantAdmission = @import("tenant_profile.zig").Admission;
 
@@ -150,6 +151,12 @@ pub const Config = struct {
         pub const ReplicationSpool = struct {
             directory: []const u8,
             namespace: [32]u8,
+            keyring_path: ?[]const u8 = null,
+
+            fn deinit(self: ReplicationSpool, alloc: std.mem.Allocator) void {
+                alloc.free(self.directory);
+                if (self.keyring_path) |path| alloc.free(path);
+            }
         };
     };
 
@@ -203,6 +210,7 @@ pub const Config = struct {
     pub const LakeCacheConfig = struct {
         enabled: bool = true,
         root: ?[]u8 = null,
+        keyring_path: ?[]u8 = null,
         max_memory_bytes: usize = 64 * 1024 * 1024,
         max_disk_bytes: usize = 10 * 1024 * 1024 * 1024,
         max_entries: usize = 16_384,
@@ -257,23 +265,166 @@ pub const Config = struct {
         }
     };
 
+    pub const ManagedRangeFiles = struct {
+        field_keyring: []u8,
+        operator_secret_file: []u8,
+
+        fn deinit(self: ManagedRangeFiles, a: std.mem.Allocator) void {
+            a.free(self.field_keyring);
+            a.free(self.operator_secret_file);
+        }
+    };
+
+    pub const ArtifactProtection = struct {
+        keyring_path: []u8,
+        namespace: []u8,
+
+        retained: []const Retained = &.{},
+        collect_plaintext_root: ?[]u8 = null,
+
+        pub const Retained = struct {
+            connection: []u8,
+            bucket: []u8,
+            prefix: []u8,
+            keyring_path: []u8,
+            namespace: []u8,
+
+            pub fn policy(self: Retained) ArtifactProtection {
+                return .{ .keyring_path = self.keyring_path, .namespace = self.namespace };
+            }
+            pub fn location(self: Retained) ObjectStorageLocation {
+                return .{ .connection = self.connection, .bucket = self.bucket, .prefix = self.prefix };
+            }
+            fn deinit(self: Retained, a: std.mem.Allocator) void {
+                inline for (@typeInfo(Retained).@"struct".field_names) |name| a.free(@field(self, name));
+            }
+            fn parseEntry(a: std.mem.Allocator, raw: std.json.Value) !Retained {
+                if (raw != .object or !objectContainsOnly(raw.object, &.{ "connection", "bucket", "prefix", "keyring_path", "namespace" })) return error.InvalidConfig;
+                const connection = try requiredStringFieldDup(a, raw.object, "connection");
+                errdefer a.free(connection);
+                const bucket = try requiredStringFieldDup(a, raw.object, "bucket");
+                errdefer a.free(bucket);
+                const prefix = try requiredStringFieldDup(a, raw.object, "prefix");
+                errdefer a.free(prefix);
+                const path = try parseKeyringPath(a, raw.object);
+                errdefer a.free(path);
+                return .{ .connection = connection, .bucket = bucket, .prefix = prefix, .keyring_path = path, .namespace = try requiredStringFieldDup(a, raw.object, "namespace") };
+            }
+        };
+
+        fn deinit(self: ArtifactProtection, a: std.mem.Allocator) void {
+            a.free(self.keyring_path);
+            a.free(self.namespace);
+            if (self.collect_plaintext_root) |root| a.free(root);
+            for (self.retained) |entry| entry.deinit(a);
+            a.free(self.retained);
+        }
+
+        pub fn identity(self: ArtifactProtection) ![32]u8 {
+            var id: [32]u8 = undefined;
+            if (self.namespace.len != 64) return error.InvalidConfig;
+            _ = std.fmt.hexToBytes(&id, self.namespace) catch return error.InvalidConfig;
+            if (std.mem.allEqual(u8, &id, 0)) return error.InvalidConfig;
+            return id;
+        }
+
+        fn parse(a: std.mem.Allocator, raw: std.json.Value) !ArtifactProtection {
+            if (raw != .object or !objectContainsOnly(raw.object, &.{ "keyring_path", "namespace", "retained", "collect_plaintext_root" })) return error.InvalidConfig;
+            const path = try parseKeyringPath(a, raw.object);
+            errdefer a.free(path);
+            const namespace = try requiredStringFieldDup(a, raw.object, "namespace");
+            errdefer a.free(namespace);
+            var result = ArtifactProtection{ .keyring_path = path, .namespace = namespace };
+            const active = try result.identity();
+            result.collect_plaintext_root = try optionalStringFieldDup(a, raw.object, "collect_plaintext_root");
+            errdefer if (result.collect_plaintext_root) |root| a.free(root);
+            if (result.collect_plaintext_root) |root| {
+                if (!std.fs.path.isAbsolute(root) or root.len > 4096 or std.mem.indexOfScalar(u8, root, 0) != null or !std.mem.eql(u8, std.fs.path.basename(root), "artifacts")) return error.InvalidConfig;
+                var parts = std.mem.splitScalar(u8, root[1..], '/');
+                while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidConfig;
+            }
+            if (raw.object.get("retained")) |list| {
+                if (list != .array or list.array.items.len > 256) return error.InvalidConfig;
+                const entries = try a.alloc(Retained, list.array.items.len);
+                var count: usize = 0;
+                errdefer {
+                    for (entries[0..count]) |entry| entry.deinit(a);
+                    a.free(entries);
+                }
+                for (list.array.items, 0..) |item, index| {
+                    entries[index] = try Retained.parseEntry(a, item);
+                    count += 1;
+                    const id = try entries[index].policy().identity();
+                    if (std.meta.eql(active, id)) return error.InvalidConfig;
+                    for (entries[0..index]) |prior| if (std.meta.eql(try prior.policy().identity(), id)) return error.InvalidConfig;
+                }
+                result.retained = entries;
+            }
+            return result;
+        }
+    };
+
+    /// A single serving cache can mix decrypted ranges from every table
+    /// and object store. Resolve at node scope before opening any files.
+    pub fn allowsPlaintextLakeCache(config: *const Config) bool {
+        if (config.lake_cache.keyring_path != null) return false;
+        if (config.pgwire) |pg| if (pg.replication_spool) |spool| {
+            if (spool.keyring_path != null) return false;
+        };
+        const storage = &config.storage;
+        return storage.artifact_protection == null and storage.lite_file_keyring == null and
+            storage.primary_keyring_dir == null and storage.snapshot_keyring_dir == null and
+            storage.managed_range_files == null and storage.managed_grant_secret_file == null;
+    }
+
     pub const StorageConfig = struct {
+        artifact_protection: ?ArtifactProtection = null,
         engine: common_openapi.StorageEngine = .local,
         lite_path: ?[]u8 = null,
         lite_fsync: bool = true,
+        lite_file_keyring: ?[]u8 = null,
         local_base_dir: ?[]u8 = null,
+        primary_keyring_dir: ?[]u8 = null,
+        snapshot_keyring_dir: ?[]u8 = null,
+        managed_range_files: ?ManagedRangeFiles = null,
+        managed_grant_secret_file: ?[]u8 = null,
         object_connection: ?[]u8 = null,
         object_bucket: ?[]u8 = null,
         object_prefix: ?[]u8 = null,
         object_lanes: ObjectStorageLanes = .{},
         artifacts: ObjectStorageLocation = .{},
 
+        pub fn snapshotKeyRegistry(self: *const StorageConfig) primary_key_policy.SnapshotRegistry {
+            return .{ .directory = self.snapshot_keyring_dir };
+        }
+
+        pub fn primaryKeyRegistry(self: *const StorageConfig) primary_key_policy.Registry {
+            return .{ .directory = self.primary_keyring_dir };
+        }
+
+        pub fn loadManagedGrantSecret(self: *const StorageConfig, a: std.mem.Allocator, io: std.Io) !?[]u8 {
+            const path = self.managed_grant_secret_file orelse return null;
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+            errdefer {
+                std.crypto.secureZero(u8, bytes);
+                a.free(bytes);
+            }
+            if (bytes.len < 32) return error.InvalidConfig;
+            return bytes;
+        }
+
         pub fn deinit(self: *StorageConfig, alloc: std.mem.Allocator) void {
             if (self.lite_path) |value| alloc.free(value);
+            if (self.lite_file_keyring) |value| alloc.free(value);
             if (self.local_base_dir) |value| alloc.free(value);
+            if (self.primary_keyring_dir) |value| alloc.free(value);
+            if (self.snapshot_keyring_dir) |value| alloc.free(value);
+            if (self.managed_range_files) |files| files.deinit(alloc);
+            if (self.managed_grant_secret_file) |path| alloc.free(path);
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
+            if (self.artifact_protection) |policy| policy.deinit(alloc);
             self.object_lanes.deinit(alloc);
             self.artifacts.deinit(alloc);
             self.* = undefined;
@@ -527,6 +678,7 @@ pub const Config = struct {
     pub const ExternalIoProtocol = enum {
         s3,
         gcs,
+        azure_blob,
         filesystem,
         http,
     };
@@ -535,6 +687,8 @@ pub const Config = struct {
     pub const BucketProvisioning = enum { require_existing, create_if_missing };
     pub const AwsCredentialSource = enum { default, static, profile, web_identity };
     pub const GcsCredentialSource = scraping.GcsCredentialSource;
+    pub const AzureCredentialSource = scraping.AzureCredentialSource;
+    pub const AzureCredentialConfig = scraping.AzureCredentialConfig;
 
     pub const AwsCredentialConfig = struct {
         source: AwsCredentialSource = .default,
@@ -722,6 +876,7 @@ pub const Config = struct {
         protocol: ExternalIoProtocol,
         endpoint: ?[]u8 = null,
         region: ?[]u8 = null,
+        sse_kms_key_id: ?[]u8 = null,
         addressing_style: S3AddressingStyle = .virtual_hosted,
         bucket_provisioning: BucketProvisioning = .require_existing,
         buckets: []const []u8 = &.{},
@@ -730,6 +885,9 @@ pub const Config = struct {
         headers: std.StringArrayHashMapUnmanaged([]u8) = .{},
         credentials: AwsCredentialConfig = .{},
         gcs_credentials: GcsCredentialConfig = .{},
+        azure_credentials: AzureCredentialConfig = .{},
+        /// Azure storage account name.
+        account: ?[]u8 = null,
         project_id: ?[]u8 = null,
         upload_endpoint: ?[]u8 = null,
         root: ?[]u8 = null,
@@ -738,6 +896,7 @@ pub const Config = struct {
         pub fn deinit(self: *ExternalIoConnectionConfig, alloc: std.mem.Allocator) void {
             if (self.endpoint) |value| alloc.free(value);
             if (self.region) |value| alloc.free(value);
+            if (self.sse_kms_key_id) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.buckets);
             if (self.prefix) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.hosts);
@@ -749,12 +908,16 @@ pub const Config = struct {
             self.headers.deinit(alloc);
             self.credentials.deinit(alloc);
             self.gcs_credentials.deinit(alloc);
+            self.azure_credentials.deinit(alloc);
+            if (self.account) |value| alloc.free(value);
             if (self.project_id) |value| alloc.free(value);
             if (self.upload_endpoint) |value| alloc.free(value);
             if (self.root) |value| alloc.free(value);
             self.* = undefined;
         }
     };
+
+    pub const azure_credential_fields = [_][]const u8{ "account_key", "sas_token", "tenant_id", "client_id", "client_secret", "token_file", "authority_host" };
 
     /// Owned credential material for an external-I/O client snapshot.
     /// The node config retains `${secret:...}` references; callers resolve an
@@ -763,10 +926,12 @@ pub const Config = struct {
     pub const ResolvedExternalIoCredentials = struct {
         aws: AwsCredentialConfig = .{},
         gcs: GcsCredentialConfig = .{},
+        azure: AzureCredentialConfig = .{},
 
         pub fn deinit(self: *ResolvedExternalIoCredentials, alloc: std.mem.Allocator) void {
             self.aws.deinit(alloc);
             self.gcs.deinit(alloc);
+            self.azure.deinit(alloc);
             self.* = undefined;
         }
 
@@ -774,6 +939,7 @@ pub const Config = struct {
             var resolved = external;
             resolved.credentials = self.aws;
             resolved.gcs_credentials = self.gcs;
+            resolved.azure_credentials = self.azure;
             return resolved;
         }
     };
@@ -786,6 +952,7 @@ pub const Config = struct {
         var resolved = ResolvedExternalIoCredentials{
             .aws = .{ .source = external.credentials.source },
             .gcs = .{ .source = external.gcs_credentials.source },
+            .azure = .{ .source = external.azure_credentials.source },
         };
         errdefer resolved.deinit(alloc);
 
@@ -803,6 +970,10 @@ pub const Config = struct {
         resolved.gcs.service_account_json = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.service_account_json);
         resolved.gcs.credentials_path = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.credentials_path);
         resolved.gcs.scope = try resolveOptionalConnectionSecret(alloc, secret_store, external.gcs_credentials.scope);
+
+        inline for (azure_credential_fields) |name| {
+            @field(resolved.azure, name) = try resolveOptionalConnectionSecret(alloc, secret_store, @field(external.azure_credentials, name));
+        }
         return resolved;
     }
 
@@ -942,8 +1113,9 @@ pub const Config = struct {
         const deployment_mode = try deploymentModeFromObject(root, expected_deployment);
         try validateStorageFromOpenApi(deployment_mode, root, validated.value.storage);
         const lake_cache = try parseLakeCacheConfig(alloc, root.get("lake_cache"));
-        const lake_indexes = try parseLakeIndexConfig(alloc, root.get("lake_indexes"));
         errdefer if (lake_cache.root) |path| alloc.free(path);
+        errdefer if (lake_cache.keyring_path) |path| alloc.free(path);
+        const lake_indexes = try parseLakeIndexConfig(alloc, root.get("lake_indexes"));
         var storage_config = try storageFromOpenApi(alloc, validated.value.storage, root.get("storage"));
         errdefer storage_config.deinit(alloc);
         var connections = try parseConnectionsConfig(alloc, root.get("connections"));
@@ -1039,7 +1211,7 @@ pub const Config = struct {
                     return error.InvalidConfig;
             }
             const spool: ?PgwireConfig.ReplicationSpool = if (object.get("replication_spool")) |spool_value| spool_config: {
-                try validateObjectMemberFields(object, "replication_spool", &.{ "directory", "namespace" });
+                try validateObjectMemberFields(object, "replication_spool", &.{ "directory", "namespace", "keyring_path" });
                 const fields = spool_value.object;
                 const directory = fields.get("directory") orelse return error.InvalidConfig;
                 const namespace = fields.get("namespace") orelse return error.InvalidConfig;
@@ -1050,9 +1222,15 @@ pub const Config = struct {
                 var id: [32]u8 = undefined;
                 _ = std.fmt.hexToBytes(&id, namespace.string) catch return error.InvalidConfig;
                 if (std.mem.allEqual(u8, &id, 0)) return error.InvalidConfig;
-                break :spool_config .{ .directory = try alloc.dupe(u8, directory.string), .namespace = id };
+                const keyring = if (fields.get("keyring_path")) |path| keyring: {
+                    if (path != .string or !std.fs.path.isAbsolute(path.string) or path.string.len > 4096 or
+                        std.mem.indexOfScalar(u8, path.string, 0) != null) return error.InvalidConfig;
+                    break :keyring try alloc.dupe(u8, path.string);
+                } else null;
+                errdefer if (keyring) |path| alloc.free(path);
+                break :spool_config .{ .directory = try alloc.dupe(u8, directory.string), .namespace = id, .keyring_path = keyring };
             } else null;
-            errdefer if (spool) |parsed_spool| alloc.free(parsed_spool.directory);
+            errdefer if (spool) |parsed_spool| parsed_spool.deinit(alloc);
             const owned_publication = if (publication) |name| try alloc.dupe(u8, name) else null;
             errdefer if (owned_publication) |name| alloc.free(name);
             pgwire = .{
@@ -1074,7 +1252,7 @@ pub const Config = struct {
         errdefer if (pgwire) |wire| {
             if (wire.bind_host) |host| alloc.free(host);
             if (wire.replication_publication) |publication| alloc.free(publication);
-            if (wire.replication_spool) |spool| alloc.free(spool.directory);
+            if (wire.replication_spool) |spool| spool.deinit(alloc);
         };
         // Selecting the tenant profile always selects authentication. An
         // explicit contradiction remains a configuration error.
@@ -1175,6 +1353,7 @@ pub const Config = struct {
                 const bucket = location.object.get("bucket") orelse return error.InvalidConfig;
                 if (connection != .string or connection.string.len == 0 or bucket != .string or bucket.string.len < 3 or bucket.string.len > 63) return error.InvalidConfig;
             }
+            if (raw.object.get("artifact_protection")) |policy| parsed.artifact_protection = try ArtifactProtection.parse(alloc, policy);
             parsed.artifacts = try parseObjectStorageLocation(alloc, raw.object.get("artifacts"));
         }
 
@@ -1183,10 +1362,42 @@ pub const Config = struct {
                 const lite = value.lite.?;
                 parsed.lite_path = try alloc.dupe(u8, lite.path);
                 parsed.lite_fsync = lite.fsync orelse true;
+                if (lite.file_keyring) |path| parsed.lite_file_keyring = try alloc.dupe(u8, path);
             },
             .local => {
                 const local = value.local.?;
                 if (local.base_dir) |base_dir| parsed.local_base_dir = try alloc.dupe(u8, base_dir);
+                if (local.snapshot_keyring_dir) |dir| {
+                    parsed.snapshot_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.snapshotKeyRegistry().validate();
+                }
+                if (local.primary_keyring_dir) |dir| {
+                    parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.primaryKeyRegistry().validate();
+                }
+                if (local.managed_grant_secret_file) |path| {
+                    if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null)
+                        return error.InvalidConfig;
+                    if (local.managed_operator_secret_file) |operator| if (std.mem.eql(u8, operator, path)) return error.InvalidConfig;
+                    parsed.managed_grant_secret_file = try alloc.dupe(u8, path);
+                }
+                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null) {
+                    if (parsed.primary_keyring_dir == null) return error.InvalidConfig;
+                    const field_path = local.managed_field_keyring orelse return error.InvalidConfig;
+                    const operator_path = local.managed_operator_secret_file orelse return error.InvalidConfig;
+                    for ([_][]const u8{ field_path, operator_path }) |path| {
+                        if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or
+                            std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+                    }
+                    const owned_field = try alloc.dupe(u8, field_path);
+                    errdefer alloc.free(owned_field);
+                    const owned_operator = try alloc.dupe(u8, operator_path);
+                    errdefer alloc.free(owned_operator);
+                    parsed.managed_range_files = .{
+                        .field_keyring = owned_field,
+                        .operator_secret_file = owned_operator,
+                    };
+                }
             },
             .object => {
                 const storage_value = raw_storage orelse return error.InvalidConfig;
@@ -1304,7 +1515,7 @@ pub const Config = struct {
             .object => |object| object,
             else => return error.InvalidConfig,
         };
-        if (!objectContainsOnly(storage_object, &.{ "engine", "lite", "local", "object", "artifacts" })) return error.InvalidConfig;
+        if (!objectContainsOnly(storage_object, &.{ "engine", "lite", "local", "object", "artifacts", "artifact_protection" })) return error.InvalidConfig;
         const engine = value.engine;
         const has_lite = value.lite != null;
         const has_local = value.local != null;
@@ -1315,8 +1526,12 @@ pub const Config = struct {
         switch (engine) {
             .lite => {
                 if (!deployment_mode.supportsLite()) return error.InvalidConfig;
-                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync" });
+                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync", "file_keyring" });
                 const lite = value.lite orelse return error.InvalidConfig;
+                if (storage_object.get("lite").?.object.contains("file_keyring")) {
+                    const path = lite.file_keyring orelse return error.InvalidConfig;
+                    if (path.len == 0 or path.len > std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+                }
                 if (!std.mem.endsWith(u8, lite.path, ".aflite")) return error.InvalidConfig;
                 if (has_local or has_object) return error.InvalidConfig;
                 if ((try optionalU32Field(root, "replication_factor") orelse 1) != 1) return error.InvalidConfig;
@@ -1341,7 +1556,7 @@ pub const Config = struct {
                     .object => |object| object,
                     else => return error.InvalidConfig,
                 };
-                if (!objectContainsOnly(local_object, &.{"base_dir"})) return error.InvalidConfig;
+                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir", "snapshot_keyring_dir", "managed_field_keyring", "managed_operator_secret_file", "managed_grant_secret_file" })) return error.InvalidConfig;
             },
             .object => {
                 if (deployment_mode != .serverless) return error.InvalidConfig;
@@ -1363,12 +1578,13 @@ pub const Config = struct {
         if (self.pgwire) |wire| {
             if (wire.bind_host) |host| self.registry.allocator.free(host);
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);
-            if (wire.replication_spool) |spool| self.registry.allocator.free(spool.directory);
+            if (wire.replication_spool) |spool| spool.deinit(self.registry.allocator);
         }
         if (self.cors) |*cors| cors.deinit(self.registry.allocator);
         self.metadata.deinit(self.registry.allocator);
         self.storage.deinit(self.registry.allocator);
         if (self.lake_cache.root) |path| self.registry.allocator.free(path);
+        if (self.lake_cache.keyring_path) |path| self.registry.allocator.free(path);
         self.inference.deinit(self.registry.allocator);
         if (self.ha) |*ha| ha.deinit(self.registry.allocator);
         self.transcribers.deinit();
@@ -1587,6 +1803,57 @@ fn optionalU64Field(root: std.json.ObjectMap, field_name: []const u8) !?u64 {
     };
 }
 
+test "common config loads an optional node-local primary key policy registry" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"/run/antfly/keyrings\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/keyrings", cfg.storage.primaryKeyRegistry().directory.?);
+    try std.testing.expect(cfg.storage.snapshotKeyRegistry().directory == null);
+    var portable = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"/run/antfly/transfer\"}}}");
+    defer portable.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/transfer", portable.storage.snapshotKeyRegistry().directory.?);
+    try std.testing.expect(portable.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"relative\"}}}"));
+    var plain = try Config.parseFromSlice(a, "{}");
+    defer plain.deinit();
+    try std.testing.expect(plain.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"relative\"}}}"));
+}
+
+test "common config requires paired absolute managed range key files and a primary registry" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator"}}}
+    );
+    defer cfg.deinit();
+    const files = cfg.storage.managed_range_files.?;
+    try std.testing.expectEqualStrings("/run/antfly/fields.json", files.field_keyring);
+    try std.testing.expectEqualStrings("/run/antfly/operator", files.operator_secret_file);
+    try std.testing.expect(cfg.storage.managed_grant_secret_file == null);
+    var separated = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator","managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer separated.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/grant", separated.storage.managed_grant_secret_file.?);
+    var serving = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer serving.deinit();
+    try std.testing.expect(serving.storage.managed_range_files == null);
+    try std.testing.expectEqualStrings("/run/antfly/grant", serving.storage.managed_grant_secret_file.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"relative"}}}
+    ));
+    for ([_][]const u8{
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json"}}}
+        ,
+        \\{"storage":{"engine":"local","local":{"managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator"}}}
+        ,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"relative"}}}
+        ,
+    }) |raw| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, raw));
+}
+
 test "common config rejects multiple storage engines without integer overflow" {
     for ([_][]const u8{
         "{\"storage\":{\"engine\":\"local\",\"local\":{},\"object\":{\"connection\":\"data\",\"bucket\":\"data\"}}}",
@@ -1601,7 +1868,7 @@ test "common config keeps Lite as a storage engine independent of standalone top
         \\  "deployment_mode": "standalone",
         \\  "storage": {
         \\    "engine": "lite",
-        \\    "lite": { "path": "data.antfly.aflite", "fsync": true }
+        \\    "lite": { "path": "data.antfly.aflite", "fsync": true, "file_keyring": "secrets/file.json" }
         \\  },
         \\  "replication_factor": 1,
         \\  "default_shards_per_table": 1
@@ -1612,6 +1879,13 @@ test "common config keeps Lite as a storage engine independent of standalone top
     try std.testing.expectEqual(common_openapi.StorageEngine.lite, cfg.storage.engine);
     try std.testing.expectEqualStrings("data.antfly.aflite", cfg.storage.lite_path.?);
     try std.testing.expect(cfg.storage.lite_fsync);
+    try std.testing.expectEqualStrings("secrets/file.json", cfg.storage.lite_file_keyring.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":""}}}
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":null}}}
+    ));
 }
 
 test "common config rejects Lite storage for distributed topology" {
@@ -1667,6 +1941,58 @@ test "common config resolves capability-scoped object storage connections and la
         \\  "storage": { "engine": "object", "object": { "connection": "data", "bucket": "data-bucket" } }
         \\}
     ));
+}
+
+test "common config protected artifacts require scoped filesystem placement and a pinned namespace" {
+    const a = std.testing.allocator;
+    const valid =
+        \\{"storage":{"engine":"local","local":{},"artifacts":{"connection":"private","bucket":"owned","prefix":"tenant/indexes"},"artifact_protection":{"keyring_path":"/keys/artifacts","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}},
+        \\"connections":{"private":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"filesystem","root":"/volume"}}}}
+    ;
+    var config = try Config.parseFromSlice(a, valid);
+    defer config.deinit();
+    try std.testing.expectEqual(@as([32]u8, @splat(0x42)), try config.storage.artifact_protection.?.identity());
+    for ([_][2][]const u8{
+        .{ "/keys/artifacts", "keys/relative" },
+        .{ "\"keyring_path\":", "\"collect_plaintext_root\":\"relative/artifacts\",\"keyring_path\":" },
+        .{ "\"keyring_path\":", "\"collect_plaintext_root\":\"/tmp/../artifacts\",\"keyring_path\":" },
+        .{ "tenant/indexes", "tenant/../other" },
+        .{ "owned", "bad/bucket" },
+        .{ "storage.primary", "backup.write" },
+        .{ "42424242", "00000000" },
+        .{ "keyring_path", "typo" },
+        .{ "\"protocol\":\"filesystem\",\"root\":\"/volume\"", "\"protocol\":\"s3\",\"buckets\":[\"owned\"]" },
+    }) |change| {
+        const invalid = try std.mem.replaceOwned(u8, a, valid, change[0], change[1]);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, invalid));
+    }
+}
+
+test "common config retained protected artifact roots require distinct scoped locations and namespaces" {
+    const a = std.testing.allocator;
+    const valid =
+        \\{"storage":{"engine":"local","local":{},"artifacts":{"connection":"private","bucket":"owned","prefix":"new"},"artifact_protection":{"keyring_path":"/keys/new","namespace":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        \\"retained":[{"connection":"private","bucket":"owned","prefix":"old","keyring_path":"/keys/prior","namespace":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}},
+        \\"connections":{"private":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"filesystem","root":"/volume"}}}}
+    ;
+    var config = try Config.parseFromSlice(a, valid);
+    defer config.deinit();
+    const entry = config.storage.artifact_protection.?.retained[0];
+    try std.testing.expectEqual(@as([32]u8, @splat(0xbb)), try entry.policy().identity());
+    for ([_][2][]const u8{
+        .{ "bbbbbbbb", "AAAAAAAA" },
+        .{ "\"old\"", "\"new\"" },
+        .{ "\"old\"", "\"../tenant\"" },
+        .{ "/keys/prior", "relative" },
+        .{ "\"retained\":[{\"connection\":\"private\"", "\"retained\":[{\"connection\":\"missing\"" },
+        .{ "\"old\"", "\"old\",\"extra\":true" },
+        .{ "\"retained\":[", "\"retained\":[{}," },
+    }) |change| {
+        const invalid = try std.mem.replaceOwned(u8, a, valid, change[0], change[1]);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, invalid));
+    }
 }
 
 test "common config native artifact storage is independent and capability scoped" {
@@ -1775,6 +2101,47 @@ test "common config keeps GCS and filesystem connection credentials protocol sco
         \\  }
         \\}
     ));
+}
+
+test "common config validates Azure Blob connections" {
+    var cfg = try Config.parseFromSlice(std.testing.allocator,
+        \\{
+        \\  "connections": {
+        \\    "archive": { "kind": "external_io", "capabilities": ["storage.primary"], "external_io": { "protocol": "azure_blob", "account": "antflydata", "buckets": ["antfly-data"], "prefix": "prod", "credentials": { "source": "shared_key", "account_key": "literal-key" } } },
+        \\    "aks": { "kind": "external_io", "capabilities": ["backup.write"], "external_io": { "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "workload_identity" } } }
+        \\  }
+        \\}
+    );
+    defer cfg.deinit();
+    const archive = cfg.connections.get("archive").?.external_io.?;
+    try std.testing.expectEqual(Config.ExternalIoProtocol.azure_blob, archive.protocol);
+    try std.testing.expectEqualStrings("antflydata", archive.account.?);
+    var resolved = try Config.resolveExternalIoCredentials(std.testing.allocator, archive, null);
+    defer resolved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Config.AzureCredentialSource.shared_key, resolved.apply(archive).azure_credentials.source);
+    try std.testing.expectEqualStrings("literal-key", resolved.apply(archive).azure_credentials.account_key.?);
+
+    for ([_][]const u8{
+        // Account is required, and names cannot smuggle a host.
+        \\{ "protocol": "azure_blob", "buckets": ["backups"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "acct.evil", "buckets": ["backups"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups@other.blob.core.windows.net"] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": [] }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "region": "eastus" }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "shared_key" } }
+        ,
+        \\{ "protocol": "azure_blob", "account": "antflydata", "buckets": ["backups"], "credentials": { "source": "managed_identity", "account_key": "x" } }
+        ,
+    }) |external| {
+        const json = try std.fmt.allocPrint(std.testing.allocator, "{{\"connections\":{{\"bad\":{{\"kind\":\"external_io\",\"capabilities\":[\"backup.write\"],\"external_io\":{s}}}}}}}", .{external});
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, json));
+    }
 }
 
 test "common config command deployment context supplies topology and rejects conflicting assertions" {
@@ -1889,7 +2256,7 @@ fn remoteContentForConnections(
         const connection = entry.value_ptr;
         if (connection.kind != .external_io) continue;
         const external = connection.external_io orelse continue;
-        if (external.protocol != .gcs) continue;
+        if (external.protocol != .gcs and external.protocol != .azure_blob) continue;
         var fetch_allowed = false;
         for (connection.capabilities) |capability| if (std.mem.eql(u8, capability, "content.fetch")) {
             fetch_allowed = true;
@@ -1897,6 +2264,16 @@ fn remoteContentForConnections(
         };
         if (!fetch_allowed) continue;
         if (result == null) result = .{};
+        if (external.protocol == .azure_blob) {
+            try result.?.azure_connections.put(alloc, entry.key_ptr.*, .{
+                .account = external.account,
+                .endpoint = external.endpoint,
+                .buckets = external.buckets,
+                .prefix = external.prefix,
+                .credentials = external.azure_credentials,
+            });
+            continue;
+        }
         try result.?.gcs_connections.put(alloc, entry.key_ptr.*, .{
             .buckets = external.buckets,
             .prefix = external.prefix,
@@ -2077,12 +2454,17 @@ fn remoteContentConfigJsonAlloc(alloc: std.mem.Allocator, config: *const scrapin
     for (config.gcs_connections.keys(), config.gcs_connections.values(), gcs) |name, connection, *out| {
         out.* = .{ .name = name, .connection = connection };
     }
+    const azure = try scratch.alloc(Data.NamedAzureConnection, config.azure_connections.count());
+    for (config.azure_connections.keys(), config.azure_connections.values(), azure) |name, connection, *out| {
+        out.* = .{ .name = name, .connection = connection };
+    }
     return try std.json.Stringify.valueAlloc(alloc, Data{
         .security = config.security orelse .{},
         .default_s3 = config.default_s3,
         .s3 = s3,
         .http = http,
         .gcs_connections = gcs,
+        .azure_connections = azure,
     }, .{});
 }
 
@@ -2214,11 +2596,41 @@ fn deinitConnectionsConfig(alloc: std.mem.Allocator, connections: *Config.Connec
     connections.deinit(alloc);
 }
 
+fn validateArtifactLocation(location: Config.ObjectStorageLocation, connections: *const Config.ConnectionsConfig) !void {
+    const name = location.connection orelse return error.InvalidConfig;
+    if (name.len == 0 or name.len > 1024) return error.InvalidConfig;
+    const connection = connections.get(name) orelse return error.InvalidConfig;
+    const external = connection.external_io orelse return error.InvalidConfig;
+    if (connection.kind != .external_io or external.protocol != .filesystem) return error.InvalidConfig;
+    const bucket = location.bucket orelse return error.InvalidConfig;
+    if (bucket.len < 3 or bucket.len > 63 or std.mem.indexOfAny(u8, bucket, "/\\\x00") != null) return error.InvalidConfig;
+    if (location.prefix) |prefix| {
+        if (prefix.len > 4096 or std.mem.indexOfAny(u8, prefix, "\\\x00") != null) return error.InvalidConfig;
+        var parts = std.mem.splitScalar(u8, prefix, '/');
+        while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidConfig;
+    }
+    for (connection.capabilities) |capability| {
+        if (std.mem.eql(u8, capability, "storage.primary")) break;
+    } else return error.InvalidConfig;
+}
+
+fn sameArtifactRoot(a: Config.ObjectStorageLocation, b: Config.ObjectStorageLocation) bool {
+    return std.mem.eql(u8, a.connection.?, b.connection.?) and std.mem.eql(u8, a.prefix orelse "native-lake-indexes", b.prefix orelse "native-lake-indexes");
+}
+
 fn validateStorageConnections(
     storage: *const Config.StorageConfig,
     connections: *const Config.ConnectionsConfig,
 ) !void {
-    if (storage.artifacts.connection != null or storage.artifacts.bucket != null or storage.artifacts.prefix != null) {
+    if (storage.artifact_protection) |policy| {
+        try validateArtifactLocation(storage.artifacts, connections);
+        for (policy.retained, 0..) |entry, i| {
+            const location = entry.location();
+            try validateArtifactLocation(location, connections);
+            if (sameArtifactRoot(location, storage.artifacts)) return error.InvalidConfig;
+            for (policy.retained[0..i]) |prior| if (sameArtifactRoot(location, prior.location())) return error.InvalidConfig;
+        }
+    } else if (storage.artifacts.connection != null or storage.artifacts.bucket != null or storage.artifacts.prefix != null) {
         try validateStorageConnection(connections, storage.artifacts.connection orelse return error.InvalidConfig, storage.artifacts.bucket orelse return error.InvalidConfig, storage.artifacts.prefix, "", "native-lake-indexes");
     }
     if (storage.engine != .object) return;
@@ -2256,7 +2668,7 @@ fn validateStorageConnection(
     const connection = connections.get(connection_id) orelse return error.InvalidConfig;
     if (connection.kind != .external_io) return error.InvalidConfig;
     const external = connection.external_io orelse return error.InvalidConfig;
-    if (external.protocol != .s3 and external.protocol != .gcs) return error.InvalidConfig;
+    if (external.protocol != .s3 and external.protocol != .gcs and external.protocol != .azure_blob) return error.InvalidConfig;
     var authorized = false;
     for (connection.capabilities) |capability| {
         if (std.mem.eql(u8, capability, "storage.primary")) {
@@ -2733,9 +3145,10 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
     errdefer cfg.deinit(alloc);
     switch (cfg.protocol) {
         .s3 => {
-            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
+            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "sse_kms_key_id", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
             cfg.endpoint = try optionalStringFieldDup(alloc, value.object, "endpoint");
             cfg.region = try optionalStringFieldDup(alloc, value.object, "region");
+            cfg.sse_kms_key_id = try optionalStringFieldDup(alloc, value.object, "sse_kms_key_id");
             cfg.addressing_style = try optionalEnumField(Config.S3AddressingStyle, value.object, "addressing_style") orelse .virtual_hosted;
             cfg.bucket_provisioning = try optionalEnumField(Config.BucketProvisioning, value.object, "bucket_provisioning") orelse .require_existing;
             cfg.buckets = try optionalStringArrayField(alloc, value.object, "buckets") orelse &.{};
@@ -2753,6 +3166,17 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
             cfg.prefix = try optionalStringFieldDup(alloc, value.object, "prefix");
             cfg.gcs_credentials = try parseGcsCredentialConfig(alloc, value.object.get("credentials"));
         },
+        .azure_blob => {
+            if (!objectContainsOnly(value.object, &.{ "protocol", "account", "endpoint", "bucket_provisioning", "buckets", "prefix", "credentials" })) return error.InvalidConfig;
+            cfg.account = try requiredStringFieldDup(alloc, value.object, "account");
+            scraping.validateAzureAccount(cfg.account.?) catch return error.InvalidConfig;
+            cfg.endpoint = try optionalStringFieldDup(alloc, value.object, "endpoint");
+            cfg.bucket_provisioning = try optionalEnumField(Config.BucketProvisioning, value.object, "bucket_provisioning") orelse .require_existing;
+            cfg.buckets = try optionalStringArrayField(alloc, value.object, "buckets") orelse &.{};
+            for (cfg.buckets) |container| scraping.validateAzureContainer(container) catch return error.InvalidConfig;
+            cfg.prefix = try optionalStringFieldDup(alloc, value.object, "prefix");
+            cfg.azure_credentials = try parseAzureCredentialConfig(alloc, value.object.get("credentials"));
+        },
         .filesystem => {
             if (!objectContainsOnly(value.object, &.{ "protocol", "root" })) return error.InvalidConfig;
             cfg.root = try requiredStringFieldDup(alloc, value.object, "root");
@@ -2764,7 +3188,7 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
         },
     }
 
-    if (cfg.protocol == .s3 or cfg.protocol == .gcs) {
+    if (cfg.protocol == .s3 or cfg.protocol == .gcs or cfg.protocol == .azure_blob) {
         if (cfg.buckets.len == 0 or cfg.buckets.len > 64) return error.InvalidConfig;
         for (cfg.buckets, 0..) |bucket, i| {
             if (bucket.len < 3 or bucket.len > 63 or !std.mem.eql(u8, bucket, std.mem.trim(u8, bucket, " \t\r\n"))) {
@@ -2817,6 +3241,16 @@ fn parseGcsCredentialConfig(alloc: std.mem.Allocator, maybe_value: ?std.json.Val
         .bearer_token => if (cfg.bearer_token == null or cfg.service_account_json != null or cfg.credentials_path != null) return error.InvalidConfig,
         .service_account => if ((cfg.service_account_json == null) == (cfg.credentials_path == null) or cfg.bearer_token != null) return error.InvalidConfig,
     }
+    return cfg;
+}
+
+fn parseAzureCredentialConfig(alloc: std.mem.Allocator, maybe_value: ?std.json.Value) !Config.AzureCredentialConfig {
+    const value = maybe_value orelse return .{};
+    if (value != .object or !objectContainsOnly(value.object, &(.{"source"} ++ Config.azure_credential_fields))) return error.InvalidConfig;
+    var cfg = Config.AzureCredentialConfig{ .source = try requiredEnumField(Config.AzureCredentialSource, value.object, "source") };
+    errdefer cfg.deinit(alloc);
+    inline for (Config.azure_credential_fields) |name| @field(cfg, name) = try optionalStringFieldDup(alloc, value.object, name);
+    cfg.validate() catch return error.InvalidConfig;
     return cfg;
 }
 
@@ -4429,6 +4863,19 @@ test "common config accepts hot_standby and rejects the removed ha key" {
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"ha\":{}}"));
 }
 
+test "common config validates protected pgwire spool keyring paths" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"pgwire":{"replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242","keyring_path":
+    ;
+    var config = try Config.parseFromSlice(a, prefix ++ "\"/run/keys/spool.json\"}}}");
+    defer config.deinit();
+    try std.testing.expectEqualStrings("/run/keys/spool.json", config.pgwire.?.replication_spool.?.keyring_path.?);
+    inline for (.{ "null", "false", "\"\"", "\"local.json\"", "\"/a\\u0000b\"" }) |invalid| {
+        try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, prefix ++ invalid ++ "}}}"));
+    }
+}
+
 test "common config parses bounded pgwire listener policy" {
     var config = try Config.parseFromSlice(std.testing.allocator,
         \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"max_session_bytes":2097152,"max_retained_bytes":262144,"idle_transaction_timeout_ms":750,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
@@ -4541,6 +4988,13 @@ test "common config bootstraps named secret sources before resolving credentials
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"secrets\":{\"environment\":\"false\"}}"));
 }
 
+fn parseKeyringPath(a: std.mem.Allocator, object: std.json.ObjectMap) ![]u8 {
+    const path = try requiredStringFieldDup(a, object, "keyring_path");
+    errdefer a.free(path);
+    if (!std.fs.path.isAbsolute(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+    return path;
+}
+
 fn parseLakeCacheConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.LakeCacheConfig {
     var config: Config.LakeCacheConfig = .{};
     const input = value orelse return config;
@@ -4562,6 +5016,7 @@ fn parseLakeCacheConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.La
     config.root = try optionalStringFieldDup(a, input.object, "root");
     errdefer if (config.root) |path| a.free(path);
     if (config.root) |path| if (path.len == 0) return error.InvalidConfig;
+    if (input.object.contains("keyring_path")) config.keyring_path = try parseKeyringPath(a, input.object);
     return config;
 }
 
@@ -4629,11 +5084,20 @@ test "common config persistent lake cache defaults overrides and bounds" {
     try std.testing.expectEqualStrings("/tmp/lake-cache", configured.lake_cache.root.?);
     try std.testing.expectEqual(@as(usize, 256), configured.lake_cache.max_entries);
     try std.testing.expectEqual(@as(usize, 0), configured.lake_cache.protected_bytes);
+    var keyed = try Config.parseFromSlice(a,
+        \\{"lake_cache":{"root":"/cache","keyring_path":"/keys/cache"}}
+    );
+    defer keyed.deinit();
+    try std.testing.expectEqualStrings("/keys/cache", keyed.lake_cache.keyring_path.?);
+    try std.testing.expect(!keyed.allowsPlaintextLakeCache());
     for ([_][]const u8{
         "{\"lake_cache\":{\"max_disk_bytes\":0}}",
         "{\"lake_cache\":{\"max_entries\":-1}}",
         "{\"lake_cache\":{\"root\":\"\"}}",
         "{\"lake_cache\":{\"unknown\":1}}",
+        "{\"lake_cache\":{\"keyring_path\":\"relative\"}}",
+        "{\"lake_cache\":{\"keyring_path\":null}}",
+        "{\"lake_cache\":{\"root\":\"/cache\",\"keyring_path\":\"/keys/cache\"},\"lake_indexes\":false}",
     }) |invalid| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, invalid));
 }
 
@@ -4982,6 +5446,20 @@ test "common config resources share byte and inference request policy" {
     inline for (.{ "{\"admission\":{}}", "{\"graph_execution\":{}}", "{\"inference\":{\"max_concurrent_requests\":1}}" }) |raw| {
         try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, raw));
     }
+}
+
+test "Azure content views require the fetch capability" {
+    var config = try Config.parseFromSlice(std.testing.allocator,
+        \\{"connections":{
+        \\ "fetch":{"kind":"external_io","capabilities":["content.fetch"],"external_io":{"protocol":"azure_blob","account":"antflydata","buckets":["originals"],"prefix":"objects"}},
+        \\ "storage":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"azure_blob","account":"antflydata","buckets":["private-data"]}}
+        \\}}
+    );
+    defer config.deinit();
+    const views = config.remote_content.?.azure_connections;
+    try std.testing.expectEqual(@as(usize, 1), views.count());
+    try std.testing.expectEqualStrings("antflydata", views.get("fetch").?.account.?);
+    try std.testing.expectEqualStrings("objects", views.get("fetch").?.prefix.?);
 }
 
 test "GCS content views require explicit connection capability and borrow scoped configuration" {

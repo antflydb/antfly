@@ -1730,7 +1730,7 @@ const SliceProjection = struct {
         var narrowed = n;
         narrowed.vjp_alternate = null_node;
         narrowed.output_shape.dims[axis] = self.end - self.start;
-        narrowed.output_shape.bounds[axis] = 0;
+        narrowed.output_shape.clearBound(axis);
         const result = if (depth < 32 and try self.push(&narrowed, n.output_shape, axis, depth)) blk: {
             break :blk try self.builder.graph.addNode(narrowed);
         } else blk: {
@@ -4117,7 +4117,7 @@ fn convertWindowPool(builder: *Builder, node: *const NodeProto, inputs: []const 
     var output_shape = in_shape;
     for (0..spatial) |axis| {
         const input_dim = in_shape.dim(@intCast(axis + 2));
-        output_shape.bounds[axis + 2] = 0;
+        output_shape.clearBound(@intCast(axis + 2));
         if (input_dim < 0) {
             output_shape.dims[axis + 2] = -1;
         } else {
@@ -5059,7 +5059,8 @@ fn resizeCubicGather(builder: *Builder, input: NodeId, rank: u8, out_dims: *cons
                 .dtype = cur_shape.dtype,
                 .dims = gathered_dims,
                 .rank_ = cur_shape.rank(),
-                .bounds = cur_shape.bounds,
+                .bound_axis = cur_shape.bound_axis,
+                .bound_value = cur_shape.bound_value,
             };
             const gathered = try builder.graph.addNode(.{
                 .op = .{ .gather = .{ .axis = @intCast(axis) } },

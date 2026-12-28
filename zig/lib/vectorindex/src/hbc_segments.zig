@@ -29,9 +29,32 @@ pub const Span = struct {
     }
 };
 
+/// Zero-based rows for a sealed, append-only source. The producer may
+/// deliver an incomplete record. Only the final sealed end allows a short
+/// tail. An ordinary live journal already has explicit record boundaries.
+pub fn recordEnd(from: u64, available: u64, sealed: u64, rows: u64) !?u64 {
+    if (rows == 0 or from > available or available > sealed or (from != sealed and from % rows != 0)) return error.InvalidRange;
+    if (from == sealed) return null;
+    const end = @min(from +| rows, sealed);
+    return if (end <= available) end else null;
+}
+
+test "sealing ignores partial arrivals and publishes one final tail" {
+    try std.testing.expect(try recordEnd(0, 3, 9, 4) == null);
+    try std.testing.expectEqual(@as(?u64, 4), try recordEnd(0, 9, 9, 4));
+    try std.testing.expectEqual(@as(?u64, 8), try recordEnd(4, 8, 9, 4));
+    try std.testing.expectEqual(@as(?u64, 9), try recordEnd(8, 9, 9, 4));
+    try std.testing.expect(try recordEnd(9, 9, 9, 4) == null);
+    try std.testing.expectError(error.InvalidRange, recordEnd(3, 7, 9, 4));
+    try std.testing.expectError(error.InvalidRange, recordEnd(4, 10, 9, 4));
+}
+
 pub const Plan = struct {
     first: usize,
     count: usize,
+    // One sealed range may also be rebuilt geometrically, without
+    // changing its identity, membership, or searchable frontier.
+    recluster: bool = false,
 };
 
 pub const Layout = struct {
@@ -65,7 +88,10 @@ pub const Layout = struct {
     // Revalidate only the planned inputs. Appends to the right must not
     // starve publication. A reset or overlapping consolidation invalidates it.
     pub fn replace(self: *Layout, source: *const Layout, plan: Plan) !void {
-        if (source.epoch != self.epoch or plan.count < 2 or plan.first > source.len or plan.count > source.len - plan.first or plan.first + plan.count > self.len) return error.StaleRange;
+        if (plan.recluster) {
+            if (plan.count != 1) return error.StaleRange;
+        } else if (plan.count < 2) return error.StaleRange;
+        if (source.epoch != self.epoch or plan.first > source.len or plan.count > source.len - plan.first or plan.first + plan.count > self.len) return error.StaleRange;
         const end = plan.first + plan.count;
         for (plan.first..end) |i| if (!std.meta.eql(self.runs[i], source.runs[i])) return error.StaleRange;
         self.generation = try std.math.add(u64, self.generation, 1);
@@ -157,6 +183,13 @@ pub const Policy = struct {
         return if (runs == limit) .backpressure else .seal;
     }
 
+    /// Geometry experiment for replay collected one complete journal
+    /// record at a time. Mutable lag and the previous worker's mode must
+    /// not change the choice for the same durable record, even on retry.
+    pub fn attachRecord(durable: u64, through: u64, rows: usize, leaf_size: usize) bool {
+        return through != 0 and durable >= through and leaf_size != 0 and rows / leaf_size >= 2;
+    }
+
     /// through is the end of a window that has not yet been applied. A
     /// coalesced window can consume all outstanding source sequences and
     /// still contain many leaves. Stay in catch-up through its final window.
@@ -168,6 +201,19 @@ pub const Policy = struct {
         return attach and full_leaves >= 2;
     }
 };
+
+test "record placement is invariant to lag and preceding catch-up" {
+    var scheduled = Policy{ .target = 16 };
+    try std.testing.expect(!scheduled.attachReplay(3, 3, 256, 128));
+    try std.testing.expect(scheduled.attachReplay(80, 3, 256, 128));
+    for ([_]u64{ 3, 4, 80, std.math.maxInt(u64) }) |durable| {
+        try std.testing.expect(Policy.attachRecord(durable, 3, 256, 128));
+        try std.testing.expect(!Policy.attachRecord(durable, 3, 255, 128));
+    }
+    try std.testing.expect(!Policy.attachRecord(2, 3, 256, 128));
+    try std.testing.expect(!Policy.attachRecord(3, 0, 256, 128));
+    try std.testing.expect(!Policy.attachRecord(3, 3, 256, 0));
+}
 
 test "coalesced replay window counts as work even at the durable frontier" {
     var policy = Policy{ .target = 16 };
@@ -273,6 +319,21 @@ test "sustained debt switches on bounded builds then drains" {
     try std.testing.expect(current.len < limit);
 }
 
+test "geometric replacement is fenced by the pinned source generation" {
+    var live = Layout{ .epoch = 42 };
+    try live.append(42, 0, 64);
+    const old = live;
+    try live.append(42, 64, 80);
+    try std.testing.expectError(error.StaleRange, live.replace(&old, .{ .first = 0, .count = 1 }));
+    const plan = Plan{ .first = 0, .count = 1, .recluster = true };
+    try live.replace(&old, plan);
+    try std.testing.expectEqual(@as(u64, 80), live.through());
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqual(@as(u64, 2), live.runs[1].generation);
+    try std.testing.expectError(error.StaleRange, live.replace(&old, plan));
+    try live.validate();
+}
+
 /// One append producer, one consolidation worker, any number of readers.
 /// Host owns the immutable source, the durable manifest and the run files.
 /// A published run carries one reference plus one per pinned view. Calls to
@@ -298,6 +359,9 @@ pub fn Controller(comptime Host: type) type {
         changed: std.Io.Condition = .init,
         publication: std.Io.Mutex = .init,
         live: View,
+        // An owner may request an offline-quality successor for a single
+        // sealed generation. A restart after publication must not repeat it.
+        recluster_generation: ?u64 = null,
         drained: bool = false,
         stopping: std.atomic.Value(bool) = .init(false),
         failure: ?anyerror = null,
@@ -337,10 +401,24 @@ pub fn Controller(comptime Host: type) type {
             }
         }
 
+        const Merge = struct { view: *const View, plan: Plan };
+
+        pub fn publish(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?Merge) !void {
+            return self.publishImpl(candidate, span, epoch, merge, null);
+        }
+
+        /// A fourth append can immediately trigger consolidation. Retain its
+        /// exact searchable view before the merger can replace those inputs.
+        pub fn appendAndPin(self: *Self, candidate: *Run, span: Span, epoch: u64) !View {
+            var view: View = undefined;
+            try self.publishImpl(candidate, span, epoch, null, &view);
+            return view;
+        }
+
         /// Serialize the small manifest commit, never the construction. On
         /// failure the caller still owns the candidate. After an uncertain
         /// durable rename the host must retain both copies and force reopen.
-        pub fn publish(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?struct { view: *const View, plan: Plan }) !void {
+        fn publishImpl(self: *Self, candidate: *Run, span: Span, epoch: u64, merge: ?Merge, capture: ?*View) !void {
             self.publication.lockUncancelable(self.io);
             defer self.publication.unlock(self.io);
             if (self.stopping.load(.acquire)) return error.Cancelled;
@@ -374,6 +452,7 @@ pub fn Controller(comptime Host: type) type {
             };
             self.gate.lockUncancelable(self.io);
             self.live = next;
+            if (capture) |view| view.* = self.retainLocked();
             self.high_water = @max(self.high_water, next.layout.len);
             if (merge != null) {
                 self.merges += 1;
@@ -398,6 +477,9 @@ pub fn Controller(comptime Host: type) type {
                         return;
                     }
                     if (self.live.layout.planMerge(self.drained)) |plan| break plan;
+                    if (self.drained and self.live.layout.len == 1 and
+                        self.recluster_generation == self.live.layout.runs[0].generation)
+                        break Plan{ .first = 0, .count = 1, .recluster = true };
                     if (self.drained) {
                         self.gate.unlock(self.io);
                         return;
@@ -458,6 +540,32 @@ const Fixture = struct {
     }
 };
 
+test "HBC geometry retains the four-run publication through immediate consolidation" {
+    const io = std.testing.io;
+    var host = Fixture{ .io = io };
+    var service = Controller(Fixture){ .io = io, .host = &host, .live = .{ .layout = .{ .epoch = 1 } } };
+    var inputs: [4]Fixture.Run = @splat(.{});
+    for (0..3) |i| try service.publish(&inputs[i], .{ .start = i * 10, .end = i * 10 + 10, .generation = 0 }, 1, null);
+    var before = try service.appendAndPin(&inputs[3], .{ .start = 30, .end = 40, .generation = 0 }, 1);
+
+    defer service.live.release(&host);
+    defer before.release(&host);
+    // The worker can publish a four-way merge before drain or the
+    // querying thread's next instruction. Reproduce that order directly.
+    {
+        var basis = service.pin();
+        defer basis.release(&host);
+        const plan = basis.layout.planMerge(false) orelse return error.MissingMerge;
+        try service.publish(&host.merged[0], .{ .start = 0, .end = 40, .generation = 0 }, 1, .{ .view = &basis, .plan = plan });
+    }
+    try std.testing.expectEqual(@as(usize, 1), service.live.items().len);
+    try std.testing.expectEqual(@as(usize, 4), before.items().len);
+    for (&inputs, before.items()) |*input, pinned| {
+        try std.testing.expect(input == pinned and input.retired.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), input.refs.load(.acquire));
+    }
+}
+
 test "pinned reader and new append survive a paused worker and failed manifest" {
     for ([_]bool{ false, true }) |inject| {
         const io = std.testing.io;
@@ -504,7 +612,8 @@ test "failed manifest fences already admitted appends" {
     var candidate = Fixture.Run{};
     defer host.release(&candidate);
     const span = Span{ .start = 0, .end = 10, .generation = 0 };
-    try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
+    try std.testing.expectError(error.InterruptedPublication, service.appendAndPin(&candidate, span, 1));
+    try std.testing.expectEqual(@as(usize, 1), candidate.refs.load(.acquire));
     host.fail = false;
     try std.testing.expectError(error.InterruptedPublication, service.publish(&candidate, span, 1, null));
     try std.testing.expectError(error.InterruptedPublication, service.waitForSlot());

@@ -1461,8 +1461,11 @@ pub const TracingCompute = struct {
         const tc = fromCtx(ctx);
         return tc.makeHandle(try @import("temporal_program.zig").depthwiseCausal(&tc.graph, nodeIdFromCT(input), nodeIdFromCT(weight), rows, dim, kernel));
     }
-    fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!CT {
+    fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!?CT {
         const tc = fromCtx(ctx);
+        // The traced program is one zero-state sequence with no output
+        // projection; packed sequences and the fused projection decline.
+        if (request.segmentCount() != 1 or request.projection != null) return null;
         var nodes: [8]NodeId = undefined;
         inline for (.{ "mixed", "z", "beta", "a", "conv_weight", "a_log", "dt_bias", "norm_weight" }, 0..) |field, i| nodes[i] = nodeIdFromCT(@field(request, field));
         return tc.makeHandleExact(try @import("gated_delta_program.zig").emit(&tc.graph, nodes, request.geometry, request.kernel, request.eps));

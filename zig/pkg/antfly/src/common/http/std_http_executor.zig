@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
+const wire = @import("httpx_request.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 const std_http_listener = @import("antfly_local_sources").common_http_std_http_listener;
 const threaded_connect_io = @import("antfly_local_sources").common_threaded_connect_io;
@@ -32,11 +33,16 @@ pub const StdHttpExecutorConfig = struct {
     /// permanently growing the owned Threaded executor without bound.
     io_concurrent_limit: u32 = std_http_listener.default_process_io_concurrent_limit,
     keep_alive: bool = false,
+    /// Retain sockets in the resolved HTTP client when keep-alive is enabled.
+    reuse_resolved_connections: bool = false,
     /// Resolve host names before opening a concrete IP socket. Zig 0.16's
     /// `HostName.connect` can corrupt its nested lookup future when a winning
     /// connection cancels the remaining attempts. This transport avoids that
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
+    tls_key_exchange: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
+    /// An absolute PEM path replaces the platform trust roots for this transport.
+    tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
     /// disabled for Kubernetes headless Services: an old Pod can remain
     /// connectable after the Service authority has moved to a new endpoint.
@@ -51,6 +57,12 @@ pub const StdHttpExecutorConfig = struct {
     /// Proactively retire pooled HTTP/1.1 connections before a server-side
     /// keep-alive cap closes them. 0 means unlimited client-side reuse.
     max_requests_per_connection: u32 = 32,
+
+    fn usesHttpx(self: StdHttpExecutorConfig, uri: []const u8) bool {
+        // The direct std.http path cannot enforce the negotiated TLS group.
+        return self.resolve_before_connect or self.tls_key_exchange.requiresTls() or
+            self.tls_ca_file != null or !std.ascii.startsWithIgnoreCase(uri, "http://");
+    }
 };
 
 pub const StdHttpExecutor = struct {
@@ -218,7 +230,7 @@ pub const StdHttpExecutor = struct {
             effective_req.timeout_ms = self.cfg.request_timeout_ms;
         if (effective_req.cancellation) |cancellation| if (cancellation.isCancelled())
             return error.Cancelled;
-        if (self.cfg.resolve_before_connect or
+        if (self.cfg.usesHttpx(req.uri) or
             effective_req.timeout_ms != null or effective_req.cancellation != null)
         {
             // The httpx transport owns an interruptible request task and can
@@ -245,23 +257,8 @@ pub const StdHttpExecutor = struct {
         var client = httpx.Client.initWithConfig(std.heap.page_allocator, io, config);
         defer client.deinit();
 
-        const extra_count = @as(usize, @intFromBool(req.content_type != null)) +
-            @as(usize, @intFromBool(req.authorization != null));
-        const header_pairs = try alloc.alloc([2][]const u8, req.headers.len + extra_count);
+        const header_pairs = try wire.requestHeaders(alloc, req);
         defer alloc.free(header_pairs);
-        var header_index: usize = 0;
-        if (req.content_type) |content_type| {
-            header_pairs[header_index] = .{ "content-type", content_type };
-            header_index += 1;
-        }
-        if (req.authorization) |authorization| {
-            header_pairs[header_index] = .{ "authorization", authorization };
-            header_index += 1;
-        }
-        for (req.headers) |header| {
-            header_pairs[header_index] = .{ header.name, header.value };
-            header_index += 1;
-        }
 
         const Adapter = struct {
             alloc: std.mem.Allocator,
@@ -289,25 +286,9 @@ pub const StdHttpExecutor = struct {
             }
         };
         var adapter = Adapter{ .alloc = alloc, .downstream = downstream };
-        const method: httpx.Method = switch (req.method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-        };
-        if (req.delivery_tracker) |tracker| tracker.markMayHaveBeenSent();
-        var response = try client.requestToWriter(method, req.uri, .{
-            .headers = header_pairs,
-            .max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null,
-            .body = if (req.body.len == 0) null else req.body,
-            .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
-            .cancellation = if (req.cancellation) |cancellation| blk: {
-                const token_value = cancellation.token();
-                break :blk httpx.CancellationToken.fromCallback(token_value.ptr, token_value.is_cancelled_fn);
-            } else null,
-            .follow_redirects = false,
-        }, &adapter, null, null);
+        var options = wire.requestOptions(req, header_pairs);
+        options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null;
+        var response = try client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null);
         defer response.deinit();
         try downstream.flush();
     }
@@ -357,6 +338,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -365,7 +347,7 @@ pub const StdHttpExecutor = struct {
 
         var response = request.receiveHead(&.{}) catch |err| {
             if (err == error.ReadFailed) return request.connection.?.getReadError() orelse error.InvalidResponse;
-            if (err == error.HttpRequestTruncated) return error.InvalidResponse;
+            if (err == error.HttpRequestTruncated) return error.UpstreamResponseTruncated;
             return err;
         };
         const response_limit = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else std.math.maxInt(usize);
@@ -407,7 +389,7 @@ pub const StdHttpExecutor = struct {
     }
 
     fn executeTransport(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
-        if (self.cfg.resolve_before_connect) return try self.executeResolved(alloc, req);
+        if (self.cfg.usesHttpx(req.uri)) return try self.executeResolved(alloc, req);
         return try self.executeDirect(alloc, req);
     }
 
@@ -424,47 +406,12 @@ pub const StdHttpExecutor = struct {
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.resolved_client else &local_client;
 
-        const extra_count = @as(usize, @intFromBool(req.content_type != null)) +
-            @as(usize, @intFromBool(req.authorization != null));
-        const header_pairs = try alloc.alloc([2][]const u8, req.headers.len + extra_count);
+        const header_pairs = try wire.requestHeaders(alloc, req);
         defer alloc.free(header_pairs);
-        var header_index: usize = 0;
-        if (req.content_type) |content_type| {
-            header_pairs[header_index] = .{ "content-type", content_type };
-            header_index += 1;
-        }
-        if (req.authorization) |authorization| {
-            header_pairs[header_index] = .{ "authorization", authorization };
-            header_index += 1;
-        }
-        for (req.headers) |header| {
-            header_pairs[header_index] = .{ header.name, header.value };
-            header_index += 1;
-        }
 
-        const method: httpx.Method = switch (req.method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-        };
-        // The resolved client owns URI parsing, connection establishment,
-        // transmission, and response receipt behind one opaque call. Local
-        // header construction above can still prove `not_sent`; once this
-        // boundary is crossed, any error must conservatively assume delivery.
-        if (req.delivery_tracker) |tracker| tracker.markMayHaveBeenSent();
-        var response = try client.request(method, req.uri, .{
-            .headers = header_pairs,
-            .max_response_size = req.responseLimit(self.cfg.max_response_bytes),
-            .body = if (req.body.len == 0) null else req.body,
-            .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
-            .cancellation = if (req.cancellation) |cancellation| blk: {
-                const token_value = cancellation.token();
-                break :blk httpx.CancellationToken.fromCallback(token_value.ptr, token_value.is_cancelled_fn);
-            } else null,
-            .follow_redirects = false,
-        });
+        var options = wire.requestOptions(req, header_pairs);
+        options.max_response_size = req.responseLimit(self.cfg.max_response_bytes);
+        var response = try client.request(wire.requestMethod(req.method), req.uri, options);
         defer response.deinit();
 
         const content_type = if (response.contentType()) |value|
@@ -521,8 +468,10 @@ pub const StdHttpExecutor = struct {
             .retry_policy = .{ .max_retries = 0 },
             .redirect_policy = .{ .follow_redirects = false },
             .max_response_size = cfg.max_response_bytes,
-            .keep_alive = false,
+            .keep_alive = cfg.keep_alive and cfg.reuse_resolved_connections,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
+            .tls_key_exchange = cfg.tls_key_exchange,
+            .tls_ca_file = cfg.tls_ca_file,
         };
     }
 
@@ -736,6 +685,7 @@ pub const StdHttpExecutor = struct {
         const request_keep_alive = self.reserveRequestKeepAlive();
         var request = try std.http.Client.request(client, method, uri, .{
             .extra_headers = extra_headers.items,
+            .redirect_behavior = .unhandled,
             .keep_alive = request_keep_alive,
         });
         defer request.deinit();
@@ -748,7 +698,7 @@ pub const StdHttpExecutor = struct {
 
         var response = request.receiveHead(&.{}) catch |err| {
             if (err == error.ReadFailed) return request.connection.?.getReadError() orelse error.InvalidResponse;
-            if (err == error.HttpRequestTruncated) return error.InvalidResponse;
+            if (err == error.HttpRequestTruncated) return error.UpstreamResponseTruncated;
             return err;
         };
         const response_limit = req.responseLimit(self.cfg.max_response_bytes);
@@ -888,7 +838,7 @@ fn ensureDirectResponseComplete(request: *std.http.Client.Request) !void {
     switch (request.reader.state) {
         .body_remaining_content_length, .body_remaining_chunk_len => {
             if (request.connection) |connection| connection.closing = true;
-            return error.InvalidResponse;
+            return error.UpstreamResponseTruncated;
         },
         else => {},
     }
@@ -901,13 +851,13 @@ fn ensureDirectResponseComplete(request: *std.http.Client.Request) !void {
 fn responseBodyReadError(err: anyerror, body_error: ?std.http.Reader.BodyError) anyerror {
     if (err != error.ReadFailed) return err;
     return switch (body_error orelse return error.InvalidResponse) {
-        error.HttpChunkTruncated => error.InvalidResponse,
+        error.HttpChunkTruncated => error.UpstreamResponseTruncated,
         else => |cause| cause,
     };
 }
 
 test "std http body failures retain framing cause without mutation delivery proof" {
-    try std.testing.expectEqual(error.InvalidResponse, responseBodyReadError(error.ReadFailed, error.HttpChunkTruncated));
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, responseBodyReadError(error.ReadFailed, error.HttpChunkTruncated));
     try std.testing.expectEqual(error.HttpChunkInvalid, responseBodyReadError(error.ReadFailed, error.HttpChunkInvalid));
     try std.testing.expectEqual(error.HttpHeadersOversize, responseBodyReadError(error.ReadFailed, error.HttpHeadersOversize));
     try std.testing.expectEqual(error.InvalidResponse, responseBodyReadError(error.ReadFailed, null));
@@ -1042,13 +992,13 @@ test "std http executor rejects truncated response without replaying a delivered
         };
         if (streaming) {
             var sink: Sink = .{};
-            try std.testing.expectError(error.InvalidResponse, executor.executor().executeStream(std.testing.allocator, request, .{
+            try std.testing.expectError(error.UpstreamResponseTruncated, executor.executor().executeStream(std.testing.allocator, request, .{
                 .ptr = &sink,
                 .vtable = &.{ .start = Sink.start, .write_all = Sink.write, .flush = Sink.flush },
             }));
             try std.testing.expect(!sink.flushed);
         } else {
-            try std.testing.expectError(error.InvalidResponse, executor.executor().execute(std.testing.allocator, request));
+            try std.testing.expectError(error.UpstreamResponseTruncated, executor.executor().execute(std.testing.allocator, request));
         }
         try std.testing.expect(Inject.reads.load(.monotonic) >= 2);
         try std.testing.expectEqual(@as(usize, 1), Inject.writes.load(.monotonic));
@@ -1067,6 +1017,14 @@ test "std http executor exports request Io for retained read connection admissio
     try receiver.io().randomSecure(&nonce);
     try std.testing.expect(!std.mem.allEqual(u8, &nonce, 0));
     try std.testing.expect(source.monotonicNs() != 0);
+}
+
+test "default HTTPS executor enforces hybrid exchange for buffered and streamed requests" {
+    const config: StdHttpExecutorConfig = .{};
+    try std.testing.expectEqual(.hybrid_on_tls, config.tls_key_exchange);
+    try std.testing.expect(config.usesHttpx("https://localhost"));
+    try std.testing.expect(config.usesHttpx("HTTPS://localhost"));
+    try std.testing.expect(!config.usesHttpx("http://localhost"));
 }
 
 test "std http executor module compiles" {
@@ -1271,7 +1229,7 @@ test "std http executor forwards only end-to-end request headers" {
     try std.testing.expect(shouldForwardRequestHeader(&headers, headers[7].name));
 }
 
-test "resolved std http executor preserves delivery provenance across opaque exchange" {
+test "resolved std http executor preserves delivery provenance across network admission and response copy" {
     const App = struct {
         calls: std.atomic.Value(usize) = .init(0),
 
@@ -1300,6 +1258,9 @@ test "resolved std http executor preserves delivery provenance across opaque exc
     defer std.testing.allocator.free(uri);
 
     var executor = StdHttpExecutor.init(std.testing.allocator, .{
+        // Match the QuePaxa peer path with room for one controlled
+        // request and its network task, including post-send failures.
+        .io_concurrent_limit = 2,
         .resolve_before_connect = true,
     });
     defer executor.deinit();
@@ -1319,8 +1280,26 @@ test "resolved std http executor preserves delivery provenance across opaque exc
     try std.testing.expectEqual(common.RequestDeliveryTracker.State.not_sent, setup_delivery.load());
     try std.testing.expectEqual(@as(usize, 0), app.calls.load(.acquire));
 
+    // The controlled task is admitted, but no worker remains to send.
+    // The same request is safe to submit again with capacity available.
+    var saturated = StdHttpExecutor.init(std.testing.allocator, .{
+        .resolve_before_connect = true,
+        .io_concurrent_limit = 1,
+    });
+    defer saturated.deinit();
+    var refused: common.RequestDeliveryTracker = .{};
+    try std.testing.expectError(error.ConcurrencyUnavailable, saturated.executor().execute(std.testing.allocator, .{
+        .method = .POST,
+        .uri = uri,
+        .body = "{}",
+        .timeout_ms = 1000,
+        .delivery_tracker = &refused,
+    }));
+    try std.testing.expectEqual(.not_sent, refused.load());
+    try std.testing.expectEqual(@as(usize, 0), app.calls.load(.acquire));
+
     // The second caller allocation copies the response content type. Failing
-    // it proves that the opaque exchange completed before response ownership
+    // it proves that the exchange completed before response ownership
     // could be transferred, so replay must remain forbidden.
     var response_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
     var response_delivery: common.RequestDeliveryTracker = .{};
@@ -1400,6 +1379,17 @@ test "std http executor streams response metadata and body past buffered limit" 
     const uri = try listener.baseUri(std.testing.allocator);
     defer std.testing.allocator.free(uri);
 
+    for ([_]httpx.tls.KeyExchangePolicy{ .require_hybrid, .require_mlkem1024 }) |policy| {
+        var strict = StdHttpExecutor.init(std.testing.allocator, .{ .tls_key_exchange = policy });
+        defer strict.deinit();
+        const request = common.HttpRequest{ .method = .GET, .uri = uri };
+        var capture = Capture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.executor().execute(std.testing.allocator, request));
+        try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, strict.executor().executeStream(std.testing.allocator, request, capture.writer()));
+        try std.testing.expectEqual(@as(usize, 0), capture.starts);
+    }
+
     for ([_]bool{ false, true }) |resolve_before_connect| {
         var executor = StdHttpExecutor.init(std.testing.allocator, .{
             .max_response_bytes = 16,
@@ -1409,11 +1399,13 @@ test "std http executor streams response metadata and body past buffered limit" 
         var capture = Capture{ .alloc = std.testing.allocator };
         defer capture.deinit();
 
+        var delivery: common.RequestDeliveryTracker = .{};
         try std.testing.expect((try executor.executor().executeStream(
             std.testing.allocator,
-            .{ .method = .GET, .uri = uri },
+            .{ .method = .GET, .uri = uri, .delivery_tracker = &delivery },
             capture.writer(),
         )).?);
+        try std.testing.expectEqual(.may_have_been_sent, delivery.load());
         try std.testing.expectEqual(@as(u16, 200), capture.status);
         try std.testing.expectEqual(@as(usize, 1), capture.starts);
         try std.testing.expect(capture.writes > 1);
@@ -1729,7 +1721,12 @@ test "distributed SQL resolved RPCs overlap with independent deadlines and cance
     defer std.testing.allocator.free(base);
     const slow_uri = try std.fmt.allocPrint(std.testing.allocator, "{s}/slow", .{std.mem.trimEnd(u8, base, "/")});
     defer std.testing.allocator.free(slow_uri);
-    var executor = StdHttpExecutor.init(std.testing.allocator, .{ .resolve_before_connect = true, .connect_timeout_ms = 2000 });
+    var executor = StdHttpExecutor.init(std.testing.allocator, .{
+        .resolve_before_connect = true,
+        .connect_timeout_ms = 2000,
+        // Each RPC owns one controlled request and one network task.
+        .io_concurrent_limit = 4,
+    });
     defer executor.deinit();
     const Job = struct {
         executor: common.RequestExecutor,

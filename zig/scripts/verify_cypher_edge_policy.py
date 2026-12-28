@@ -45,15 +45,26 @@ def main():
         deadline = time.monotonic() + 90
         while True:
             result = call(
-                "/sql", {"statement": statement}, accepted=(200, 201, 202, 204, 409)
+                "/sql",
+                {"statement": statement},
+                accepted=(200, 201, 202, 204, 409, 503),
             )
-            if result.get("code") != "40001":
-                assert "code" not in result, result
+            code = result.get("code")
+            if code is None:
                 return result
-            # The SQL contract explicitly reports a noncommitted statement.
-            # Fresh replicated owners can need time for route admission.
+            # Only a definite conflict or a precommit read refusal can be
+            # retried. Keep unknown mutation outcomes visible to the test.
             assert (
-                result.get("retryable") and result.get("transaction_status") == "idle"
+                result.get("retryable") is True
+                and result.get("transaction_status") == "idle"
+                and (
+                    code == "40001"
+                    or (
+                        code == "53300"
+                        and "statement read is temporarily unavailable"
+                        in result.get("message", "")
+                    )
+                )
             ), result
             assert time.monotonic() < deadline, result
             time.sleep(0.2)

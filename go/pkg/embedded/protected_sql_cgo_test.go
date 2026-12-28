@@ -1,0 +1,305 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build cgo && libantfly
+
+package embedded
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestProtectedColumnFrame(t *testing.T) {
+	p := protectedColumns{Fields: []string{"a", "b"}}
+	cells := map[string][]byte{"a": {}, "b": make([]byte, columnLimit-len(columnMagic)-8)}
+	frame, err := p.encode(cells)
+	if err != nil || len(frame) != columnLimit {
+		t.Fatalf("frame size %d: %v", len(frame), err)
+	}
+	values, err := p.decode(frame)
+	if err != nil || len(values) != 2 || cap(values["a"]) != 0 || !bytes.Equal(cells["b"], values["b"]) {
+		t.Fatal("invalid frame round trip")
+	}
+	cells["b"] = append(cells["b"], 1)
+	if _, err := p.encode(cells); err == nil {
+		t.Fatal("oversize frame accepted")
+	}
+	for _, bad := range [][]byte{frame[:4], frame[:7], frame[:len(frame)-1], append(frame[:9:9], frame[5:9]...), []byte("AFPC1\x01\x00\x00x"), []byte("AFPC1\x01\x00\x00b\x01\x00\x00a")} {
+		if _, err := p.decode(bad); err == nil {
+			t.Fatal("invalid private column frame accepted")
+		}
+	}
+}
+
+func TestProtectedSQLColumnGrants(t *testing.T) {
+	dir := t.TempDir()
+	options, secret := protectedAuthority(t, dir)
+	db, err := OpenWithOptions(filepath.Join(dir, "db"), OpenOptions{Storage: StorageDirectory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.ConfigureProtectedTables(options, secret); err != nil {
+		t.Fatal(err)
+	}
+	reader, writer, attachment, notes := strings.Repeat("1", 32), strings.Repeat("2", 32), strings.Repeat("3", 32), strings.Repeat("4", 32)
+	policy := fmt.Sprintf(`{"fields":["attachment","notes"],"read_role":"%s","write_role":"%s","decrypt_roles":["%s","%s"]}`, reader, writer, attachment, notes)
+	stmt := "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL, attachment BYTEA NOT NULL) WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='" + policy + "')"
+	req, _ := json.Marshal(map[string]string{"statement": stmt})
+	if _, err := db.SQLJSON(req); err != nil {
+		t.Fatal(err)
+	}
+	table := db.ProtectedTable("reports")
+	write := protectedProof(t, table, secret, "write", true, writer)
+	read := protectedProof(t, table, secret, "read", true, reader)
+	notesOnly := protectedProof(t, table, secret, "read", true, reader, notes)
+	first := protectedSQLProjection(t, table, secret, 1, reader, attachment, notes)
+	data := []byte{0, 255, 32}
+	public := []byte(`{"visits":4}`)
+	if err := table.PutColumns(write, "item", public, map[string][]byte{"notes": data}); err == nil {
+		t.Fatal("accepted incomplete row")
+	}
+	if err := table.PutColumns(write, "item", public, map[string][]byte{"notes": data, "attachment": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if _, cells, err := table.GetColumns(read, "item", false); err != nil || cells != nil {
+		t.Fatalf("public read: %v", err)
+	}
+	if _, cells, err := table.GetColumns(notesOnly, "item", true); err != nil || len(cells) != 1 || !bytes.Equal(cells["notes"], data) {
+		t.Fatalf("notes projection: %v", err)
+	}
+	if _, cells, err := table.GetColumns(first, "item", true); err != nil || len(cells) != 1 || cells["attachment"] == nil || len(cells["attachment"]) != 0 {
+		t.Fatalf("empty attachment: %v", err)
+	}
+	if result, err := table.SelectJSON(notesOnly, "SELECT * FROM reports", nil); err != nil || bytes.Contains(result, []byte("notes")) || bytes.Contains(result, []byte("attachment")) {
+		t.Fatalf("public columns: %v", err)
+	}
+	const query = "SELECT notes, octet_length(notes) FROM reports WHERE visits=$1"
+	params := []byte("[4]")
+	if _, err := table.SelectJSON(notesOnly, query, params); err == nil {
+		t.Fatal("public SQL admitted private column")
+	}
+	for _, grant := range [][]byte{read, first} {
+		if _, err := table.SelectDecryptedJSON(grant, "SELECT visits FROM reports WHERE octet_length(notes)>0", nil); err == nil {
+			t.Fatal("private predicate admitted")
+		}
+	}
+	result, err := table.SelectDecryptedJSON(notesOnly, query, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(result)
+	var got struct{ Rows [][]string }
+	if json.Unmarshal(result, &got) != nil || len(got.Rows) != 1 || len(got.Rows[0]) != 2 || got.Rows[0][0] != `\x00ff20` || got.Rows[0][1] != "3" {
+		t.Fatal("unexpected private query result")
+	}
+	if err := db.SetProtectedTableRevisions(8, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.SelectDecryptedJSON(notesOnly, query, params); err == nil {
+		t.Fatal("revoked grant admitted")
+	}
+}
+
+func TestProtectedFieldRotation(t *testing.T) {
+	dir := t.TempDir()
+	cfg, secret := protectedAuthority(t, dir)
+	open := func() (*DB, *ProtectedTable) {
+		t.Helper()
+		db, err := OpenWithOptions(filepath.Join(dir, "db"), OpenOptions{Storage: StorageDirectory})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if err := db.ConfigureProtectedTables(cfg, secret); err != nil {
+			t.Fatal(err)
+		}
+		return db, db.ProtectedTable("reports")
+	}
+	db, table := open()
+	schema := []byte(`{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"writer","decrypt_role":"doctor"}}`)
+	if err := db.CreateTableJSON("reports", schema); err != nil {
+		t.Fatal(err)
+	}
+	write := protectedProof(t, table, secret, "write", false, "writer")
+	for _, key := range []string{"a", "b", "c"} {
+		if err := table.Put(write, key, []byte(`{"notes":"protected","n":1}`), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := table.KeyDependenciesJSON(make([]byte, 32)); err == nil {
+		t.Fatal("wrong operator admitted")
+	}
+	if _, err := table.RetiredKeyDependenciesJSON(secret, ""); err == nil {
+		t.Fatal("active file accepted as a predecessor")
+	}
+	before, err := table.KeyDependenciesJSON(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type digests struct {
+		FileHash  string `json:"file_envelope_sha256"`
+		FieldHash string `json:"field_envelope_sha256"`
+	}
+	var current struct {
+		ID   string  `json:"file_id"`
+		Keys digests `json:"key_dependencies"`
+	}
+	if json.Unmarshal(before, &current) != nil || current.ID == "" {
+		t.Fatal("missing file identity")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"field_keyring", "file_keyring"} {
+		path := filepath.Join(dir, name)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := make([]byte, 32)
+		rand.Read(key)
+		raw = bytes.Replace(raw, []byte("]}"), []byte(`,{"id":"next","key":"`+hex.EncodeToString(key)+`"}]}`), 1)
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, table = open()
+	for _, expected := range []string{"true", "false"} {
+		changed, err := table.RewrapKeyJSON(secret, []byte(`{"scope":"field","key_id":"next"}`))
+		if err != nil || string(changed) != expected {
+			t.Fatalf("field rewrap: %v, changed=%s", err, changed)
+		}
+	}
+	req := []byte(fmt.Sprintf(`{"operation_id":"1234567890abcdef1234567890abcdef","expected_file_id":"%s","file_key_id":"next","field_key_id":"next","max_rows":1}`, current.ID))
+	var progress struct {
+		Copied   int `json:"rows_copied"`
+		Complete bool
+		ID       string `json:"file_id"`
+	}
+	for step := 0; step < 5; step++ {
+		out, err := table.RekeyFieldJSON(secret, req)
+		if err != nil || json.Unmarshal(out, &progress) != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		if step == 0 {
+			if progress.Copied != 1 || progress.Complete {
+				t.Fatal("unbounded copy")
+			}
+			inventory, err := table.FileInventoryJSON(secret)
+			if err != nil || !bytes.Contains(inventory, []byte(`"pending"`)) {
+				t.Fatalf("pending generation: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, table = open()
+		}
+		if progress.Complete {
+			break
+		}
+	}
+	if !progress.Complete || progress.Copied != 3 || progress.ID == current.ID {
+		t.Fatal("rotation incomplete")
+	}
+	if err := table.VerifyRetiredFile(secret, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.RetiredKeyDependenciesJSON(make([]byte, 32), ""); err == nil {
+		t.Fatal("wrong operator admitted for retired dependencies")
+	}
+	if _, err := table.RetiredKeyDependenciesJSON(secret, strings.Repeat("a", 32)); err == nil {
+		t.Fatal("unrecorded generation accepted")
+	}
+	retained, err := table.RetiredKeyDependenciesJSON(secret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type descriptor struct {
+		Reference string `json:"key_reference"`
+	}
+	var historical struct {
+		ID   string `json:"file_id"`
+		Keys struct {
+			digests
+			File  descriptor `json:"file"`
+			Field descriptor `json:"field"`
+		} `json:"key_dependencies"`
+	}
+	if err := json.Unmarshal(retained, &historical); err != nil {
+		t.Fatal(err)
+	}
+	// The predecessor had already rewrapped the field key when the file rotated.
+	if historical.ID != current.ID || historical.Keys.File.Reference != "key" || historical.Keys.Field.Reference != "next" {
+		t.Fatal("retained descriptors do not match the generation at cutover")
+	}
+	if _, err := table.ReclaimRetiredFileJSON(secret, "", make([]byte, 32)); err == nil {
+		t.Fatal("unverified reclaim accepted")
+	}
+	if err := table.VerifyRetiredFile(secret, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Pin the exact predecessor recorded by the authenticated cutover.
+	enrollment, err := table.PolicyJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Retired struct {
+			Files []struct {
+				Keys struct {
+					Digest []byte `json:"file_envelope_sha256"`
+				}
+			}
+		} `json:"retired_generations"`
+	}
+	if json.Unmarshal(enrollment, &policy) != nil || len(policy.Retired.Files) != 1 {
+		t.Fatal("missing predecessor")
+	}
+	digest := policy.Retired.Files[0].Keys.Digest
+	if len(digest) != 32 {
+		t.Fatal("missing envelope digest")
+	}
+	if historical.Keys.FileHash != hex.EncodeToString(digest) || historical.Keys.FileHash != current.Keys.FileHash ||
+		len(historical.Keys.FieldHash) != 64 || historical.Keys.FieldHash == current.Keys.FieldHash {
+		t.Fatal("retained envelope digests do not match field rewrap and signed file cutover")
+	}
+	for _, expected := range []string{"true", "false"} {
+		removed, err := table.ReclaimRetiredFileJSON(secret, "", digest)
+		if err != nil || string(removed) != expected {
+			t.Fatalf("retired generation removal: %v, removed=%s", err, removed)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, table = open()
+	if _, err := table.RetiredKeyDependenciesJSON(secret, ""); err == nil {
+		t.Fatal("reported dependencies for a reclaimed file")
+	}
+	grant := protectedProof(t, table, secret, "read", false, "reader", "doctor")
+	row, _, err := table.Get(grant, "c", true)
+	if err != nil || !bytes.Contains(row, []byte("protected")) {
+		t.Fatalf("read successor: %v", err)
+	}
+}

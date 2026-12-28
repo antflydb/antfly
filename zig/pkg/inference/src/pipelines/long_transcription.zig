@@ -311,11 +311,16 @@ fn transcribeLongObserved(
             continue;
         }
         // A transcriber that can start on the following window while this
-        // one decodes is told which it is.
-        if (comptime @hasDecl(switch (@typeInfo(@TypeOf(transcriber))) {
+        // one decodes is told which it is; one that decodes several windows
+        // together is told the next few.
+        const TranscriberType = switch (@typeInfo(@TypeOf(transcriber))) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(transcriber),
-        }, "expectNext")) transcriber.expectNext(nextWindow(samples, windows[index + 1 ..], options));
+        };
+        if (comptime @hasDecl(TranscriberType, "expectAhead")) {
+            var ahead: [TranscriberType.max_ahead][]const f32 = undefined;
+            transcriber.expectAhead(ahead[0..nextWindows(samples, windows[index + 1 ..], options, &ahead)]);
+        } else if (comptime @hasDecl(TranscriberType, "expectNext")) transcriber.expectNext(nextWindow(samples, windows[index + 1 ..], options));
         // Only the source-sample check establishes verified silence. A model
         // no-speech prediction over a window with activity is abstention.
         silent = false;
@@ -389,7 +394,10 @@ fn transcribeLongObserved(
         }
         if (options.condition_on_previous) {
             previous_tokens.clearRetainingCapacity();
-            try previous_tokens.appendSlice(allocator, kept_tokens);
+            // A window accepted at a high temperature does not condition
+            // the next one (openai-whisper's prompt reset): its text is
+            // the least reliable context.
+            if (result.temperature <= 0.5) try previous_tokens.appendSlice(allocator, kept_tokens);
         }
     }
 
@@ -433,6 +441,20 @@ fn resumeWithin(point: ?transcription.TranscribeResult.ResumePoint, window: Wind
 
 /// The first of `windows` the loop above transcribes: not empty and, when
 /// silent windows are skipped, not digital silence.
+/// The next windows with audio, up to `out.len`; how many.
+fn nextWindows(samples: []const f32, windows: []const Window, options: Options, out: [][]const f32) usize {
+    var count: usize = 0;
+    for (windows) |window| {
+        if (count == out.len) break;
+        const window_samples = samples[window.start..window.end];
+        if (window_samples.len == 0) continue;
+        if (options.skip_silent_windows and (audio.digitalSilence(window_samples) catch return count)) continue;
+        out[count] = window_samples;
+        count += 1;
+    }
+    return count;
+}
+
 fn nextWindow(samples: []const f32, windows: []const Window, options: Options) ?[]const f32 {
     for (windows) |window| {
         const window_samples = samples[window.start..window.end];
@@ -749,6 +771,38 @@ test "long transcription names the next transcribed window before each call" {
     try std.testing.expectEqual(ahead.inner.calls - 1, ahead.hints);
     try std.testing.expectEqual(ahead.hints, ahead.matched);
     try std.testing.expect(ahead.expected == null);
+}
+
+test "long transcription does not condition a window on one accepted at a high temperature" {
+    const allocator = std.testing.allocator;
+    const rate: u32 = 1000;
+    const samples = try allocator.alloc(f32, rate * 50);
+    defer allocator.free(samples);
+    @memset(samples, 0);
+    tone(samples, rate, 0, 50);
+    const Hot = struct {
+        inner: FakeTranscriber,
+        pub fn encodePromptText(self: *@This(), a: std.mem.Allocator, text: []const u8) ![]i32 {
+            return self.inner.encodePromptText(a, text);
+        }
+        pub fn lockLanguage(self: *@This(), code: []const u8) bool {
+            return self.inner.lockLanguage(code);
+        }
+        pub fn transcribePcmConditioned(self: *@This(), window: []const f32, sample_rate: u32, prefix: []const i32) !transcription.TranscribeResult {
+            var result = try self.inner.transcribePcmConditioned(window, sample_rate, prefix);
+            // The first window is accepted at a high temperature.
+            if (self.inner.calls == 1) result.temperature = 0.8;
+            return result;
+        }
+    };
+    var hot = Hot{ .inner = .{ .allocator = allocator } };
+    var result = try transcribeLong(allocator, &hot, samples, rate, .{ .max_window_s = 20, .initial_prompt = "Antfly Colony" });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 3), hot.inner.calls);
+    // The prompt alone after the hot window; the previous window's three
+    // tokens again after a greedy one.
+    try std.testing.expectEqual(@as(usize, 2), hot.inner.prefix_lens[1]);
+    try std.testing.expectEqual(@as(usize, 5), hot.inner.prefix_lens[2]);
 }
 
 test "long transcription conditions each window on the prompt and the previous window" {

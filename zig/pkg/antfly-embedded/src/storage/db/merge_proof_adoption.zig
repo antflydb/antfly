@@ -17,12 +17,17 @@
 //! carries only immutable evidence identity; followers recapture their local
 //! read sets and never accept donor positions or copied receipt bytes.
 const std = @import("std");
-const Digest = @import("artifact_publication.zig").Digest;
+const publication = @import("artifact_publication.zig");
+const proof_batch = @import("source_proof_batch.zig");
+const Digest = publication.Digest;
 const Attempt = @import("relational/integrity/handoff_contract.zig").MergeCopyAttempt;
 const pages = @import("merge_page_contract.zig");
 const merge = @import("merge_state.zig");
 const Namespace = @import("doc_identity_namespace.zig").Namespace;
 const ByteRange = @import("../byte_range.zig").ByteRange;
+const cursor_key = "\x00\x00__metadata__:merge_source_proof_cursor";
+const coverage_key = "\x00\x00__metadata__:merge_source_proof_coverage";
+const receipt_prefix = "\x00\x00__metadata__:merge_source_proof_adoption:";
 
 pub const Command = struct {
     transition_id: u64,
@@ -30,12 +35,208 @@ pub const Command = struct {
     source_pin: Digest,
     proof_digest: Digest,
     record_digest: Digest,
+    graph_rebinding: bool = false,
+
+    pub fn nativeJsonSkipField(self: Command, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "graph_rebinding")) and !self.graph_rebinding;
+    }
+
+    pub fn jsonStringify(self: Command, stream: anytype) !void {
+        try @import("relational/integrity/json.zig").write(self, stream);
+    }
 
     pub fn validate(self: Command) !void {
         if (self.transition_id == 0 or self.attempt.donor_term == 0 or self.attempt.sequence == 0 or
             std.mem.allEqual(u8, &self.source_pin, 0) or
             std.mem.allEqual(u8, &self.proof_digest, 0) or
             std.mem.allEqual(u8, &self.record_digest, 0)) return error.InvalidBatchRequest;
+    }
+};
+
+/// A receiver can advance past a witness only after the matching adoption
+/// receipt is durable. A new page, copy attempt, source cut, or local catalog
+/// invalidates the cursor and starts discovery at the beginning of that cut.
+pub const Frontier = struct {
+    identity: Digest,
+    after: ?Digest,
+    next: ?Command,
+
+    fn cursorIdentity(progress: pages.Progress, authority: publication.Authority) Digest {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly-merge-proof-cursor-v2");
+        hash.update(&coverageIdentity(progress));
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, authority.epoch, .big);
+        hash.update(&epoch);
+        hash.update(&authority.namespace);
+        hash.update(&authority.catalog_digest);
+        var result: Digest = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    fn readAfter(txn: anytype, identity: Digest) !?Digest {
+        const raw = txn.get(cursor_key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (raw.len != 64) return error.ArtifactCatalogCorrupt;
+        return if (std.mem.eql(u8, raw[0..32], &identity)) raw[32..64].* else null;
+    }
+
+    pub fn read(txn: anytype, progress: pages.Progress, authority: publication.Authority) !Frontier {
+        var result: Frontier = .{ .identity = cursorIdentity(progress, authority), .after = null, .next = null };
+        result.after = try readAfter(txn, result.identity);
+        const key = witnessKey(progress, result.after orelse @splat(0));
+        const prefix = key[0 .. key.len - 32];
+        var cursor = try txn.openPhysicalKeyCursorAdapter();
+        defer cursor.close();
+        var entry = try cursor.seekAtOrAfter(if (result.after != null) &key else prefix);
+        if (entry) |row| if (result.after != null and std.mem.eql(u8, row.key, &key)) {
+            entry = try cursor.next();
+        };
+        const row = entry orelse return result;
+        if (!std.mem.startsWith(u8, row.key, prefix)) return result;
+        if (row.key.len != key.len) return error.ArtifactCatalogCorrupt;
+        const proof_digest = row.key[prefix.len..][0..32].*;
+        const record_digest = try txn.get(&witnessKey(progress, proof_digest));
+        if (record_digest.len != 32) return error.ArtifactCatalogCorrupt;
+        result.next = .{
+            .transition_id = progress.transition_id,
+            .attempt = progress.attempt,
+            .source_pin = progress.source.pin_digest,
+            .proof_digest = proof_digest,
+            .record_digest = record_digest[0..32].*,
+        };
+        try result.next.?.validate();
+        return result;
+    }
+
+    /// Caller rechecks the current page under the apply lock. Recheck the
+    /// cursor and authority here so concurrent attempts cannot skip a witness.
+    pub fn advance(self: Frontier, txn: anytype, progress: pages.Progress, command: Command, authority: publication.Authority) !void {
+        var witness = command;
+        witness.graph_rebinding = false;
+        if (!std.meta.eql(self.next, @as(?Command, witness))) return;
+        if (!std.meta.eql(try publication.authority(txn), @as(?publication.Authority, authority)) or
+            !std.meta.eql(try readAfter(txn, self.identity), self.after) or
+            try Receipt.read(txn, command, authority) == null) return;
+        const raw = self.identity ++ command.proof_digest;
+        try txn.put(cursor_key, &raw);
+        if ((try Frontier.read(txn, progress, authority)).next == null)
+            try txn.put(coverage_key, &coverageIdentity(progress));
+    }
+};
+
+fn witnessKey(progress: pages.Progress, proof: Digest) @TypeOf(proof_batch.witnessKey(@splat(0), @splat(0), @splat(0))) {
+    var donor: publication.Namespace = undefined;
+    @import("doc_identity.zig").encodeNamespace(&donor, progress.source.namespace);
+    return proof_batch.witnessKey(donor, progress.source.pin_digest, proof);
+}
+
+fn coverageIdentity(progress: pages.Progress) Digest {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-merge-proof-coverage-v1");
+    var numbers: [40]u8 = undefined;
+    std.mem.writeInt(u64, numbers[0..8], progress.transition_id, .big);
+    std.mem.writeInt(u64, numbers[8..16], progress.attempt.donor_term, .big);
+    std.mem.writeInt(u64, numbers[16..24], progress.attempt.sequence, .big);
+    std.mem.writeInt(u64, numbers[24..32], progress.sequence, .big);
+    std.mem.writeInt(u64, numbers[32..40], progress.tail_sequence, .big);
+    hash.update(&numbers);
+    hash.update(&@import("online_source_contract.zig").namespaceBytes(progress.receiver_namespace));
+    hash.update(&progress.last_digest);
+    hash.update(&progress.source.pin_digest);
+    var result: Digest = undefined;
+    hash.final(&result);
+    return result;
+}
+
+/// The coverage record survives a later catalog change. It certifies the
+/// past adoption of every witness at this exact page, which is immutable
+/// once the donor's final tail has applied. Catalog checks still govern
+/// whether an individual adopted artifact can serve a live query.
+pub fn completion(txn: anytype, progress: pages.Progress, final_cut: Digest) !?Digest {
+    const identity = coverageIdentity(progress);
+    const raw = txn.get(coverage_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    const covered = if (raw) |value| blk: {
+        if (value.len != identity.len) return error.ArtifactCatalogCorrupt;
+        break :blk std.mem.eql(u8, value, &identity);
+    } else false;
+    if (!covered) {
+        const lower = witnessKey(progress, @splat(0));
+        if (try txn.hasPrefix(lower[0 .. lower.len - 32])) return null;
+    }
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-merge-proof-completion-v1");
+    hash.update(&identity);
+    hash.update(&final_cut);
+    var result: Digest = undefined;
+    hash.final(&result);
+    return result;
+}
+
+pub fn validateCompletion(txn: anytype, progress: pages.Progress, finish: pages.Tail.Finish) !void {
+    const claimed = finish.adoption_end orelse return error.OnlineMergeProvenanceAdoptionRequired;
+    const actual = (try completion(txn, progress, finish.cut_digest)) orelse return error.OnlineMergeProvenanceAdoptionRequired;
+    if (!std.mem.eql(u8, &actual, &claimed)) return error.OnlineMergeProvenanceAdoptionRequired;
+}
+
+/// An ordered watermark also advances for stale commands. Only successful
+/// native adoption writes this receipt alongside the receiver proof.
+pub const Receipt = struct {
+    proof_digest: Digest,
+    term: u64,
+    index: u64,
+
+    const encoded_len = 80;
+
+    fn key(command: Command, authority: publication.Authority) [receipt_prefix.len + 112]u8 {
+        var identity: [24]u8 = undefined;
+        std.mem.writeInt(u64, identity[0..8], command.transition_id, .big);
+        std.mem.writeInt(u64, identity[8..16], command.attempt.donor_term, .big);
+        std.mem.writeInt(u64, identity[16..24], command.attempt.sequence, .big);
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, authority.epoch, .big);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(&epoch);
+        hash.update(&command.proof_digest);
+        hash.update(&command.record_digest);
+        hash.update(&authority.catalog_digest);
+        var digest: Digest = undefined;
+        hash.final(&digest);
+        return receipt_prefix.* ++ authority.namespace ++ identity ++ command.source_pin ++ digest;
+    }
+
+    pub fn read(txn: anytype, command: Command, authority: publication.Authority) !?Receipt {
+        const raw = txn.get(&key(command, authority)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (raw.len != encoded_len) return error.ArtifactCatalogCorrupt;
+        var checksum: Digest = undefined;
+        std.crypto.hash.Blake3.hash(raw[0..48], &checksum, .{});
+        if (!std.mem.eql(u8, raw[48..80], &checksum)) return error.ArtifactCatalogCorrupt;
+        const receipt: Receipt = .{
+            .proof_digest = raw[0..32].*,
+            .term = std.mem.readInt(u64, raw[32..40], .big),
+            .index = std.mem.readInt(u64, raw[40..48], .big),
+        };
+        if (receipt.term == 0 or receipt.index == 0 or
+            std.mem.allEqual(u8, &receipt.proof_digest, 0)) return error.ArtifactCatalogCorrupt;
+        return receipt;
+    }
+
+    pub fn stage(self: Receipt, txn: anytype, command: Command, authority: publication.Authority) !void {
+        var raw: [encoded_len]u8 = @splat(0);
+        raw[0..32].* = self.proof_digest;
+        std.mem.writeInt(u64, raw[32..40], self.term, .big);
+        std.mem.writeInt(u64, raw[40..48], self.index, .big);
+        std.crypto.hash.Blake3.hash(raw[0..48], raw[48..80], .{});
+        try txn.put(&key(command, authority), &raw);
     }
 };
 
@@ -93,7 +294,7 @@ pub const Fence = struct {
     }
 };
 
-pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, command: Command) !?Fence {
+pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, transition_id: u64, attempt: Attempt, source_pin: Digest) !?Fence {
     const state_raw = txn.get(merge.key) catch |err| {
         if (err == error.NotFound) return null;
         return err;
@@ -110,15 +311,15 @@ pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, co
     defer if (progress_owned) progress.deinit();
     const source = progress.value.source;
     if (!progress.value.receiver_namespace.eql(receiver) or !source.provenance_required or
-        !std.mem.eql(u8, &source.pin_digest, &command.source_pin) or
-        progress.value.transition_id != command.transition_id or
-        progress.value.attempt.order(command.attempt) != .eq or
+        !std.mem.eql(u8, &source.pin_digest, &source_pin) or
+        progress.value.transition_id != transition_id or
+        progress.value.attempt.order(attempt) != .eq or
         !merge.copyAllowed(state, .{
             .transition_id = progress.value.transition_id,
             .donor_group_id = progress.value.donor_group_id,
             .receiver_group_id = progress.value.receiver_group_id,
             .identity_namespace = receiver,
-            .copy_attempt = command.attempt,
+            .copy_attempt = attempt,
         })) return null;
     const state_copy = try alloc.dupe(u8, state_raw);
     errdefer alloc.free(state_copy);
@@ -129,6 +330,33 @@ pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, co
     state_owned = false;
     progress_owned = false;
     return fence;
+}
+
+pub fn prepare(alloc: std.mem.Allocator, txn: anytype, current: *const Fence, command: Command) !?proof_batch.PreparedAdoption {
+    var mapping = try proof_batch.ReceiverProducerPlan.initForMerge(alloc, txn, current.progress.value);
+    defer mapping.deinit();
+    var receiver_namespace: publication.Namespace = undefined;
+    var donor_namespace: publication.Namespace = undefined;
+    const identity = @import("doc_identity.zig");
+    identity.encodeNamespace(&receiver_namespace, current.progress.value.receiver_namespace);
+    identity.encodeNamespace(&donor_namespace, current.progress.value.source.namespace);
+    var candidate = (try proof_batch.prepareAdoption(alloc, txn, receiver_namespace, try current.donorRange(), command.source_pin, donor_namespace, command.proof_digest, &mapping)) orelse return null;
+    errdefer candidate.deinit(alloc);
+    if (candidate.candidate.donor.producer_kind == .graph and !try graphEnrollmentCurrent(alloc, txn, current.progress.value))
+        return error.ArtifactAdoptionUnsupported;
+    return candidate;
+}
+
+/// A copied output proof can be adopted only while the same receiver owns
+/// the active DAG domains certified for this copy attempt.
+pub fn graphEnrollmentCurrent(alloc: std.mem.Allocator, txn: anytype, progress: pages.Progress) !bool {
+    if (progress.source.dag_enrollment == null)
+        return !try @import("artifact_inventory.zig").requiresDagCohort(alloc, txn);
+    progress.source.requireDagReceiver(alloc, txn, progress.transition_id, progress.receiver_namespace, .materialized) catch |err| switch (err) {
+        error.OnlineSourceScopeChanged => return false,
+        else => return err,
+    };
+    return true;
 }
 
 /// A proof-adoption log entry is its own bounded control. Mixing it with row,

@@ -63,6 +63,13 @@ pub fn requested() bool {
 /// A segment then is one command buffer, as a Metal encoder frame is; an
 /// entry the frame refuses fails the segment, which reruns unframed. On by
 /// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
+/// `ANTFLY_INFERENCE_PLAN_CARRY_FRAMES=0` ends a command frame at every
+/// borrowed attention call again.
+fn carryFramesDisabled() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CARRY_FRAMES") orelse return false;
+    return std.mem.eql(u8, value, "0");
+}
+
 fn holdingFrames() bool {
     const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_METAL_FRAMES") orelse return true;
     return !std.mem.eql(u8, value, "0");
@@ -240,9 +247,58 @@ pub fn runDetached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     return runCached(allocator, backend, cache, plan_key, regions, Forward, context, Finish);
 }
 
+/// `runOnce` without recorded segment frames (CUDA graphs): a forward of a
+/// few long segments gains nothing from them, and entries that decline
+/// inside a capture keep their device paths. Command frames that only batch
+/// submissions (Metal) stay; the device arena still replays the forward's
+/// allocations.
+pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
+            return result;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false);
+}
+
+/// `runDetached` with options the caller chose (from `optionsFor`): a
+/// forward that takes the wrapped backend's tensors as inputs
+/// (`adopt_foreign`) or brings its own rewrites.
+pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype) !?ops.CT {
+    const Finish = struct {
+        fn keep(plan: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) !ops.CT {
+            _ = ctx;
+            return plan.detach(result) catch |err| {
+                forward.free(result);
+                return err;
+            };
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) void {
+            _ = ctx;
+            forward.free(result);
+        }
+    };
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+}
+
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true);
+}
+
+fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);
+    if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
+    // Without recorded segment frames, command frames carry across borrowed
+    // attention (Metal): one frame streams the forward instead of one each
+    // way around every attention layer.
+    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
     options.regions = regions;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on
@@ -250,6 +306,10 @@ fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *
     // eager embedding in the last bits.
     options.parallel_row_kernels = false;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+}
+
+fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     const plan = try cache.checkout(plan_key, backend, options);
     // Kept for the next request only after a forward that finished through
     // it; a failed or unsupported forward drops the plan.
@@ -779,6 +839,36 @@ test "plan compute without rewrites runs every node" {
     try std.testing.expectEqualSlices(f32, expected, actual);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.dead_nodes);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.fused_nodes);
+}
+
+test "plan compute keeps a weight prefetch hint inside the pending segment" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const plan = try PlanCompute.create(a, native.cb, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator) ![]f32 {
+            const x = try backend.fromFloat32Shape(&.{ 1, -2, 3, -4 }, &.{ 2, 2 });
+            defer backend.free(x);
+            const first = try backend.relu(x);
+            defer backend.free(first);
+            // A decode layer hints its next weights between its calls.
+            backend.prefetchWeightHint("model.layers.1.mlp.down_proj.weight", 64);
+            const second = try backend.add(first, first);
+            defer backend.free(second);
+            return backend.toFloat32(second, allocator);
+        }
+    };
+    plan.begin(3);
+    const values = try Forward.run(&cb, a);
+    defer a.free(values);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 2, 0, 6, 0 }, values);
+    // One segment, ended by the readback: the hint did not end one.
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.segments);
+    try std.testing.expectEqual(@as(u64, 0), plan.eager_by_op[@backingInt(compute.Op.prefetchWeightHint)]);
 }
 
 /// The native backend plus two optional entries it lacks, built from its
@@ -2178,6 +2268,86 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
     }
     try std.testing.expectEqual(8, planner.stats.ir_tensor_calls);
     try std.testing.expect(planner.stats.ir_reuses > 0);
+}
+
+test "plan compute CUDA defers packed gated delta and head norm M-RoPE with the eager results" {
+    if (comptime !@import("build_options").enable_cuda) return;
+    const a = std.testing.allocator;
+    try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
+    const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    device.glide.cuda = true;
+    device.lighton.cached_recurrent_gates = true;
+    const eager = device.computeBackend();
+    defer eager.deinit();
+    const planner = try PlanCompute.create(a, eager, .{ .frames = false });
+    defer planner.destroy();
+    const kh: usize = 16;
+    const vh: usize = 32;
+    const channels = (2 * kh + vh) * 128;
+    const width = vh * 128;
+    const lengths = [_]u32{ 300, 260 };
+    const n: usize = lengths[0] + lengths[1];
+    const segments = [_]u32{ 0, lengths[0], lengths[0], lengths[1] };
+    var host: [8][]f32 = undefined;
+    for (&host, [_]usize{ n * channels, n * width, n * vh, n * vh, channels * 4, vh, vh, 128 }, 0..) |*values, count, index| {
+        values.* = try a.alloc(f32, count);
+        for (values.*, 0..) |*v, i| v.* = switch (index) {
+            4 => @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.25,
+            5 => -1,
+            6 => -2,
+            7 => 1,
+            else => @sin(@as(f32, @floatFromInt(i + index * 17)) * 0.031) * 0.3,
+        };
+    }
+    defer for (host) |values| a.free(values);
+    // Head norm M-RoPE over interleaved query/gate heads: 3 rows of 2 heads.
+    const rows = 3;
+    const qg = try a.alloc(f32, rows * 2 * 512);
+    defer a.free(qg);
+    for (qg, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.019);
+    const positions = [_]u32{ 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+    var results: [2][2][]f32 = undefined;
+    for (0..2) |pass| {
+        const planned = pass == 1;
+        const cb = if (planned) planner.backend() else eager;
+        if (planned) planner.begin(91);
+        var tensors: [8]ops.CT = undefined;
+        for (&tensors, host, 0..) |*t, values, i| t.* = if (i < 4)
+            try cb.fromFloat32Shape(values, &.{ @intCast(n), @intCast(values.len / n) })
+        else
+            try cb.fromFloat32Shape(values, &.{@intCast(values.len)});
+        defer for (tensors) |t| cb.free(t);
+        const core = (try cb.depthwiseGatedDelta(&.{
+            .mixed = tensors[0],
+            .z = tensors[1],
+            .beta = tensors[2],
+            .a = tensors[3],
+            .conv_weight = tensors[4],
+            .a_log = tensors[5],
+            .dt_bias = tensors[6],
+            .norm_weight = tensors[7],
+            .geometry = .{ .rows = @intCast(n), .key_heads = kh, .value_heads = vh, .key_dim = 128, .value_dim = 128 },
+            .kernel = 4,
+            .eps = 1e-6,
+            .segments = &segments,
+        })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(core);
+        const input = try cb.fromFloat32Shape(qg, &.{ rows, 2 * 512 });
+        defer cb.free(input);
+        var norm_values: [256]f32 = undefined;
+        for (&norm_values, 0..) |*v, i| v.* = 0.5 + @as(f32, @floatFromInt(i % 7)) * 0.1;
+        const norm = try cb.fromFloat32Shape(&norm_values, &.{256});
+        defer cb.free(norm);
+        const rotated = (try cb.headNormMrope(&.{ .input = input, .norm_weight = norm, .rows = rows, .heads = 2, .head_dim = 256, .stride = 512, .positions = &positions, .sections = .{ 11, 11, 10 }, .theta = 1e7, .eps = 1e-6, .offset = 1 })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(rotated);
+        results[pass][0] = try cb.toFloat32(core, a);
+        results[pass][1] = try cb.toFloat32(rotated, a);
+        if (planned) try planner.end();
+    }
+    defer for (results) |pair| for (pair) |values| a.free(values);
+    try std.testing.expectEqualSlices(f32, results[0][0], results[1][0]);
+    try std.testing.expectEqualSlices(f32, results[0][1], results[1][1]);
+    try std.testing.expect(planner.stats.nodes > 0);
 }
 
 test "plan compute CUDA rounds BF16 in FP32 transport across schedule reuse" {

@@ -336,7 +336,7 @@ fn loadPreferredWithArtifactsImpl(
         }
         // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
-        if (man.decider_joint and backend != .cuda) {
+        if (man.decider_joint and backend != .cuda and backend != .metal) {
             rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
             continue;
         }

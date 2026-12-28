@@ -22,10 +22,72 @@ const job = local.storage_db_relational_schema_owner_contract;
 const roots = @import("../store_root_attestation.zig");
 const Digest = [32]u8;
 
-pub const Proof = roots.ProofFor(
-    "antfly/schema-validation-native-observation/v1",
-    "antfly/schema-validation-native-accepted-root/v1",
-);
+const signing = local.storage_db_root_signing_identity;
+const detached = @import("../hybrid_proof.zig").detached;
+
+/// The classical signer commits to the selected mode. Removing detached
+/// evidence must invalidate the remaining signature. Legacy receipts keep
+/// their original digest and logical progress is independent of the mode.
+pub fn ReceiptEvidence(comptime Receipt: type, comptime family: detached.Family) type {
+    if (@FieldType(Receipt, "proof") != roots.ProofFor(@field(roots.Family, @tagName(family))))
+        @compileError("detached and classical schema families must agree");
+    return struct {
+        pub fn nativeJsonSkipField(self: Receipt, comptime name: []const u8) bool {
+            return std.mem.eql(u8, name, "schema_validation_mldsa87") and self.schema_validation_mldsa87 == null;
+        }
+
+        pub fn jsonStringify(self: Receipt, writer: anytype) @TypeOf(writer.*).Error!void {
+            // Keep signatures inline for durable record decoding, but emit
+            // base64 strings rather than JSON arrays of byte values.
+            try writer.beginObject();
+            inline for (@typeInfo(Receipt).@"struct".field_names) |field| {
+                if (!self.nativeJsonSkipField(field)) {
+                    try writer.objectField(field);
+                    if (comptime std.mem.eql(u8, field, "schema_validation_mldsa87")) {
+                        const encoded: []const u8 = &self.schema_validation_mldsa87.?;
+                        try writer.write(encoded);
+                    } else {
+                        try writer.write(@field(self, field));
+                    }
+                }
+            }
+            try writer.endObject();
+        }
+
+        pub fn evidenceDigest(self: Receipt) !Digest {
+            const digest = try self.payloadDigest();
+            if (self.schema_validation_mldsa87 == null) return digest;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/schema-validation/ed25519+ml-dsa-87/v1\x00");
+            hash.update(&digest);
+            var bound: Digest = undefined;
+            hash.final(&bound);
+            return bound;
+        }
+
+        pub fn countersign(self: *Receipt, root: signing.State, pq: *const signing.PqIdentity) !void {
+            if (self.schema_validation_mldsa87 != null or pq.root_incarnation != self.proof.identity.root_incarnation)
+                return error.Forbidden;
+            try self.proof.verify(try self.evidenceDigest());
+            // Do not expose a partially upgraded bootstrap on signing failure.
+            var candidate = self.*;
+            if (comptime family == .schema_bootstrap)
+                try candidate.preparation.countersign(root, pq);
+            candidate.schema_validation_mldsa87 = @splat(0);
+            const digest = try candidate.evidenceDigest();
+            candidate.proof = try candidate.proof.sign(root, digest);
+            candidate.schema_validation_mldsa87 = try family.sign(pq, &try candidate.proof.commitment(digest));
+            self.* = candidate;
+        }
+
+        pub fn verifyCountersignature(self: Receipt, _: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
+            if (try family.admit(public, &self.schema_validation_mldsa87)) |evidence|
+                try evidence.verify(&try self.proof.commitment(try self.evidenceDigest()));
+        }
+    };
+}
+
+pub const Proof = roots.ProofFor(.schema_native);
 pub const RootedObservation = struct {
     root_generation: u64,
     observation: job.NativeObservation,
@@ -46,10 +108,27 @@ pub fn bindingDigest(binding: job.Binding) !Digest {
     return hashValue("antfly/schema-validation-owner-binding/v1", binding);
 }
 
-pub const PreparationProof = roots.ProofFor(
-    "antfly/schema-validation-preparation/v1",
-    "antfly/schema-validation-preparation-accepted-root/v1",
-);
+const FrozenProof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+const Position = local.storage_db_receipt_position.Position;
+
+/// The physical owner stores ordered replay coordinates for both replicated
+/// engines. The signed completion retains the engine's own prefix identity.
+fn requireCompletedPosition(completed: FrozenProof, position: ?Position) !void {
+    if (completed.native != null or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
+    const epoch = if (completed.quepaxa) |cut| epoch: {
+        if (completed.incarnation != 0 or completed.term != 0 or cut.configuration == 0 or
+            std.mem.allEqual(u8, &cut.incarnation, 0) or std.mem.allEqual(u8, &cut.prefix, 0))
+            return error.InvalidControlReceiptPosition;
+        break :epoch cut.configuration;
+    } else epoch: {
+        if (completed.incarnation == 0 or completed.term == 0) return error.InvalidControlReceiptPosition;
+        break :epoch completed.term;
+    };
+    if (position) |applied| if (applied != .raft or applied.raft.term > epoch or applied.raft.index > completed.applied_index)
+        return error.InvalidControlReceiptPosition;
+}
+
+pub const PreparationProof = roots.ProofFor(.schema_preparation);
 
 /// Bootstrap evidence has its own signature domain. It cannot be replayed as
 /// ready/installed evidence and does not adopt a root from a later job ACK.
@@ -58,13 +137,21 @@ pub const SignedPreparation = struct {
     value: job.Preparation,
     proof: PreparationProof,
     completed: ?local.storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
+    schema_validation_mldsa87: ?detached.EncodedSignature = null,
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    const Evidence = ReceiptEvidence(@This(), .schema_preparation);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
+
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.value.validate();
         if (self.value.replication_pending) return error.ReplicationPublisherUnavailable;
         if (self.completed) |completed| {
-            if (self.value.binding.authority != .raft or completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
-            if (self.value.position) |position| if (position != .raft or position.raft.term > completed.term or position.raft.index > completed.applied_index) return error.InvalidControlReceiptPosition;
+            if (self.value.binding.authority != .raft) return error.InvalidControlReceiptPosition;
+            try requireCompletedPosition(completed, self.value.position);
         }
         var intent = self.value;
         intent.binding.plan_digest = @splat(0);
@@ -128,6 +215,13 @@ pub const SignedNativeObservation = struct {
     pub const max_wire_bytes = 48 * 1024;
     rooted: RootedObservation,
     proof: Proof,
+    schema_validation_mldsa87: ?detached.EncodedSignature = null,
+
+    const Evidence = ReceiptEvidence(@This(), .schema_native);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn requireSignable(observed: RootedObservation) !void {
         try observed.observation.validateFor(observed.observation.binding);
@@ -140,7 +234,8 @@ pub const SignedNativeObservation = struct {
         try requireSignable(self.rooted);
         return logicalHeaderDigest(self.rooted.observation.header.?);
     }
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try requireSignable(self.rooted);
         return hashValue("antfly/schema-validation-observed-state/v1", self.rooted.observation);
     }
@@ -182,10 +277,7 @@ pub const Result = union(enum) {
     signed: SignedNativeObservation,
 };
 
-pub const RaftProof = roots.ProofFor(
-    "antfly/schema-validation-raft-observation/v1",
-    "antfly/schema-validation-raft-accepted-root/v1",
-);
+pub const RaftProof = roots.ProofFor(.schema_raft);
 pub const RootedRaftObservation = struct {
     root_generation: u64,
     observation: job.RaftObservation,
@@ -196,9 +288,7 @@ pub const RootedRaftObservation = struct {
     pub fn validateCompletion(self: @This()) !void {
         const completed = self.completed orelse return;
         const applied = self.observation.applied orelse return error.InvalidControlReceiptPosition;
-        if (completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0 or
-            applied.index > completed.applied_index or applied.term > completed.term)
-            return error.InvalidControlReceiptPosition;
+        try requireCompletedPosition(completed, .{ .raft = applied });
     }
 };
 
@@ -241,6 +331,9 @@ pub const RaftScope = struct {
             return error.SchemaValidationRuntimeRecoveryRequired;
         const applied = observed.observation.applied orelse return error.InvalidControlReceiptPosition;
         try observed.validateCompletion();
+        if (observed.completed) |completed| {
+            if (completed.quepaxa != null) return error.InvalidControlReceiptPosition;
+        }
         const completed_index = if (observed.completed) |completed| completed.applied_index else applied.index;
         const completed_term = if (observed.completed) |completed| completed.term else applied.term;
         if (completed_index < self.reported_applied_index or completed_term > self.reported_term)
@@ -252,6 +345,13 @@ pub const SignedRaftObservation = struct {
     pub const max_wire_bytes = 48 * 1024;
     rooted: RootedRaftObservation,
     proof: RaftProof,
+    schema_validation_mldsa87: ?detached.EncodedSignature = null,
+
+    const Evidence = ReceiptEvidence(@This(), .schema_raft);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn requireSignable(observed: RootedRaftObservation) !void {
         try observed.observation.validateFor(observed.observation.binding);
@@ -263,7 +363,8 @@ pub const SignedRaftObservation = struct {
         try requireSignable(self.rooted);
         return logicalHeaderDigest(self.rooted.observation.header.?);
     }
-    pub fn evidenceDigest(self: @This()) !Digest {
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try requireSignable(self.rooted);
         if (self.rooted.completed) |completed| return hashValue("antfly/schema-validation-raft-observed-state/v2", .{
             .observation = self.rooted.observation,
@@ -273,13 +374,23 @@ pub const SignedRaftObservation = struct {
     }
     pub fn sign(observed: RootedRaftObservation, expected: RaftScope, root: local.storage_db_root_signing_identity.State) !@This() {
         try expected.require(observed);
-        try requireSignable(observed);
+        return signEvidence(observed, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    }
+
+    pub fn signQuePaxa(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
+        const completed = observed.completed orelse return error.InvalidControlReceiptPosition;
+        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (!std.mem.eql(u8, &cut.incarnation, &identity.metadata_incarnation)) return error.IndexOwnerReceiptChanged;
+        return signEvidence(observed, identity, reporter_incarnation, replica_id, root);
+    }
+
+    fn signEvidence(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
         var result: @This() = .{
             .rooted = observed,
             .proof = .{
-                .identity = expected.identity,
-                .reporter_incarnation = expected.reporter_incarnation,
-                .authority = .{ .raft = expected.replica_id },
+                .identity = identity,
+                .reporter_incarnation = reporter_incarnation,
+                .authority = .{ .raft = replica_id },
                 .root_generation = observed.root_generation,
                 .signature = undefined,
             },
@@ -309,10 +420,7 @@ pub const SignedObservation = union(enum) {
 /// Frozen source-image witness for a separately durable parent authorization.
 /// This is neither a progress ACK nor permission to install/adopt a root. The
 /// metadata writer must authenticate its live source before retaining a grant.
-pub const SnapshotParentProof = roots.ProofFor(
-    "antfly/schema-validation-snapshot-parent/v1",
-    "antfly/schema-validation-snapshot-parent-accepted-root/v1",
-);
+pub const SnapshotParentProof = roots.ProofFor(.schema_snapshot_parent);
 pub const SnapshotParent = struct {
     version: u8 = 1,
     binding: job.Binding,
@@ -338,8 +446,16 @@ pub const SignedSnapshotParent = struct {
     pub const max_wire_bytes = 24 * 1024;
     value: SnapshotParent,
     proof: SnapshotParentProof,
+    schema_validation_mldsa87: ?detached.EncodedSignature = null,
 
-    pub fn evidenceDigest(self: @This()) !Digest {
+    const Evidence = ReceiptEvidence(@This(), .schema_snapshot_parent);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
+
+    pub const evidenceDigest = Evidence.evidenceDigest;
+    pub fn payloadDigest(self: @This()) !Digest {
         try self.value.validate();
         return hashValue("antfly/schema-validation-frozen-parent-image/v1", self.value);
     }
@@ -433,12 +549,53 @@ const Fixture = struct {
     }
 };
 
+fn expectHybridReceipt(original: anytype) !void {
+    const Receipt = @TypeOf(original);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = original.proof.identity.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    const classical = try std.json.Stringify.valueAlloc(a, original, .{});
+    try std.testing.expect(std.mem.indexOf(u8, classical, "schema_validation_mldsa87") == null);
+    try original.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, original.verifyCountersignature(a, &public));
+    var hybrid = original;
+    pq.root_incarnation ^= 1;
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(try Fixture.root(), &pq));
+    pq.root_incarnation ^= 1;
+    try hybrid.countersign(try Fixture.root(), &pq);
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(try Fixture.root(), &pq));
+    try std.testing.expectError(error.Forbidden, hybrid.verifyCountersignature(a, null));
+    const wire = try std.json.Stringify.valueAlloc(a, hybrid, .{});
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\"schema_validation_mldsa87\":\"") != null);
+    if (@hasDecl(Receipt, "max_wire_bytes")) try std.testing.expect(wire.len <= Receipt.max_wire_bytes);
+    const decoded = try std.json.parseFromSliceLeaky(Receipt, a, wire, .{});
+    try decoded.verifyCountersignature(a, &public);
+    var stripped = decoded;
+    stripped.schema_validation_mldsa87 = null;
+    try std.testing.expectError(error.InvalidGenerationPublication, stripped.proof.verify(try stripped.evidenceDigest()));
+    try original.proof.verify(try original.evidenceDigest());
+    try decoded.proof.verify(try decoded.evidenceDigest());
+    var changed = decoded;
+    changed.proof.signature[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, changed.verifyCountersignature(a, &public));
+    if (@hasField(Receipt, "preparation")) {
+        changed = decoded;
+        changed.preparation.schema_validation_mldsa87 = null;
+        try std.testing.expectError(error.Forbidden, changed.verifyCountersignature(a, &public));
+        changed.preparation.schema_validation_mldsa87 = decoded.schema_validation_mldsa87;
+        try std.testing.expectError(error.Forbidden, changed.verifyCountersignature(a, &public));
+    }
+}
+
 test "schema validation attestation preparation discovers roots without creating phase receipts" {
     const original = Fixture.observed();
     const scope = try Fixture.scope(original);
     const value: job.Preparation = .{ .binding = original.observation.binding, .physical_root_incarnation = original.observation.physical_root_incarnation, .position = null };
     const prepared = try SignedPreparation.sign(value, scope.signing.identity, scope.signing.reporter_incarnation, .{ .native = scope.signing.binding_digest }, scope.root_generation, null, try Fixture.root());
     try prepared.verifyFor(value.binding, value.physical_root_incarnation);
+    try expectHybridReceipt(prepared);
     var final_binding = value.binding;
     final_binding.plan_digest = @splat(97);
     try prepared.verifyFor(final_binding, value.physical_root_incarnation);
@@ -470,6 +627,20 @@ test "schema validation attestation preparation discovers roots without creating
     const prefix: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 91, .term = 2, .applied_index = 9 };
     const certified = try SignedPreparation.sign(raft_value, scope.signing.identity, scope.signing.reporter_incarnation, .{ .raft = 42 }, scope.root_generation, prefix, try Fixture.root());
     try certified.verifyFor(raft_value.binding, raft_value.physical_root_incarnation);
+    const raft_scope: RaftScope = .{
+        .metadata_incarnation = scope.metadata_incarnation,
+        .binding_digest = try bindingDigest(raft_value.binding),
+        .identity = scope.signing.identity,
+        .reporter_incarnation = scope.signing.reporter_incarnation,
+        .replica_id = 42,
+        .group_id = raft_value.binding.fence.owner_group_id,
+        .root_generation = scope.root_generation,
+        .physical_root_incarnation = raft_value.physical_root_incarnation,
+        .reported_term = prefix.term,
+        .reported_applied_index = prefix.applied_index,
+    };
+    const bootstrap = try @import("bootstrap.zig").CertifiedPreparation.sign(raft, prefix, raft_scope, try Fixture.root());
+    try expectHybridReceipt(bootstrap);
     try std.testing.expect(certified.value.position == null);
     var forged_prefix = certified;
     forged_prefix.completed.?.applied_index += 1;
@@ -512,6 +683,7 @@ test "schema validation attestation Raft evidence binds actual cuts and rejects 
         .reported_applied_index = 11,
     };
     const signed = try SignedRaftObservation.sign(observed, expected, try Fixture.root());
+    try expectHybridReceipt(signed);
     try signed.verify(expected);
     var later = observed;
     later.observation.applied.?.index += 1;
@@ -556,6 +728,26 @@ test "schema validation attestation Raft evidence binds actual cuts and rejects 
     try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try completed_signed.logicalDigest());
     try std.testing.expect(!std.mem.eql(u8, &try signed.commitment(), &try completed_signed.commitment()));
     try std.testing.expectError(error.InvalidControlReceiptPosition, signed.verify(completion_scope));
+    var quepaxa = observed;
+    quepaxa.completed = .{ .applied_index = 14, .quepaxa = .{
+        .incarnation = expected.metadata_incarnation,
+        .configuration = 2,
+        .prefix = @splat(7),
+    } };
+    const root = try Fixture.root();
+    const quepaxa_signed = try SignedRaftObservation.signQuePaxa(quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    try quepaxa_signed.proof.verify(try quepaxa_signed.evidenceDigest());
+    try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try quepaxa_signed.logicalDigest());
+    try std.testing.expectError(error.InvalidControlReceiptPosition, quepaxa_signed.verify(expected));
+    var invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.applied_index = 11;
+    try std.testing.expectError(error.InvalidControlReceiptPosition, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    var changed_quepaxa = quepaxa_signed;
+    changed_quepaxa.rooted.completed.?.quepaxa.?.prefix[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, changed_quepaxa.proof.verify(try changed_quepaxa.evidenceDigest()));
     var changed_completion = completed_signed;
     // All completion fields, including the runtime incarnation, are signed.
     inline for (.{ "incarnation", "term", "applied_index" }) |field| {
@@ -620,6 +812,7 @@ test "schema validation attestation binds the real job root reporter and observa
     const expected = try Fixture.scope(observed);
     const root = try Fixture.root();
     const signed = try SignedNativeObservation.sign(observed, expected, root);
+    try expectHybridReceipt(signed);
     try signed.verify(expected);
     var late = observed;
     late.observation.sequence += 1;
@@ -688,14 +881,14 @@ test "schema validation attestation pending audit progress never grants full ima
     header.cursor_digest = job.hash("complete");
     const root = try Fixture.root();
     var rows: wire.RowSummary = .{ .header = header, .snapshot_cut = header.updated, .coverage = .full, .records = 1, .rows = 1, .cursor_digest = job.hash("prefix") };
-    try (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key);
+    try (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key, null);
     try std.testing.expectError(error.InvalidSchemaValidationJob, rows.validate());
     rows.records = 3;
-    try std.testing.expectError(error.InvalidSchemaValidationJob, (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key));
+    try std.testing.expectError(error.InvalidSchemaValidationJob, (wire.AuditResult{ .pending = rows }).requireFor(header.binding, root.root_incarnation, root.public_key, null));
     rows.records = 1;
     var foreign = header.binding;
     foreign.plan_digest[0] ^= 1;
-    try std.testing.expectError(error.SchemaValidationJobChanged, (wire.AuditResult{ .pending = rows }).requireFor(foreign, root.root_incarnation, root.public_key));
+    try std.testing.expectError(error.SchemaValidationJobChanged, (wire.AuditResult{ .pending = rows }).requireFor(foreign, root.root_incarnation, root.public_key, null));
     try std.testing.expectError(error.InvalidRelationalRowsBudget, (wire.AuditBudget{ .records = 65_537 }).validate());
     try std.testing.expectError(error.InvalidRelationalRowsBudget, (wire.AuditBudget{ .time_ns = 0 }).validate());
 }
@@ -794,13 +987,17 @@ test "schema validation attestation restored destinations join audited images wi
     var destination_origin = source;
     destination_origin.physical_root_incarnation = 23;
     const Sign = struct {
+        fn verifier() !signing.PqPublicKey {
+            return (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
+        }
         fn evidence(facts: wire.Facts, state: local.storage_db_root_signing_identity.State) !wire.Evidence {
             var result: wire.Evidence = .{ .value = facts, .signature = undefined };
-            result.signature = try state.sign(&try result.signatureDigest());
+            const pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = state.root_incarnation, .key_id = signing.pqKeyId(&try verifier()) };
+            try result.signQualified(state, &pq);
             return result;
         }
         fn decode(a: std.mem.Allocator, bytes: []const u8, key: [32]u8) !void {
-            _ = try wire.Evidence.decode(a, bytes, key);
+            _ = try wire.Evidence.decode(a, bytes, key, &try verifier());
         }
     };
     const destination = try Sign.evidence(.{
@@ -843,11 +1040,11 @@ test "schema validation attestation restored destinations join audited images wi
     try t.expectError(error.SchemaValidationRuntimeRecoveryRequired, retained.requireDestination(head, owner, try Sign.evidence(facts, root), scope));
     const bytes = try destination.encode(t.allocator);
     defer t.allocator.free(bytes);
-    try t.expectEqualDeep(destination, try wire.Evidence.decode(t.allocator, bytes, root.public_key));
+    try t.expectEqualDeep(destination, try wire.Evidence.decode(t.allocator, bytes, root.public_key, &try Sign.verifier()));
     try t.checkAllAllocationFailures(t.allocator, Sign.decode, .{ bytes, root.public_key });
     bytes[bytes.len - 1] ^= 1;
     var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try t.expectError(error.InvalidSchemaValidationJob, wire.Evidence.decode(failing.allocator(), bytes, root.public_key));
+    try t.expectError(error.InvalidSchemaValidationJob, wire.Evidence.decode(failing.allocator(), bytes, root.public_key, &try Sign.verifier()));
     try t.expectEqual(@as(usize, 0), failing.alloc_index);
 }
 
@@ -865,6 +1062,7 @@ test "schema validation attestation snapshot parents bind frozen source without 
         .completed = .{ .incarnation = 77, .term = 3, .applied_index = 9 },
     };
     const signed = try SignedSnapshotParent.sign(image, scope.signing.identity, scope.signing.reporter_incarnation, 42, scope.root_generation, root);
+    try expectHybridReceipt(signed);
     try signed.verifyFor(binding, 17);
     var later_completion = image;
     later_completion.completed.applied_index = 12;
@@ -927,7 +1125,7 @@ test "schema validation attestation snapshot parents bind frozen source without 
     invalid = image;
     invalid.stream_digest = @splat(0);
     try std.testing.expectError(error.InvalidGenerationPublication, invalid.validate());
-    const ProgressProof = roots.ProofFor("antfly/schema-validation-raft-observation/v1", "antfly/schema-validation-raft-accepted-root/v1");
+    const ProgressProof = roots.ProofFor(.schema_raft);
     const wrong_domain: ProgressProof = .{ .identity = signed.proof.identity, .reporter_incarnation = signed.proof.reporter_incarnation, .authority = signed.proof.authority, .root_generation = signed.proof.root_generation, .signature = signed.proof.signature };
     try std.testing.expectError(error.InvalidGenerationPublication, wrong_domain.verify(try signed.evidenceDigest()));
     const wrong_signed = try wrong_domain.sign(root, try signed.evidenceDigest());

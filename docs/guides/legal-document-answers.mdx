@@ -1,0 +1,263 @@
+---
+title: "Answer Questions About Legal Documents with Page Citations"
+description: "A table of scanned and born-digital contracts that answers questions with the document and page each statement came from, and shows each user only the matters assigned to them"
+order: 18
+---
+
+<Questions>
+- How do I search scanned contracts?
+- How do I cite the page number in an AI answer?
+- How do I check that every page of a document was read?
+- How do I limit search and answers to one matter per user?
+</Questions>
+
+## The Result
+
+A user assigned to one matter asks a question and gets an answer that names the document and page it came from. Only that matter's documents are searched, and here the answer comes from a scanned agreement read with OCR:
+
+```bash
+curl -s -u "alice:change-me-alice-1" -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
+  -H 'Content-Type: application/json' -d @question.json
+```
+
+```json
+{
+  "generation": "Either party can cancel this Agreement without cause by giving the other party ninety (90) days' written notice (document netgear-distributor-scanned, page 6).",
+  "hits": [{"_source": {"_parent_doc_key": "netgear-distributor-scanned", "provenance": {"page_number": 6},
+            "text": "... B. TERMINATION. This Agreement may be canceled at any time without cause, by either party upon ninety (90) days written notice to the other party. ..."}}]
+}
+```
+
+## Before You Start
+
+Antfly running from the [Quickstart](/docs/guides/quickstart) with its 8 GiB inference budget, the OCR, embedding, and generation models pulled, and the sample matter downloaded into the directory you run commands from:
+
+```bash
+antfly inference pull lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9
+antfly inference pull hf:google/embeddinggemma-2:bf16-safetensors-bundle-v1
+antfly inference pull hf:ggml-org/gemma-4-E4B-it-GGUF:gguf:Q4_0 --tasks generate --projector auto
+for f in netgear-distributor-scanned netgear-amendment-1 netgear-amendment-2 bioamber-development bioamber-amendment-1; do
+  curl -fsSL --create-dirs -o "legal-matter/$f.pdf" "https://cdn.antfly.io/datasets/legal-matter-v001/$f.pdf"
+done
+curl -fsS http://127.0.0.1:8080/db/v1/status | jq -c '{health, auth_enabled}'
+ls legal-matter
+```
+
+```text
+{"health":"healthy","auth_enabled":false}
+bioamber-amendment-1.pdf  bioamber-development.pdf  netgear-amendment-1.pdf  netgear-amendment-2.pdf  netgear-distributor-scanned.pdf
+```
+
+The sample holds two matters from the public [CUAD](https://zenodo.org/records/4595826) contract set (CC BY 4.0): a NETGEAR distributor agreement with two amendments, and a Cargill and BioAmber development agreement with one. The distributor agreement was converted to an image-only scan.
+
+## Build It
+
+### 1. Create the Matter Table
+
+The table extracts each PDF page by page, reads pages that have no text layer with OCR, chunks the text into full-text search, and embeds each chunk:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/matters -H 'Content-Type: application/json' -d '{"num_shards": 1}' > /dev/null
+curl -fsS -X PUT http://127.0.0.1:8080/db/v1/tables/matters/artifacts/document_units_v1/enrichment \
+  -H 'Content-Type: application/json' -d '{"kind": "asset", "field": "url", "content_type": "application/json",
+    "producer": {"type": "document_extraction", "config": {"ocr": {"reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"}}}}}' > /dev/null
+curl -fsS -X PUT http://127.0.0.1:8080/db/v1/tables/matters/artifacts/document_chunks_v1/enrichment \
+  -H 'Content-Type: application/json' -d '{"kind": "chunk", "source_artifact_name": "document_units_v1", "field": "text",
+    "chunker": {"provider": "antfly", "store_chunks": true, "text": {"target_tokens": 256, "overlap_tokens": 32, "min_chars": 16}},
+    "full_text_index": true}' > /dev/null
+curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/matters/indexes/chunk_vectors \
+  -H 'Content-Type: application/json' -d '{"type": "embeddings", "sources": [{"artifact": "chunk_dense"}],
+    "embedder": {"provider": "antfly", "model": "google/embeddinggemma-2:bf16-safetensors-bundle-v1"},
+    "enrichments": [{"name": "chunk_dense", "kind": "embedding", "field": "text", "source_artifact_name": "document_chunks_v1", "expected_dims": 768}]}' > /dev/null
+curl -fsS http://127.0.0.1:8080/db/v1/tables/matters/artifacts | jq -c '.artifacts[] | {name, kind}'
+```
+
+```text
+{"name":"document_units_v1","kind":"asset"}
+{"name":"document_chunks_v1","kind":"chunk"}
+{"name":"chunk_dense","kind":"embedding"}
+```
+
+The `chunker` block sizes chunks in tokens, overlaps adjacent chunks by 32 tokens, and drops chunks under 16 characters, such as a bare page number. `expected_dims` is the embedding model's 768 dimensions.
+
+### 2. Load the Two Matters
+
+Each document carries a `matter` field, and its file goes inline as a data URI. The wait covers OCR, chunking, and embedding:
+
+```bash
+load_matter() {
+  matter=$1; shift
+  for f in "$@"; do
+    printf '{"inserts": {"%s": {"matter": "%s", "url": "data:application/pdf;base64,%s"}}, "sync_level": "write"}' \
+      "$f" "$matter" "$(base64 < "legal-matter/$f.pdf" | tr -d '\n')" |
+      curl -fsS -w '\n' -X POST http://127.0.0.1:8080/db/v1/tables/matters/batch -H 'Content-Type: application/json' -d @-
+  done
+}
+load_matter ingram-netgear netgear-distributor-scanned netgear-amendment-1 netgear-amendment-2
+load_matter cargill-bioamber bioamber-development bioamber-amendment-1
+antfly index wait --table matters --index chunk_vectors --until complete --timeout 20m
+```
+
+```text
+{"status":"committed","inserted":1,"deleted":0,"transformed":0}
+...
+Index chunk_vectors (embeddings) reached complete: state=ready source_coverage=5 covered, 0 pending, 0 skipped, 0 failed / 5 publication=109/109 vectors ...
+```
+
+### 3. Confirm Every Page Was Read
+
+Each document's extraction manifest counts its pages and lists any page OCR could not read:
+
+```bash
+for d in netgear-distributor-scanned netgear-amendment-1 netgear-amendment-2 bioamber-development bioamber-amendment-1; do
+  curl -fsS "http://127.0.0.1:8080/db/v1/tables/matters/documents/$d/artifacts/document_units_v1" |
+    jq -c --arg d "$d" '{document: $d, unit_count, ocr_failed_count, ocr_failed_page_numbers}'
+done
+```
+
+```text
+{"document":"netgear-distributor-scanned","unit_count":8,"ocr_failed_count":0,"ocr_failed_page_numbers":[]}
+{"document":"netgear-amendment-1","unit_count":2,"ocr_failed_count":0,"ocr_failed_page_numbers":[]}
+{"document":"netgear-amendment-2","unit_count":1,"ocr_failed_count":0,"ocr_failed_page_numbers":[]}
+{"document":"bioamber-development","unit_count":18,"ocr_failed_count":0,"ocr_failed_page_numbers":[]}
+{"document":"bioamber-amendment-1","unit_count":3,"ocr_failed_count":0,"ocr_failed_page_numbers":[]}
+```
+
+`unit_count` is the number of pages extracted, so compare it with each file's page count. The page listing shows how each page of the scan was read, and a page OCR could not read reports `failed_ocr`:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/matters/query -H 'Content-Type: application/json' \
+  -d '{"query": {"bool": {"filter": [{"term": {"field": "_hierarchy.parent", "value": "netgear-distributor-scanned"}},
+                                     {"term": {"field": "_hierarchy.level", "value": "unit"}}]}},
+       "order_by": [{"field": "_hierarchy.position"}], "fields": ["provenance.page_number", "provenance.method", "extraction_status"]}' |
+  jq -c '.responses[0].hits.hits[]._source'
+```
+
+```text
+{"provenance":{"page_number":1,"method":"ocr_text"},"extraction_status":"completed"}
+...
+{"provenance":{"page_number":8,"method":"ocr_text"},"extraction_status":"completed"}
+```
+
+### 4. Search the Matter
+
+Set `hierarchy: {}` to get chunks as hits. Each chunk carries its document id in `_parent_doc_key` and its page in `provenance.page_number`:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/matters/query -H 'Content-Type: application/json' \
+  -d '{"retrievers": {"meaning": {"semantic": {"index": "chunk_vectors",
+         "text": "How much notice is required to terminate the Ingram Micro NETGEAR distributor agreement without cause?"}}},
+       "hierarchy": {}, "fields": ["text", "_parent_doc_key", "provenance.page_number"], "limit": 3}' |
+  jq '.responses[0].hits.hits[0]._source'
+```
+
+```json
+{
+  "text": ". This Agreement will be in effect for one year from the Effective Date ... B. TERMINATION. This Agreement may be canceled at any time without cause, by either party upon ninety (90) days written notice to the other party. ...",
+  "_parent_doc_key": "netgear-distributor-scanned",
+  "provenance": {"page_number": 6}
+}
+```
+
+### 5. Ask a Question and Cite the Page
+
+Save the question as a retrieval-agent request. It retrieves chunks by keywords and by meaning, and `generation_context` tells the model to cite the document and page shown with each chunk:
+
+```bash
+cat > question.json <<'EOF'
+{
+  "query": "How much notice is required to terminate the Ingram Micro NETGEAR distributor agreement without cause?",
+  "queries": [{"table": "matters", "hierarchy": {}, "fields": ["text", "_parent_doc_key", "provenance.page_number"], "limit": 5,
+    "retrievers": {
+      "keywords": {"text": {"query": {"match": {"field": "text", "text": "terminate without cause written notice"}}}},
+      "meaning": {"semantic": {"index": "chunk_vectors", "text": "How much notice is required to terminate the Ingram Micro NETGEAR distributor agreement without cause?"}}}}],
+  "generator": {"provider": "antfly", "model": "ggml-org/gemma-4-E4B-it-GGUF"},
+  "stream": false,
+  "steps": {"generation": {"generation_context": "After every statement, cite the source as (document <_parent_doc_key>, page <provenance.page_number>) using the values shown in each retrieved resource. Do not cite resource ids."}}
+}
+EOF
+curl -fsS -X POST http://127.0.0.1:8080/db/v1/agents/retrieval -H 'Content-Type: application/json' -d @question.json | jq -r '.generation'
+```
+
+```text
+Either party can cancel this Agreement without cause by giving the other party ninety (90) days' written notice (document netgear-distributor-scanned, page 6).
+```
+
+Open page 6 of `legal-matter/netgear-distributor-scanned.pdf` to check the citation against the scan.
+
+### 6. Limit Each User to Their Matters
+
+Row filters need authentication. Stop the server with <kbd>Ctrl</kbd>+<kbd>C</kbd>, create an administrator password, and restart the same file with authentication on:
+
+```bash
+openssl rand -base64 24 > admin-password
+ANTFLY_BOOTSTRAP_ADMIN_PASSWORD="$(cat admin-password)" antfly standalone --storage-engine lite \
+  --storage-path "$PWD/quickstart.aflite" --inference-host-budget-mb 8192 --auth true
+```
+
+In the second terminal, create `alice` with read access to the table and her matter in `metadata`, then add a row filter that matches each document's `matter` to hers:
+
+```bash
+export ANTFLY_ADMIN_PASSWORD="$(cat admin-password)"
+curl -fsS -w '\n' -u "admin:$ANTFLY_ADMIN_PASSWORD" -X POST http://127.0.0.1:8080/auth/v1/users/alice -H 'Content-Type: application/json' \
+  -d '{"password": "change-me-alice-1", "metadata": {"matter": "ingram-netgear"},
+       "initial_policies": [{"resource": "matters", "resource_type": "table", "type": "read"}]}'
+curl -fsS -w '\n' -u "admin:$ANTFLY_ADMIN_PASSWORD" -X PUT http://127.0.0.1:8080/auth/v1/users/alice/row-filters/matters \
+  -H 'Content-Type: application/json' -d '{"term": {"matter": {"$auth": "metadata.matter"}}}'
+```
+
+```text
+{"username":"alice","metadata":{"matter":"ingram-netgear"}}
+{"table":"matters","filter":{"term":{"matter":{"$auth":"metadata.matter"}}}}
+```
+
+A document from the other matter returns `404` for her:
+
+<Tabs defaultValue="cli">
+  <TabsList>
+    <TabsTrigger value="cli">CLI</TabsTrigger>
+    <TabsTrigger value="curl">cURL</TabsTrigger>
+  </TabsList>
+
+  <TabsContent value="cli">
+```bash
+ANTFLY_USERNAME=alice ANTFLY_PASSWORD=change-me-alice-1 antfly lookup --table matters --key bioamber-development
+# API error 404: not found
+```
+  </TabsContent>
+
+  <TabsContent value="curl">
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -u "alice:change-me-alice-1" \
+  http://127.0.0.1:8080/db/v1/tables/matters/documents/bioamber-development   # 404
+```
+  </TabsContent>
+</Tabs>
+
+The filter applies inside the retrieval agent too, so her question from step 5 still answers with its page citation:
+
+```bash
+curl -fsS -u "alice:change-me-alice-1" -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
+  -H 'Content-Type: application/json' -d @question.json | jq -r '.generation'
+```
+
+```text
+Either party can cancel this Agreement without cause by giving the other party ninety (90) days' written notice (document netgear-distributor-scanned, page 6).
+```
+
+## Use Agent Skills
+
+Everything above is also encoded in the [Antfly skill](https://github.com/antflydb/antfly-skills),
+so a coding agent can execute this guide for you:
+
+```bash
+npx skills add antflydb/antfly-skills
+```
+
+Then prompt it with the outcome, for example "Index the contracts in ./matters with OCR, tag each with its matter, answer questions with document and page citations, and restrict each user to their own matter", and use this page to judge the result.
+
+## Next Steps
+
+- [Secure a Self-Hosted Antfly](/docs/guides/access-control): give each user an API key, and assign a matter to many users at once through a role
+- [Find and Redact Sensitive Data](/docs/guides/pii-redaction): keep names, account numbers, and other personal data out of search results and answers
+- [Index PDFs and Scanned Documents](/docs/guides/index-documents): the other OCR readers and the page fields you can inspect

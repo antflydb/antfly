@@ -2721,6 +2721,7 @@ pub const Executor = struct {
                         alloc,
                         conn,
                         slot_name,
+                        confirmed_lsn,
                         checkpoint,
                         deadline,
                     );
@@ -2856,16 +2857,7 @@ pub const Executor = struct {
         var origin = try self.subscriptionOriginAlloc(a, conn, request);
         errdefer origin.deinit(a);
         try request.observe(a, origin);
-        const confirmed = try self.requireSubscriptionSlotAlloc(a, conn, request.slot_name, request.execution_deadline_ns);
-        // A recreated/externally advanced slot cannot silently skip a gap.
-        const durable = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
-        if (request.advance_durable_checkpoint and confirmed < durable) {
-            const checkpoint = request.checkpoint.?;
-            try request.authority.acknowledged(checkpoint);
-            const actual = try self.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, request.slot_name, checkpoint, request.execution_deadline_ns);
-            defer a.free(actual);
-            if (!std.mem.eql(u8, actual, checkpoint)) return error.ForeignProviderIdentityMismatch;
-        }
+        try self.reconcileSubscriptionCheckpoint(a, conn, request, request.advance_durable_checkpoint);
         const publications = try subscriptionPublicationNames(a, request.publications, false);
         defer a.free(publications);
         var poll = try self.pollLogicalSlotAlloc(a, conn, request.slot_name, publications, request.limit, request.execution_deadline_ns, origin, null);
@@ -2893,17 +2885,22 @@ pub const Executor = struct {
         var origin = try self.subscriptionOriginAlloc(a, conn, request);
         defer origin.deinit(a);
         try request.observe(a, origin);
-        // Rejoin the actual native checkpoint AFTER acquiring the same slot
-        // lock, before the sole upstream acknowledgement effect.
-        try request.authority.acknowledged(checkpoint);
-        const confirmed = try self.requireSubscriptionSlotAlloc(a, conn, request.slot_name, request.execution_deadline_ns);
-        // A recreated/externally advanced slot cannot silently skip a gap.
-        _ = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
-        const actual = try self.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, request.slot_name, checkpoint, request.execution_deadline_ns);
-        defer a.free(actual);
-        if (!std.mem.eql(u8, actual, checkpoint)) return error.ForeignProviderIdentityMismatch;
+        try self.reconcileSubscriptionCheckpoint(a, conn, request, true);
         try request.authority.check();
         try ensureDeadline(request.execution_deadline_ns);
+    }
+
+    // Both paths hold the slot lock and have verified the publisher identity.
+    fn reconcileSubscriptionCheckpoint(self: *@This(), a: Allocator, conn: ?*PGconn, request: foreign_source.SubscriptionRequest, advance: bool) !void {
+        const confirmed = try self.requireSubscriptionSlotAlloc(a, conn, request.slot_name, request.execution_deadline_ns);
+        if (!advance) {
+            _ = try foreign_source.requireSubscriptionCheckpoint(confirmed, request.checkpoint);
+            return;
+        }
+        const checkpoint = try request.authority.pendingAdvance(confirmed, request.checkpoint) orelse return;
+        const actual = try self.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, request.slot_name, confirmed, checkpoint, request.execution_deadline_ns);
+        defer a.free(actual);
+        if (!std.mem.eql(u8, actual, checkpoint)) return error.ForeignProviderIdentityMismatch;
     }
 
     fn beginSubscriptionSnapshot(ptr: *anyopaque, a: Allocator, dsn: []const u8, request: foreign_source.SubscriptionRequest) !postgres_source.QueryExecutor.PreparedSubscriptionSnapshot {
@@ -3444,25 +3441,36 @@ pub const Executor = struct {
         alloc: Allocator,
         conn: ?*PGconn,
         slot_name: []const u8,
+        observed: u64,
         checkpoint: []const u8,
         execution_deadline_ns: ?u64,
     ) ![]u8 {
-        const args = try alloc.alloc(sql.ParameterValue, 2);
-        args[0] = .{ .string = try alloc.dupe(u8, slot_name) };
-        args[1] = .{ .string = try alloc.dupe(u8, checkpoint) };
-        var prepared = sql.PreparedQuery{
-            .sql_text = try alloc.dupe(u8,
-                \\WITH eligible AS MATERIALIZED (
-                \\    SELECT slot_name FROM pg_catalog.pg_replication_slots s
-                \\    WHERE slot_name = $1 AND slot_type = 'logical' AND plugin = 'pgoutput'
-                \\      AND database = current_database() AND restart_lsn IS NOT NULL
-                \\      AND (to_jsonb(s) ->> 'invalidation_reason') IS NULL
-                \\      AND confirmed_flush_lsn <= $2::pg_lsn
-                \\)
-                \\SELECT advanced.end_lsn::text FROM eligible
-                \\CROSS JOIN LATERAL pg_catalog.pg_replication_slot_advance(eligible.slot_name, $2::pg_lsn) advanced
-            ),
-            .args = args,
+        // Recheck the observed position in the statement that advances the slot.
+        // A different consumer can move it while the receipt is being validated.
+        var prepared: sql.PreparedQuery = blk: {
+            const args = try alloc.alloc(sql.ParameterValue, 3);
+            errdefer alloc.free(args);
+            args[0] = .{ .string = try alloc.dupe(u8, slot_name) };
+            errdefer alloc.free(args[0].string);
+            args[1] = .{ .string = try alloc.dupe(u8, checkpoint) };
+            errdefer alloc.free(args[1].string);
+            args[2] = .{ .string = try std.fmt.allocPrint(alloc, "{X}/{X}", .{ observed >> 32, @as(u32, @truncate(observed)) }) };
+            errdefer alloc.free(args[2].string);
+            break :blk .{
+                .sql_text = try alloc.dupe(u8,
+                    \\WITH eligible AS MATERIALIZED (
+                    \\    SELECT slot_name FROM pg_catalog.pg_replication_slots s
+                    \\    WHERE slot_name = $1 AND slot_type = 'logical' AND plugin = 'pgoutput'
+                    \\      AND database = current_database() AND restart_lsn IS NOT NULL
+                    \\      AND (to_jsonb(s) ->> 'invalidation_reason') IS NULL
+                    \\      AND NOT temporary AND NOT active AND wal_status IS DISTINCT FROM 'lost'
+                    \\      AND confirmed_flush_lsn = $3::pg_lsn AND confirmed_flush_lsn < $2::pg_lsn
+                    \\)
+                    \\SELECT advanced.end_lsn::text FROM eligible
+                    \\CROSS JOIN LATERAL pg_catalog.pg_replication_slot_advance(eligible.slot_name, $2::pg_lsn) advanced
+                ),
+                .args = args,
+            };
         };
         defer prepared.deinit(alloc);
         const result = try self.execPreparedWithDeadline(
@@ -8946,8 +8954,13 @@ test "postgres libpq subscription continuity preserves whole transactions replay
         checks: usize = 0,
         acknowledgements: usize = 0,
         deny_at: ?usize = null,
+        revoke_after_validation: bool = false,
         fn check(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.allowed and self.revoke_after_validation) return error.ReplicationCutoverAuthorityLost;
+            // Return the last successful receipt check, then lose ownership
+            // before the provider receives the advance.
+            if (self.revoke_after_validation and self.acknowledgements == 2) self.allowed = false;
             self.checks += 1;
         }
         fn observe(_: *anyopaque, _: foreign_source.SubscriptionOrigin.Observation) !void {}
@@ -9015,10 +9028,20 @@ test "postgres libpq subscription continuity preserves whole transactions replay
     try std.testing.expectEqualStrings(initial, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
     authority.acknowledgements = 0;
     authority.deny_at = null;
+    authority.revoke_after_validation = true;
+    try std.testing.expectError(error.ReplicationCutoverAuthorityLost, executor.asQueryExecutor().pollSubscription(a, dsn, request));
+    try std.testing.expect(!authority.allowed);
+    try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
+    authority = .{ .allowed = true, .checkpoint = transaction.checkpoint };
     var caught_up_inline = try executor.asQueryExecutor().pollSubscription(a, dsn, request);
     defer caught_up_inline.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), caught_up_inline.poll.transactions.?.len);
     request.advance_durable_checkpoint = false;
+    try std.testing.expectEqual(@as(usize, 2), authority.acknowledgements);
+    try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
+    // Retry a lost inline acknowledgement through the explicit API.
+    authority.acknowledgements = 0;
+    try executor.asQueryExecutor().acknowledgeSubscription(a, dsn, request);
     try std.testing.expectEqual(@as(usize, 2), authority.acknowledgements);
     try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
     // A cold provider instance must detect an externally advanced/replaced slot
@@ -9043,6 +9066,15 @@ test "postgres libpq subscription continuity preserves whole transactions replay
     defer moved.deinit(a);
     const move = (try wal.nextWalTransaction(moved.poll, transaction.end_lsn)).?;
     try std.testing.expectEqual(@as(usize, 2), move.changes.len);
+    // A delayed advance still targeting a later valid commit must fail if
+    // the publisher has moved since its original observation.
+    const next_checkpoint = moved.poll.transactions.?[0].checkpoint;
+    try std.testing.expectError(error.ReplicationCutoverAuthorityLost, executor.advanceLogicalReplicationSlotCheckpointAlloc(a, conn, slot, try foreign_source.parseReplicationCheckpoint(initial), next_checkpoint, deadline));
+    try std.testing.expectEqualStrings(transaction.checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
+    request.checkpoint = next_checkpoint;
+    authority.checkpoint = next_checkpoint;
+    try cold.asQueryExecutor().acknowledgeSubscription(a, dsn, request);
+    try std.testing.expectEqualStrings(next_checkpoint, try executor.loadLogicalReplicationSlotCheckpointAlloc(a, conn, slot, deadline));
     const relation = moved.origin.relations[0];
     const scaled = try wal.addressWalRow(a, origin.provider_identity, relation, move.changes[0]);
     const addressed = try wal.addressWalRow(a, origin.provider_identity, relation, move.changes[1]);

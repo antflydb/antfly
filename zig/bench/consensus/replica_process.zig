@@ -10,8 +10,15 @@ const txn = antfly.public_api.distributed_txn;
 const auth = antfly.public_api.internal_service_auth;
 const doc = @import("document_process.zig");
 const sm = antfly.raft.state_machine;
-const members = [3]u64{ 11, 12, 13 };
-const successor = [3]u64{ 21, 22, 23 };
+const voter_count = @import("quepaxa_process_options").voter_count;
+const members = voterIds(11);
+const successor = voterIds(21);
+
+fn voterIds(first: u64) [voter_count]u64 {
+    var ids: [voter_count]u64 = undefined;
+    for (&ids, 0..) |*id, index| id.* = first + index;
+    return ids;
+}
 const a = std.heap.c_allocator;
 
 const Mode = enum {
@@ -143,7 +150,9 @@ const CrashWal = struct {
     }
 
     fn afterSynced(self: *CrashWal, data: []const u8) !void {
-        if (std.mem.startsWith(u8, data, "QPB1")) {
+        if (std.mem.startsWith(u8, data, "QPB1") or std.mem.startsWith(u8, data, "QPB2") or
+            std.mem.startsWith(u8, data, "QPB3"))
+        {
             if (self.fault.routed_input.swap(null, .acq_rel)) |input| {
                 try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut routed payload\n");
                 const resume_word = try input.takeDelimiter('\n') orelse return error.EndOfStream;
@@ -176,7 +185,7 @@ const CrashWal = struct {
     }
 };
 
-const Log = qp.ReplicaLog(3, CrashWal);
+const Log = qp.ReplicaLog(voter_count, CrashWal);
 const Peer = antfly.quepaxa.Peer(Log);
 const Sink = struct {
     machine: antfly.quepaxa.Apply,
@@ -366,7 +375,7 @@ const Control = struct {
             const race = std.mem.eql(u8, op, "batch-race") or std.mem.eql(u8, op, "batch-timed-race");
             if (race) self.sink.fault.routed_input.store(input, .release);
             defer if (race) self.sink.fault.routed_input.store(null, .release);
-            if (!timed_batch and !std.mem.eql(u8, op, "batch-captured")) {
+            if (std.mem.eql(u8, op, "batch")) {
                 try self.writeNativeBatch(table, body);
                 return out.writeAll("ok\n");
             }
@@ -383,7 +392,7 @@ const Control = struct {
                 self.sink.fault.request_canceled.store(false, .release);
                 fence.admission_cancellation = .{ .ptr = self.sink.fault, .check_fn = Fault.checkWriteAdmission };
             }
-            try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, fence, table, req, .none);
+            try source.replicated_batcher.?.batchGroupRoutedWithCancellation(a, fence, table, req, .none);
             return out.writeAll("ok\n");
         }
         if (std.mem.eql(u8, op, "recover")) {
@@ -724,11 +733,11 @@ fn run(init: std.process.Init) !void {
                 1;
             mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate, .max_local_batch = local_batch };
             registration = try table_host.mountReplica(&router, &mounted);
-            _ = recipient.withRaftBatcher(table_host.batcher());
+            _ = recipient.withReplicatedBatcher(table_host.batcher());
             table_reads = .init(root, recipient.catalog, table_host.readSafetyBarrier());
             table_reads.resident_db = documents.delegate.write_source.residentDbSource();
             table_reads.prepare_for_read = documents.delegate.write_source.readPreparation();
-        } else _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
+        } else _ = recipient.withReplicatedBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
     }
     defer if (documents_enabled) recipient.deinit();
     var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });

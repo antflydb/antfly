@@ -445,7 +445,7 @@ test "new schedules render their arithmetic for CUDA and Metal" {
     const b = comptime gpu.renderKernel(rendered.row_block_dot, .cuda);
     try std.testing.expect(contains(b, "dot_tree[tid] = (dot_tree[tid] + dot_tree[tid + stride])"));
     try std.testing.expect(contains(b, "rsqrtf((float)p.head_dim)"));
-    try std.testing.expect(contains(b, "(p.bias_present != 0u ? bias["));
+    try std.testing.expect(contains(b, "if (valid && p.bias_present != 0u) sc += bias[b * p.bias_batch"));
     try std.testing.expect(contains(b, "x < p.head_dim; x += 128u"));
     const t = comptime gpu.renderKernel(rendered.row_tails, .cuda);
     try std.testing.expect(contains(t, "if (lane + 224u < p.head_dim) part += qv[7]"));
@@ -492,4 +492,219 @@ test "validation covers the new schedules" {
     try std.testing.expectError(error.FragmentsShape, V(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 16, .warps = 8, .accumulate = .fragments } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
     try std.testing.expectError(error.QueryPaddingWithoutMask, attention.validateScoreSoftmax(.{ .name = "x", .query_padding = true }));
     try std.testing.expectEqual([3]u32{ 32, 4, 2 }, attention.launch(rendered.query_tile, .{ .batch = 2, .tq = 256, .tk = 256, .heads = 4 }).grid);
+}
+
+test "matrix tiles pad head dims to 16 and match the F64 oracle at widths 32, 72 and 128" {
+    inline for (.{ 32, 72, 128 }) |width| {
+        const att: Attention = .{ .name = std.fmt.comptimePrint("tiles{d}", .{width}), .head_dim = width, .layout = if (width == 72) .head_major else .token_major, .schedule = .{ .matrix_tile = .{} }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .apply = .score }, .softmax = .{ .finite_guard = true } };
+        try expectClose(att, .{ .tq = 90, .tk = 90, .padded = 7, .scale = 1.0 / @sqrt(@as(f32, width)) }, f16_tolerance);
+        if (width == 72) {
+            const src = comptime gpu.renderKernel(att, .cuda);
+            try std.testing.expect(contains(src, "qi < q_len && c < 72u ?"));
+            try std.testing.expect(contains(src, "x < 2560u"));
+            try std.testing.expect(contains(src, "if (qi < q_len && c < 72u) out["));
+            try std.testing.expectEqual(@as(u32, 88), attention.matrixShared(att).pitch);
+        }
+    }
+}
+
+test "warp-row flash tiles match the F64 oracle and render the flash schedule" {
+    const flash: Attention = .{ .name = "antfly_tile_attention_flash_rows_f16_d64", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 64, .key_cols = 64, .warps = 4, .accumulate = .warp_rows } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .mask = .{ .causal = .none }, .scale = .{ .apply = .query }, .softmax = .{ .finite_guard = true, .final = .reciprocal } };
+    try expectClose(flash, .{ .tq = 150, .tk = 150, .scale = 0.125 }, f16_tolerance);
+    const masked = comptime blk: {
+        var x = flash;
+        x.name = "antfly_tile_attention_flash_rows_f16_d72";
+        x.head_dim = 72;
+        x.mask = .{ .causal = .none, .key_padding = .i64 };
+        x.scale = .{ .apply = .score };
+        break :blk x;
+    };
+    try expectClose(masked, .{ .tq = 100, .tk = 100, .padded = 9, .scale = 1.0 / @sqrt(72.0) }, f16_tolerance);
+    const src = comptime gpu.renderKernel(flash, .cuda);
+    try std.testing.expect(contains(src, "__floats2half2_rn((r0 < q_len ? (q["));
+    try std.testing.expect(contains(src, "sum0 += p0 + p1;"));
+    try std.testing.expect(contains(src, "const float base0 = isfinite(next0) ? next0 : 0.0f"));
+    try std.testing.expect(contains(src, "l0 += __shfl_xor_sync(0xffffffffu, l0, 1);"));
+    try std.testing.expect(contains(src, "vt[col * 72u + row]"));
+    try std.testing.expect(contains(src, "o[n][0] * i0"));
+    try std.testing.expectError(error.WarpRowsShape, attention.validate(.{ .name = "x", .head_dim = 64, .schedule = .{ .matrix_tile = .{ .query_rows = 32, .warps = 4, .accumulate = .warp_rows } }, .storage = .{ .operand = .f16, .probabilities = .f16 }, .softmax = .{ .finite_guard = true } }));
+}
+
+test "key-tile attention renders the WebGPU kernels" {
+    const content: Attention = .{
+        .name = "tile_flash_attention_decode",
+        .head_dim = 0,
+        .max_head_dim = 256,
+        .kv_group = 0,
+        .mask = .{ .causal = .runtime, .window = true, .key_padding = .u32 },
+        .dot = .{ .accumulate = .fma },
+        .scale = .{ .source = .param, .apply = .score },
+        .softmax = .{ .max_init = .lowest, .final = .reciprocal },
+        .schedule = .{ .key_tile = .{ .queries = 1, .keys = 64 } },
+    };
+    const fa = comptime gpu.renderKernel(content, .wgsl);
+    try std.testing.expect(std.mem.indexOf(u8, fa, "fn tile_flash_attention_decode(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fa, "@workgroup_size(64, 1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fa, "var o: array<f32, 4>") != null);
+    const relative: Attention = .{
+        .name = "tile_relative_attention",
+        .head_dim = 128,
+        .mask = .{ .causal = .none },
+        .position = .shifted,
+        .dot = .{ .accumulate = .fma },
+        .scale = .{ .source = .param, .apply = .score },
+        .softmax = .{ .max_init = .lowest, .final = .reciprocal },
+        .schedule = .{ .key_tile = .{} },
+    };
+    const ra = comptime gpu.renderKernel(relative, .wgsl);
+    try std.testing.expect(std.mem.indexOf(u8, ra, "@workgroup_size(16, 16)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra, "var o: array<f32, 8>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ra, "pos[r * p.width + col + e]") != null);
+}
+
+test "key-tile CPU lowering matches the F64 oracle with grouped heads and shifted positions" {
+    const a = std.testing.allocator;
+    const content: Attention = .{
+        .name = "c",
+        .head_dim = 0,
+        .max_head_dim = 64,
+        .kv_group = 0,
+        .mask = .{ .causal = .runtime, .window = true },
+        .dot = .{ .accumulate = .fma },
+        .scale = .{ .source = .param, .apply = .score },
+        .softmax = .{ .max_init = .lowest, .final = .reciprocal },
+        .schedule = .{ .key_tile = .{ .queries = 4, .keys = 8 } },
+    };
+    const heads = 4;
+    const kv_heads = 2;
+    const d = 24;
+    const tq = 5;
+    const tk = 19;
+    const q = try a.alloc(f32, tq * heads * d);
+    defer a.free(q);
+    const k = try a.alloc(f32, tk * kv_heads * d);
+    defer a.free(k);
+    const v = try a.alloc(f32, tk * kv_heads * d);
+    defer a.free(v);
+    var rng = std.Random.DefaultPrng.init(31);
+    for (q) |*x| x.* = rng.random().float(f32) * 2 - 1;
+    for (k) |*x| x.* = rng.random().float(f32) * 2 - 1;
+    for (v) |*x| x.* = rng.random().float(f32) * 2 - 1;
+    const got = try a.alloc(f32, tq * heads * d);
+    defer a.free(got);
+    const want = try a.alloc(f32, tq * heads * d);
+    defer a.free(want);
+    const args: attention.Args = .{ .q = q, .k = k, .v = v, .out = got, .tq = tq, .tk = tk, .heads = heads, .kv_heads = kv_heads, .ld_q = heads * d, .ld_k = kv_heads * d, .ld_v = kv_heads * d, .ld_o = heads * d, .scale = 0.2, .causal = true, .q_offset = tk - tq, .window = 6, .head_dim = d };
+    attention.runScalar(content, args);
+    var ref = args;
+    ref.out = want;
+    try attention.reference(content, ref);
+    for (got, want) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
+
+    const shifted: Attention = .{
+        .name = "s",
+        .head_dim = 16,
+        .mask = .{ .causal = .none },
+        .position = .shifted,
+        .dot = .{ .accumulate = .fma },
+        .scale = .{ .source = .param, .apply = .score },
+        .softmax = .{ .max_init = .lowest, .final = .reciprocal },
+        .schedule = .{ .key_tile = .{ .queries = 4, .keys = 8 } },
+    };
+    const t = 11;
+    const w = 2 * 16;
+    const qc = try a.alloc(f32, t * w);
+    defer a.free(qc);
+    const qp = try a.alloc(f32, t * w);
+    defer a.free(qp);
+    const kk = try a.alloc(f32, t * w);
+    defer a.free(kk);
+    const vv = try a.alloc(f32, t * w);
+    defer a.free(vv);
+    const pos = try a.alloc(f32, (2 * t - 1) * w);
+    defer a.free(pos);
+    for ([_][]f32{ qc, qp, kk, vv, pos }) |buf| for (buf) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    const got2 = try a.alloc(f32, t * w);
+    defer a.free(got2);
+    const want2 = try a.alloc(f32, t * w);
+    defer a.free(want2);
+    const args2: attention.Args = .{ .q = qc, .k = kk, .v = vv, .out = got2, .tq = t, .tk = t, .heads = 2, .ld_q = w, .ld_k = w, .ld_v = w, .ld_o = w, .scale = 0.25, .q_position = qp, .positions = pos };
+    attention.runScalar(shifted, args2);
+    var ref2 = args2;
+    ref2.out = want2;
+    try attention.reference(shifted, ref2);
+    for (got2, want2) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
+}
+
+test "thread-per-key rows match the F64 oracle with disentangled positions and packed keys" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(47);
+    const fillRandom = struct {
+        fn f(r: *std.Random.DefaultPrng, buf: []f32) void {
+            for (buf) |*x| x.* = r.random().float(f32) * 2 - 1;
+        }
+    }.f;
+    const softmax: attention.Softmax = .{ .reduce = .tree, .tree_threads = 256, .normalize = .probabilities, .final = .reciprocal, .floor = 1e-12, .max_init = .lowest };
+    const rows_schedule: attention.Schedule = .{ .row_block = .{ .warps = 8, .max_keys = 512, .dot = .thread_per_key } };
+
+    // Disentangled positions with a key mask.
+    const dis: Attention = .{ .name = "dis", .head_dim = 0, .max_head_dim = 64, .position = .disentangled, .mask = .{ .causal = .none, .key_padding = .i64 }, .scale = .{ .source = .param, .apply = .score }, .softmax = softmax, .schedule = rows_schedule };
+    const s = 9;
+    const heads = 2;
+    const d = 16;
+    const w = heads * d;
+    const bufs = try a.alloc(f32, 3 * s * w + 2 * (2 * s - 1) * w + 2 * s * w);
+    defer a.free(bufs);
+    fillRandom(&rng, bufs);
+    const q = bufs[0 .. s * w];
+    const k = bufs[s * w .. 2 * s * w];
+    const v = bufs[2 * s * w .. 3 * s * w];
+    const kr = bufs[3 * s * w .. 3 * s * w + (2 * s - 1) * w];
+    const qr = bufs[3 * s * w + (2 * s - 1) * w .. 3 * s * w + 2 * (2 * s - 1) * w];
+    const got = bufs[3 * s * w + 2 * (2 * s - 1) * w ..][0 .. s * w];
+    const want = bufs[3 * s * w + 2 * (2 * s - 1) * w + s * w ..][0 .. s * w];
+    var mask: [s]i64 = @splat(1);
+    mask[3] = 0;
+    const args: attention.Args = .{ .q = q, .k = k, .v = v, .out = got, .tq = s, .tk = s, .heads = heads, .ld_q = w, .ld_k = w, .ld_v = w, .ld_o = w, .scale = 0.144, .head_dim = d, .key_mask = &mask, .key_positions = kr, .query_positions = qr };
+    attention.runScalar(dis, args);
+    var ref = args;
+    ref.out = want;
+    try attention.reference(dis, ref);
+    for (got, want) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-5);
+
+    // Packed keys: polar4 and turbo3, grouped heads, the cached causal limit.
+    inline for (.{ attention.KeyCodec.polar4, attention.KeyCodec.turbo3 }) |codec| {
+        const desc: Attention = .{ .name = "packed", .head_dim = 0, .max_head_dim = 64, .kv_group = 0, .key_codec = codec, .mask = .{ .causal = .always }, .scale = .{ .source = .param, .apply = .score }, .softmax = softmax, .schedule = rows_schedule };
+        const qh = 4;
+        const kvh = 2;
+        const hd = 16;
+        const tq = 3;
+        const tk = 13;
+        const row_bytes: usize = switch (codec) {
+            .polar4 => kvh * hd / 2,
+            .turbo3 => (kvh * hd * 3 + 7) / 8 + (kvh * 32 + 7) / 8,
+            .none => unreachable,
+        };
+        const keys = try a.alloc(u8, tk * row_bytes);
+        defer a.free(keys);
+        rng.random().bytes(keys);
+        const qq = try a.alloc(f32, tq * qh * hd);
+        defer a.free(qq);
+        const vv = try a.alloc(f32, tk * kvh * hd);
+        defer a.free(vv);
+        const o1 = try a.alloc(f32, tq * qh * hd);
+        defer a.free(o1);
+        const o2 = try a.alloc(f32, tq * qh * hd);
+        defer a.free(o2);
+        fillRandom(&rng, qq);
+        fillRandom(&rng, vv);
+        const pa: attention.Args = .{ .q = qq, .k = &.{}, .v = vv, .out = o1, .tq = tq, .tk = tk, .heads = qh, .kv_heads = kvh, .ld_q = qh * hd, .ld_k = kvh * hd, .ld_v = kvh * hd, .ld_o = qh * hd, .scale = 0.25, .q_offset = tk - tq, .head_dim = hd, .packed_keys = keys, .key_row_bytes = row_bytes };
+        attention.runScalar(desc, pa);
+        var pr = pa;
+        pr.out = o2;
+        try attention.reference(desc, pr);
+        for (o1, o2) |x, y| try std.testing.expectApproxEqAbs(y, x, 3e-5);
+    }
 }

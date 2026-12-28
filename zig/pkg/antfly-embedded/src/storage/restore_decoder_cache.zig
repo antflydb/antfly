@@ -68,6 +68,7 @@ pub const Cache = struct {
     active_pages: u32 = 0,
     key: ?Key = null,
     decoder: ?*DB = null,
+    directory_owner: ?[]u8 = null,
     alloc: ?std.mem.Allocator = null,
     io: ?std.Io = null,
     runtime: ?*Runtime = null,
@@ -93,7 +94,9 @@ pub const Cache = struct {
             self.alloc.?.destroy(decoder);
         }
         if (self.key) |key| self.alloc.?.free(key.path);
+        if (self.directory_owner) |owner| self.alloc.?.free(owner);
         self.decoder = null;
+        self.directory_owner = null;
         self.key = null;
         self.alloc = null;
         self.last_used_ms = 0;
@@ -105,7 +108,7 @@ pub const Cache = struct {
 
     /// Caller holds mutex and has already verified the published marker.
     /// Ownership of decoder transfers only after the path allocation succeeds.
-    pub fn installLocked(self: *Cache, alloc: std.mem.Allocator, io: std.Io, runtime: *Runtime, manager: ?*ResourceManager, key: Key, decoder: *DB, stable_address: bool) !bool {
+    pub fn installLocked(self: *Cache, alloc: std.mem.Allocator, io: std.Io, runtime: *Runtime, manager: ?*ResourceManager, key: Key, decoder: *DB, directory_owner: ?[]u8, stable_address: bool) !bool {
         if (self.retiring) return false;
         if (!stable_address and !builtin.is_test) return false;
         // A stable owner needs both independent retirement paths before it
@@ -142,6 +145,7 @@ pub const Cache = struct {
         std.debug.assert(self.decoder == null and self.key == null);
         self.key = .{ .scope = key.scope, .artifact = key.artifact, .descriptor = key.descriptor, .namespace = key.namespace, .path = path };
         self.decoder = decoder;
+        self.directory_owner = directory_owner;
         self.alloc = alloc;
         self.runtime = runtime;
         self.slot_owned = true;
@@ -309,7 +313,7 @@ test "restore decoder stable owner without resource manager uses no resident slo
         .namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
         .path = "/published/source",
     };
-    try std.testing.expect(!(try cache.installLocked(std.testing.allocator, std.testing.io, &runtime, null, key, &decoder, true)));
+    try std.testing.expect(!(try cache.installLocked(std.testing.allocator, std.testing.io, &runtime, null, key, &decoder, null, true)));
     try std.testing.expectEqual(baseline, residentDecoderCount());
     try std.testing.expect(!cache.slot_owned);
     try std.testing.expect(cache.idle_handle == null);
