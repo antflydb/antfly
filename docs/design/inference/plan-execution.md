@@ -15530,20 +15530,38 @@ live-length split. The Q4 receipts are re-bound strictly.
 ### Not done (this section)
 
 - The 32-thread score softmax was 10.6% behind its frozen original. The
-  CUDA rendering now strides by `blockDim.x` as the original did, and the
-  standalone harness measures it at parity (+0.4% / −0.8% in two
-  quiet-GPU rounds). This lands in the next combined regeneration.
+  CUDA rendering now strides by `blockDim.x` as the original did. In the
+  regenerated images (6f1682de34) it is at parity: 259 / 246 µs frozen,
+  255 / 242 µs generated. The 1,024-thread one is 9–11% ahead (60 / 54
+  against 53 / 49 µs).
 - Window rows are 3.1–3.7% behind at 374 unmasked keys and 0.4–0.5% at
   1,101, ahead by 2% with a mask, and 2.3x faster at 7,999 keys. A strided
   lane dot made them slower (+9.5%). Sequences under 2,048 keys now take
   the hand-written kernel (`window_rows_warp.cu`,
   `antfly_window_rows_warp_f32`); the generated description serves the
-  longer ones and stays in the bit-identity and timing tests. This lands in
-  the next combined regeneration.
+  longer ones and stays in the bit-identity and timing tests (in the
+  images of 6f1682de34).
+- BF16 attention tiles also exist at head width 64
+  (`antfly_attention_tiles_bf16_d64_{token,head}_major`, for BF16 vision
+  towers such as Inkling 2's). Against F64 they measure 2.5e-4 at
+  1 × 3,072 token-major and 9.5e-4 at 2 × 333 masked head-major.
 - Region rows (+1.3%) and flash rows w8 (+3.5%) keep their hand-written
   kernels.
-- The WGSL renderer and the WebGPU attention moves come next (user scope,
-  2026-12-26).
+- WebGPU: every attention kernel is generated from attention
+  descriptions (`src/tile/attention_web.zig`), and wgsl.zig's attention
+  renderers are deleted. The generated shaders are flash attention, flash
+  decode, relative attention at widths 64 and 128, disentangled attention
+  (DeBERTa) and cached attention with polar4 and turbo3 keys. New IR
+  features cover them: a key-tile schedule, run-time key groups,
+  shifted and disentangled position terms, polar4/turbo3 key codecs, a
+  thread-per-key row dot and a floored reciprocal. Their bodies are
+  byte-identical to the previous shaders, so bits and speed are unchanged.
+  The hand-written DeBERTa, polar4 and turbo3 shaders are deleted and
+  renamed to mechanism names. Checked by the browser attention
+  conformance (13 cases, ≤1.9e-7 against F64), the polar4/turbo3 pages
+  (1.2e-7 / 1.5e-7), the WebGPU shader smoke and the lib/tile F64 tests.
+  tile_softmax/log_softmax stay with the row-reduction family that
+  already generates them.
 - The F32 projections behind BERT's remaining gap to PyTorch bf16.
 
 ## The Decider and GLiDE on plans, round two, 2026-12-28
