@@ -131,7 +131,15 @@ def _verify_fleet_recovery(binary, inventory, audit, rings):
 
 
 def check_retained_root(
-    binary, root, namespace, keyring, active_key, *, spool=False, rekeyed=None
+    binary,
+    root,
+    namespace,
+    keyring,
+    active_key,
+    *,
+    spool=False,
+    rekeyed=None,
+    workflow_owner=None,
 ):
     staged = root.parent / f"retained-{active_key}"
     root = shutil.copytree(root, staged)
@@ -140,7 +148,12 @@ def check_retained_root(
         if spool
         else ("verify-artifacts", "--artifact-keyring", "artifact_root")
     )
-    verify = [binary, "storage", command, root, namespace, keyring]
+    if workflow_owner is not None:
+        assert not spool
+        command = "verify-workflow-artifacts"
+        option = "--workflow-keyring"
+        fmt = "workflow_artifacts"
+    verify = [binary, "storage", command, root, workflow_owner or namespace, keyring]
     report = json.loads(subprocess.check_output(verify, timeout=30))
     assert report["format"] == fmt and report["namespace"] == namespace
     assert report["wrapping_key_id"] == active_key
@@ -180,6 +193,8 @@ def check_retained_root(
         field: report[field]
         for field in ("format", "namespace", "sha256", "envelope_sha256")
     }
+    if workflow_owner is not None:
+        copy["owner"] = workflow_owner
     inventory.write_text(
         json.dumps(
             {"version": 1, "copies": [dict(copy, ref="retained", path=root.name)]}
@@ -254,7 +269,10 @@ def check_retained_root(
             rings["replacement"] = replacement_ring
             copies.append(
                 dict(
-                    {field: proof[field] for field in copy},
+                    {
+                        field: proof[field] if field != "owner" else copy[field]
+                        for field in copy
+                    },
                     ref="replacement",
                     path=replacement.name,
                     recovery_profile="replacement",
@@ -292,3 +310,345 @@ def check_retained_root(
         } == {"historical", "current"}
         _verify_fleet_recovery(binary, inventory, both, rings)
     return report
+
+
+def check_workflow_retirement(binary, base, replica, roles, replacement, ring):
+    roots = [str(replica.resolve() / member) for member in roles]
+    _check_directory_retirement(
+        binary,
+        base,
+        replica,
+        roots,
+        roles.keys(),
+        replacement,
+        ring,
+        replica / "api-repair-jobs.restore-stage-a-1",
+    )
+
+
+def check_auth_retirement(binary, base, root, replacement, ring):
+    _check_directory_retirement(
+        binary,
+        base,
+        root,
+        [str(root.resolve())],
+        {"auth"},
+        replacement,
+        ring,
+        root.with_name(root.name + ".restore-stage-a-1"),
+    )
+
+
+def check_standby_metadata_retirement(binary, base, retained, stores, ring, successor):
+    """Pin the captured stream, stopped primary, installed store and a rewrapped copy."""
+    from recovery_files import file_sha256
+
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    owner = "antfly/standalone/metadata/v1"
+    primary, installed = stores
+    assert primary != installed
+    assert installed.parents[3].name == "live-generations"
+    activation = installed.parents[4]
+    rotated = shutil.copytree(
+        installed,
+        base / "rewrapped/metadata/local-state/metadata-apply-store",
+        symlinks=True,
+    )
+    subprocess.run(
+        [
+            binary,
+            "storage",
+            "rewrap-directory-primary",
+            rotated,
+            owner,
+            ring,
+            successor,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    roots = [primary, installed, rotated]
+    envelopes = {
+        str(key): dict(owner=owner, sha256=file_sha256(key).hex(), use="retained")
+        for key in (root / "directory.key" for root in roots)
+    }
+    assert file_sha256(installed / "directory.key") != file_sha256(
+        rotated / "directory.key"
+    )
+    register = base / "standby-register.json"
+    register.write_text(json.dumps(dict(version=1, envelopes=envelopes)))
+    register_digest = file_sha256(register).hex()
+    inventory = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-m",
+                "recovery.standby_inventory",
+                retained,
+                "--activation-root",
+                activation,
+                *(
+                    arg
+                    for root in roots
+                    for arg in ("--standalone-metadata-store", root)
+                ),
+                "--replica-envelopes",
+                register,
+                register_digest,
+            ],
+            cwd=scripts,
+            timeout=30,
+        )
+    )
+    copies = {Path(row["path"]): row for row in inventory["copies"]}
+    (seed,) = retained.glob("generations/*/content/standalone-metadata.afe")
+    assert copies[seed]["format"] == "metadata_seed"
+    activated = activation / "generations" / seed.parents[1].name / seed.name
+    assert activated != seed and file_sha256(activated) == file_sha256(seed)
+    assert copies[activated]["format"] == "metadata_seed"
+    assert copies[activated]["ref"] != copies[seed]["ref"]
+    # Derive expected controls from the actual LSM directories independently
+    # of the collector. Rewrap changes only the envelope and its key ID.
+    expected = {seed: "metadata", activated: "metadata"}
+    controls = {}
+    for root in roots:
+        key = root / "directory.key"
+        assert copies[key]["format"] == "directory_key"
+        expected[key] = "metadata-next" if root == rotated else "metadata"
+        controls[root] = []
+        for member, kind in (
+            ("wal.protection", "wal_protection"),
+            ("wal/index", "wal_current"),
+            ("wal/checkpoint.index", "wal_checkpoint"),
+            ("wal/replay.index", "wal_replay"),
+        ):
+            path = root / member
+            if root == rotated:
+                assert path.exists() == (installed / member).exists()
+            if kind in ("wal_checkpoint", "wal_replay") and not path.exists():
+                continue
+            control = copies[path]
+            assert control["kind"] == kind and control["owner"] == owner
+            assert control["envelope"] == str(key)
+            assert control["envelope_sha256"] == envelopes[str(key)]["sha256"]
+            if root == rotated:
+                assert file_sha256(path) == file_sha256(installed / member)
+            expected[path] = expected[key]
+            controls[root].append(control["ref"])
+    assert copies.keys() == expected.keys()
+    assert len(copies) == len(inventory["copies"])
+    profiles = ring.parent / "metadata-profiles.json"
+    profiles.touch(mode=0o600, exist_ok=False)
+    profiles.write_text(json.dumps({"next": {"keyring": str(successor)}}))
+    for path, key_id in expected.items():
+        assert copies[path]["sha256"] == file_sha256(path).hex()
+        if key_id == "metadata-next":
+            copies[path]["recovery_profile"] = "next"
+    manifest = base / "standby-retirement.json"
+    manifest.write_text(json.dumps(inventory))
+    audit = subprocess.run(
+        [
+            sys.executable,
+            scripts / "verify_retained_backup_keys.py",
+            manifest,
+            "--antfly",
+            binary,
+            "--require-key-descriptors",
+            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+            "--standalone-metadata-keyring",
+            ring,
+            "--keyring-profiles",
+            profiles,
+            "--retiring-key",
+            "metadata",
+        ],
+        capture_output=True,
+        timeout=90,
+    )
+    assert audit.returncode == 1, (audit.stdout, audit.stderr)
+    result = json.loads(audit.stdout)
+    assert result["status"] == "retirement_dependency"
+    refs = _check_standby_metadata_controls(result, controls, copies, expected, owner)
+    report = base / "standby-audit.json"
+    report.write_bytes(audit.stdout)
+    scope = dict(
+        id="standby",
+        audit="retained-backup-keys",
+        scope=dict(repository_roots=[], directory_envelope_roots=list(map(str, roots))),
+        inventory=manifest.name,
+        inventory_sha256=file_sha256(manifest).hex(),
+        replica_envelopes=register.name,
+        replica_envelopes_sha256=register_digest,
+        report=report.name,
+        report_sha256=file_sha256(report).hex(),
+        key_dependency_version=1,
+        retiring_keys=["metadata"],
+        retiring_archive_ciphers=[],
+    )
+    proof = _replay_standby_metadata_plan(scripts, base, scope, result["started_at"])
+    (approved,) = proof["scopes"]
+    assert approved["replica_envelopes_sha256"] == register_digest
+    assert {
+        (key["key_reference"], key["key_version"]): {
+            approved["resources"][use["resource_index"]]["resource"]["ref"]
+            for use in key["resources"]
+        }
+        for key in proof["key_index"]
+    } == {(key, None): uses for key, uses in refs.items()}
+    for secret_path in (ring, successor):
+        assert str(secret_path) not in json.dumps([inventory, result, proof])
+
+
+def _check_standby_metadata_controls(result, controls, copies, expected, owner):
+    rows = {row["ref"]: row for row in result["copies"]}
+    coverage = {Path(row["path"]): row for row in result["directory_envelope_coverage"]}
+    for root in controls:
+        assert coverage[root]["metadata_wal_refs"] == sorted(controls[root])
+        envelope = rows[copies[root / "directory.key"]["ref"]]
+        assert envelope["index_format"] == "primary"
+        assert envelope["required_wal_cipher"] == "aes256-gcm"
+        assert all(
+            rows[ref]["object_id"] == envelope["object_id"] for ref in controls[root]
+        )
+    source, restored, replacement = (
+        rows[copies[r / "directory.key"]["ref"]] for r in controls
+    )
+    assert source["object_id"] != restored["object_id"]
+    assert restored["object_id"] == replacement["object_id"]
+    refs = {"metadata": set(), "metadata-next": set()}
+    for path, key_id in expected.items():
+        row = rows[copies[path]["ref"]]
+        refs[key_id].add(row["ref"])
+        assert row["status"] == (
+            "requires_key" if key_id == "metadata" else "verified_other_key"
+        )
+        assert (
+            row["wrapping_key_id"] == row["key_dependency"]["key_reference"] == key_id
+        )
+        assert row["key_dependency"]["key_version"] is None
+        if row["format"] != "metadata_seed":
+            assert row["key_dependency"]["member"] == owner
+    return refs
+
+
+def _replay_standby_metadata_plan(scripts, base, scope, started_at):
+    plan = base / "standby-plan.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=3,
+                require_audit_pins=True,
+                not_before=started_at,
+                valid_until=(
+                    datetime.now(timezone.utc) + timedelta(minutes=5)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                fleet_retiring_keys=["metadata"],
+                scopes=[scope],
+            )
+        )
+    )
+    replay = subprocess.run(
+        [
+            sys.executable,
+            scripts / "verify_key_retirement_evidence.py",
+            plan,
+            "--dependency-manifest",
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    assert replay.returncode == 1, (replay.stdout, replay.stderr)
+    return json.loads(replay.stdout)["dependency_manifest"]
+
+
+def _check_directory_retirement(
+    binary, base, replica, roots, roles, replacement, ring, stage
+):
+    """Replay the native inventory against independent physical mounts."""
+    inventory = replacement["retention_inventory"]
+    manifest = base / "directory-inventory.json"
+    manifest.write_text(json.dumps(inventory))
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    command = [
+        sys.executable,
+        scripts / "verify_retained_backup_keys.py",
+        manifest,
+        "--antfly",
+        binary,
+        "--require-key-descriptors",
+        *(v for root in roots for v in ("--directory-envelope-root", root)),
+        "--directory-keyring",
+        ring,
+        "--retiring-key",
+    ]
+    report = base / "directory-audit.json"
+    plan = base / "directory-plan.json"
+    for target, expected in (("first", 0), ("second", 1)):
+        audit = subprocess.run([*command, target], capture_output=True, timeout=60)
+        assert audit.stdout, audit.stderr
+        result = json.loads(audit.stdout)
+        assert audit.returncode == expected, [
+            (item.get("ref"), item.get("reason"))
+            for item in result["copies"] + result["directory_envelope_coverage"]
+            if item.get("reason")
+        ]
+        rows = result["copies"]
+        keys = {row["ref"] for row in rows if row["format"] == "directory_key"}
+        assert keys == roles
+        assert len(rows) >= len(roles) * 3
+        assert all(row["key_dependency"]["key_reference"] == "second" for row in rows)
+        report.write_bytes(audit.stdout)
+        scope = dict(
+            id="directories",
+            audit="retained-backup-keys",
+            scope=dict(repository_roots=[], directory_envelope_roots=roots),
+            inventory=manifest.name,
+            inventory_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            key_dependency_version=1,
+            report=report.name,
+            retiring_keys=[target],
+            retiring_archive_ciphers=[],
+        )
+        plan.write_text(
+            json.dumps(
+                dict(
+                    version=3,
+                    not_before=result["started_at"],
+                    valid_until=(
+                        datetime.now(timezone.utc) + timedelta(minutes=5)
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    fleet_retiring_keys=[target],
+                    scopes=[scope],
+                )
+            )
+        )
+        replay = subprocess.run(
+            [sys.executable, scripts / "verify_key_retirement_evidence.py", plan],
+            capture_output=True,
+            timeout=30,
+        )
+        assert replay.returncode == expected, (replay.stdout, replay.stderr)
+        if expected:
+            dependencies = json.loads(replay.stdout)["fleet"]["keys"][0]["dependencies"]
+            assert {item["ref"] for item in dependencies} == {
+                row["ref"] for row in rows
+            }
+    # A full replica-root walk would include unrelated tables. A narrow
+    # directory walk still has to discover siblings outside each live store.
+    stage.mkdir()
+    rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+    assert rejected.returncode == 2 and b"pending " in rejected.stderr
+    stage.rmdir()
+    identity = replica / "root_identity.checkpoint"
+    saved = identity.read_bytes()
+    try:
+        identity.write_bytes(bytes(len(saved)))
+        rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+        assert rejected.returncode == 2 and b"data root checkpoint" in rejected.stderr
+    finally:
+        identity.write_bytes(saved)
+    missing = [row for row in inventory["copies"] if row.get("kind") != "wal_current"]
+    manifest.write_text(json.dumps(dict(inventory, copies=missing)))
+    rejected = subprocess.run([*command, "first"], capture_output=True, timeout=60)
+    assert rejected.returncode == 2

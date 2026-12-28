@@ -118,7 +118,14 @@ func main() {
 	classical := flag.Bool("classical", false, "Offer only classical P-384 key exchange")
 	weakerHybrid := flag.Bool("mlkem768", false, "Offer only X25519MLKEM768 key exchange")
 	issuer := flag.Bool("issuer", false, "Record TLS parameters for the test issuer's two fixed GET routes")
+	s3 := flag.Bool("s3", false, "Record TLS parameters and HTTP methods for the loopback S3 drill")
 	flag.Parse()
+	if *s3 && *issuer {
+		log.Fatal("select only one trace format")
+	}
+	if *s3 {
+		log.SetFlags(0)
+	}
 	if *weakerHybrid && *classical {
 		log.Fatal("select only one key exchange control")
 	}
@@ -156,6 +163,9 @@ func main() {
 					route = "jwks"
 				}
 				log.Printf("issuer %s %s %s %s %s", r.Method, route, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))
+			} else if *s3 {
+				// Object keys, request URLs and signing headers stay out of the trace.
+				log.Printf("s3 %s %s %s %s", r.Method, tls.VersionName(r.TLS.Version), r.TLS.CurveID, tls.CipherSuiteName(r.TLS.CipherSuite))
 			} else {
 				log.Printf("%s %s", r.Method, r.TLS.CurveID)
 			}

@@ -450,14 +450,10 @@ const PortableOutput = struct {
                 var offset: usize = 0;
                 while (offset < payload.len) {
                     const end = @min(payload.len, offset + backup_bundle.native_chunk_target_bytes);
-                    const chunk_payload = try backup_bundle.encodeBlobChunkAlloc(self.alloc, .{
-                        .ordinal = @intCast(blob_index),
-                        .offset = offset,
-                        .bytes = payload[offset..end],
-                    });
-                    defer self.alloc.free(chunk_payload);
-                    try backup_codec.writeBlockTo(sink, .blob_chunk, chunk_payload);
-                    self.bundle_offset += backup_codec.block_envelope_overhead + chunk_payload.len;
+                    const prefix = backup_bundle.blobChunkPrefix(@intCast(blob_index), offset);
+                    const bytes = payload[offset..end];
+                    try backup_codec.writeBlockPartsTo(sink, .blob_chunk, &.{ &prefix, bytes });
+                    self.bundle_offset += backup_codec.block_envelope_overhead + prefix.len + bytes.len;
                     offset = end;
                 }
             },
@@ -2840,35 +2836,34 @@ fn PortableArchiveReader(comptime RawReader: type) type {
         fn readBlobPayload(raw: *RawReader, alloc: Allocator, blob: backup_bundle.BlobDescriptor, blob_index: usize, header_offset: u64, footer_offset: u64) ![]u8 {
             var cursor = raw.*;
             cursor.pos = @intCast(header_offset);
-            const raw_header = try cursor.readBlock(alloc);
+            const raw_header = try cursor.readBlockLimited(alloc, backup_bundle.max_blob_header_bytes);
             defer alloc.free(raw_header.payload);
             if (raw_header.block_type != .blob_header) return error.InvalidBackupManifest;
             var blob_header = try backup_bundle.decodeBlobHeader(alloc, raw_header.payload);
             defer blob_header.deinit(alloc);
             const digest_hex = std.fmt.bytesToHex(blob_header.sha256, .lower);
-            const expected_path = try std.fmt.allocPrint(alloc, "blobs/{s}", .{digest_hex});
-            defer alloc.free(expected_path);
             if (blob_header.ordinal != blob_index or blob_header.compression != .none or
                 !std.mem.eql(u8, blob.sha256, &digest_hex) or
-                !std.mem.eql(u8, blob_header.logical_path, expected_path) or
+                !std.mem.startsWith(u8, blob_header.logical_path, "blobs/") or
+                !std.mem.eql(u8, blob_header.logical_path["blobs/".len..], blob.sha256) or
                 !std.mem.eql(u8, blob_header.role, "portable_blob") or
                 blob_header.logical_size_bytes != blob.logical_size_bytes or
                 blob_header.stored_size_bytes != blob.stored_size_bytes or
                 blob.stored_size_bytes > backup_codec.max_block_payload_bytes)
                 return error.BackupArtifactIntegrityMismatch;
             const payload = try alloc.alloc(u8, @intCast(blob.stored_size_bytes));
-            errdefer alloc.free(payload);
+            errdefer {
+                std.crypto.secureZero(u8, payload);
+                alloc.free(payload);
+            }
             var written: usize = 0;
             while (written < payload.len) {
-                const raw_chunk = try cursor.readBlock(alloc);
-                defer alloc.free(raw_chunk.payload);
-                if (raw_chunk.block_type != .blob_chunk) return error.InvalidBackupManifest;
-                const chunk = try backup_bundle.decodeBlobChunk(raw_chunk.payload);
-                if (chunk.ordinal != blob_header.ordinal or chunk.offset != written or
-                    chunk.bytes.len > payload.len - written)
+                var prefix: [backup_bundle.blob_chunk_prefix_bytes]u8 = undefined;
+                const bytes = payload[written..][0..@min(backup_bundle.native_chunk_target_bytes, payload.len - written)];
+                const n = try backup_codec.readBlockPartsInto(&cursor, alloc, .blob_chunk, &prefix, bytes);
+                if (n == 0 or !std.mem.eql(u8, &prefix, &backup_bundle.blobChunkPrefix(blob_header.ordinal, written)))
                     return error.InvalidNativeFileChunk;
-                @memcpy(payload[written..][0..chunk.bytes.len], chunk.bytes);
-                written += chunk.bytes.len;
+                written += n;
             }
             if (@as(u64, @intCast(cursor.pos)) > footer_offset)
                 return error.InvalidBundleFooter;
@@ -10131,6 +10126,94 @@ test "native backup receipt envelope accounts for only bounded auxiliary bytes" 
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, seal.validateExportEnvelope(a, zero, 1024, 1024 + zero.len));
     const oversized: [4097]u8 = @splat(0);
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, seal.validateExportEnvelope(a, &oversized, 1024, 1024 + oversized.len));
+}
+
+test "encrypted portable AFB2 chunks share one logical object allocation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const codec = @import("encrypted_backup.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "key", a);
+    defer a.free(path);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+
+    const tail = 17;
+    const payload = try a.alloc(u8, backup_bundle.native_chunk_target_bytes + tail);
+    defer a.free(payload);
+    @memset(payload, 'a');
+    @memset(payload[payload.len - tail ..], 'z');
+
+    // Neither writer nor reader has room for a second copy of a chunk.
+    var metadata: [4096]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&metadata);
+    var objects = std.ArrayListUnmanaged(PortableObject).empty;
+    var inventory: PortableOutput = .{ .alloc = scratch.allocator(), .mode = .{ .inventory = &objects } };
+    try inventory.writeBlock(.document_batch, payload);
+    const digest = objects.items[0].sha256;
+    const storage = try a.alloc(u8, payload.len + 4096);
+    defer a.free(storage);
+    var wire: std.Io.Writer = .fixed(storage);
+    var next: usize = 0;
+    var emitted = [_]bool{false};
+    var footer = std.ArrayListUnmanaged(backup_bundle.FooterIndexEntry).empty;
+    var output: PortableOutput = .{
+        .alloc = scratch.allocator(),
+        .writer = &wire,
+        .mode = .{ .bundle = .{
+            .expected = objects.items,
+            .next_ordinal = &next,
+            .blobs = &.{.{ .size_bytes = payload.len, .sha256 = digest }},
+            .included = &.{true},
+            .emitted = &emitted,
+            .footer = &footer,
+            .trust_inventory_digest = false,
+        } },
+    };
+    try output.writeBlock(.document_batch, payload);
+    const bytes = storage[0..wire.buffered().len];
+    try std.testing.expectEqual(@as(u64, bytes.len), output.bundle_offset);
+
+    const file = try tmp.dir.createFile(io, "object.afe", .{ .read = true });
+    defer file.close(io);
+    var buf: [8192]u8 = undefined;
+    var writer = file.writer(io, &buf);
+    var input: std.Io.Reader = .fixed(bytes);
+    try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+    try writer.end();
+    var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), (try file.stat(io)).size, bytes.len);
+    defer opened.deinit();
+    var raw = backup_codec.FileReader.initEncrypted(&opened);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const blob: backup_bundle.BlobDescriptor = .{
+        .sha256 = &hex,
+        .logical_size_bytes = payload.len,
+        .stored_size_bytes = payload.len,
+    };
+    const backing = try a.alloc(u8, payload.len + 4096);
+    defer a.free(backing);
+    var bounded = std.heap.FixedBufferAllocator.init(backing);
+    const restored = try PortableArchiveReader(backup_codec.FileReader).readBlobPayload(&raw, bounded.allocator(), blob, 0, 0, bytes.len);
+    try std.testing.expectEqualSlices(u8, payload, restored);
+    try opened.checkUnchanged();
+
+    // Exercise the inner frame independently of the authenticated file.
+    const end = bytes.len - @sizeOf(u32);
+    const last = end - tail - backup_bundle.blob_chunk_prefix_bytes - 6;
+    const Crc32 = @import("antfly_hash").Crc32;
+    var slice = backup_codec.SliceReader.init(bytes);
+    const Archive = PortableArchiveReader(backup_codec.SliceReader);
+    bytes[last + 6 + 4] ^= 1; // Move the second chunk off its declared offset.
+    try std.testing.expectError(error.BlockCrcMismatch, Archive.readBlobPayload(&slice, a, blob, 0, 0, bytes.len));
+    std.mem.writeInt(u32, bytes[end..][0..4], Crc32.hash(bytes[last..end]), .little);
+    try std.testing.expectError(error.InvalidNativeFileChunk, Archive.readBlobPayload(&slice, a, blob, 0, 0, bytes.len));
+    bytes[last + 6 + 4] ^= 1;
+    bytes[end - 1] ^= 1;
+    std.mem.writeInt(u32, bytes[end..][0..4], Crc32.hash(bytes[last..end]), .little);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, Archive.readBlobPayload(&slice, a, blob, 0, 0, bytes.len));
 }
 
 test "encrypted positional portable restore reads released AFB1 and AFB2 generations" {

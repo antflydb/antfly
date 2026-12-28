@@ -111,16 +111,20 @@ pub fn stageFullText(
         node.generation != guard.seal.generation or !std.mem.eql(u8, node.name, guard.index_name)) return error.ArtifactCatalogDrift;
     try guard.requireCurrent(txn);
     const selected = key(node.name);
-    const baseline: ?SourceGuard = if (guard.seal.baseline) |source| blk: {
-        source.requireCurrent(txn) catch |err| switch (err) {
-            error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => break :blk null,
-            else => return err,
-        };
-        if (guard.checkpoint.applied_sequence < source.boundary.?.replay_sequence) break :blk null;
-        break :blk source;
-    } else null;
+    const baseline = try verifiedBaseline(txn, guard.seal.baseline, guard.checkpoint.applied_sequence);
     const next: Certificate = .{ .authority = guard.snapshot.authority, .root = guard.seal.root, .lifecycle = guard.snapshot.epoch, .requirement = node.id, .applied_sequence = guard.checkpoint.applied_sequence, .baseline = baseline };
     return stageCertificate(txn, &selected, next);
+}
+
+fn verifiedBaseline(txn: anytype, candidate: ?SourceGuard, sequence: u64) !?SourceGuard {
+    const source = candidate orelse return null;
+    const boundary = source.boundary orelse return null;
+    source.requireCurrent(txn) catch |err| switch (err) {
+        error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return null,
+        else => return err,
+    };
+    if (sequence < boundary.replay_sequence) return null;
+    return source;
 }
 
 /// A serving checkpoint covers journaled rows through its verified watermark.
@@ -136,6 +140,7 @@ pub fn stageDense(txn: anytype, guard: *const @import("catalog/index_manager.zig
         .lifecycle = guard.snapshot.epoch,
         .requirement = node.id,
         .applied_sequence = guard.checkpoint.applied_sequence,
+        .baseline = if (guard.leann_seal) |seal| try verifiedBaseline(txn, seal.baseline, guard.checkpoint.applied_sequence) else null,
     });
 }
 

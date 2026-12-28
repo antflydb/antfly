@@ -1544,7 +1544,21 @@ pub const WriteSerialization = union(enum) {
     gate: *std.atomic.Mutex,
 };
 
+/// Classify the mounted storage once, without exposing keys to a borrower.
+/// An unknown or WAL-only backend may hold sensitive rows but cannot claim
+/// to protect copies of them on disk.
+pub const ArtifactProtection = enum {
+    unclassified,
+    plaintext,
+    protected,
+
+    pub fn canCopyTo(self: ArtifactProtection, destination: ArtifactProtection) bool {
+        return self == .plaintext or destination == .protected;
+    }
+};
+
 pub const Store = struct {
+    artifact_protection: ArtifactProtection = .unclassified,
     allocator: Allocator,
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -3098,6 +3112,7 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
     return .{
         .allocator = wrapper_box_allocator,
         .ptr = box_ptr,
+        .artifact_protection = if (Handle == Store) handle.artifact_protection else .unclassified,
         .write_serialization = if (Handle == Store)
             handle.writeSerialization()
         else if (@hasDecl(Handle, "writeSerialization"))

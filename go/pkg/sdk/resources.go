@@ -33,11 +33,11 @@ package sdk
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
@@ -529,6 +529,39 @@ type TableRestoreOptions struct {
 	DestinationPrimaryKeyPolicyID string
 }
 
+func validRestoreID(value string, width int) bool {
+	if len(value) != width {
+		return false
+	}
+	nonzero := false
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+		nonzero = nonzero || c != '0'
+	}
+	return nonzero
+}
+
+// Only a new encrypted restore must identify the manifest and both enrolled
+// verifiers. Generic restores and reads of historical jobs may omit the pins.
+func signedRestoreAdmission(job *RestoreJob, options TableRestoreOptions) bool {
+	if strings.TrimSpace(job.JobId) == "" || job.Scope != oapi.RestoreJobScopeTable ||
+		strings.TrimSpace(job.TableName) == "" || job.BackupId != options.BackupID ||
+		job.DestinationPrimaryKeyPolicyId != options.DestinationPrimaryKeyPolicyID ||
+		(options.IdempotencyKey != "" && job.IdempotencyKey != options.IdempotencyKey) ||
+		job.ManifestPolicyGeneration == 0 || !validRestoreID(job.ManifestRepositoryId, 64) {
+		return false
+	}
+	const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	for _, digest := range []string{job.NativeManifestSha256, job.ManifestMldsaKeySha256, job.ManifestSlhdsaKeySha256} {
+		if !validRestoreID(digest, 64) || digest == emptySHA256 {
+			return false
+		}
+	}
+	return true
+}
+
 // Restore starts a durable asynchronous table restore.
 func (c *AntflyClient) Restore(ctx context.Context, tableName string, options TableRestoreOptions) (*RestoreJob, error) {
 	if tableName == "" {
@@ -544,14 +577,8 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 		return nil, fmt.Errorf("empty external I/O connection")
 	}
 
-	if policy := options.DestinationPrimaryKeyPolicyID; policy != "" {
-		var id [16]byte
-		if len(policy) != 2*len(id) {
-			return nil, fmt.Errorf("invalid destination primary key policy ID")
-		}
-		if _, err := hex.Decode(id[:], []byte(policy)); err != nil || id == [16]byte{} || hex.EncodeToString(id[:]) != policy {
-			return nil, fmt.Errorf("invalid destination primary key policy ID")
-		}
+	if policy := options.DestinationPrimaryKeyPolicyID; policy != "" && !validRestoreID(policy, 32) {
+		return nil, fmt.Errorf("invalid destination primary key policy ID")
 	}
 
 	req := oapi.RestoreRequest{
@@ -571,16 +598,25 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Restore API might return 202 Accepted
-	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusAccepted {
+	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("restore failed: %w", readErrorResponse(resp))
 	}
 
-	job, err := decodeRestoreJob(resp)
-	if err == nil && options.DestinationPrimaryKeyPolicyID != "" && job.DestinationPrimaryKeyPolicyId != options.DestinationPrimaryKeyPolicyID {
-		return nil, fmt.Errorf("restore job destination key policy mismatch. Reconcile the original restore before retrying")
+	if options.DestinationPrimaryKeyPolicyID == "" {
+		return decodeRestoreJob(resp)
 	}
-	return job, err
+	const uncertain = "Restore admission is uncertain. Reconcile the original restore using the original idempotency key before retrying."
+	if resp.StatusCode != http.StatusAccepted {
+		return nil, fmt.Errorf("unexpected restore status %d. %s", resp.StatusCode, uncertain)
+	}
+	job, err := decodeRestoreJob(resp)
+	if err != nil {
+		return nil, fmt.Errorf("%s %w", uncertain, err)
+	}
+	if !signedRestoreAdmission(job, options) {
+		return nil, fmt.Errorf("restore job identity, manifest or destination policy mismatch. %s", uncertain)
+	}
+	return job, nil
 }
 
 // RestoreJob is the durable asynchronous restore state returned by the API.

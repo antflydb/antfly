@@ -214,6 +214,14 @@ pub const StatusSource = struct {
         return try metadata_table_manager.cloneTable(a, table.*);
     }
 
+    const checkpoint_control = @import("../metadata/managed_checkpoint_client.zig");
+
+    /// Internal administrative mutation. Preserve the caller's credentials,
+    /// cancellation and deadline through the normal authenticated catalog.
+    pub fn changeManagedCheckpoint(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, command: *const checkpoint_control.Command) !checkpoint_control.Progress {
+        return checkpoint_control.submit(self, alloc, context, command);
+    }
+
     pub fn systemCatalog(self: StatusSource, alloc: std.mem.Allocator, context: api_operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const input = try unbound.requireCommandFence(context.sql_command_fence);
         try input.authorizeDelegation(context);

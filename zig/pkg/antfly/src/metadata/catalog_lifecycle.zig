@@ -19,6 +19,7 @@
 const std = @import("std");
 const provisioning = @import("catalog_provisioning.zig");
 const protocol = @import("topology_protocol.zig");
+const proof = @import("hybrid_proof.zig");
 const Command = @import("storage/mod.zig").TransitionCommand;
 const Request = @import("antfly_local_sources").api_operation.RequestContext;
 const roots = @import("catalog_store_root.zig");
@@ -48,6 +49,7 @@ const Handlers = struct {
     pub const admit_managed_replica_cohort = provisioning.admitManagedReplicaCohort;
     pub const start_managed_checkpoint_policy = roots.startManagedCheckpointPolicy;
     pub const activate_managed_checkpoint_policy = roots.activateManagedCheckpointPolicy;
+    pub const change_managed_checkpoint = roots.changeManagedCheckpoint;
 };
 
 pub fn dispatch(session: anytype, a: std.mem.Allocator, request: Request, comptime tag: std.meta.Tag(@import("../system_catalog/server_call.zig").Call), payload: anytype) anyerror![]u8 {
@@ -84,33 +86,29 @@ pub fn supportsDecoder(version: u16) bool {
         protocol.managed_sql_grant_cut_version,
         protocol.managed_document_confirmation_version,
         protocol.managed_checkpoint_pq_version,
+        protocol.managed_checkpoint_successor_version,
         protocol.managed_table_file_cipher_version,
         protocol.native_primary_readiness_version...protocol.native_primary_restore_cleanup_version,
         protocol.signed_native_backup_restore_version,
-        protocol.native_restore_manifest_required_version,
+        proof.GroupFloor.signed_manifest.version(),
         protocol.managed_initial_wrapping_keys_version,
         protocol.managed_file_rotation_version,
-        protocol.managed_file_rotation_cutover_pq_version...protocol.managed_file_installation_pq_version,
+        protocol.managed_file_rotation_cutover_pq_version...proof.Policy.managed_file.version(),
         => true,
         else => false,
     };
 }
 
-/// A new signed job atomically installs the group-wide manifest policy.
-/// Progress only updates a pinned job. Unsigned jobs still require the
-/// cleanup identity needed to drain an interrupted restore.
+/// All encrypted native operations require voters able to enforce
+/// the admitted repository identity through retries and restore cleanup.
 pub fn nativeRestoreJobDecoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
     const inputs = @import("../api/restore_job_inputs.zig");
     const record = switch (command) {
         .create_restore_job, .upsert_restore_job => |job| job,
         else => return null,
     };
-    const version = try inputs.nativeBackupVersion(a, record.value) orelse return null;
-    if (version != inputs.signed_native_backup_job_version) return protocol.native_primary_restore_cleanup_version;
-    return if (command == .create_restore_job)
-        @import("hybrid_proof.zig").GroupFloor.signed_manifest.version()
-    else
-        protocol.signed_native_backup_restore_version;
+    if (!try inputs.requiresNativeBackupVersion(a, record.value)) return null;
+    return proof.GroupFloor.signed_manifest.version();
 }
 
 /// Both voter admission and conditional submission use the wire payload's
@@ -152,6 +150,7 @@ pub fn decoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
                 protocol.managed_table_file_version;
         },
         .apply_managed_checkpoint_policy => return protocol.managed_checkpoint_pq_version,
+        .apply_managed_checkpoint_successor => return protocol.managed_checkpoint_successor_version,
         .apply_managed_replica_cohort => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

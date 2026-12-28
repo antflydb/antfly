@@ -15,13 +15,14 @@
 
 """Exercise the full archive recovery test against disposable loopback MinIO."""
 
+import json
 import os
-import re
 import secrets
 import select
 import shutil
 import subprocess
 from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 import requests
@@ -32,7 +33,11 @@ from test_backup_restore import test_bundle_restore_to_s3 as _restore_bundle
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_local_strict_s3_transport(tmp_path, monkeypatch):
+def test_local_strict_s3_transport(tmp_path, monkeypatch, record_property):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery import loopback_s3
+
     proxy = os.environ.get("ANTFLY_S3_TEST_TLS_PROXY")
     minio = shutil.which("minio")
     aws = shutil.which("aws")
@@ -118,14 +123,20 @@ def test_local_strict_s3_transport(tmp_path, monkeypatch):
             timeout=30,
         )
         controls = {
-            "ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT": (["--classical"], ""),
-            "ANTFLY_S3_MLKEM768_TEST_ENDPOINT": (["--mlkem768"], ""),
-            "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT": ([], "classical-"),
+            "AWS_ENDPOINT_URL": ("strict", [], ""),
+            "ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT": ("classical", ["--classical"], ""),
+            "ANTFLY_S3_MLKEM768_TEST_ENDPOINT": ("mlkem768", ["--mlkem768"], ""),
+            "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT": (
+                "classical-auth",
+                [],
+                "classical-",
+            ),
         }
-        for name, (extra, prefix) in {"AWS_ENDPOINT_URL": ([], ""), **controls}.items():
+        for name, (profile, extra, prefix) in controls.items():
             process = spawn(
                 [
                     proxy,
+                    "--s3",
                     "--upstream",
                     control,
                     "--cert",
@@ -134,7 +145,7 @@ def test_local_strict_s3_transport(tmp_path, monkeypatch):
                     identity / f"{prefix}key.pem",
                     *extra,
                 ],
-                tmp_path / name,
+                tmp_path / profile,
             )
             assert select.select([process.stdout], [], [], 30)[0], (
                 "TLS proxy startup timed out"
@@ -146,14 +157,11 @@ def test_local_strict_s3_transport(tmp_path, monkeypatch):
             )
             monkeypatch.setenv(name, endpoint)
         _restore_bundle(tmp_path, monkeypatch, "afe", "portable", False)
-        traffic = (tmp_path / "AWS_ENDPOINT_URL").read_text().splitlines()
-        for method in ("GET", "PUT"):
-            assert any(
-                line.endswith(f"{method} SecP384r1MLKEM1024") for line in traffic
-            )
-        for name in controls:
-            rejected = (tmp_path / name).read_text()
-            assert "ClientHello for " in rejected, name
-            assert not re.search(r"\b(?:GET|HEAD|PUT|POST|DELETE|PATCH) ", rejected), (
-                name
-            )
+
+    # Close the proxies before reading their complete traces, including retries.
+    traces = {
+        profile: loopback_s3.events((tmp_path / profile).read_text())
+        for profile, _, _ in controls.values()
+    }
+    loopback_s3.verify(traces)
+    record_property("loopback_s3_tls", json.dumps(traces, sort_keys=True))

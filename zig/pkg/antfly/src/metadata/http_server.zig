@@ -59,13 +59,7 @@ fn validateForwardedCreateTableBodySize(body_len: usize) !void {
         return error.CreateTableRequestTooLarge;
 }
 
-/// Registration and partition recovery can nest retained catalog apply and
-/// schema projection inside a request. Debug frames exceed 16 MiB on both
-/// Linux and macOS. Use the same budget for peer, admin and worker threads.
-pub const catalog_handler_stack_size: usize = if (@import("builtin").mode == .debug)
-    32 * 1024 * 1024
-else
-    std.Thread.SpawnConfig.default_stack_size;
+pub const catalog_handler_stack_size = @import("antfly_local_sources").runtime_thread_config.catalog_stack_size;
 
 pub const MetadataHttpServerConfig = struct {
     setting_authority_secret: ?[]const u8 = null,
@@ -116,6 +110,9 @@ fn storeRootReadinessCall(comptime Service: type) *const fn (*anyopaque, operati
             const protocol = @import("topology_protocol.zig");
             // Reprobe the current store decoder even if an older activation
             // still satisfies the UUID floor after the last member upgraded.
+            if (storeDecoderReadinessCall(Service, protocol.split_vector_bootstrap_version)(ptr, request)) |ready| {
+                return ready;
+            } else |err| if (err != error.TableTopologyProtocolUpgradeRequired) return err;
             return storeDecoderReadinessCall(Service, protocol.privacy_version)(ptr, request) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => storeDecoderReadinessCall(Service, protocol.store_root_uuid_decoder_version)(ptr, request),
                 else => err,
@@ -208,6 +205,13 @@ test "store-root readiness returns only an exact durable v17 activation" {
     try std.testing.expect(!fake.validated);
     fake.store.activation = null;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
+    for ([_]u16{ protocol.privacy_version, protocol.split_vector_bootstrap_version }) |version| {
+        var upgraded: Fake = .{ .store = .{ .activation = activation }, .proof = proof };
+        upgraded.proof.required_version = version;
+        upgraded.store.activation.?.version = version;
+        try std.testing.expectEqual(version, (try call(&upgraded, .{})).activated_version);
+        try std.testing.expect(upgraded.validated);
+    }
     var signing_proof = proof;
     signing_proof.required_version = protocol.store_root_signing_decoder_version;
     var signing_fake: Fake = .{ .store = .{ .activation = activation }, .proof = signing_proof };

@@ -230,6 +230,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "ordered artifact inventory unit chunk callback reconstructs publishes and retires accepted inputs",
         "ordered artifact inventory chunk callback waits for acceptance and atomically publishes empty streams",
         "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
+        "ordered artifact inventory split bootstrap",
         "ordered resolver preparation binds output to exact source and configured generation",
         "model aware media ordered generation publishes beyond 4095 chunks and resumes private pages after reopen",
         "#1210",

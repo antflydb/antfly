@@ -28,6 +28,29 @@ RESOURCE = re.compile(
 )
 
 
+def snapshot_coverage_complete(resources, completed, *, regional_groups=()):
+    """Check independent evidence of regions against the completed snapshot walk.
+
+    Aggregate groups can identify a region even without a disk. Fleet replay
+    can independently check both regional and zonal resource paths.
+    """
+    scopes = set(completed)
+
+    def covered(scope):
+        if scope.startswith("zones/"):
+            # A disk in zones/us-west1-b also witnesses regions/us-west1.
+            # A zonal disk listing cannot substitute for a snapshot sweep.
+            region, _, _ = scope.removeprefix("zones/").rpartition("-")
+            return bool(region) and "regions/" + region in scopes
+        return scope in scopes
+
+    return (
+        "global" in scopes
+        and all(covered(group) for group in regional_groups)
+        and all(covered(path.rsplit("/", 2)[0]) for path in resources)
+    )
+
+
 def inventory_copies(inventory):
     if (
         not isinstance(inventory, dict)

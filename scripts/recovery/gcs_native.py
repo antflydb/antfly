@@ -23,8 +23,10 @@ from bisect import bisect_right
 from .retirement_targets import KMS_KEY, NUMBER
 
 from .authority import pin_file, read_verified_document
-from .evidence import timestamp
+from .evidence import audit_interval, timestamp
+from .gcs_inventory import valid_bucket_revision
 from .key_dependency import BACKUP_FORMATS
+from .object_inventory import valid_object_text
 from .native import (
     audited_stages,
     generation_digest,
@@ -79,7 +81,7 @@ def layout(plan):
     require(NUMBER.fullmatch(plan["project_number"]))
     require(re.fullmatch("[a-z0-9][a-z0-9._-]*[a-z0-9]", plan["bucket"]))
     require(
-        isinstance(plan["backup_id"], str)
+        valid_object_text(plan["backup_id"])
         and plan["backup_id"].strip()
         and "\n" not in plan["backup_id"]
     )
@@ -89,8 +91,8 @@ def layout(plan):
     require(isinstance(plan["objects"], dict) and plan["objects"])
     for name, pin in plan["objects"].items():
         require(
-            "\\" not in name
-            and "\0" not in name
+            valid_object_text(name)
+            and "\\" not in name
             and all(part not in ("", ".", "..") for part in name.split("/"))
         )
         validate_pin(pin)
@@ -104,6 +106,7 @@ def layout(plan):
 
 def copy_summary(plan, created, metageneration):
     """Receipt fields independently reproducible from the inventory and bucket audit."""
+    require(valid_bucket_revision(created, metageneration))
     pins = [*plan["objects"].values(), plan["zip"]]
     return {
         "native_objects": len(plan["objects"]),
@@ -201,18 +204,18 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
             status="verified",
             inventory_sha256=pin["inventory_sha256"],
         )
-        if (
-            not isinstance(report, dict)
-            or any(
-                type(report.get(k)) is not type(v) or report[k] != v
-                for k, v in expected.items()
-            )
-            or not timestamp(audit["completed_at"])
-            <= timestamp(report["started_at"])
-            <= timestamp(report["completed_at"])
-            <= now
+        error = "missing, inconsistent or stale native GCS copy check"
+        audit_interval(
+            report,
+            not_before=timestamp(audit["completed_at"]),
+            not_after=now,
+            error=error,
+        )
+        if any(
+            type(report.get(k)) is not type(v) or report[k] != v
+            for k, v in expected.items()
         ):
-            raise ValueError("missing, inconsistent or stale native GCS copy check")
+            raise ValueError(error)
         # ZIP metadata authenticates the source backup ID as well as the
         # record path. Overlapping audits must describe the same source.
         scan.envelope_bindings.append(
@@ -226,8 +229,19 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
                 inventory["backup_id"],
             )
         )
+        # A mirror can change bucket, object generations and storage keys.
+        # The same ZIP bytes still contain exactly the same paths, lengths
+        # and content. Keep the publication identity separate from the bytes.
+        archive = inventory["zip"]
+        generation = generation_digest(inventory["objects"])
+        scan.envelope_bindings.extend(
+            (
+                (("archive_size", archive["sha256"]), archive["size_bytes"]),
+                (("gcs_native_zip", archive["sha256"]), generation),
+            )
+        )
         if "signed_repository" in pin:
-            signed.append((pin, inventory, report["completed_at"]))
+            signed.append((pin, inventory, report["completed_at"], generation))
         bundles.add(bundle)
         for name, item in inventory["objects"].items():
             checked[prefix + name] = (item, pin["report_sha256"])
@@ -276,14 +290,21 @@ def match_copies(pins, audit, scan, sources, now, *, observations=pin_file):
                     "size_bytes": item["size_bytes"],
                 }
     stages = {}
-    for pin, inventory, compared_at in signed:
+    for pin, inventory, compared_at, generation in signed:
         repository = pin["signed_repository"]
         key = repository["stage"], repository["stage_sha256"]
         if key not in stages:
             stages[key] = _load(repository, "stage", sources, observations)
         stage = stages[key]
         scan.native_stages.append(
-            (repository, inventory, stage, pin["report_sha256"], compared_at)
+            (
+                repository,
+                inventory,
+                stage,
+                pin["report_sha256"],
+                compared_at,
+                generation,
+            )
         )
     return {
         "backups": len(bundles),
@@ -354,7 +375,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
     signed_members = {}
     by_scope = {}
     batches = {}
-    for pin, inventory, report, receipt, compared_at in scan.native_stages:
+    for pin, inventory, report, receipt, compared_at, generation in scan.native_stages:
         scope = pin["scope_id"]
         if scope not in reports or results[scope]["status"] == unverified:
             raise ValueError("signed repository audit unavailable")
@@ -423,7 +444,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             or objects["manifests/" + digest]["sha256"] != digest
         ):
             raise ValueError("incomplete signed native generation")
-        if staged["generation_sha256"] != generation_digest(objects):
+        if staged["generation_sha256"] != generation:
             raise ValueError(
                 "staged native generation differs from GCS bytes or local audit"
             )

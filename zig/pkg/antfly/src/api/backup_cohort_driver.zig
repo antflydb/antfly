@@ -41,6 +41,26 @@ pub fn idForAttempt(attempt: []const u8) u64 {
 
 pub const PolicyPins = std.AutoHashMapUnmanaged(u64, cohort.TableProof.Policy);
 
+/// A repository head identifies the location and connection. A catalog
+/// discovery also knows the immutable plan, even as the worker advances.
+pub const RecoverySource = struct {
+    location: []const u8,
+    connection: []const u8,
+    plan_digest: ?[32]u8 = null,
+
+    pub fn fromListed(alloc: std.mem.Allocator, job: cohort.Job) !RecoverySource {
+        try job.validate();
+        if (job.attempt_id.len == 0 or job.id != idForAttempt(job.attempt_id)) return error.InvalidBackupCohort;
+        return .{ .location = job.location, .connection = job.connection, .plan_digest = try job.planDigest(alloc) };
+    }
+
+    pub fn requireCurrent(self: RecoverySource, job: cohort.Job, digest: [32]u8) !void {
+        if (!std.mem.eql(u8, job.location, self.location) or
+            !std.mem.eql(u8, job.connection, self.connection)) return error.BackupCohortChanged;
+        if (self.plan_digest) |expected| if (!std.mem.eql(u8, &expected, &digest)) return error.BackupCohortChanged;
+    }
+};
+
 // Cold owners may serve documents before the native topology reader is
 // ready. Retry only this read, before constructing or publishing the job.
 // Keep a finite bound even for callers without a request deadline.
@@ -211,6 +231,7 @@ pub fn Session(comptime Source: type) type {
             var parsed = try std.json.parseFromSlice(cohort.Job, alloc, encoded, .{ .allocate = .alloc_always });
             errdefer parsed.deinit();
             try parsed.value.validate();
+            if (parsed.value.id != id) return error.InvalidBackupCohort;
             const seal_capacity = try parsed.arena.allocator().alloc(cohort.SealReceipt, parsed.value.state.owners.len);
             if (parsed.value.seals.len > seal_capacity.len) return error.InvalidBackupCohort;
             @memcpy(seal_capacity[0..parsed.value.seals.len], parsed.value.seals);
@@ -635,6 +656,37 @@ test "backup cohort admission waits for producer drain without advancing or repl
     }
 }
 
+test "backup cohort discovery pins the repository and plan across concurrent progress" {
+    const a = std.testing.allocator;
+    var job: cohort.Job = .{
+        .id = idForAttempt("original"),
+        .revision = 1,
+        .attempt_id = "original",
+        .backup_id = "backup",
+        .location = "file:///fixture",
+        .connection = "default",
+        .tables = &.{.{ .table_id = 1, .name = "docs", .definition = @splat(1), .schema_only = true }},
+        .state = .{ .phase = .exporting, .metadata_digest = @splat(2), .owners = &.{} },
+    };
+    const listed = try RecoverySource.fromListed(a, job);
+    const head: RecoverySource = .{ .location = job.location, .connection = job.connection };
+    job.revision += 1;
+    job.state.phase = .publishing;
+    const current = try job.planDigest(a);
+    try listed.requireCurrent(job, current);
+    try head.requireCurrent(job, current);
+    job.location = "file:///other";
+    try std.testing.expectError(error.BackupCohortChanged, head.requireCurrent(job, current));
+    job.location = listed.location;
+    job.connection = "other";
+    try std.testing.expectError(error.BackupCohortChanged, listed.requireCurrent(job, current));
+    job.connection = listed.connection;
+    job.backup_id = "different";
+    try std.testing.expectError(error.BackupCohortChanged, listed.requireCurrent(job, try job.planDigest(a)));
+    job.id ^= 2;
+    try std.testing.expectError(error.InvalidBackupCohort, RecoverySource.fromListed(a, job));
+}
+
 test "backup cohort ambiguous publication requires exact durable state without resubmission" {
     const A = std.mem.Allocator;
     const Fake = struct {
@@ -706,4 +758,6 @@ test "backup cohort ambiguous publication requires exact durable state without r
     try std.testing.expectEqual(.publishing, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(usize, 6), fake.writes_count);
     try std.testing.expectEqual(@as(usize, 12), fake.reads_count);
+    fake.observed.?.id = 2;
+    try std.testing.expectError(error.InvalidBackupCohort, Session(*Fake).load(a, &fake, undefined, undefined, .{}, 1));
 }

@@ -32,6 +32,10 @@ To reconcile individual disk images on a version 3 or later local scope, pin
 replica_envelopes and replica_envelopes_sha256. Include every surviving
 directory.key in the independent register, including historical copies.
 Each registered mount path must be unique across all local inventories.
+For a managed replacement, register private learner, pending successor and
+operator journal envelopes as retained. A plan with voter recovery can
+instead account for those copies through its retained_directories and
+fresh recovery evidence. They cannot represent a recovered voter.
 For stopped-voter rotation, use a dedicated local scope with voter_rotations,
 key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
 approved plan and final completion document for every rotated voter.
@@ -75,11 +79,16 @@ from pathlib import Path
 
 from recovery import (
     azure_inventory,
+    cloudtrail,
     gcs_native,
+    gcs_transport,
     managed,
+    object_transport,
     raft_rotation,
+    s3_transport,
     tenant_backups,
     tenant_restore,
+    transport,
     voter_rotation,
 )
 from recovery.archives import (
@@ -102,6 +111,8 @@ from recovery.authority import (
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
+    audit_interval,
+    auth_root_id,
     RecoveryReceiptIndex,
     archive_cipher_index,
     canonical_json_sha256,
@@ -143,12 +154,21 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     physical_wrapper_locations as physical_wrapper_locations,
 )
-from recovery.manifest_trust import match_trust, policy_binding
+from recovery.manifest_trust import match_trust, policy_binding, trust_pin
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners, PLACEMENT_FORMAT
-from recovery.replica_envelopes import EnvelopeRegister, conflicting_mounts
-from recovery.replica_directories import live_table_root
+from recovery.replica_envelopes import (
+    EnvelopeRegister,
+    conflicting_mounts,
+    retained_only,
+)
+from recovery.replica_directories import (
+    STANDALONE_METADATA_OWNER,
+    live_table_root,
+    managed_wal_path,
+    replica_wal_path,
+)
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
     check_voter_controls,
@@ -199,9 +219,12 @@ from recovery.rolling import (
 from recovery.rolling import (
     digest as checkpoint_digest,
 )
+from recovery import managed_generations
+from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
+    PAYLOAD_FILES,
     VAULTS,
     MountedGenerations,
     SnapshotPaths,
@@ -217,10 +240,10 @@ from recovery.standby import validate_pin as validate_standby_pin
 from recovery.standby import pin_standby_inputs, verify_standby
 from recovery.evidence import VerificationError
 from recovery.aws_inventory import (
-    S3_KMS_ALGORITHMS,
     backup_vault_inventory,
     backup_point_bindings,
     validate_backup_vault_report,
+    s3_encryption,
     s3_retirement_inventory,
     validate_s3_heads,
     validate_s3_key,
@@ -230,6 +253,7 @@ from recovery.compute_inventory import (
 )
 from recovery.compute_inventory import (
     inventory_copies as compute_inventory,
+    snapshot_coverage_complete,
 )
 from recovery.object_inventory import conflicting_object_versions
 from recovery.retirement_targets import GCS
@@ -244,12 +268,14 @@ from recovery.gcs_inventory import (
 )
 from recovery.gcs_inventory import (
     inventory_copies as gcs_inventory,
+    valid_bucket_revision,
 )
 from recovery.retained_bindings import (
     EMPTY_SHA256,
     RAFT_ARTIFACT_FIELDS,
     RETIREMENT_CIPHERS,
-    ROOT_EVIDENCE,
+    ROOT_EVIDENCE as ROOT_EVIDENCE,
+    root_evidence,
     directory_artifact_identity,
     directory_bindings,
     history_bindings,
@@ -407,6 +433,11 @@ def read_plan(raw, base):
                 if not string_set(entry["retiring_archive_keys"]):
                     raise ValueError("expected GCS archive wrapping keys")
             read_archive_pins(entry, base)
+            if "recovery_transport" in entry:
+                expected.add("recovery_transport")
+                object_transport.validate_pins(
+                    entry["recovery_transport"], base, cloudtrail=entry["audit"] == S3
+                )
         if "native_copy_checks" in entry:
             if (
                 plan["version"] < 3
@@ -815,16 +846,29 @@ class FleetEvidence:
         self.directory_paths = {}
         self.raft_packages = RaftSnapshotIndex()
         self.directory_owners = {}
+        self.retained_only_refs = set()
         self.rotated_voters = {}
         self.snapshot_rotations = []
         self.rotation_bindings = voter_rotation.RotationBindings()
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
-    def components(self, dependencies, *, digest, repository=None, **resource):
+    def components(
+        self,
+        dependencies,
+        *,
+        digest,
+        repository=None,
+        directory_policy=None,
+        checkpoint=None,
+        **resource,
+    ):
         if self.archive_components is not None:
             gcs_native.index_archives(
-                self.archive_components, dependencies, digest, repository
+                self.archive_components,
+                dependencies,
+                digest,
+                repository["wrappers"] if repository is not None else None,
             )
         if self.fleet_ciphers and dependencies.cipher_scope_complete is not True:
             self.cipher_unknown.extend(
@@ -841,6 +885,28 @@ class FleetEvidence:
             cipher_scope_complete=dependencies.cipher_scope_complete,
         )
         if self.receipts is not None:
+            if directory_policy is not None:
+                row["directory_policy"] = directory_policy
+            if checkpoint is not None:
+                # A rewrap changes the envelope and aggregate digest, while the
+                # encrypted manifest still identifies the same ordered runs.
+                # Keep this binding on the verified copy, not as another key use.
+                cut = {
+                    "store_id": checkpoint["object_id"],
+                    "envelope_sha256": checkpoint["envelope_sha256"],
+                    "manifest_sha256": checkpoint["manifest_sha256"],
+                    "run_ids": checkpoint["run_ids"],
+                }
+                if checkpoint["format"] == "directory_index_checkpoint":
+                    cut["lsm_scope"] = checkpoint["lsm_scope"]
+                    cut["index_name"] = checkpoint["index_name"]
+                row["checkpoint"] = cut
+            if repository is not None:
+                # A retained manifest may be re-signed under another policy.
+                # Keep each verified pair with its copy, outside the key index.
+                row["manifest_trust"] = trust_pin(repository)
+                if "backup_id" in repository:
+                    row["backup_id"] = repository["backup_id"]
             self.receipts.register(row)
 
     def native_member(self, components, resource, digest, origins, receipt):
@@ -900,7 +966,7 @@ def retained_bindings(entry, report, scan):
         )
         if entry["audit"] == VAULTS:
             for vault in report["vaults"]:
-                yield from backup_point_bindings(vault)
+                yield from backup_point_bindings(vault, report["account_id"])
         for source in sources:
             for identity in snapshot_identities(report, source):
                 yield identity, source["kms_key_arn"]
@@ -910,7 +976,13 @@ def retained_bindings(entry, report, scan):
     # require a consistent set of new audits before clearing the fleet.
     if "inventory" in entry and entry["audit"] in (S3, GCS):
         fields = (
-            ("bucket_owner", "region", "bucket_key_arn")
+            (
+                "bucket_owner",
+                "region",
+                "bucket_key_arn",
+                "bucket_encryption",
+                "bucket_key_enabled",
+            )
             if entry["audit"] == S3
             else (
                 "project_number",
@@ -953,8 +1025,6 @@ def retained_bindings(entry, report, scan):
             yield from local_copy_bindings(copy)
             continue
         version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
-        if "object_encryption" in copy:
-            yield (*version, "object_encryption"), copy["object_encryption"]
         yield (
             version,
             (
@@ -963,6 +1033,8 @@ def retained_bindings(entry, report, scan):
                 copy["sha256"],
                 copy["size_bytes"],
                 copy["kms_key_arn"],
+                copy["object_encryption"],
+                copy["object_bucket_key_enabled"],
             ),
         )
         fmt = copy.get("format", "afe")
@@ -1052,23 +1124,29 @@ def conflicting_table_siblings(reports):
     return conflicts
 
 
-def directory_walk_conflicts(reports):
-    """Each counted walk must include every observed envelope under its root."""
-    walks = {}
-    paths = set()
-    for _, _, scan in reports.values():
-        for key, members in scan.envelope_bindings:
-            if isinstance(key, tuple) and key[0] == "directory_walk":
-                walks.setdefault(key[1], []).append(members)
-                paths.update(members)
-    # Visit only ancestors of known paths. Comparing every pair of mounts
-    # would scale quadratically with the number of independent voter roots.
-    conflicts = set()
-    for path in paths:
-        roots = [parent for parent in path.parents if parent in walks]
-        if any(path not in members for root in roots for members in walks[root]):
-            conflicts.update(("directory_walk", root) for root in roots)
-    return conflicts
+def inventory_walk_conflicts(bindings, conflicts):
+    """A complete walk must agree with individually pinned files in other scopes."""
+    # Equal-root membership and exact file digests are already compared by
+    # fleet_status. Look up only ancestors of observed paths, without opening
+    # remote mounts or comparing every pair of independent inventories.
+    for key, digest in bindings.items():
+        if not isinstance(key, tuple):
+            continue
+        if key[0] == "directory_mount":
+            path = key[1]
+            for parent in path.parents:
+                walk = ("directory_walk", parent)
+                if walk in bindings and path not in bindings[walk]:
+                    yield walk
+                    yield key
+        elif key[0] == "repository_member":
+            path = key[1]
+            walk = ("repository_walk", path.parent)
+            if walk in bindings and (
+                key in conflicts or path.name != digest or digest not in bindings[walk]
+            ):
+                yield walk
+                yield key
 
 
 def fleet_status(targets, reports, results, fleet_ciphers=()):
@@ -1084,8 +1162,16 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         for digest, binding in retained_bindings(*scope):
             if bindings.setdefault(digest, binding) != binding:
                 conflicts.add(digest)
+                if isinstance(digest, tuple) and digest[0] in (
+                    "directory_walk",
+                    "repository_walk",
+                ):
+                    # Independent pins must appear in every complete walk,
+                    # regardless of the order of three or more scopes.
+                    bindings[digest] &= binding
+    conflicts.update(transport.identity_conflicts(bindings, conflicts))
     conflicts.update(predecessor_conflicts(bindings))
-    conflicts.update(directory_walk_conflicts(reports))
+    conflicts.update(inventory_walk_conflicts(bindings, conflicts))
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
@@ -1154,6 +1240,11 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         for identity, result in results.items()
         if result["status"] == UNVERIFIED
     ]
+    # A transfer can verify in isolation even when overlapping listings
+    # disagree. Keep known dependencies, but publish a route receipt only
+    # for a reconciled scope whose freshness will be checked at handoff.
+    for identity in missing:
+        results[identity].pop("recovery_transport", None)
     for row in (*by_key.values(), *cipher_rows):
         row["status"] = (
             UNVERIFIED
@@ -1210,6 +1301,11 @@ def local_status(report, scope, keys, ciphers, fleet):
         dependencies = application_dependencies(
             local_components, copy, ciphers, fleet and fleet.fleet_ciphers
         )
+        policy = None
+        if copy["format"] == "directory_key":
+            policy = EnvelopeDependency.retained_directory_policy(
+                copy, owner=copy.get("key_dependency", {}).get("member")
+            )
         if fleet:
             if fleet.azure_mirrors is not None and copy["format"] in (
                 "afe",
@@ -1220,8 +1316,11 @@ def local_status(report, scope, keys, ciphers, fleet):
             fleet.components(
                 dependencies,
                 digest=copy.get("expected_sha256"),
-                repository=copy["wrappers"]
-                if copy["format"] == "native_repository"
+                repository=copy if copy["format"] == "native_repository" else None,
+                directory_policy=policy,
+                checkpoint=copy
+                if copy["format"]
+                in ("directory_primary_checkpoint", "directory_index_checkpoint")
                 else None,
                 ref=copy["ref"],
                 format=copy["format"],
@@ -1319,19 +1418,15 @@ def cloud_status(mode, report, keys, ciphers, fleet):
         ):
             raise ValueError("incomplete Compute Engine evidence")
         copies = evidence_rows(report["copies"])
-        string_set([copy["resource"] for copy in copies])
+        resources = string_set([copy["resource"] for copy in copies])
+        if not snapshot_coverage_complete(
+            resources, report["completed_snapshot_scopes"]
+        ):
+            raise ValueError("incomplete Compute Engine snapshot scope coverage")
         for copy in copies:
             path = copy["resource"]
             key = copy["kms_key_name"]
-            if (
-                "/instantSnapshots/" in path
-                or (
-                    "/snapshots/" in path
-                    and path.rsplit("/", 2)[0]
-                    not in report["completed_snapshot_scopes"]
-                )
-                or (key is None and report["require_cmek"])
-            ):
+            if "/instantSnapshots/" in path or (key is None and report["require_cmek"]):
                 raise ValueError("unverified Compute Engine resource or key version")
             matched, unresolved = provider(
                 [key],
@@ -1350,15 +1445,17 @@ def cloud_status(mode, report, keys, ciphers, fleet):
     elif mode == GCS:
         if report["incomplete_reasons"] != []:
             raise ValueError("GCS generation coverage is incomplete")
+        completed_at = timestamp(report["completed_at"])
+        created = report.get("bucket_created_at")
         if "bucket_created_at" in report or "bucket_metageneration" in report:
-            if (
-                not isinstance(report.get("bucket_created_at"), str)
-                or not report["bucket_created_at"].strip()
-                or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+            if not valid_bucket_revision(
+                created, report.get("bucket_metageneration"), completed_at=completed_at
             ):
                 raise ValueError("invalid GCS bucket revision")
         copies = evidence_rows(report["copies"])
-        gcs_generation_identities(copies, report["prefix"])
+        gcs_generation_identities(
+            copies, report["prefix"], created=created, completed_at=completed_at
+        )
         matched, unresolved = provider(
             [report["bucket_default_kms_key_name"]], default="bucket"
         )
@@ -1406,11 +1503,6 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             string_set([report["bucket_key_arn"]])
         matches.append(default_in_use(report["bucket_key_arn"], "bucket"))
         for copy in copies:
-            if (
-                "object_encryption" in copy
-                and copy["object_encryption"] not in S3_KMS_ALGORITHMS
-            ):
-                raise ValueError("invalid S3 object encryption evidence")
             dependencies = application_dependencies(
                 s3_dependencies, copy, ciphers, fleet and fleet.fleet_ciphers
             )
@@ -1453,13 +1545,12 @@ def match_report(entry, report, start, end, now, fleet):
         or report["inventory_sha256"] != entry["inventory_sha256"]
     ):
         raise ValueError("audit type or inventory digest differs from plan")
-    if (
-        not start
-        <= timestamp(report["started_at"])
-        <= timestamp(report["completed_at"])
-        <= min(now, end)
-    ):
-        raise ValueError("audit is outside the evidence window")
+    audit_interval(
+        report,
+        not_before=start,
+        not_after=min(now, end),
+        error="audit is outside the evidence window",
+    )
     keys = string_set(entry["retiring_keys"])
     ciphers = string_set(entry["retiring_archive_ciphers"])
     # The local auditor retains its original singular spelling for one key.
@@ -1487,7 +1578,21 @@ def match_report(entry, report, start, end, now, fleet):
                 "secondary index coverage requires pinned inventory and audit"
             )
         if "inventory" not in entry and any(
-            copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
+            row.get("operator_wal_refs") or row.get("managed_generation_refs")
+            for row in report.get("directory_envelope_coverage", [])
+        ):
+            raise ValueError("managed directory coverage requires a pinned inventory")
+        if "inventory" not in entry and any(
+            copy.get("format")
+            in (LAKE_CACHE_FORMAT, "directory_source_artifact", *SEEDS)
+            or (
+                copy.get("format") == "directory_key"
+                and isinstance(copy.get("key_dependency"), dict)
+                and (
+                    auth_root_id(copy["key_dependency"].get("member")) is not None
+                    or copy["key_dependency"].get("member") == STANDALONE_METADATA_OWNER
+                )
+            )
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
             for copy in report["copies"]
@@ -1549,12 +1654,22 @@ def match_local_artifact(item, row):
             "fenced",
         ):
             raise ValueError("invalid retained selection phase")
+    elif fmt in SEEDS:
+        fields = ("generation",)
+        if ("topology_sha256" in item) != ("topology_sha256" in row):
+            raise ValueError("missing or unexpected standby topology binding")
+        if "topology_sha256" in item:
+            fields += ("size_bytes", "topology_sha256")
     elif fmt == LAKE_CACHE_FORMAT:
         fields = ("owner",)
     elif fmt in ARTIFACT_ROOTS:
         fields = ("namespace", "envelope_sha256")
+        if fmt == "workflow_artifacts":
+            fields += ("owner",)
+    elif fmt == "directory_primary_checkpoint" and "manifest_sha256" in item:
+        fields = ("manifest_sha256",)
     elif fmt == "directory_index_checkpoint":
-        fields = ("envelope_sha256", "lsm_scope", "index_name")
+        fields = ("envelope_sha256", "manifest_sha256", "lsm_scope", "index_name")
     elif fmt.startswith("directory_") and fmt not in (
         "directory_key",
         "directory_primary_checkpoint",
@@ -1629,6 +1744,7 @@ def match_repository_coverage(
             blobs.setdefault(path.parent.parent.parent, set()).add(path.name)
     if manifests.keys() != {Path(row["path"]) for row in coverage}:
         raise ValueError("native repository roots differ from inventory")
+    bindings = []
     for row in coverage:
         root = Path(row["path"])
         if (
@@ -1643,6 +1759,20 @@ def match_repository_coverage(
             snapshot_paths.register_repository(
                 root, manifests[root], blobs.get(root, ())
             )
+        # A second audit can observe the same counts after replacing one
+        # generation, even under the same key. Bind both complete namespaces,
+        # including orphaned blobs and a repository with no live manifest.
+        for directory, names in (
+            (root / "manifests", manifests[root]),
+            (root / "blobs" / "sha256", blobs.get(root, ())),
+        ):
+            bindings.append(
+                (
+                    ("repository_walk", Path(os.path.abspath(directory))),
+                    frozenset(names),
+                )
+            )
+    return bindings
 
 
 def match_local_inventory(
@@ -1655,10 +1785,11 @@ def match_local_inventory(
     directory_owners=None,
     raft_packages=None,
     rotation_members=None,
+    retained_only_refs=None,
     require_voter_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
-    expected = local_inventory(raw)
+    expected = local_inventory(raw, key_descriptors=require_voter_controls)
     directory_claims = set()
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
@@ -1687,6 +1818,28 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if item["format"] == "directory_key" or (
+            inventory_dir is not None and item["format"] in PAYLOAD_FILES
+        ):
+            path = Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
+            if inventory_dir is not None and (
+                path.parent.name == "manifests"
+                or path.parent.parts[-2:] == ("blobs", "sha256")
+            ):
+                bindings.append((("repository_member", path), item["sha256"]))
+        if item["format"] == "directory_key":
+            # Replay the authenticated mount policy against the independent
+            # physical inventory, including detached and retained generations.
+            EnvelopeDependency.retained_directory_policy(
+                row,
+                path=path.parent,
+                owner=item["owner"],
+                required=require_voter_controls,
+            )
+            if inventory_dir is not None and path.name == "directory.key":
+                bindings.append((("directory_mount", path), item["sha256"]))
+            if retained_only_refs is not None and retained_only(item, path):
+                retained_only_refs.add(item["ref"])
         if raft_packages is not None:
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
@@ -1767,6 +1920,7 @@ def match_local_inventory(
     if inventory_dir is not None:
         coverage_rows = report.get("directory_envelope_coverage", [])
         roots = [Path(row["path"]) for row in coverage_rows]
+        managed_generations.require_coverage(inventory_dir, expected, coverage_rows)
         require_secondary_roots(expected, inventory_dir, roots)
         if require_voter_controls:
             require_voter_roots(expected, inventory_dir, roots)
@@ -1781,7 +1935,7 @@ def match_local_inventory(
             if require_voter_controls or "envelope_count" in coverage:
                 # Reconcile observed walks even in inventory-only plans. A
                 # count alone cannot distinguish two same-sized generations.
-                envelopes = {}
+                envelopes = set()
                 for item in members_in_root:
                     if item["format"] != "directory_key":
                         continue
@@ -1792,7 +1946,7 @@ def match_local_inventory(
                         or path in envelopes
                     ):
                         raise ValueError("invalid or duplicate directory envelope path")
-                    envelopes[path] = item["sha256"]
+                    envelopes.add(path)
                 count = coverage.get("envelope_count")
                 if type(count) is not int or count <= 0 or count != len(envelopes):
                     raise ValueError(
@@ -1801,10 +1955,6 @@ def match_local_inventory(
                 # The same root must have the same membership. Nested walks
                 # may cover a subset, but must agree on every shared file.
                 bindings.append((("directory_walk", root), frozenset(envelopes)))
-                bindings.extend(
-                    (("directory_mount", path), digest)
-                    for path, digest in envelopes.items()
-                )
             if require_voter_controls:
                 for family in VOTER_CONTROL_FAMILIES:
                     refs = check_voter_controls(
@@ -1822,7 +1972,11 @@ def match_local_inventory(
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")
             voters, payloads = raft_snapshot_members(
-                root, members_in_root, inventory_dir, by_wal=packages_by_wal
+                root,
+                members_in_root,
+                inventory_dir,
+                by_wal=packages_by_wal,
+                receipts=copies,
             )
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)
@@ -1842,8 +1996,10 @@ def match_local_inventory(
     if coverage := report.get("repository_coverage"):
         if inventory_dir is None:
             raise ValueError("missing native repository inventory location")
-        match_repository_coverage(
-            inventory_dir, expected, copies, coverage, snapshot_paths
+        bindings.extend(
+            match_repository_coverage(
+                inventory_dir, expected, copies, coverage, snapshot_paths
+            )
         )
     # Replay control membership in inventory order. Never modify the supplied
     # evidence when the local auditor invalidates a control or a linked file.
@@ -1865,6 +2021,7 @@ def match_inventory(
     directory_owners=None,
     raft_packages=None,
     rotation_members=None,
+    retained_only_refs=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
@@ -1891,6 +2048,7 @@ def match_inventory(
             directory_owners=directory_owners,
             raft_packages=raft_packages,
             rotation_members=rotation_members,
+            retained_only_refs=retained_only_refs,
             require_voter_controls=entry.get("key_dependency_version") == 1,
         )
     if mode in (EBS, S3):
@@ -2082,6 +2240,7 @@ def match_voter_recovery(
     record_steps=False,
     *,
     mounted_checkpoints=None,
+    check_restart_inventory=None,
 ):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
@@ -2160,6 +2319,10 @@ def match_voter_recovery(
             scan.directory_owners,
         )
         remaining[scope] = set(scan.directory_paths)
+        if scan.retained_only_refs and not scan.retained_only_refs <= string_set(
+            retained.get(scope, [])
+        ):
+            raise ValueError("managed handoff directories must be listed as retained")
         indexes[scope] = audited_directory_stores(entry, report, scan)
         for directory, refs in scan.raft_packages.locations.items():
             snapshot_locations.setdefault(directory, set()).update(
@@ -2183,13 +2346,26 @@ def match_voter_recovery(
         # consensus disk also needs its physical root walk, including Raft
         # snapshots next to the WAL, even if no voter will reopen that disk.
         scan = reports[scope][2]
-        for ref in selected - indexes[scope].keys():
-            if scan.directory_owners[ref].startswith(
-                ("antfly/data-raft/wal/", "quepaxa-wal/", "quepaxa-metadata/")
-            ):
-                raise ValueError("retained consensus store lacks directory coverage")
         for ref in selected:
             path = reports[scope][0]["inventory"].parent / scan.directory_paths[ref]
+            # Classify the same lexical mount as match_local_inventory.
+            path = Path(os.path.abspath(path))
+            # Older audits can omit key descriptors. A catalog journal or
+            # projection still needs coverage, as does a WAL at a known
+            # voter location even when its archived owner label is opaque.
+            if ref not in indexes[scope] and (
+                scan.directory_owners[ref].startswith(
+                    (
+                        "antfly/metadata-raft/",
+                        "antfly/data-raft/wal/",
+                        "quepaxa-wal/",
+                        "quepaxa-metadata/",
+                    )
+                )
+                or replica_wal_path(path.parent)
+                or managed_wal_path(path.parent)
+            ):
+                raise ValueError("retained consensus store lacks directory coverage")
             match = re.fullmatch(
                 r"table-db\.restore-source-([0-9a-f]{64})", path.parent.name
             )
@@ -2348,6 +2524,11 @@ def match_voter_recovery(
                     generation or ""
                 ):
                     raise ValueError("inconsistent QuePaxa catalog generations")
+        # Retained images can take much longer to verify than the live
+        # consensus checkpoint interval. Pin those files first, then
+        # sample cursors, keeping both sets pinned through publication.
+        if check_restart_inventory is not None:
+            check_restart_inventory(key_index)
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
             document["final"],
@@ -2423,6 +2604,11 @@ class EvidenceRoster:
                 self.pin(entry["inventory"])
             for receipt in entry.get("archive_recoveries", ()):
                 self.pin(receipt["report"])
+            if "recovery_transport" in entry:
+                for field in ("plan", "evidence"):
+                    self.pin(entry["recovery_transport"][field])
+                for log in entry["recovery_transport"].get("cloudtrail", ()):
+                    self.pin(log["path"])
             self.pin_supplements(entry)
         for recovery in recoveries.values():
             self.pin(recovery["path"])
@@ -2558,15 +2744,15 @@ def read_restore_receipt(pin, audit, sources, now, roster=None):
     if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
         raise ValueError("restore report digest differs from plan")
     report = json.loads(raw, object_pairs_hook=unique_fields)
-    if (
-        not isinstance(report, dict)
-        or report.get("status") != "verified"
-        or not timestamp(audit["completed_at"])
-        <= timestamp(report["started_at"])
-        <= timestamp(report["completed_at"])
-        <= now
-    ):
-        raise ValueError("missing or stale successful archive restore")
+    error = "missing or stale successful archive restore"
+    audit_interval(
+        report,
+        not_before=timestamp(audit["completed_at"]),
+        not_after=now,
+        error=error,
+    )
+    if report.get("status") != "verified":
+        raise ValueError(error)
     return report
 
 
@@ -2574,6 +2760,7 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
     report = read_restore_receipt(pin, audit, sources, now, roster)
     if (
         report["audit"] != "gcs-restore"
+        or report.get("environment", "gcs") != "gcs"
         or report["credential_source"] != "google_application_default"
         or any(
             report[k] != audit[k]
@@ -2584,11 +2771,17 @@ def match_gcs_restore(pin, audit, copy, sources, now, roster=None):
                 "bucket_metageneration",
             )
         )
-        or not isinstance(report["bucket_created_at"], str)
-        or not report["bucket_created_at"]
-        or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+        or not valid_bucket_revision(
+            report["bucket_created_at"],
+            report["bucket_metageneration"],
+            completed_at=timestamp(audit["completed_at"]),
+        )
         or report["object"] != copy["name"]
         or report["generation"] != copy["generation"]
+        or report["state"] != copy["state"]
+        or ("deleted_at" in report) != (copy["state"] == "noncurrent")
+        or ("deleted_at" in report) != ("deleted_at" in copy)
+        or report.get("deleted_at") != copy.get("deleted_at")
         or report["metageneration"] != copy["metageneration"]
         or not GCS_NUMBER.fullmatch(report["metageneration"])
         or report["kms_key_name"] != copy["kms_key_name"]
@@ -2603,9 +2796,21 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     report = read_restore_receipt(pin, audit, sources, now, roster)
     managed = "managed_checks_sha256" in pin
     fmt = "managed_afe" if managed else "afe"
+    # The current default and the immutable version can legitimately differ.
+    # Compare each observation to its own independently audited scope.
+    try:
+        bucket = s3_encryption(
+            report["bucket_encryption"], report["bucket_key_enabled"]
+        )
+        version = s3_encryption(
+            report["object_encryption"], report["object_bucket_key_enabled"]
+        )
+    except VerificationError as exc:
+        raise ValueError("invalid S3 restore encryption evidence") from exc
     if (
         copy.get("format", "afe") != fmt
         or report["audit"] != ("s3-managed-restore" if managed else "s3-restore")
+        or report.get("environment", "s3") != "s3"
         or any(
             report[k] != audit[k]
             for k in (
@@ -2619,9 +2824,8 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
         or report["object_key"] != copy["object_key"]
         or report["version"] != copy["version_id"]
         or report["object_key_arn"] != copy["kms_key_arn"]
-        or report["object_encryption"] not in S3_KMS_ALGORITHMS
-        or copy.get("object_encryption", report["object_encryption"])
-        != report["object_encryption"]
+        or bucket != (audit["bucket_encryption"], audit["bucket_key_enabled"])
+        or version != (copy["object_encryption"], copy["object_bucket_key_enabled"])
         or type(report["verified_recovery_bytes"]) is not int
         or report["verified_recovery_bytes"] != copy["size_bytes"]
     ):
@@ -2655,15 +2859,40 @@ def match_s3_restore(pin, audit, copy, sources, now, roster=None):
     return report
 
 
+def match_archive_transport(entry, result, restores, roster, sources, now, bindings):
+    # A missing or inconsistent route can block clearance, but must never
+    # erase a provider or archive dependency already observed in this scope.
+    verifier = (
+        gcs_transport.verify if entry["audit"] == GCS else cloudtrail.verify_s3_recovery
+    )
+    try:
+        result["recovery_transport"] = verifier(
+            dict(
+                entry["recovery_transport"],
+                inventory_sha256=entry["inventory_sha256"],
+                audit_sha256=result["report_sha256"],
+            ),
+            restores,
+            partial(roster.observe_file, sources=sources),
+            now,
+            bindings,
+        )
+    except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
+        result.update(status=UNVERIFIED, reason=str(error))
+
+
 def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
+    if roster is None and "recovery_transport" in entry:
+        roster = EvidenceRoster([entry], {}, None)
+    restores = []
+
     def verify(pin, copy):
         receipt = match_s3_restore(pin, audit, copy, sources, now, roster)
-        encryption = receipt["object_encryption"]
         if scan.receipts is not None:
             scan.receipts.verified_archive(pin, receipt)
-        version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
-        scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
         scan.envelope_bindings.extend(recovery_bindings(receipt))
+        if "recovery_transport" in entry:
+            restores.append(s3_transport.observation(receipt, pin["report_sha256"]))
 
     count, errors = reconcile_archive_restores(
         audit["copies"],
@@ -2675,29 +2904,40 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
     result["archive_recovery_count"] = count
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
+    elif "recovery_transport" in entry:
+        match_archive_transport(
+            entry, result, restores, roster, sources, now, scan.envelope_bindings
+        )
+
+
+def verify_lite_descriptors(entry, source, fmt, scan):
+    # A detailed drill binds both the retained source and the recovered file.
+    # An older unpinned plan may omit both descriptors, never just one.
+    required = (
+        "key_dependency_version" in entry
+        or "key_dependency" in source
+        or "key_dependency" in scan
+    )
+    EnvelopeDependency.read(source, fmt, required=required)
+    EnvelopeDependency.read(scan, "aflite", required=required)
 
 
 def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
+    if roster is None and "recovery_transport" in entry:
+        roster = EvidenceRoster([entry], {}, None)
     required = [copy for copy in audit["copies"] if copy["state"] != "soft_deleted"]
     ciphers = set(entry["retiring_archive_ciphers"])
     dependencies = []
+    restores = []
 
     def verify(pin, copy):
         archive, retained, lite, receipt = match_gcs_restore(
             pin, audit, copy, sources, now, roster
         )
         if lite is not None:
-            # A Lite drill attests both the source stream and the temporary
-            # restored file. Treat mixed legacy/v1 evidence as incomplete.
-            pinned = (
-                "key_dependency_version" in entry
-                or "key_dependency" in archive
-                or "key_dependency" in lite
-            )
-            EnvelopeDependency.read(archive, "afe", required=pinned)
-            EnvelopeDependency.read(lite, "aflite", required=pinned)
+            verify_lite_descriptors(entry, archive, "afe", lite)
         components = local_components(retained, True)
         suites = components.ciphers
         for suite in sorted(suites.intersection(ciphers)):
@@ -2730,6 +2970,12 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             )
         )
         scan.envelope_bindings.extend(recovery_bindings(receipt))
+        if "recovery_transport" in entry:
+            restores.append(
+                object_transport.observation(
+                    receipt, pin["report_sha256"], "bucket", "object", "generation"
+                )
+            )
         if scan.fleet_ciphers:
             del scan.pending_generations[gcs_identity(copy)]
 
@@ -2749,6 +2995,10 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
             result["status"] = DEPENDENCY
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
+    elif "recovery_transport" in entry:
+        match_archive_transport(
+            entry, result, restores, roster, sources, now, scan.envelope_bindings
+        )
 
 
 def recovery_document(recovery, raw, *, versions=(1,)):
@@ -2806,18 +3056,19 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
         # audit contributes its inner key dependencies to the fleet decision.
         local = row["local_scope_id"]
         local_entry, local_audit, scan = reports[local]
+        restored = timestamp(row["restored_at"])
+        recovered = timestamp(row["recovered_at"])
+        error = "missing, reused or stale restored directory audit"
         if (
             local in used
             or local_entry["audit"] != LOCAL
             or row["local_inventory_sha256"] != local_entry["inventory_sha256"]
-            or not timestamp(audit["completed_at"])
-            <= timestamp(row["restored_at"])
-            <= timestamp(local_audit["started_at"])
-            <= timestamp(local_audit["completed_at"])
-            <= timestamp(row["recovered_at"])
-            <= now
+            or not timestamp(audit["completed_at"]) <= restored <= recovered <= now
         ):
-            raise ValueError("missing, reused or stale restored directory audit")
+            raise ValueError(error)
+        audit_interval(
+            local_audit, not_before=restored, not_after=recovered, error=error
+        )
         stores = audited_directory_stores(local_entry, local_audit, scan)
         if (
             not stores
@@ -2939,7 +3190,7 @@ def match_artifact_recovery(recovery, raw, reports, now):
                     "format": copy["format"],
                     "sha256": copy["expected_sha256"],
                     **descriptor_fields(copy),
-                    **{field: copy[field] for field in ROOT_EVIDENCE},
+                    **root_evidence(copy),
                 },
             )
     if not required or len(rows) != len(required):
@@ -3189,8 +3440,7 @@ def match_backup_recovery(
                 raise ValueError("invalid local Lite recovery scan")
             if fmt == "aflite" and proof["sha256"] != digest:
                 raise ValueError("snapshot recovery changed the retained file")
-            if reports[row["scope_id"]][0].get("key_dependency_version"):
-                EnvelopeDependency.read(proof, "aflite", required=True)
+            verify_lite_descriptors(reports[row["scope_id"]][0], local, fmt, proof)
             bindings = lite_scan_bindings(proof, digest if fmt == "afe" else None)
         for key, value in bindings:
             if scans.setdefault(key, value) != value:
@@ -3256,13 +3506,35 @@ def reconcile(
     antfly=None,
     checkpoint_out=None,
     retry_checkpoint=False,
+    expect_plan_sha256=None,
+    check_current=None,
 ):
+    """Reconcile one cut. The operator callback raises if approval lapses.
+
+    Check between audit and recovery jobs and at the publication barriers.
+    A cancelled invocation cannot acknowledge a new checkpoint. Resume from
+    the last acknowledged cut and revalidate any uncertain publication.
+    """
     if retry_checkpoint and checkpoint_out is None:
         raise ValueError("--retry-checkpoint requires --checkpoint-out")
     if checkpoint_out is not None and not rotation_progress:
         raise ValueError("--checkpoint-out requires --rotation-progress")
     plan_sources = pin_file(plan_path)
     raw = read_bytes(plan_sources)
+    plan_digest = hashlib.sha256(raw).hexdigest()
+    if expect_plan_sha256 is not None and plan_digest != expect_plan_sha256:
+        raise ValueError("unapproved retirement plan")
+
+    def require_plan():
+        if not current_generations(plan_sources):
+            raise ValueError("retirement plan changed during fleet reconciliation")
+
+    def check_approval():
+        if check_current is not None:
+            check_current()
+        require_plan()
+
+    check_approval()
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
         raw, plan_path.parent
     )
@@ -3308,7 +3580,10 @@ def reconcile(
     results, reports, observed = {}, {}, {}
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
-    for entry in entries:
+
+    def verify_scope(entry, *, local_audit_only=False):
+        # Let cancellation propagate outside the per-scope error handler.
+        check_approval()
         identity = entry["id"]
         result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
         results[identity] = result
@@ -3383,6 +3658,9 @@ def reconcile(
                     directory_owners=fleet.directory_owners
                     if "voter_recovery" in recoveries
                     else None,
+                    retained_only_refs=fleet.retained_only_refs
+                    if fleet is not None and entry["audit"] == LOCAL
+                    else None,
                 )
                 if bindings:
                     fleet.envelope_bindings = bindings
@@ -3394,8 +3672,17 @@ def reconcile(
                     # The scope stays unverified until all supplements pass.
                     reports[identity] = (entry, report, fleet)
                     observed[identity] = sources
+                    if local_audit_only:
+                        return
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
+                    if (
+                        fleet.retained_only_refs
+                        and entry.get("key_dependency_version") != 1
+                    ):
+                        raise ValueError(
+                            "managed handoff requires native key descriptors"
+                        )
                     if "replica_envelopes" in entry:
                         register = EnvelopeRegister(
                             roster.observations(entry["replica_envelopes"]),
@@ -3407,6 +3694,13 @@ def reconcile(
                         result["replica_envelopes_sha256"] = entry[
                             "replica_envelopes_sha256"
                         ]
+                    elif (
+                        fleet.retained_only_refs and "voter_recovery" not in recoveries
+                    ):
+                        raise ValueError(
+                            "managed handoff retirement requires a pinned replica "
+                            "envelope register or verified voter recovery"
+                        )
                     if "voter_rotations" in entry:
                         result["voter_rotations"], fleet.rotated_voters = (
                             voter_rotation.reconcile(
@@ -3502,17 +3796,30 @@ def reconcile(
             observed[identity] = sources
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result.update(status=UNVERIFIED, reason=str(error))
+
+    for entry in entries:
+        verify_scope(entry)
+    check_approval()
     for identity, sources in observed.items():
         try:
             if current_generations(sources):
                 continue
         except OSError:
             pass
-        if {"archive_recoveries", "native_copy_checks"}.intersection(
-            reports[identity][0]
-        ):
+        entry = reports.pop(identity)[0]
+        if entry["audit"] == LOCAL and "inventory" in entry:
+            # Discard supplemental claims from the interrupted cut. Replay
+            # only the original report and inventory so their independently
+            # verified dependencies survive an unrelated receipt change.
+            verify_scope(entry, local_audit_only=True)
+        if {"archive_recoveries", "native_copy_checks"}.intersection(entry):
+            # Replay only this cloud scope once against the original pins.
+            # A withdrawn receipt cannot erase independent KMS observations
+            # or other retained versions. A changed audit or inventory
+            # invalidates them all. Never clear a scope after a race.
+            verify_scope(entry)
             reason = "cloud audit, inventory or recovery report changed"
-        elif "tenant_backup_roots" in reports[identity][0]:
+        elif "tenant_backup_roots" in entry:
             reason = "local evidence or tenant backup root changed"
         elif len(sources) > 2:
             reason = (
@@ -3523,7 +3830,6 @@ def reconcile(
         else:
             reason = "evidence report changed"
         results[identity].update(status=UNVERIFIED, reason=reason)
-        reports.pop(identity)
 
     # Restore-access views contain no independent copy. Require an audit of
     # their owning vault that checks every key selected in the view's scope.
@@ -3554,6 +3860,7 @@ def reconcile(
         fleet_status(targets, reports, results, fleet_ciphers) if has_fleet else None
     )
     recovery_sources = []
+    checkpoint_sources = []
     mounted_checkpoints = None
     mounts = MountedGenerations()
     if resume_from is not None:
@@ -3568,6 +3875,7 @@ def reconcile(
         return roster.observe_file(path, recovery_sources)
 
     for name, recovery in recoveries.items():
+        check_approval()
         try:
             evidence = roster.read(recovery["path"], recovery_sources)
             roster.observe_supplements(recovery, recovery_sources)
@@ -3603,7 +3911,7 @@ def reconcile(
                 else:
                     if "rolling" in recovery:
                         require_rolling_drills(reports, recoveries)
-                    files = None
+                    check_inventory = None
                     if recovery.get("verify_restart_files"):
 
                         def verified_report(entry):
@@ -3614,8 +3922,20 @@ def reconcile(
                         files = RestartFiles(
                             plan_path.parent, entries, verified_report=verified_report
                         )
+                        orders = {
+                            cluster: pin["order"]
+                            for cluster, pin in recovery["rolling"].items()
+                        }
+
+                        def check_inventory(index):
+                            recovery_sources.extend(files.check_fleet(orders, index))
+
                         mounted_checkpoints = MountedCheckpoints(
-                            partial(files.data_checkpoints, sources=recovery_sources),
+                            partial(
+                                files.data_checkpoints,
+                                sources=recovery_sources,
+                                cursor_sources=checkpoint_sources,
+                            ),
                             previous if resume_from is not None else None,
                         )
                     outcome = match_voter_recovery(
@@ -3627,16 +3947,8 @@ def reconcile(
                         rotation_progress,
                         resume_from is not None,
                         mounted_checkpoints=mounted_checkpoints,
+                        check_restart_inventory=check_inventory,
                     )
-                    if files:
-                        # Keep generations pinned through checkpoint fsync and
-                        # final clearance, including voters not yet restarted.
-                        index = outcome["rolling"]["voter_key_index"]
-                        orders = {
-                            cluster: pin["order"]
-                            for cluster, pin in recovery["rolling"].items()
-                        }
-                        recovery_sources.extend(files.check_fleet(orders, index))
             elif name == "snapshot_recovery":
                 if any(
                     entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)
@@ -3725,7 +4037,6 @@ def reconcile(
         if DEPENDENCY in statuses
         else CLEAR
     )
-    plan_digest = hashlib.sha256(raw).hexdigest()
     manifest = None
     if dependency_manifest and status != UNVERIFIED:
         manifest = {
@@ -3738,6 +4049,15 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {
+                            "recovery_transport_sha256": canonical_json_sha256(
+                                results[identity]["recovery_transport"]
+                            )
+                        }
+                        if "recovery_transport" in results[identity]
+                        else {}
+                    ),
                     **(
                         {"azure_retention": results[identity]["azure_retention"]}
                         if "azure_retention" in entry
@@ -3781,22 +4101,43 @@ def reconcile(
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
-    def check_current():
+    def check_generations():
         if any("mounted_files" in fleet_result[name] for name in recoveries):
             mounts.check()
         if not current_generations(
             [source for key in reports for source in observed[key]] + recovery_sources
         ):
             raise ValueError("retirement evidence changed during fleet reconciliation")
-        if not current_generations(plan_sources):
-            raise ValueError("retirement plan changed during fleet reconciliation")
-        verification_time()
+        return not checkpoint_sources or current_generations(checkpoint_sources)
+
+    def check_evidence(*, failures=None):
+        cursors_current = check_generations()
+        check_approval()
+        if check_current is not None:
+            # Lease renewal can block or refresh a mounted generation.
+            # Preserve a cursor race observed on either side of the callback.
+            cursors_current = check_generations() and cursors_current
+            require_plan()
+        verified_at = verification_time()
+        for result in results.values():
+            if "recovery_transport" in result and result["status"] != UNVERIFIED:
+                object_transport.check_freshness(
+                    result["recovery_transport"], verified_at
+                )
+        if not cursors_current:
+            reason = (
+                "QuePaxa application checkpoint changed during fleet reconciliation"
+            )
+            if failures is None:
+                raise ValueError(reason)
+            # A cursor race alone permits fresh sampling. Never hide a failed
+            # audit or recovery behind that retryable classification.
+            failures.append({"check": "voter_recovery", "reason": reason})
 
     if rotation_progress or resume_from is not None:
         # Never expose a clearance (even per key) from partial restart evidence.
         # A retained dependency may persist until after the live rollout.
         if status == UNVERIFIED:
-            check_current()
             failures = [
                 {"check": name, "reason": row.get("reason", UNVERIFIED)}
                 for name, row in [
@@ -3805,6 +4146,7 @@ def reconcile(
                 ]
                 if row["status"] == UNVERIFIED
             ]
+            check_evidence(failures=failures)
             return {
                 "status": UNVERIFIED,
                 "plan_sha256": plan_digest,
@@ -3829,14 +4171,14 @@ def reconcile(
                 require_continuation(previous, progress, recoveries["voter_recovery"])
             if mounted_checkpoints is not None:
                 mounted_checkpoints.attach(progress)
-            check_current()
+            check_evidence()
             if checkpoint_out is not None:
                 publish_checkpoint(
                     checkpoint_out,
                     progress,
                     retry=retry_checkpoint,
                     resume_from=resume_from,
-                    check_current=check_current,
+                    check_current=check_evidence,
                 )
             return progress
         # The ordinary verifier already required the entire roster and final
@@ -3845,7 +4187,7 @@ def reconcile(
             raise ValueError(
                 "final verification requires the matching completed checkpoint"
             )
-    check_current()
+    check_evidence()
     return {
         "status": status,
         "plan_sha256": plan_digest,
@@ -3858,6 +4200,10 @@ def reconcile(
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
+    parser.add_argument(
+        "--expect-plan-sha256",
+        help="require the approved plan digest for this invocation, including a retry after interruption",
+    )
     parser.add_argument(
         "--antfly",
         type=Path,
@@ -3899,6 +4245,7 @@ def main(argv=None):
             resume_from=args.resume_from,
             checkpoint_out=args.checkpoint_out,
             retry_checkpoint=args.retry_checkpoint,
+            expect_plan_sha256=args.expect_plan_sha256,
         )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}

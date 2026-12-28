@@ -223,6 +223,8 @@ async function managedRecovery(af, phase) {
       const pending = await db.pendingProtectedMigrations(secret);
       assert.equal(pending.length, 1);
       assert.equal(pending[0].state, "verified");
+      assert.match(pending[0].stage_id, /^[0-9a-f]{32}$/);
+      assert.equal(pending[0].source_sha256, pin);
       const receipt = await docs.migratePlaintext(secret, schema, source, pin);
       assert.equal(receipt.file_id, pending[0].file_id);
       const policy = JSON.stringify({

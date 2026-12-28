@@ -938,6 +938,32 @@ def test_packaged_encrypted_directory_restore_publishes_only_verified_generation
     assert all(marker.encode() not in path.read_bytes() for path in target.rglob("*") if path.is_file())
 
 
+def test_encrypted_directory_sql_search_reopens_at_published_terms(require_native, tmp_path):
+    root = tmp_path / "published"
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="published-search",
+        directory_keyring=write_ring(tmp_path / "directory.json"),
+    )
+    with af.open(root, **options) as db:
+        db.create_table(
+            "notes",
+            {
+                "version": 1,
+                "default_type": "doc",
+                "document_schemas": {"doc": {"schema": {"type": "object", "properties": {"body": {"type": "string"}}}}},
+            },
+        )
+        with db.open_table("notes") as table:
+            table.batch_json({"inserts": {"n1": {"body": "beforeterm"}}, "sync_level": "query"})
+            table.batch_json({"inserts": {"n1": {"body": "afterterm"}}, "sync_level": "query"})
+    # No writable open or provider can repair the index during this query.
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        query = "SELECT _id, body FROM antfly_search('notes',$1)"
+        assert db.sql(query, ["body:beforeterm"])["rows"] == []
+        assert db.sql(query, ["body:afterterm"])["rows"] == [["n1", "afterterm"]]
+
+
 def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
     root = tmp_path / "merged"
     options = dict(

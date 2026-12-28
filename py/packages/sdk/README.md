@@ -152,11 +152,21 @@ with AntflyClient(base_url="https://antfly.example") as client:
         ),
         idempotency_key="restore-docs-2026-12-19",
     )
+    print(job.job_id, job.manifest_policy_generation, job.native_manifest_sha256)
     print(client.get_restore_job(job.job_id).phase)
 ```
 
-After losing a restore response, resubmit the same restore request with the
-same idempotency key. For an ambiguous backup, inspect `BackupError.backup_id`
+When you supply a destination policy, the SDK checks the returned job's
+backup identity and policy, the idempotency key if supplied, and the
+signed manifest details. Keep the job ID, manifest digest, repository ID,
+policy generation and both signing-key fingerprints for later checks.
+The server verifies the manifest signatures.
+
+If the response is lost or `AntflyResponseError` reports uncertain admission,
+reconcile the original request using its original idempotency key. Never
+switch keys to retry an uncertain restore.
+
+For an ambiguous backup, inspect `BackupError.backup_id`
 and `BackupError.artifact_backup_id` before trying again.
 `backup_cluster(ClusterBackupRequest(...))` can return HTTP 200 with partial,
 failed, or ambiguous outcomes. Check `status` and `tables` before using

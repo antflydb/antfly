@@ -35,6 +35,7 @@ const feed = @import("../metadata/changefeed_control.zig");
 const source = @import("../metadata/source_control.zig");
 const source_scope = @import("../metadata/source_scope_capture.zig");
 const publication = @import("../metadata/pg_publication.zig");
+const index_delivery = @import("../metadata/relational_index/delivery_journal.zig");
 const sql_settings = @import("antfly_local_sources").system_catalog_settings;
 const sql_policies = @import("antfly_local_sources").system_catalog_policies;
 const fk_generation_publication = @import("../metadata/fk_generation_publication.zig");
@@ -42,6 +43,7 @@ const fk_initial_retirement_wire = @import("../metadata/fk_initial_retirement_wi
 
 pub const RaftApplyStoreConfig = struct {
     borrowed_store: ?*@import("antfly_local_sources").storage_backend_erased.Store = null,
+    require_protected_borrowed_store: bool = false,
     directory_keyring: ?physical_metadata.DirectoryKeyringOptions = null,
     root_dir: []const u8,
     map_size: usize = 16 * 1024 * 1024,
@@ -107,6 +109,7 @@ pub const RaftApplyStore = struct {
         const request: abi.MetadataApplyOpenRequest = .{
             .no_sync = @intFromBool(cfg.no_sync),
             .read_only = @intFromBool(cfg.read_only),
+            .require_protected_borrowed_store = @intFromBool(cfg.require_protected_borrowed_store),
             .context = cfg.context,
             .root_dir = .fromSlice(cfg.root_dir),
             .system_store = if (cfg.borrowed_store) |store| try @import("kernel_system_store_client.zig").nativeHandle(store) else null,
@@ -300,6 +303,14 @@ pub const RaftApplyStore = struct {
     pub fn exportHotStandbyCheckpoint(self: *RaftApplyStore, io: std.Io, path: []const u8) !@import("hot_standby/metadata_effects.zig").CheckpointArtifact {
         _ = io; // IO is performed by the owning native metadata runtime.
         return self.projection(@import("hot_standby/metadata_effects.zig").CheckpointArtifact, .{ .kind = .export_ha_checkpoint, .key = .fromSlice(path) });
+    }
+    pub fn exportProtectedHotStandbyCheckpoint(self: *RaftApplyStore, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8) !@import("hot_standby/metadata_effects.zig").CheckpointArtifact {
+        _ = io;
+        return self.catalogProjection(@import("hot_standby/metadata_effects.zig").CheckpointArtifact, self.alloc, 0, .{ .export_protected_ha_checkpoint = .{
+            .path = path,
+            .generation = generation,
+            .keyring_path = keyring_path,
+        } });
     }
     pub fn copyHotStandbyCheckpoint(self: *RaftApplyStore, io: std.Io, donor: *RaftApplyStore) !void {
         _ = io;
@@ -530,6 +541,14 @@ pub const RaftApplyStore = struct {
     pub fn captureHotStandbyCatalogCheckpoint(self: *RaftApplyStore, alloc: std.mem.Allocator, io: std.Io, group_id: u64, path: []const u8) !@import("../system_catalog/projection.zig").CatalogCheckpoint {
         _ = io; // The native owner performs filesystem IO on its runtime.
         return self.catalogProjection(@import("../system_catalog/projection.zig").CatalogCheckpoint, alloc, group_id, .{ .catalog_checkpoint = path });
+    }
+    pub fn captureProtectedHotStandbyCatalogCheckpoint(self: *RaftApplyStore, alloc: std.mem.Allocator, io: std.Io, group_id: u64, path: []const u8, generation: []const u8, keyring_path: []const u8) !@import("../system_catalog/projection.zig").CatalogCheckpoint {
+        _ = io;
+        return self.catalogProjection(@import("../system_catalog/projection.zig").CatalogCheckpoint, alloc, group_id, .{ .protected_catalog_checkpoint = .{
+            .path = path,
+            .generation = generation,
+            .keyring_path = keyring_path,
+        } });
     }
     pub fn projectHotStandbyCheckpointCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, checkpoint: @import("hot_standby/metadata_effects.zig").CheckpointArtifact) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .catalog_checkpoint_projection = checkpoint });
@@ -1282,14 +1301,14 @@ pub const RaftApplyStore = struct {
         try request.validate();
         return self.catalogProjection([]u8, alloc, group_id, .{ .relational_index_source_accept_status = request });
     }
-    pub fn validateRelationalIndexSourceAcceptance(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !void {
+    pub fn validateRelationalIndexSourceAcceptance(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !index_delivery.Preflight {
         const journal = @import("../metadata/relational_index/delivery_journal.zig");
         if (bytes.len == 0 or bytes.len > journal.max_command_bytes) return error.InvalidGenerationPublication;
-        if (!try self.catalogProjection(bool, self.alloc, group_id, .{ .relational_index_source_accept_preflight = bytes })) return error.InvalidPrivateIndexClaimReceipt;
+        return self.catalogProjection(index_delivery.Preflight, self.alloc, group_id, .{ .relational_index_source_accept_preflight = bytes });
     }
-    pub fn validateRelationalIndexSourceCompletion(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !void {
+    pub fn validateRelationalIndexSourceCompletion(self: *RaftApplyStore, group_id: u64, bytes: []const u8) !index_delivery.Preflight {
         if (bytes.len == 0 or bytes.len > @import("../metadata/relational_index/delivery_journal.zig").max_completion_bytes) return error.InvalidGenerationPublication;
-        if (!try self.catalogProjection(bool, self.alloc, group_id, .{ .relational_index_source_complete_preflight = bytes })) return error.InvalidPrivateIndexClaimReceipt;
+        return self.catalogProjection(index_delivery.Preflight, self.alloc, group_id, .{ .relational_index_source_complete_preflight = bytes });
     }
     pub fn prepareRelationCreateJsonWithContext(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/relation_create.zig").Request, purpose: @import("../metadata/relation_create.zig").Purpose, context: @import("antfly_local_sources").api_operation.RequestContext) ![]u8 {
         const normalized = try context.platformDeadline();

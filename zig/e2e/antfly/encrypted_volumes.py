@@ -53,16 +53,24 @@ def volume_skip_reason():
     return "mounting disposable LUKS2 volumes requires CAP_SYS_ADMIN"
 
 
-def record_volume_evidence(request, *, archive_remount=False, verifier_remount=False):
+def record_volume_evidence(
+    request,
+    *,
+    archive_remount=False,
+    verifier_remount=False,
+    metadata_key_remount=False,
+):
     """Report the filesystem used by this process's encrypted disk fixture."""
     profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
-    if archive_remount and verifier_remount:
+    if sum((archive_remount, verifier_remount, metadata_key_remount)) > 1:
         raise ValueError("ambiguous volume recovery evidence")
     marker = "encrypted_checkpoint_volume"
     if archive_remount:
         marker = "encrypted_archive_destination_remount"
     elif verifier_remount:
         marker = "encrypted_standby_verifier_remount"
+    elif metadata_key_remount:
+        marker = "encrypted_standby_metadata_key_remount"
     request.node.user_properties.append((marker, profile))
 
 

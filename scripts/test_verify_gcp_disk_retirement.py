@@ -274,6 +274,44 @@ def test_provider_failure_blocks_even_when_no_missing_expected_rows(provider, ke
     run()
 
 
+def test_regional_disk_requires_its_snapshot_scope_even_with_no_expected_snapshots(
+    provider,
+):
+    inventory, data, _, run = provider
+    # The disk and global snapshot inventories still match exactly. Only the
+    # aggregate disk listing exposes the missing regional snapshot sweep.
+    regional_snapshot = inventory["copies"].pop()
+    assert regional_snapshot["resource"] == REGIONAL
+    other = "regions/us-east1"
+    data["regions", "region2"]["items"] = [item(other, 91)]
+    data[other + "/snapshots", ""] = dict(kind=disks.LIST_KINDS["snapshots"], items=[])
+    result = run(2, NEW)
+    assert result["completed_snapshot_scopes"] == ["global", other]
+    assert result["incomplete_reasons"] == ["missing_regional_snapshot_scope"]
+    assert {row["resource"] for row in result["copies"]} == {DISK, REPLICA, SNAPSHOT}
+    assert all(row["required_retiring_keys"] == [NEW] for row in result["copies"])
+    data["regions", "region2"]["items"].append(item(REGION, 12))
+    data[REGION + "/snapshots", "snap2"]["items"].clear()
+    assert run(0)["completed_snapshot_scopes"] == ["global", other, REGION]
+
+
+@pytest.mark.parametrize("collection", ["disks", "instantSnapshots"])
+@pytest.mark.parametrize(
+    "scope", ["regions/us-east1", "zones/us-east1-b", "zones/us-east1-ai2b"]
+)
+def test_empty_aggregate_group_still_identifies_a_snapshot_region(
+    provider, collection, scope
+):
+    _, data, _, run = provider
+    groups = data["aggregated/" + collection, ""]["items"]
+    groups[scope] = dict(warning=dict(code="NO_RESULTS_ON_PAGE"))
+    assert run()["incomplete_reasons"] == ["missing_regional_snapshot_scope"]
+    region = "regions/us-east1"
+    data["regions", "region2"]["items"].append(item(region, 91))
+    data[region + "/snapshots", ""] = dict(kind=disks.LIST_KINDS["snapshots"], items=[])
+    assert run(0)["completed_snapshot_scopes"] == ["global", region, REGION]
+
+
 def test_instant_snapshot_needs_independent_evidence(provider):
     inventory, data, _, run = provider
     resource = ZONE + "/instantSnapshots/quick"
@@ -349,6 +387,9 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
             self.status = status
             return self
 
+        def getheader(self, name):
+            return None
+
         def read1(self, limit):
             nonlocal body
             result, body = body[:limit], body[limit:]
@@ -380,6 +421,8 @@ def test_compute_client_get_only_and_rejects_redirects(monkeypatch, status, body
         "instant_snapshot",
         "duplicate",
         "new_region",
+        "unlisted_aggregate_region",
+        "unlisted_aggregate_zone",
         "detail_failure",
         "incomplete_page",
         "deadline",
@@ -418,6 +461,14 @@ def test_compute_rechecks_all_resources_under_original_deadline(
                     )
                 elif change == "duplicate":
                     data["global/snapshots", "snap2"]["items"] *= 2
+                elif change in ("unlisted_aggregate_region", "unlisted_aggregate_zone"):
+                    groups = data["aggregated/disks", "disk2"]["items"]
+                    scope = (
+                        "zones/us-east1-b"
+                        if change.endswith("zone")
+                        else "regions/us-east1"
+                    )
+                    groups[scope] = dict(warning=dict(code="NO_RESULTS_ON_PAGE"))
                 elif change == "new_region":
                     region = "regions/us-east1"
                     data["regions", "region2"]["items"].append(item(region, 75))

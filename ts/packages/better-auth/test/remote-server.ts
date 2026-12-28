@@ -15,7 +15,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, constants, openSync } from "node:fs";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -61,28 +61,37 @@ export async function createRemoteServer(binary: string, baseline?: string) {
     );
     const logfile = join(directory, "server.log");
     const fd = openSync(logfile, "w");
-    child = spawn(
+    const active = spawn(
       resolve(binary),
       ["standalone", "--port", String(port), "--health", "false", "--data-dir", data],
       { stdio: ["ignore", fd, fd] }
     );
+    child = active;
     closeSync(fd);
     let failure: Error | undefined;
-    child.once("error", (error) => {
+    let ready = false;
+    active.once("error", (error) => {
       failure = error;
     });
+    active.once("exit", (code, signal) => {
+      if (active.killed) return; // stop() sent SIGTERM or SIGKILL.
+      const status = signal ? `signal ${signal}` : `code ${code}`;
+      // Keep server logs private and preserve the original request assertion.
+      if (ready) console.warn(`Disposable Antfly server exited unexpectedly (${status})`);
+      else failure ??= new Error(`Disposable Antfly server exited before readiness (${status})`);
+    });
     url = `http://127.0.0.1:${port}`;
-    for (let attempt = 0; attempt < 150; attempt++) {
-      if (failure) throw failure;
-      if (child.exitCode !== null) break;
+    for (let attempt = 0; !failure && attempt < 150; attempt++) {
       try {
-        if ((await fetch(`${url}/db/v1/tables`, { signal: AbortSignal.timeout(1000) })).ok) return;
+        ready = (await fetch(`${url}/db/v1/tables`, { signal: AbortSignal.timeout(1000) })).ok;
+        if (ready) break;
       } catch {
         /* Readiness reads only. */
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error(`Disposable server did not start: ${await readFile(logfile, "utf8")}`);
+    if (failure) throw failure;
+    if (!ready) throw new Error("Disposable Antfly server did not become ready");
   }
   try {
     if (baseline) await cp(baseline, data, { recursive: true, mode: constants.COPYFILE_FICLONE });

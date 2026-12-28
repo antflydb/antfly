@@ -198,13 +198,32 @@ fn checkPlacement(comptime count: usize) !void {
         try std.testing.expect(!try projected(a, &snapshot, 4, mode));
         statuses[0].restore_pending = false;
     }
+    // The merged status can reflect the first voter to finish replay.
+    // A second voter still replaying must not count toward readiness.
+    const member = &reports[count / 2];
+    member.replay_required = true;
+    reports[count - 1].replay_required = true;
+    reports[count - 1].replay_caught_up = true;
+    statuses[0].replay_required = true;
+    statuses[0].replay_caught_up = true;
+    for ([_]Requirement{ .local, .routed, .backfill }) |mode| {
+        try std.testing.expect(!try projected(a, &snapshot, 4, mode));
+    }
+    try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
     // A majority can accept writes. Convergence and backfill still wait
     // for every member of the new placement to report its matching cut.
     for (reports[0 .. count / 2]) |*report| report.updated_at_millis = 1;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.replay_caught_up = true;
+    member.transition_pending = true;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.transition_pending = false;
+    member.joint_consensus = true;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.joint_consensus = false;
     try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
     try std.testing.expect(!try projected(a, &snapshot, 4, .routed));
     try std.testing.expect(!try projected(a, &snapshot, 4, .backfill));
-    const member = &reports[count / 2];
     member.voter_set_fingerprint[0] ^= 1;
     try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
     member.voter_set_fingerprint = fingerprint;
@@ -226,6 +245,9 @@ fn checkPlacement(comptime count: usize) !void {
     statuses[0].leader_known = true;
     statuses[0].leader_store_id = stores[leader].store_id;
     statuses[0].healthy_voter_reports = count;
+    member.replay_caught_up = false;
+    try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));
+    member.replay_caught_up = true;
     try std.testing.expect(try projected(a, &snapshot, 4, .write_quorum));
     placements[count / 2].relocation_generation += 1;
     try std.testing.expect(!try projected(a, &snapshot, 4, .write_quorum));

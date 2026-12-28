@@ -43,27 +43,8 @@ pub const StoreConfig = struct {
     max_active_per_owner: usize = 16,
 };
 
-pub const OpenedStore = struct {
-    alloc: std.mem.Allocator,
-    path_z: [:0]u8,
-    docstore: *docstore_mod.DocStore,
-
-    pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedStore {
-        const path_z = try alloc.dupeSentinel(u8, path, 0);
-        errdefer alloc.free(path_z);
-        const docstore = try alloc.create(docstore_mod.DocStore);
-        errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
-        return .{ .alloc = alloc, .path_z = path_z, .docstore = docstore };
-    }
-
-    pub fn deinit(self: *OpenedStore) void {
-        self.docstore.close();
-        self.alloc.destroy(self.docstore);
-        self.alloc.free(self.path_z);
-        self.* = undefined;
-    }
-};
+const workflow = @import("workflow_storage.zig");
+pub const OpenedStore = workflow.OpenedStore;
 
 pub const JobState = enum { queued, running, succeeded, failed, cancelled };
 
@@ -74,9 +55,12 @@ pub const Attribution = struct {
     principal: []const u8,
     tenant: ?[]const u8 = null,
     project: ?[]const u8 = null,
+    /// Absent on records written before authenticated results carried
+    /// evidence of the permissions that produced them.
+    read_scope: ?[32]u8 = null,
 
     pub fn matches(self: Attribution, other: Attribution) bool {
-        return std.mem.eql(u8, self.principal, other.principal) and
+        return std.meta.eql(self.read_scope, other.read_scope) and std.mem.eql(u8, self.principal, other.principal) and
             sameOptionalString(self.tenant, other.tenant) and sameOptionalString(self.project, other.project);
     }
 
@@ -210,6 +194,19 @@ pub const Outcome = struct {
     request: []const u8,
     result: []const u8,
     last_error: ?[]const u8 = null,
+
+    pub fn denied(phase: []const u8, reason: []const u8) Outcome {
+        // The request itself can contain evidence in a research checkpoint.
+        return .{ .state = .failed, .phase = phase, .request = "{}", .result = "{}", .last_error = reason };
+    }
+
+    fn forRelease(self: Outcome, runner: research_agent.QueryRunner) !Outcome {
+        runner.authorization.check() catch |err| {
+            if (!retrieval_agent.isReadPolicyError(err)) return err;
+            return denied(self.phase, "authorization_revoked");
+        };
+        return self;
+    }
 };
 
 const key_prefix = "__api_research_jobs__:";
@@ -1351,7 +1348,7 @@ pub fn advance(
         .retry_connection_refusal = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return .{
+        else => return if (retrieval_agent.isReadPolicyError(err)) Outcome.denied(current_phase, @errorName(err)) else .{
             .state = if (transient(err)) .queued else .failed,
             .phase = current_phase,
             .request = request_json,
@@ -1398,7 +1395,8 @@ pub fn advanceClaimed(
     var current = claimed;
     var phase: usize = 0;
     while (true) : (phase += 1) {
-        var outcome = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        const completed = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        var outcome = try completed.forRelease(query_runner);
         if (outcome.state == .queued and outcome.last_error != null) {
             // A failed phase produced no result. Release the lease and keep
             // the last completed checkpoint for the next explicit advance.
@@ -1409,7 +1407,7 @@ pub fn advanceClaimed(
         const last = phase + 1 >= max_phases or outcome.state != .queued or expired;
         if (last) return store.finish(arena, claimed, outcome);
         current = (try store.checkpoint(arena, claimed, outcome, lease_ms)) orelse
-            return store.finish(arena, claimed, outcome);
+            return store.finish(arena, claimed, try outcome.forRelease(query_runner));
         if (current.terminal()) return current;
     }
 }
@@ -1429,26 +1427,26 @@ pub fn advanceRetrievalClaimed(
         fn emit(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!void {}
     };
     var token: u8 = 0;
-    const response = retrieval_agent.executeWithEventSink(arena, query_runner, generator, claimed.request, .{
+    const outcome: Outcome = if (retrieval_agent.executeWithEventSink(arena, query_runner, generator, claimed.request, .{
         .sse_only = true,
         .ptr = &token,
         .emit_json_fn = Silent.emit,
-    }) catch |err| switch (err) {
+    })) |response| .{
+        .state = .succeeded,
+        .phase = "done",
+        .request = claimed.request,
+        .result = response.body,
+    } else |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return store.finish(arena, claimed, .{
+        else => if (retrieval_agent.isReadPolicyError(err)) Outcome.denied("retrieve", @errorName(err)) else .{
             .state = if (transient(err)) .queued else .failed,
             .phase = "retrieve",
             .request = claimed.request,
             .result = claimed.result orelse "{}",
             .last_error = @errorName(err),
-        }),
+        },
     };
-    return store.finish(arena, claimed, .{
-        .state = .succeeded,
-        .phase = "done",
-        .request = claimed.request,
-        .result = response.body,
-    });
+    return store.finish(arena, claimed, try outcome.forRelease(query_runner));
 }
 
 /// Public ResearchJob JSON for a record. The stored request is not exposed.
@@ -1555,7 +1553,7 @@ test "research job store survives reopen and recovers interrupted attempts" {
         const opened = try alloc.create(OpenedStore);
         opened.* = try OpenedStore.open(alloc, db_path);
         try store.attachOpenedStore(opened);
-        alloc.free(try store.createWithAttribution(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}", .{ .principal = "alice", .tenant = "acme", .project = "search" }));
+        alloc.free(try store.createWithAttribution(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}", .{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
         _ = (try store.begin(arena, "rsj_x", "alice", 60_000)).?.started;
     }
     var store = Store.init(alloc, .{});
@@ -1566,8 +1564,10 @@ test "research job store survives reopen and recovers interrupted attempts" {
     const recovered = (try store.load(arena, "rsj_x", "alice")).?;
     try std.testing.expectEqual(JobState.queued, recovered.state);
     try std.testing.expectEqualStrings("recovered_interrupted_attempt", recovered.last_error.?);
-    try std.testing.expect(recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search" }));
-    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "other", .project = "search" }));
+    try std.testing.expect(recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "other", .project = "search", .read_scope = @as([32]u8, @splat(7)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search", .read_scope = @as([32]u8, @splat(8)) }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search" }));
     try std.testing.expectEqual(@as(u64, 1), recovered.attempt);
 }
 

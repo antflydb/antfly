@@ -210,6 +210,60 @@ def projected_voter(disk):
     return voter
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_projection_inventory_binds_optional_reprocess_jobs(tmp_path, backend):
+    import shutil
+
+    if backend == "raft":
+        disk = tmp_path.resolve()
+        live = projected_voter(disk)
+
+        def collect():
+            return collector.collect(
+                [live],
+                members=[4],
+                tables=[(live[0], "table")],
+                voter_profiles=[(live[0], "wal", "transfer")],
+                apply_profiles=[(live[0], "apply")],
+            )
+    else:
+        from test_collect_quepaxa_data_inventory import replica, SCOPE, SHARDS
+        import collect_quepaxa_data_inventory as qp
+
+        live = replica(tmp_path, 4)
+        disk = live[1]
+
+        def collect():
+            return qp.collect(SCOPE, [4], SHARDS, [live])
+
+    jobs = shutil.copytree(
+        disk / "api-transaction-sessions", disk / "api-artifact-reprocess-jobs"
+    )
+    (jobs / "directory.key").write_bytes(b"issuer")
+    copies = collect()["copies"]
+    issuer = [item for item in copies if Path(item["path"]).is_relative_to(jobs)]
+    assert len(issuer) == 3
+    assert {row["recovery_profile"] for row in issuer} == {"table"}
+    assert {row.get("kind") for row in issuer} == {
+        None,
+        "wal_protection",
+        "wal_current",
+    }
+    session = next(
+        row
+        for row in copies
+        if row["path"] == str(disk / "api-transaction-sessions/directory.key")
+    )
+    assert {row["owner"] for row in issuer} == {
+        hashlib.sha256(
+            ("antfly/api-workflow/v1/artifact_reprocess/" + session["owner"]).encode()
+        ).hexdigest()
+    }
+    (jobs / "wal/index").unlink()
+    with pytest.raises(ValueError):
+        collect()
+
+
 def test_raft_projection_inventory_binds_current_and_retained_profiles(tmp_path):
     live, old = (projected_voter(tmp_path / label) for label in ("live", "old"))
     disks = [(live[0], "live"), (old[0], "old")]

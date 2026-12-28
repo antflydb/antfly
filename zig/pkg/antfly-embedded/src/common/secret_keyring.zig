@@ -266,7 +266,7 @@ pub const Keyring = struct {
     }
 };
 
-test "local keyring defaults to AES wrappers and retains legacy recovery" {
+test "secret record local keyring defaults to AES wrappers and opens released credentials" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -282,14 +282,25 @@ test "local keyring defaults to AES wrappers and retains legacy recovery" {
     var old = try Keyring.wrap(&ring, a, identity, &key);
     defer old.deinit(a);
     try std.testing.expectEqual(aes_wrapped_len, old.bytes.len);
-    // The local keyring shipped before storage envelopes. Retain secret recovery.
-    var released: [legacy_wrapped_len]u8 = @splat(0);
-    const associated = try Keyring.aad(a, identity, old.key_id);
-    defer a.free(associated);
-    XChaCha.encrypt(released[24..56], released[56..72], &key, associated, released[0..24].*, @splat(0xaa));
+    // v0.3.12 (d1030ad86d) local keyring and AFSE v1 framing, independently
+    // encoded with Go x/crypto/chacha20poly1305.NewX. Synthetic key 0xaa,
+    // data key 0x07, wrapping nonce 0x11 and credential nonce 0x22.
+    const hex =
+        "414653450100010001000000000000000600080003004800000012000000222222222222222222222222222222" ++
+        "2222222222222222226261636b757064617461626173656f6c6411111111111111111111111111111111111111" ++
+        "1111111111be23a38aa5b657866b2ad3760339a78d43a3d8b52d20b04f6bb44c83b48e72fe87b98e9dce720d6a" ++
+        "614ea42bff4a3dc1e0529fe15e509cf2f8e475ea1e17bf1ba312e87f6c87cbd70d33e3a4904cf38a145b";
+    var released: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&released, hex);
+    var value = try record.open(a, ring.provider(), identity, &released);
+    defer value.deinit(a);
+    try std.testing.expectEqualStrings("v0.3.12 credential", value.bytes);
+    const Envelope = record.KeyEnvelope("v0.3.12 credential".len, error.BadSize);
+    const envelope = Envelope{ .provider = ring.provider(), .identity = identity };
+    var destination: ["v0.3.12 credential".len]u8 = @splat(0xff);
+    try std.testing.expectError(error.UnsupportedVersion, envelope.unlock(&released, &destination));
+    try std.testing.expect(std.mem.allEqual(u8, &destination, 0));
     var recovered: record.DataKey = undefined;
-    try Keyring.unwrap(&ring, identity, old.key_id, &released, &recovered);
-    try std.testing.expectEqual(key, recovered);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
         \\{"active":"new","keys":[

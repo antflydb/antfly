@@ -2280,6 +2280,73 @@ test "SQL command producer native idle renewal during observation preserves one 
     }
 }
 
+test "SQL command producer native finishing renewal during observation preserves one successor permit" {
+    const execution = @import("../session/command_execution.zig");
+    const Race = struct {
+        native: *Native,
+        store: *transactions.DurableSessionStore,
+        action: enum { delivered, acknowledged, unproven, mismatched },
+        fired: bool = false,
+        begins: usize = 0,
+
+        fn call(raw: *anyopaque, alloc: A, input: Call) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input == .sql_lock_mutate and input.sql_lock_mutate.operation == .begin) self.begins += 1;
+            if (!self.fired and input == .sql_lock_read) {
+                self.fired = true;
+                var prior = (try producer.load(self.store, a, connection)).?;
+                defer prior.deinit();
+                try std.testing.expect(prior.value.phase == .finishing and prior.value.pending.?.operation == .finish);
+                switch (self.action) {
+                    .delivered, .acknowledged => {
+                        try producer.maintain(self.store, a, prior.value, instance, 25000, self.native.nonce(), self.native.port(), .control);
+                        if (self.action == .acknowledged) try self.native.step(self.store, instance, 25000);
+                    },
+                    .unproven, .mismatched => {
+                        if (self.action == .mismatched) try producer.renew(self.store, "alice", prior.value, instance, 84000, try self.native.head(), self.native.nonce(), 24000);
+                        try self.native.submit(prior.value, .{ .renew = .{ .expected_expiry = 60002, .expires_at_ms = 85000, .observed_at_ms = 25000 } });
+                    },
+                }
+            }
+            return Native.call(self.native, alloc, input);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]@FieldType(Race, "action"){ .delivered, .acknowledged, .unproven, .mismatched }) |action| {
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/finishing-renewal-{s}", .{ tmp.sub_path, @tagName(action) });
+        defer a.free(path);
+        var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+        defer metadata.deinit();
+        var store = transactions.DurableSessionStore.init(a, &metadata.store);
+        var native: Native = .{ .metadata = &metadata, .replicated = true, .expiry_ms = 60002 };
+        try setup(&metadata, &store, false, &native);
+        try native.until(&store, .idle, 2);
+        var hooks: IngressRuntime = .{ .native = &native, .now_ms = 25000 };
+        var owner: execution.Controller = .{ .store = &store, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = 9, .standalone = false, .port = native.port(), .runtime = hooks.runtime() };
+        var first = try owner.take(a, @splat(5));
+        try first.finish(a);
+        var race: Race = .{ .native = &native, .store = &store, .action = action };
+        owner.port = .{ .ptr = &race, .call = Race.call };
+        if (action == .unproven or action == .mismatched) {
+            try std.testing.expectError(error.InvalidSqlBackendResponse, owner.take(a, @splat(8)));
+            try std.testing.expect(race.fired and race.begins == 0);
+            try std.testing.expectEqual(producer.Phase.finishing, try phase(&store));
+            continue;
+        }
+        var second = try owner.take(a, @splat(8));
+        try std.testing.expect(race.fired and race.begins == 1);
+        try std.testing.expectEqual(@as(u64, 2), second.ticket.command.sequence);
+        var executing = (try producer.load(&store, a, connection)).?;
+        defer executing.deinit();
+        try std.testing.expectEqual(@as(u64, 85000), executing.value.registration.lease.expires_at_ms);
+        try std.testing.expectError(error.SqlConnectionBusy, owner.take(a, @splat(8)));
+        try second.finish(a);
+        try native.until(&store, .idle, 25001);
+        try std.testing.expectEqual(@as(usize, 1), race.begins);
+    }
+}
+
 test "SQL command producer native exact command heartbeat renews through cold lost replies and rejects replacement admissions" {
     const execution = @import("../session/command_execution.zig");
     const admission = @import("../session/connection_admission.zig");

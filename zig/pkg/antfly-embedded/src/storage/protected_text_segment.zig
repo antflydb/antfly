@@ -25,8 +25,8 @@ const TemporaryArtifact = @import("artifact_spool.zig").TemporaryArtifact;
 pub const Protection = cipher.Protection;
 const DirectoryProtection = @import("lsm_backend/wal_cipher.zig").Protection;
 
-pub fn directoryMainScope(owner: *const DirectoryProtection, index_name: []const u8) DirectoryProtection {
-    return @import("lsm_backend/wal_cipher.zig").IndexLsmScope.text_catalog.derive(owner, index_name);
+pub fn directoryMainScope(owner: *const DirectoryProtection, index_name: []const u8) !DirectoryProtection {
+    return @import("lsm_backend/wal_cipher.zig").IndexLsmScope.text_catalog.deriveEnrolled(owner, index_name);
 }
 
 pub fn directorySegmentProtection(main: *const DirectoryProtection) Protection {
@@ -128,7 +128,7 @@ const Builder = struct {
     }
 
     fn checksum(raw: *anyopaque, offset: usize, length: usize) !u32 {
-        return from(raw).spool.checksum(offset, length, std.hash.Crc32);
+        return from(raw).spool.checksum(offset, length, @import("antfly_hash").Crc32);
     }
 
     fn destroy(raw: *anyopaque) void {

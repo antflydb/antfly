@@ -17,6 +17,7 @@
 //! donor transfer. A written artifact is provisional until its WAL operation
 //! completes. Neither the receiving voter nor recovery can use scratch files.
 const std = @import("std");
+const snapshot_files = @import("../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
 const Capture = @import("managed_replica.zig").Replica.CohortCheckpoint;
 const checkpoint = @import("storage/managed_apply_snapshot.zig");
@@ -35,7 +36,7 @@ pub const Scratch = struct {
     }
 
     pub fn deinit(self: Scratch, a: std.mem.Allocator, io: std.Io) void {
-        std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
+        snapshot_files.discardScratch(io, self.path);
         a.free(self.path);
     }
 };

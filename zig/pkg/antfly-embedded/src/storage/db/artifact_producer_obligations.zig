@@ -209,6 +209,7 @@ pub fn mark(alloc: std.mem.Allocator, txn: anytype, authority: publication.Autho
     var state = (try loadMetadata(txn)) orelse return false;
     try state.requireAuthority(authority);
     if (state.sealed_attempt != null) return error.RetainedEffectsFenceMismatch;
+    if (try @import("merge_state.zig").retainedAfterRollback(alloc, txn, document)) return false;
     const dirty = try documentKey(alloc, authority, document);
     defer alloc.free(dirty);
     const previous = txn.get(dirty) catch |err| switch (err) {
@@ -330,6 +331,18 @@ pub fn stageDispatch(alloc: std.mem.Allocator, txn: anytype, authority: publicat
 /// and validate each receiver's current work, never copy a leader's revision.
 /// Stale completion cannot clear later primary OR dependency-only work.
 pub fn complete(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, item: WorkPage.Item) !void {
+    return removeWork(alloc, txn, authority, item);
+}
+
+/// Loss of ownership withdraws uncompleted work. It grants no publication
+/// receipt, completion witness or credit to a surviving source.
+pub fn withdrawRetained(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, document: []const u8) !void {
+    if (!try @import("merge_state.zig").retainedAfterRollback(alloc, txn, document)) return error.MergeRangeStateMismatch;
+    if (try lookupWork(alloc, txn, authority, document)) |item| try removeWork(alloc, txn, authority, item);
+    try @import("artifact_producer_readiness.zig").withdrawRetained(alloc, txn, authority, document);
+}
+
+fn removeWork(alloc: std.mem.Allocator, txn: anytype, authority: publication.Authority, item: WorkPage.Item) !void {
     const active = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     if (!std.meta.eql(active, authority)) return error.ArtifactCatalogDrift;
     var state = (try loadMetadata(txn)) orelse return error.ArtifactCatalogDrift;

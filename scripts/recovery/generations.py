@@ -19,6 +19,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .evidence import file_generation
@@ -49,11 +50,19 @@ class RootGeneration:
     size: int
     digest: bytes
     independent: bool
+    single_filesystem: bool
+    # Repeat owner checks that file metadata alone cannot represent.
+    check_member: Callable[[bytes, os.stat_result], None] | None = None
 
     def matches(self, path):
         try:
             current = root_generation(
-                path, self.size, self.files, independent=self.independent
+                path,
+                self.size,
+                self.files,
+                independent=self.independent,
+                single_filesystem=self.single_filesystem,
+                check_member=self.check_member,
             )
             return current == self
         except (OSError, ValueError):
@@ -61,13 +70,22 @@ class RootGeneration:
 
 
 def root_generation(
-    root, byte_limit, file_limit=MAX_ROOT_FILES, *, independent=False, visit_file=None
+    root,
+    byte_limit,
+    file_limit=MAX_ROOT_FILES,
+    *,
+    independent=False,
+    single_filesystem=False,
+    visit_file=None,
+    check_member=None,
 ):
     """Local change detector only. The native reader authenticates the bytes."""
     path = os.fsencode(root)
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("expected artifact directory")
+
+    device = file_generation(info)[0] if single_filesystem else None
 
     # Directory iteration order is filesystem-dependent. Sort fixed-size
     # child hashes per directory, releasing each subtree before its sibling.
@@ -93,10 +111,22 @@ def root_generation(
                     digest.update(child)
                 stack.pop()
                 if not stack:
-                    return RootGeneration(files, size, digest.digest(), independent)
+                    return RootGeneration(
+                        files,
+                        size,
+                        digest.digest(),
+                        independent,
+                        single_filesystem,
+                        check_member,
+                    )
                 stack[-1][3].append(digest.digest())
                 continue
             info = entry.stat(follow_symlinks=False)
+            token = file_generation(info)
+            if single_filesystem and token[0] != device:
+                raise ValueError("restored artifact crosses filesystem boundary")
+            if check_member is not None:
+                check_member(entry.path, info)
             if stat.S_ISDIR(info.st_mode):
                 stack.append((entry.path, info, os.scandir(entry.path), []))
             elif stat.S_ISREG(info.st_mode):
@@ -111,7 +141,7 @@ def root_generation(
                 if visit_file is not None:
                     visit_file(entry.path, info)
                 leaf = hashlib.sha256(b"file\0" + entry.name + b"\0")
-                leaf.update(repr(file_generation(info)).encode("ascii"))
+                leaf.update(repr(token).encode("ascii"))
                 children.append(leaf.digest())
             else:
                 raise ValueError("unexpected artifact root member")

@@ -151,7 +151,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
             if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
             if (request.metadata_work == null and try ledger.requiresCoordinatorAuthority(a, command)) return error.Forbidden;
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_schema_validation = command });
-            try session.ensureSubmissionDecoder(request, required);
+            try session.ensureSubmissionDecoder(request, ledger.submissionDecoderVersion(command, required));
         },
         .sql_lock => {
             if (!request.setting_admin) return error.Forbidden;

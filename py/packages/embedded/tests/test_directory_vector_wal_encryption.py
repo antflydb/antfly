@@ -17,6 +17,7 @@ import base64
 import json
 import secrets
 import struct
+import time
 
 import pytest
 from test_file_encryption import write_ring
@@ -127,6 +128,82 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(
         add(table, recovery_marker, 3)
         search(table, recovery_marker, 3)
         inspect(target, recovery_marker, 3, target_protected)
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["warm", "cold"])
+def test_encrypted_dense_recreation_preserves_active_reader_and_frozen_generation(require_native, tmp_path, cold):
+    primary = tmp_path / "table-db"
+    frozen = primary / ("frozen-archive-" + "ab" * 32)
+    config = {
+        "name": "profiles",
+        "kind": "dense_vector",
+        "config_json": json.dumps({"field": "profiles", "dims": 3, "external": True}),
+    }
+
+    def mount(name):
+        return dict(
+            storage=af.Storage.DIRECTORY,
+            directory_owner=name,
+            directory_keyring=write_ring(tmp_path / f"{name}.json"),
+        )
+
+    def insert(db, name, vector):
+        row = {"title": name, "_embeddings": {"profiles": vector}}
+        db.batch_json({"inserts": {name: row}, "sync_level": "full_index"})
+        db.run_until_idle()
+
+    def hits(db):
+        result = db.search({"embeddings": {"profiles": [1, 0, 0]}, "indexes": ["profiles"], "limit": 4})
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    live = mount("live")
+    archive = mount("retained")
+    if cold:
+        with af.open(primary, **live) as db:
+            db.add_index(config)
+            insert(db, "current", [1, 0, 0])
+            assert hits(db) == ["current"]
+
+    with af.open(primary, **live) as db:
+        if not cold:
+            db.add_index(config)
+            insert(db, "current", [1, 0, 0])
+        assert hits(db) == ["current"]
+        with af.open(frozen, **archive) as snapshot:
+            snapshot.add_index(config)
+            insert(snapshot, "retained", [1, 0, 0])
+        envelope = (frozen / "directory.key").read_bytes()
+        with (
+            af.open(primary, mode=af.OpenMode.READONLY, **live) as reader,
+            af.open(frozen, mode=af.OpenMode.READONLY, **archive) as retained,
+        ):
+            assert hits(reader) == ["current"]
+            assert hits(retained) == ["retained"]
+            assert db.delete_index("profiles")
+            db.run_until_idle()
+            # Retiring the old generation is independent of the replay drain.
+            # Keep both readers open across the identical add and publication.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    db.add_index(config)
+                    break
+                except af.BusyError as error:
+                    if error.message != "IndexArtifactCleanupPending" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            db.run_until_idle()
+            assert hits(db) == ["current"]
+            insert(db, "later", [0.8, 0.6, 0])
+            assert hits(db) == ["current", "later"]
+            assert hits(reader) == ["current"]
+            assert hits(retained) == ["retained"]
+
+    assert (frozen / "directory.key").read_bytes() == envelope
+    with af.open(primary, mode=af.OpenMode.READONLY, **live) as reopened:
+        assert hits(reopened) == ["current", "later"]
+    with af.open(frozen, mode=af.OpenMode.READONLY, **archive) as reopened:
+        assert hits(reopened) == ["retained"]
 
 
 def test_large_encrypted_vector_blocks_cold_search_and_restore(require_native, tmp_path):

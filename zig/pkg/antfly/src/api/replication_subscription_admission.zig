@@ -249,7 +249,12 @@ pub const SnapshotSigningDriver = struct {
     };
 
     pub fn proof(self: @This(), a: A, expected: Attestation.Expected, context: local.api_operation.RequestContext) !Attestation.Proof {
-        return Boundary.call("sign", self.boundary_dispatch, self.sign, .{ self.ptr, a, expected, context });
+        const issued = try Boundary.call("sign", self.boundary_dispatch, self.sign, .{ self.ptr, a, expected, context });
+        // The snapshot RPC can publish this result before catalog admission.
+        // Require complete evidence here. Only the catalog has the enrolled key.
+        const detached = @import("../metadata/hybrid_proof.zig").detached;
+        detached.requireCanonicalSignature(&issued.mldsa87) catch return error.ReplicationCutoverAuthorityLost;
+        return issued;
     }
 };
 

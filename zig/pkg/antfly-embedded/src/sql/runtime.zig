@@ -31,6 +31,15 @@ test {
     _ = @import("page_arena.zig");
 }
 
+// Filtered SQL builds can exclude the execution paths that normally
+// instantiate the access planners. Keep their test inventories visible.
+comptime {
+    if (@import("builtin").is_test) {
+        _ = @import("index_access.zig");
+        _ = @import("relation_access.zig");
+    }
+}
+
 pub const resource_limits = @import("resource_limits.zig");
 pub const tenant_retrieval = @import("tenant_retrieval.zig");
 
@@ -290,17 +299,17 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
         var profile: @import("execution_profile.zig").Profile = .{ .allocator = arena, .io = backend.execution_io, .timing = explanation.timingEnabled(), .summary = explanation.summaryEnabled(), .buffers = explanation.buffersEnabled(), .wal = explanation.wal };
         const planning_start = if (explanation.summaryEnabled()) profile.wallNow() else null;
         const binding = try describe.bind(arena, backend, &inner, &.{});
-        if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
+        const admitted = try admitBinding(alloc, backend, binding, limits);
         if (binding.parameter_invocation) |invocation| try invocation.prepareNativeOrJson(alloc, parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = backend.error_context, .payload_owner = limits.parameter_owner });
         defer if (binding.parameter_invocation) |invocation| invocation.deinitFrame();
         const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-        if (inner.statement == .select) try @import("execution_prepare.zig").validate(alloc, backend, binding);
+        if (inner.statement == .select) try @import("execution_prepare.zig").validate(alloc, admitted, binding);
         const planning_ns = profile.wallDuration(planning_start);
         const preparation_peak = if (limits.memory_accounting) |budget| @as(?usize, budget.peak) else null;
         if (explanation.analyze) {
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            var drain: AnalyzeDrain = .{ .profile = &profile, .scratch = &scratch, .backend = backend };
+            var drain: AnalyzeDrain = .{ .profile = &profile, .scratch = &scratch, .backend = admitted };
             const started = if (explanation.summaryEnabled()) profile.wallNow() else null;
             var measured_limits = limits;
             measured_limits.profile = &profile;
@@ -308,12 +317,12 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
             // The response is one plan row. Execution retains the original
             // scan/work/memory/spill bounds, rather than a transport row quota.
             measured_limits.result_rows = std.math.maxInt(i64);
-            const measured = try runWithBinding(alloc, arena, backend, &inner, binding, prepared_parameters, measured_limits, .{ .ptr = &drain, .append = AnalyzeDrain.append, .append_batch = AnalyzeDrain.appendBatch }, true);
+            const measured = try runWithBinding(alloc, arena, admitted, &inner, binding, prepared_parameters, measured_limits, .{ .ptr = &drain, .append = AnalyzeDrain.append, .append_batch = AnalyzeDrain.appendBatch }, true);
             profile.result_rows = std.math.add(usize, profile.result_rows, measured.rowCount()) catch return error.SqlProgramLimitExceeded;
             profile.elapsed_ns = profile.wallDuration(started);
             if (limits.memory_accounting) |budget| profile.retained_peak_bytes = budget.peak;
         }
-        const rendered = try @import("explain.zig").renderMeasuredWithContext(arena, explanation, binding, if (explanation.analyze) &profile else null, backend, prepared_parameters, .{ .planning_ns = planning_ns, .preparation_peak_bytes = preparation_peak, .memory_bytes = limits.retained_bytes, .scan_rows = limits.scan_rows, .scan_pages = limits.scan_pages, .batch_rows = limits.execution_batch_rows });
+        const rendered = try @import("explain.zig").renderMeasuredWithContext(arena, explanation, binding, if (explanation.analyze) &profile else null, admitted, prepared_parameters, .{ .planning_ns = planning_ns, .preparation_peak_bytes = preparation_peak, .memory_bytes = limits.retained_bytes, .scan_rows = limits.scan_rows, .scan_pages = limits.scan_pages, .batch_rows = limits.execution_batch_rows });
         const row = try arena.dupe(Json, &.{.{ .string = rendered }});
         return .{ .columns = try arena.dupe(Column, &.{.{ .name = "QUERY PLAN", .type = .string }}), .rows = try arena.dupe([]const Json, &.{row}), .command_tag = "EXPLAIN", .resolved_indexes = try resolvedGraphIndexNames(arena, binding) };
     }
@@ -351,7 +360,8 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     // Resolve exactly once so validation and execution cannot pin different
     // catalog identities within one statement.
     const binding = try describe.bind(arena, backend, compiled, &.{});
-    return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
+    const admitted = try admitBinding(alloc, backend, binding, limits);
+    return runWithBinding(alloc, arena, admitted, compiled, binding, parameters, limits, sink, false);
 }
 
 /// SQL expressions, temporary relations and ordinary columns can contain
@@ -377,20 +387,24 @@ pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits
     };
 }
 
-fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
-    // All statement sources have now been bound and authorized. Transaction
-    // providers may establish their immutable cut here, including scalar-only
-    // statements; denied bindings never acquire physical owner resources.
-    if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
-    var statement_backend = backend;
-    statement_backend.execution_binding_validator = null;
-    statement_backend.parameter_invocation = binding.parameter_invocation;
-    const protected_read = binding.projectsManagedPlaintext();
-    if (protected_read) {
+/// Admit the complete binding once, before parameter preparation or owner
+/// access. Planning and execution share the same protected memory, join
+/// restrictions and grant snapshot, including both phases of ANALYZE.
+fn admitBinding(alloc: std.mem.Allocator, backend: catalog.Backend, binding: describe.BoundStatement, limits: Limits) !catalog.Backend {
+    var admitted = backend;
+    if (binding.projectsManagedPlaintext()) {
         const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
         budget.erase_on_free = true;
-        statement_backend.distributed_join = null;
+        admitted.distributed_join = null;
     }
+    if (backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, alloc, binding);
+    admitted.execution_binding_validator = null;
+    return admitted;
+}
+
+fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
+    var statement_backend = backend;
+    statement_backend.parameter_invocation = binding.parameter_invocation;
     statement_backend.spill_manager = null;
     var owns_frame = false;
     if (binding.parameter_invocation) |invocation| if (invocation.phase == .binding) {
@@ -1076,22 +1090,6 @@ pub const Context = struct {
         primary_key: ?[]const u8 = null,
         managed_primary_bounds: catalog.Scan.ManagedPrimaryBounds = .{},
         empty: bool = false,
-
-        fn narrowPrimaryInterval(self: *BoundPredicates, op: ast.Comparison, key: []const u8) void {
-            const lower = switch (op) {
-                .gt, .gte => true,
-                .lt, .lte => false,
-                else => return,
-            };
-            const bound = if (lower) &self.managed_primary_bounds.lower else &self.managed_primary_bounds.upper;
-            const stricter_order: std.math.Order = if (lower) .gt else .lt;
-            const inclusive = op == .gte or op == .lte;
-            if (bound.*) |current| {
-                const order = std.mem.order(u8, key, current.key);
-                if (order != stricter_order and !(order == .eq and current.inclusive and !inclusive)) return;
-            }
-            bound.* = .{ .key = key, .inclusive = inclusive };
-        }
     };
 
     // Unknown leaves cover all keys. Keep the complete SQL residual.
@@ -1120,8 +1118,8 @@ pub const Context = struct {
 
         fn apply(self: KeyInterval, output: *BoundPredicates) void {
             if (self.empty) output.empty = true;
-            if (self.bounds.lower) |lo| output.narrowPrimaryInterval(if (lo.inclusive) .gte else .gt, lo.key);
-            if (self.bounds.upper) |hi| output.narrowPrimaryInterval(if (hi.inclusive) .lte else .lt, hi.key);
+            if (self.bounds.lower) |lo| output.managed_primary_bounds.narrow(if (lo.inclusive) .gte else .gt, lo.key);
+            if (self.bounds.upper) |hi| output.managed_primary_bounds.narrow(if (hi.inclusive) .lte else .lt, hi.key);
         }
 
         fn combine(a: KeyInterval, b: KeyInterval, intersect: bool) KeyInterval {
@@ -1186,57 +1184,25 @@ pub const Context = struct {
             };
         }
 
-        // null selects a literal prefix. SQL ESCAPE '' disables quoting.
         fn prefixInterval(ctx: Context, input: ast.Value, like_escape: ?[]const u8) !KeyInterval {
-            var interval = try comparison(ctx, .gte, input);
-            var prefix = (interval.bounds.lower orelse return interval).key;
-            if (like_escape) |escape| {
-                if (prefix.len > 1024 or !std.unicode.utf8ValidateSlice(prefix)) return .{};
-                var wildcard = false;
-                if (escape.len != 0 and std.mem.indexOf(u8, prefix, escape) != null) {
-                    const decoded = try ctx.arena.alloc(u8, prefix.len);
-                    var used: usize = 0;
-                    var chars = std.unicode.Utf8View.initUnchecked(prefix).iterator();
-                    // Consume quoted codepoints before checking wildcards.
-                    // Validate the suffix too so pruning cannot hide a
-                    // dangling escape error from the residual expression.
-                    while (chars.nextCodepointSlice()) |raw| {
-                        const quoted = std.mem.eql(u8, raw, escape);
-                        const ch = if (quoted) chars.nextCodepointSlice() orelse return .{} else raw;
-                        if (!quoted and (ch[0] == '%' or ch[0] == '_')) wildcard = true;
-                        if (!wildcard) {
-                            @memcpy(decoded[used..][0..ch.len], ch);
-                            used += ch.len;
-                        }
-                    }
-                    prefix = decoded[0..used];
-                } else if (std.mem.indexOfAny(u8, prefix, "%_")) |end| {
-                    wildcard = true;
-                    prefix = prefix[0..end];
-                }
-                if (prefix.len == 0) return .{};
-                interval.bounds.lower.?.key = prefix;
-                if (!wildcard) {
-                    interval.bounds.upper = interval.bounds.lower;
-                    return interval;
-                }
-            }
-            // Routing compares raw key bytes. Increment the last
-            // non-FF byte, dropping the suffix. Limit scratch even
-            // for oversized parameters. The residual checks all bytes.
-            var end = @min(prefix.len, 1024);
-            while (end > 0 and prefix[end - 1] == 0xff) end -= 1;
-            if (end > 0) {
-                const successor = try ctx.arena.dupe(u8, prefix[0..end]);
-                successor[end - 1] += 1;
-                interval.bounds.upper = .{ .key = successor, .inclusive = false };
-            }
-            return interval;
+            const interval = try comparison(ctx, .gte, input);
+            const lower = interval.bounds.lower orelse return interval;
+            return .{ .bounds = try Bounds.fromPrefix(ctx.arena, lower.key, like_escape) };
         }
 
-        fn integerLiteral(expr: *const ast.Scalar) ?i64 {
-            if (expr.* != .literal or expr.literal != .integer) return null;
-            return expr.literal.integer;
+        // Derive bounds from this invocation's typed parameters. Never
+        // cache a width or a position in the prepared expression.
+        fn boundInteger(ctx: Context, input: ast.Value) !?i64 {
+            return switch (input) {
+                .integer => |number| number,
+                .parameter => |position| blk: {
+                    if (position == 0) return null;
+                    const datum = try ctx.parameterDatum(position - 1);
+                    if (datum.sql_null or datum.value != .integer) return null;
+                    break :blk datum.value.integer;
+                },
+                else => null,
+            };
         }
 
         fn prefixCall(ctx: Context, expr: *const ast.Scalar, equals: ?ast.Value, op: ast.Comparison) !KeyInterval {
@@ -1259,8 +1225,6 @@ pub const Context = struct {
                         },
                         else => return .{},
                     };
-                    // Leave malformed escapes and NULL handling to SQL.
-                    if (escape.len > 4 or (std.unicode.utf8CountCodepoints(escape) catch return .{}) > 1) return .{};
                     return prefixInterval(ctx, call.args[1].literal, escape);
                 }
                 if (call.args.len != 2 or !std.mem.eql(u8, call.name, "starts_with")) return .{};
@@ -1268,7 +1232,7 @@ pub const Context = struct {
             };
             if (std.mem.eql(u8, call.name, "strpos")) {
                 // Other positions and the zero miss sentinel imply no bounds.
-                if (op != .eq or call.args.len != 2 or rhs != .integer or rhs.integer != 1) return .{};
+                if (op != .eq or call.args.len != 2 or (try boundInteger(ctx, rhs)) != 1) return .{};
                 const interval = try prefixInterval(ctx, call.args[1].literal, null);
                 if (interval.bounds.lower) |lo| {
                     if (lo.key.len > 1024 or !std.unicode.utf8ValidateSlice(lo.key)) return .{};
@@ -1278,14 +1242,15 @@ pub const Context = struct {
             // The first component is a prefix, including when no delimiter
             // occurs. Keep the residual to check the component boundary.
             if (std.mem.eql(u8, call.name, "split_part")) {
-                if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or integerLiteral(call.args[2]) != 1) return .{};
+                if (op != .eq or call.args.len != 3 or call.args[1].literal != .string or call.args[2].* != .literal or
+                    (try boundInteger(ctx, call.args[2].literal)) != 1) return .{};
                 return prefixInterval(ctx, rhs, null);
             }
             const width = if (std.mem.eql(u8, call.name, "left") and call.args.len == 2)
-                integerLiteral(call.args[1]) orelse return .{}
+                (try boundInteger(ctx, call.args[1].literal)) orelse return .{}
             else if ((std.mem.eql(u8, call.name, "substring") or std.mem.eql(u8, call.name, "substr")) and
-                call.args.len == 3 and integerLiteral(call.args[1]) == 1)
-                integerLiteral(call.args[2]) orelse return .{}
+                call.args.len == 3 and call.args[2].* == .literal and (try boundInteger(ctx, call.args[1].literal)) == 1)
+                (try boundInteger(ctx, call.args[2].literal)) orelse return .{}
             else
                 return .{};
             if (width <= 0 or width > std.math.maxInt(i32)) return .{};
@@ -1382,8 +1347,8 @@ pub const Context = struct {
             // shard grant. Binding and column authorization already ran.
             var check = conditions_out;
             if (check.primary_key) |point| {
-                check.narrowPrimaryInterval(.gte, point);
-                check.narrowPrimaryInterval(.lte, point);
+                check.managed_primary_bounds.narrow(.gte, point);
+                check.managed_primary_bounds.narrow(.lte, point);
             }
             const bounds = check.managed_primary_bounds;
             if (KeyInterval.contradictory(bounds)) {
@@ -1474,9 +1439,9 @@ pub const Context = struct {
         switch (node.*) {
             .comparison => |comparison| {
                 const column = try table_def.column(comparison.field);
-                // Managed bytea operands stay inside the coordinator. The
+                // Managed private operands stay at the coordinator. The
                 // typed residual runs after decryption and before pagination.
-                if (table_def.managed_relational != null and column.type == .bytea) {
+                if (table_def.isManagedPrivateColumn(column)) {
                     output.complete = false;
                     return;
                 }
@@ -1541,7 +1506,7 @@ pub const Context = struct {
                 if (std.mem.eql(u8, column.name, "_id")) {
                     if (comparison.op != .eq) {
                         if (table_def.managed_relational != null)
-                            output.narrowPrimaryInterval(comparison.op, bound_value.string);
+                            output.managed_primary_bounds.narrow(comparison.op, bound_value.string);
                         output.complete = false;
                         return;
                     }
@@ -1565,9 +1530,9 @@ pub const Context = struct {
             },
             .is_null => |test_null| {
                 const column = try table_def.column(test_null.field);
-                // Managed bytea operands stay inside the coordinator. The
+                // Managed private operands stay at the coordinator. The
                 // typed residual runs after decryption and before pagination.
-                if (table_def.managed_relational != null and column.type == .bytea) {
+                if (table_def.isManagedPrivateColumn(column)) {
                     output.complete = false;
                     return;
                 }
@@ -5550,6 +5515,30 @@ test "SQL UNNEST implicit lateral inputs retain one capture and outer NULL exten
     }
 }
 
+test "pgcrypto armor header overloads bind before capture and NULL returns no rows" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "SELECT * FROM pgp_armor_headers()",
+        "SELECT * FROM pgp_armor_headers(NULL::text, NULL::text)",
+        "SELECT * FROM pgp_armor_headers(NULL::bytea)",
+        "SELECT * FROM pg_catalog.pgp_armor_headers(NULL::text)",
+    }) |sql| {
+        var backend: TestBackend = .{};
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, execute(a, backend.coordinated(), &compiled, &.{}, .{}));
+        try std.testing.expectEqual(@as(usize, 0), backend.statement_opens);
+    }
+    var backend: TestBackend = .{};
+    var compiled = try compiler.compile(a, "SELECT * FROM pgp_armor_headers(NULL::text) WITH ORDINALITY AS h(k,v,n)", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend.coordinated(), &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(0, result.output.rows.len);
+    try std.testing.expectEqual(3, result.output.columns.len);
+    try std.testing.expectEqualStrings("n", result.output.columns[2].name);
+}
+
 test "SQL UNNEST validates array inputs and lateral scope before capture" {
     for ([_]struct { sql: []const u8, failure: anyerror }{
         .{ .sql = "SELECT * FROM unnest(1)", .failure = error.SqlUndefinedFunction },
@@ -7832,6 +7821,35 @@ test "managed SQL primary-key bounds intersect without discarding the residual" 
         try std.testing.expectEqual(@as(usize, 1), matching.output.rows.len);
         try std.testing.expectEqualStrings("2", matching.output.rows[0][0].string);
     }
+    for ([_]struct { sql: []const u8, becomes_exact: bool = false }{
+        .{ .sql = "SELECT _id FROM things WHERE left(_id, $1) = '2' LIMIT 1", .becomes_exact = true },
+        .{ .sql = "SELECT _id FROM things WHERE substring(_id, 1, $1) = '2' LIMIT 1", .becomes_exact = true },
+        .{ .sql = "SELECT _id FROM things WHERE substr(_id, $1, 1) = '2' LIMIT 1" },
+        .{ .sql = "SELECT _id FROM things WHERE split_part(_id, ':', $1) = '2' LIMIT 1" },
+        .{ .sql = "SELECT _id FROM things WHERE strpos(_id, '2') = $1 LIMIT 1" },
+    }) |case| {
+        var prepared = try compiler.compile(a, case.sql, .{});
+        defer prepared.deinit();
+        backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var prefix = try execute(a, backend, &prepared, &.{.{ .integer = 1 }}, .{});
+        defer prefix.deinit();
+        try std.testing.expectEqual(@as(usize, 1), prefix.output.rows.len);
+        try std.testing.expectEqualStrings("2", prefix.output.rows[0][0].string);
+
+        // A wider slice becomes exact. A noninitial substring, component
+        // or match position no longer implies any primary-key prefix.
+        const reads = fixture.point_reads;
+        backend.vtable = if (case.becomes_exact)
+            &.{ .resolve = Provider.resolve, .scan = TestBackend.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint }
+        else
+            &.{ .resolve = Provider.resolve, .scan = Provider.unbounded, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+        var rebound = try execute(a, backend, &prepared, &.{.{ .integer = 2 }}, .{});
+        defer rebound.deinit();
+        const expected: usize = @intFromBool(case.becomes_exact);
+        try std.testing.expectEqual(reads + expected, fixture.point_reads);
+        try std.testing.expectEqual(expected, rebound.output.rows.len);
+    }
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.prefixScan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
     for ([_][]const u8{ "2%", "2_", "2%9" }, 0..) |pattern, index| {
         var prepared = try compiler.compile(a, "SELECT _id FROM things WHERE _id LIKE $1 LIMIT 1", .{});
         defer prepared.deinit();

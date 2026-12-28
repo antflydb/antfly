@@ -174,6 +174,7 @@ def test_resume_verified_field_migration(require_native, tmp_path, installed):
     source.rename(tmp_path / "offline.aflite")
     tables = path / "embedded" / "tables"
     (candidate,) = tables.glob(".antfly-protected-*/table.aflite")
+    assert candidate.parent.name == ".antfly-protected-" + job["stage_id"]
     if installed:
         candidate = candidate.rename(tables / f"{inventory['table_id']}.aflite")
     original = candidate.read_bytes()

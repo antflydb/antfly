@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Source = @import("http_server.zig").StatusSource;
 
-pub const representation = "native-encrypted-portable";
+pub const representation = repository.native_encrypted_portable;
 pub const catalog_path = "catalog.afe";
 pub const max_shard_bytes = 65 * 1024 * 1024 * 1024;
 
@@ -163,7 +163,8 @@ pub const Coordinator = struct {
     staging_root: []const u8,
     catalog_keyring_path: []const u8,
     tenant_profile: ?local.common_config.TenantProfile = null,
-    signers: ?ManifestSigners = null,
+    signers: ManifestSigners,
+    required_signers: ?repository.manifest_attestation.PolicyPin = null,
     required_cipher: local.storage_encrypted_backup.Cipher = .aes256_gcm,
 
     /// Returns the immutable manifest digest after the create-only ref commits.
@@ -174,10 +175,6 @@ pub const Coordinator = struct {
         const time = @import("antfly_platform").time;
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
         try context.ensureActive();
-        const ref_path = try repository.refPathAlloc(alloc, backup_id);
-        defer alloc.free(ref_path);
-        if (try self.backend.contains(self.backend.context, ref_path)) return error.BackupAlreadyExists;
-
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -189,6 +186,17 @@ pub const Coordinator = struct {
         try plan.publication.validate();
         if (!std.mem.eql(u8, plan.table.name, table) or plan.table.table_id != plan.publication.table_id or
             plan.ranges.len != plan.table.min_ranges) return error.IncompleteBackupInventory;
+
+        // A caller can supply a generic repository backend. Require its
+        // verifier here, after classifying the table and before any capture.
+        // attestPublication verifies both responses against this same policy.
+        try @import("../storage/native_backup_signers.zig").requireSigning(
+            self.required_signers,
+            if (self.backend.attestation) |authentication| authentication.policy else null,
+        );
+        const ref_path = try repository.refPathAlloc(alloc, backup_id);
+        defer alloc.free(ref_path);
+        if (try self.backend.contains(self.backend.context, ref_path)) return error.BackupAlreadyExists;
 
         var nonce: [16]u8 = undefined;
         try self.io.randomSecure(&nonce);
@@ -249,16 +257,14 @@ pub const Coordinator = struct {
             _ = repository.abortPublication(a, self.backend, session) catch {};
         };
         const uploaded = try repository.uploadSnapshotBlobsFromDirectoryWithCancellation(a, self.io, self.backend, snapshot, session, directory, context.cancellation);
-        if (self.signers) |signers| {
-            var invocation: ManifestSigners.Invocation = .{ .signers = signers, .context = context };
-            try repository.attestPublication(
-                a,
-                self.backend,
-                session,
-                std.Io.Timestamp.now(self.io, .real).toNanoseconds(),
-                .{ .context = &invocation, .sign = ManifestSigners.Invocation.sign },
-            );
-        }
+        var invocation: ManifestSigners.Invocation = .{ .signers = self.signers, .context = context };
+        try repository.attestPublication(
+            a,
+            self.backend,
+            session,
+            std.Io.Timestamp.now(self.io, .real).toNanoseconds(),
+            .{ .context = &invocation, .sign = ManifestSigners.Invocation.sign },
+        );
         const current = try self.readPlan(a, table, context);
         if (!std.mem.eql(u8, original, current)) return error.CatalogGenerationChanged;
         try context.ensureActive();

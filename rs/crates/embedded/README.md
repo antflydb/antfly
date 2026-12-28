@@ -45,8 +45,12 @@ for temporary access. They erase native buffers when the callback exits.
 Erase any plaintext copies you retain.
 
 The trusted host can stage and publish verified plaintext copies, rewrap
-keys, resume field rekeying and reclaim verified retired files. Use
-`key_dependencies_json` for the active generation. For each retained file
+keys, resume field rekeying and reclaim verified retired files.
+`pending_protected_migrations_json` returns the private directory identifier
+`stage_id` and the candidate `file_id`. Use `file_id` with `cancel_plaintext_copy`
+for a copying or cancelling job.
+
+Use `key_dependencies_json` for the active generation. For each retained file
 listed by `file_inventory_json`, pass its version to
 `retired_key_dependencies_json` with the operator secret. Use an empty
 string for the original file's null version. The report authenticates

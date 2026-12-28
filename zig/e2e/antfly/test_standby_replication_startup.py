@@ -197,3 +197,93 @@ def test_startup_write_rejects_other_unavailable_outcomes():
     with pytest.raises(requests.HTTPError):
         standby_tests._write_and_wait_for_standby_durability(cluster, "docs", {})
     assert sends == [("docs", {})]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "applied",
+        "confirmed",
+        "unavailable",
+        "no_append",
+        "key_present",
+        "no_ack",
+        "still_pending",
+        "second_delete",
+        "wrong_route",
+        "new_record",
+    ],
+)
+def test_pending_answer_withdrawal_requires_exact_confirmation(monkeypatch, case):
+    from types import SimpleNamespace
+
+    response = standby_tests._test_response
+    pending = response(503, b'{"code":"key_withdrawal_outcome_unknown"}')
+    initial = {
+        "applied": response(204, b""),
+        "unavailable": response(503, b'{"code":"key_withdrawal_unavailable"}'),
+    }.get(case, pending)
+    cluster = object()
+    calls = []
+
+    def current(owner):
+        assert owner is cluster
+        calls.append("lsn")
+        if case == "no_append":
+            return 16
+        return 18 if case == "new_record" and "confirm" in calls else 17
+
+    def remaining(path):
+        assert path == "/keys"
+        calls.append("local")
+        return [{"key_id": "one" if case == "key_present" else "sibling"}]
+
+    def applied(owner, lsn, *, require_live_replication=False, timeout_s=20):
+        assert owner is cluster and lsn == 17 and 0 < timeout_s <= 20
+        assert require_live_replication == (case != "applied")
+        calls.append("standby")
+
+    def acknowledged(owner, slot, lsn, *, timeout_s):
+        assert owner is cluster and slot == "standby-a" and lsn == 17
+        assert 0 < timeout_s <= 20
+        calls.append("primary")
+        if case == "no_ack":
+            raise AssertionError("ACK did not arrive")
+
+    def confirm(method, path, *, timeout):
+        assert (method, path, timeout) == ("DELETE", "/keys/one", 60)
+        calls.append("confirm")
+        if case == "still_pending":
+            return pending
+        if case == "second_delete":
+            return response(204, b"")
+        return response(
+            404, b"route missing" if case == "wrong_route" else b"not found"
+        )
+
+    api = SimpleNamespace(get=remaining, request_raw=confirm)
+    monkeypatch.setattr(standby_tests, "_primary_lsn", current)
+    monkeypatch.setattr(standby_tests, "_wait_for_standby_applied", applied)
+    monkeypatch.setattr(standby_tests, "_wait_for_primary_slot_applied", acknowledged)
+
+    def check():
+        standby_tests._confirm_answer_withdrawal(
+            cluster, api, "/keys", "one", 16, initial
+        )
+
+    if case in {"applied", "confirmed"}:
+        check()
+    else:
+        with pytest.raises(AssertionError):
+            check()
+    progress = ["lsn", "local", "standby", "primary"]
+    assert calls == {
+        "applied": ["lsn", "standby"],
+        "unavailable": [],
+        "no_append": ["lsn"],
+        "key_present": ["lsn", "local"],
+        "no_ack": progress,
+        "still_pending": progress + ["confirm"],
+        "second_delete": progress + ["confirm"],
+        "wrong_route": progress + ["confirm"],
+    }.get(case, progress + ["confirm", "lsn"])
