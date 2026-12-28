@@ -32320,7 +32320,11 @@ pub const DataServer = struct {
         try cancellation.check();
         const sample = try captureStatementProof(self, group_id, deadline_ns);
         try @import("statement_recovery.zig").checkParticipantReadStart(before, sample);
-        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, null);
+        // Reuse the descriptor just validated against this participant's
+        // fence. A changed authority, root or registry watermark cannot
+        // turn a stale descriptor into a vote. Keep both proof checks.
+        const point = StatementPoint.bind(owner, table_name, fence, &desc);
+        const observed = try owner.observeStatement(group_id, table_name, desc, timeline.lineage, txn_id, evidence, deadline_ns, cancellation, point);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table_name, fence, until);
         if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
