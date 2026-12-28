@@ -428,6 +428,10 @@ pub const HealthSource = struct {
         try append(writer, "antfly_metadata_read_runtime_waits_total", "counter", "Contended metadata read runtime turns", reads.runtime_waits);
         try append(writer, "antfly_metadata_read_runtime_wait_ns_total", "counter", "Time waiting for metadata read runtime turns in nanoseconds", reads.runtime_wait_ns);
         try append(writer, "antfly_metadata_read_coalesced_waits_total", "counter", "Waiters that observed another member submit before acquiring the runtime", reads.coalesced_waits);
+        try append(writer, "antfly_metadata_read_completed_total", "counter", "Metadata quorum read cohorts crossing their local applied boundary", reads.completed);
+        try append(writer, "antfly_metadata_read_submit_to_ready_ns_total", "counter", "Time from first ReadIndex submission through readiness including retries in nanoseconds", reads.submit_to_ready_ns);
+        try append(writer, "antfly_metadata_read_observed_total", "counter", "Completed metadata read cohorts seen by at least one caller", reads.observed);
+        try append(writer, "antfly_metadata_read_ready_to_observe_ns_total", "counter", "Time from local readiness to first caller observation in nanoseconds", reads.ready_to_observe_ns);
         try append(writer, "antfly_service_split_transitions_queued", "gauge", "Queued split transitions", @intCast(svc_metrics.queued_split_transitions));
         try append(writer, "antfly_service_split_transitions_completed_total", "counter", "Completed split transitions", @intCast(svc_metrics.completed_split_transitions));
         try append(writer, "antfly_service_merge_transitions_queued", "gauge", "Queued merge transitions", @intCast(svc_metrics.queued_merge_transitions));

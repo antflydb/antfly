@@ -6312,6 +6312,7 @@ const LinearizableMetadataReadTracker = struct {
     metadata_group_id: u64,
     io: std.Io,
     barriers: AppliedReadTracker,
+    completion: std.atomic.Value(u32) = .init(0),
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
     fn create(alloc: std.mem.Allocator, io: std.Io, metadata_group_id: u64, downstream: ?raft_state_machine.ReadStateObserver) !*@This() {
@@ -6324,6 +6325,24 @@ const LinearizableMetadataReadTracker = struct {
 
     fn nowNs(self: *@This()) u64 {
         return @intCast(@max(0, std.Io.Clock.now(.awake, self.io).nanoseconds));
+    }
+
+    fn notifyReady(self: *@This()) void {
+        _ = self.completion.fetchAdd(1, .release);
+        std.Io.futexWake(self.io, u32, &self.completion.raw, std.math.maxInt(u32));
+    }
+
+    // Sample the signal before checking the registration. A completion
+    // between the check and the park changes the futex value. Keep the
+    // previous progress cadence as an upper bound for active drivers and
+    // cancellation tokens that do not themselves wake a parked thread.
+    fn waitForTurn(self: *@This(), observed: u32, deadline_ns: u64, request: api_operation.RequestContext) !void {
+        try request.ensureActive();
+        const remaining = deadline_ns -| self.nowNs();
+        if (remaining == 0) return;
+        try std.Io.futexWaitTimeout(self.io, u32, &self.completion.raw, observed, .{
+            .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(@min(remaining, std.time.ns_per_ms))) },
+        });
     }
 
     fn poll(self: *@This(), token: AppliedReadTracker.Token, request: api_operation.RequestContext) !AppliedReadTracker.Pending {
@@ -6401,7 +6420,8 @@ const LinearizableMetadataReadTracker = struct {
 
     fn onApplied(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId, index: u64) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (group_id == self.metadata_group_id) try self.barriers.noteApplied(group_id, index);
+        if (group_id == self.metadata_group_id and try self.barriers.noteAppliedAt(group_id, index, self.nowNs()))
+            self.notifyReady();
         if (self.downstream) |downstream| try downstream.onApplied(group_id, index);
     }
 
@@ -6411,7 +6431,8 @@ const LinearizableMetadataReadTracker = struct {
 
     fn onReadStates(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId, read_states: []const raft_engine.core.ReadState) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (group_id == self.metadata_group_id) self.barriers.observeReadStates(group_id, read_states);
+        if (group_id == self.metadata_group_id and self.barriers.observeReadStatesAt(group_id, read_states, self.nowNs()))
+            self.notifyReady();
         if (self.downstream) |downstream| try downstream.onReadStates(group_id, read_states);
     }
 };
@@ -8206,8 +8227,9 @@ pub const MetadataService = struct {
                 }
                 try self.raft.runRaftProgressOnly();
             }
+            const signal = tracker.completion.load(.acquire);
             if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request, deadline_ns);
-            try tracker.io.sleep(.fromMilliseconds(1), .awake);
+            try tracker.waitForTurn(signal, deadline_ns, request);
         }
         if ((try tracker.poll(registration.token, request)).index != null) return requireCatalogReadAssignment(self, request, deadline_ns);
         return error.MetadataLinearizableReadTimeout;
@@ -15846,11 +15868,12 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
+            const signal = tracker.completion.load(.acquire);
             if ((try tracker.poll(registration.token, request)).index) |index| {
                 try requireCatalogReadAssignment(self, request, deadline_ns);
                 return index;
             }
-            try tracker.io.sleep(.fromMilliseconds(1), .awake);
+            try tracker.waitForTurn(signal, deadline_ns, request);
         }
         const final_progress = try tracker.poll(registration.token, request);
         if (final_progress.index) |index| {
@@ -27197,6 +27220,51 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
     try svc.requestReallocation(1);
     try runServiceRounds(&svc, 8);
     try std.testing.expect(capture.calls >= 1);
+}
+
+test "metadata service linearizable metadata read tracker signals only newly completed cohorts" {
+    var tracker: LinearizableMetadataReadTracker = .{
+        .io = std.testing.io,
+        .metadata_group_id = 91,
+        .barriers = .init(std.testing.allocator, 177),
+    };
+    defer tracker.deinit();
+    const barriers = &tracker.barriers;
+    var buffers: [3][96]u8 = undefined;
+    const initial = try barriers.registerPending(91, &buffers[0]);
+    const survivor = try barriers.registerPending(91, &buffers[1]);
+    defer barriers.cancel(survivor.token);
+    try std.testing.expect(try barriers.claimPending(initial.token, 100, 10, 30));
+    barriers.cancel(initial.token);
+    try std.testing.expect(try barriers.claimPending(survivor.token, 110, 10, 30));
+    const state = [_]raft_engine.core.ReadState{.{ .index = 7, .request_ctx = @constCast(survivor.request_ctx) }};
+    try std.testing.expect(!barriers.observeReadStatesAt(91, &state, 111));
+    try std.testing.expect(!try barriers.noteAppliedAt(91, 6, 115));
+    try std.testing.expect(try barriers.noteAppliedAt(91, 7, 130));
+    try std.testing.expect(!try barriers.noteAppliedAt(91, 8, 131));
+    try std.testing.expect(!barriers.observeReadStatesAt(91, &state, 132));
+    try std.testing.expectEqual(@as(?u64, 7), (try barriers.pending(survivor.token, 142)).index);
+    _ = try barriers.pending(survivor.token, 150);
+    const counts = barriers.readCounts();
+    try std.testing.expectEqual(@as(u64, 30), counts.submit_to_ready_ns);
+    try std.testing.expectEqual(@as(u64, 12), counts.ready_to_observe_ns);
+    try std.testing.expectEqual(@as(u64, 1), counts.completed);
+    try std.testing.expectEqual(@as(u64, 1), counts.observed);
+
+    // Already applied before the ReadState arrives. Simulate completion
+    // after arming and before parking, then revalidate the same token.
+    const next = try barriers.registerPending(91, &buffers[2]);
+    defer barriers.cancel(next.token);
+    const signal = tracker.completion.load(.acquire);
+    try std.testing.expect(try barriers.claimPending(next.token, tracker.nowNs(), 10, 30));
+    try std.testing.expect((try tracker.poll(next.token, .{})).index == null);
+    const observer = tracker.observer();
+    try observer.onReadStates(91, &.{.{ .index = 8, .request_ctx = @constCast(next.request_ctx) }});
+    try std.testing.expectEqual(signal +% 1, tracker.completion.load(.acquire));
+    try tracker.waitForTurn(signal, tracker.nowNs() +| std.time.ns_per_ms, .{});
+    try std.testing.expectEqual(@as(?u64, 8), (try tracker.poll(next.token, .{})).index);
+    try observer.onApplied(91, 9);
+    try std.testing.expectEqual(signal +% 1, tracker.completion.load(.acquire));
 }
 
 test "metadata service linearizable metadata read tracker completes only matching request across restart" {

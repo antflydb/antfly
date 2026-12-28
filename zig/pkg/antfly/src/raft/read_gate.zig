@@ -43,6 +43,8 @@ pub const AppliedReadTracker = struct {
         submissions: u64 = 0,
         next_attempt_ns: u64 = 0,
         retry_ns: u64 = 0,
+        first_submit_ns: u64 = 0,
+        ready_ns: ?u64 = null,
     };
 
     const Applied = struct {
@@ -68,6 +70,10 @@ pub const AppliedReadTracker = struct {
         runtime_waits: u64 = 0,
         runtime_wait_ns: u64 = 0,
         coalesced_waits: u64 = 0,
+        completed: u64 = 0,
+        submit_to_ready_ns: u64 = 0,
+        observed: u64 = 0,
+        ready_to_observe_ns: u64 = 0,
     };
 
     counts: ReadCounts = .{},
@@ -169,8 +175,15 @@ pub const AppliedReadTracker = struct {
     pub fn pending(self: *AppliedReadTracker, token: Token, now_ns: u64) error{Canceled}!Pending {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const waiter = self.waiters.get(token) orelse return error.Canceled;
+        const waiter = self.waiters.getPtr(token) orelse return error.Canceled;
         std.debug.assert(waiter.shared_refs != 0);
+        // A joined cohort has one submission clock and one first observer,
+        // regardless of retries, followers or cancellation of the submitter.
+        if (waiter.ready_ns) |ready| {
+            self.counts.observed +|= 1;
+            self.counts.ready_to_observe_ns +|= now_ns -| ready;
+            waiter.ready_ns = null;
+        }
         return .{
             .index = if (waiter.complete) waiter.target_index else null,
             .due = waiter.target_index == null and now_ns >= waiter.next_attempt_ns,
@@ -187,6 +200,7 @@ pub const AppliedReadTracker = struct {
         const waiter = self.waiters.getPtr(token) orelse return error.Canceled;
         std.debug.assert(waiter.shared_refs != 0 and initial_ns > 0 and cap_ns >= initial_ns);
         if (waiter.target_index != null or now_ns < waiter.next_attempt_ns) return false;
+        if (waiter.submissions == 0) waiter.first_submit_ns = now_ns;
         if (waiter.retry_ns != 0) self.counts.retries +|= 1;
         self.counts.submissions +|= 1;
         waiter.submissions +|= 1;
@@ -295,12 +309,34 @@ pub const AppliedReadTracker = struct {
     }
 
     pub fn noteApplied(self: *AppliedReadTracker, group_id: u64, applied_index: u64) !void {
-        if (applied_index == 0) return;
+        _ = try self.noteAppliedAt(group_id, applied_index, null);
+    }
+
+    fn completeLocked(self: *AppliedReadTracker, waiter: *Waiter, now_ns: ?u64) bool {
+        if (waiter.complete) return false;
+        waiter.complete = true;
+        if (waiter.shared_refs == 0) return false;
+        if (now_ns) |ready| {
+            if (waiter.submissions != 0) {
+                waiter.ready_ns = ready;
+                self.counts.completed +|= 1;
+                self.counts.submit_to_ready_ns +|= ready -| waiter.first_submit_ns;
+            }
+        }
+        return true;
+    }
+
+    /// Return a wake hint only for a newly completed shared cohort. The
+    /// caller signals after dropping the tracker lock. Delivery still
+    /// requires polling the original registration, including its incarnation.
+    pub fn noteAppliedAt(self: *AppliedReadTracker, group_id: u64, applied_index: u64, now_ns: ?u64) !bool {
+        if (applied_index == 0) return false;
         lock(&self.mutex);
         defer self.mutex.unlock();
         const entry = try self.applied_indexes.getOrPut(self.allocator, group_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        if (applied_index <= entry.value_ptr.progress.completed) return;
+        if (applied_index <= entry.value_ptr.progress.completed) return false;
+        var wake = false;
         entry.value_ptr.progress.completed = applied_index;
         entry.value_ptr.progress.delivered = @max(applied_index, entry.value_ptr.progress.delivered);
         const visible_index = applied_index;
@@ -308,8 +344,9 @@ pub const AppliedReadTracker = struct {
         while (waiters.next()) |waiter| {
             if (waiter.key_ptr.group_id != group_id) continue;
             const target_index = waiter.value_ptr.target_index orelse continue;
-            if (visible_index >= target_index) waiter.value_ptr.complete = true;
+            if (visible_index >= target_index and self.completeLocked(waiter.value_ptr, now_ns)) wake = true;
         }
+        return wake;
     }
 
     pub fn appliedIndex(self: *AppliedReadTracker, group_id: u64) u64 {
@@ -335,7 +372,17 @@ pub const AppliedReadTracker = struct {
         group_id: u64,
         read_states: []const raft_engine.core.ReadState,
     ) void {
-        if (read_states.len == 0) return;
+        _ = self.observeReadStatesAt(group_id, read_states, null);
+    }
+
+    pub fn observeReadStatesAt(
+        self: *AppliedReadTracker,
+        group_id: u64,
+        read_states: []const raft_engine.core.ReadState,
+        now_ns: ?u64,
+    ) bool {
+        if (read_states.len == 0) return false;
+        var wake = false;
         lock(&self.mutex);
         defer self.mutex.unlock();
         const applied_index = (self.applied_indexes.get(group_id) orelse Applied{}).progress.completed;
@@ -357,8 +404,9 @@ pub const AppliedReadTracker = struct {
             // or turn a completed waiter back into pending work.
             if (waiter.target_index != null) continue;
             waiter.target_index = read_state.index;
-            waiter.complete = applied_index >= read_state.index;
+            if (applied_index >= read_state.index and self.completeLocked(waiter, now_ns)) wake = true;
         }
+        return wake;
     }
 
     pub fn retireGroup(self: *AppliedReadTracker, group_id: u64) void {

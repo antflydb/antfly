@@ -403,6 +403,7 @@ for required in \
     "retained read owner cancellation and expiry during capture or fork release unfinished resources" \
     "statement recovery starts only on a marked eligible CREATE" \
     "statement recovery follows the durable queue without catalog discovery" \
+    "metadata service linearizable metadata read tracker signals only newly completed cohorts" \
     "metadata service linearizable metadata read tracker completes only matching request across restart" \
     "metadata service cancels read barriers across stop and restart without accepting late replies" \
     "metadata read batches close before submission and retain the first applied proof for every survivor" \
