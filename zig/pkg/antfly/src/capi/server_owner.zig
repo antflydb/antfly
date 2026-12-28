@@ -12651,10 +12651,10 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         if (!std.mem.eql(u8, &native.execution_instance, &input.value.host.execution_instance) or !std.mem.eql(u8, &native.execution_instance, &input.value.boot.instance)) return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
         input.value.descriptor.requireHost(input.value.host) catch |err| return storageOwnerStatusFromError(err);
         native.beginLifetimeOpen() catch |err| return storageOwnerStatusFromError(err);
-        // This operation closes every ephemeral candidate before returning.
-        // A failed candidate has no row/participant ACK, is discarded, and
-        // cannot count as a clean initialized image or a retained live owner.
-        defer native.finishLifetimeOpen(false);
+        // Both replacement and exact replay close the DB fallibly before
+        // returning a binding. Keep the drain dirty on every failure path.
+        var completed = false;
+        defer native.finishLifetimeOpen(completed);
         const prepared_schema = local_write.prepareOwnerSchemaBeforeIndexLoad(native.alloc, input.value.bootstrap.schema_json) catch |err| return storageOwnerStatusFromError(err);
         defer local_write.freeOwnerSchemaBeforeIndexLoad(native.alloc, prepared_schema);
         const binding = db_mod.DB.replaceUnpublishedNativeEmptyImage(native.alloc, request.path.slice(), .{
@@ -12674,6 +12674,7 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         }, input.value.bootstrap, input.value.attempt_number, input.value.attempt_digest, input.value.previous_root) catch |err| return storageOwnerStatusFromError(err);
         const encoded = std.json.Stringify.valueAlloc(owner_buffer_allocator, binding, .{}) catch |err| return storageOwnerStatusFromError(err);
         out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
+        completed = true;
         return .ok;
     }
     if (request.operation == .inspect_native_root) {

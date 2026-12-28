@@ -21110,6 +21110,90 @@ test "SQL relation lifetime native retirement preparation captures only exact in
     try std.testing.expectError(error.SqlRelationOwnerChanged, ProvisionedKernelOwnerSource.lookupGroupLocal(&source, a, 72, "rows", "", .{ .relational_integrity_catalog = true }, .read_index));
 }
 
+test "SQL relation lifetime native empty replacement and replay permit clean drain only after successful close" {
+    const local = @import("antfly_local_sources");
+    const P = local.common_topology_records.RelationPersistence;
+    const staging = local.storage_db_restore_staging_contract;
+    const services = @import("../storage/kernel_runtime_services.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/empty-replacement", .{tmp.sub_path});
+    defer a.free(path);
+    var public_schema = try local.schema_mod.parseValidatedTableSchema(a, "{}");
+    defer public_schema.deinit(a);
+    const runtime_schema = try local.schema_mod.deriveRuntimeTableSchema(a, public_schema);
+    defer local.storage_schema.freeSchema(a, runtime_schema);
+    const encoded_schema = try local.storage_schema.serializeSchema(a, runtime_schema);
+    defer a.free(encoded_schema);
+    const schema_digest = staging.digest(encoded_schema);
+    const scope: staging.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(0),
+        .source_namespace = .{ .table_id = 0, .shard_id = 0, .range_id = 0 },
+        .target_namespace = .{ .table_id = 7, .shard_id = 172, .range_id = 272 },
+        .target_schema_digest = schema_digest,
+        .empty_generation = true,
+        .native_empty_origin = .{ .schema_only_snapshot = .{ .manifest_digest = @splat(4), .schema_digest = schema_digest, .source_table_id = 5 } },
+    };
+    const install: local.storage_db_native_empty_generation.Install = .{ .scope = scope.digest(), .origin = scope.native_empty_origin.?, .transitions = &.{} };
+    const bootstrap: staging.OwnerBootstrap = .{ .scope = scope, .table_name = "rows", .schema_json = "{}", .indexes_json = "{}", .byte_range = .{ .start = "", .end = "" }, .native_empty_source = .{ .origin = scope.native_empty_origin.?, .expected_install_digest = try install.digest() } };
+    const descriptor: P.Descriptor = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 3 };
+    const permit: P.UninitializedAdmission = .{
+        .metadata_group_id = 1,
+        .boot_generation = 2,
+        .table_id = scope.target_namespace.table_id,
+        .shard_id = scope.target_namespace.shard_id,
+        .range_id = scope.target_namespace.range_id,
+        .descriptor_fingerprint = try descriptor.fingerprint(),
+        .schema_digest = schema_digest,
+    };
+    var io = std.testing.io;
+    const borrow = services.executor.Borrow.init(&io);
+    for ([_]bool{ false, true }) |reject| {
+        var context: client.Context = .{};
+        try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &context.handle));
+        defer context.deinit();
+        const instance = (try context.metrics()).execution_instance;
+        // A lost unpublished target can be absent on disk. Metadata still
+        // supplies its prior root. A zero prior root must fail after admission.
+        const encoded = try std.json.Stringify.valueAlloc(a, .{
+            .descriptor = descriptor,
+            .host = P.Context{ .node_id = 9, .store_id = 11, .execution_instance = instance, .generation_instance = descriptor.generation_instance, .data_generation = descriptor.data_generation },
+            .boot = P.Boot{ .instance = instance, .unclean_restart = true, .initializing = true, .uninitialized = permit },
+            .bootstrap = bootstrap,
+            .attempt_number = @as(u64, 2),
+            .attempt_digest = @as([32]u8, @splat(4)),
+            .previous_root = @as(u128, if (reject) 0 else 1),
+        }, .{});
+        defer a.free(encoded);
+        var previous: ?u128 = null;
+        for (0..2) |_| {
+            var output: abi.OwnedBytes = .{};
+            const status = abi.antfly_storage_owner_hidden_restore_json(null, &.{ .operation = .replace_native_empty, .context = context.handle, .path = .fromSlice(path), .native_image_json = .fromSlice(encoded) }, &output);
+            defer abi.antfly_storage_owner_buffer_destroy(&output);
+            if (reject) {
+                try std.testing.expectEqual(kernel_error_identity.statusFromError(error.InvalidSqlRelationPersistence), status);
+                break;
+            }
+            try kernel_error_identity.statusToError(status);
+            var captured = try std.json.parseFromSlice(P.NativeBinding, a, output.slice(), .{});
+            defer captured.deinit();
+            try captured.value.validate();
+            try std.testing.expectEqual(instance, captured.value.native_instance);
+            try std.testing.expect(!captured.value.has_user_data and !captured.value.has_transaction_state);
+            if (previous) |prior| try std.testing.expectEqual(prior, captured.value.physical_root_incarnation);
+            previous = captured.value.physical_root_incarnation;
+        }
+        const proof = try context.relationLifetime(.begin_drain, instance);
+        try std.testing.expectEqual(@as(u64, 0), proof.live_owners);
+        try std.testing.expectEqual(@as(u64, 0), proof.opening_owners);
+        try std.testing.expectEqual(@as(u64, @intFromBool(reject)), proof.failed_closes);
+        try std.testing.expectEqual(reject, std.mem.allEqual(u8, &proof.clean_digest, 0));
+    }
+}
+
 test "SQL relation lifetime published native restore control authenticates current CABI image while normal reads remain fenced" {
     const local = @import("antfly_local_sources");
     const P = local.common_topology_records.RelationPersistence;
