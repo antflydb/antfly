@@ -27,7 +27,7 @@ import test_backup_restore as backups
 import test_context_sources as enrichment_fixture
 import test_online_merge_recovery as faults
 from conftest import internal_service_headers
-from helpers import wait_until
+from helpers import precommit_batch_retry_delay, wait_until
 from test_cdc import (
     _changefeed_call,
     _exercise_changefeed_pressure,
@@ -1118,7 +1118,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                         0.1
                         if response.status_code == 503
                         and response.text.strip() == "write unavailable"
-                        else backups._precommit_batch_retry_delay(response)
+                        else precommit_batch_retry_delay(response)
                     )
                     if delay is None or delay >= deadline - time.monotonic():
                         break

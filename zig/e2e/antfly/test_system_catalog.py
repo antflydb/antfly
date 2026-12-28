@@ -41,6 +41,7 @@ from conftest import (
 )
 from helpers import execute_distributed_sql as _execute_distributed_sql
 from helpers import (
+    precommit_batch_retry_delay,
     read_committed_document,
     retryable_precommit_read,
     wait_for_ddl_restore,
@@ -49,7 +50,6 @@ from helpers import (
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
-    _precommit_batch_retry_delay,
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
@@ -178,7 +178,7 @@ def test_distributed_catalog_renames_preserve_table_identity(
                 )
                 if response.ok:
                     return
-                delay = _precommit_batch_retry_delay(response)
+                delay = precommit_batch_retry_delay(response)
                 if (
                     response.status_code == 503
                     and response.text.strip() == "write unavailable"

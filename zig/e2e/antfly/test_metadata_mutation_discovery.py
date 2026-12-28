@@ -30,7 +30,7 @@ from conftest import (
     internal_service_headers,
     setting_authority_header,
 )
-from helpers import execute_distributed_sql, wait_until
+from helpers import execute_distributed_sql, retryable_catalog_rebind, wait_until
 from replication_coverage import assert_catalog_outcome
 from test_graph import _add_taxonomy_to_hosted_table
 from test_system_catalog import _committed_sql_catalog_receipt
@@ -736,7 +736,11 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
     cluster = three_by_three_backup_cluster
     with requests.Session() as session:
         execute_distributed_sql(
-            cluster, session, cluster.data_api_urls[0], "CREATE SEQUENCE warmup"
+            cluster,
+            session,
+            cluster.data_api_urls[0],
+            "CREATE SEQUENCE warmup",
+            reprepare_sequence=True,
         )
 
         diagnostics = (
@@ -816,6 +820,32 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         assert local_commits() == initial_commits + 1
 
 
+def test_sequence_reprepare_requires_an_idle_catalog_conflict_without_a_receipt():
+    refused = {
+        "code": "40001",
+        "message": (
+            "The table or policy definition changed before the statement could complete. "
+            "Prepare the statement again against the current schema and policies."
+        ),
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    assert retryable_catalog_rebind(refused)
+    for change in (
+        {"code": "40003"},
+        {"message": "The retained read snapshot is no longer available."},
+        {"retryable": False},
+        {"transaction_status": "active"},
+        {"transaction_id": "opaque"},
+        {"catalog_receipt": {"state": "unknown"}},
+        {"ddl_receipt": {}},
+        {"admission_outcome": "accepted"},
+        {"mutation_outcome": "committed_pending"},
+        {"rows_affected": 0},
+    ):
+        assert not retryable_catalog_rebind(refused | change)
+
+
 @backups.both_replication_backends
 @pytest.mark.parametrize("metadata_transport_fault", ["sequence_reply"], indirect=True)
 def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
@@ -825,7 +855,9 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
     enabled, dropped, exact_outcome, sequence_reply = metadata_transport_fault
     writer, observer = cluster.data_api_urls[:2]
     with requests.Session() as session:
-        execute_distributed_sql(cluster, session, writer, "CREATE SEQUENCE warmup")
+        execute_distributed_sql(
+            cluster, session, writer, "CREATE SEQUENCE warmup", reprepare_sequence=True
+        )
         enabled.set()
         response = session.post(
             writer + "/sql",
@@ -861,7 +893,11 @@ def test_sequence_receipt_recovers_lost_reply_on_cold_metadata_quorum(
         )
         assert int(recovered["catalog_revision"]) == original.success["revision"]
         fresh = execute_distributed_sql(
-            cluster, session, observer, "CREATE SEQUENCE after_lost_reply"
+            cluster,
+            session,
+            observer,
+            "CREATE SEQUENCE after_lost_reply",
+            reprepare_sequence=True,
         )["catalog_receipt"]
         assert (
             fresh["state"] == "committed"

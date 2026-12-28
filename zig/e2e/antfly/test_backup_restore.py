@@ -68,7 +68,12 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from encrypted_volumes import record_volume_evidence
-from helpers import assert_created_index, retry_index_creation, wait_until
+from helpers import (
+    assert_created_index,
+    precommit_batch_retry_delay,
+    retry_index_creation,
+    wait_until,
+)
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
@@ -2016,7 +2021,7 @@ def _constraint_probe_outcome(response, expected_error):
             return False
     if response.status_code == 503 and text == "write unavailable":
         return False
-    if _precommit_batch_retry_delay(response) is not None:
+    if precommit_batch_retry_delay(response) is not None:
         return False
     raise AssertionError(
         f"expected {expected_error}, got {response.status_code}: {text}"
@@ -2063,7 +2068,7 @@ def _assert_constraint_rejected(
             del observations[:-8]
             if _constraint_probe_outcome(response, expected_error):
                 return
-            delay = _precommit_batch_retry_delay(response)
+            delay = precommit_batch_retry_delay(response)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -2165,41 +2170,6 @@ def test_unique_claim_probes_are_independent_bounded_and_joined(monkeypatch, fai
     assert all(session.closed and session.used for session in sessions)
 
 
-def _precommit_batch_retry_delay(response) -> float | None:
-    """Only the public API's definite non-commit responses allow replay."""
-    if response.status_code != 503:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("code"), str)
-        or payload.get("code")
-        not in {
-            "transaction_precommit_read_unavailable",
-            "transaction_precommit_aborted",
-            "constraint_activation_pending",
-        }
-    ):
-        return None
-    if (
-        payload.get("retryable") is not True
-        or payload.get("transaction_id") is not None
-    ):
-        return None
-    status = payload.get("status")
-    if status is not None and not (
-        payload["code"] == "transaction_precommit_aborted" and status == "aborted"
-    ):
-        return None
-    delay_ms = payload.get("retry_after_ms", 1000)
-    if type(delay_ms) is not int or delay_ms < 0:
-        return None
-    return max(0.1, delay_ms / 1000)
-
-
 def _batch_cluster_docs_when_writable(
     cluster,
     session: requests.Session,
@@ -2273,7 +2243,7 @@ def _batch_cluster_docs_when_writable(
             # after admission. A reported abort is safe to retry; constraint
             # violations and unknown outcomes do not match either response.
             return None
-        if (retry_delay := _precommit_batch_retry_delay(last_response)) is not None:
+        if (retry_delay := precommit_batch_retry_delay(last_response)) is not None:
             time.sleep(min(retry_delay, max(0.0, deadline - time.monotonic())))
             return None
         if last_response.status_code == 500:
@@ -4995,7 +4965,12 @@ def test_setup_batch_preserves_identity_after_split_conflict():
         {"retryable": False},
         {"status": "committed_pending"},
         {"transaction_id": "opaque"},
+        {"admission_outcome": "accepted"},
+        {"mutation_outcome": "unknown"},
+        {"catalog_receipt": {}},
+        {"ddl_receipt": {}},
         {"retry_after_ms": True},
+        {"retry_after_ms": 2**32},
     ],
 )
 def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
@@ -20661,7 +20636,7 @@ def _rolled_plaintext_raft(
                             json={"sync_level": "write", "inserts": denied},
                             timeout=15,
                         )
-                        assert _precommit_batch_retry_delay(rejected) is not None, (
+                        assert precommit_batch_retry_delay(rejected) is not None, (
                             rejected.text
                         )
                         assert (

@@ -344,6 +344,48 @@ def wait_for_ddl_restore(cluster, session, statement, receipt):
     )
 
 
+def precommit_batch_retry_delay(response) -> float | None:
+    """Return the server's backoff only for a definite batch refusal or abort."""
+    if response.status_code not in (409, 503):
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("retryable") is not True:
+        return None
+    code = payload.get("code")
+    if response.status_code == 409:
+        if code != "integrity_topology_busy":
+            return None
+    elif code not in (
+        "transaction_precommit_read_unavailable",
+        "transaction_precommit_aborted",
+        "constraint_activation_pending",
+    ):
+        return None
+    if any(
+        payload.get(field) is not None
+        for field in (
+            "transaction_id",
+            "mutation_outcome",
+            "admission_outcome",
+            "catalog_receipt",
+            "ddl_receipt",
+        )
+    ):
+        return None
+    status = payload.get("status")
+    if status is not None and not (
+        code == "transaction_precommit_aborted" and status == "aborted"
+    ):
+        return None
+    delay_ms = payload.get("retry_after_ms", 1000)
+    if type(delay_ms) is not int or not 0 <= delay_ms <= 2**32 - 1:
+        return None
+    return max(0.1, delay_ms / 1000)
+
+
 def _idle_without_sql_result(diagnostic):
     return (
         diagnostic.get("retryable") is True
@@ -394,6 +436,24 @@ def retryable_precommit_read(diagnostic):
     )
 
 
+def retryable_catalog_rebind(diagnostic):
+    """Only a refused statement without an outcome can bind a fresh catalog."""
+    message = (
+        "The table or policy definition changed before the statement could complete."
+    )
+    return (
+        isinstance(diagnostic, dict)
+        and _idle_without_sql_result(diagnostic)
+        and diagnostic.get("code") == "40001"
+        and diagnostic.get("message")
+        in (
+            message,
+            message
+            + " Prepare the statement again against the current schema and policies.",
+        )
+    )
+
+
 def retryable_snapshot_restart(diagnostic):
     """Only a complete idle read may restart after losing its retained snapshot."""
     return (
@@ -415,6 +475,7 @@ def execute_distributed_sql(
     *,
     restart_read_snapshot=False,
     retry_precommit_read=False,
+    reprepare_sequence=False,
     diagnostic_label=None,
     allowed_error_code=None,
     timeout_s=30,
@@ -431,6 +492,14 @@ def execute_distributed_sql(
         response = session.post(
             origin + "/sql", json={"statement": statement}, timeout=20
         )
+        if reprepare_sequence and response.status_code == 409:
+            # Only setup DDL opts in. The lost-reply mutation and receipt
+            # lookup must remain single operations with their original nonce.
+            assert statement.startswith("CREATE SEQUENCE ")
+            diagnostic = response.json()
+            if retryable_catalog_rebind(diagnostic):
+                last_refusal = (409, diagnostic["code"], diagnostic["message"])
+                return None
         if restart_read_snapshot and response.status_code == 409:
             # These recovery reads are whole autocommit statements without
             # effects. Follow the API's explicit snapshot restart result.
