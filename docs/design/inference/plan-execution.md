@@ -9963,7 +9963,7 @@ llama.cpp's 19.5). `ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB` of 1,024, 2,048 or
 4096×4096). The CUDA ledger
 (`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1`, eager CLI, 2048×1536) shows
 the forward adding about 3.4 GB of unattributed live allocations of
-129 MiB and smaller during the prompt, released only after it; which
+129 MiB and smaller at the prompt's peak (19.9 to 23.3 GB); which
 temporaries those are was not attributed.
 
 ### Not done
