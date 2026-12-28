@@ -163,6 +163,18 @@ fn checkpointMapping(store: *const native.WeightStore) ?[]const u8 {
     return mapping;
 }
 
+/// Read a checkpoint once, in order, before a CUDA upload loop that consumes
+/// every tensor. The tensor stores advise their mappings random, so a cold
+/// file was otherwise read one page per fault inside the driver's pageable
+/// copies: Parakeet's 2.5 GB load took 176 s with the file out of the page
+/// cache. The model session's loader does the same read for every model it
+/// opens (`models/cuda_weights.zig`); this is for loaders that bypass it.
+pub fn readAheadCheckpoint(allocator: std.mem.Allocator, path: []const u8) void {
+    const started = platform.time.monotonicNs();
+    const bytes = c_file.readAheadFile(allocator, path) catch 0;
+    if (bytes != 0) std.log.info("inference_model_load backend=cuda phase=read_ahead bytes={d} elapsed_ms={d}", .{ bytes, (platform.time.monotonicNs() -| started) / std.time.ns_per_ms });
+}
+
 pub const CheckpointFormat = enum { safetensors, gguf };
 
 pub const Backend = enum {
@@ -332,7 +344,10 @@ pub const Model = struct {
         const opened = switch (backend) {
             .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names, device_lane),
-            .cuda => try openCuda(allocator, tensor_store, names),
+            .cuda => blk: {
+                readAheadCheckpoint(allocator, weights_path);
+                break :blk try openCuda(allocator, tensor_store, names);
+            },
         };
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         stages[1] = platform.time.monotonicNs();
@@ -530,32 +545,13 @@ pub const Model = struct {
         // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
         // captures them (1 to 6% faster up to 10 min).
         compute.plan_frame.graphs = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_CUDA_GRAPHS", false);
-        // Every recognition window's length is a new row count for each
-        // projection, so a long request needs a cuBLASLt plan per window and
-        // projection (about 1,000 for 60 min); a captured plan segment cannot
-        // discover one. The default cache of 256 left later requests'
-        // captured projections on the portable F32 linear.
-        if (compute.cublaslt) |*blas| blas.setPlanCacheCapacity(4096) catch {};
-        // TF32 tensor-core projections (operands rounded to TF32, F32 sums):
-        // opt-in until transcript-qualified (`ANTFLY_PARAKEET_CUDA_TF32=1`).
-        compute.tf32_projections = platform.env.getenvBool("ANTFLY_PARAKEET_CUDA_TF32");
         const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
-        // The upload reads nearly the whole checkpoint in file order: restore
-        // readahead on its mapping for the loop (the reader advises random
-        // access). With random advice the driver faulted the mapped pages in
-        // one at a time and the 2.5 GB load took 160 to 190 s whenever the
-        // file had left the page cache.
-        var upload_read: c_file.MmapRegion.SequentialRead = .{};
-        defer upload_read.deinit();
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
             defer loaded.deinit();
-            if (upload_read.bytes.len == 0) if (loaded.tensor.mmap_source_bytes) |file| {
-                upload_read = c_file.MmapRegion.SequentialRead.begin(file, file);
-            };
             const key = try allocator.dupe(u8, name);
             if (loaded.quantized_storage == null and loaded.tensor.dtype == .f16 and loaded.tensor.shape.len == 2) {
                 try compute.insertF16WeightFromTensor(key, &loaded.tensor);
