@@ -101,13 +101,17 @@ pub enum MutationOutcome<T> {
     Committed(types::CommittedMutationOutcome),
 }
 
+fn valid_restore_id(value: &str, width: usize) -> bool {
+    value.len() == width
+        && !value.bytes().all(|c| c == b'0')
+        && value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate_restore_policy(body: &types::RestoreRequest) -> Result<(), Error<types::Error>> {
     if let Some(policy) = body.destination_primary_key_policy_id.as_deref()
-        && (policy.len() != 32
-            || policy.bytes().all(|c| c == b'0')
-            || !policy
-                .bytes()
-                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+        && !valid_restore_id(policy, 32)
     {
         return Err(Error::InvalidRequest(
             "invalid destination key policy".into(),
@@ -116,23 +120,61 @@ fn validate_restore_policy(body: &types::RestoreRequest) -> Result<(), Error<typ
     Ok(())
 }
 
+// Generic and historical jobs can omit these fields. A new encrypted
+// admission has to identify the manifest and both enrolled verifiers.
+fn signed_restore_admission(
+    job: &types::RestoreJob,
+    policy: &str,
+    idempotency_key: Option<&str>,
+) -> bool {
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    !job.job_id.trim().is_empty()
+        && job
+            .table_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty())
+        && job
+            .destination_primary_key_policy_id
+            .as_deref()
+            .map(String::as_str)
+            == Some(policy)
+        && idempotency_key.is_none_or(|key| job.idempotency_key.as_deref() == Some(key))
+        && job
+            .manifest_policy_generation
+            .is_some_and(|value| value > 0)
+        && job
+            .manifest_repository_id
+            .as_deref()
+            .is_some_and(|id| valid_restore_id(id, 64))
+        && [
+            job.native_manifest_sha256.as_deref(),
+            job.manifest_mldsa_key_sha256.as_deref(),
+            job.manifest_slhdsa_key_sha256.as_deref(),
+        ]
+        .into_iter()
+        .all(|pin| pin.is_some_and(|value| valid_restore_id(value, 64) && value != EMPTY_SHA256))
+}
+
 async fn decode_table_restore(
     response: reqwest::Response,
     request: &types::RestoreRequest,
+    idempotency_key: Option<&str>,
 ) -> Result<ResponseValue<types::RestoreJob>, Error<types::Error>> {
-    let job = ResponseValue::<types::RestoreJob>::from_response(response).await?;
+    const UNCERTAIN: &str = "Restore admission is uncertain. Reconcile the original restore using the original idempotency key before retrying.";
+    let policy = request.destination_primary_key_policy_id.as_deref();
+    let job = match ResponseValue::<types::RestoreJob>::from_response(response).await {
+        Ok(job) => job,
+        Err(_) if policy.is_some() => return Err(Error::Custom(UNCERTAIN.into())),
+        Err(error) => return Err(error),
+    };
     if job.backup_id != *request.backup_id
         || !matches!(job.scope, types::RestoreJobScope::Table)
-        || request
-            .destination_primary_key_policy_id
-            .as_deref()
-            .is_some_and(|requested| {
-                job.destination_primary_key_policy_id.as_deref() != Some(requested)
-            })
+        || policy
+            .is_some_and(|requested| !signed_restore_admission(&job, requested, idempotency_key))
     {
-        return Err(Error::Custom(
-            "restore admission does not match the requested backup or destination policy. Reconcile the original restore before retrying".into(),
-        ));
+        return Err(Error::Custom(format!(
+            "Restore job identity, destination policy or manifest pins do not match. {UNCERTAIN}"
+        )));
     }
     Ok(job)
 }
@@ -177,29 +219,79 @@ fn encrypted_restore_requires_the_admitted_policy_and_source() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    for (source, pinned, valid) in [
-        ("daily", Some(policy.as_str()), true),
-        ("other", Some(policy.as_str()), false),
-        ("daily", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), false),
-        ("daily", None, false),
-    ] {
-        let job = serde_json::json!({
-            "job_id":"123", "attempt_id":1, "backup_id":source, "scope":"table",
-            "phase":"running", "cancel_requested":false, "completed_table_count":0,
-            "durability_pending_table_count":0, "published_table_count":0,
-            "created_at_ms":1, "updated_at_ms":2, "destination_primary_key_policy_id":pinned,
-        });
+    let job = serde_json::json!({
+        "job_id":"123", "attempt_id":1, "backup_id":"daily", "scope":"table",
+        "table_name":"public.docs", "idempotency_key":"original",
+        "phase":"running", "cancel_requested":false, "completed_table_count":0,
+        "durability_pending_table_count":0, "published_table_count":0,
+        "created_at_ms":1, "updated_at_ms":2, "destination_primary_key_policy_id":policy,
+        "native_manifest_sha256":"a".repeat(64), "manifest_policy_generation":u64::MAX,
+        "manifest_repository_id":"b".repeat(64), "manifest_mldsa_key_sha256":"c".repeat(64),
+        "manifest_slhdsa_key_sha256":"d".repeat(64),
+    });
+    let decode = |job: &serde_json::Value, request: &types::RestoreRequest, key: Option<&str>| {
         let response = http::Response::builder()
             .status(202)
             .body(reqwest::Body::from(job.to_string()))
             .unwrap();
-        let result = runtime.block_on(decode_table_restore(response.into(), &request));
-        if valid {
-            assert_eq!(result.unwrap().job_id.as_str(), "123");
-        } else {
-            assert!(matches!(result, Err(Error::Custom(_))));
+        runtime.block_on(decode_table_restore(response.into(), request, key))
+    };
+    for _ in 0..2 {
+        let admitted = decode(&job, &request, Some("original")).unwrap();
+        assert_eq!(admitted.job_id.as_str(), "123");
+        assert_eq!(admitted.manifest_policy_generation, Some(u64::MAX));
+    }
+    let mut without_key = job.clone();
+    without_key
+        .as_object_mut()
+        .unwrap()
+        .remove("idempotency_key");
+    decode(&without_key, &request, None).unwrap();
+
+    use serde_json::{Value, json};
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    for (field, invalid) in [
+        ("job_id", json!("")),
+        ("table_name", json!("")),
+        ("scope", json!("cluster")),
+        ("backup_id", json!("other")),
+        ("idempotency_key", json!("other")),
+        ("destination_primary_key_policy_id", json!("b".repeat(32))),
+        ("native_manifest_sha256", json!(empty)),
+        ("manifest_policy_generation", json!(0)),
+        ("manifest_policy_generation", json!(-1)),
+        ("manifest_policy_generation", json!(true)),
+        ("manifest_policy_generation", json!(u64::MAX as f64)), // Rounds to 2^64.
+        ("manifest_repository_id", json!("0".repeat(64))),
+        ("manifest_mldsa_key_sha256", json!("A".repeat(64))),
+        ("manifest_mldsa_key_sha256", json!(empty)),
+        ("manifest_slhdsa_key_sha256", json!(empty)),
+        ("manifest_slhdsa_key_sha256", json!("a".repeat(63))),
+    ] {
+        let mut changed = job.clone();
+        for value in [Value::Null, invalid] {
+            if value.is_null() {
+                changed.as_object_mut().unwrap().remove(field);
+            } else {
+                changed[field] = value;
+            }
+            let error = decode(&changed, &request, Some("original")).unwrap_err();
+            assert!(
+                matches!(error, Error::Custom(message) if message.contains("uncertain") && message.contains("original idempotency key")),
+                "{field}"
+            );
         }
     }
+
+    let mut ordinary = request.clone();
+    ordinary.destination_primary_key_policy_id = None;
+    let mut unsigned = job;
+    unsigned.as_object_mut().unwrap().retain(|key, _| {
+        !key.starts_with("manifest_")
+            && key != "native_manifest_sha256"
+            && key != "destination_primary_key_policy_id"
+    });
+    decode(&unsigned, &ordinary, Some("original")).unwrap();
 }
 
 #[test]
