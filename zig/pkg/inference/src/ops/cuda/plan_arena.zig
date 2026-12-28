@@ -47,6 +47,14 @@ fn enabled() bool {
     return !std.mem.eql(u8, value, "0");
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, each growth of the arena and the
+/// temporary cache beside it.
+fn noteGrow(old: usize, new: usize, cache_before: usize, cache_after: usize) void {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    std.log.info("cuda plan arena: grows {d} to {d} bytes; temporary cache {d} to {d} bytes", .{ old, new, cache_before, cache_after });
+}
+
 fn compute(ctx: *anyopaque) *CudaCompute {
     return @ptrCast(@alignCast(ctx));
 }
@@ -56,12 +64,14 @@ const Owner = struct {
 
     pub fn grow(owner: Owner, bytes: usize) ?u64 {
         const self = owner.self;
+        const before = self.temp_buffers.bytes;
         // A replayed forward places what earlier forwards cached as idle
         // temporaries: give those back first, so the device holds the arena
         // instead of both (the Decider at 8,192 tokens held about 1 GiB of
-        // each).
+        // each; Whisper large-v3's planned peak stacked the same way).
         cuda_compute.trimTemporaryCache(self, 0) catch {};
         const grown = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace) catch return null;
+        noteGrow(self.plan_arena.buffer.len, bytes, before, self.temp_buffers.bytes);
         var old = self.plan_arena.buffer;
         self.plan_arena.buffer = grown;
         if (old.ptr != 0) cuda_compute.retireDeviceBuffer(self, &old);
