@@ -10010,8 +10010,15 @@ time to first token / device MiB, against llama.cpp in the same round:
 
 Every size up to 2048×1536 is now within 10.3% of llama.cpp's device
 memory (it was 26.7 GB at 2048×1536), and 2048×1536 also got faster (2,754
-to 2,325 ms, now level with llama.cpp). 4096×4096 is still 25% over; its
-42,437-row vision tower is the open part.
+to 2,325 ms, now level with llama.cpp). 4096×4096 is still 25% over. Its
+ledger peak (planned Debug CLI) is 21,973 MiB: weights 18,621, KV pages
+for 10.6k tokens about 860 (unlabelled), the op scratch regions about 1,000
+(gated residual 4 × 108, attention 439, experts 447) and the vision tower
+477. The served figure is about 2.4 GB above the ledger at this size
+(0.8 GB at 2048×1536): memory outside the ledger (context, library
+workspaces, possibly the plan's arena for the 42,437-row tower), not yet
+attributed. The attention region is sized for 16 key splits while the
+tensor-core prefill tiles use at most 2 (about 390 MB to save).
 
 ### Not done
 
