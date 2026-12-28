@@ -259,6 +259,18 @@ pub const MatrixTile = struct {
     vector: u32 = 1,
 };
 
+/// One workgroup per `queries` query rows of one head, `queries * keys`
+/// threads. Each key tile, every thread scores one (query, key) pair into
+/// workgroup memory; then each query row folds the tile into its online
+/// softmax in key order, its threads owning the strided output columns
+/// `tx, tx + keys, ..` of a head (at most `headDimCap / keys` each). Every
+/// reduction goes through workgroup memory, so it runs on any WebGPU
+/// adapter (no subgroup operations).
+pub const KeyTile = struct {
+    queries: u32 = 16,
+    keys: u32 = 16,
+};
+
 pub const Schedule = union(enum) {
     /// The original schedule: one SIMD-group per query row, online softmax
     /// per key, lanes own head-dim elements.
@@ -268,12 +280,21 @@ pub const Schedule = union(enum) {
     row_block: RowBlock,
     query_tile: QueryTile,
     matrix_tile: MatrixTile,
+    key_tile: KeyTile,
 };
 
 /// Split-K: keys in chunks of `keys`; the stage publishes one record of
 /// `head_dim + 2` floats (unnormalized P*V, maximum, denominator) per
 /// (batch, query, head, split) and the merge joins them in split order.
 pub const Split = struct { keys: u32 };
+
+/// An additional score term from relative positions. `shifted` adds
+/// `q_position[i] . positions[tk - 1 - i + j]` to the content dot
+/// (FastConformer's shifted relative positions): `q_position` is laid out
+/// like Q and `positions` (2 * tk - 1 rows) like K, with the query head's
+/// columns. The two products of a head element accumulate together, in
+/// element order.
+pub const Position = enum { none, shifted };
 
 pub const Attention = struct {
     name: []const u8,
@@ -283,8 +304,11 @@ pub const Attention = struct {
     max_head_dim: u32 = 0,
     /// GPU: SIMD-groups (one query row each) per block.
     queries_per_block: u32 = 4,
-    /// Query heads per key head (grouped-query attention).
+    /// Query heads per key head (grouped-query attention). Zero: read at
+    /// run time, `heads / kv_heads` (`Args.kv_heads`; the `key_tile`
+    /// schedule only).
     kv_group: u32 = 1,
+    position: Position = .none,
     layout: Layout = .token_major,
     key_order: KeyOrder = .rows,
     storage: Storage = .{},
@@ -353,6 +377,12 @@ pub const ValidationError = error{
     RuntimeHeadDim,
     QueryTileShape,
     QueryTileSplit,
+    /// A `key_tile` workgroup is at most 1,024 threads, its key count divides
+    /// the head capacity, and it has no split or bias.
+    KeyTileShape,
+    /// Position terms are token-major `key_tile` descriptions without
+    /// grouped heads.
+    PositionTerm,
     /// `Dot.lanes = .strided` serves the row-block warp dot, with the scale
     /// on the score.
     StridedLanes,
@@ -368,7 +398,8 @@ pub const ValidationError = error{
 pub fn validate(att: Attention) ValidationError!void {
     if (att.head_dim == 0 and att.max_head_dim == 0) return error.EmptyHeadDim;
     if (att.headDimCap() > max_head_dim) return error.RuntimeHeadDim;
-    if (att.kv_group == 0) return error.EmptyGroup;
+    if (att.kv_group == 0 and att.schedule != .key_tile) return error.EmptyGroup;
+    if (att.position != .none and (att.schedule != .key_tile or att.layout != .token_major or att.kv_group != 1)) return error.PositionTerm;
     if (att.optional_bias and att.bias == .none) return error.OptionalBias;
     if (att.head_dim == 0 and att.schedule == .matrix_tile) return error.RuntimeHeadDim;
     if (att.mask.ragged and att.layout != .token_major) return error.RaggedLayout;
@@ -405,6 +436,10 @@ pub fn validate(att: Attention) ValidationError!void {
             if (t.fixed_keys != 0 and (t.fixed_keys % t.key_tile != 0 or t.fixed_keys > t.max_keys)) return error.QueryTileShape;
             if (att.split != null) return error.QueryTileSplit;
             if (att.softmax.reduce == .tree and (att.softmax.tree_threads < 32 or att.softmax.tree_threads % 32 != 0 or !std.math.isPowerOfTwo(att.softmax.tree_threads))) return error.TreeThreads;
+        },
+        .key_tile => |t| {
+            if (t.queries == 0 or t.keys == 0 or t.queries * t.keys > 1024 or att.headDimCap() % t.keys != 0) return error.KeyTileShape;
+            if (att.split != null or att.bias != .none or att.layout != .token_major) return error.KeyTileShape;
         },
         .matrix_tile => |m| {
             if (m.accumulate != .shared and m.accumulate != .warp_rows and att.head_dim % 16 != 0) return error.MatrixHeadDim;
@@ -565,6 +600,7 @@ pub fn launch(comptime att: Attention, p: Params) Launch {
             break :blk .{ .grid = .{ p.tq, p.heads, p.batch * p.splits }, .threads = 32 * r.warps, .shared_bytes = 4 * @as(u32, @min(span, r.max_keys)) };
         },
         .matrix_tile => |m| .{ .grid = .{ ceilDiv(p.tq, m.query_rows), p.heads, p.batch }, .threads = 32 * m.warps, .shared_bytes = matrixShared(att).total },
+        .key_tile => |t| .{ .grid = .{ ceilDiv(p.tq, t.queries), p.heads, p.batch }, .threads = t.queries * t.keys, .shared_bytes = 4 * t.queries * t.keys },
     };
 }
 
@@ -602,7 +638,22 @@ pub const Args = struct {
     head_dim: usize = 0,
     /// `optional_bias` descriptions: the bias is applied only when set.
     bias_present: bool = true,
+    /// `kv_group = 0` descriptions: key heads.
+    kv_heads: usize = 0,
+    /// `position = .shifted`: the position query (Q's layout) and the
+    /// relative position rows (K's layout, 2 * tk - 1 rows).
+    q_position: ?[]const f32 = null,
+    positions: ?[]const f32 = null,
 };
+
+/// Key head of query head h.
+fn group(comptime att: Attention, a: Args, h: usize) usize {
+    return if (att.kv_group == 0) h / (a.heads / a.kv_heads) else h / att.kv_group;
+}
+
+fn kvHeadCount(comptime att: Attention, a: Args) usize {
+    return if (att.kv_group == 0) a.kv_heads else a.heads / att.kv_group;
+}
 
 fn dim(comptime att: Attention, a: Args) usize {
     return if (att.head_dim == 0) a.head_dim else att.head_dim;
@@ -635,8 +686,8 @@ fn kIndex(comptime att: Attention, a: Args, r: Rows, b: usize, g: usize, j: usiz
     return switch (att.layout) {
         .token_major => (r.k_base + j) * a.ld_k + g * dim(att, a) + e,
         .head_major => switch (att.key_order) {
-            .rows => ((b * att.kvHeads(a.heads) + g) * a.tk + j) * dim(att, a) + e,
-            .columns => ((b * att.kvHeads(a.heads) + g) * dim(att, a) + e) * a.tk + j,
+            .rows => ((b * kvHeadCount(att, a) + g) * a.tk + j) * dim(att, a) + e,
+            .columns => ((b * kvHeadCount(att, a) + g) * dim(att, a) + e) * a.tk + j,
         },
     };
 }
@@ -644,7 +695,7 @@ fn kIndex(comptime att: Attention, a: Args, r: Rows, b: usize, g: usize, j: usiz
 fn vIndex(comptime att: Attention, a: Args, r: Rows, b: usize, g: usize, j: usize, e: usize) usize {
     return switch (att.layout) {
         .token_major => (r.k_base + j) * a.ld_v + g * dim(att, a) + e,
-        .head_major => ((b * att.kvHeads(a.heads) + g) * a.tk + j) * dim(att, a) + e,
+        .head_major => ((b * kvHeadCount(att, a) + g) * a.tk + j) * dim(att, a) + e,
     };
 }
 
@@ -705,16 +756,19 @@ pub fn reference(comptime att: Attention, a: Args) !void {
     const scale: f64 = scaleValue(att, a);
     const Score = struct {
         fn f(r: Rows, b: usize, h: usize, i: usize, j: usize, args: Args, s: f64) f64 {
-            const g = h / att.kv_group;
+            const g = group(att, args, h);
             var acc: f64 = 0;
-            for (0..dim(att, args)) |e| acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * args.k[kIndex(att, args, r, b, g, j, e)];
+            for (0..dim(att, args)) |e| {
+                acc += @as(f64, args.q[qIndex(att, args, r, b, h, i, e)]) * args.k[kIndex(att, args, r, b, g, j, e)];
+                if (att.position == .shifted) acc += @as(f64, args.q_position.?[qIndex(att, args, r, b, h, i, e)]) * args.positions.?[(args.tk - 1 - i + j) * args.ld_k + h * dim(att, args) + e];
+            }
             return acc * s + biasValue(att, args, b, h, i, j);
         }
     };
     for (0..a.batch) |b| {
         const r = rows(att, a, b);
         for (0..a.heads) |h| for (0..r.q_len) |i| {
-            const g = h / att.kv_group;
+            const g = group(att, a, h);
             var hi: f64 = -std.math.inf(f64);
             for (0..r.k_len) |j| if (visible(att, a, r, i, j)) {
                 hi = @max(hi, Score.f(r, b, h, i, j, a, scale));
@@ -761,7 +815,7 @@ fn score(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize
 }
 
 fn scoreFused(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, j: usize, fused: bool) f32 {
-    const g = h / att.kv_group;
+    const g = group(att, a, h);
     const s = scaleValue(att, a);
     var acc: f32 = 0;
     for (0..dim(att, a)) |e| {
@@ -772,6 +826,10 @@ fn scoreFused(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: 
             .contract, .fma => @mulAdd(f32, qv, kv, acc),
             .separate_rn => if (e == 0) qv * kv else acc + qv * kv,
         };
+        if (att.position == .shifted) {
+            const row = a.tk - 1 - i + j;
+            acc = @mulAdd(f32, a.q_position.?[qIndex(att, a, r, b, h, i, e)], a.positions.?[row * a.ld_k + h * dim(att, a) + e], acc);
+        }
     }
     const biased = att.bias != .none and !(att.optional_bias and !a.bias_present);
     if (fused and att.scale.apply != .query and biased) return @mulAdd(f32, acc, s, biasValue(att, a, b, h, i, j));
@@ -799,7 +857,7 @@ const Partial = struct { m: f32, l: f32 };
 /// Accumulates keys [begin, end) into `o` (unnormalized) and returns the
 /// running maximum and denominator, in the order of the schedule.
 fn accumulate(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: usize, begin: usize, end: usize, o: []f32) Partial {
-    const g = h / att.kv_group;
+    const g = group(att, a, h);
     const P = att.storage.probabilities;
     @memset(o, 0);
     switch (att.schedule) {
@@ -816,6 +874,34 @@ fn accumulate(comptime att: Attention, a: Args, r: Rows, b: usize, h: usize, i: 
                 const pv = roundTo(P, p);
                 for (o, 0..) |*x, e| x.* = @mulAdd(f32, pv, roundTo(stageRound(att), a.v[vIndex(att, a, r, b, g, j, e)]), x.* * corr);
                 m = m_new;
+            }
+            return .{ .m = m, .l = l };
+        },
+        .key_tile => |t| {
+            // Per key tile: the tile's maximum, then each visible key in
+            // order folds into the running state.
+            const lowest = -std.math.floatMax(f32);
+            var m: f32 = lowest;
+            var l: f32 = 0;
+            var j0 = begin;
+            while (j0 < end) : (j0 += t.keys) {
+                const j1 = @min(end, j0 + t.keys);
+                var mx = m;
+                for (j0..j1) |j| if (visible(att, a, r, i, j)) {
+                    mx = @max(mx, score(att, a, r, b, h, i, j));
+                };
+                if (!(mx > lowest)) continue;
+                const corr: f32 = if (m <= lowest) 0 else cpuExp(m - mx);
+                var total: f32 = 0;
+                for (o) |*x| x.* *= corr;
+                for (j0..j1) |j| {
+                    if (!visible(att, a, r, i, j)) continue;
+                    const pr = cpuExp(score(att, a, r, b, h, i, j) - mx);
+                    total += pr;
+                    for (o, 0..) |*x, e| x.* = @mulAdd(f32, pr, a.v[vIndex(att, a, r, b, g, j, e)], x.*);
+                }
+                l = l * corr + total;
+                m = mx;
             }
             return .{ .m = m, .l = l };
         },

@@ -25,6 +25,7 @@ const gpu = @import("antfly_tile").gpu;
 const whisper = @import("whisper_logits.zig");
 const gpu_model = @import("antfly_tile").gpu_model;
 const wgsl = @import("antfly_tile").wgsl;
+const web_attention = @import("attention_web.zig");
 const fexpr = @import("antfly_tile").fexpr;
 const whisper_model = @import("whisper_model.zig");
 
@@ -88,11 +89,11 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_rope.wgsl", .data = wgsl.renderRope("tile_rope") },
     .{ .path = "web/shaders/generated/tile_embed.wgsl", .data = wgsl.renderEmbed("tile_embed") },
     .{ .path = "web/shaders/generated/tile_argmax.wgsl", .data = wgsl.renderArgmax("tile_argmax") },
-    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention" }) },
-    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = wgsl.renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 }) },
+    .{ .path = "web/shaders/generated/tile_flash_attention.wgsl", .data = web_attention.source(web_attention.flash) },
+    .{ .path = "web/shaders/generated/tile_flash_attention_decode.wgsl", .data = web_attention.source(web_attention.flash_decode) },
     .{ .path = "web/shaders/generated/tile_decode_attention.wgsl", .data = @import("antfly_tile").decode_attention.renderSource(.{ .name = "tile_decode_attention", .key = .f32, .value = .f32 }, .wgsl) },
-    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 64 }) },
-    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = wgsl.renderRelativeAttention(.{ .name = "tile_relative_attention", .head_dim = 128 }) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_64.wgsl", .data = web_attention.source(web_attention.relative_64) },
+    .{ .path = "web/shaders/generated/tile_relative_attention_128.wgsl", .data = web_attention.source(web_attention.relative_128) },
 };
 
 /// Generated regions inside hand-maintained files, by family.
