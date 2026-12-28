@@ -12408,17 +12408,18 @@ pub const DataServer = struct {
     }
 
     fn projectStatementGroupFence(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, group: u64, deadline: u64, timeline: @FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")) !antfly.metadata_api.CatalogRouteFence {
-        var snapshot = try self.statementRouting(alloc, table, deadline);
+        var snapshot = try self.statementRouting(alloc, table, deadline, .none);
         defer snapshot.deinit(alloc);
         return statementGroupFenceFromSnapshot(&snapshot, table, group, deadline, timeline);
     }
 
-    fn statementRouting(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, deadline: u64) !antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot {
+    fn statementRouting(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, deadline: u64, cancellation: antfly.db.types.CancellationToken) !antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot {
         const catalog = self.write_source.catalog;
         const now = platform_time.monotonicNs();
         if (now >= deadline) return error.Timeout;
-        const until = catalog.budget(null).nowNs() +| (deadline - now);
-        return try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, until) orelse error.TopologyChanged;
+        var budget = catalog.budget(catalog.budget(null).nowNs() +| (deadline - now));
+        budget.cancellation = cancellation;
+        return try antfly.public_api.table_catalog.captureTableRouting(alloc, catalog, table, budget, true) orelse error.TopologyChanged;
     }
 
     fn statementGroupFenceFromSnapshot(snapshot: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, group: u64, deadline: u64, timeline: @FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")) !antfly.metadata_api.CatalogRouteFence {
@@ -13053,7 +13054,7 @@ pub const DataServer = struct {
 
         fn forRecovery(server: *DataServer, table: []const u8, group: u64, deadline: u64, cancellation: antfly.db.types.CancellationToken) !@This() {
             try cancellation.check();
-            var routing = try server.statementRouting(server.alloc, table, deadline);
+            var routing = try server.statementRouting(server.alloc, table, deadline, cancellation);
             errdefer routing.deinit(server.alloc);
             const fence = try statementGroupFenceFromSnapshot(&routing, table, group, deadline, null);
             return .{
@@ -13072,27 +13073,26 @@ pub const DataServer = struct {
         // substitutes for coordinator or participant observation.
         fn deliveryRoute(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
             try self.cancellation.check();
+            var reused = false;
             if (self.routing) |*prior| {
                 const catalog = self.server.write_source.catalog;
                 const remaining = self.deadline -| platform_time.monotonicNs();
                 if (remaining == 0) return error.Timeout;
                 var budget = catalog.budget(catalog.budget(null).nowNs() +| remaining);
                 budget.cancellation = self.cancellation;
-                if (try self.server.confirmStatementProjection(prior, self.table, budget, .recovery)) {
-                    self.server.statement_stats.add(.recovery_projection_reuses, 1);
-                } else {
-                    self.deinit();
-                }
+                reused = try self.server.confirmStatementProjection(prior, self.table, budget, .recovery);
+                if (!reused) self.deinit();
             }
             try self.cancellation.check();
             const dest = try self.routeFor(group);
             try self.cancellation.check();
             if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+            if (reused) self.server.statement_stats.add(.recovery_projection_reuses, 1);
             return dest;
         }
 
         fn routeFor(self: *@This(), group: u64) !antfly.metadata_api.CatalogRouteFence {
-            if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, self.deadline);
+            if (self.routing == null) self.routing = try self.server.statementRouting(self.alloc, self.table, self.deadline, self.cancellation);
             const peer = try statementGroupFenceFromSnapshot(&self.routing.?, self.table, group, self.deadline, null);
             if (peer.table_id != self.fence.table_id or peer.topology_epoch != self.fence.topology_epoch or
                 peer.metadata_group_id != self.fence.metadata_group_id or !std.meta.eql(peer.metadata_incarnation, self.fence.metadata_incarnation) or
@@ -75600,6 +75600,7 @@ fn consumerTests() type {
                 tokens: usize = 0,
                 downloads: usize = 0,
                 unsupported: bool = false,
+                cancel_download: ?*std.atomic.Value(bool) = null,
 
                 fn visible(raw: *anyopaque, _: u64) u64 {
                     const state: *@This() = @ptrCast(@alignCast(raw));
@@ -75618,6 +75619,7 @@ fn consumerTests() type {
                         return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, antfly.metadata_api.MetadataCapabilities{}, .{}) };
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, "/linearizable-table-routing-snapshot"));
                     state.downloads += 1;
+                    if (state.cancel_download) |stop| stop.store(true, .release);
                     const Timeline = @typeInfo(@FieldType(antfly.metadata_api.CatalogRouteFence, "statement_timeline")).optional.child;
                     var tables = [_]antfly.metadata.table_manager.TableRecord{.{
                         .table_id = 7,
@@ -75789,6 +75791,15 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, recovery_peers.deliveryRoute(group));
             try std.testing.expectEqual(prior_tokens + 1, point.tokens);
             try std.testing.expectEqual(6, point.downloads);
+            recovery_peers.fence.topology_epoch -%= 1;
+            var cancel_download = std.atomic.Value(bool).init(false);
+            point.cancel_download = &cancel_download;
+            point.revision += 1;
+            recovery_peers.cancellation = .fromAtomic(&cancel_download);
+            try std.testing.expectError(error.Canceled, recovery_peers.deliveryRoute(group));
+            try std.testing.expectEqual(7, point.downloads);
+            try std.testing.expect(recovery_peers.routing == null);
+            recovery_peers.cancellation = .none;
             recovery_peers.deadline = platform_time.monotonicNs();
             try std.testing.expectError(error.Timeout, recovery_peers.deliveryRoute(group));
         }
