@@ -36,6 +36,23 @@ pub fn defaultBaseUrl(provider: Provider) ?[]const u8 {
     };
 }
 
+/// The selector consumed by the provider. Vertex selects a voice only.
+pub fn modelField(provider: Provider) ?[]const u8 {
+    return switch (provider) {
+        .openai, .cloudflare => "model",
+        .elevenlabs => "model_id",
+        .vertex => null,
+    };
+}
+
+pub fn validateCloudflareModel(model: []const u8, language_code: ?[]const u8) !void {
+    if (std.mem.eql(u8, model, "@cf/myshell-ai/melotts")) return;
+    if (!std.mem.eql(u8, model, "@cf/deepgram/aura-2-en")) return error.UnsupportedCloudflareModel;
+    if (language_code) |language| {
+        if (!std.mem.eql(u8, language, "en") and !std.mem.eql(u8, language, "en-US")) return error.UnsupportedSynthesisOptions;
+    }
+}
+
 pub const SynthesisResult = struct {
     audio: ?[]u8 = null,
     response: Response = .{},
@@ -258,11 +275,8 @@ const CloudflareSynthesizerState = struct {
         try cf.routing.identifier(cfg.account_id orelse return error.InvalidCloudflareConfig);
         if (cfg.gateway_id) |id| try cf.routing.identifier(id);
         const model = cfg.model orelse return error.UnsupportedCloudflareModel;
-        if (!std.mem.eql(u8, model, "@cf/deepgram/aura-2-en") and !std.mem.eql(u8, model, "@cf/myshell-ai/melotts")) return error.UnsupportedCloudflareModel;
+        try validateCloudflareModel(model, cfg.language_code);
         if (cfg.voice_id != null or cfg.voice_name != null or cfg.model_id != null or cfg.stability != null or cfg.similarity_boost != null or cfg.style != null) return error.UnsupportedSynthesisOptions;
-        if (std.mem.eql(u8, model, "@cf/deepgram/aura-2-en")) if (cfg.language_code) |language| {
-            if (!std.mem.eql(u8, language, "en") and !std.mem.eql(u8, language, "en-US")) return error.UnsupportedSynthesisOptions;
-        };
         const self = try a.create(@This());
         errdefer a.destroy(self);
         self.* = .{ .alloc = a, .http = http, .cfg = try cloneConfig(a, cfg) };

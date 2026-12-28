@@ -1238,6 +1238,7 @@ fn replayChunkConsumeRecord(ctx: *anyopaque, sequence: u64, payload: []const u8)
         const denial_generation = if (builder.scratch_budget) |budget| budget.denialGeneration() else 0;
         const record = change_journal_mod.decodeBinaryRecordBorrowedScratchSelected(builder.scratch_alloc, payload, builder.decode_scratch, .{
             .changed_doc_keys = builder.index_ref.kind != .graph,
+            .exclude_document_units = builder.index_ref.kind != .full_text,
             .overwritten_doc_keys = builder.index_ref.kind != .graph,
             .asset_roots_only = builder.index_ref.kind == .full_text or builder.index_ref.kind == .algebraic,
         }) catch |err| {

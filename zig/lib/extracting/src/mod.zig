@@ -125,7 +125,7 @@ pub const Config = struct {
             var buffer: [1024]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
             _ = try cloudflare.endpoint(fixed.allocator(), self.account_id orelse return error.InvalidExtractionConfig, self.model);
-            if (!std.mem.eql(u8, self.model, "@cf/cloudflare/clairic")) return error.InvalidExtractionConfig;
+            if (cloudflare.routing.nativeTask(self.model) != .extract) return error.InvalidExtractionConfig;
         } else if (self.account_id != null or self.gateway_id != null) return error.InvalidExtractionConfig;
         _ = try validateSchemaVersion(self.schema_version);
         if (self.provider != .mock and self.model.len == 0) return error.InvalidExtractionConfig;

@@ -137,6 +137,133 @@ async fn decode_table_restore(
     Ok(job)
 }
 
+// Preserve the pool, credentials and timeout of a caller-supplied
+// transport. A one-shot body also prevents native reqwest cloning the
+// PATCH for a redirect or retry. A redirected GET cannot acknowledge it.
+fn prepare_artifact_replacement(request: &mut reqwest::Request) -> reqwest::Url {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(body) = request.body_mut().take() {
+        *request.body_mut() = Some(reqwest::Body::wrap(body));
+    }
+    request.url().clone()
+}
+
+async fn artifact_reply_bytes(
+    response: reqwest::Response,
+) -> Result<(ResponseValue<ByteStream>, Vec<u8>), Error<types::Error>> {
+    // A newly queued job has no history or cursors. Retain the request
+    // permit through EOF and cap chunked responses as well as fixed ones.
+    const LIMIT: usize = 1 << 20;
+    let mut reply = ResponseValue::stream(response);
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| reply.as_mut().poll_next(cx)).await {
+        let chunk = chunk.map_err(Error::ResponseBodyError)?;
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(Error::Custom(
+                "artifact replacement response too large".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((reply, bytes))
+}
+
+async fn decode_artifact_refusal(
+    response: reqwest::Response,
+) -> Result<ResponseValue<types::Error>, Error<types::Error>> {
+    let (reply, bytes) = artifact_reply_bytes(response).await?;
+    let error = serde_json::from_slice(&bytes)
+        .map_err(|err| Error::InvalidResponsePayload(bytes.into(), err))?;
+    reply.map(|_| error)
+}
+
+async fn decode_artifact_replacement(
+    response: reqwest::Response,
+) -> Result<ResponseValue<types::ReplaceArtifactModelSuccess>, Error<types::Error>> {
+    use types::ReplaceArtifactModelSuccess as Outcome;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoJob {}
+
+    let (reply, bytes) = artifact_reply_bytes(response).await?;
+    // Serde can also deserialize a struct from a positional array.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(Error::Custom(
+            "expected an artifact replacement object".into(),
+        ));
+    }
+    let outcome = match reply.status() {
+        reqwest::StatusCode::OK => {
+            serde_json::from_slice::<NoJob>(&bytes).map(|_| Outcome::Object {})
+        }
+        reqwest::StatusCode::ACCEPTED => {
+            serde_json::from_slice(&bytes).map(Outcome::DocumentArtifactReprocessJob)
+        }
+        _ => {
+            return Err(Error::Custom(
+                "unexpected artifact replacement status".into(),
+            ));
+        }
+    }
+    .map_err(|err| Error::InvalidResponsePayload(bytes.into(), err))?;
+    if matches!(&outcome, Outcome::DocumentArtifactReprocessJob(job) if job.job_id == 0) {
+        return Err(Error::Custom("invalid artifact reprocess job ID".into()));
+    }
+    reply.map(|_| outcome)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn artifact_replacement_selects_a_bounded_response_by_status() {
+    use types::ReplaceArtifactModelSuccess as Outcome;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let decode = |status: u16, body: &str| {
+        let response = http::Response::builder()
+            .status(status)
+            .header("x-request-id", "change")
+            .body(reqwest::Body::from(body.to_owned()))
+            .unwrap();
+        runtime.block_on(decode_artifact_replacement(response.into()))
+    };
+    let refusal = |body: String| {
+        let response = http::Response::builder()
+            .status(503)
+            .header("retry-after", "3")
+            .body(reqwest::Body::from(body))
+            .unwrap();
+        runtime.block_on(decode_artifact_refusal(response.into()))
+    };
+    let body = r#"{"error":"busy"}"#;
+    let error = refusal(body.into()).unwrap();
+    assert_eq!(error.status(), 503);
+    assert_eq!(error.headers()["retry-after"], "3");
+    assert_eq!(error.error, "busy");
+    assert!(refusal(format!("{body}{}", " ".repeat(1 << 20))).is_err());
+    let mut job = serde_json::json!({
+        "artifact_name":"advice", "attempt_id":0, "cancel_requested":false,
+        "created_at_millis":1, "expires_at_millis":2, "failed":0, "failures":[],
+        "from_key":"", "job_id":23, "last_updated_at_millis":1, "limit":10,
+        "pending_shards":0, "phase":"queued", "reprocess_status":"in_progress",
+        "reprocessed":0, "scanned":0, "selection":"previous_model", "shard_cursors":[],
+        "skipped":0, "table_name":"docs", "to_key":""
+    });
+    assert!(matches!(*decode(200, " { } ").unwrap(), Outcome::Object {}));
+    let queued = decode(202, &job.to_string()).unwrap();
+    assert_eq!(queued.status(), 202);
+    assert_eq!(queued.headers()["x-request-id"], "change");
+    assert!(matches!(&*queued, Outcome::DocumentArtifactReprocessJob(value) if value.job_id == 23));
+    assert!(decode(200, &job.to_string()).is_err());
+    job["job_id"] = 0.into();
+    assert!(decode(202, &job.to_string()).is_err());
+    assert!(decode(202, "{}").is_err());
+    for invalid in ["null", "[]", "{} {}", "", "<html/>"] {
+        assert!(decode(200, invalid).is_err());
+    }
+    assert!(decode(200, &format!("{}{{}}", " ".repeat(1 << 20))).is_err());
+}
+
 async fn decode_mutation_response<T: serde::de::DeserializeOwned + std::fmt::Debug>(
     response: reqwest::Response,
     empty: Option<T>,

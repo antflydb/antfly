@@ -488,17 +488,25 @@ def test_page_repair_republishes_only_selected_ocr(
                 )
                 if result.returncode == 2:
                     diagnostics = result.stderr.decode().splitlines()
+                    # grep samples readiness on both sides of its scan.
+                    # An index publication between them invalidates that
+                    # observation, even if the repaired text was visible.
+                    changed = "incomplete extraction coverage (observation_changed)"
+                    incomplete = "incomplete extraction coverage (source_incomplete)"
                     assert diagnostics and all(
-                        "incomplete extraction coverage (source_incomplete)" in line
-                        for line in diagnostics
+                        incomplete in line or changed in line for line in diagnostics
                     ), diagnostics
+                    if any(changed in line for line in diagnostics):
+                        return None
                 else:
                     assert result.returncode in (0, 1), result.stderr
                 return result if unit["text"].encode() in result.stdout else None
 
             result = wait_until(grep, timeout_s=30, interval_s=0.25)
             assert result is not None, "indexed grep did not find the repaired PDF page"
-            assert b"incomplete extraction coverage" in result.stderr
+            assert (
+                b"incomplete extraction coverage (source_incomplete)" in result.stderr
+            )
             assert unit["text"].encode() in result.stdout
             repair_second_page()
         failed = False

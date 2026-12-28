@@ -412,6 +412,7 @@ pub const TableApi = struct {
     pub const ExecuteIndexMaintenanceError = error{ Canceled, DeadlineExceeded, NotLeader, Conflict, Backpressured, InvalidIndexMaintenance, NotFound, MethodNotAllowed, Unavailable, InternalFailure };
 
     pub const ExecutePutArtifactEnrichmentError = error{
+        ArtifactProjectionPending,
         MetadataMutationOutcomeUnknown,
         MetadataMutationNotApplied,
         ArtifactAlreadyExists,
@@ -447,6 +448,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteDeleteArtifactEnrichmentError = error{
+        ArtifactProjectionPending,
         MetadataMutationOutcomeUnknown,
         MetadataMutationNotApplied,
         Canceled,
@@ -2917,6 +2919,14 @@ pub fn handleTableGraphMetricAction(
     return .{ .status = 200, .body = response_body, .json = true };
 }
 
+pub fn artifactProjectionPendingResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return .{
+        .status = 503,
+        .retry_after_seconds = 1,
+        .body = try alloc.dupe(u8, "artifact catalog updated but local projection pending"),
+    };
+}
+
 pub fn handlePutArtifactEnrichment(
     alloc: std.mem.Allocator,
     table_name: []const u8,
@@ -2925,6 +2935,7 @@ pub fn handlePutArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executePutArtifactEnrichment(alloc, table_name, artifact_name, body) catch |err| switch (err) {
+        error.ArtifactProjectionPending => return artifactProjectionPendingResponse(alloc),
         error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, enrichment_mutation_outcome_unknown_json),
         error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "artifact enrichment update was superseded before application"),
         error.Canceled, error.DeadlineExceeded => return err,
@@ -2993,6 +3004,7 @@ pub fn handleDeleteArtifactEnrichment(
     api: TableApi,
 ) !OwnedResponse {
     api.executeDeleteArtifactEnrichment(alloc, table_name, artifact_name) catch |err| switch (err) {
+        error.ArtifactProjectionPending => return artifactProjectionPendingResponse(alloc),
         error.MetadataMutationOutcomeUnknown => return try metadataMutationOutcomeUnknownResponse(alloc, enrichment_mutation_outcome_unknown_json),
         error.MetadataMutationNotApplied => return try metadataMutationNotAppliedResponse(alloc, "artifact enrichment deletion was superseded before application"),
         error.Canceled, error.DeadlineExceeded => return err,
@@ -3395,6 +3407,7 @@ pub fn handleReprocessDocumentArtifactRange(
 
     if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "reasons require needs_review") };
     if (parsed.value.dry_run and parsed.value.selection != .needs_review) return .{ .status = 400, .body = try alloc.dupe(u8, "dry_run requires needs_review") };
+    if (parsed.value.selection == .previous_model) return .{ .status = 400, .body = try alloc.dupe(u8, "previous_model requires a model replacement") };
     if (parsed.value.selection == .preview_review) return .{ .status = 400, .body = try alloc.dupe(u8, "use dry_run with needs_review") };
     if (parsed.value.exact_key.value) |key| {
         if (key.len == 0 or parsed.value.from_key.len != 0 or parsed.value.to_key.len != 0 or parsed.value.shard_cursors.len != 0)
@@ -7175,6 +7188,22 @@ test "public document artifact range reprocess handler returns bounded summary" 
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].reprocessed);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.shard_cursors[0].failed);
     try std.testing.expectEqual(@as(u32, 10), parsed.value.shard_cursors[0].limit);
+
+    // Controllers hand the full array back, including the previous
+    // page's counters. Short cursors remain accepted below.
+    const page = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resp.body, .{});
+    defer page.deinit();
+    const resume_body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .selection = "incomplete",
+        .from_key = "doc:a",
+        .limit = 10,
+        .shard_cursors = page.value.object.get("shard_cursors").?,
+    }, .{});
+    defer std.testing.allocator.free(resume_body);
+    var continued = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", resume_body, Backend.iface());
+    defer continued.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 202), continued.status);
+    try std.testing.expectEqualStrings(resp.body, continued.body);
     Backend.expected_selection = .preview_review;
     var preview = try handleReprocessDocumentArtifactRange(std.testing.allocator, "docs", "document_units_v1", "{\"selection\":\"needs_review\",\"dry_run\":true,\"reasons\":[\"footer_only\"]}", Backend.iface());
     defer preview.deinit(std.testing.allocator);

@@ -185,7 +185,16 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, prepared)).seed_preparation);
     var vote = seeded;
     vote.transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } };
-    try std.testing.expectEqual(.explicit, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
+    try std.testing.expectEqual(.vote, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
+    var repair: Request = .{
+        .transaction = vote.transaction,
+        .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .set, .path = "_artifacts.pages", .value_json = "{}" }} }},
+        .predicates = &.{.{ .key = "doc", .expected_version = 1 }},
+    };
+    try std.testing.expectEqual(.vote, (try Server.sharedBatchRequirements(a, repair)).seed_preparation);
+    try std.testing.expectEqual(.vote, (try Server.raftBatchRequirements(a, repair)).seed_preparation);
+    repair.prepared_enrichments_json = "{\"version\":1,\"mode\":\"seeds\"}";
+    try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, repair)).seed_preparation);
     vote.transaction.?.prepare.source_purpose = @splat(2);
     try std.testing.expectEqual(.none, (try Server.raftBatchRequirements(a, vote)).seed_preparation);
     vote.transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } };
@@ -7782,6 +7791,45 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(inventory.multi_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     try std.testing.expectEqual(@as(u16, 105), protocol.batch_multi_literal_protocol_version);
+    try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.model_rotation_protocol);
+    try std.testing.expectEqual(inventory.ordered_repair_protocol, protocol.ordered_repair_protocol);
+    try std.testing.expectEqual(inventory.max_effect_protocol, protocol.artifact_effect_protocol);
+    request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
+    const types = sources.storage_db_types;
+    try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.model_rotation_protocol));
+    try std.testing.expect(!types.requiresOrderedRepairReader(request));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.ordered_repair_protocol;
+    try std.testing.expect(types.requiresOrderedRepairReader(request));
+    try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
+    const copy: types.BatchRequest = .{ .merge_checkpoint = .{
+        .kind = .begin_copy,
+        .transition_id = 7,
+        .donor_group_id = 2,
+        .receiver_group_id = 4,
+        .receiver_base_start = "m",
+        .receiver_base_end = "z",
+        .merged_start = "a",
+        .merged_end = "z",
+        .page_source = .{
+            .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+            .pin_digest = @splat(1),
+            .applied_index = 9,
+            .retention = .{ .epoch = 1, .after_sequence = 1 },
+            .artifact_catalog = request.artifact_catalog.?.binding,
+        },
+    } };
+    try std.testing.expect(types.installsCatalogEffectProtocol(copy, protocol.artifact_effect_protocol));
+    const page: types.BatchRequest = .{ .merge_page = .{
+        .source = copy.merge_checkpoint.?.page_source.?,
+        .sequence = 1,
+        .phase = .rows,
+        .exhausted = false,
+        .digest = @splat(0),
+    } };
+    try std.testing.expect(!types.installsCatalogEffectProtocol(page, protocol.artifact_effect_protocol));
+    try std.testing.expect(types.requiresModelRotationReader(page));
+    try std.testing.expect(types.requiresOrderedRepairReader(page));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.multi_literal_protocol;
     try std.testing.expectEqual(@as(u16, 106), protocol.batch_context_artifact_output_binding_protocol_version);
     // Combined requests must retain the higher authorization floor.
     request.record_context_artifact_audience = true;

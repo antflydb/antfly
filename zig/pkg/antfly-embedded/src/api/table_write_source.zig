@@ -751,7 +751,15 @@ pub const TableWriteSource = struct {
             sync_level: db_mod.types.SyncLevel,
             context: operation.RequestContext,
         ) anyerror!?distributed_txn.CommitOutcome = null,
+        /// Refresh already live local publishers after a catalog model
+        /// change. Cold owners obtain their contract during ordinary open.
+        refresh_artifact_publishers: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u64, @import("operation.zig").RequestContext) anyerror!void = null,
     };
+
+    pub fn refreshArtifactPublishers(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, table_id: u64, context: @import("operation.zig").RequestContext) !void {
+        const callback = self.vtable.refresh_artifact_publishers orelse return;
+        return BoundaryAbi.call("refresh_artifact_publishers", self.boundary_dispatch, callback, .{ self.ptr, alloc, table, table_id, context });
+    }
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
         const callback = self.vtable.activate_range_tracking orelse return error.SqlRangeTrackingRequired;

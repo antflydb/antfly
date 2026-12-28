@@ -34,6 +34,8 @@ const terminal = .{
     error.UnsupportedDocumentFormat,
     error.ReadRequestFailed,
     error.ReaderRequestTooLarge,
+    error.InvalidImageDimensions,
+    error.ImageAspectRatioExceeded,
     error.DocumentSourceLimitExceeded,
     error.ImageTooLarge,
     error.ImageBatchTooLarge,
@@ -165,7 +167,22 @@ pub fn readTimeout(a: A, status: i32, body: []const u8) ?anyerror {
     return error.ReadRequestTimeout;
 }
 
+/// Older Antfly readers wrapped deterministic model geometry rejections
+/// in a generic 500. Only accept that exact envelope during rolling upgrades.
+pub fn legacyImageGeometryError(a: A, status: u16, body: []const u8) ?anyerror {
+    if (status != 500 or body.len > max_envelope_bytes) return null;
+    const Envelope = struct { @"error": []const u8, message: []const u8 };
+    var parsed = std.json.parseFromSlice(Envelope, a, body, .{}) catch return null;
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.@"error", "INFERENCE_FAILED")) return null;
+    inline for (.{ error.InvalidImageDimensions, error.ImageAspectRatioExceeded }) |cause| {
+        if (std.mem.eql(u8, parsed.value.message, @errorName(cause))) return cause;
+    }
+    return null;
+}
+
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
+    if (legacyImageGeometryError(a, status, body)) |err| return fromError(err);
     if (capacityRefusal(a, status, body)) return fromError(error.InferenceCapacityUnavailable);
     if (recognized(a, body)) |failure| return failure;
     if (readTimeout(a, status, body)) |err| return fromError(err);

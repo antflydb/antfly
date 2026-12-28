@@ -194,7 +194,7 @@ pub const testing = if (builtin.is_test) struct {
         const a = std.testing.allocator;
         var request = try parseQueryRequest(a, null, "docs", "{\"fields\":[\"body\"]}");
         defer request.deinit(a);
-        const body = "{\"body\":{\"image\":\"quoted\\\" image\",\"number\":1e0},\"_artifact_unit_fingerprint\":\"private\",\"_hierarchy_unit_revision_token\":\"private\",\"_resolution_work\":1}";
+        const body = "{\"body\":{\"image\":\"quoted\\\" image\",\"number\":1e0},\"_artifact_unit_fingerprint\":\"private\",\"_hierarchy_unit_revision_token\":\"private\",\"_artifact_repair_transition\":\"recovery\",\"_resolution_work\":1}";
         var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc"), .stored_data = @constCast(body), .artifact_ref = .{ .document_id = @constCast("doc"), .name = @constCast("fixture"), .kind = .embedding } }};
         var response = try encodeQueryResponses(a, "docs", request.req, .{}, .{ .alloc = a, .hits = &hits, .total_hits = 1 });
         defer response.deinit(a);
@@ -4890,7 +4890,14 @@ fn hasFinalizedWireSources(req: db_mod.types.SearchRequest, hits: []const db_mod
 }
 fn writeConditionalWireSource(a: std.mem.Allocator, writer: *std.Io.Writer, raw: []const u8) !void {
     const query = @import("../storage/db/document_query.zig");
-    var plan = (try query.SpanProjectionPlan.init(a, .{ .fields = &.{ "*", "-" ++ hierarchy_navigation.unit_fingerprint_field, "-" ++ hierarchy_navigation.grouped_unit_revision_envelope_field, "-_resolution_work" }, .include_all_fields = false })).?;
+    const fields = comptime blk: {
+        const private = hierarchy_navigation.public_internal_fields;
+        var names: [1 + private.len][]const u8 = undefined;
+        names[0] = "*";
+        for (private, 1..) |field, i| names[i] = "-" ++ field;
+        break :blk names;
+    };
+    var plan = (try query.SpanProjectionPlan.init(a, .{ .fields = &fields, .include_all_fields = false })).?;
     defer plan.deinit();
     try query.writeLookupObject(a, writer, raw, &plan);
 }
@@ -6534,7 +6541,7 @@ fn projectPublicSourceView(alloc: std.mem.Allocator, source: std.json.Value, opt
     if (source != .object) return error.InvalidRemoteResponse;
     var value = try document_query.projectLookupView(alloc, source, options);
     errdefer document_query.deinitProjectionView(alloc, &value);
-    if (value == .object) for ([_][]const u8{ hierarchy_navigation.unit_fingerprint_field, hierarchy_navigation.grouped_unit_revision_envelope_field }) |field| {
+    if (value == .object) for (hierarchy_navigation.hierarchy_internal_fields) |field| {
         if (value.object.fetchOrderedRemove(field)) |removed| {
             alloc.free(removed.key);
             var child = removed.value;
@@ -15912,9 +15919,9 @@ fn consumerTests() type {
                 .id = try alloc.dupe(u8, "af1:asset:ZG9jOmE:ZG9jdW1lbnRfdW5pdHNfdjE:unit:cGFnZTowMDAwMDE"),
                 .score = 0.9,
                 .stored_data = try alloc.dupe(u8,
-                    \\{"unit_id":"page:000001","unit_type":"page","text":"unit text","_artifact_unit_fingerprint":"storage-only","_hierarchy":{"position":"stale-position","revision":"document_units_v1@1"},"provenance":{"method":"pdf_text","page_number":1}}
+                    \\{"unit_id":"page:000001","unit_type":"page","text":"unit text","_artifact_repair_transition":"private","_artifact_unit_fingerprint":"storage-only","_hierarchy":{"position":"stale-position","revision":"document_units_v1@1"},"provenance":{"method":"pdf_text","page_number":1}}
                 ),
-                .ancestor_unit_data = try alloc.dupe(u8, "{\"text\":\"independent ancestor projection\"}"),
+                .ancestor_unit_data = try alloc.dupe(u8, "{\"text\":\"independent ancestor projection\",\"_artifact_repair_transition\":\"private\"}"),
                 .artifact_ref = .{
                     .document_id = try alloc.dupe(u8, "doc:a"),
                     .name = try alloc.dupe(u8, "document_units_v1"),
@@ -15939,6 +15946,7 @@ fn consumerTests() type {
             const hit = parsed.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0];
             const hierarchy = hit.object.get("hierarchy").?.object;
             try std.testing.expect(hit.object.get("_source").?.object.get(hierarchy_navigation.unit_fingerprint_field) == null);
+            try std.testing.expect(hit.object.get("_source").?.object.get(hierarchy_navigation.repair_transition_field) == null);
             try std.testing.expectEqualStrings("unit", hierarchy.get("level").?.string);
             try std.testing.expect(hierarchy.get("position") == null);
             try std.testing.expect(hierarchy.get("revision") == null);
@@ -15948,10 +15956,11 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("page:000001", unit.get("id").?.string);
             try std.testing.expectEqualStrings("independent ancestor projection", unit.get("document").?.object.get("text").?.string);
             try std.testing.expect(unit.get("document").?.object.get(hierarchy_navigation.unit_fingerprint_field) == null);
+            try std.testing.expect(unit.get("document").?.object.get(hierarchy_navigation.repair_transition_field) == null);
 
             alloc.free(result.hits[0].ancestor_unit_data.?);
             result.hits[0].ancestor_unit_data = null;
-            const navigation_fields = [_][]const u8{ "text", hierarchy_navigation.unit_fingerprint_field };
+            const navigation_fields = [_][]const u8{ "text", hierarchy_navigation.unit_fingerprint_field, hierarchy_navigation.repair_transition_field };
             var navigation_response = try encodeQueryResponses(alloc, "docs", .{
                 .return_mode = .unit,
                 .hierarchy_children = .{ .parent_id = "doc:a" },
@@ -15967,6 +15976,7 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("unit text", navigation_hit.object.get("_source").?.object.get("text").?.string);
             try std.testing.expect(navigation_hit.object.get("_source").?.object.get("unit_id") == null);
             try std.testing.expect(navigation_hit.object.get("_source").?.object.get(hierarchy_navigation.unit_fingerprint_field) == null);
+            try std.testing.expect(navigation_hit.object.get("_source").?.object.get(hierarchy_navigation.repair_transition_field) == null);
             const navigation_hierarchy = navigation_hit.object.get("hierarchy").?.object;
             try std.testing.expectEqualStrings(navigation_position, navigation_hierarchy.get("position").?.string);
             try std.testing.expectEqualStrings(
@@ -21281,6 +21291,7 @@ fn columnLakeSourceScenario(a: std.mem.Allocator) !void {
         .{ .name = "amount", .values = .{ .i64 = &.{9007199254740993} } },
         .{ .name = "nested", .values = .{ .json = &.{"{\"visible\":\"yes\",\"private\":\"omit\"}"} } },
         .{ .name = "_hierarchy_unit_revision_token", .values = .{ .bytes = &.{"internal"} } },
+        .{ .name = hierarchy_navigation.repair_transition_field, .values = .{ .bytes = &.{"private"} } },
     };
     const page = try db_mod.types.ColumnSourcePage.copy(a, .{ .snapshot = .{ .table_id = "docs", .snapshot_id = "one" }, .row_refs = &refs, .columns = &columns }, &.{0});
     defer page.release();
@@ -21317,6 +21328,7 @@ fn columnLakeSourceScenario(a: std.mem.Allocator) !void {
         var expected = try encodeQueryResponses(a, "docs", request, .{ .remote_snapshot = "pinned" }, .{ .alloc = a, .hits = &owned_hits, .total_hits = 1 });
         defer expected.deinit(a);
         try std.testing.expectEqualStrings(expected.json, response.json);
+        try std.testing.expect(std.mem.indexOf(u8, response.json, hierarchy_navigation.repair_transition_field) == null);
     }
     // Exercise private spool creation, buffers, preparation and cleanup at
     // every allocation failure, including an allocator that cannot remap.

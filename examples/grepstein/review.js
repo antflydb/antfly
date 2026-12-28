@@ -133,25 +133,86 @@ function reviewControls(side, original, page, version, pipeline) {
     message.textContent = "";
   });
   const verification = document.createElement("div");
-  const candidates = pipeline ? [pipeline] : ["v2", "v3", "v3_preserved"];
+  const candidates = globalThis.grepsteinReviewGenerations || [];
   let loadID = 0;
   for (const name of candidates) {
-    if (name !== "v2" && name !== "v3" && name !== "v3_preserved") continue;
-    const suffix = "&pipeline=" + name;
+    if (pipeline && pipeline !== name) continue;
+    const suffix = "&pipeline=" + encodeURIComponent(name);
     button(side, "Review full " + name + " transcript", async () => {
       const id = ++loadID;
       verification.replaceChildren();
       message.textContent = "Loading the published transcript…";
       const {data} = await request(suffix);
       if (id !== loadID) return;
-      if (data.version !== version || !data.verification || !data.text) throw new Error("Source changed. Search again.");
+      if (data.version !== version) throw new Error("Source changed. Search again.");
+      const failure = data.repair_required;
+      if (failure && !failure.binding) {
+        const repair = data.repair_required;
+        message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
+          " and reload before correcting or verifying this record.";
+        const reading = (label, value) => {
+          const title = document.createElement("strong"), content = document.createElement("pre");
+          title.textContent = label;
+          content.style.whiteSpace = "pre-wrap";
+          content.textContent = value;
+          verification.append(title, content);
+        };
+        reading(name + " · page " + page + " · generation " + repair.generation, repair.text);
+        for (const item of repair.review_evidence?.candidates || []) {
+          reading("Unverified OCR suggestion · box [" + item.box.join(", ") + "] in image pixels", item.text);
+        }
+        reading("Compare with v1", data.comparison.v1);
+        reading("Compare with v2", data.comparison.v2);
+        return;
+      }
+      const receipt = failure?.binding || data.verification, head = data.decision;
+      if (failure) {
+        if (receipt.reason !== "failed_ocr" || receipt.original_page !== page ||
+            !failure.failed_pages.includes(page) || receipt.generation !== failure.generation)
+          throw Error("Failure changed. Reload the page.");
+        data.text = failure.text;
+      }
+      if (!receipt || !data.text) throw new Error("Source changed. Search again.");
       const info = document.createElement("p"), text = document.createElement("pre");
-      const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
         (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
+      if (failure) {
+        const notice = document.createElement("p");
+        notice.textContent = (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
+          "OCR failed. Check the whole original, including margins, against both readings. Keep all visible text. Never infer what was hidden.";
+        verification.append(notice);
+        for (const item of failure.review_evidence?.candidates || []) {
+          const suggestion = document.createElement("pre");
+          suggestion.textContent = "Unverified suggestion · box [" + item.box.join(", ") + "] in image pixels\n" + item.text;
+          verification.append(suggestion);
+        }
+      }
+      if (data.advisor_model && !data.verified) {
+        const note = document.createElement("pre");
+        note.style.whiteSpace = "pre-wrap";
+        button(verification, "Compare three transcripts with " + data.advisor_model, async () => {
+          if (id !== loadID) return;
+          note.textContent = "Comparing transcripts…";
+          try {
+            const {data: advice} = await request(suffix, {action:"advise", advisor:data.advisor_model, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            if (advice.model !== data.advisor_model || !advice.advice ||
+                advice.verification?.manifest_sha256 !== receipt.manifest_sha256 ||
+                advice.verification?.text_sha256 !== receipt.text_sha256) {
+              throw new Error("Transcript changed. Reload before comparing.");
+            }
+            note.textContent = "Unverified AI checklist · " + advice.model + "\n" + advice.advice;
+          } catch (err) {
+            if (id === loadID) note.textContent = err.message;
+          }
+        });
+        note.textContent = "Sends only these transcripts to the configured model. Check its suggestions against the original.";
+        verification.append(note);
+      }
       const help = document.createElement("p");
       help.textContent = data.comparison ?
         "Check the entire page against the original and both frozen readings. Correct missing text before verifying. Keep redactions intact." :
@@ -162,6 +223,12 @@ function reviewControls(side, original, page, version, pipeline) {
       const changed = () => edit && edit.value !== original;
       if (receipt.reason === "unverified_text_layer") {
         help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
+      }
+      if (receipt.reason === "footer_only") {
+        help.textContent += " Only the footer was found. Check the whole image for signs, labels and handwriting. If the footer is the only readable text, a matching footer is a complete transcript. Keep photo descriptions separate.";
+      }
+      if (receipt.change === "literal_comparison_unsupported") {
+        help.textContent += " Automatic comparison could not interpret this page. Read both transcripts in full, even if the text looks identical.";
       }
       if (data.comparison) {
         for (const generation of ["v1", "v2"]) {
@@ -211,7 +278,7 @@ function reviewControls(side, original, page, version, pipeline) {
             if (id !== loadID) return;
             if (!changed()) throw Error("Edit the transcript before publishing.");
             if (!confirm("Replace this entire page in the candidate search index? Keep the page stamp and redactions. Verify the indexed result separately.")) return;
-            const {repair} = await request(suffix, {action:"correct", transcript:edit.value, version,
+            const {repair} = await request(suffix, {action:"correct", ...(failure ? {disposition:"corrected"} : {}), transcript:edit.value, version,
               row_version:data.row_version, previous:head.event, verification:receipt});
             if (id !== loadID) return;
             verification.replaceChildren();
@@ -227,11 +294,33 @@ function reviewControls(side, original, page, version, pipeline) {
           }
         }
       }
+      if (failure) {
+        const help = document.createElement("p");
+        help.textContent = "If the transcript already includes every visible word, record why the rest is unreadable. Leave uncertain pages unresolved. Repair other failed pages in this window before verifying.";
+        verification.append(help);
+        const retain = ["redacted", "obscured"].map(disposition =>
+          button(verification, "Keep visible text · " + disposition, async () => {
+            if (id !== loadID || changed()) throw Error("Discard edits before keeping the existing text.");
+            if (!confirm("Have you checked every visible word and confirmed the rest of this page is " + disposition + "? This republishes the current text for separate verification.")) return;
+            const result = await request(suffix, {action:"correct", disposition, transcript:data.text, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            verification.replaceChildren();
+            token.value = "";
+            message.textContent = result.repair ? "Decision committed. Contact the operator for repair." :
+              "Visible text retained. Reload after indexing and verify the new generation separately.";
+          }, edit));
+        edit.oninput = () => {
+          publish.disabled = !changed();
+          for (const control of retain) control.disabled = changed();
+        };
+        return;
+      }
       const verify = button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
         if (id !== loadID) return;
         if (changed()) throw Error("Publish or discard your edits before verifying the indexed transcript.");
         if (data.correction_displaced && !confirm("Verify the current transcript without the previous correction? Check every changed line against the original first.")) return;
-        if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
+        if (!data.verified && receipt.change && !confirm("Have you checked both frozen readings and the current transcript against the entire original, including possible omissions and table cells?")) return;
         const {pending, repair} = await request(suffix, {...(data.correction_displaced ? {acknowledge_displaced:true} : {}), ...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
         if (id !== loadID) return;

@@ -59,7 +59,7 @@ pub fn collect(arena: std.mem.Allocator, txn: *DocStore.Txn, after: u64, through
         var legacy: ?journal.DecodedRecord = null;
         defer if (legacy) |*decoded| decoded.deinit();
         const rec = if (journal.looksLikeBinaryRecord(raw))
-            journal.decodeBinaryRecordBorrowedScratchSelected(temp, raw, &lists, .{ .changed_artifact_keys = false }) catch |err| switch (err) {
+            journal.decodeBinaryRecordBorrowedScratchSelected(temp, raw, &lists, .{ .changed_artifact_keys = false, .exclude_document_units = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             }
@@ -74,6 +74,10 @@ pub fn collect(arena: std.mem.Allocator, txn: *DocStore.Txn, after: u64, through
         for ([_][]const []const u8{ rec.deleted_doc_keys, rec.overwritten_doc_keys, rec.changed_doc_keys }, 0..) |list, kind| {
             for (list) |id| {
                 try control.check();
+                // The all-lane record also feeds text replay. Mirror the
+                // algebraic projection for legacy JSON, just as the binary
+                // decoder does above, before charging the primary-key cap.
+                if (legacy != null and kind == 2 and keys.isDocumentUnitArtifactRecordKey(id)) continue;
                 const slot = try gap.touched.getOrPut(arena, id);
                 if (!slot.found_existing) {
                     if (gap.touched.count() > 1024) return null;
@@ -95,9 +99,10 @@ test "time series pinned delta coalesces changes and rejects incomplete coverage
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
+    const unit = try keys.documentUnitArtifactKeyAlloc(tmp, "new", "pages", "page:000001");
     for ([_]journal.Record{
         .{ .sequence = 1, .changed_doc_keys = &.{"old"}, .target_hints = &.{.algebraic} },
-        .{ .sequence = 2, .changed_doc_keys = &.{ "old", "new" }, .overwritten_doc_keys = &.{"old"}, .target_hints = &.{.algebraic} },
+        .{ .sequence = 2, .changed_doc_keys = &.{ "old", unit, "new" }, .overwritten_doc_keys = &.{"old"}, .target_hints = &.{.algebraic} },
         .{ .sequence = 3, .changed_doc_keys = &.{"new"}, .overwritten_doc_keys = &.{"new"}, .deleted_doc_keys = &.{"old"}, .target_hints = &.{.algebraic} },
     }) |rec| try store.appendReplayOpaque(a, rec.sequence, try journal.encodeRecord(tmp, rec));
     var txn = try store.beginReadTxn();
@@ -158,9 +163,10 @@ test "time series pinned pending delta accepts legacy rows and rejects corrupt s
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
+    const unit = try keys.documentUnitArtifactKeyAlloc(tmp, "insert", "pages", "page:000001");
     try store.appendReplayOpaque(a, 1, try std.json.Stringify.valueAlloc(tmp, journal.Record{
         .sequence = 1,
-        .changed_doc_keys = &.{"insert"},
+        .changed_doc_keys = &.{ "insert", unit },
         .target_hints = &.{.algebraic},
     }, .{}));
     const raw = try journal.encodeRecord(tmp, .{

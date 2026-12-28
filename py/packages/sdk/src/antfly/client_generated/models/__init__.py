@@ -63,6 +63,8 @@ from .artifact_dependencies_sources_item_kind import ArtifactDependenciesSources
 from .artifact_dependencies_sources_item_tracking import ArtifactDependenciesSourcesItemTracking
 from .artifact_dependencies_versions_item import ArtifactDependenciesVersionsItem
 from .artifact_index_source import ArtifactIndexSource
+from .artifact_model_replacement import ArtifactModelReplacement
+from .artifact_model_replacement_role import ArtifactModelReplacementRole
 from .artifact_not_current import ArtifactNotCurrent
 from .artifact_not_current_error import ArtifactNotCurrentError
 from .artifact_repair_kind import ArtifactRepairKind
@@ -2195,6 +2197,9 @@ from .model_format import ModelFormat
 from .model_kind import ModelKind
 from .model_quantization import ModelQuantization
 from .model_ref import ModelRef
+from .model_reprocess_options import ModelReprocessOptions
+from .model_reprocess_options_reasons_item import ModelReprocessOptionsReasonsItem
+from .model_reprocess_options_selection import ModelReprocessOptionsSelection
 from .multi_batch_request import MultiBatchRequest
 from .multi_batch_request_tables import MultiBatchRequestTables
 from .multi_batch_response import MultiBatchResponse
@@ -2504,6 +2509,7 @@ from .repair_remaining_failure import RepairRemainingFailure
 from .repair_run_request import RepairRunRequest
 from .repair_run_request_control import RepairRunRequestControl
 from .repair_target import RepairTarget
+from .replace_artifact_model_response_200 import ReplaceArtifactModelResponse200
 from .replication_route import ReplicationRoute
 from .replication_source import ReplicationSource
 from .replication_source_action_hint import ReplicationSourceActionHint
@@ -3032,6 +3038,8 @@ __all__ = (
     "ArtifactDependenciesSourcesItemTracking",
     "ArtifactDependenciesVersionsItem",
     "ArtifactIndexSource",
+    "ArtifactModelReplacement",
+    "ArtifactModelReplacementRole",
     "ArtifactNotCurrent",
     "ArtifactNotCurrentError",
     "ArtifactRepairKind",
@@ -4922,6 +4930,9 @@ __all__ = (
     "ModelKind",
     "ModelQuantization",
     "ModelRef",
+    "ModelReprocessOptions",
+    "ModelReprocessOptionsReasonsItem",
+    "ModelReprocessOptionsSelection",
     "MultiBatchRequest",
     "MultiBatchRequestTables",
     "MultiBatchResponse",
@@ -5219,6 +5230,7 @@ __all__ = (
     "RepairRunRequest",
     "RepairRunRequestControl",
     "RepairTarget",
+    "ReplaceArtifactModelResponse200",
     "ReplicationRoute",
     "ReplicationSource",
     "ReplicationSourceActionHint",

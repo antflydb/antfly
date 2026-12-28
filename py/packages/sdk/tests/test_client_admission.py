@@ -313,7 +313,7 @@ def test_real_tcp_slow_body_holds_admission_and_fifo_reuses_connection(monkeypat
             finally:
                 peer_closed.set()
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
