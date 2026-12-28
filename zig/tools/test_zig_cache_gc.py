@@ -245,14 +245,7 @@ class CacheTest(unittest.TestCase):
             data = json.loads(index.read_text())
             self.assertEqual(data.pop("budget_retries"), [victim.name])
             index.write_text(json.dumps(data))
-            remove = shutil.rmtree
-
-            def interrupt(path, *args, **kwargs):
-                if path == victim:
-                    raise OSError("interrupted")
-                return remove(path, *args, **kwargs)
-
-            with mock.patch.object(shutil, "rmtree", side_effect=interrupt):
+            with mock.patch.object(Path, "rename", side_effect=OSError("interrupted")):
                 with self.assertRaisesRegex(OSError, "interrupted"):
                     gc.collect("zig", self.cache, self.current)
             self.assertFalse(manifest.exists())
@@ -262,6 +255,44 @@ class CacheTest(unittest.TestCase):
             gc.collect("zig", self.cache, self.current)
             self.assertFalse(victim.exists())
             self.assertTrue(dep.exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(dep.exists())
+
+    def test_partial_budget_removal_finishes_without_marker(self):
+        victim = self.historical("1" * 32)
+        dep = self.historical("2" * 32)
+        self.mapping[OTHER] = victim.name
+        (self.h / OTHER).write_text(f"o/{dep.name}/probe_zcu.o")
+        (victim / "probe").write_bytes(b"executable")
+        remove = shutil.rmtree
+        interrupted = []
+
+        def partial(path, *args, **kwargs):
+            marker = Path(path) / "probe_zcu.o"
+            if marker.exists():
+                marker.unlink()
+                interrupted.append(Path(path))
+                raise OSError("partial")
+            return remove(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.dict(os.environ, {gc.UNMANAGED_LIMIT: "0"}),
+            mock.patch.object(
+                gc.time, "time_ns", return_value=time.time_ns() + 2 * gc.GRACE_NS
+            ),
+        ):
+            with mock.patch.object(shutil, "rmtree", side_effect=partial):
+                with self.assertRaisesRegex(OSError, "partial"):
+                    gc.collect("zig", self.cache, self.current)
+            self.assertTrue((interrupted[0] / "probe").exists())
+            gc.collect("zig", self.cache, self.current, preview=True)
+            self.assertTrue(interrupted[0].exists())
+            with mock.patch.object(gc, "idle", return_value=False):
+                gc.collect("zig", self.cache, self.current)
+            self.assertTrue(interrupted[0].exists())
+            gc.collect("zig", self.cache, self.current)
+            self.assertFalse(interrupted[0].exists())
             gc.collect("zig", self.cache, self.current)
             self.assertFalse(dep.exists())
 

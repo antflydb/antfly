@@ -43,6 +43,7 @@ ACTIVITY = Path(__file__).resolve().parents[2] / "scripts/cache_gc_activity.sh"
 PROFILE_VERSION = "v9"
 INDEX = f"antfly-outputs-{PROFILE_VERSION}.json"
 OBSERVED = f"antfly-observed-{PROFILE_VERSION}-"
+RETIRED = f"antfly-retired-{PROFILE_VERSION}-"
 REF = re.compile(rb"o[/\\]([0-9a-f]{32})")
 JOURNAL = "ANTFLY_ZIG_BUILD_JOURNAL"
 # Target -> output directory digest -> direct compiler input digests.
@@ -390,6 +391,19 @@ def retirement_order(
     return order
 
 
+def interrupted_removal(cache: Path) -> Path | None:
+    # The exclusive sweep stops on the first failure, so at most one
+    # renamed directory can be outstanding. Never follow a replacement.
+    with os.scandir(cache) as dirs:
+        for entry in dirs:
+            if not entry.name.startswith(RETIRED):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode) and entry.name == f"{RETIRED}{st.st_ino}":
+                return Path(entry.path)
+    return None
+
+
 def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -> None:
     index = cache / INDEX
     if cache.is_symlink() or index.is_symlink() or not (cache / "h").is_dir():
@@ -508,7 +522,8 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
     order = retirement_order(candidates, dependencies, entries)
     order.extend(victims)
     candidates = set(order)
-    busy = bool(candidates) and (
+    interrupted = interrupted_removal(cache)
+    busy = (bool(candidates) or interrupted is not None) and (
         not idle(cache.parent) or (cache.parent != Path.cwd() and not idle(Path.cwd()))
     )
     if busy:
@@ -530,9 +545,24 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
         planned += info.size
     if preview:
         report(planned, "busy, would retire" if busy else "would retire")
+        if interrupted is not None and not busy:
+            print(f"Zig cache: would finish removing {interrupted}", file=sys.stderr)
         for digest in order:
             print(f"Zig cache: would retire {objects / digest}", file=sys.stderr)
         return
+
+    def commit_observations() -> None:
+        write_index(index, state)
+        for journal in backlog:
+            journal.unlink()
+
+    if interrupted is not None and not busy:
+        try:
+            shutil.rmtree(interrupted)
+        except OSError:
+            # Keep just one unfinished removal while still consuming journals.
+            commit_observations()
+            raise
     # Each candidate has at most one manifest. Save its otherwise lost
     # dependencies before unlinking it so an interrupted sweep can retry.
     links = {}
@@ -560,14 +590,19 @@ def collect(zig: str, cache: Path, current: Targets, *, preview: bool = False) -
             key = links[digest]
             (cache / "h" / key).unlink()
             del entries[key]
-        shutil.rmtree(path)
+        if digest in victims:
+            # Detach atomically before rmtree can erase the compiler marker.
+            # A crash leaves a recognizable directory outside Zig's namespace.
+            detached = cache / f"{RETIRED}{info.inode}"
+            path.rename(detached)
+            shutil.rmtree(detached)
+        else:
+            shutil.rmtree(path)
         print(f"Zig cache: retired {path}", file=sys.stderr)
         pending.pop(digest, None)
         retries.discard(digest)
     report(planned, "busy, retired" if busy else "retired")
-    write_index(index, state)
-    for journal in backlog:
-        journal.unlink()
+    commit_observations()
 
 
 @contextmanager
