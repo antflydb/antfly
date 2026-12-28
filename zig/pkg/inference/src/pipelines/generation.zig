@@ -5364,10 +5364,15 @@ pub const NativeGenerationPipeline = struct {
             std.debug.print("native_work_prefill_result: pipeline={d} route=prepared_qwen completed={} query_tokens={d}\n", .{ @intFromPtr(self), work_complete, prepared.token_ids.len });
         };
         errdefer work_complete = false;
+        // A Metal Qwen 3.5 prompt admitted at a smaller prefill chunk runs in
+        // chunks of that many rows (a full-size LightOnOCR-3 page).
+        const positioned_chunk_rows: usize = if (self.cb.kind() == .metal and self.gpt_config.isQwen35() and prepared.deepstack_layer_count == 0 and
+            config.prefill_chunk_size != 0 and config.prefill_chunk_size < seq_len) config.prefill_chunk_size else 0;
         const output = try numerical.runEmbeddingsOwned(.{
             .owner = &prepared.input_embeddings,
             .token_ids = prepared.token_ids,
             .sequence_length = seq_len,
+            .plan = .{ .chunk_rows = positioned_chunk_rows, .output_intent = .last_logits, .reserve_whole_prompt = true },
             .ensure_device_resident = false,
             .route = .ordinary_last_row,
             .positions = prepared.plan.mrope_positions,

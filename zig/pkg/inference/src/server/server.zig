@@ -102,6 +102,10 @@ const silero_vad_mod = @import("../pipelines/silero_vad.zig");
 const transcription_sessions = @import("transcription_sessions.zig");
 const readers_mod = @import("../readers/reader.zig");
 const lightonocr3_reader_mod = @import("../readers/lightonocr3.zig");
+/// A Metal LightOnOCR-3 page that does not fit at full size with a whole
+/// prefill retries with its prefill in chunks of this many rows before it is
+/// resized: a 16,384-token page's 16,398-row prompt runs in five chunks.
+const lighton_full_page_prefill_chunk_rows: u32 = 4096;
 const qwen3vl_reader_mod = @import("../readers/qwen3vl.zig");
 const rebel_mod = @import("../pipelines/rebel.zig");
 const resolver_mod = @import("../pipelines/resolver.zig");
@@ -10836,19 +10840,26 @@ pub const Node = struct {
             max_tokens: i32,
             control: InferenceExecutionControl,
             page_token_cap: u32 = 0,
+            prefill_chunk_rows: u32 = 0,
             result: ?GenerativeImageReadResult = null,
             failure: ?anyerror = null,
             fn run(raw: *anyopaque) callconv(.c) void {
                 const scope: *@This() = @ptrCast(@alignCast(raw));
                 var excluded_epoch: ?u64 = null;
                 while (true) {
-                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch, scope.page_token_cap) catch |err| {
+                    scope.result = scope.node.runLightOnContinuousPage(scope.model, scope.model_path, scope.image, scope.prompt, scope.max_tokens, scope.control, &excluded_epoch, scope.page_token_cap, scope.prefill_chunk_rows) catch |err| {
                         if (err == error.ReaderEpochNeedsRetirement) continue;
                         // Full size is the default only where the budget
-                        // admits it; otherwise the page is resized to the
-                        // backend's earlier cap, as before.
+                        // admits it. On Metal the page first retries with its
+                        // prefill in chunks; otherwise it is resized to the
+                        // backend's earlier cap, with a whole prefill, as before.
                         if (err == error.LightOnPageExceedsBudgetAtFullSize and scope.page_token_cap == 0) {
+                            if (scope.prefill_chunk_rows == 0 and scope.model.session.backend() == .metal) {
+                                scope.prefill_chunk_rows = lighton_full_page_prefill_chunk_rows;
+                                continue;
+                            }
                             scope.page_token_cap = @intCast(qwen3vl_projector.backend_page_merged_tokens_default);
+                            scope.prefill_chunk_rows = 0;
                             continue;
                         }
                         scope.failure = err;
@@ -10877,11 +10888,13 @@ pub const Node = struct {
         denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
     };
 
-    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !GenerativeImageReadResult {
-        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch, page_token_cap);
+    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32, prefill_chunk_rows: u32) !GenerativeImageReadResult {
+        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch, page_token_cap, prefill_chunk_rows);
     }
 
-    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
+    /// `prefill_chunk_rows` (Metal, the direct prefill route): admit and run
+    /// the prompt's prefill in chunks of that many rows; 0 runs it whole.
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64, page_token_cap: u32, prefill_chunk_rows: u32) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
@@ -10918,9 +10931,6 @@ pub const Node = struct {
         const limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, self.defaultGenerationLimits(.gpu), self.config.generation_budget_overrides.limits());
         var local_budget = runtime.tier.memory.RunBudget.init(limits);
         const components = [_]runtime.tier.memory.GptGenerationBudgetComponent{.{ .backend = backend, .kv_dtype = kv_dtype, .config = cfg, .workspace_capacity = model.session.generationWorkspaceCapacity() }};
-        const ceiling = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(&local_budget, &components, estimate.token_count, @intCast(max_tokens), estimate.token_count);
-        if (ceiling != estimate.token_count) return error.MemoryBudgetExceeded;
-        const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(max_tokens), ceiling);
         // Prepared and captured native paths have an f16 storage contract.
         // Compressed layouts use the ordinary paged decoder on the same device.
         const Features = LightOnStreamContext.ExecutionFeatures;
@@ -10928,6 +10938,15 @@ pub const Node = struct {
             Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows(), backend == .cuda and model.session.executionCapabilities().verified_greedy_pair)
         else
             Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
+        // Only the direct route (no prefill hook) runs `prefill_chunk_size`;
+        // the scheduled route chunks by `prepared_prefill_chunk_rows`.
+        const prefill_chunk: usize = if (backend == .metal and prefill_chunk_rows != 0 and !features.prefill_batch and !features.packed_mixed)
+            @min(estimate.token_count, prefill_chunk_rows)
+        else
+            estimate.token_count;
+        const ceiling = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(&local_budget, &components, estimate.token_count, @intCast(max_tokens), prefill_chunk);
+        if (ceiling != prefill_chunk) return error.MemoryBudgetExceeded;
+        const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(max_tokens), ceiling);
         const prepared_decode = features.prepared;
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
@@ -11035,7 +11054,11 @@ pub const Node = struct {
         factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
             if (err == error.ResourceLimitExceeded and page_token_cap == 0 and
                 (try inspected_image.estimate(cfg, if (backend == .cuda) .cuda else .metal)).visual_tokens > qwen3vl_projector.backend_page_merged_tokens_default)
+            {
+                if (control.admission_failure) |failure| if (failure.snapshot()) |denial|
+                    std.log.info("LightOnOCR3 full-size page exceeds the budget with prefill_chunk_rows={d}: limit={s} required_bytes={d} limit_bytes={d}", .{ ceiling, @tagName(denial.limit), denial.requested_bytes, denial.limit_bytes });
                 return error.LightOnPageExceedsBudgetAtFullSize;
+            }
             if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
                 var detail: [512]u8 = undefined;
                 std.log.warn("{s}", .{try lightOnSoloBudgetDenialMessage(&detail, denial)});
@@ -11137,7 +11160,7 @@ pub const Node = struct {
         };
         var state_owns_budget = false;
         defer if (!state_owns_budget) ctx.releasePageBudget(reserved);
-        if (chunk != estimate.token_count) {
+        if (chunk != ceiling) {
             ctx.unlockStep();
             return error.MemoryBudgetExceeded;
         }
@@ -31206,7 +31229,7 @@ pub const Node = struct {
         const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = prompt.len, .encoded_media_bytes = image.len, .decoded_pixels = pixels, .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
         var excluded_epoch: ?u64 = null;
-        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch, 0) catch |err| switch (err) {
+        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch, 0, 0) catch |err| switch (err) {
             error.MemoryBudgetExceeded, error.ResourceLimitExceeded => return ctx.status(422).json(.{
                 .@"error" = "PLACEMENT_PLAN_LIMIT",
                 .message = "A planning or reserved-workspace limit was reached before a full-page estimate was available",

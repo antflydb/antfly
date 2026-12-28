@@ -371,8 +371,7 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     const hidden_rows = try admissionF32Bytes(max_patch_tokens, vision_hidden);
     const qkv_rows = try admissionMul(hidden_rows, 3);
     const rope_and_outputs = try admissionMul(hidden_rows, 4);
-    const ffn_rows = if (resident_metal and max_patch_tokens > vision_mlp_chunk_rows) vision_mlp_chunk_rows else max_patch_tokens;
-    const ffn_intermediates = try admissionMul(try admissionF32Bytes(ffn_rows, intermediate), 2);
+    const ffn_intermediates = try admissionMul(try admissionF32Bytes(max_patch_tokens, intermediate), 2);
     const merged_hidden = try admissionMul(vision_hidden, try admissionMul(config.vision_spatial_merge_size, config.vision_spatial_merge_size));
     const merge_intermediates = try admissionAdd(
         try admissionMul(try admissionF32Bytes(max_visual_tokens, merged_hidden), 3),
@@ -386,28 +385,16 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
         const patch_projection = try admissionAdd(try admissionMul(spatial_patch_bytes, 4), hidden_rows);
         backend_scratch = @max(backend_scratch, patch_projection);
     }
-    // Resident blocks reject every host fallback for norm, copies, linear,
-    // activation, residual and SDPA. No S-by-S score tensor can be allocated.
-    // Keep a deliberately loose linear bound even without pool reuse: all
-    // block intermediates <=24H, BF16 projection packs <=3.5H, initial upload
-    // <=H. Existing 7H + this 20H + merge (>=3H) covers >=30H before the
-    // separately charged two SDPA packing banks. Each retained block keeps
-    // the complete intermediate and output allowance.
     const attention_working = if (backend == .cuda and vision_hidden / head_count == 64 and vision_hidden % head_count == 0 and intermediate <= vision_hidden * 4)
         try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(max_patch_tokens, vision_hidden)
-    else if (resident_metal and max_patch_tokens > vision_mlp_chunk_rows)
-        // Row-chunked MLP: beside the 7H above, the block holds its input,
-        // attention output, projected residual and the block output (4H),
-        // one half-precision projection pack (H/2, rounded up to H), and one
-        // chunk's norm, up-projection, activation, down-projection, sum and
-        // half pack.
-        try admissionAdd(try admissionMul(hidden_rows, 5), try visionMlpChunkBytes(vision_hidden, intermediate))
-    else if (resident_metal)
-        try admissionMul(hidden_rows, 20)
     else
         try admissionF32Bytes(try admissionMul(try admissionMul(max_patch_tokens, max_patch_tokens), head_count), 1);
     backend_scratch = try admissionAdd(backend_scratch, @max(attention_working, ffn_intermediates));
     backend_scratch = try admissionAdd(backend_scratch, merge_intermediates);
+    // A resident Metal tower is the ops forward, which frees every
+    // intermediate after its last use and has no host fallback (no score
+    // matrix): charge its live set rather than the sums above.
+    if (resident_metal) backend_scratch = try residentOpsForwardBytes(max_patch_tokens, max_visual_tokens, vision_hidden, intermediate, text_hidden, merged_hidden);
     // The Metal producer can retain one packed bank for each of two command
     // buffers through the FFN. Larger fallback pages can follow a supported
     // page in the same epoch; cap their retained prior bank at the true maximum.
@@ -2836,12 +2823,33 @@ pub fn sha256F32LeHex(values: []const f32) [64]u8 {
 /// page would otherwise hold two 768 MiB intermediates on the 0.8B tower).
 pub const vision_mlp_chunk_rows: usize = vision_ops.chunk_rows;
 
-fn visionMlpChunkBytes(hidden: usize, intermediate: usize) !usize {
-    // Per row: F32 norm, down-projection and sum (3 x hidden), F32
-    // up-projection and activation (2 x intermediate), and a half pack of
-    // the wider input.
-    const per_row = try admissionAdd(try admissionMul(hidden, 3 * @sizeOf(f32)), try admissionMul(intermediate, 2 * @sizeOf(f32) + @sizeOf(u16)));
-    return admissionMul(vision_mlp_chunk_rows, per_row);
+/// The largest live set of `qwen3vl_vision_ops.forward` on Metal, whose
+/// `projection_row_limit` is `vision_mlp_chunk_rows`, excluding the two packed
+/// attention banks charged beside it. `H` is one f32 tensor of `rows` hidden
+/// rows and `C` the same for `min(rows, chunk)` rows. Each phase holds:
+/// - rotary split: the block input, the QKV projection and its three rotated
+///   planes (7H);
+/// - QKV projection: the block input, its norm and the projection (5H), and
+///   where it runs in chunks one input slice and one projected chunk (4C);
+/// - MLP: the block input and residual (2H), the assembled output where it
+///   runs in chunks (H) with one chunk's input slice, and the up-projection
+///   and its activation;
+/// - merger: the post-norm, its merged reshape, the first projection and its
+///   activation (4H), and the projected tokens.
+fn residentOpsForwardBytes(rows: usize, merged_rows: usize, hidden: usize, intermediate: usize, text_hidden: usize, merged_hidden: usize) !usize {
+    const h = try admissionF32Bytes(rows, hidden);
+    const chunked = rows > vision_mlp_chunk_rows;
+    const pass_rows = if (chunked) vision_mlp_chunk_rows else rows;
+    const c = try admissionF32Bytes(pass_rows, hidden);
+    const split = try admissionMul(h, 7);
+    const qkv = try admissionAdd(try admissionMul(h, 5), if (chunked) try admissionMul(c, 4) else 0);
+    const pass = try admissionF32Bytes(pass_rows, try admissionAdd(if (chunked) hidden else 0, try admissionMul(intermediate, 2)));
+    const mlp = try admissionAdd(try admissionMul(h, if (chunked) 3 else 2), pass);
+    const merge = try admissionAdd(
+        try admissionAdd(h, try admissionMul(try admissionF32Bytes(merged_rows, merged_hidden), 3)),
+        try admissionF32Bytes(merged_rows, text_hidden),
+    );
+    return @max(@max(split, qkv), @max(mlp, merge));
 }
 
 fn visionBlockActivation(cb: *const ComputeBackend, cfg: Config, input: CT) !CT {
@@ -4116,8 +4124,9 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
         try std.testing.expectEqual(4 * per_bank, @import("../backends/metal_workspace_geometry.zig").visionQkvBankBytes(4, rows, 16, 64));
         try std.testing.expectEqual(rows / 4, plan.visual_tokens);
         const hidden = rows * 1024 * @sizeOf(f32);
-        const merge = (rows / 4) * (12 * 1024 + 2560) * @sizeOf(f32);
-        try std.testing.expectEqual(27 * hidden + merge + 2 * per_bank, plan.backend_scratch_bytes);
+        // An unchunked page peaks in its MLP: the block input and residual,
+        // the up-projection and its activation (2H + 2 x 4H).
+        try std.testing.expectEqual(10 * hidden + 2 * per_bank, plan.backend_scratch_bytes);
         const host_preprocessing = dimensions.width * dimensions.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
         const host_per_block = plan.host_scratch_bytes - host_preprocessing;
         for ([_]struct { blocks: u8, pipeline: bool, retained: usize }{
@@ -4128,9 +4137,9 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
             grouped_limits.metal_frame_blocks = case.blocks;
             grouped_limits.metal_frame_pipeline = case.pipeline;
             const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, grouped_limits, .metal);
-            try std.testing.expectEqual(case.retained * (27 * hidden + merge) + 2 * per_bank, grouped.backend_scratch_bytes);
+            try std.testing.expectEqual(case.retained * 10 * hidden + 2 * per_bank, grouped.backend_scratch_bytes);
             try std.testing.expectEqual(case.retained * host_per_block + host_preprocessing, grouped.host_scratch_bytes);
-            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 6_241_880_064), grouped.backend_scratch_bytes);
+            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 2_171_633_664), grouped.backend_scratch_bytes);
         }
     }
     try std.testing.expect(PackedVisionQkv.bankBytes(1, 65_537, 16, 64) == null);
@@ -4147,10 +4156,8 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
         const current = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
         const geometry = try targetGeometryForLayout(16, 2, dims.width, dims.height, limits);
         const hidden = geometry.patchCount() * h * @sizeOf(f32);
-        const merge = geometry.tokenCount() * (12 * h + cfg.hidden_size) * @sizeOf(f32);
         const packed_pair = std.mem.alignForward(usize, geometry.patchCount(), 128) * h * 3 * @sizeOf(f32);
-        try std.testing.expectEqual(27 * hidden + merge + packed_pair, current.backend_scratch_bytes);
-        try std.testing.expect(current.backend_scratch_bytes >= 30 * hidden + packed_pair);
+        try std.testing.expectEqual(10 * hidden + packed_pair, current.backend_scratch_bytes);
         try std.testing.expect(current.backend_scratch_bytes < old.backend_scratch_bytes);
         try std.testing.expectEqual(old.host_scratch_bytes, current.host_scratch_bytes);
         try std.testing.expectEqual(old.visual_tokens, current.visual_tokens);
@@ -4204,14 +4211,23 @@ test "LightOnOCR3 Metal and CUDA pages encode up to the checkpoint's 16,384 merg
     try std.testing.expectEqual(@as(usize, 16_384), plan.visual_tokens);
     const h: usize = cfg.vision_hidden_size;
     const hidden = 65_536 * h * @sizeOf(f32);
-    const merge = 16_384 * (12 * h + cfg.hidden_size) * @sizeOf(f32);
-    const chunk = vision_mlp_chunk_rows * (3 * h * @sizeOf(f32) + @as(usize, cfg.vision_intermediate_size) * (2 * @sizeOf(f32) + @sizeOf(u16)));
     const banks = 2 * 65_536 * h * 3 * @sizeOf(u16);
-    try std.testing.expectEqual(12 * hidden + chunk + merge + banks, plan.backend_scratch_bytes);
-    // The 0.8B page's vision scratch stays under 4.5 GiB, below the 27H a
-    // whole-page MLP would charge (5.3 GiB before banks and merge).
-    try std.testing.expect(plan.backend_scratch_bytes < 4608 * 1024 * 1024);
-    try std.testing.expect(plan.backend_scratch_bytes < 27 * hidden);
+    // A chunked page peaks at the rotary split: the block input, the QKV
+    // projection and its three planes. The MLP holds 3H and one chunk.
+    try std.testing.expectEqual(7 * hidden + banks, plan.backend_scratch_bytes);
+
+    // The 4B's 16 Mpx page: 2.5 GiB, where the old block loop's bound was
+    // 5.4 GiB.
+    var large = cfg;
+    large.hidden_size = 2560;
+    large.vision_out_hidden_size = 2560;
+    large.vision_hidden_size = 1024;
+    large.vision_embed_dim = 1024;
+    large.vision_num_attention_heads = 16;
+    large.vision_intermediate_size = 4096;
+    large.vision_num_hidden_layers = 24;
+    const large_plan = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, large, metal, .metal);
+    try std.testing.expectEqual(@as(usize, 2_684_354_560), large_plan.backend_scratch_bytes);
 }
 
 test "LightOnOCR3 CUDA resident vision batch width preserves other backend ceilings" {
