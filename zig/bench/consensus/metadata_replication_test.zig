@@ -3962,7 +3962,7 @@ test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspens
     var api = Api{ .jobs = restore.Store.initWithIo(a, std.testing.io) };
     defer api.jobs.deinit();
     try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
-    var dispatch: worker.Dispatch = .{};
+    var dispatch: antfly.metadata.restore_dispatch.Dispatch = .{};
     try dispatch.prepare(&api, token);
     _ = try api.jobs.start(tmp, .{
         .scope = .cluster,
@@ -5900,9 +5900,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
         .{ .action = "canceled", .revision = 2 },
         .{ .action = "finish_cancel", .revision = 2 },
     };
-    var restore_progress = antfly.metadata.quepaxa_restore_jobs.Progress{};
-    try restore_progress.attach(survivor.store);
-    defer restore_progress.detach(survivor.store);
+    var restore_listener = antfly.metadata.restore_dispatch.Listener{ .io = std.testing.io };
+    try restore_listener.attach(survivor.store);
+    defer restore_listener.detach(survivor.store);
     for (cancel_intents, 1304..) |cancel, nonce| {
         const bytes = try std.json.Stringify.valueAlloc(tmp, .{
             .id = restore_id,
@@ -5918,7 +5918,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             else
                 null,
         }, .{});
-        const restore_epoch = &restore_progress.generation;
+        const restore_epoch = &restore_listener.progress.generation;
         const before_receipt = restore_epoch.load(.acquire);
         const ack = try survivor.propose(nonce, .{ .apply_restore_staging = bytes });
         _ = try survivor.waitForApplied(ack);
