@@ -1947,13 +1947,17 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             try t.expectEqual(first.file, renewed.file);
             try t.expect(first.root.reporter_incarnation != renewed.root.reporter_incarnation);
             try renewed.verifyEnrollment(server.public);
-            try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
-            const intent = try server.ticket.entry.localCaptureIntent(a, .{
+            const capture_request: files.LocalRotationRequest = .{
                 .store_id = node.store_id,
                 .sequence = 1,
                 .file_key_id = "k2",
                 .field_key_id = "field2",
-            });
+            };
+            // The restarted voter must re-attest the installation before its
+            // new reporter can authorize the first local checkpoint capture.
+            try t.expectError(error.ReadUnavailable, server.ticket.entry.localCaptureIntent(a, capture_request, server.ticket.reporter));
+            try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
+            const intent = try server.ticket.entry.localCaptureIntent(a, capture_request, server.ticket.reporter);
             try t.expectEqual(renewed.rotationPredecessorDigest(), intent.predecessor_sha256);
             const rotation = capture: {
                 var resolved = try node.snapshot_registry.resolve(a, io, .{ .bytes = plan.primary_policy }, plan.group);
