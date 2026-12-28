@@ -186,7 +186,8 @@ pub fn suggestionGrid(a: Allocator, raw: []const u8) !?[]u8 {
         rest = rest[i + 4 ..];
         const end = std.mem.indexOf(u8, rest, "</td>") orelse return null;
         if (std.mem.indexOf(u8, rest[0..end], "<td>") != null) return null;
-        var lines = std.mem.splitScalar(u8, rest[0..end], '\n');
+        // Copy every delimiter verbatim, including both bytes of CRLF.
+        var lines = std.mem.splitAny(u8, rest[0..end], "\r\n");
         while (lines.next()) |line| {
             if (!attachmentLine(line)) continue;
             const offset = @intFromPtr(line.ptr) - @intFromPtr(raw.ptr);
@@ -210,6 +211,10 @@ test "content aware OCR projects attachments only in private filename suggestion
     const clean = (try suggestionGrid(a, grid)).?;
     defer a.free(clean);
     try std.testing.expectEqualStrings("<table><tr><td></td><td>\n\n<br />\n05.JPG\n</td></tr><tr>" ++ labels ++ "</tr></table>", clean);
+    const mixed = "<td>05.JPG\r\n" ++ img ++ "\r\n06.JPG\r" ++ img ++ "\r07.JPG</td>";
+    const kept = (try suggestionGrid(a, labels ++ mixed)) orelse return error.TestUnexpectedResult;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(labels ++ "<td>05.JPG\r\n\r\n06.JPG\r\r07.JPG</td>", kept);
     for ([_][]const u8{ grid ++ img, grid ++ "<td>" ++ img ++ " text</td>", grid ++ "<td>![image](x.png)</td>", "<td>" ++ img ++ "</td>", grid ++ "<figure>photo</figure>" }) |invalid|
         try std.testing.expect(try suggestionGrid(a, invalid) == null);
 }
