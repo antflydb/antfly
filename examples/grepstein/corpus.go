@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
@@ -753,6 +754,29 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 	return corpusRequestHeaders(ctx, client, method, endpoint, body, nil, headers)
 }
 
+// Separate time to headers (including connection setup) from delivery of
+// the body. An upstream response may report a fast query during a long
+// transfer. Do not log URLs, terms, response content or raw network errors.
+func logQueryTransfer(logger *slog.Logger, resp *http.Response, data []byte, headers, body time.Duration, failed bool) {
+	if headers+body < 2*time.Second {
+		return
+	}
+	status := 0
+	requestID := ""
+	if resp != nil {
+		status = resp.StatusCode
+		id := resp.Header.Get("X-Request-ID")
+		if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
+			raw := strings.ReplaceAll(id, "-", "")
+			if _, err := hex.DecodeString(raw); len(raw) == 32 && err == nil {
+				requestID = id
+			}
+		}
+	}
+	logger.Warn("slow Antfly query transfer", "request_id", requestID, "status", status,
+		"headers_ms", headers.Milliseconds(), "body_ms", body.Milliseconds(), "bytes", len(data), "transport_error", failed)
+}
+
 var errCorpusResponseTooLarge = errors.New("response too large")
 
 func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header) ([]byte, error) {
@@ -782,8 +806,19 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	measure := method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/query")
+	var start, headersAt time.Time
+	if measure {
+		start = time.Now()
+	}
 	resp, err := client.Do(req)
+	if measure {
+		headersAt = time.Now()
+	}
 	if err != nil {
+		if measure {
+			logQueryTransfer(slog.Default(), nil, nil, headersAt.Sub(start), 0, true)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -791,6 +826,9 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 		*headers = resp.Header.Clone()
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	if measure {
+		logQueryTransfer(slog.Default(), resp, data, headersAt.Sub(start), time.Since(headersAt), err != nil)
+	}
 	// A broken error body cannot turn a conflict or permission failure
 	// into a retryable timeout. Never interpret a partial problem detail.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

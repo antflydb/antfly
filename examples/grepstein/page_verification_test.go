@@ -701,3 +701,24 @@ func TestSolidPanelHintNeedsBothGeometryAndStamp(t *testing.T) {
 		t.Fatal("expected only a bounded panel with an isolated footer stamp")
 	}
 }
+
+func TestUnknownLiteralHoldsCannotQualifyAsVisualOnly(t *testing.T) {
+	for _, tc := range []struct {
+		task    string
+		reasons []string
+		want    string
+	}{
+		{"completed", nil, "unspecified literal review"},
+		{"completed", []string{"future_reason"}, "unsupported literal review"},
+		{"completed", []string{"invalid_visual_geometry", "future_reason"}, "unsupported literal review"},
+		{"completed", []string{"invalid_visual_geometry"}, ""},
+		{"completed", []string{"invalid_visual_geometry", "footer_only"}, "footer_only"},
+		{"completed", []string{"uncovered_text_regions", "missing_contact_labels"}, "uncovered_text_regions"},
+		{"partial", []string{"invalid_visual_geometry"}, "partial OCR task"},
+		{"partial", []string{"reviewed_transcript", "unknown"}, "unsupported literal review"},
+	} {
+		if got := incompleteLiteral(true, tc.task, "needs_review", tc.reasons); got != tc.want {
+			t.Errorf("task %s, reasons %v gave %q, want %q", tc.task, tc.reasons, got, tc.want)
+		}
+	}
+}

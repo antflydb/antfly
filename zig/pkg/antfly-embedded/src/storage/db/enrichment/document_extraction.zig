@@ -1528,6 +1528,7 @@ pub const PageQuality = struct {
         if (self.matchedPanel(u)) return false;
         return switch (self.retryReason(u) orelse return false) {
             .footer_only, .garbled_text, .table_fragment => true,
+            .uncovered_text_regions => hasSheetGap(u),
             else => false,
         };
     }
@@ -1573,7 +1574,7 @@ fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     return @field(flags, key);
 }
 
@@ -1983,7 +1984,7 @@ fn incompleteReading(u: Unit) bool {
             else => {},
         };
     }
-    if (hasUncoveredDetection(u) or hasReviewCrop(u) or hasMissingContactLabels(u)) return true;
+    if (hasUncoveredDetection(u) or hasReviewCrop(u) or hasSheetGap(u) or hasMissingContactLabels(u)) return true;
     if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return true;
     const quality = u.ocr_output_quality orelse return false;
     return std.mem.indexOf(u8, quality, "\"generated_figure\":true") != null or std.mem.indexOf(u8, quality, "\"native_stamp_conflict\":true") != null;
@@ -2080,7 +2081,7 @@ fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (u.ocr_output_quality == null) return .{};
     if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"generated_figure\":true") != null) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "generated_figure" } };
     if (hasReviewCrop(u) or std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
-    if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
+    if (hasSheetGap(u) or hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
     if (u.grounded_page_json != null and std.mem.eql(u8, u.method, "pdf_text") and std.mem.eql(u8, status, "completed_embedded_preferred") and
@@ -3294,6 +3295,23 @@ pub fn pdfReaderQualityAlloc(alloc: Allocator, quality: TextQuality, text: []con
     std.crypto.hash.sha2.Sha256.hash(binding, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     return std.mem.concat(alloc, u8, &.{ base[0 .. base.len - 1], ",\"configured_reader_sha256\":\"", &hex, "\"}" });
+}
+
+// Only a new, complete grounded read can create this receipt. Never
+// recompute a legacy manifest's retry histogram from the current heuristic.
+pub fn hasSheetGap(u: Unit) bool {
+    return u.grounded_page_json != null and hasStampReceipt(u, "grounded_sheet_gap");
+}
+
+pub fn sheetGap(u: Unit, images: usize, literal: []const u8, embedded: bool) bool {
+    if (images < 4 or u.page_number == null or u.tables_json != null or
+        !std.mem.eql(u8, u.ocr_trigger_reasons orelse "", "too_short") or
+        (@hasField(Unit, "page_review") and u.page_review != null)) return false;
+    const stamp = @import("pdf_evidence.zig").nativeStamp(literal) orelse return false;
+    if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, literal, &std.ascii.whitespace), stamp)) return false;
+    if (embedded) return sparseHiddenStamp(u) != null;
+    const counts = contactCounts(literal);
+    return counts.labels != 0 and counts.labels < images;
 }
 
 pub fn hasMissingContactLabels(u: Unit) bool {

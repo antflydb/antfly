@@ -410,6 +410,25 @@ would be invalid or any other image markup remains. A projected reading
 always requires review. When fewer labels survive but the old grid is
 unsafe to retain, record the bound disagreement and keep the candidate.
 
+The heading is literal evidence too. Require the same ordered heading
+tokens, including case, spelling and punctuation. Ignore only separating
+whitespace. Never replace a heading to recover more filenames.
+
+On fresh, complete grounded reads, look for contact sheets with four or
+more visual regions, a terminal stamp and only some numbered filenames,
+or a sparse hidden fragment beside that stamp. Record the gap on the
+current read. Do not reinterpret old receipts or expand the retry queue
+during index attachment. An eligible alternate may supply a private
+whole-page suggestion under the existing recovery budget. Require its
+stamp to match. Keep the original literal partial until verification.
+An equipment code or route detail in a description may also point to
+a region to inspect. Never copy the description into literal text.
+
+A proxy deadline (including HTTP 524) is a request timeout. It consumes
+the bounded request retry budget. Only a structured origin response can
+distinguish model loading from execution. A warmup timeout alone cannot
+identify an image defect or prove the reader ran.
+
 During initial migration, if the selected prior text cannot account for
 the full new reading, mark the page partial with `literal_disagreement`.
 Retain outstanding detector omissions.
