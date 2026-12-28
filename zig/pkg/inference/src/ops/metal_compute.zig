@@ -29833,6 +29833,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const has_attention_sink = attention.attention_sink.hasMetadata();
+        if (getenvBool("ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS")) {
+            const frame = if (self.provider_impl.raw_decode_runtime) |rt| metal_runtime.hasActiveFrame(rt) else false;
+            std.debug.print("metal_paged_attention_call: layer={d} mode={s} q={d} total={d} kv={d} skip={} window={d} heads={d} kv_heads={d} hd={d} frame={} on_frame={}\n", .{
+                attention.layer_index,   @tagName(attention.mode), attention.query_sequence_len, attention.total_sequence_len, attention.kv_sequence_len,
+                attention.skip_kv_write, attention.sliding_window, num_heads,                    num_kv_heads,                 head_dim,
+                frame,                   on_frame,
+            });
+        }
         if (dumpDecodeKvLayerTarget()) |target_layer| {
             if (target_layer == attention.layer_index) {
                 std.debug.print(
