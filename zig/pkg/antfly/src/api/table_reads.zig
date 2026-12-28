@@ -13936,7 +13936,9 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         const page = try pin.searchShard(alloc, terms);
         results[i] = page.result;
         used += 1;
-        const keys_only = aggregate and !page.request.include_stored;
+        // Unit selection carries a revision envelope even for fields: [].
+        // It is hydrated after deduplication, never a keys-only numeric fold.
+        const keys_only = aggregate and !units and !page.request.include_stored;
         if (keys_only and (!supports_numeric or page.request.highlight != null)) return error.UnsupportedQueryRequest;
         if (i == 0) numeric = keys_only else if (numeric != keys_only) return error.CatalogGenerationChanged;
         if (results[i].read_revision != pin.revision() or results[i].target_revision != entry.proof.target_revision) return error.CatalogGenerationChanged;
