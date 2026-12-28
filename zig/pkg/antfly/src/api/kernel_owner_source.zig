@@ -168,7 +168,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
     const Source = ProvisionedKernelOwnerSource;
     const Native = @import("antfly_local_sources").storage_statement_read_fence;
     const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
-    const Mode = enum { completed, behind, remount, busy, busy_remount };
+    const Mode = enum { completed, behind, remount, busy, busy_remount, catalog_moved };
     const Probe = struct {
         const initial = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
         route: metadata_api.CatalogRouteFence,
@@ -178,12 +178,19 @@ test "retained read client search cohort keeps one pin when its completed prefix
         checks: usize = 0,
         releases: usize = 0,
         fences_closed: usize = 0,
+        route_checks: usize = 0,
 
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
         }
         fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
-            const f = get(raw).route;
+            const self = get(raw);
+            // A routing lookup can wait for metadata. Even a displaced
+            // owner must drop both mutation gates before consulting it.
+            try std.testing.expectEqual(1, self.fences_closed);
+            self.route_checks += 1;
+            if (self.mode == .catalog_moved) return error.CatalogGenerationChanged;
+            const f = self.route;
             const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
             groups[0] = f.route;
             return .{ .found = .{
@@ -248,7 +255,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
         .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
     };
-    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount }) |mode| {
+    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved }) |mode| {
         var probe = Probe{ .route = route, .mode = mode };
         var source = Source.init(a, "unused", .{
             .ptr = &probe,
@@ -284,21 +291,27 @@ test "retained read client search cohort keeps one pin when its completed prefix
                 .frozen_proof = Probe.initial,
             };
             defer Source.RetainedStatementFence.release(held);
+            try held.validateCapture();
             break :capture Source.RetainedStatementFence.captureRanked(held, a, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{} });
         };
-        if (mode == .completed or mode == .busy or mode == .busy_remount) {
+        if (mode != .behind and mode != .remount) {
             const reader = try result;
             defer reader.deinit();
             try std.testing.expectEqual(1, entry.active_users);
             try std.testing.expectEqual(82, reader.visibility_window.?.applied_position);
             const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
-            if (mode == .busy_remount) {
-                try std.testing.expectError(error.SqlRelationOwnerChanged, validated);
-            } else try validated;
-            try std.testing.expectEqual(@as(usize, if (mode == .completed) 2 else 3), probe.checks);
+            switch (mode) {
+                .catalog_moved => try std.testing.expectError(error.CatalogGenerationChanged, validated),
+                .busy_remount => try std.testing.expectError(error.SqlRelationOwnerChanged, validated),
+                else => try validated,
+            }
+            const busy = mode == .busy or mode == .busy_remount;
+            try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
+            try std.testing.expectEqual(@as(usize, if (busy) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
         } else {
             try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
             try std.testing.expectEqual(1, probe.checks);
+            try std.testing.expectEqual(0, probe.route_checks);
         }
         try std.testing.expectEqual(1, probe.pins);
         try std.testing.expectEqual(1, probe.fences_closed);
@@ -13927,6 +13940,16 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try validate_proof(barrier.ptr, self.group, proof, self.route.admission_deadline_ns, self.route.admission_cancellation);
             }
         }
+        // The route was checked before acquiring this owner. A published
+        // ranked pin is still provisional until validateAdmission checks
+        // that route and the completed prefix after both gates are gone.
+        // Do not take a potentially blocking catalog lease between them.
+        // Explicit fence validation and physical cuts keep full checks.
+        fn validateCapture(self: *@This()) !void {
+            if (!self.published) return self.validateLocal();
+            try self.route.admission_cancellation.check();
+            try self.native.validate();
+        }
         fn validateLocal(self: *@This()) !void {
             try self.native.validate();
             try self.source.validateAdmittedRoutedRead(self.alloc, self.route, self.group, self.table);
@@ -13997,7 +14020,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .{ .published = self.frozen_proof orelse return error.ReadUnavailable }
             else
                 try self.snapshotAuthority();
-            try validateLocal(self);
+            try self.validateCapture();
             const native = self.native.captureRanked(alloc, input) catch |err| {
                 if (err == error.ReadUnavailable or err == error.Backpressured) CaptureConflict.record(.pin_native);
                 return err;
@@ -14012,7 +14035,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     return err;
                 };
             }
-            try validateLocal(self);
+            try self.validateCapture();
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
             const name = try alloc.dupe(u8, self.table);
@@ -14660,7 +14683,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else retained.frozen_proof = proof;
         retained.published = opts.published_statement;
         if (trace) |*t| t.enter(.validate);
-        try RetainedStatementFence.validateLocal(retained);
+        try retained.validateCapture();
         // Stop timing now but never block on diagnostic output with
         // the native apply fence held. Failures unwind before emitting.
         if (comptime FenceTrace.enabled) {
