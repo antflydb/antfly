@@ -31,6 +31,7 @@ from threading import Barrier, Event, Lock
 import pytest
 import requests
 from conftest import finish_create_table
+from helpers import wait_until
 
 
 def enroll_local_owner(api):
@@ -4568,8 +4569,15 @@ def test_statement_late_enrollment(stateful_api):
         return table["table_id"]
 
     identity = observe_pending()
+    # The committed response can precede the first reconciliation attempt.
     with api._server.metadata_log_path.open("rb") as log:
-        assert any(b"err=StatementStoreRootEnrollmentRequired" in line for line in log)
+        assert wait_until(
+            lambda: any(
+                b"err=StatementStoreRootEnrollmentRequired" in line for line in log
+            ),
+            timeout_s=10,
+            interval_s=0.1,
+        )
     with api._server.data_log_path.open("rb") as log:
         assert not any(b"operation=runLeannReplicationJob" in line for line in log)
     api.restart_server()

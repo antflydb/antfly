@@ -1644,8 +1644,8 @@ test "privacy compact bindings exclude retained job bytes and refresh at semanti
         reader: *const CatalogProjectionReader,
         hits: u64,
 
-        fn canceled(raw: *const anyopaque) bool {
-            const self: *const @This() = @ptrCast(@alignCast(raw));
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
             return self.reader.cache_hits.load(.monotonic) != self.hits;
         }
     };
