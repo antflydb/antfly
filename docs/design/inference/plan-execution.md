@@ -1347,6 +1347,27 @@ kernels.
   (pending in the next batch): LightOnOCR-3-4B gives the same text at
   1,074 ms against 1,075.
 
+## Development CLI
+
+Model-specific measurement tools run as `antfly-inference-dev <architecture>
+<subcommand> --model <dir> ...` (`src/dev/root.zig`; `antfly-inference-dev
+--help` lists them). Architectures are the families in
+`architectures/built.zig`; each subcommand opens the architecture's session
+directly, not through the server's model manager. `-Ddev-architectures=a,b`
+builds antfly-inference-dev with only those families (excluded families'
+`ArchConfig` payloads are `noreturn`, and a model of one fails with
+`error.ArchitectureNotBuilt`); tests and every other artifact ignore it. The
+shipped `antfly` CLI has none of these commands. Older entries below name the
+tools by their former commands:
+
+| Former command | Now |
+| --- | --- |
+| `inkling2-ops <dir> <prompt> ...` | `inkling2 generate --model <dir> <prompt> ...` (`--check-rows N` is also `inkling2 check-rows`) |
+| `qwen4-ops <dir> <prompt> ...` | `qwen4 generate --model <dir> <prompt> ...` |
+| `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
+| `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
+| `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
+
 ## Verification
 
 `zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
@@ -1527,8 +1548,8 @@ the conv history in registers and the state read from one slot and written
 to the other. It serves every head map and gate (Qwen 3.5's grouped/SiLU
 keeps its qualified kernels unless `ANTFLY_METAL_GATED_DELTA_TILE=1` or
 `ANTFLY_CUDA_GATED_DELTA_TILE=1`), and matches native for tiled and
-grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
-<model dir> <prompt> --backend native|metal` decodes greedily and prints
+grouped heads with a sigmoid gate. `antfly-inference-dev qwen4 generate
+--model <dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 
 Prefill runs several rows a step (`--prefill-chunk`, 512 by default): the
@@ -2090,8 +2111,8 @@ What remains is launch count, about 480 a token.
 
 `architectures/inkling2_ops.zig` runs Inkling 2's decode step on
 `ComputeBackend` ops, following the resident CUDA decoder
-(`inkling2_decoder_cuda.zig`) visit for visit, and `inkling2-ops <model dir>
-<prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
+(`inkling2_decoder_cuda.zig`) visit for visit, and `antfly-inference-dev
+inkling2 generate --model <dir> <prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
 comparison with the session. On a GB10 it gives the session's
 (`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
 token per step without graph replay; on an M4 Max it gives the Metal
@@ -2196,7 +2217,7 @@ backends:
   `block_decoder_bf16` (`ops/cuda/block_decoder_ops.zig`). The CUDA image
   itself is still the hand-written prototype `.cu`; moving it to a lib/tile
   CUDA rendering needs a PTX regeneration on the GB10.
-- `inkling2-ops <model> <prompt> --dspark [--rounds N] [--prefill-rows R]
+- `inkling2 generate --model <dir> <prompt> --dspark [--rounds N] [--prefill-rows R]
   [--speculative-k K] [--verify-rowwise] [--plan]` runs greedy and
   speculative arms in one process and fails unless their ids match;
   `--check-rows N` compares every row of several-row steps (with varying
