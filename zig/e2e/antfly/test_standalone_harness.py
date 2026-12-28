@@ -1198,6 +1198,44 @@ def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch
     ) == (8, {81, 82, 83})
 
 
+def test_cluster_restore_identity_requires_a_successful_read():
+    cluster = _topology_cluster(
+        data_api_urls=[f"http://data-{i}/db/v1" for i in range(3)],
+        table_ids={"docs": 7},
+    )
+    denied = requests.Response()
+    denied.status_code = 403
+    responses = iter(
+        [
+            requests.ReadTimeout(),
+            SimpleNamespace(status_code=504),
+            SimpleNamespace(status_code=404),
+            requests.exceptions.SSLError(),
+            denied,
+        ]
+    )
+
+    def get(url, *, timeout):
+        assert url.endswith("/tables/docs")
+        assert timeout == (1.0, 5.0)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    refresh = backups.ThreeByThreeBackupCluster.refresh_table_identity
+    session = SimpleNamespace(get=get)
+    assert not refresh(cluster, "docs", session)
+    observations = cluster.last_table_identity_observations
+    assert observations[0]["error"] == "ReadTimeout"
+    assert [item["status"] for item in observations[1:]] == [504, 404]
+    with pytest.raises(requests.exceptions.SSLError):
+        refresh(cluster, "docs", session)
+    with pytest.raises(requests.HTTPError):
+        refresh(cluster, "docs", session)
+    assert cluster.table_ids["docs"] == 7
+
+
 def test_cluster_replication_returns_topology_without_a_second_probe():
     observations = iter(
         [[_replicated_cluster_snapshot() for _ in range(3)], [None] * 3]

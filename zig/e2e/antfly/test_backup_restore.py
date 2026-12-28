@@ -2701,6 +2701,7 @@ class ThreeByThreeBackupCluster:
             self.last_metadata_statuses: list[dict | None] = []
             self.last_metadata_snapshots: list[dict | None] = []
             self.last_metadata_snapshot_observations: list[dict] = []
+            self.last_table_identity_observations: list[dict] = []
             self._metadata_probe_executor = ThreadPoolExecutor(
                 max_workers=len(self.metadata_admin_urls),
                 thread_name_prefix="metadata-probe",
@@ -3004,7 +3005,6 @@ class ThreeByThreeBackupCluster:
             return wait_for_server(
                 url,
                 path=self.metadata_ready_path,
-                timeout=30.0,
                 processes=metadata_processes,
             )
 
@@ -3014,8 +3014,12 @@ class ThreeByThreeBackupCluster:
             strict=True,
         ):
             if not live:
+                # A different voter may have exited before it opened its log.
+                # Distinguish that from a live listener missing readiness.
+                self.assert_processes_alive()
                 raise RuntimeError(
-                    f"metadata server failed to start at {url}\n{self.debug_logs()}"
+                    f"metadata readiness expired at {url}{self.metadata_ready_path}\n"
+                    f"{self.debug_logs()}"
                 )
 
         if (
@@ -3062,7 +3066,6 @@ class ThreeByThreeBackupCluster:
         def ready(url):
             return wait_for_server(
                 url,
-                timeout=30.0,
                 processes=processes,
                 allow_unauthorized=self.data_status_requires_auth,
             )
@@ -3073,8 +3076,9 @@ class ThreeByThreeBackupCluster:
             strict=True,
         ):
             if not live:
+                self.assert_processes_alive()
                 raise RuntimeError(
-                    f"data server failed to start at {url}\n{self.debug_logs()}"
+                    f"data readiness expired at {url}/status\n{self.debug_logs()}"
                 )
 
         if not wait_until(
@@ -3320,13 +3324,25 @@ class ThreeByThreeBackupCluster:
     ) -> bool:
         # Restore publishes a fresh physical owner behind the logical name.
         # Capture its authoritative public binding before topology convergence.
-        for base in self.data_api_urls:
+        # A cold majority can require an authenticated quorum read and peer
+        # rediscovery. Bound connection establishment separately from that read.
+        self.last_table_identity_observations = []
+        for index, base in enumerate(self.data_api_urls):
+            observation = {"gateway": index}
+            self.last_table_identity_observations.append(observation)
+            started = time.monotonic()
             try:
                 get = requests.get if session is None else session.get
-                response = get(f"{base}/tables/{table_name}", timeout=1.0)
-            except requests.RequestException:
+                response = get(f"{base}/tables/{table_name}", timeout=(1.0, 5.0))
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                observation["error"] = type(exc).__name__
                 continue
-            if response.status_code in (404, 503):
+            finally:
+                observation["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            observation["status"] = response.status_code
+            if response.status_code in (404, 503, 504):
                 continue
             response.raise_for_status()
             self.table_ids[table_name] = int(response.json()["table_id"])
@@ -3624,6 +3640,11 @@ class ThreeByThreeBackupCluster:
             parts.append(
                 "[metadata-snapshot-observations]\n"
                 f"{self.last_metadata_snapshot_observations!r}"
+            )
+        if self.last_table_identity_observations:
+            parts.append(
+                "[table-identity-observations]\n"
+                f"{self.last_table_identity_observations!r}"
             )
         for index, snapshot in enumerate(self.last_metadata_snapshots, start=1):
             if snapshot is None:
