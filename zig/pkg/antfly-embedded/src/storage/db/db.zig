@@ -174053,9 +174053,13 @@ test "statement repair split preserves the complete replay suffix at parent mani
         try std.testing.expectEqual(tip, db.core.nextDerivedSequence());
         try std.testing.expectEqual(tip + 1, db.core.nextDerivedAppendSequence());
         try db.finalizeSplit(.{ .start = "", .end = "doc:m" });
-        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }} });
+        // The manifest check above intentionally leaves the consumer
+        // behind. With workers disabled, require the next write to drive
+        // replay across the retained suffix before asserting visibility.
+        try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }}, .sync_level = .full_index });
         try std.testing.expect(db.core.nextDerivedSequence() > tip);
         if (indexed) {
+            try std.testing.expect(try db.core.loadAppliedSequence(a, "text") > tip);
             var result = try db.search(a, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "title", .text = "beta" } } });
             defer result.deinit();
             try std.testing.expectEqual(@as(u32, 1), result.total_hits);
