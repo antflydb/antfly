@@ -306,6 +306,10 @@ pub const DocNumQuery = struct {
     bitmap: ?*const roaring.RoaringBitmap = null,
     producer: ?query_mod.DocNumProducer = null,
     boost: f32 = 1.0,
+
+    fn filter(self: DocNumQuery) query_mod.Filter {
+        return .{ .doc_num = query_mod.DocNumFilter.init(self.ids, self.bitmap, self.producer) };
+    }
 };
 
 pub const BoolFieldQuery = struct {
@@ -1081,7 +1085,7 @@ fn filterWithDocNumConstraints(filter: query_mod.Filter, request: SearchRequest,
         n += 1;
     }
     if (request.filter_doc_nums_positive) {
-        must[n] = .{ .doc_num = .{ .doc_nums = request.filter_doc_nums } };
+        must[n] = .{ .doc_num = query_mod.DocNumFilter.init(request.filter_doc_nums, null, null) };
         n += 1;
     }
     if (request.exclude_doc_bitmap) |bitmap| {
@@ -1089,7 +1093,7 @@ fn filterWithDocNumConstraints(filter: query_mod.Filter, request: SearchRequest,
         x += 1;
     }
     if (request.exclude_doc_nums.len != 0) {
-        excluded[x] = .{ .doc_num = .{ .doc_nums = request.exclude_doc_nums } };
+        excluded[x] = .{ .doc_num = query_mod.DocNumFilter.init(request.exclude_doc_nums, null, null) };
         x += 1;
     }
     // External predicates need a global identity and run outside segment leases.
@@ -1556,7 +1560,7 @@ fn executeDocNum(
     dq: DocNumQuery,
     request: SearchRequest,
 ) !SearchResult {
-    return executeFilterQuery(alloc, snap, .{ .doc_num = .{ .doc_nums = dq.ids, .bitmap = dq.bitmap, .producer = dq.producer } }, request, dq.boost);
+    return executeFilterQuery(alloc, snap, dq.filter(), request, dq.boost);
 }
 
 fn executeBoolField(
@@ -5741,7 +5745,7 @@ pub fn searchQueryToFilterWithPreparation(alloc: Allocator, sq: SearchQuery, pre
             .inclusive_end = rq.inclusive_end,
         } },
         .doc_id => |dq| .{ .doc_id = .{ .doc_ids = dq.ids } },
-        .doc_num => |dq| .{ .doc_num = .{ .doc_nums = dq.ids, .bitmap = dq.bitmap, .producer = dq.producer } },
+        .doc_num => |dq| dq.filter(),
         .bool_field => |bq| .{ .bool_field = .{ .field = bq.field, .value = bq.value } },
         .geo_distance => |gq| .{ .geo_distance = .{
             .field = gq.field,
@@ -5899,7 +5903,7 @@ fn queryToFilter(alloc: Allocator, sq: SearchQuery) !OwnedFilter {
             .filter_slice = &.{},
         },
         .doc_num => |dq| .{
-            .filter = .{ .doc_num = .{ .doc_nums = dq.ids, .bitmap = dq.bitmap, .producer = dq.producer } },
+            .filter = dq.filter(),
             .duped_terms = &.{},
             .filter_slice = &.{},
         },
@@ -7066,6 +7070,45 @@ test "match_all applies native doc number constraints before a deep page without
             return doc != 2048;
         }
     };
+    {
+        var numbers: [4096]u32 = undefined;
+        for (&numbers, 0..) |*id, i| id.* = @intCast(i);
+        var visits: usize = 0;
+        query_mod.test_number_visits = &visits;
+        defer query_mod.test_number_visits = null;
+        var constrained = try execute(a, writer.snapshot(), .{
+            .query = .{ .match_all = {} },
+            .k = 2,
+            .offset = 2046,
+            .filter_doc_nums = &numbers,
+            .filter_doc_nums_positive = true,
+            .exclude_doc_nums = &.{ 2047, 2048 },
+            .include_stored = false,
+        });
+        defer constrained.deinit();
+        try std.testing.expectEqual(4094, constrained.total_hits);
+        try std.testing.expectEqual(2046, constrained.hits[0].doc_id);
+        try std.testing.expectEqual(2049, constrained.hits[1].doc_id);
+        try std.testing.expectEqual(4098, visits);
+
+        // Numeric search clauses and count lowering use the same half-open
+        // ranges. Repeated values at the boundary still denote one document.
+        visits = 0;
+        const boundary: SearchQuery = .{ .doc_num = .{ .ids = &.{ 0, 2047, 2048, 2048, 4095, 4096 } } };
+        var counted = try executeCountCandidates(a, writer.snapshot(), boundary);
+        defer counted.deinit();
+        try std.testing.expectEqual(5, visits);
+        try std.testing.expectEqual(4, counted.total_hits);
+        const unsorted: SearchQuery = .{ .doc_num = .{ .ids = &.{ 2048, 0, 4096, 4095, 2048, 2047 } } };
+        var unordered = try execute(a, writer.snapshot(), .{ .query = unsorted, .include_stored = false });
+        defer unordered.deinit();
+        try std.testing.expectEqual(counted.hits.len, unordered.hits.len);
+        for (counted.hits, unordered.hits, [_]u32{ 0, 2047, 2048, 4095 }) |l, r, expected| {
+            try std.testing.expectEqual(expected, l.doc_id);
+            try std.testing.expectEqual(expected, r.doc_id);
+        }
+    }
+
     for ([_]bool{ false, true }) |gated| {
         var gate: Gate = .{};
         var buffer: [64 * 1024]u8 = undefined;
