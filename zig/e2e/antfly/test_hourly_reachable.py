@@ -165,6 +165,12 @@ def test_hourly_ranked_reachable_replacements(replicated_cluster):
 
         first, floor = read(1)
         assert first == 0
+        # Exercise a coordinator with a local graph pin even when the
+        # first node routes every range to remote storage owners.
+        for node in range(len(urls)):
+            if node != 1:
+                observed, _ = read(node)
+                assert observed == first
         with ThreadPoolExecutor(max_workers=1) as pool:
             for version in range(1, ROUNDS + 1):
                 start = Barrier(2, timeout=15)

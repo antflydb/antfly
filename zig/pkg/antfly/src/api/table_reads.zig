@@ -12044,6 +12044,35 @@ test "retained read client search cohort forwards published pins only from a cap
     }
 }
 
+test "retained read client search cohort keeps derived release at the coordinator through graph rebinding" {
+    const Gate = struct {
+        allowed: bool = true,
+        fn check(ptr: *anyopaque) !void {
+            const gate: *@This() = @ptrCast(@alignCast(ptr));
+            if (!gate.allowed) return error.Forbidden;
+        }
+    };
+    var gate = Gate{};
+    var request = db_mod.types.SearchRequest{
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .authorization_filter_query_json = "{\"doc_id\":[\"allowed\"]}",
+        .privacy_policy_version = @as([64]u8, @splat('a')),
+        .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check),
+        .limit = 32,
+    };
+    try request.derived_release.?.revalidate();
+    for ([_][]const u8{ "{\"match_none\":{}}", "{\"doc_id\":[\"allowed\",\"other\"]}" }) |scope| {
+        request.filter_query_json = scope;
+        const owner = (try scopedRankedShardRequest(std.testing.allocator, request, true)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(owner.derived_release == null);
+        try std.testing.expectEqualStrings(scope, owner.filter_query_json);
+        try std.testing.expectEqualStrings(request.authorization_filter_query_json, owner.authorization_filter_query_json);
+        try std.testing.expectEqual(request.privacy_policy_version, owner.privacy_policy_version);
+    }
+    gate.allowed = false;
+    try std.testing.expectError(error.Forbidden, request.derived_release.?.revalidate());
+}
+
 test "retained read client search cohort cold sort only defers ordinary published warmup" {
     const expect = std.testing.expect;
     const probe = db_mod.types.SearchRequest{ .prefer_published_statement = true };
@@ -12354,7 +12383,13 @@ fn planRankedShard(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ro
     return planShard(alloc, req, routed, false);
 }
 
-fn planShard(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, routed: bool, membership: bool) !?db_mod.types.SearchRequest {
+fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, routed: bool, membership: bool) !?db_mod.types.SearchRequest {
+    // This callback borrows the HTTP coordinator's live grant, including
+    // foreign graph reads. The coordinator keeps it through delivery. A
+    // pinned local owner must see exactly what a remote owner can retain.
+    // Preserve all row filters and policy versions on the owner request.
+    var req = coordinator;
+    req.derived_release = null;
     if (req.hasDistributedFloor()) {
         if (req.read_mode != .at_least or req.minimum_revision != null) return error.InvalidQueryRequest;
         // The coordinator owns the lower bound. A storage owner must
