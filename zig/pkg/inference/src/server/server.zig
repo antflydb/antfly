@@ -3102,6 +3102,34 @@ const CompatibilitySignature = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const compatibility_sidecar_hash_limit: u64 = 4 * 1024 * 1024;
 const compatibility_artifact_sample_bytes: usize = 64 * 1024;
 
+// Sharded indexes can contain hundreds of thousands of tensor names.
+// Keep only the distinct shard names, in the same order as the signature.
+// Reuse is conditional on the complete index digest. Every request still
+// checks the identity of every shard, including replacements in place.
+const ShardNames = struct {
+    allocator: std.mem.Allocator,
+    digest: ?CompatibilitySignature = null,
+    names: std.ArrayListUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *ShardNames) void {
+        for (self.names.items) |name| self.allocator.free(name);
+        self.names.deinit(self.allocator);
+        self.* = .{ .allocator = self.allocator };
+    }
+
+    fn append(self: *ShardNames, shard: []const u8) !void {
+        const copy = try self.allocator.dupe(u8, shard);
+        errdefer self.allocator.free(copy);
+        try self.names.append(self.allocator, copy);
+    }
+};
+
+const ShardReuse = union(enum) {
+    none,
+    read: *const ShardNames,
+    collect: *ShardNames,
+};
+
 const CachedCompatibility = struct {
     allocator: std.mem.Allocator,
     refs: std.atomic.Value(usize) = .init(1),
@@ -3109,12 +3137,14 @@ const CachedCompatibility = struct {
     summary: CompatibilitySummary,
     external_paths: [][]u8,
     external_paths_valid: bool,
+    shards: ShardNames,
 
     fn create(
         allocator: std.mem.Allocator,
         signature: CompatibilitySignature,
         summary: CompatibilitySummary,
         dependencies: *OnnxDependencies,
+        shards: *ShardNames,
     ) !*CachedCompatibility {
         const self = try allocator.create(CachedCompatibility);
         errdefer allocator.destroy(self);
@@ -3124,7 +3154,9 @@ const CachedCompatibility = struct {
             .summary = summary,
             .external_paths = try dependencies.paths.toOwnedSlice(allocator),
             .external_paths_valid = dependencies.valid,
+            .shards = shards.*,
         };
+        shards.* = .{ .allocator = shards.allocator };
         return self;
     }
 
@@ -3136,6 +3168,7 @@ const CachedCompatibility = struct {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         for (self.external_paths) |path| self.allocator.free(path);
         self.allocator.free(self.external_paths);
+        self.shards.deinit();
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -3327,16 +3360,35 @@ fn addShardedArtifactStatsToSignature(
     io: std.Io,
     signature: *std.crypto.hash.sha2.Sha256,
     index_path: ?[]const u8,
+    reuse: ShardReuse,
     control: InferenceExecutionControl,
 ) !void {
     try control.check();
     const path = index_path orelse return;
     const bytes = try c_file.readFileWithControl(allocator, io, path, control);
     defer allocator.free(bytes);
+    const model_dir = std.fs.path.dirname(path) orelse return error.InvalidPath;
+    var digest: CompatibilitySignature = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    signature.update(&digest);
+    try control.check();
+    if (reuse == .read) {
+        const cached = reuse.read;
+        if (cached.digest) |previous| {
+            if (std.mem.eql(u8, &previous, &digest)) {
+                for (cached.names.items) |shard| {
+                    try control.check();
+                    const shard_path = try std.fs.path.join(allocator, &.{ model_dir, shard });
+                    defer allocator.free(shard_path);
+                    try addArtifactIdentityToSignature(allocator, io, signature, shard_path, false);
+                }
+                return;
+            }
+        }
+    }
     var index = try safetensors_mod.ShardedIndex.load(allocator, bytes);
     defer index.deinit();
     try control.check();
-    const model_dir = std.fs.path.dirname(path) orelse return error.InvalidPath;
     var seen = std.StringHashMapUnmanaged(void).empty;
     defer seen.deinit(allocator);
     var it = index.weight_map.iterator();
@@ -3345,6 +3397,7 @@ fn addShardedArtifactStatsToSignature(
         const shard = entry.value_ptr.*;
         if (seen.contains(shard)) continue;
         try seen.put(allocator, shard, {});
+        if (reuse == .collect) try reuse.collect.append(shard);
         const shard_path = try std.fs.path.join(allocator, &.{ model_dir, shard });
         defer allocator.free(shard_path);
         try addArtifactIdentityToSignature(
@@ -3355,6 +3408,7 @@ fn addShardedArtifactStatsToSignature(
             false,
         );
     }
+    if (reuse == .collect) reuse.collect.digest = digest;
 }
 
 fn addCompatibilityManifestFacts(
@@ -3391,7 +3445,7 @@ fn computeCompatibilitySignatureWithDependencies(
     external_paths: []const []const u8,
     external_paths_valid: bool,
 ) !CompatibilitySignature {
-    return computeCompatibilitySignatureWithControl(allocator, io, model_path, man, external_paths, external_paths_valid, .{});
+    return computeCompatibilitySignatureWithControl(allocator, io, model_path, man, external_paths, external_paths_valid, .none, .{});
 }
 
 fn computeCompatibilitySignatureWithControl(
@@ -3401,6 +3455,7 @@ fn computeCompatibilitySignatureWithControl(
     man: *const manifest_mod.ModelManifest,
     external_paths: []const []const u8,
     external_paths_valid: bool,
+    shards: ShardReuse,
     control: InferenceExecutionControl,
 ) !CompatibilitySignature {
     try control.check();
@@ -3433,6 +3488,7 @@ fn computeCompatibilitySignatureWithControl(
         io,
         &signature,
         man.safetensors_index_path,
+        shards,
         control,
     ) catch |err| {
         if (err == error.OutOfMemory or err == error.Timeout or err == error.Canceled or err == error.Cancelled) return err;
@@ -3465,6 +3521,47 @@ fn computeCompatibilitySignatureWithControl(
     var digest: CompatibilitySignature = undefined;
     signature.final(&digest);
     return digest;
+}
+
+test "Qwen4 compatibility signature reuses shard names and detects changed index or shard" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = "model.safetensors.index.json";
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], file });
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data =
+        \\{"weight_map":{"a":"one.safetensors","b":"one.safetensors","c":"two.safetensors"}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.safetensors", .data = "one" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two.safetensors", .data = "two" });
+    const Check = struct {
+        fn run(index: []const u8, reuse: ShardReuse) !CompatibilitySignature {
+            var sig = std.crypto.hash.sha2.Sha256.init(.{});
+            try addShardedArtifactStatsToSignature(std.testing.allocator, std.testing.io, &sig, index, reuse, .{});
+            var out: CompatibilitySignature = undefined;
+            sig.final(&out);
+            return out;
+        }
+    };
+    var names: ShardNames = .{ .allocator = a };
+    defer names.deinit();
+    const first = try Check.run(path, .{ .collect = &names });
+    try std.testing.expectEqual(2, names.names.items.len);
+    try std.testing.expectEqual(first, try Check.run(path, .{ .read = &names }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.safetensors", .data = "ONE" });
+    const second = try Check.run(path, .{ .read = &names });
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+    try std.testing.expectEqual(second, try Check.run(path, .none));
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data =
+        \\{"weight_map":{"a":"one.safetensors","b":"one.safetensors","c":"one.safetensors"}}
+    });
+    const third = try Check.run(path, .{ .read = &names });
+    try std.testing.expect(!std.mem.eql(u8, &second, &third));
+    try std.testing.expectEqual(third, try Check.run(path, .none));
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "{}" });
+    try std.testing.expectError(error.MissingWeightMap, Check.run(path, .{ .read = &names }));
 }
 
 test "compatibility signature tracks implicit GLiNER classification sidecar" {
@@ -5478,6 +5575,7 @@ pub const Node = struct {
                     &man,
                     entry.external_paths,
                     entry.external_paths_valid,
+                    .{ .read = &entry.shards },
                     control,
                 ) catch |err| {
                     entry.release();
@@ -5496,6 +5594,8 @@ pub const Node = struct {
 
             var dependencies = try collectCompatibilityOnnxDependenciesWithControl(allocator, &man, control);
             defer dependencies.deinit(allocator);
+            var shards: ShardNames = .{ .allocator = self.allocator };
+            defer shards.deinit();
             const raw_artifact_signature = try computeCompatibilitySignatureWithControl(
                 allocator,
                 io,
@@ -5503,6 +5603,7 @@ pub const Node = struct {
                 &man,
                 dependencies.paths.items,
                 dependencies.valid,
+                .{ .collect = &shards },
                 control,
             );
             const artifact_signature = compatibilitySignatureForBackends(raw_artifact_signature, compatibility_backends);
@@ -5520,12 +5621,14 @@ pub const Node = struct {
                 model_path,
             );
             defer verification_manifest.deinit();
+            // CachedCompatibility takes ownership of the path list and its
+            // strings. Both must survive the request allocator.
             var verification_dependencies = try collectCompatibilityOnnxDependenciesWithControl(
-                allocator,
+                self.allocator,
                 &verification_manifest,
                 control,
             );
-            defer verification_dependencies.deinit(allocator);
+            defer verification_dependencies.deinit(self.allocator);
             const raw_verification_signature = try computeCompatibilitySignatureWithControl(
                 allocator,
                 io,
@@ -5533,6 +5636,7 @@ pub const Node = struct {
                 &verification_manifest,
                 verification_dependencies.paths.items,
                 verification_dependencies.valid,
+                .{ .read = &shards },
                 control,
             );
             const verification_signature = compatibilitySignatureForBackends(raw_verification_signature, compatibility_backends);
@@ -5547,6 +5651,7 @@ pub const Node = struct {
                 artifact_signature,
                 summary,
                 &verification_dependencies,
+                &shards,
             );
             var replaced: ?*CachedCompatibility = null;
             spinLock(&self.compatibility_cache_lock);
@@ -19203,11 +19308,13 @@ pub const Node = struct {
                 .message = "draft_model must not be empty",
             });
         }
-        const builtin_draft = admission_manifest.isInkling2() and requested_draft_model_name == null and
+        const qwen4_draft = build_options.enable_cuda and admission_manifest.isQwen4() and !admission_manifest.usesGgufWeights() and
+            @import("../architectures/qwen4_nvfp4.zig").draftRequested();
+        const builtin_draft = (admission_manifest.isInkling2() or qwen4_draft) and requested_draft_model_name == null and
             (body.speculation_policy != null or body.speculative_k != null);
         var speculation = parseGenerateSpeculationOptions(
             requested_draft_model_name != null or builtin_draft,
-            if (builtin_draft) body.speculative_k orelse 7 else body.speculative_k,
+            if (builtin_draft) body.speculative_k orelse (if (qwen4_draft) @as(i64, 1) else 7) else body.speculative_k,
             body.speculation_policy,
             body.speculation_calibration,
         ) catch |err| {
@@ -19216,6 +19323,12 @@ pub const Node = struct {
                 .message = generateSpeculationErrorMessage(err),
             });
         };
+        if (builtin_draft and qwen4_draft and speculation.k >= Qwen4Cuda.max_active_requests) {
+            return ctx.status(400).json(.{
+                .@"error" = "INVALID_REQUEST",
+                .message = "Qwen4 CUDA MTP supports speculative_k from 1 through 3",
+            });
+        }
         const effective_draft_model_name = effectiveDraftModelName(requested_draft_model_name, speculation.policy);
         // Auto-discovered MTP drafter, resolved before validation, admission,
         // and the prompt estimate so they all see the same speculation state
@@ -64574,6 +64687,20 @@ test "model selection compatibility signature preserves aliased ONNX context" {
     defer dependencies.deinit(a);
     try std.testing.expect(dependencies.valid);
     try std.testing.expectEqual(@as(usize, 1), dependencies.paths.items.len);
+    // A cache hit and eventual node teardown can both follow request teardown.
+    var node = try Node.init(a, .{});
+    defer node.deinit();
+    {
+        var request = std.heap.ArenaAllocator.init(a);
+        defer request.deinit();
+        _ = try node.compatibilitySummaryForDirWithControl(request.allocator(), root, .{ .io = io });
+    }
+    const cached = node.compatibility_cache.get(root).?;
+    try std.testing.expectEqual(1, cached.external_paths.len);
+    try std.testing.expectEqualStrings(dependencies.paths.items[0], cached.external_paths[0]);
+    _ = try node.compatibilitySummaryForDirWithControl(a, root, .{ .io = io });
+    try std.testing.expect(cached == node.compatibility_cache.get(root).?);
+
     const before = try computeCompatibilitySignatureWithDependencies(a, io, root, &manifest, dependencies.paths.items, true);
     const changed = [_]f32{ 5, 6, 7, 8 };
     try tmp.dir.writeFile(io, .{ .sub_path = "weights.data", .data = std.mem.asBytes(&changed) });

@@ -25,10 +25,12 @@ const DType = @import("../backends/tensor.zig").DType;
 
 pub const Weights = struct {
     matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
+    draft: ?*@import("qwen4_graph.zig").Model = null,
     needs_dense_staging: bool = false,
     ple_cfg: u64 = 0,
     ple_scale: u64 = 0,
     ple_table: u64 = 0,
+    sharded_ple: bool = false,
 };
 
 fn matches(a: std.mem.Allocator, path: ?[]const u8, limit: usize, expected: []const u8) bool {
@@ -46,8 +48,67 @@ pub fn matchesRelease(a: std.mem.Allocator, man: *const Manifest) bool {
         matches(a, man.safetensors_index_path, 16 << 20, "d9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c");
 }
 
+// The checkpoint includes one unquantized draft layer. Its two expert
+// tensors contain 256 BF16 triples. The remaining allowance covers both
+// FCs, Q/K/V/O, three mixers, router, norms and the shared expert. The
+// embedding and vocabulary projection alias the target weights.
+// The first full-attention slot in the graph schedule. Draft weights have
+// their own dictionary and the draft view points at its own KV bank.
+pub const draft_attention_slot = 3;
+pub const draft_bytes = 256 * 3 * 2048 * 512 * 2 + (128 << 20);
+
+pub fn draftRequested() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_MTP");
+}
+
 pub const rows_per_shard = 1250028;
-pub const table_rows = 128 * rows_per_shard;
+const table_shards = 128;
+pub const table_rows = table_shards * rows_per_shard;
+pub const table_bytes: usize = table_rows * 128;
+const Bank = @import("../ops/cuda/mapped_readonly_bank.zig").Bank;
+const process_budget = &@import("../ops/cuda/allocation_budget.zig").process_device_allocations;
+
+pub const TablePlacement = enum { upload, lazy, prefault };
+
+pub fn tablePlacement() !TablePlacement {
+    const raw = @import("antfly_platform").env.getenv("ANTFLY_QWEN4_CUDA_PLE") orelse return .upload;
+    return std.meta.stringToEnum(TablePlacement, raw) orelse error.InvalidTablePlacement;
+}
+
+pub fn mappedTableBudget() usize {
+    // Independent page-aligned mappings can include partial pages at both ends.
+    return table_bytes + table_shards * (2 * std.heap.pageSize());
+}
+
+/// One owner per resident model. Each mapping is independent of the temporary
+/// safetensors reader and covers only its tensor plus the two boundary pages.
+pub const MappedTable = struct {
+    banks: [table_shards]Bank = undefined,
+    count: usize = 0,
+    charged: usize = 0,
+
+    fn append(self: *MappedTable, gpu: *Device, src: Source, prefault: bool) !u64 {
+        const mapping = src.mapping orelse return error.InvalidCheckpointTensor;
+        const offset = file.mappedSliceOffset(mapping.data, src.bytes) orelse return error.InvalidCheckpointTensor;
+        if (self.count >= table_shards or src.bytes.len != table_bytes / table_shards) return error.InvalidNgramTable;
+        const bank = (try Bank.openPrepaidBytes(mapping.fd, offset, src.bytes.len, &gpu.ctx.device_allocations, process_budget)) orelse return error.MappedWeightUnavailable;
+        self.banks[self.count] = bank;
+        self.count += 1;
+        self.charged += bank.charged_bytes;
+        if (prefault) {
+            var read = file.MmapRegion.SequentialRead.begin(bank.mapping, bank.data);
+            defer read.deinit();
+            read.populateForRead();
+        } else file.MmapRegion.adviseBytesRandom(bank.mapping);
+        return @intFromPtr(bank.data.ptr);
+    }
+
+    pub fn deinit(self: *MappedTable, gpu: *Device) void {
+        for (self.banks[0..self.count]) |*bank| bank.close(&gpu.ctx.device_allocations, process_budget);
+        self.* = .{};
+    }
+};
+
 // The two endpoints, mixers and shared expert are BF16. The router,
 // normalization and recurrent constants are widened once. Indexer q/k share
 // a single allocation. Only the bank currently being tiled needs a second copy.
@@ -100,24 +161,49 @@ const Source = struct {
     }
 };
 
+fn uniformInputScale(scales: []const f32) ?f32 {
+    for (scales[1..]) |scale| if (scale != scales[0]) return null;
+    return scales[0];
+}
+
+test "Qwen4 calibrated input reuse requires identical scales across the bank" {
+    try std.testing.expectEqual(@as(?f32, 0.25), uniformInputScale(&.{ 0.25, 0.25 }));
+    try std.testing.expectEqual(@as(?f32, null), uniformInputScale(&.{ 0.25, 0.25, 0.25000003 }));
+}
+
 const Loader = struct {
     a: std.mem.Allocator,
     arena: std.mem.Allocator,
     reader: *st.ShardedReader,
     gpu: *Device,
     result: Weights = .{},
+    q8_dense: bool = false,
+    mapped_table: ?*MappedTable = null,
+    prefault: bool = false,
+    draft: bool = false,
+    sequential_mapping: ?*file.MmapRegion = null,
     layer: ?usize = null,
 
     fn tensor(self: *Loader, suffix: []const u8, dtype: DType, encoding: st.Encoding, shape: []const i64) !Source {
         var buf: [256]u8 = undefined;
-        const name = if (self.layer) |l|
+        const name = if (self.draft)
+            try std.fmt.bufPrint(&buf, "{s}{s}", .{ if (self.layer == null) "mtp." else "mtp.layers.0.", suffix })
+        else if (self.layer) |l|
             try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.{s}", .{ l, suffix })
         else if (std.mem.eql(u8, suffix, "lm_head.weight")) suffix else try std.fmt.bufPrint(&buf, "model.language_model.{s}", .{suffix});
         const t = try self.reader.findTensorMeta(name);
         if (dtype != t.meta.dtype or encoding != t.meta.encoding or !std.mem.eql(i64, t.meta.shape, shape)) return error.InvalidCheckpointTensor;
         const raw = try t.reader.rawTensorBytes(name);
-        if (raw.len >= 65536) file.MmapRegion.adviseBytesSequential(raw);
-        return .{ .bytes = raw, .mapping = &t.reader.mmap_region.? };
+        // The generic sharded reader sets random access after the header.
+        // This resident loader scans whole banks, including 64 KiB scales.
+        // Switch at shard boundaries to avoid a fault per page and avoid
+        // splitting the mapping into one advice region per expert.
+        const mapping = &t.reader.mmap_region.?;
+        if (self.sequential_mapping != mapping) {
+            file.MmapRegion.adviseBytesSequential(mapping.data);
+            self.sequential_mapping = mapping;
+        }
+        return .{ .bytes = raw, .mapping = mapping };
     }
 
     fn put(self: *Loader, name: []const u8, matrix: Matrix) !void {
@@ -141,6 +227,16 @@ const Loader = struct {
         const raw = try self.gpu.allocate(src.bytes.len);
         try src.uploadTo(self.gpu, raw);
         const head = std.mem.eql(u8, name, "output.weight");
+        // Token embeddings need random row access. The shared expert uses
+        // BF16 GEMMs even for singleton steps. Keep both in their source layout.
+        if (self.q8_dense and (head or (n >= 256 and n < 248320 and !std.mem.endsWith(u8, name, "_shexp.weight")))) {
+            if (try self.gpu.tryPackQ8Dot(raw, k, n)) |matrix| {
+                const owned = try self.arena.create(@TypeOf(matrix));
+                owned.* = matrix;
+                if (!head) self.result.needs_dense_staging = true;
+                return self.put(name, .{ .p = 0, .q8_blocks = owned, .n = n, .k = k, .kind = .BF16 });
+            }
+        }
         if (k == 2048 and (head or n == 8192 or n == 12288)) {
             if (try self.gpu.tryPackBf16Weights(raw, k, n)) |matrix| {
                 const owned = try self.arena.create(@TypeOf(matrix));
@@ -284,14 +380,13 @@ const Loader = struct {
             // for a zero block. Signed scales and the reserved NaN are invalid.
             for (s.bytes) |code| if (code >= 0x7f) return error.InvalidQuantizationScale;
             @memcpy(scales[e * scales_per_expert ..][0..s.bytes.len], s.bytes);
-            w.release();
-            s.release();
             weight[e] = try self.scale(try std.fmt.bufPrint(&buf, pattern ++ "weight_scale_2", .{e}), &.{});
             input[e] = try self.scale(try std.fmt.bufPrint(&buf, pattern ++ "input_scale", .{e}), &.{});
         }
-        // Scalar scales can fault neighboring, already copied weights back
-        // into the page tables when a managed pull has warmed the file cache.
-        // This bank owns every byte needed below, including both scale arrays.
+        // Release the 144 MiB bank together, after gathering scalar scales.
+        // Discarding file ranges per expert also evicted adjacent projections
+        // from the OS cache just before the next bank needed them. Clean file
+        // pages are still reclaimable and the reader drops them on close.
         var shards = self.reader.readers.valueIterator();
         while (shards.next()) |shard| file.MmapRegion.adviseBytesDontNeed(shard.*.mmap_region.?.data);
         const w = try self.upload(values);
@@ -302,7 +397,40 @@ const Loader = struct {
         const tiled_s = try self.gpu.allocate(scales.len);
         try self.gpu.run(.pack_nvfp4_tiles, 256 * (n / 16), 1, 256, &.{ tiled_w, tiled_s, w, s, k / 64, 4 });
         try self.gpu.sync();
-        try self.put("ffn_" ++ proj ++ "_exps.weight", .{ .p = tiled_w, .block_scales = tiled_s, .input_scales = try self.upload(std.mem.asBytes(&input)), .weight_scales = try self.upload(std.mem.asBytes(&weight)), .k = k, .n = n, .experts = 256, .kind = .NVFP4 });
+        try self.put("ffn_" ++ proj ++ "_exps.weight", .{ .p = tiled_w, .block_scales = tiled_s, .input_scales = try self.upload(std.mem.asBytes(&input)), .uniform_input_scale = uniformInputScale(&input), .weight_scales = try self.upload(std.mem.asBytes(&weight)), .k = k, .n = n, .experts = 256, .kind = .NVFP4 });
+    }
+
+    fn loadDraft(self: *Loader) !void {
+        // The target and drafter share one allocation ledger. The private
+        // dictionary lets the layer use the ordinary full-attention adapter.
+        var d: Loader = .{ .a = self.a, .arena = self.arena, .reader = self.reader, .gpu = self.gpu, .draft = true };
+        inline for (.{ "token_embd.weight", "output.weight" }) |key|
+            try d.put(key, self.result.matrices.get(key) orelse return error.MissingTensor);
+        try d.mixer("output_hc", "hyper_connection_mixer");
+        try d.floats("hidden_norm", "pre_fc_norm_hidden.weight", &.{8192}, .add_one, .natural);
+        try d.floats("embedding_norm", "pre_fc_norm_embedding.weight", &.{2048}, .add_one, .natural);
+        try d.dense("hidden_fc", "fc_hidden.weight", 2048, 2048);
+        try d.dense("embedding_fc", "fc_embedding.weight", 2048, 2048);
+        const zeros: [4]f32 = @splat(0);
+        try d.put("broadcast", .{ .p = try d.upload(std.mem.asBytes(&zeros)), .k = 4, .kind = .F32 });
+        d.layer = draft_attention_slot;
+        try d.mixer("hc_attn", "attn_hyper_connection");
+        try d.mixer("hc_ffn", "mlp_hyper_connection");
+        try d.attention();
+        try d.floats("ffn_gate_inp.weight", "mlp.gate.weight", &.{ 256, 2048 }, .identity, .natural);
+        try d.floats("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight", &.{ 1, 2048 }, .identity, .natural);
+        inline for (.{ "gate", "up", "down" }, .{ 512, 512, 2048 }, .{ 2048, 2048, 512 }) |part, n, k|
+            try d.dense("ffn_" ++ part ++ "_shexp.weight", "mlp.shared_expert." ++ part ++ "_proj.weight", n, k);
+        inline for (.{ "gate_up", "down" }, .{ 1024, 2048 }, .{ 2048, 512 }) |part, n, k| {
+            const src = try d.tensor("mlp.experts." ++ part ++ "_proj", .bf16, .dense, &.{ 256, n, k });
+            const raw = try d.gpu.allocate(src.bytes.len);
+            try src.uploadTo(d.gpu, raw);
+            try d.put(part, .{ .p = raw, .n = n, .k = k, .experts = 256, .kind = .BF16 });
+        }
+        const draft = try self.arena.create(@import("qwen4_graph.zig").Model);
+        draft.* = .{ .modelopt = d.result };
+        self.result.draft = draft;
+        self.result.needs_dense_staging = self.result.needs_dense_staging or d.result.needs_dense_staging;
     }
 
     fn ple(self: *Loader) !void {
@@ -320,14 +448,18 @@ const Loader = struct {
         self.result.ple_cfg = try self.upload(std.mem.asBytes(&cfg));
         const sf = try self.scale(p ++ "ngram_embedding.weight_scale", &.{1});
         self.result.ple_scale = try self.upload(std.mem.asBytes(&sf));
-        const table = try self.gpu.allocate(@as(usize, table_rows) * 128);
-        for (0..128) |i| {
+        const table = if (self.mapped_table == null) try self.gpu.allocate(table_bytes) else 0;
+        var addresses: [table_shards]u64 = undefined;
+        for (0..table_shards) |i| {
             var buf: [100]u8 = undefined;
             const src = try std.fmt.bufPrint(&buf, p ++ "ngram_embedding.shard_{d}.weight", .{i});
             const data = try self.tensor(src, .u8, .e4m3fn, &.{ rows_per_shard, 128 });
-            try data.uploadTo(self.gpu, table + i * data.bytes.len);
+            if (self.mapped_table) |owner| {
+                addresses[i] = try owner.append(self.gpu, data, self.prefault);
+            } else try data.uploadTo(self.gpu, table + i * data.bytes.len);
         }
-        self.result.ple_table = table;
+        self.result.sharded_ple = self.mapped_table != null;
+        self.result.ple_table = if (self.result.sharded_ple) try self.upload(std.mem.asBytes(&addresses)) else table;
         try self.dense("ple_key.weight", "ple.key_proj.weight", 8192, 2048);
         try self.dense("ple_value.weight", "ple.value_proj.weight", 2048, 2048);
         inline for (.{ "key", "query", "conv" }) |part|
@@ -339,10 +471,25 @@ const Loader = struct {
 };
 
 pub fn load(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest, gpu: *Device) !Weights {
+    return loadDense(a, arena, man, gpu, false, false, null);
+}
+
+pub fn loadDense(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest, gpu: *Device, q8_dense: bool, draft: bool, owner: ?*MappedTable) !Weights {
     if (!matchesRelease(a, man)) return error.UnsupportedRelease;
     const reader = try st.ShardedReader.initAbsoluteWithOptions(a, man.safetensors_index_path.?, .{ .allow_e4m3fn = true });
     defer reader.deinit();
-    var l: Loader = .{ .a = a, .arena = arena, .reader = reader, .gpu = gpu };
+    const placement = if (owner != null) try tablePlacement() else TablePlacement.upload;
+    if (placement != .upload and !gpu.ctx.driver.supportsPageableWeightAddresses(gpu.ctx.device))
+        return error.UnsupportedCudaCapability;
+    var l: Loader = .{
+        .a = a,
+        .arena = arena,
+        .reader = reader,
+        .gpu = gpu,
+        .q8_dense = q8_dense,
+        .mapped_table = if (placement != .upload) owner else null,
+        .prefault = placement == .prefault,
+    };
     try l.dense("token_embd.weight", "embed_tokens.weight", 248320, 2048);
     try l.dense("output.weight", "lm_head.weight", 248320, 2048);
     try l.mixer("output_hc", "hyper_connection_mixer");
@@ -359,5 +506,6 @@ pub fn load(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest
             try l.experts(part, n, k);
         }
     }
+    if (draft) try l.loadDraft();
     return l.result;
 }

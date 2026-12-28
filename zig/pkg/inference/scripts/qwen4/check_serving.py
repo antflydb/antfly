@@ -234,17 +234,79 @@ def check_decode_lanes(url, model):
     print("Four rounds of concurrent F16 decode matched all serial responses.", flush=True)
 
 
+def check_mtp(url, model):
+    """Run with ANTFLY_QWEN4_CUDA_MTP=1 and the ModelOpt checkpoint."""
+    def request(prompt, limit, **overrides):
+        body = dict(model=model, backend="cuda", max_tokens=limit, temperature=0,
+                    messages=[dict(role="user", content=prompt)], reasoning_effort="off",
+                    prompt_cache=False, cache_dtype="f16")
+        body.update(overrides)
+        with generate(url, body) as response:
+            result = json.load(response)
+        choice = result["choices"][0]
+        return (choice["message"]["content"], choice["finish_reason"], result["usage"]), result.get("speculation")
+
+    # Include non-divisible tails, early EOS, repeated prefixes, code, and
+    # prompts long enough to use tiled prefill and split decode attention.
+    cases = [
+        ("What is the capital of Japan? Reply with just the city name.", 16),
+        ("Print the integers from 1 through 100, separated by commas.", 37),
+        ("Write Python that performs a binary search. Include tests.", 65),
+        ("A record has fields name and count. " * 75 + "Describe a schema and give five example records.", 42),
+    ]
+    cases.append(("请用中文描述如何设计分布式存储系统。", 39))
+    baseline = []
+    for text, limit in cases:
+        expected, _ = request(text, limit)
+        baseline.append(expected)
+        assert expected[0]
+        for k in (1, 2, 3):
+            actual, status = request(text, limit, speculation_policy="force", speculative_k=k)
+            assert status and status["decision"] == "forced", status
+            assert actual == expected, (k, actual, expected)
+        actual, status = request(text, limit, speculation_policy="auto", speculative_k=3)
+        assert status and status["policy"] == "auto", status
+        assert actual == expected, (actual, expected)
+
+    # Mix independently sized proposal chains on all four execution streams.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = [pool.submit(request, text, limit, speculation_policy="force", speculative_k=1 + i % 3)
+                   for i, (text, limit) in enumerate(cases[1:])]
+        for future, expected in zip(pending, baseline[1:]):
+            actual, status = future.result()
+            assert status and status["decision"] == "forced", status
+            assert actual == expected, (actual, expected)
+    text = cases[1][0]
+    for limit, policy, decision in [(2, "force", "disabled_unavailable"), (17, "off", "disabled_off")]:
+        expected, _ = request(text, limit)
+        actual, status = request(text, limit, speculation_policy=policy)
+        assert actual == expected and status["decision"] == decision, (actual, status)
+    expected, _ = request(text, 17, cache_dtype="fp8")
+    actual, status = request(text, 17, cache_dtype="fp8", speculation_policy="force")
+    assert actual == expected and status["decision"] == "disabled_unavailable", (actual, status)
+    try:
+        request(text, 17, speculative_k=4)
+    except HTTPError as err:
+        assert err.code == 400, err
+    else:
+        raise AssertionError("out-of-range MTP window was accepted")
+    print("Qwen4 MTP matched greedy text, finish reasons and usage for all windows and fallback cases.", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--mtp", action="store_true", help="Compare all bundled MTP windows with greedy F16 decode")
     parser.add_argument("--decode-lanes", action="store_true", help="Check four distinct concurrent requests against serial decode")
     parser.add_argument("comparisons", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.mtp:
+        check_mtp(args.url, args.model)
     if args.decode_lanes:
         check_decode_lanes(args.url, args.model)
-        if not args.comparisons:
-            raise SystemExit(0)
+    if (args.mtp or args.decode_lanes) and not args.comparisons:
+        raise SystemExit(0)
     check_efforts(args.url, args.model)
     cases = [check(args.url, args.model, comparison) for comparison in args.comparisons]
     if len(cases) >= 2:

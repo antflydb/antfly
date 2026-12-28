@@ -41,12 +41,23 @@ pub const State = struct {
         if (!config.prompt_lookup) return .{};
         if (config.draft_model != null or config.speculation_requested) return error.ConflictingDraftSources;
         if (config.speculative_k == 0 or config.speculative_k > @import("../runtime/root.zig").tier.memory.generation_max_speculative_k) return error.InvalidSpeculativeK;
+        return initVerifier(config, backend_limit, unavailable, false);
+    }
+
+    pub fn initMtp(config: generation.GenerationConfig, backend_limit: usize, unavailable: ?[]const u8) !State {
+        if (config.prompt_lookup or config.draft_model != null) return error.ConflictingDraftSources;
+        if (config.speculative_k == 0 or config.speculative_k > backend_limit or config.speculative_k >= max_rows) return error.InvalidSpeculativeK;
+        return initVerifier(config, backend_limit, unavailable, true);
+    }
+
+    fn initVerifier(config: generation.GenerationConfig, backend_limit: usize, unavailable: ?[]const u8, mtp: bool) State {
         const policy = config.speculation_policy;
         const reason = if (policy == .off) "speculation_policy_off" else if (config.max_tokens < 3) "output_too_short" else unavailable;
         return .{
             .limit = @min(config.speculative_k, backend_limit, max_rows - 1),
             .stats = .{
-                .draft_source = "prompt_lookup",
+                .draft_source = if (mtp) "mtp" else "prompt_lookup",
+                .mtp_enabled = mtp and reason == null,
                 .speculation_policy = policy,
                 .fallback_reason = reason,
                 .speculation_policy_decision = if (policy == .off) .disabled_off else if (reason != null) .disabled_unavailable else if (policy == .force) .forced else .active,
@@ -59,11 +70,11 @@ pub const State = struct {
     }
 
     pub fn hostBytes(self: *const State, capacity: usize) usize {
-        return if (self.enabled()) @sizeOf(lookup.Index) + capacity * @sizeOf(i64) else 0;
+        return if (self.enabled() and !self.stats.?.mtp_enabled) @sizeOf(lookup.Index) + capacity * @sizeOf(i64) else 0;
     }
 
     pub fn start(self: *State, a: std.mem.Allocator, prompt: []const i32, output_limit: usize) !void {
-        if (!self.enabled()) return;
+        if (!self.enabled() or self.stats.?.mtp_enabled) return;
         const index = try a.create(lookup.Index);
         errdefer a.destroy(index);
         self.history = try a.alloc(i64, prompt.len + output_limit);
@@ -83,9 +94,10 @@ pub const State = struct {
     }
 
     pub fn commit(self: *State, token: u32) void {
-        if (self.index == null) return;
-        self.history[self.len] = token;
-        self.len += 1;
+        if (self.index != null) {
+            self.history[self.len] = token;
+            self.len += 1;
+        }
         if (self.pending()) |expected| {
             std.debug.assert(expected == token);
             self.published += 1;
@@ -98,7 +110,7 @@ pub const State = struct {
     // The resident layouts have one fewer input row than output positions.
     // Reserve the final prediction for a bonus or a correction.
     pub fn propose(self: *State, remaining: usize) ?[]const u32 {
-        if (!self.enabled() or remaining < 2) return null;
+        if (!self.enabled() or self.index == null or remaining < 2) return null;
         std.debug.assert(self.pending() == null);
         const stats = &self.stats.?;
         const auto = stats.speculation_policy == .auto;
@@ -135,7 +147,19 @@ pub const State = struct {
         stats.rounds += 1;
         stats.device_verification_passes += 1;
         stats.verification_ns +|= platform.time.monotonicNs() -| self.started;
-        if (stats.speculation_policy == .auto and self.probe.slow(stats.rounds, stats.verification_ns +| stats.lookup_ns, stats.accepted_tokens + choices.len)) {
+        // An MTP probe cannot interleave ordinary decode without losing
+        // the shifted residual history. Stop low-yield windows instead.
+        // Allow borderline starts a second eight-round sample. Charge for
+        // actual proposals, including shortened windows. At steady state
+        // require 1.4, 1.6 or 1.8 commits per round for widths 1, 2 or 3.
+        const fixed_cost: usize = if (stats.rounds < 16) 5 else 6;
+        if (stats.mtp_enabled and stats.speculation_policy == .auto and stats.rounds >= 8 and
+            5 * (stats.accepted_tokens + choices.len) < fixed_cost * stats.rounds + stats.drafted_tokens)
+        {
+            stats.fallback_reason = "low_acceptance";
+            stats.speculation_policy_decision = .disabled_low_acceptance;
+            stats.adaptive_fallbacks += 1;
+        } else if (stats.speculation_policy == .auto and self.probe.slow(stats.rounds, stats.verification_ns +| stats.lookup_ns, stats.accepted_tokens + choices.len)) {
             stats.fallback_reason = "verification_cost";
             stats.speculation_policy_decision = .disabled_slow;
             stats.adaptive_fallbacks += 1;
@@ -217,4 +241,85 @@ test "resident prompt lookup auto stops after misses and drains choices after co
     slow.commit(slow.pending().?);
     try std.testing.expectEqual(2, slow.stats.?.accepted_tokens);
     try std.testing.expect(slow.pending() == null and slow.propose(10) == null);
+}
+
+test "Qwen4 MTP publishes corrections, bonuses and no speculative history" {
+    const a = std.testing.allocator;
+    const config: generation.GenerationConfig = .{ .speculation_requested = true, .speculation_policy = .force, .speculative_k = 3, .max_tokens = 16 };
+    var state = try State.initMtp(config, 3, null);
+    defer state.deinit(a);
+    try state.start(a, &.{ 1, 2, 3 }, 16);
+    try std.testing.expect(state.enabled() and state.stats.?.mtp_enabled);
+    try std.testing.expectEqual(0, state.hostBytes(20));
+    try std.testing.expect(state.propose(4) == null and state.index == null);
+    try std.testing.expectError(error.InvalidSpeculativeState, state.verified(&.{ 1, 2 }, &.{ 2, 3 }));
+    try state.verified(&.{ 1, 2, 3 }, &.{ 1, 7 });
+    state.commit(1);
+    try std.testing.expectEqual(7, state.pending().?);
+    state.commit(7);
+    try state.verified(&.{8}, &.{ 8, 9 });
+    state.commit(8);
+    state.commit(9);
+    try std.testing.expect(state.pending() == null);
+    try std.testing.expectEqual(2, state.stats.?.matched_draft_tokens);
+    try std.testing.expectEqual(1, state.stats.?.correction_tokens);
+    try std.testing.expectEqual(1, state.stats.?.bonus_tokens);
+    try std.testing.expectEqual(0, state.len);
+    try std.testing.expectError(error.InvalidSpeculativeK, State.initMtp(config, 2, null));
+    var invalid = config;
+    invalid.prompt_lookup = true;
+    try std.testing.expectError(error.ConflictingDraftSources, State.initMtp(invalid, 3, null));
+    const unavailable = try State.initMtp(config, 3, "fp8_cache");
+    try std.testing.expect(!unavailable.enabled() and !unavailable.stats.?.mtp_enabled);
+}
+
+test "Qwen4 automatic MTP abandons low acceptance after publishing the last correction" {
+    var state = try State.initMtp(.{ .speculation_requested = true, .speculative_k = 2, .max_tokens = 32 }, 3, null);
+    for (0..8) |_| {
+        try std.testing.expect(state.enabled());
+        state.stats.?.drafted_tokens += 2;
+        try state.verified(&.{ 1, 2 }, &.{3});
+        state.commit(state.pending().?);
+    }
+    try std.testing.expect(!state.enabled() and state.pending() == null);
+    try std.testing.expectEqual(8, state.stats.?.correction_tokens);
+    try std.testing.expectEqual(1, state.stats.?.adaptive_fallbacks);
+}
+
+test "Qwen4 single draft auto probe tolerates corrections" {
+    var state = try State.initMtp(.{ .speculation_requested = true, .speculative_k = 1, .max_tokens = 32 }, 3, null);
+    for (0..8) |i| {
+        state.stats.?.drafted_tokens += 1;
+        try state.verified(&.{1}, if (i % 4 == 0) &.{3} else &.{ 1, 2 });
+        while (state.pending()) |id| state.commit(id);
+    }
+    try std.testing.expect(state.enabled());
+    try std.testing.expectEqual(6, state.stats.?.bonus_tokens);
+    try std.testing.expectEqual(2, state.stats.?.correction_tokens);
+}
+
+test "Qwen4 adaptive MTP charges only the proposals issued" {
+    var state = try State.initMtp(.{ .speculation_requested = true, .speculative_k = 3, .max_tokens = 32 }, 3, null);
+    for (0..8) |i| {
+        const n: usize = if (i % 4 == 0) 3 else 1;
+        const proposal = [_]u32{ 1, 2, 3 };
+        state.stats.?.drafted_tokens += n;
+        try state.verified(proposal[0..n], if (i % 4 == 1) &.{5} else &.{ 1, 4 });
+        while (state.pending()) |id| state.commit(id);
+    }
+    try std.testing.expect(state.enabled());
+    try std.testing.expectEqual(12, state.stats.?.drafted_tokens);
+    try std.testing.expectEqual(14, state.stats.?.accepted_tokens);
+}
+
+test "Qwen4 automatic MTP extends a borderline probe then retires it" {
+    var state = try State.initMtp(.{ .speculation_requested = true, .speculative_k = 2, .max_tokens = 64 }, 3, null);
+    for (0..16) |i| {
+        try std.testing.expect(state.enabled());
+        state.stats.?.drafted_tokens += 2;
+        try state.verified(&.{ 1, 2 }, if (i % 2 == 0) &.{3} else &.{ 1, 3 });
+        while (state.pending()) |id| state.commit(id);
+    }
+    try std.testing.expect(!state.enabled());
+    try std.testing.expectEqual(24, state.stats.?.accepted_tokens);
 }

@@ -74,6 +74,64 @@ python3 "$bench" --engine vllm --model "$model" --runs 3 --prompt-seed qwen4-nvf
 
 To include four simultaneous 9K prompts, start the native worker with `--max-work-units 96` and add `--concurrent-long` to both benchmark commands. Both engines receive the same four seeded prompts. Each concurrent reply is checked against its serial replay.
 
+### Experimental ModelOpt decode options
+
+On GB10, set these environment variables on the HTTP server **before loading the model**. The defaults use uploaded weights, BF16 dense projections and ordinary decoding. They apply to the Qwen4 ModelOpt inference adapter. Training and GGUF loading keep their existing weight paths.
+
+* `ANTFLY_QWEN4_CUDA_PLE=upload|prefault|lazy` selects storage for the 19.07 GiB E4M3 n-gram table. The default `upload` copies the table into one CUDA allocation. Both mapped modes require Linux with CUDA pageable memory access through host page tables. Keep the checkpoint files immutable for the lifetime of the worker. Unsupported devices reject mapped loads. The worker maps the 128 shards read-only and uploads a 1 KiB pointer directory. The `prefault` mode asks Linux to populate the mappings at load time. The `lazy` mode faults pages on demand, so the first lookup of a row may block on disk. Both modes reserve the full table plus page rounding in the host budget. Pages remain reclaimable.
+* `ANTFLY_QWEN4_CUDA_Q8_DENSE=1` packs eligible dense BF16 matrices and the vocabulary head as signed 8-bit weights with one FP16 scale per 32 values. Prefill reconstructs the rounded weights into shared BF16 staging space. Decode quantizes activations per 32 values and uses integer dot products with FP32 accumulation. The calibrated NVFP4 experts stay intact. **This is lossy**. Compare quality against the ordinary BF16 target before enabling it for a workload.
+* `ANTFLY_QWEN4_CUDA_MTP=1` loads the checkpoint's draft layer. It shares input embeddings and the target head and adds a separate BF16 expert bank. Requests without speculation options still use ordinary greedy decoding. Set `speculation_policy` to `force` to exercise every eligible window, `auto` for adaptive windows, or `off` to disable drafting. Set `speculative_k` to 1 (default), 2, or 3. Each window includes one additional target prediction. Use `cache_dtype: "f16"`. FP8, attention matching, short prompts without verification workspace, and output limits below three fall back to ordinary decoding.
+* `ANTFLY_QWEN4_CUDA_MTP_SHORTLIST=1` limits draft scoring to the first 65,536 vocabulary rows. This can reduce acceptance for languages and domains poorly represented in that range. Every verification uses all 248,320 target logits.
+
+The routed NVFP4 projection checks input scales across every expert at load time. When both gate and up banks share one scale, the ungrouped path packs each token once and runs both projections in a single launch. Each matrix retains its own expert weight scales. Nonuniform banks use separate calibrated packing and projection. The grouped prefill path is unchanged.
+
+On a dedicated CUDA worker, set `ANTFLY_INFERENCE_REQUIRED_BACKEND=cuda` at startup. This disables fallback to other backends. An explicit CUDA generation request then reuses the worker's CUDA-only compatibility assessment. A worker with multiple backend candidates still needs a separate assessment for the explicit selection. The compatibility cache checks the complete shard-index digest before reusing the list of files and rechecks each file's identity on every request.
+
+The drafter pairs each target residual with the next token. It owns an independent KV bank. Verification reads the committed convolution rings and recurrent matrices without modifying them. It saves the projection inputs for each layer. Once the target choices are known, it replays only the committed input prefix through the rings and recurrent updates. The correction or bonus becomes the next anchor. The next draft window overwrites stale KV beyond the accepted prefix. Compare MTP to greedy decoding with **the same dense precision**.
+
+With `auto`, the draft chain stops growing when the product of the selected draft probabilities drops below 0.35. This heuristic uses the draft vocabulary, including any shortlist. The target still checks the last proposed token. Starting at round eight, the worker stops drafting for the rest of the request if cumulative committed tokens per round fall below `1.0 + 0.2 × mean proposals per round`. Starting at round 16 the threshold rises to `1.2 + 0.2 × mean proposals per round`. Shortened chains count at their actual length. Fixed windows bypass these checks.
+
+Run the HTTP parity check against a server with MTP loaded. It compares ordinary, adaptive and fixed windows on English, Chinese and code prompts, including concurrent requests, short tails, EOS and fallbacks. It also checks rejection of unsupported window lengths. Pass `--reference-cubin PATH` to `check_nvfp4.py` to compare the preview kernels and multi-row attention against a frozen single-step artifact.
+
+```sh
+python3 zig/pkg/inference/scripts/qwen4/check_serving.py --mtp --model RadixArk/Qwen4-35B-A3B-NVFP4
+```
+
+#### GB10 kernel and placement follow-up, December 28, 2026
+
+On the same 15 prompts described below, the new Q8 kernels with the uploaded table and fixed two-token drafting improved decode on 15/15 prompts. Median paired decode throughput rose 1.9% and total time fell 1.0%. Median paired first-text latency increased 1.9%. Basalt with MTP still won all 15 total-time comparisons. These are separate runs on shared hardware. Differences of a few percent warrant repetition.
+
+| Table placement and build | Decode (tokens/s) | First text (ms) | Total (s) | Peak NVML (GiB) |
+|---|---|---|---|---|
+| Upload, previous kernels | 82.89 / 78.59 / 78.06 | 161.4 / 274.7 / 682.7 | 1.698 / 1.902 / 2.316 | 42.67 |
+| Upload, new kernels | 85.14 / 81.09 / 79.58 | 162.9 / 280.0 / 696.3 | 1.658 / 1.852 / 2.311 | 42.66 |
+| Lazy, previous kernels | 53.63 / 50.60 / 54.59 | 185.1 / 305.4 / 714.7 | 2.549 / 2.823 / 3.058 | 23.59 |
+| Prefault, new kernels after memory pressure | 42.86 / 44.50 / 47.77 | 167.5 / 309.4 / 696.2 | 3.135 / 3.215 / 3.353 | 23.59 |
+
+The mapped modes moved 19.07 GiB out of CUDA allocations. The worker's checkpoint mappings reached 143 MiB RSS during the lazy run. The prefault run retained 14.75–15.42 GiB during the first measured pass after other activity during the untimed load. Unmapped file-cache pages are outside worker RSS. The prefault result measures a partially reclaimed table. On a later greedy pass over the same prompts, throughput was within 0.1% of the previous uploaded greedy baseline. Keep `upload` for latency-sensitive serving. Both mapped modes matched the previous Q8 greedy outputs, including finish reasons and token counts.
+
+The paired NVFP4 kernel and the uniform activation packer matched the separate projections bit for bit on GB10. In isolated timing, gate and up for three input tokens with distinct routes took 132.01 µs combined, down from 138.41 µs. The 8,192-input, 260-output Q8 projection took 13.35 µs for three tokens, down from 14.20 µs. The timings use six alternating samples for dense projections and eight for experts, with changing weight addresses. The checked-in `check_nvfp4.py` tests the arithmetic, sharded lookup, and real model mapping boundaries when `--model` is supplied.
+
+#### Previous single-stream GB10 measurements, December 28, 2026
+
+Five greedy English essay prompts per length generated 128 tokens each with reasoning and prompt caching off, F16 KV, and a warm resident model. Antfly used the dedicated CUDA worker, loaded the draft weights for all rows and used the optional shortlist for drafting. The earlier adaptive rows used `speculation_policy="auto"`, `speculative_k=3` and a single acceptance threshold of `1.25 + 0.25 × mean proposals per round` starting at round eight. Rates are medians of 127 tokens divided by the time between first and last text. Total time includes the whole HTTP response. Each cell gives results for 128, 512 and 1,792 input tokens.
+
+| Configuration | Decode (tokens/s) | First text (ms) | Total (s) | Peak NVML (GiB) |
+|---|---|---|---|---|
+| Basalt MTP | 103.61 / 110.61 / 109.77 | 183.0 / 290.7 / 537.3 | 1.418 / 1.439 / 1.693 | 20.65 |
+| Basalt no draft | 72.96 / 72.74 / 71.55 | 177.2 / 281.5 / 523.1 | 1.918 / 2.029 / 2.298 | 20.13 |
+| Q8 forced k=2 | 82.89 / 78.59 / 78.06 | 161.4 / 274.7 / 682.7 | 1.698 / 1.902 / 2.316 | 42.67 |
+| Q8 adaptive k≤3 | 79.03 / 81.81 / 75.25 | 162.2 / 274.5 / 684.0 | 1.776 / 1.833 / 2.387 | 42.67 |
+| Q8 forced k=3 | 85.69 / 80.13 / 75.07 | 160.9 / 275.6 / 685.5 | 1.646 / 1.866 / 2.382 | 42.67 |
+| Q8 no draft | 57.31 / 56.88 / 54.71 | 159.7 / 271.9 / 677.1 | 2.379 / 2.508 / 3.010 | 42.66 |
+| BF16 forced k=2 | 68.85 / 64.17 / 63.32 | 160.6 / 276.1 / 690.0 | 2.012 / 2.263 / 2.711 | 43.97 |
+| BF16 adaptive k≤3 | 69.90 / 65.28 / 62.00 | 160.7 / 275.8 / 689.4 | 1.981 / 2.229 / 2.755 | 43.97 |
+| BF16 no draft | 43.31 / 42.96 / 41.71 | 159.0 / 271.0 / 680.3 | 3.094 / 3.232 / 3.740 | 43.96 |
+
+The Basalt controls used the same input IDs and RadixArk checkpoint in separate runs on this GB10. [Basalt 80ce230](https://github.com/jesdga95/basalt/tree/80ce230e519399bc3e42d66bbbfe23662d0e6842) repacks dense weights into Q6_K and Q8_0 and holds its Q8_0 n-gram table in host memory. Antfly keeps the source E4M3 table on the device. Peak NVML readings exclude host allocations and cannot establish total memory use on GB10.
+
+At each precision, every MTP configuration preserved all 15 ordinary timed responses byte for byte. Q8 changed all 15 essays relative to BF16. The four short factual checks passed in each configuration. These checks do not establish equivalent model quality.
+
 ## Fine-tune the vocabulary head on GB10
 
 The trainer fits a text LoRA adapter for the BF16 `lm_head` of `RadixArk/Qwen4-35B-A3B-NVFP4`. The native CUDA decoder computes the hidden state that predicts each token of the final assistant reply, including the turn-end token. It uses the serving chat template with reasoning off and teacher-forces the reply through the frozen decoder. Prompt plus reply must fit the 2,048-position F16 cache. The Zig trainer updates both FP32 adapter matrices with the repository’s CUDA training kernels and cuBLASLt. Training and merging require no Python packages.

@@ -68,6 +68,7 @@ pub const Runtime = struct {
     long_prefills: PrefillQueue,
     long_prefill_gate: std.atomic.Mutex,
     model: core.Model,
+    mapped_table: core.nvfp4.MappedTable,
     resident_bytes: usize,
 
     // A captured batch embeds every participant's device addresses. Use an
@@ -78,6 +79,8 @@ pub const Runtime = struct {
         id: u64,
         slot: u3,
         single: ?*anyopaque = null,
+        replay_graphs: [core.execution_streams]?*anyopaque = @splat(null),
+        draft_graphs: [core.execution_streams]?*anyopaque = @splat(null),
         verify_graphs: [core.execution_streams - 1]?*anyopaque = @splat(null),
         batch: ?*anyopaque = null,
         members: [max_active_requests]u64 = @splat(0),
@@ -87,6 +90,8 @@ pub const Runtime = struct {
         step: ?resident_plan.Step = null,
 
         fn deinit(self: *RequestGraphs) void {
+            for (self.replay_graphs) |exec| self.graph.gpu.ctx.destroyGraphExec(exec);
+            for (self.draft_graphs) |exec| self.graph.gpu.ctx.destroyGraphExec(exec);
             for (self.verify_graphs) |exec| self.graph.gpu.ctx.destroyGraphExec(exec);
             self.graph.gpu.ctx.destroyGraphExec(self.single);
             self.graph.gpu.ctx.destroyGraphExec(self.batch);
@@ -98,29 +103,76 @@ pub const Runtime = struct {
             return self.graph.gpu.token(self.single, prediction);
         }
 
+        fn draft(self: *RequestGraphs, lookup: *Lookup, base: usize, previous: usize, count: usize, workspace: u64) !usize {
+            const graph = self.graph;
+            const gpu = graph.gpu;
+            if (previous == 0 or previous > base or count == 0 or count >= core.execution_streams or base + count >= graph.capacity)
+                return error.InvalidSpeculativeState;
+            lookup.started = clock.monotonicNs();
+            const position: u32 = @intCast(base - previous);
+            errdefer gpu.drainOrRestart();
+            try gpu.upload(workspace, std.mem.asBytes(&position));
+            var issued: usize = 0;
+            for (0..count) |i| {
+                if (i > 0 and lookup.stats.?.speculation_policy == .auto and !try graph.extendDraft(workspace, i == 1)) break;
+                issued += 1;
+                const rows: u32 = if (i == 0) @intCast(previous) else 1;
+                if (rows > core.execution_streams) {
+                    // Initial prompt KV is built just once.
+                    try graph.draftForward(workspace, rows);
+                    continue;
+                }
+                const exec = &self.draft_graphs[rows - 1];
+                if (exec.* == null) {
+                    try gpu.beginCapture();
+                    graph.draftForward(workspace, rows) catch |err| {
+                        gpu.abortCapture();
+                        return err;
+                    };
+                    exec.* = try gpu.endCapture();
+                }
+                try gpu.ctx.launchGraph(exec.*);
+            }
+            lookup.stats.?.drafted_tokens += issued;
+            return issued;
+        }
+
         fn verify(self: *RequestGraphs, lookup: *Lookup, proposed: []const u32, base: usize, checkpoint: DeviceBuffer) !void {
             const graph = self.graph;
             const gpu = graph.gpu;
             const rows = proposed.len + 1;
-            if (rows > core.execution_streams or base + rows > graph.capacity or graph.external_kv == 0)
+            if (rows < 2 or rows > core.execution_streams or base + rows > graph.capacity or graph.external_kv == 0)
                 return error.InvalidSpeculativeState;
             const exec = &self.verify_graphs[rows - 2];
             if (exec.* == null) exec.* = try graph.captureVerification(@intCast(rows));
             const state: DeviceBuffer = .{ .ptr = graph.states, .len = Decode.stateBytes(0), .borrowed = true };
             const first = (base + 1) * 4;
-            try gpu.upload(graph.tokens + first, std.mem.sliceAsBytes(proposed));
-            try checkpoint.copyFromDevice(&gpu.ctx, state, state.len);
-            try gpu.ctx.launchGraph(exec.*);
             var choices: [core.execution_streams]u32 = undefined;
             const predictions: DeviceBuffer = .{ .ptr = graph.predictions + first, .len = rows * 4, .borrowed = true };
+            const preview = graph.replay_inputs != 0;
             errdefer gpu.drainOrRestart();
+            if (!preview) {
+                try gpu.upload(graph.tokens + first, std.mem.sliceAsBytes(proposed));
+                try checkpoint.copyFromDevice(&gpu.ctx, state, state.len);
+            }
+            try gpu.ctx.launchGraph(exec.*);
+            if (preview) {
+                // The shifted draft cursor writes proposal i to reference[base+i].
+                // Read it alongside the target choices after a single graph launch.
+                const ids: DeviceBuffer = .{ .ptr = graph.reference + base * 4, .len = proposed.len * 4, .borrowed = true };
+                try ids.copyIndexMetadataToHost(&gpu.ctx, std.mem.sliceAsBytes(lookup.proposals[0..proposed.len]));
+            }
             try predictions.copyIndexMetadataToHost(&gpu.ctx, std.mem.sliceAsBytes(choices[0..rows]));
             try gpu.sync();
             const count = verifiedRows(proposed, choices[0..rows]);
-            if (count < rows) {
-                // KV is append-only. Restore just the recurrent matrices,
-                // convolution rings and cursor, then replay accepted inputs.
-                // Stale KV beyond the cursor is overwritten before any read.
+            if (preview) {
+                // KV is append-only. Commit just the rings and recurrent
+                // matrices, even on a full match. No checkpoint is needed.
+                const replay = &self.replay_graphs[count - 1];
+                if (replay.* == null) replay.* = try graph.captureReplay(@intCast(count));
+                try gpu.ctx.launchGraph(replay.*);
+                try gpu.sync();
+            } else if (count < rows) {
                 try state.copyFromDevice(&gpu.ctx, checkpoint, state.len);
                 const position: u32 = @intCast(base);
                 try gpu.upload(graph.pos, std.mem.asBytes(&position));
@@ -191,6 +243,10 @@ pub const Runtime = struct {
             initialized += 1;
             if (device.ctx.ctx != self.devices[0].ctx.ctx) return error.InvalidCudaState;
         }
+        self.mapped_table = .{};
+        // Construction has no graph readers. Roll back partial maps while
+        // the allocating context and its accounting ledger are still live.
+        errdefer self.mapped_table.deinit(&self.devices[0]);
         self.batch_gate = .unlocked;
         self.batch_execution = .init;
         self.pending_decode = null;
@@ -203,7 +259,7 @@ pub const Runtime = struct {
         self.model = if (manifest.usesGgufWeights())
             try core.Model.load(threaded.io(), allocator, self.arena.allocator(), manifest.gguf_path.?, &self.devices[0])
         else
-            .{ .modelopt = try core.nvfp4.load(allocator, self.arena.allocator(), manifest, &self.devices[0]) };
+            .{ .modelopt = try core.nvfp4.loadDense(allocator, self.arena.allocator(), manifest, &self.devices[0], @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_Q8_DENSE"), core.nvfp4.draftRequested(), &self.mapped_table) };
         if (self.model == .modelopt and self.model.modelopt.needs_dense_staging) {
             for (&self.devices) |*device| {
                 device.dense_staging = try device.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
@@ -217,6 +273,10 @@ pub const Runtime = struct {
         errdefer if (self.planned) |planned| planned.destroy(allocator);
         self.resident_bytes = 0;
         for (&self.devices) |*device| self.resident_bytes += device.ctx.device_allocations.snapshot().physical_live;
+        // The device boundary budget includes mapped banks. The managed
+        // session already retains their page charge on the host tier.
+        self.resident_bytes = try std.math.sub(usize, self.resident_bytes, self.mapped_table.charged);
+        std.log.info("Qwen4 mapped read-only weight bytes={d}", .{self.mapped_table.charged});
         std.log.info("loaded Qwen4 native CUDA graph on SM121 with {d} resident bytes and up to {d} FP8 context positions", .{ self.resident_bytes, core.fp8_max_ctx });
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -332,6 +392,10 @@ pub const Runtime = struct {
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         if (self.planned) |planned| planned.destroy(self.allocator);
+        if (self.mapped_table.count != 0) {
+            for (&self.devices) |*device| device.drainOrRestart();
+            self.mapped_table.deinit(&self.devices[0]);
+        }
         for (&self.devices) |*device| device.deinit();
         self.arena.deinit();
         self.allocator.destroy(self);
@@ -426,7 +490,7 @@ pub const Pipeline = struct {
         if (config.temperature != 0 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.repetition_penalty != 1 or
             config.grammar != null or config.token_observer != null or config.cache_compaction_ratio != null or
             config.kv_cache_mode != .exact_hybrid or config.prompt_cache_enabled or config.prompt_cache_key != null or config.draft_model != null or
-            config.speculation_requested or config.ignore_eos) return error.UnsupportedQwen4Request;
+            (config.speculation_requested and (resident.model != .modelopt or resident.model.modelopt.draft == null)) or config.ignore_eos) return error.UnsupportedQwen4Request;
         const fp8 = if (config.cache_dtype) |dtype| blk: {
             if (std.mem.eql(u8, dtype, "fp8")) break :blk true;
             if (std.mem.eql(u8, dtype, "f16")) break :blk false;
@@ -491,17 +555,23 @@ pub const Pipeline = struct {
         const plan = self.match_plan;
         const session = self.session.withAdmissionControl(self.control);
         const started = clock.monotonicNs();
-        var lookup = try Lookup.init(config, core.execution_streams - 1, if (plan != null)
+        const unavailable: ?[]const u8 = if (plan != null)
             "attention_matching"
         else if (layout.fp8)
             "fp8_cache"
         else if (!Decode.canBatch(layout))
             "short_prompt"
         else
-            null);
+            null;
+        var lookup = if (config.speculation_requested)
+            try Lookup.initMtp(config, core.execution_streams - 1, unavailable)
+        else
+            try Lookup.init(config, core.execution_streams - 1, unavailable);
+        const mtp = config.speculation_requested and lookup.enabled();
         defer lookup.deinit(self.allocator);
         const metadata = (layout.capacity + 1) * 4 + lookup.hostBytes(layout.capacity + 1);
-        const checkpoint_bytes = if (lookup.enabled()) Decode.stateBytes(0) else 0;
+        const checkpoint_bytes = if (lookup.enabled() and !mtp) Decode.stateBytes(0) else 0;
+        const rollback_bytes = checkpoint_bytes + if (mtp) Decode.kvBytes(layout.capacity) + 256 + Decode.replay_bytes + 255 else 0;
         const separate_scratch = layout.fp8 and self.resident.model == .modelopt and self.ids.len > layout.rows;
         // Queue before reserving prefill memory. Keep the FIFO turn through
         // scratch release so the next request sees the returned capacity.
@@ -523,7 +593,7 @@ pub const Pipeline = struct {
                     }
                 }
             }
-            break :admit try session.admitRetainedStateWithWorkspace(metadata, layout.state, layout.total() - layout.state + checkpoint_bytes + if (plan) |p| p.extraBytes() else 0);
+            break :admit try session.admitRetainedStateWithWorkspace(metadata, layout.state, layout.total() - layout.state + rollback_bytes + if (plan) |p| p.extraBytes() else 0);
         };
         defer permit.deinit();
         try lookup.start(self.allocator, self.ids, output_limit);
@@ -543,13 +613,19 @@ pub const Pipeline = struct {
         }
         defer if (bank != 0) gpu.free(bank);
         const inline_scratch = if (separate_scratch) 0 else layout.scratch;
-        const slab = try gpu.allocateWithPurpose(layout.total() - layout.scratch + inline_scratch + checkpoint_bytes, .command_workspace);
+        const slab = try gpu.allocateWithPurpose(layout.total() - layout.scratch + inline_scratch + rollback_bytes, .command_workspace);
         const checkpoint: DeviceBuffer = .{ .ptr = slab + layout.total(), .len = checkpoint_bytes, .borrowed = true };
         defer gpu.free(slab);
         var scratch = if (separate_scratch) try gpu.allocateWithPurpose(layout.scratch, .command_workspace) else slab;
         defer if (separate_scratch and scratch != 0) gpu.free(scratch);
         var graph = layout.bindWithState(gpu, &self.resident.model, scratch, slab + inline_scratch, false);
         graph.external_kv = bank;
+        graph.retain_hidden = mtp;
+        const draft_workspace = std.mem.alignForward(u64, checkpoint.ptr + checkpoint.len, 256);
+        if (mtp) {
+            graph.replay_inputs = draft_workspace + 256 + Decode.kvBytes(layout.capacity);
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_MTP_SHORTLIST")) graph.draft_vocab = 65536;
+        }
         graph.dense_staging = gpu.dense_staging;
         if (cache) |*owner| graph.history_hooks = .{ .context = owner, .after_rotary = afterRotary };
         defer gpu.drainOrRestart();
@@ -587,10 +663,10 @@ pub const Pipeline = struct {
             }
             // ANTFLY_QWEN4_DUMP=1 prints stage statistics, which needs the
             // prefill to run rather than be captured.
-            if ((self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) or
+            if ((self.resident.model == .modelopt and (!layout.fp8 or self.ids.len < core.nvfp4_group_min_rows)) or
                 @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_DUMP"))
             {
-                // This short, request-specific graph would execute only once.
+                // The final prompt packet executes only once per request.
                 try graph.forward(remaining);
                 break :blk try gpu.awaitToken(graph.predictions + self.ids.len * 4);
             }
@@ -650,6 +726,14 @@ pub const Pipeline = struct {
             try self.check();
             const id: i32 = if (index == 0) first else blk: {
                 if (lookup.pending()) |id| break :blk @intCast(id);
+                if (mtp and lookup.enabled() and output_limit - index >= 2) {
+                    const base = self.ids.len + index - 1;
+                    const previous = if (index == 1) self.ids.len else lookup.count;
+                    const count = @min(lookup.limit, output_limit - index - 1);
+                    const issued = try graphs.draft(&lookup, base, previous, count, draft_workspace);
+                    try graphs.verify(&lookup, lookup.proposals[0..issued], base, checkpoint);
+                    break :blk @intCast(lookup.pending().?);
+                }
                 if (lookup.propose(output_limit - index)) |proposal| {
                     try graphs.verify(&lookup, proposal, self.ids.len + index - 1, checkpoint);
                     break :blk @intCast(lookup.pending().?);
@@ -657,7 +741,7 @@ pub const Pipeline = struct {
                 const before = lookup.ordinaryStart(index);
                 defer lookup.ordinaryEnd(before);
                 const prediction = graph.predictions + (self.ids.len + index) * 4;
-                if (!graph.shared_kv and Decode.canBatch(layout) and self.control.io != null and @popCount(self.resident.available.load(.acquire)) < max_active_requests - 1)
+                if (!mtp and !graph.shared_kv and Decode.canBatch(layout) and self.control.io != null and @popCount(self.resident.available.load(.acquire)) < max_active_requests - 1)
                     break :blk try self.resident.nextToken(&graphs, prediction, self.control.io.?);
                 break :blk try graphs.singleToken(prediction);
             };
@@ -686,6 +770,14 @@ pub const Pipeline = struct {
         }
         var result = try finishResult(self.allocator, &output.bytes, &thought.bytes, &ids, self.ids.len, reason);
         result.speculative = lookup.stats;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING")) {
+            std.log.info("Qwen4 prompt={d} output={d} prefill_us={d} decode_us={d}", .{
+                self.ids.len, result.tokens_used, (decoded_at -| started) / std.time.ns_per_us, (clock.monotonicNs() -| decoded_at) / std.time.ns_per_us,
+            });
+            if (lookup.stats) |stats| std.log.info("Qwen4 draft={s} rounds={d} proposed={d} matched={d} bonuses={d} corrections={d}", .{
+                stats.draft_source, stats.rounds, stats.drafted_tokens, stats.matched_draft_tokens, stats.bonus_tokens, stats.correction_tokens,
+            });
+        }
         result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
         return result;
     }

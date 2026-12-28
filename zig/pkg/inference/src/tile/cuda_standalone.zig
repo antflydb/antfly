@@ -295,6 +295,8 @@ pub const routed_block_scaled_matvec_entries = .{
     .mxfp8 = "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
     .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
     .quantize_nvfp4_calibrated = "antfly_quantize_bf16_routed_e2m1_e4m3_calibrated",
+    .pack_uniform_e2m1 = "antfly_quantize_bf16_e2m1_e4m3_uniform",
+    .routed_nvfp4_pair = "antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120",
     .quantize_nvfp4_routes = "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
     .quantize_nvfp4_w2304_compact8 = "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
     .quantize_nvfp4_w1152_quad = "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
@@ -358,6 +360,7 @@ pub const dense_bf16_matvec_entries = .{
     .packed_int8_bf16_3072 = "antfly_dense_interleaved_int8_matvec_bf16_3072",
     .segmented_int8_bf16_2304 = "antfly_dense_interleaved_int8_segmented_matvec_bf16_2304",
     .pack_q8_blocks = "antfly_pack_interleaved_q8_block_matvec_tiles",
+    .q8_blocks_dp4a_rows_f32 = "antfly_interleaved_q8_blocks_dp4a_rows_f32",
     .restore_q8_blocks = "antfly_restore_q8_block_tiles_bf16",
     .packed_q8_bf16_2304 = "antfly_dense_interleaved_q8_block_matvec_bf16_2304",
     .packed_q8_bf16_3072 = "antfly_dense_interleaved_q8_block_matvec_bf16_3072",
@@ -373,6 +376,7 @@ pub const dense_bf16_matvec_entries = .{
     .packed_bf16_f32_rows_2048 = "antfly_dense_packed_bf16_f32_rows_2048",
     .count_adaptive_spills = "antfly_count_adaptive_bf16_spill_tiles",
     .pack_adaptive = "antfly_pack_adaptive_bf16_tiles",
+    .indexed_bf16_matvec_f32 = "antfly_indexed_bf16_matvec_f32",
     .shared_expert_f32 = "antfly_dense_bf16_shared_expert_f32",
 };
 pub const dense_bf16_matvec = nativeProfile("dense_bf16_matvec", "dense_bf16_matvec.ptx", "dense_bf16_matvec.cu", 80, dense_bf16_matvec_entries, &.{ "--fmad=false", "-std=c++17" });

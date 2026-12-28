@@ -664,6 +664,8 @@
       "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
       "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
       "antfly_quantize_bf16_routed_e2m1_e4m3_calibrated",
+      "antfly_quantize_bf16_e2m1_e4m3_uniform",
+      "antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120",
       "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
       "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
       "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
@@ -743,6 +745,7 @@
       "antfly_dense_interleaved_int8_matvec_bf16_3072",
       "antfly_dense_interleaved_int8_segmented_matvec_bf16_2304",
       "antfly_pack_interleaved_q8_block_matvec_tiles",
+      "antfly_interleaved_q8_blocks_dp4a_rows_f32",
       "antfly_restore_q8_block_tiles_bf16",
       "antfly_dense_interleaved_q8_block_matvec_bf16_2304",
       "antfly_dense_interleaved_q8_block_matvec_bf16_3072",
@@ -758,6 +761,7 @@
       "antfly_dense_packed_bf16_f32_rows_2048",
       "antfly_count_adaptive_bf16_spill_tiles",
       "antfly_pack_adaptive_bf16_tiles",
+      "antfly_indexed_bf16_matvec_f32",
       "antfly_dense_bf16_shared_expert_f32"
     ],
     "nvcc_flags": [

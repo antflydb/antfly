@@ -148,6 +148,32 @@ def check(cuda, module, model, projection, k, n, repeat):
     error = (actual - expected).abs()
     if not torch.all(error <= tolerance):
         raise AssertionError(f"{projection}: {int((error > tolerance).sum())} incorrect elements")
+    if repeat > 1:
+        # A common input scale permits packing once for both banks. Keep
+        # weights and output scales distinct to catch swapped projections.
+        up, us = cuda.alloc(w.numel()), cuda.alloc(ws.numel())
+        run("antfly_pack_m16n8_routed_weights_sm120", (2 * n // 16, 1), 256,
+            [up, us, upload(w.flip(0)), upload(ws.flip(0))], [k // 64, 4])
+        common = global_x[0].expand_as(global_x)
+        uniform = int(common[0].view(torch.int32))
+        xptr = upload(x)
+        gains = [upload(global_w), upload(global_w.flip(0) * .875)]
+        expected_pair = []
+        for tile, scales, gain in ((tw, ts, gains[0]), (up, us, gains[1])):
+            run("antfly_quantize_bf16_routed_e2m1_e4m3_calibrated", ((k // 16 + 127) // 128, routes), 128,
+                [xptr, route_ptr, upload(common), gain, a, sf, outer], [k, repeat, 2])
+            run("antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120", (n // 16, routes), 128,
+                [dst, a, sf, tile, scales, route_ptr, outer], [k, n, 2])
+            expected_pair.append(read(dst, routes * n, torch.int16))
+        run("antfly_quantize_bf16_e2m1_e4m3_uniform", ((k // 16 + 127) // 128, routes // repeat), 128,
+            [xptr, a, sf], [k, uniform])
+        outputs = [upload(~bits) for bits in expected_pair]
+        args = [ctypes.c_uint64(v) for v in [*outputs, a, sf, tw, ts, up, us, route_ptr, *gains]]
+        args += [ctypes.c_uint32(v) for v in [k, n, 2, repeat, uniform]]
+        fn = cuda.function(module, "antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120")
+        cuda.launch(fn, (n // 16, routes, 2), (128, 1, 1), args)
+        for address, bits in zip(outputs, expected_pair):
+            assert torch.equal(read(address, routes * n, torch.int16), bits), projection
     return dict(projection=projection, rows=routes, elements=actual.numel(),
                 exact_bf16=int((actual == expected).sum()), max_abs=error.max().item())
 
@@ -202,6 +228,77 @@ def check_packed_head(cuda):
     print(json.dumps(dict(packed_head_rows=[1, 2, 3, 4], channels=n, spill_tiles=spills)), flush=True)
 
 
+def check_decode_projections(cuda):
+    """Validate generated weight layouts and every temporal window against CPU math."""
+    module = cuda.load_module(CUDA / "dense_bf16_matvec.ptx")
+    ptr, size = ctypes.c_uint64, ctypes.c_uint32
+
+    def upload(tensor):
+        data = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+        addr = cuda.alloc(len(data))
+        cuda.upload(addr, data)
+        return addr
+
+    def read(addr, count):
+        return torch.frombuffer(bytearray(cuda.download(addr, count * 4)), dtype=torch.float32)
+
+    def launch(name, x, args, y=1):
+        cuda.launch(cuda.function(module, "antfly_" + name), (x, y, 1), (128, 1, 1), args)
+
+    for k, n, lanes in [(256, 132, 8), (2048, 129, 32), (4096, 65, 32), (8192, 260, 32)]:
+        blocks = k // 32
+        weights = (torch.randn(n, blocks, 32) / 64).bfloat16()
+        weights[0, 0] = 0
+        scale = (weights.float().abs().amax(-1) / 127).half().float()
+        codes = (weights.float() / scale.unsqueeze(-1)).nan_to_num().round().clamp(-127, 127).to(torch.int8)
+        x = torch.randint(-127, 128, (4, blocks, 32), dtype=torch.int8)
+        sx = torch.rand(4, blocks) / 64
+        # The CUDA reduction order differs. Form the integer products
+        # independently, then accumulate the scaled block products in FP64.
+        expected = ((codes.double()[None] * x[:, None]).sum(-1) *
+                    (scale * sx[:, None]).double()).sum(-1).float()
+        packed = cuda.alloc(n * blocks * 34)
+        planes = (ptr * 3)(packed, packed + k * n // 2, packed + k * n)
+        invalid = upload(torch.zeros(1, dtype=torch.int32))
+        grid = (blocks * n + 127) // 128
+        launch("pack_interleaved_q8_block_matvec_tiles", grid, [
+            ptr(upload(weights)), planes, size(n), size(k), size(lanes), ptr(invalid)])
+        assert cuda.download(invalid, 4) == bytes(4)
+        restored = cuda.alloc(n * k * 2)
+        launch("restore_q8_block_tiles_bf16", grid, [
+            planes, ptr(restored), size(0), size(n), size(k), size(lanes)])
+        decoded = (codes * scale.unsqueeze(-1)).bfloat16()
+        assert cuda.download(restored, n * k * 2) == decoded.view(torch.uint8).numpy().tobytes()
+        inputs, scales, out = upload(x), upload(sx), cuda.alloc(4 * n * 4)
+
+        def dot(rows, first):
+            launch("interleaved_q8_blocks_dp4a_rows_f32", (n * lanes + 127) // 128, [
+                planes, ptr(inputs + k * first), ptr(scales + blocks * first * 4),
+                ptr(out), size(n), size(blocks), size(rows)])
+            return read(out, rows * n).reshape(rows, n)
+
+        single = torch.cat([dot(1, i) for i in range(4)])
+        torch.testing.assert_close(single, expected, atol=2e-6, rtol=2e-6)
+        for rows in range(2, 5):
+            assert torch.equal(dot(rows, 0), single[:rows])
+
+    ids = torch.tensor([2, 0, 1, 2, 2, 1, 0, 0], dtype=torch.int32)
+    for k, n, repeat in ((2048, 512, 8), (512, 2048, 1)):
+        parts = 2 if repeat == 8 else 1
+        weights = (torch.randn(3, parts, n, k) / 64).bfloat16()
+        x = torch.randn(8 // repeat, k).bfloat16()
+        w, inputs, out = upload(weights), upload(x), cuda.alloc(8 * n * 4)
+        for part in range(parts):
+            launch("indexed_bf16_matvec_f32", n // 4, [
+                ptr(w + part * n * k * 2), ptr(inputs), ptr(upload(ids)), ptr(out),
+                size(n), size(k), size(parts * n), size(repeat), size(3)], y=8)
+            expected = (weights[ids.long(), part].double() *
+                        x.repeat_interleave(repeat, dim=0)[:, None]).sum(-1)
+            torch.testing.assert_close(read(out, 8 * n).reshape(8, n), expected.float(),
+                                       atol=2e-6, rtol=2e-6)
+    print("Q8 dot, restoration, and indexed BF16 experts matched CPU references.", flush=True)
+
+
 def check_shared_expert(cuda):
     """Each batched FP32 dot must equal the real serial cuBLAS GEMV."""
     lib = ctypes.CDLL("libcublas.so.13")
@@ -239,9 +336,203 @@ def check_shared_expert(cuda):
         lib.cublasDestroy_v2(handle)
 
 
+def check_mapped_lookup(cuda, model):
+    """Read real checkpoint pages via CUDA after closing all file descriptors."""
+    import mmap
+    from contextlib import ExitStack
+    import numpy as np
+
+    for attr in (41, 88, 100):  # UVA, pageable access, host page tables
+        value = ctypes.c_int()
+        cuda.check(cuda.cuDeviceGetAttribute(ctypes.byref(value), attr, cuda.device), "cuDeviceGetAttribute")
+        if not value.value or sys.platform != "linux":
+            print("Skipping mapped E4M3 check on this device.", flush=True)
+            return
+
+    def upload(t):
+        data = t.contiguous().view(torch.uint8).numpy().tobytes()
+        addr = cuda.alloc(len(data))
+        cuda.upload(addr, data)
+        return ctypes.c_uint64(addr)
+
+    module = cuda.load_module(CUDA / "hybrid_decode_sm121a.cubin")
+    fn = cuda.function(module, "ngram_lookup_sharded_e4m3")
+    rows = 1250028
+    index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+    headers, pointers, banks = {}, [], []
+    with ExitStack() as stack:
+        for shard in range(128):
+            key = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
+            path = model / index[key]
+            with path.open("rb") as f:
+                if path not in headers:
+                    count = int.from_bytes(f.read(8), "little")
+                    headers[path] = (8 + count, json.loads(f.read(count)))
+                start, metadata = headers[path]
+                lo, hi = metadata[key]["data_offsets"]
+                assert hi - lo == rows * 128 and start + hi <= path.stat().st_size
+                base = (start + lo) // mmap.PAGESIZE * mmap.PAGESIZE
+                region = stack.enter_context(mmap.mmap(f.fileno(), start + hi - base,
+                    flags=mmap.MAP_SHARED, prot=mmap.PROT_READ, offset=base))
+            offset = start + lo - base
+            pointers.append(np.frombuffer(region, dtype=np.uint8, offset=offset).ctypes.data)
+            banks.append((region, offset))
+        directory = upload(torch.tensor(pointers, dtype=torch.int64))
+        zero = upload(torch.zeros(1, dtype=torch.int32))
+        scale = upload(torch.tensor([.125]))
+        output = cuda.alloc(2048 * 4)
+        for first in range(0, len(banks), 8):
+            offsets = [i * rows + row for i in range(first, first + 8) for row in (0, rows - 1)]
+            config = upload(torch.tensor([1, 3, 7] + offsets + [1] * 16, dtype=torch.int64))
+            cuda.launch(fn, (16, 1, 1), (128, 1, 1), [directory, zero, zero, config,
+                        ctypes.c_uint64(output), scale, ctypes.c_uint32(rows)])
+            actual = cuda.download(output, 2048 * 4)
+            reference = bytearray()
+            for index_row in offsets:
+                shard, row = divmod(index_row, rows)
+                region, offset = banks[shard]
+                at = offset + row * 128
+                reference.extend(region[at:at + 128])
+            expected = torch.frombuffer(reference, dtype=torch.float8_e4m3fn).float() * .125
+            assert actual == expected.numpy().tobytes(), first
+    print("Verified both boundaries of all 128 read-only E4M3 checkpoint mappings.", flush=True)
+
+
+def check_verification(cuda, reference=None):
+    """Compare multi-position previews to ordinary causal execution, including wraps."""
+    module = cuda.load_module(CUDA / "hybrid_decode_sm121a.cubin")
+    single = cuda.load_module(reference) if reference else module
+    ptr, size = ctypes.c_uint64, ctypes.c_uint32
+
+    def raw(t):
+        return t.contiguous().view(torch.uint8).numpy().tobytes()
+
+    def upload(t):
+        data = raw(t)
+        addr = cuda.alloc(len(data))
+        cuda.upload(addr, data)
+        return addr
+
+    def run(image, op, grid, args, shared=0):
+        cuda.launch(cuda.function(image, op), grid, (256, 1, 1), args, shared)
+
+    def position(i):
+        return ptr(upload(torch.tensor([i], dtype=torch.int32)))
+
+    # Cross shard boundaries, including the last row of the final bank.
+    shard_rows = 7
+    table = torch.arange(128 * shard_rows * 128).remainder(126).byte()
+    # Match the eight-byte alignment of some checkpoint tensors.
+    chunks = [upload(torch.cat((torch.zeros(8, dtype=torch.uint8), t))) + 8
+              for t in table.chunk(128)]
+    directory = upload(torch.tensor(chunks, dtype=torch.int64))
+    offsets = [0, 6, 7, 8, 895, 894, 889, 888] * 2
+    config = upload(torch.tensor([1, 3, 7] + offsets + [1] * 16, dtype=torch.int64))
+    ids = upload(torch.tensor([23, 248044, 9], dtype=torch.int32))
+    scale = upload(torch.tensor([.125]))
+    expected, result = [cuda.alloc(3 * 2048 * 4) for _ in range(2)]
+    inputs = [ptr(ids), position(0), ptr(config)]
+    cuda.launch(cuda.function(single, "ple_lookup_e4m3"), (16, 3, 1), (128, 1, 1),
+                [ptr(upload(table)), *inputs, ptr(expected), ptr(scale)])
+    cuda.launch(cuda.function(module, "ngram_lookup_sharded_e4m3"), (16, 3, 1), (128, 1, 1),
+                [ptr(directory), *inputs, ptr(result), ptr(scale), size(shard_rows)])
+    assert cuda.download(expected, 3 * 2048 * 4) == cuda.download(result, 3 * 2048 * 4)
+
+    for stride in [256, 260]:
+        for rows in range(1, 5):
+            values = torch.randn(rows, stride)
+            values[0, :32] = 0
+            values[:, 256:] *= 1e5
+            before, fused = upload(values), upload(values)
+            count = rows * 256
+            a, b, sa, sb, sums = [cuda.alloc(n) for n in [count, count, count // 8, count // 8, count // 8]]
+            grid = ((stride + 255) // 256, rows, 1)
+            run(single, "lowact", grid, [ptr(before), size(stride)])
+            for row in range(rows):
+                run(single, "quant", (1, 1, 1), [ptr(before + row * stride * 4), ptr(a + row * 256),
+                    ptr(sa + row * 32), ptr(sums + row * 32), size(256)])
+            run(module, "lowact_pack_q8", grid, [ptr(fused), size(stride), ptr(b), ptr(sb)])
+            for x, y, length in [(before, fused, values.numel() * 4), (a, b, count), (sa, sb, count // 8)]:
+                assert cuda.download(x, length) == cuda.download(y, length), (stride, rows)
+    print("Sharded E4M3 lookup and fused activation Q8 packing matched byte for byte.", flush=True)
+
+    for rows, start in [(2, 0), (3, 9), (4, 31)]:
+        pos = position(start)
+        for dilated in (False, True):
+            history = torch.randn(10 if dilated else 4, 8192)
+            h = upload(history)
+            saved = upload(history)
+            output = torch.randn(rows, 8192)
+            a, b = upload(output), upload(output)
+            if dilated:
+                w = upload(torch.randn(8192, 4).bfloat16())
+                x, g = [ptr(upload(torch.randn(rows, 8192))) for _ in range(2)]
+
+                def args(dst, ring):
+                    return [ptr(dst), g, x, ptr(w), ptr(ring), pos, size(rows)]
+
+                run(module, "dilated_conv_preview", (32, 1, 1), args(a, h))
+                run(single, "ple_conv", (32, 1, 1), args(b, saved))
+            else:
+                w = upload(torch.randn(8192, 4))
+                x = ptr(upload(torch.randn(rows, 12288)))
+
+                def args(dst, ring):
+                    return [x, ptr(w), ptr(ring), ptr(dst), pos, size(rows)]
+
+                run(module, "depthwise4_silu_preview", (32, rows, 1), args(a, h))
+                run(single, "conv", (32, max(1, rows - 2), 1), args(b, saved))
+            assert cuda.download(h, len(raw(history))) == raw(history)
+            assert cuda.download(a, len(raw(output))) == cuda.download(b, len(raw(output)))
+
+        state = torch.randn(32, 128, 128)
+        h = upload(state)
+        args = [ptr(upload(t)) for t in (torch.randn(rows, 8192), torch.randn(rows, 64),
+                                         -torch.rand(32), torch.randn(32))]
+        length = rows * 4096 * 4
+        a, b = cuda.alloc(length), cuda.alloc(length)
+        run(module, "gated_delta_recurrent_preview", (16, 32, 1), args + [ptr(h), ptr(a), size(rows)])
+        assert cuda.download(h, len(raw(state))) == raw(state)
+        run(single, "recur", (16, 32, 1), args + [ptr(h), ptr(b), size(rows)])
+        assert cuda.download(a, length) == cuda.download(b, length)
+
+    for capacity, rows in [(513, 2), (1024, 3), (2048, 4)]:
+        start = capacity - rows
+        q = upload(torch.randn(rows, 4096))
+        gate = upload(torch.randn(rows, 8192))
+        k, v = [ptr(upload(torch.randn(capacity, 512).half())) for _ in range(2)]
+        scores = ptr(cuda.alloc(rows * capacity * 16 * 4))
+        a, b = cuda.alloc(rows * 16384), cuda.alloc(rows * 16384)
+
+        def attention(image, row, count, dst):
+            pos = position(start + row)
+            suffix = [pos, size(capacity)]
+            run(image, "decode_attention_scores", ((capacity + 7) // 8, 16, count),
+                [ptr(q + row * 16384), k, scores] + suffix)
+            run(image, "decode_attention_values", (16, count, 1),
+                [scores, v, ptr(gate + row * 32768), ptr(dst + row * 16384)] + suffix, capacity * 4)
+
+        attention(module, 0, rows, a)
+        for row in range(rows):
+            attention(single, row, 1, b)
+        assert cuda.download(a, rows * 16384) == cuda.download(b, rows * 16384)
+
+    confidence, more = ptr(cuda.alloc(4)), cuda.alloc(4)
+    for first, expected in [(True, 1), (False, 0), (True, 1)]:
+        # Two equal winners give probability 1/2, then cumulative 1/4.
+        logits = torch.full((65536,), -1000.)
+        logits[13] = logits[40000] = 0
+        run(module, "greedy_chain_continue_f32", (1, 1, 1),
+            [ptr(upload(logits)), size(logits.numel()), position(13), position(0),
+             confidence, ptr(more), ctypes.c_float(0.35), size(first)])
+        assert int.from_bytes(cuda.download(more, 4), "little") == expected
+    print("Verified untouched rings and recurrence, causal scores and draft confidence.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, help="Original RadixArk sharded model directory")
+    parser.add_argument("--reference-cubin", type=Path, help="Frozen single-step hybrid decode artifact")
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(42)
@@ -249,6 +540,10 @@ def main():
     try:
         check_packed_head(cuda)
         check_shared_expert(cuda)
+        check_decode_projections(cuda)
+        check_verification(cuda, args.reference_cubin)
+        if args.model:
+            check_mapped_lookup(cuda, args.model)
         module = cuda.load_module(CUDA / "routed_block_scaled_matvec_sm120.ptx")
         for proj, k, n, repeat in (("gate", 2048, 512, 8), ("up", 2048, 512, 8), ("down", 512, 2048, 1)):
             print(json.dumps(check(cuda, module, args.model, proj, k, n, repeat)), flush=True)

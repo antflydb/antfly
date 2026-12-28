@@ -65,11 +65,12 @@ __device__ void block_dot_mxfp8(
           "r"(input[quad_lane]), "r"(input[quad_lane + 4]), "r"(weight_scale), "r"(input_scale));
 }
 
-template<bool FP4>
+template<bool FP4, bool SharedInput = false>
 __device__ void project(
     __nv_bfloat16* output, const uint8_t* act, const uint8_t* act_scales,
     const uint8_t* weights, const uint8_t* weight_scales, const uint32_t* ids,
-    const float* row_outer, uint32_t k, uint32_t n, uint32_t expert_count
+    const float* row_outer, uint32_t k, uint32_t n, uint32_t expert_count,
+    uint32_t repeat = 1, float global = 1.f
 ) {
     constexpr unsigned step = FP4 ? 64 : 32;
     constexpr unsigned scales_per_step = FP4 ? 4 : 1;
@@ -87,8 +88,9 @@ __device__ void project(
     const unsigned tiles = k / step;
     const unsigned packed_bytes = tiles * 32;
     const unsigned scale_bytes = tiles * scales_per_step;
-    const auto* a = reinterpret_cast<const uint32_t*>(act + (size_t)row * packed_bytes);
-    const uint8_t* as = act_scales + (size_t)row * scale_bytes;
+    const size_t input_row = SharedInput ? row / repeat : row;
+    const auto* a = reinterpret_cast<const uint32_t*>(act + input_row * packed_bytes);
+    const uint8_t* as = act_scales + input_row * scale_bytes;
     const size_t tile_base = ((size_t)expert * (n / output_tile) + blockIdx.x) * tiles;
     const auto* packed_tiles = reinterpret_cast<const uint4*>(weights) + tile_base * warp_size;
     const auto* scale_tiles = weight_scales + tile_base * output_tile * scales_per_step;
@@ -116,7 +118,7 @@ __device__ void project(
     __syncthreads();
     if (tid < output_tile) {
         float value = (partial[0][tid] + partial[1][tid]) + (partial[2][tid] + partial[3][tid]);
-        if (FP4) value *= row_outer[row];
+        if (FP4) value *= SharedInput ? global * row_outer[expert] : row_outer[row];
         output[(size_t)row * n + column + tid] = __float2bfloat16_rn(value);
     }
 }
@@ -1245,6 +1247,50 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120(
                                     route_weights, gate_cap, up_cap);
 }
 
+namespace antfly_routed_block_scaled_matvec_sm120 {
+__device__ void pack_calibrated_block(const __nv_bfloat16* src, float global,
+                                      uint8_t* values, uint8_t* scales, size_t block) {
+    float x[16], peak = 0.f;
+    #pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        x[i] = __bfloat162float(src[i]);
+        peak = fmaxf(peak, fabsf(x[i]));
+    }
+    const uint8_t sf = __nv_cvt_float_to_fp8(peak / (6.f * global), __NV_SATFINITE, __NV_E4M3);
+    const float scale = global * antfly_nvfp4::e4m3(sf);
+    const float inv = scale > 0.f ? 1.f / scale : 0.f;
+    scales[block] = sf;
+    #pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const float2 pair = make_float2(x[2 * i] * inv, x[2 * i + 1] * inv);
+        values[block * 8 + i] = __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
+    }
+}
+} // namespace antfly_routed_block_scaled_matvec_sm120
+
+// With a common activation scale, pack once per input, independent of
+// top-k and projection. Weight scales remain specific to each expert.
+extern "C" __global__ void antfly_quantize_bf16_e2m1_e4m3_uniform(
+    const __nv_bfloat16* input, uint8_t* values, uint8_t* scales, uint32_t k, float global
+) {
+    const unsigned group = blockIdx.x * blockDim.x + threadIdx.x;
+    if (group >= k / 16) return;
+    const size_t block = size_t(blockIdx.y) * (k / 16) + group;
+    pack_calibrated_block(input + block * 16, global, values, scales, block);
+}
+
+// Grid (n / 16, rows * repeat, 2). Both projections use the same route IDs.
+extern "C" __global__ void antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120(
+    __nv_bfloat16* out0, __nv_bfloat16* out1, const uint8_t* act, const uint8_t* as,
+    const uint8_t* w0, const uint8_t* ws0, const uint8_t* w1, const uint8_t* ws1,
+    const uint32_t* ids, const float* scale0, const float* scale1,
+    uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat, float global
+) {
+    const bool second = blockIdx.z != 0;
+    project<true, true>(second ? out1 : out0, act, as, second ? w1 : w0, second ? ws1 : ws0,
+                        ids, second ? scale1 : scale0, k, n, experts, repeat, global);
+}
+
 // A calibrated scale is specific to the selected expert and projection.
 // Each thread publishes one block scale and eight adjacent E2M1 pairs.
 extern "C" __global__ void antfly_quantize_bf16_routed_e2m1_e4m3_calibrated(
@@ -1257,21 +1303,6 @@ extern "C" __global__ void antfly_quantize_bf16_routed_e2m1_e4m3_calibrated(
     const unsigned expert = ids[row];
     const float global = expert < expert_count ? input_scale[expert] : 1.f;
     const auto* src = input + size_t(row / repeat) * k + group * 16;
-    float x[16], peak = 0.f;
-    #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) {
-        x[i] = __bfloat162float(src[i]);
-        peak = fmaxf(peak, fabsf(x[i]));
-    }
-    const uint8_t sf = __nv_cvt_float_to_fp8(peak / (6.f * global), __NV_SATFINITE, __NV_E4M3);
-    const float scale = global * antfly_nvfp4::e4m3(sf);
-    const float inv = scale > 0.f ? 1.f / scale : 0.f;
-    const size_t block = size_t(row) * (k / 16) + group;
-    scales[block] = sf;
-    #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-        const float2 pair = make_float2(x[2 * i] * inv, x[2 * i + 1] * inv);
-        values[block * 8 + i] = __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
-    }
+    pack_calibrated_block(src, global, values, scales, size_t(row) * (k / 16) + group);
     if (group == 0) outer[row] = expert < expert_count ? global * weight_scale[expert] : 0.f;
 }

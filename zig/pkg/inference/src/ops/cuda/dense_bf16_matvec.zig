@@ -312,7 +312,17 @@ pub const Module = struct {
     /// order. Fails on non-finite weights or a scale F16 cannot hold.
     pub fn tryPackQ8Blocks(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32) !Packed {
         if (!supported(ctx) or n < 1024 or (k != 2304 and k != 3072)) return .{};
-        const lanes: u32 = if (k == 2304) 8 else 16;
+        return self.packBlocks(ctx, raw, k, n, if (k == 2304) 8 else 16);
+    }
+
+    // The dot-product schedule assigns whole output groups to each warp.
+    // Its interleaving differs from the BF16-input schedule above.
+    pub fn tryPackQ8Dot(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32) !Packed {
+        if (!supported(ctx)) return .{};
+        return self.packBlocks(ctx, raw, k, n, dotLanes(k, n) orelse return .{});
+    }
+
+    fn packBlocks(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32, lanes: u32) !Packed {
         if (n % (32 / lanes) != 0) return .{};
         const elements = @as(usize, k) * n;
         try buffer.validateRegions(1, .{raw}, .{elements * 2}, .{16}, 1);
@@ -344,6 +354,34 @@ pub const Module = struct {
         try ctx.synchronize();
         if (std.mem.readInt(u32, host.bytes()[0..4], .little) != 0) return error.InvalidMatvecWeight;
         return matrix;
+    }
+
+    pub fn dotLanes(k: u32, n: u32) ?u32 {
+        if (n == 0 or n > std.math.maxInt(u32) / 4) return null;
+        const lanes: u32 = switch (k) {
+            256 => 8,
+            2048, 4096, 8192 => 32,
+            else => return null,
+        };
+        if (n % (32 / lanes) != 0 or @as(u64, n) * k / q8_block_values > std.math.maxInt(u32)) return null;
+        return lanes;
+    }
+
+    /// Row-major symmetric I8 activations, one F32 scale per 32 values.
+    /// One to four rows share weights while keeping the same reduction tree.
+    pub fn runQ8Dot(self: *Module, ctx: *Context, matrix: Packed, n: u32, codes: DeviceBuffer, scales: DeviceBuffer, dst: DeviceBuffer, rows: u32) !void {
+        const lanes = dotLanes(matrix.k, matrix.n) orelse return error.InvalidShape;
+        if (n == 0 or n > matrix.n or n % (32 / lanes) != 0 or rows == 0 or rows > 4 or matrix.mode != .q8_blocks or matrix.lanes_per_row != lanes) return error.InvalidShape;
+        const blocks = matrix.k / q8_block_values;
+        try buffer.validateRegions(4, .{ matrix.storage, codes, scales, dst }, .{
+            @as(usize, matrix.n) * blocks * 34, rows * matrix.k, rows * blocks * 4, @as(usize, rows) * n * 4,
+        }, .{ 16, 16, 4, 4 }, 3);
+        var weights = matrix.q8Pointers(0);
+        var addresses = [_]u64{ codes.ptr, scales.ptr, dst.ptr };
+        var shape = [_]u32{ n, blocks, rows };
+        var args = [_]?*anyopaque{ &weights, &addresses[0], &addresses[1], &addresses[2], &shape[0], &shape[1], &shape[2] };
+        const outputs = threads / lanes;
+        try self.program.launch(ctx, .q8_blocks_dp4a_rows_f32, (n - 1) / outputs + 1, 1, threads, &args);
     }
 
     /// Write rows [first_row, first_row + rows) of a Q8 block matrix to `dst`

@@ -59,10 +59,12 @@ pub const Matrix = struct {
     decode_weights: DevicePtr = 0,
     expert_tiles: DevicePtr = 0,
     prefill_bf16: DevicePtr = 0,
+    q8_blocks: ?*const @import("../ops/cuda/dense_bf16_matvec.zig").Packed = null,
     packed_bf16: ?*const @import("../ops/cuda/dense_bf16_matvec.zig").PackedPointers = null,
     block_scales: DevicePtr = 0,
     weight_scales: DevicePtr = 0,
     input_scales: DevicePtr = 0,
+    uniform_input_scale: ?f32 = null,
     kind: WeightType,
     k: u32,
     n: u32 = 1,
@@ -293,6 +295,10 @@ pub fn Graph(comptime Gpu: type) type {
         fp8: bool = false,
         prefill_continues: bool = false,
         independent_rows: bool = false,
+        retain_hidden: bool = false,
+        preview_state: bool = false,
+        replay_inputs: DevicePtr = 0,
+        draft_vocab: u32 = vocab_size,
         history_hooks: ?HistoryHooks = null,
         tokens: DevicePtr,
         reference: DevicePtr,
@@ -345,10 +351,25 @@ pub fn Graph(comptime Gpu: type) type {
         };
         const recurrent_bytes = (32 * 128 * 128 + 4 * 8192) * @sizeOf(f32);
         const ple_bytes = 10 * 8192 * @sizeOf(f32);
+        // In verification each recurrent projection writes directly into
+        // its own slot. Replaying a prefix then only touches the rings and
+        // recurrent matrices. Attention KV and target residuals stay valid.
+        const replay_ple_bytes = execution_streams * 8192 * @sizeOf(f32);
+        const replay_qkv_bytes = execution_streams * 12288 * @sizeOf(f32);
+        const replay_layer_bytes = replay_qkv_bytes + execution_streams * 64 * @sizeOf(f32);
+        pub const replay_bytes = replay_ple_bytes + 30 * replay_layer_bytes;
+
+        fn bindReplayLayer(d: *Decode, l: usize) void {
+            std.debug.assert(l < 40 and l % 4 != 3 and d.replay_inputs > d.slab);
+            const offset = d.replay_inputs - d.slab + replay_ple_bytes + (l - l / 4) * replay_layer_bytes;
+            d.offsets.set(.qkv, offset);
+            d.offsets.set(.ba, offset + replay_qkv_bytes);
+        }
+
         pub fn stateBytes(capacity: u32) usize {
             return 30 * recurrent_bytes + 10 * kvBytes(capacity) + ple_bytes;
         }
-        fn kvBytes(capacity: u32) usize {
+        pub fn kvBytes(capacity: u32) usize {
             return @as(usize, capacity) * 2 * 256 * @sizeOf(f16) * 2;
         }
         pub const Slot = enum {
@@ -463,7 +484,11 @@ pub fn Graph(comptime Gpu: type) type {
         }
         // All consumers of this packed activation must run before its slot is reused.
         fn batchProj(d: *Decode, m: Matrix, out: DevicePtr, rows: u32) !void {
-            const w = if (m.packed_bf16) |p| blk: {
+            const w = if (m.q8_blocks) |q| blk: {
+                if (d.dense_staging == 0 or @as(usize, m.k) * m.n * 2 > nvfp4.dense_staging_bytes) return error.InvalidDimensions;
+                try d.gpu.packed_dense.restoreBf16(&d.gpu.ctx, .{ .ptr = d.dense_staging, .len = nvfp4.dense_staging_bytes, .borrowed = true }, q.*, 0, m.n);
+                break :blk d.dense_staging;
+            } else if (m.packed_bf16) |p| blk: {
                 const vectors = m.k * m.n / 8;
                 if (d.dense_staging == 0 or @as(usize, vectors) * 16 > nvfp4.dense_staging_bytes) return error.InvalidDimensions;
                 try d.kernel(.unpack_bf16_exponent_tiles, divUp(vectors, 256), 1, 256, &.{ p.low, p.high, p.tiles, p.spill, d.dense_staging, vectors });
@@ -493,10 +518,34 @@ pub fn Graph(comptime Gpu: type) type {
                 try d.gpu.project(n, count, k, w, input + first * k * elem, out + first * n * @sizeOf(f32), kind);
             }
         }
+        fn dotQ8(d: *Decode, m: Matrix, out: DevicePtr, rows: u32) !void {
+            return d.gpu.packed_dense.runQ8Dot(
+                &d.gpu.ctx,
+                m.q8_blocks.?.*,
+                m.n,
+                .{ .ptr = d.buf(.iq), .len = rows * m.k, .borrowed = true },
+                .{ .ptr = d.buf(.isc), .len = rows * m.k / 8, .borrowed = true },
+                .{ .ptr = out, .len = rows * m.n * 4, .borrowed = true },
+                rows,
+            );
+        }
         fn proj(d: *Decode, m: Matrix, input: DevicePtr, out: DevicePtr, stride: u32, rows: u32) !void {
             if (rows > 1 and !d.independent_rows and (m.kind == .BF16 or m.prefill_bf16 != 0)) {
                 try d.packBf16(input, m.k, stride, rows);
                 return d.batchProj(m, out, rows);
+            }
+            if (m.q8_blocks != null) {
+                if (stride < m.k or rows > execution_streams) return error.InvalidDimensions;
+                if (stride == m.k or rows == 1) {
+                    try d.quantize(input, m.k, rows);
+                } else {
+                    // Strided activations include an injection tail, which
+                    // must never participate in scale selection.
+                    for (0..rows) |i| try d.kernel(.quant, divUp(m.k, 256), 1, 256, &.{
+                        input + i * stride * 4, d.buf(.iq) + i * m.k, d.buf(.isc) + i * m.k / 8, d.buf(.sums) + i * m.k / 8, m.k,
+                    });
+                }
+                return d.dotQ8(m, out, rows);
             }
             if (m.packed_bf16) |p| {
                 if (stride != m.k or rows > execution_streams) return error.InvalidDimensions;
@@ -525,12 +574,12 @@ pub fn Graph(comptime Gpu: type) type {
                 const out = d.buf(entry[1]);
                 if (prefill) {
                     try d.batchProj(matrix, out, d.r);
-                } else if (matrix.kind == .Q4_K or matrix.kind == .Q6_K) {
+                } else if (matrix.q8_blocks != null or matrix.kind == .Q4_K or matrix.kind == .Q6_K) {
                     if (!quantized) {
                         try d.quantize(input, k, d.r);
                         quantized = true;
                     }
-                    try d.dot(matrix, out, d.r, 1, false);
+                    if (matrix.q8_blocks != null) try d.dotQ8(matrix, out, d.r) else try d.dot(matrix, out, d.r, 1, false);
                 } else try d.proj(matrix, input, out, k, d.r);
             }
         }
@@ -548,8 +597,15 @@ pub fn Graph(comptime Gpu: type) type {
             } else {
                 try d.kernel(.rownorm, 4, rows, 256, &.{ res, norm, d.buf(.normed), 2048, 4, 0 });
                 try d.proj(down, d.buf(.normed), d.buf(.low), 8192, rows);
-                try d.kernel(.lowact, divUp(down.n, 256), rows, 256, &.{ d.buf(.low), down.n });
-                try d.proj(up, d.buf(.low), d.buf(.gate), down.n, rows);
+                if (up.q8_blocks != null) {
+                    if (rows > execution_streams) return error.InvalidDimensions;
+                    // Quantize the activated prefix only. Keep injection logits in F32.
+                    try d.kernel(.lowact_pack_q8, divUp(down.n, 256), rows, 256, &.{ d.buf(.low), down.n, d.buf(.iq), d.buf(.isc) });
+                    try d.dotQ8(up, d.buf(.gate), rows);
+                } else {
+                    try d.kernel(.lowact, divUp(down.n, 256), rows, 256, &.{ d.buf(.low), down.n });
+                    try d.proj(up, d.buf(.low), d.buf(.gate), down.n, rows);
+                }
             }
             try d.gpu.call(.mean, rows, 16, 1, 128, 0, &.{ d.buf(.normed), d.buf(.gate), d.buf(.mixed) }, &.{ rows, 4, 2048 });
         }
@@ -559,7 +615,11 @@ pub fn Graph(comptime Gpu: type) type {
         fn ple(d: *Decode, l: usize) !void {
             const r = d.r;
             if (d.model.* == .modelopt) {
-                try d.kernel(.ple_lookup_e4m3, 16, r, 128, &.{ d.model.modelopt.ple_table, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple), d.model.modelopt.ple_scale });
+                const weights = &d.model.modelopt;
+                const args = [_]DevicePtr{ weights.ple_table, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple), weights.ple_scale };
+                if (weights.sharded_ple) {
+                    try d.kernel(.ngram_lookup_sharded_e4m3, 16, r, 128, &(args ++ [_]DevicePtr{nvfp4.rows_per_shard}));
+                } else try d.kernel(.ple_lookup_e4m3, 16, r, 128, &args);
             } else {
                 // The lookup kernel reads 22-byte Q5_0 blocks. A release that
                 // stores the table in another format takes the ops path.
@@ -571,8 +631,9 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.key), try d.weight(l, "ple_norm_key.weight"), d.buf(.key), 2048, 4, 0 });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.res), try d.weight(l, "ple_norm_query.weight"), d.buf(.query), 2048, 4, 0 });
             try d.kernel(.ple_gate, 4, r, 256, &.{ d.buf(.key), d.buf(.query), d.buf(.value), d.buf(.ple) });
-            try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.ple), try d.weight(l, "ple_norm_conv.weight"), d.buf(.tmp), 2048, 4, 0 });
-            try d.kernel(.ple_conv, 32, 1, 256, &.{ d.buf(.res), d.buf(.ple), d.buf(.tmp), try d.weight(l, "ple_conv1d.weight"), d.states + stateBytes(if (d.external_kv != 0) 0 else d.capacity) - ple_bytes, d.pos, r });
+            const normalized = if (d.independent_rows and d.replay_inputs != 0) d.replay_inputs else d.buf(.tmp);
+            try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.ple), try d.weight(l, "ple_norm_conv.weight"), normalized, 2048, 4, 0 });
+            try d.kernel(if (d.preview_state) .dilated_conv_preview else .ple_conv, 32, 1, 256, &.{ d.buf(.res), d.buf(.ple), normalized, try d.weight(l, "ple_conv1d.weight"), d.states + stateBytes(if (d.external_kv != 0) 0 else d.capacity) - ple_bytes, d.pos, r });
         }
         fn state(d: *const Decode, l: usize) DevicePtr {
             const attention_layers = l / 4;
@@ -592,13 +653,16 @@ pub fn Graph(comptime Gpu: type) type {
             const weight_name = if (l % 4 == 3) "attn_output.weight" else "ssm_out.weight";
             try d.proj(try d.mat(l, weight_name), d.buf(.core), d.buf(.update), 4096, d.r);
         }
-        fn recurrentState(d: *Decode, l: usize) !void {
+        fn advanceRecurrentState(d: *Decode, l: usize) !void {
             const r = d.r;
-            if (r > 1 and !d.fp8 and !d.independent_rows) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
+            if (r > 1 and !d.fp8 and !d.independent_rows) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(if (d.preview_state) .depthwise4_silu_preview else .conv, 32, if (d.preview_state) r else if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
             try d.kernel(.l2, 32, r, 128, &.{d.buf(.conv)});
             const prefill = r > 1 and !d.independent_rows;
-            try d.gpu.call(if (prefill) .recur_prefill else .recur, if (prefill) 4 else 16, 32, 1, 256, if (prefill) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
-            try d.kernel(.gdngate, 32, r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
+            try d.gpu.call(if (prefill) .recur_prefill else if (d.preview_state) .gated_delta_recurrent_preview else .recur, if (prefill) 4 else 16, 32, 1, 256, if (prefill) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
+        }
+        fn recurrentState(d: *Decode, l: usize) !void {
+            try d.advanceRecurrentState(l);
+            try d.kernel(.gdngate, 32, d.r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
         }
         fn recurrentBatch(d: *Decode, l: usize, lanes: []const Decode) !void {
             // Graph capture embeds request-owned addresses. Only active rows
@@ -633,9 +697,13 @@ pub fn Graph(comptime Gpu: type) type {
                 try d.kernel(.repeat_kv_half, 4, r, 256, &.{ k, v, d.buf(.key), d.buf(.value) });
                 try d.gpu.call(.tiled_attention, divUp(r, 64), 16, 1, tiled_prefill.threads, tiled_prefill.shared, &.{ d.buf(.core), d.buf(.query), d.buf(.key), d.buf(.value), 0, r, 16, r, 0, 0, 0, 0 }, &.{});
                 try d.kernel(.attention_output_gate, 16, r, 256, &.{ d.buf(.core), d.buf(.qkv) });
-            } else if (r == 1 and history.capacity >= 512) {
-                try d.kernel(.decode_attention_scores, divUp(history.capacity, 8), 16, 256, &.{ d.buf(.query), history.k, d.buf(.tmp), history.pos, history.capacity });
-                try d.gpu.call(.decode_attention_values, 16, 1, 1, 256, history.capacity * 4, &.{ d.buf(.tmp), history.v, d.buf(.qkv), d.buf(.core), history.pos, history.capacity }, &.{});
+            } else if (r <= execution_streams and history.capacity >= 512 and history.capacity <= max_ctx) {
+                // No logits are live inside the layer. Reuse their storage
+                // for one independent score plane per causal query.
+                comptime std.debug.assert(16 * max_ctx <= vocab_size);
+                const scores = d.buf(.logits);
+                try d.gpu.call(.decode_attention_scores, divUp(history.capacity, 8), 16, r, 256, 0, &.{ d.buf(.query), history.k, scores, history.pos, history.capacity }, &.{});
+                try d.gpu.call(.decode_attention_values, 16, r, 1, 256, history.capacity * 4, &.{ scores, history.v, d.buf(.qkv), d.buf(.core), history.pos, history.capacity }, &.{});
             } else {
                 try d.gpu.call(.attend, 16, r, 1, 256, history.capacity * 4, &.{ d.buf(.query), history.k, history.v, d.buf(.qkv), d.buf(.core), history.pos }, &.{});
             }
@@ -714,8 +782,21 @@ pub fn Graph(comptime Gpu: type) type {
             const r = d.r;
             try d.packBf16(d.buf(.mixed), 2048, 2048, r);
             const groups = try d.calibratedRouteGroups();
-            try d.projectNvfp4(try d.mat(l, "ffn_gate_exps.weight"), .eg, 8, groups);
-            try d.projectNvfp4(try d.mat(l, "ffn_up_exps.weight"), .eu, 8, groups);
+            const gate = try d.mat(l, "ffn_gate_exps.weight");
+            const up = try d.mat(l, "ffn_up_exps.weight");
+            if (groups == null and gate.uniform_input_scale != null and gate.uniform_input_scale == up.uniform_input_scale) {
+                const scale: u32 = @bitCast(gate.uniform_input_scale.?);
+                try d.kernel(.pack_uniform_e2m1, divUp(gate.k / 16, 128), r, 128, &.{
+                    d.buf(.extra), d.buf(.iq), d.buf(.isc), gate.k, scale,
+                });
+                try d.gpu.call(.routed_nvfp4_pair, gate.n / 16, r * 8, 2, 128, 0, &.{
+                    d.buf(.eg),  d.buf(.eu),         d.buf(.iq),       d.buf(.isc), gate.p, gate.block_scales, up.p, up.block_scales,
+                    d.buf(.ids), gate.weight_scales, up.weight_scales, gate.k,      gate.n, gate.experts,      8,    scale,
+                }, &.{});
+            } else {
+                try d.projectNvfp4(gate, .eg, 8, groups);
+                try d.projectNvfp4(up, .eu, 8, groups);
+            }
             try d.batchProj(try d.mat(l, "ffn_gate_shexp.weight"), d.buf(.sg), r);
             try d.batchProj(try d.mat(l, "ffn_up_shexp.weight"), d.buf(.su), r);
             try d.kernel(.swiglu_bf16, 2, 8 * r, 256, &.{ d.buf(.eg), d.buf(.eu), d.buf(.extra) });
@@ -730,6 +811,12 @@ pub fn Graph(comptime Gpu: type) type {
             return d.buf(.sd);
         }
         fn moe(d: *Decode, l: usize) !void {
+            try d.route(l);
+            if (d.model.* == .modelopt) return d.calibratedExperts(l);
+            return d.ggufExperts(l);
+        }
+
+        fn route(d: *Decode, l: usize) !void {
             const r = d.r;
             const m = d.buf(.mixed);
             if (r > 1 and !d.independent_rows) {
@@ -737,7 +824,11 @@ pub fn Graph(comptime Gpu: type) type {
                 try d.proj(try d.mat(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.shared_gate), 2048, r);
             } else try d.kernel(.router_proj, 257, r, 128, &.{ try d.weight(l, "ffn_gate_inp.weight"), try d.weight(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.router), d.buf(.shared_gate) });
             try d.kernel(.route, r, 1, 256, &.{ d.buf(.router), d.buf(.ids), d.buf(.weights) });
-            if (d.model.* == .modelopt) return d.calibratedExperts(l);
+        }
+
+        fn ggufExperts(d: *Decode, l: usize) !void {
+            const r = d.r;
+            const m = d.buf(.mixed);
             // All eight routed experts and the shared expert consume one vector.
             if (r == 1 or d.independent_rows) {
                 const grouped = d.independent_rows;
@@ -775,7 +866,11 @@ pub fn Graph(comptime Gpu: type) type {
         }
 
         fn selectLogits(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32) !void {
-            try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), vocab_size });
+            try d.selectWidth(gpu, logits, rows, vocab_size);
+        }
+
+        fn selectWidth(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32, width: u32) !void {
+            try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), width });
             try gpu.run(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
         }
 
@@ -859,15 +954,121 @@ pub fn Graph(comptime Gpu: type) type {
             try block.gpu.beginCapture();
             var capturing = true;
             errdefer if (capturing) block.gpu.abortCapture();
+            block.preview_state = block.replay_inputs != 0;
             try block.embedStage(rows);
-            for (0..40) |l| if (!try block.layerStage(@intCast(l), rows)) return error.InvalidStage;
+            for (0..40) |l| {
+                if (block.replay_inputs != 0) {
+                    if (l % 4 == 3) block.offsets.set(.qkv, d.offsets.get(.qkv)) else block.bindReplayLayer(l);
+                }
+                if (!try block.layerStage(@intCast(l), rows)) return error.InvalidStage;
+            }
             try block.mix(null, "output_hc", block.buf(.res), rows);
             try block.proj(try block.mat(null, "output.weight"), block.headInput(), block.buf(.logits), 2048, rows);
             // All proposed inputs have been consumed. Advance the shared
             // cursor once per choice and leave the final prediction pending.
             for (0..rows) |i| try block.selectLogits(block.gpu, block.buf(.logits) + i * vocab_size * 4, 1);
+            // Preview leaves the recurrent matrices and rings unchanged.
+            // Rewind the cursor too, so replay publishes only accepted rows.
+            if (block.preview_state) try block.kernel(.advance_position, 1, 1, 1, &.{ block.pos, 0 -% rows });
             capturing = false;
             return block.gpu.endCapture();
+        }
+
+        pub fn captureReplay(d: *const Decode, rows: u32) !Handle {
+            if (rows == 0 or rows > execution_streams or d.replay_inputs == 0 or d.external_kv == 0) return error.InvalidSpeculativeState;
+            var block = d.*;
+            block.independent_rows = true;
+            block.r = rows;
+            try block.gpu.beginCapture();
+            var capturing = true;
+            errdefer if (capturing) block.gpu.abortCapture();
+            // Only PLE history matters here. Discard the residual update
+            // in query scratch to preserve all the verified hidden rows.
+            try block.kernel(.ple_conv, 32, 1, 256, &.{ block.buf(.query), block.buf(.ple), block.replay_inputs, try block.weight(1, "ple_conv1d.weight"), block.states + stateBytes(0) - ple_bytes, block.pos, rows });
+            for (0..40) |l| {
+                if (l % 4 == 3) continue;
+                block.bindReplayLayer(l);
+                try block.advanceRecurrentState(l);
+            }
+            try block.kernel(.advance_position, 1, 1, 1, &.{ block.pos, rows });
+            capturing = false;
+            return block.gpu.endCapture();
+        }
+
+        // Draft experts are stored in BF16 with fused gate/up rows. Only
+        // the final attention row needs the FFN and vocabulary projection.
+        fn draftExperts(d: *Decode, l: usize) !void {
+            try d.route(l);
+            try d.packBf16(d.buf(.mixed), 2048, 2048, 1);
+            const gate_up = try d.weight(l, "gate_up");
+            inline for (.{ Slot.eg, Slot.eu }, 0..) |dst, part|
+                try d.kernel(.indexed_bf16_matvec_f32, 128, 8, 128, &.{ gate_up + part * 512 * 2048 * 2, d.buf(.extra), d.buf(.ids), d.buf(dst), 512, 2048, 1024, 8, 256 });
+            try d.batchProj(try d.mat(l, "ffn_gate_shexp.weight"), d.buf(.sg), 1);
+            try d.batchProj(try d.mat(l, "ffn_up_shexp.weight"), d.buf(.su), 1);
+            try d.kernel(.swiglu_pack_bf16, 2, 8, 256, &.{ d.buf(.eg), d.buf(.eu), d.buf(.extra) });
+            try d.kernel(.indexed_bf16_matvec_f32, 512, 8, 128, &.{ try d.weight(l, "down"), d.buf(.extra), d.buf(.ids), d.buf(.ed), 2048, 512, 2048, 1, 256 });
+            try d.kernel(.swiglu_pack_bf16, 2, 1, 256, &.{ d.buf(.sg), d.buf(.su), d.buf(.extra) });
+            try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), 1);
+            try d.kernel(.combine, 8, 1, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
+        }
+
+        /// Rebuild draft KV for the committed rows, overwriting speculative
+        /// suffixes. Target residual at t pairs with the input at t+1.
+        /// Further proposals use the previous draft residual in row zero.
+        pub fn draftForward(target: *Decode, workspace: DevicePtr, rows: u32) !void {
+            var view = target.*;
+            const d = &view;
+            d.model = target.model.modelopt.draft orelse return error.InvalidSpeculativeState;
+            d.tokens += 4;
+            d.predictions = target.reference;
+            d.pos = workspace;
+            d.external_kv = workspace + 256;
+            d.shared_kv = true;
+            d.r = rows;
+            const l = nvfp4.draft_attention_slot;
+            const res = d.buf(.res);
+            try d.kernel(.embed_bf16, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.query) });
+            try d.kernel(.rownorm, 4, rows, 256, &.{ d.buf(.query), try d.weight(null, "embedding_norm"), d.buf(.query), 2048, 4, 1 });
+            try d.packBf16(d.buf(.query), 2048, 8192, rows);
+            try d.batchProj(try d.mat(null, "embedding_fc"), d.buf(.update), rows);
+            try d.kernel(.rownorm, 1, rows, 256, &.{ res, try d.weight(null, "hidden_norm"), d.buf(.normed), 8192, 1, 0 });
+            try d.packBf16(d.buf(.normed), 2048, 2048, 4 * rows);
+            try d.batchProj(try d.mat(null, "hidden_fc"), res, 4 * rows);
+            // Zero injection logits broadcast the embedding with unit gain.
+            try d.gpu.call(.add, rows, 16, 4, 128, 0, &.{ res, d.buf(.update), try d.weight(null, "broadcast"), res }, &.{ rows, 4, 2048, 0 });
+            try d.mix(l, "hc_attn", res, rows);
+            try d.projectAttentionInputs(l);
+            try d.attentionState(l);
+            try d.projectAttentionOutput(l);
+            const skip: DevicePtr = rows - 1;
+            d.r = 1;
+            try d.gpu.call(.add, 1, 16, 4, 128, 0, &.{ res + skip * 8192 * 4, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + (skip * 260 + 256) * 4, res }, &.{ 1, 4, 2048, 260 });
+            try d.mix(l, "hc_ffn", res, 1);
+            try d.draftExperts(l);
+            try d.add(res, d.buf(.sd), d.buf(.low), 1);
+            try d.mix(null, "output_hc", res, 1);
+            // A limited draft vocabulary changes proposals only. The
+            // verifier always projects the entire target vocabulary.
+            var head = try d.mat(null, "output.weight");
+            head.n = d.draft_vocab;
+            try d.proj(head, d.headInput(), d.buf(.logits), 2048, 1);
+            try d.selectWidth(d.gpu, d.buf(.logits), rows, head.n);
+        }
+
+        // The draft cursor and two decision words share the aligned prefix
+        // preceding the private KV planes. No scores cross the device boundary.
+        pub fn extendDraft(d: *Decode, workspace: DevicePtr, first: bool) !bool {
+            const flag: @import("../ops/cuda/buffer.zig").DeviceBuffer = .{ .ptr = workspace + 8, .len = 4, .borrowed = true };
+            const threshold: f32 = 0.35;
+            try d.kernel(.greedy_chain_continue_f32, 1, 1, 256, &.{
+                d.buf(.logits),                d.draft_vocab,       d.reference, workspace, workspace + 4, flag.ptr,
+                @as(u32, @bitCast(threshold)), @intFromBool(first),
+            });
+            var more: u32 = 0;
+            errdefer d.gpu.drainOrRestart();
+            try flag.copyIndexMetadataToHost(&d.gpu.ctx, std.mem.asBytes(&more));
+            try d.gpu.sync();
+            return more != 0;
         }
 
         pub fn capture(d: *Decode, rows: u32) !Handle {
@@ -947,6 +1148,15 @@ pub fn Graph(comptime Gpu: type) type {
             try d.projectAttentionOutput(l);
             try d.dump(l, "mixer_out", d.buf(.update), 2048);
             const last_only = l == 39 and rows > 1 and !d.independent_rows;
+            // MTP consumes one target residual per shifted input. Keep the
+            // final token on its normal singleton reduction schedule.
+            if (last_only and d.retain_hidden) {
+                d.r = rows - 1;
+                try d.add(d.buf(.res), d.buf(.update), d.buf(.low), d.r);
+                try d.mix(l, "hc_ffn", d.buf(.res), d.r);
+                try d.moe(l);
+                try d.add(d.buf(.res), d.moeOutput(), d.buf(.low), d.r);
+            }
             const skip: DevicePtr = if (last_only) rows - 1 else 0;
             const res = d.buf(.res) + skip * 8192 * 4;
             d.r = if (last_only) 1 else rows;
@@ -997,4 +1207,32 @@ test "Qwen4 retain-all admission includes the pooled index and bounds prefill sc
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.init(1, 2049));
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(1, 32769, true));
     try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(257, 256, true));
+}
+
+test "Qwen4 Q8 dot schedules cover only whole weight groups and addressable planes" {
+    const Module = @import("../ops/cuda/dense_bf16_matvec.zig").Module;
+    try std.testing.expectEqual(8, Module.dotLanes(256, 8192).?);
+    for ([_]u32{ 2048, 4096, 8192 }) |k| try std.testing.expectEqual(32, Module.dotLanes(k, 260).?);
+    try std.testing.expect(Module.dotLanes(256, 7) == null);
+    try std.testing.expect(Module.dotLanes(2048, 0) == null);
+    try std.testing.expect(Module.dotLanes(3072, 2048) == null);
+    try std.testing.expect(Module.dotLanes(8192, 1 << 24) == null);
+}
+
+test "Qwen4 verification saves disjoint projection inputs for all recurrent layers" {
+    const Decode = Graph(void);
+    var view: Decode = undefined;
+    view.slab = 256;
+    view.replay_inputs = 4096;
+    view.offsets = std.EnumArray(Decode.Slot, usize).initUndefined();
+    var next = view.replay_inputs + execution_streams * 8192 * @sizeOf(f32);
+    for (0..40) |l| {
+        if (l % 4 == 3) continue;
+        view.bindReplayLayer(l);
+        try std.testing.expectEqual(next, view.buf(.qkv));
+        next += Decode.slotBytes(.qkv, execution_streams, 0);
+        try std.testing.expectEqual(next, view.buf(.ba));
+        next += Decode.slotBytes(.ba, execution_streams, 0);
+    }
+    try std.testing.expectEqual(view.replay_inputs + Decode.replay_bytes, next);
 }

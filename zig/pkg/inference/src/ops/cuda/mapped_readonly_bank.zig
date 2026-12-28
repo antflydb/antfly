@@ -109,8 +109,19 @@ pub const Bank = struct {
     /// An independent descriptor-backed mmap keeps the original bytes alive
     /// even when the tensor store closes its descriptor and decoder mapping.
     pub fn open(fd: std.posix.fd_t, offset: usize, bytes: usize, funding: Funding, device: *Budget, process: *Budget) !?Bank {
+        if (offset % 16 != 0 or bytes % 2 != 0) return null;
+        return openRange(fd, offset, bytes, funding, device, process);
+    }
+
+    /// Scalar byte lookups need no vector alignment. The model admission
+    /// lease already covers every page and there is no upload fallback.
+    pub fn openPrepaidBytes(fd: std.posix.fd_t, offset: usize, bytes: usize, device: *Budget, process: *Budget) !?Bank {
+        return openRange(fd, offset, bytes, null, device, process);
+    }
+
+    fn openRange(fd: std.posix.fd_t, offset: usize, bytes: usize, funding: ?Funding, device: *Budget, process: *Budget) !?Bank {
         if (comptime @import("builtin").os.tag != .linux) return null;
-        if (bytes == 0 or offset % 16 != 0 or bytes % 2 != 0) return null;
+        if (bytes == 0) return null;
         const page = std.heap.pageSize();
         const start = std.mem.alignBackward(usize, offset, page);
         const prefix = offset - start;
@@ -123,7 +134,7 @@ pub const Bank = struct {
         defer if (!transferred) device.release(charged_bytes);
         process.reserve(charged_bytes) catch return null;
         defer if (!transferred) process.release(charged_bytes);
-        const charge = funding.acquire(bytes, charged_bytes) orelse return null;
+        const charge: Charge = if (funding) |source| source.acquire(bytes, charged_bytes) orelse return null else .prepaid;
         device.allocatedWithPurpose(charged_bytes, .model_cache);
         process.allocatedWithPurpose(charged_bytes, .model_cache);
         transferred = true;
@@ -223,4 +234,32 @@ test "CUDA read-only BF16 bank managed upload fallback needs a distinct device c
     fallback.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_weight_bytes);
     try std.testing.expectEqual(@as(usize, 8192), controller.snapshot().host_weight_bytes);
+}
+
+test "CUDA read-only prepaid scalar bank charges unaligned byte ranges until close" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const page = std.heap.pageSize();
+    const data = try a.alloc(u8, page * 2);
+    defer a.free(data);
+    for (data, 0..) |*value, i| value.* = @truncate(i);
+    var device: Budget = .{};
+    var process: Budget = .{};
+    const offset = page - 8;
+    const len = 17;
+    var bank = blk: {
+        var source = try @import("../../util/c_file.zig").mmapTempCopy(a, "prepaid-bank", data);
+        defer source.deinit();
+        try process.setLimit(page * 2 - 1);
+        try std.testing.expect((try Bank.openPrepaidBytes(source.fd, offset, len, &device, &process)) == null);
+        try std.testing.expectEqual(0, device.snapshot().live);
+        try process.setLimit(page * 2);
+        break :blk (try Bank.openPrepaidBytes(source.fd, offset, len, &device, &process)).?;
+    };
+    try std.testing.expectEqualSlices(u8, data[offset..][0..len], bank.data);
+    try std.testing.expectEqual(page * 2, process.snapshot().physical_live);
+    try std.testing.expectEqual(page * 2, device.snapshot().physical_live);
+    bank.close(&device, &process);
+    try std.testing.expectEqual(0, device.snapshot().live);
+    try std.testing.expectEqual(0, process.snapshot().live);
 }

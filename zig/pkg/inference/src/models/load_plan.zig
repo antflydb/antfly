@@ -1130,14 +1130,17 @@ pub fn estimateBaseModelLoadAdmission(
         const qwen = @import("../architectures/qwen4_graph.zig");
         if (!man.usesGgufWeights()) {
             if (!qwen.nvfp4.matchesRelease(man.allocator, &man)) return error.UnsupportedRelease;
-            const resident = std.math.cast(usize, qwen.nvfp4.resident_bytes + qwen.execution_streams * (qwen.nvfp4.dense_staging_bytes + @import("../ops/cuda/hybrid_decode.zig").workspace_bytes)) orelse return error.UnsupportedBackend;
+            const resident = std.math.cast(usize, qwen.nvfp4.resident_bytes + @as(usize, if (qwen.nvfp4.draftRequested()) qwen.nvfp4.draft_bytes else 0) + qwen.execution_streams * (qwen.nvfp4.dense_staging_bytes + @import("../ops/cuda/hybrid_decode.zig").workspace_bytes)) orelse return error.UnsupportedBackend;
+            const mapped = (try qwen.nvfp4.tablePlacement()) != .upload;
+            const host = if (mapped) qwen.nvfp4.mappedTableBudget() else 0;
+            const backend_bytes = if (mapped) resident - qwen.nvfp4.table_bytes + 128 * @sizeOf(u64) else resident;
             const bank = qwen.nvfp4.bank_payload_bytes;
             // Page reclamation after a CUDA upload is advisory. Budget one full
             // mapped BF16 endpoint alongside the expert bank and reader metadata.
             const mapped_endpoint = qwen.vocab_size * 2048 * @sizeOf(u16);
             return .{
-                .peak = .{ .backend_weight_bytes = resident + bank, .host_weight_bytes = mapped_endpoint + bank + (512 << 20) },
-                .resident = .{ .backend_weight_bytes = resident, .host_weight_bytes = 8 << 20 },
+                .peak = .{ .backend_weight_bytes = backend_bytes + bank, .host_weight_bytes = host + mapped_endpoint + bank + (512 << 20) },
+                .resident = .{ .backend_weight_bytes = backend_bytes, .host_weight_bytes = host + (8 << 20) },
             };
         }
         var mapped = try c_file.MmapRegion.init(man.allocator, man.gguf_path.?);

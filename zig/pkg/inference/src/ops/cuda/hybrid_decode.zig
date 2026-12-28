@@ -60,14 +60,14 @@ pub const Device = struct {
         }
         if (nvfp4) try d.packed_dense.program.initCurrent(&d.ctx.driver);
         inline for (std.enums.values(Op)) |op| {
-            if (op == .packed_bf16_f32_rows_2048 or op == .unpack_bf16_exponent_tiles or op == .shared_expert_f32) {
+            if (op == .packed_bf16_f32_rows_2048 or op == .unpack_bf16_exponent_tiles or op == .shared_expert_f32 or op == .indexed_bf16_matvec_f32) {
                 d.functions.set(op, d.packed_dense.program.function(@field(dense_bf16.Module.Entry, @tagName(op))));
                 continue;
             }
             const module = switch (op) {
                 .mean, .add => 1,
                 .tiled_attention => 2,
-                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => 3,
+                .pack_uniform_e2m1, .routed_nvfp4_pair, .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => 3,
                 else => 0,
             };
             const symbol = switch (op) {
@@ -76,7 +76,7 @@ pub const Device = struct {
                 .tiled_attention => programs.paged_causal_prefill.entry,
                 .pack_calibrated_e2m1 => programs.routed_block_scaled_matvec_entries.quantize_nvfp4_calibrated,
                 .pack_nvfp4_tiles => programs.routed_block_scaled_matvec_entries.pack,
-                .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => @field(programs.routed_block_scaled_matvec_entries, @tagName(op)),
+                .pack_uniform_e2m1, .routed_nvfp4_pair, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => @field(programs.routed_block_scaled_matvec_entries, @tagName(op)),
                 .routed_nvfp4 => programs.routed_block_scaled_matvec_entries.nvfp4,
                 else => @tagName(op),
             };
@@ -112,6 +112,17 @@ pub const Device = struct {
         d.allocations.putAssumeCapacityNoClobber(buf.ptr, buf);
         return buf.ptr;
     }
+    pub fn tryPackQ8Dot(d: *Device, raw: u64, k: u32, n: u32) !?dense_bf16.Packed {
+        var matrix = try d.packed_dense.tryPackQ8Dot(&d.ctx, d.allocations.get(raw).?, k, n);
+        if (matrix.storage.ptr == 0) return null;
+        errdefer matrix.deinit(&d.ctx);
+        try d.allocations.put(d.allocator, matrix.storage.ptr, matrix.storage);
+        d.free(raw);
+        // The allocation ledger, not the descriptor, owns the packed bytes.
+        matrix.storage.borrowed = true;
+        return matrix;
+    }
+
     pub fn tryPackBf16Weights(d: *Device, raw: u64, k: u32, n: u32) !?dense_bf16.PackedPointers {
         var matrix = try d.packed_dense.tryPack(&d.ctx, d.allocations.get(raw).?, k, n, .f32);
         if (matrix.storage.ptr == 0) return null;

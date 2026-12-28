@@ -320,6 +320,19 @@ __device__ void shared_expert_width(const __nv_bfloat16* w, const __nv_bfloat16*
 
 using namespace antfly_dense_bf16_matvec;
 
+// One route per grid row. Gate/up can address two halves of a single
+// expert matrix and broadcast the input. Down consumes per-route rows.
+extern "C" __global__ void antfly_indexed_bf16_matvec_f32(
+    const __nv_bfloat16* weights, const __nv_bfloat16* input, const int* ids,
+    float* output, unsigned n, unsigned k, unsigned expert_rows, unsigned repeat, unsigned experts
+) {
+    const unsigned route = blockIdx.y;
+    const unsigned expert = static_cast<unsigned>(ids[route]);
+    if (expert >= experts) return;
+    shared_expert_width<1>(weights + size_t(expert) * expert_rows * k,
+                           input + size_t(route / repeat) * k, output + size_t(route) * n, n, k);
+}
+
 extern "C" __global__ void antfly_dense_bf16_shared_expert_f32(
     const __nv_bfloat16* w, const __nv_bfloat16* input, float* out,
     unsigned n, unsigned k, unsigned rows
@@ -698,7 +711,57 @@ __device__ void dense_interleaved_q8_blocks(__nv_bfloat16* out, Input input, Q8B
         if (lane == 0) out[(size_t)item * n + row] = __float2bfloat16_rn(result);
     }
 }
+
+// The block planes are shared with BF16 restoration. One group of lanes
+// owns an output for all input rows, with a fixed reduction tree even
+// when a speculative window shrinks. Activations are signed Q8 with
+// one FP32 scale per 32 values.
+__device__ __forceinline__ int dot_i8x16(int4 a, int4 b) {
+    return __dp4a(a.w, b.w, __dp4a(a.z, b.z, __dp4a(a.y, b.y, __dp4a(a.x, b.x, 0))));
+}
+
+template<unsigned Lanes, unsigned Batch>
+__device__ void q8_blocks_dot_rows(Q8BlockWeights w, const int4* x, const float* scales,
+                                  float* out, unsigned n, unsigned blocks) {
+    const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / Lanes;
+    if (row >= n) return;
+    const unsigned lane = threadIdx.x % Lanes;
+    const unsigned first = interleaved_index(row, lane, blocks, Lanes);
+    float total[Batch] = {};
+    #pragma unroll 2
+    for (unsigned b = lane; b < blocks; b += Lanes) {
+        const unsigned p = first + (b - lane) / Lanes * 32;
+        const int4 lo = __ldcs(reinterpret_cast<const int4*>(w.first) + p);
+        const int4 hi = __ldcs(reinterpret_cast<const int4*>(w.second) + p);
+        const float scale = __half2float(__ldcs(w.scales + p));
+        #pragma unroll
+        for (unsigned j = 0; j < Batch; ++j) {
+            const unsigned i = j * blocks + b;
+            const int dot = dot_i8x16(lo, x[2 * i]) + dot_i8x16(hi, x[2 * i + 1]);
+            total[j] = __fmaf_rn(scale * scales[i], float(dot), total[j]);
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < Batch; ++j) {
+        #pragma unroll
+        for (unsigned step = Lanes / 2; step; step >>= 1)
+            total[j] += __shfl_down_sync(0xffffffff, total[j], step, Lanes);
+        if (!lane) out[j * n + row] = total[j];
+    }
+}
 } // namespace antfly_dense_bf16_matvec
+
+extern "C" __global__ void antfly_interleaved_q8_blocks_dp4a_rows_f32(
+    const __grid_constant__ Q8BlockWeights w, const int4* x, const float* scales,
+    float* out, unsigned n, unsigned blocks, unsigned rows
+) {
+    #define DOT_ROWS(B) case B: \
+        if (blocks == 8) return q8_blocks_dot_rows<8, B>(w, x, scales, out, n, blocks); \
+        if (blocks == 256) return q8_blocks_dot_rows<32, B>(w, x, scales, out, n, 256); \
+        return q8_blocks_dot_rows<32, B>(w, x, scales, out, n, blocks);
+    switch (rows) { DOT_ROWS(1) DOT_ROWS(2) DOT_ROWS(3) DOT_ROWS(4) }
+    #undef DOT_ROWS
+}
 
 extern "C" __global__ void antfly_pack_interleaved_q8_block_matvec_tiles(
     const uint4* raw, const __grid_constant__ Q8BlockWeights packed, unsigned n, unsigned k, unsigned lanes, unsigned* invalid

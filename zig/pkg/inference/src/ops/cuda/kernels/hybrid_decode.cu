@@ -96,13 +96,22 @@ __device__ inline uint64_t ngram_row(const int *ids, const int *pos,
   if (h >= 8) mix ^= uint64_t(pp) * cfg[2];
   return mix % cfg[19 + h] + cfg[3 + h];
 }
+__device__ inline void publish_e4m3_row(const u8 *row, float *y, const float *scale) {
+  const int col = threadIdx.x;
+  y[(blockIdx.y * 16 + blockIdx.x) * 128 + col] =
+      antfly_nvfp4::e4m3(row[col]) * *scale;
+}
 extern "C" __global__ void ple_lookup_e4m3(const u8 *w, const int *ids,
                                            const int *pos, const uint64_t *cfg,
                                            float *y, const float *scale) {
+  publish_e4m3_row(w + ngram_row(ids, pos, cfg) * 128, y, scale);
+}
+extern "C" __global__ void ngram_lookup_sharded_e4m3(
+    const u8 *const *shards, const int *ids, const int *pos, const uint64_t *cfg,
+    float *y, const float *scale, unsigned rows_per_shard) {
   const uint64_t row = ngram_row(ids, pos, cfg);
-  const int col = threadIdx.x;
-  y[(blockIdx.y * 16 + blockIdx.x) * 128 + col] =
-      antfly_nvfp4::e4m3(w[row * 128 + col]) * *scale;
+  const u8 *bank = shards[row / rows_per_shard];
+  publish_e4m3_row(bank + (row % rows_per_shard) * 128, y, scale);
 }
 extern "C" __global__ void ple_lookup(const u8 *w, const int *ids,
                                       const int *pos, const uint64_t *cfg,
@@ -140,18 +149,36 @@ extern "C" __global__ void rownorm_pack_bf16(const float *x, const float *w,
                                              float *y, __nv_bfloat16 *packed) {
   normalize_row<true>(x, w, y, 2048, 4, 0, packed);
 }
-template <bool Pack>
-__device__ void low_activation(float *x, int stride, __nv_bfloat16 *packed) {
+__device__ inline void quantize_warp(float v, int i, signed char *y,
+                                     float *scale, float *sums) {
+  float d = warp_max(fabsf(v)) / 127.f;
+  int q = d ? __float2int_rn(v / d) : 0;
+  y[i] = q;
+  float sum = sums ? warp_sum(float(q)) : 0.f;
+  if (!(i % 32)) {
+    scale[i / 32] = d;
+    if (sums) sums[i / 32] = sum * d;
+  }
+}
+template <bool Pack, bool Quantize = false>
+__device__ void low_activation(float *x, int stride, __nv_bfloat16 *packed,
+                               signed char *codes = nullptr, float *scales = nullptr) {
   int i = threadIdx.x + blockDim.x * blockIdx.x;
   if (i >= stride)
     return;
   float a = x[blockIdx.y * stride + i] * .25f;
   if (i < 256) {
     a *= sigmoid(a);
+    if (Quantize)
+      quantize_warp(a, blockIdx.y * 256 + i, codes, scales, nullptr);
     if (Pack)
       packed[blockIdx.y * 256 + i] = __float2bfloat16(a);
   }
   x[blockIdx.y * stride + i] = a;
+}
+extern "C" __global__ void lowact_pack_q8(float *x, int stride,
+                                          signed char *codes, float *scales) {
+  low_activation<false, true>(x, stride, nullptr, codes, scales);
 }
 extern "C" __global__ void lowact(float *x, int stride) {
   low_activation<false>(x, stride, nullptr);
@@ -174,17 +201,6 @@ extern "C" __global__ void dense(const void *w, const float *x, float *y, int k,
   sum = warp_sum(sum);
   if (!l)
     y[r * n + row] = sum;
-}
-__device__ inline void quantize_warp(float v, int i, signed char *y,
-                                     float *scale, float *sums) {
-  float d = warp_max(fabsf(v)) / 127.f;
-  int q = d ? __float2int_rn(v / d) : 0;
-  y[i] = q;
-  float sum = warp_sum(float(q));
-  if (!(i % 32)) {
-    scale[i / 32] = d;
-    sums[i / 32] = sum * d;
-  }
 }
 extern "C" __global__ void quant(const float *x, signed char *y, float *scale,
                                  float *sums, int k) {
@@ -281,21 +297,37 @@ extern "C" __global__ void ple_gate(const float *k, const float *q,
   for (int i = threadIdx.x; i < 2048; i += blockDim.x)
     y[off + i] = v[r * 2048 + i] * g;
 }
-extern "C" __global__ void ple_conv(float *res, const float *g, const float *x,
+// Verification reads earlier taps from the committed ring and newer
+// taps from the packet. Only the accepted prefix may update the ring.
+template <bool publish>
+__device__ void dilated_conv(float *res, const float *g, const float *x,
                                     const void *w, float *history,
                                     const int *pos, int rows) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   for (int r = 0; r < rows; ++r) {
     int at = *pos + r, p = at % 10;
-    history[p * 8192 + i] = x[r * 8192 + i];
+    if constexpr (publish) history[p * 8192 + i] = x[r * 8192 + i];
     float v = 0;
     for (int j = 0; j < 4; ++j) {
       int t = at - 3 * (3 - j);
-      if (t >= 0)
-        v += bf(w, i * 4 + j) * history[(t % 10) * 8192 + i];
+      if (t >= 0) {
+        float tap = !publish && t >= *pos ? x[(t - *pos) * 8192 + i]
+                                          : history[(t % 10) * 8192 + i];
+        v += bf(w, i * 4 + j) * tap;
+      }
     }
     res[r * 8192 + i] += g[r * 8192 + i] + v * sigmoid(v);
   }
+}
+extern "C" __global__ void ple_conv(float *res, const float *g, const float *x,
+                                    const void *w, float *history,
+                                    const int *pos, int rows) {
+  dilated_conv<true>(res, g, x, w, history, pos, rows);
+}
+extern "C" __global__ void dilated_conv_preview(
+    float *res, const float *g, const float *x, const void *w,
+    float *history, const int *pos, int rows) {
+  dilated_conv<false>(res, g, x, w, history, pos, rows);
 }
 // A channel owns its four history elements. Publish the current element
 // before the dot so the final tap sees the new input on ring wraparound.
@@ -311,16 +343,17 @@ __device__ inline float depthwise4_silu_step(const float *input, const float *w,
   return sum * sigmoid(sum);
 }
 
-extern "C" __global__ void conv(const float *qkv, const float *w, float *hist,
+template <bool publish>
+__device__ void depthwise_packet(const float *qkv, const float *w, float *hist,
                                 float *y, const int *pos, int rows) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   // The first three rows can read the old ring. Give their CTA sole
   // ownership of both that history and its final update. All other CTAs
   // read only this chunk, so no grid-wide history barrier is necessary.
-  if (gridDim.y > 1) {
+  if (!publish || gridDim.y > 1) {
     const int base = *pos;
-    const int first = blockIdx.y ? int(blockIdx.y) + 2 : 0;
-    const int limit = blockIdx.y ? first + 1 : 3;
+    const int first = !publish ? int(blockIdx.y) : (blockIdx.y ? int(blockIdx.y) + 2 : 0);
+    const int limit = !publish || blockIdx.y ? first + 1 : 3;
     for (int r = first; r < limit; ++r) {
       float a = 0;
       for (int j = 0; j < 4; ++j) {
@@ -332,15 +365,23 @@ extern "C" __global__ void conv(const float *qkv, const float *w, float *hist,
       }
       y[r * 8192 + i] = a * sigmoid(a);
     }
-    if (blockIdx.y == 0) {
+    if (publish && blockIdx.y == 0) {
       for (int r = rows - 4; r < rows; ++r)
         hist[((base + r) % 4) * 8192 + i] = qkv[r * 12288 + i];
     }
     return;
   }
-  for (int r = 0; r < rows; ++r) {
+  if constexpr (publish) for (int r = 0; r < rows; ++r) {
     y[r * 8192 + i] = depthwise4_silu_step(qkv + r * 12288, w, hist, *pos + r, i);
   }
+}
+extern "C" __global__ void conv(const float *qkv, const float *w, float *hist,
+                                float *y, const int *pos, int rows) {
+  depthwise_packet<true>(qkv, w, hist, y, pos, rows);
+}
+extern "C" __global__ void depthwise4_silu_preview(
+    const float *qkv, const float *w, float *hist, float *y, const int *pos, int rows) {
+  depthwise_packet<false>(qkv, w, hist, y, pos, rows);
 }
 extern "C" __global__ void l2(float *y) {
   int h = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
@@ -371,7 +412,7 @@ __device__ inline float2 recurrent_gates(const float *ba, const float *a,
   float decay = expf(a[head] * (alpha > 20 ? alpha : log1pf(expf(alpha))));
   return make_float2(decay, sigmoid(ba[row * 64 + head]));
 }
-template <bool prefill>
+template <bool prefill, bool publish = true>
 __device__ void recurrent(const float *in, const float *ba, const float *a,
                           const float *dt, float *state, float *out, int rows) {
   // Prefill shares a query, key and gate pair across four value columns.
@@ -427,7 +468,12 @@ __device__ void recurrent(const float *in, const float *ba, const float *a,
   for (int c = 0; c < columns; ++c)
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      p[c * 128 + j * 32] = m[c][j];
+      if constexpr (publish) p[c * 128 + j * 32] = m[c][j];
+}
+extern "C" __global__ void gated_delta_recurrent_preview(
+    const float *in, const float *ba, const float *a, const float *dt,
+    float *state, float *out, int rows) {
+  recurrent<false, false>(in, ba, a, dt, state, out, rows);
 }
 extern "C" __global__ void recur(const float *in, const float *ba,
                                  const float *a, const float *dt, float *state,
@@ -510,19 +556,22 @@ extern "C" __global__ void decode_attention_scores(const float *q,
                                                    int capacity) {
   int h = blockIdx.y, lane = threadIdx.x % 32;
   int t = blockIdx.x * 8 + threadIdx.x / 32;
-  if (t > *pos)
+  const int row = blockIdx.z;
+  if (t > *pos + row)
     return;
-  float score = attention_dot(q + h * 256, k + (t * 2 + h / 8) * 256, lane);
+  const int head = row * 16 + h;
+  float score = attention_dot(q + head * 256, k + (t * 2 + h / 8) * 256, lane);
   if (!lane)
-    scores[h * capacity + t] = score;
+    scores[head * capacity + t] = score;
 }
 extern "C" __global__ void
 decode_attention_values(const float *scores, const half *v, const float *qgate,
                         float *y, const int *pos, int capacity) {
-  int h = blockIdx.x, i = threadIdx.x, n = *pos + 1;
+  int h = blockIdx.x, i = threadIdx.x, n = *pos + int(blockIdx.y) + 1;
+  const int head = blockIdx.y * 16 + h;
   extern __shared__ float weights[];
   __shared__ float maximum, denominator;
-  const float *row = scores + h * capacity;
+  const float *row = scores + head * capacity;
   if (!i) {
     float m = -INFINITY;
     for (int t = 0; t < n; ++t)
@@ -546,7 +595,7 @@ decode_attention_values(const float *scores, const half *v, const float *qgate,
   float a = 0;
   for (int t = 0; t < n; ++t)
     a += weights[t] * __half2float(v[(t * 2 + h / 8) * 256 + i]);
-  y[h * 256 + i] = a * sigmoid(qgate[h * 512 + 256 + i]);
+  y[head * 256 + i] = a * sigmoid(qgate[head * 512 + 256 + i]);
 }
 extern "C" __global__ void attend(const float *q, const half *k, const half *v,
                                   const float *qgate, float *y,
@@ -625,6 +674,24 @@ extern "C" __global__ void finish(const float *vals, const int *ix, int *pos,
     *pos += rows;
     predictions[*pos] = id;
     tokens[*pos] = force ? reference[*pos] : id;
+  }
+}
+// One CTA multiplies the selected token probabilities in a greedy
+// proposal chain. Only the continuation decision leaves the device.
+extern "C" __global__ void greedy_chain_continue_f32(
+    const float *logits, int width, const int *ids, const int *pos,
+    float *confidence, int *more, float threshold, int first) {
+  const int id = ids[*pos];
+  const bool valid = id >= 0 && id < width;
+  const float best = valid ? logits[id] : 0.f;
+  float sum = 0.f;
+  for (int j = threadIdx.x; j < width; j += blockDim.x)
+    sum += expf(logits[j] - best);
+  sum = block_sum(sum);
+  if (!threadIdx.x) {
+    const float p = valid && sum >= 1.f ? (first ? 1.f : *confidence) / sum : 0.f;
+    *confidence = p;
+    *more = p >= threshold;
   }
 }
 // Each block owns one wide output or eight narrow outputs. Reuse each
