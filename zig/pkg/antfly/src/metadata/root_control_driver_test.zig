@@ -171,10 +171,24 @@ fn concurrentSettlement() !void {
     try std.testing.expectEqual(.idle, observed.forPending(accepted).status);
 }
 
+// Crash the original driver immediately after BEGIN. Even a matching
+// physical control in a restarted process must never grant a second submit.
+fn interruptBegin(svc: *fixture.Service, a: A, namespace: control.Namespace) !void {
+    var before = try svc.load(a);
+    defer before.deinit();
+    const pending = before.value.roots[try before.value.rootIndex(namespace)].pending_control.?;
+    svc.lose_ack_at = svc.proposals + 1;
+    defer svc.lose_ack_at = null;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, svc.mutate(a, .{ .root_control = .{
+        .namespace = namespace,
+        .operation = .{ .begin = .{ .sequence = pending.sequence, .actor = @splat(2) } },
+    } }));
+}
+
 pub fn run() !void {
     const a = std.testing.allocator;
     try concurrentSettlement();
-    const Case = enum { known, unknown_accepted, ambiguous, lose_begin_ack, lose_acceptance_ack, lose_settlement_ack, superseded, rejected, cancelled_after_native };
+    const Case = enum { known, unknown_accepted, ambiguous, lose_begin_ack, interrupted_begin, lose_acceptance_ack, lose_settlement_ack, superseded, rejected, cancelled_after_native };
     inline for (std.meta.tags(Case)) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -187,7 +201,7 @@ pub fn run() !void {
         try prepare(&svc, &policy, a);
         var cancelled = false;
         var root: Root = .{ .svc = &svc, .cancel_after = if (case == .cancelled_after_native) &cancelled else null, .mode = switch (case) {
-            .known, .lose_begin_ack, .cancelled_after_native => .known,
+            .known, .lose_begin_ack, .interrupted_begin, .cancelled_after_native => .known,
             .superseded, .unknown_accepted => .unknown_accepted,
             .ambiguous => .ambiguous,
             .lose_acceptance_ack => .lose_acceptance_ack,
@@ -199,16 +213,19 @@ pub fn run() !void {
         try std.testing.expectEqual(@as(usize, 0), root.submits);
         policy.denied = false;
         var first: ?driver.Result = null;
-        if (case == .lose_begin_ack) {
-            svc.lose_ack_at = svc.proposals + 1;
-            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, driver.drive(&svc, &policy, root.port(), a, svc.id, testNamespace(), Request{}));
-        } else first = try driver.drive(&svc, &policy, root.port(), a, svc.id, testNamespace(), Request{ .canceled = &cancelled });
+        if (case == .interrupted_begin) {
+            try interruptBegin(&svc, a, testNamespace());
+        } else {
+            if (case == .lose_begin_ack) svc.lose_ack_at = svc.proposals + 1;
+            first = try driver.drive(&svc, &policy, root.port(), a, svc.id, testNamespace(), Request{ .canceled = &cancelled });
+            if (case == .lose_begin_ack) try std.testing.expectEqual(.settled, first.?.status);
+        }
         if (case == .cancelled_after_native) {
             try std.testing.expectEqual(.accepted, first.?.status);
             try std.testing.expectEqual(error.Canceled, first.?.deferred_error.?);
         }
         cancelled = false;
-        try std.testing.expectEqual(@as(usize, if (case == .lose_begin_ack) 0 else 1), root.submits);
+        try std.testing.expectEqual(@as(usize, if (case == .interrupted_begin) 0 else 1), root.submits);
         svc.lose_ack_at = null;
         store.deinit();
         store = try Store.init(a, .{ .root_dir = path });
@@ -216,7 +233,7 @@ pub fn run() !void {
         root.mode = if (case == .superseded) .superseded else .known;
         const recovered = try driver.drive(&svc, &policy, root.port(), a, svc.id, testNamespace(), Request{});
         switch (case) {
-            .known, .rejected, .lose_settlement_ack => {
+            .known, .lose_begin_ack, .rejected, .lose_settlement_ack => {
                 try std.testing.expectEqual(.idle, recovered.status);
                 try std.testing.expect(recovered.settlement != null);
                 try std.testing.expectEqual(@as(usize, 0), root.recoveries);
@@ -229,15 +246,15 @@ pub fn run() !void {
                 try std.testing.expectEqual(.superseded, recovered.status);
                 try std.testing.expectEqual(@as(usize, 1), root.recoveries);
             },
-            .ambiguous, .lose_begin_ack => try std.testing.expectEqual(.ambiguous, recovered.status),
+            .ambiguous, .interrupted_begin => try std.testing.expectEqual(.ambiguous, recovered.status),
         }
-        try std.testing.expectEqual(@as(usize, if (case == .lose_begin_ack) 0 else 1), root.submits);
+        try std.testing.expectEqual(@as(usize, if (case == .interrupted_begin) 0 else 1), root.submits);
         var state = try svc.load(a);
         defer state.deinit();
-        const completed = case == .known or case == .unknown_accepted or case == .lose_acceptance_ack or case == .lose_settlement_ack or case == .cancelled_after_native;
+        const completed = case == .known or case == .lose_begin_ack or case == .unknown_accepted or case == .lose_acceptance_ack or case == .lose_settlement_ack or case == .cancelled_after_native;
         try std.testing.expectEqual(@as(u64, if (completed) 7 else 0), state.value.roots[0].consumer_epoch);
         if (case == .rejected) try std.testing.expectEqual(@as(u8, 5), state.value.roots[0].last_control.?.effect.rejected);
-        if (case == .superseded or case == .ambiguous or case == .lose_begin_ack) try std.testing.expect(state.value.roots[0].pending_control != null);
+        if (case == .superseded or case == .ambiguous or case == .interrupted_begin) try std.testing.expect(state.value.roots[0].pending_control != null);
     }
 
     try recoverProgress(a, .renew);
@@ -300,10 +317,8 @@ fn recoverProgress(a: A, kind: enum { renew, acknowledge }) !void {
     const bytes = try std.json.Stringify.valueAlloc(a, input, .{});
     defer a.free(bytes);
     try driver.prepare(&svc, &policy, a, svc.id, item.namespace, .{ .command = bytes, .fence = route, .table = "docs" }, Request{});
-    svc.lose_ack_at = svc.proposals + 1;
-    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, driver.drive(&svc, &policy, root.port(), a, svc.id, item.namespace, Request{}));
+    try interruptBegin(&svc, a, item.namespace);
     try std.testing.expectEqual(@as(usize, 1), root.submits);
-    svc.lose_ack_at = null;
     var interrupted = try svc.load(a);
     defer interrupted.deinit();
     const pending = interrupted.value.roots[0].pending_control.?;

@@ -165,13 +165,21 @@ pub fn drive(svc: anytype, policy: anytype, port: operations.Port, a: A, id: con
             const context = try policy.context(request);
             try context.ensureActive();
             const actor = try policy.newAttempt(state, namespace, request);
-            try mutate(svc, a, state, namespace, .{ .begin = .{ .sequence = pending.sequence, .actor = actor } }, request);
-            // A confirmed begin belongs only to this stack invocation. Reload
-            // before dispatch; an ACK-lost begin never reaches this branch.
+            // This invocation has not submitted any native command yet.
+            // Its unique actor appearing on the linearizable reload proves
+            // the BEGIN even if the metadata acknowledgement was lost.
+            // A later driver encountering .dispatching has no such right.
+            mutate(svc, a, state, namespace, .{ .begin = .{ .sequence = pending.sequence, .actor = actor } }, request) catch |err| {
+                if (err != error.MetadataMutationOutcomeUnknown) return err;
+            };
             var begun = load(svc, a, id, request) catch |err| return .{ .status = .ambiguous, .deferred_error = err };
             defer begun.deinit();
             const active = begun.value.roots[try begun.value.rootIndex(namespace)].pending_control orelse return error.ChangefeedConflict;
-            if (active.sequence != pending.sequence or active.stage != .dispatching or !same(active.actor, actor) or !same(active.digest, pending.digest)) return error.ChangefeedConflict;
+            if (begun.value.epoch != state.epoch or !same(begun.value.authority, state.authority) or
+                active.sequence != pending.sequence or active.ownership_epoch != pending.ownership_epoch or
+                active.grant_sequence != pending.grant_sequence or !same(active.digest, pending.digest)) return error.ChangefeedConflict;
+            if (active.stage == .prepared) return error.MetadataMutationOutcomeUnknown;
+            if (active.stage != .dispatching or !same(active.actor, actor)) return error.ChangefeedConflict;
             return perform(svc, policy, port, a, begun.value, namespace, true, request);
         },
     }
