@@ -852,8 +852,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .metal => .metal,
         .native => .native,
     }, gpt_config, draft_gpt_config, config);
+    // Opted-in planned rounds read only rows inside the window, so their
+    // storage is the whole-model route's (its window ring): a full history
+    // made an assistant's 18,291-token prefill 3.3 times the GPU time of the
+    // same prompt without one.
+    const planned_rounds_ring = backend_kind == .metal and config.planned_speculation and generation.plannedSpeculationOptIn();
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or live_whole_model_route)
+        if (compiled_whole_model_route or live_whole_model_route or planned_rounds_ring)
             .metal_whole_model
         else if (backend_kind == .cuda)
             .cuda_device
