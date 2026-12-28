@@ -590,11 +590,11 @@ pub const CloseSchedule = struct {
             const visit_target = visit.target.decision orelse Time.tick(visit.target.physical_ns);
             pass.least_target = @min(pass.least_target, @backingInt(visit_target));
             if (!pass.narrowed or !pass.complete()) return;
-            // A missed notice or an assignment on a later range can put
-            // already visited owners behind. Schedule the exact maximum,
-            // preserving the normal spacing and local-clock constraints.
+            // A narrowed visit observed a newer decision on a later range.
+            // Queue its first actual attempt. Calling retry here would mark it
+            // attempted and suppress a concurrent commit notification.
             if (pass.least_closed < pass.latest and pass.least_target < pass.latest)
-                schedule.retry(table, .{ .physical_ns = sample, .decision = @as(Time, @fromBackingInt(pass.latest)) });
+                schedule.deferFloor(slot(table), pass.latest, sample);
         }
     };
 
@@ -603,7 +603,12 @@ pub const CloseSchedule = struct {
     /// one completed on a prior attempt of the same visit. Only a periodic
     /// pass that actually narrowed work can schedule a repair in finish().
     pub fn lostOwner(self: *CloseSchedule, table: []const u8) void {
-        self.local_passes[slot(table)].invalid = true;
+        const i = slot(table);
+        self.local_passes[i].invalid = true;
+        // The sweep selected this floor before visiting the owner. With no
+        // successful owner visit a subsequent notification is still useful.
+        // Leave attempted intact so a follower cannot spin on duplicates.
+        self.visited[i] = 0;
     }
 
     /// Called only with an ordinal from a verified, keyspace-covering
@@ -717,6 +722,13 @@ pub const CloseSchedule = struct {
         attempt: u8 = 0,
         ready_ns: u64 = 0,
         fallback: Target = undefined,
+
+        // A preflight failure can precede rangeVisit on a later attempt.
+        // Carry the last validated retry target through that failure. The
+        // current route and any higher commit are still sampled independently.
+        pub fn retryTarget(v: Visit, initial: Target) Target {
+            return if (v.attempt == 0) initial else v.fallback;
+        }
 
         // Recheck after each cooldown. Another commit may now be eligible,
         // or a clock rollback may have made a borrowed target unreachable.
@@ -1757,7 +1769,35 @@ fn checkStationaryClose(initial: visibility.Progress, mounted: bool) !void {
     }
 }
 
+fn checkVisitCreditAfterOwnerLoss() !void {
+    const q = CloseSchedule.quantum;
+    var schedule: CloseSchedule = .{};
+    schedule.dispatch(0);
+    _ = schedule.sweepTime(1);
+    schedule.finish(0);
+    const at = try Time.tick(9).next();
+    var encoded: [16]u8 = undefined;
+    std.mem.writeInt(u128, &encoded, @backingInt(at), .big);
+
+    // Lose leadership on the first attempt. Accept the same decision
+    // after handoff, then deduplicate it after a successful visit.
+    for ([_]u64{ 1, q, 2 * q }, 0..) |now, n| {
+        schedule.committed("docs", 1, encoded, 12);
+        if (n != 0) try std.testing.expect(!schedule.due(now - 1));
+        try std.testing.expect(schedule.due(now));
+        schedule.dispatch(now);
+        _ = schedule.sweepTime(12);
+        try std.testing.expectEqual(n != 2, schedule.includes("docs"));
+        if (n == 0) schedule.lostOwner("docs");
+        if (n == 1) for ([_]bool{ false, true }) |mounted| {
+            try std.testing.expectEqual(@as(?Time, at), schedule.target("docs", mounted).decision);
+        };
+        schedule.finish(now);
+    }
+}
+
 fn checkDecisionSchedule(progress: visibility.Progress) !void {
+    try checkVisitCreditAfterOwnerLoss();
     for ([_]bool{ false, true }) |mounted| {
         try checkStationaryClose(progress, mounted);
         try checkPendingVisits(progress, mounted, false);
@@ -1946,6 +1986,42 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
     try std.testing.expectEqual(0, table.closes);
     table.schedule.finish(now);
 
+    // Only the last owner missed the previous decision. A busy proposal
+    // followed by a failed preflight must not advance all sixteen owners.
+    {
+        var busy = table;
+        busy.owners[15] = seed;
+        const due = now + period;
+        const sample = clock + period;
+        busy.start(due, sample);
+        for (0..15) |i| try busy.visit(fence, i, mounted, true);
+        const goal = busy.schedule.target("docs", mounted);
+        try std.testing.expect(goal.decision == null);
+        const plan = busy.schedule.rangeVisit("docs", goal, fence, 15, 16);
+        try std.testing.expect(plan.bounded);
+        plan.observe(&busy.schedule, "docs", busy.owners[15]);
+        var job = CloseSchedule.Visit{ .table = "docs", .table_id = 1, .group = 16, .catalog_until = due + quantum, .started_ns = due };
+        var queue: CloseSchedule.Retries = .{};
+        try std.testing.expectEqual(goal, job.retryTarget(goal));
+        try std.testing.expect(try queue.busy(&busy.schedule, job, plan.target, error.StorageBusy, due, due + quantum));
+        while (queue.count > 0) {
+            job = queue.pop();
+            _ = try queue.busy(&busy.schedule, job, job.retryTarget(goal), error.ReadUnavailable, job.ready_ns, due + quantum);
+        }
+        busy.schedule.finish(due + CloseSchedule.minimum_spacing);
+        try std.testing.expect(!busy.schedule.due(due + quantum - 1));
+        var promoted = busy.schedule;
+        var encoded: [16]u8 = undefined;
+        std.mem.writeInt(u128, &encoded, @backingInt(Time.tick(clock + quantum)), .big);
+        promoted.committed("docs", 1, encoded, sample);
+        try std.testing.expect(promoted.due(due + CloseSchedule.minimum_spacing));
+        busy.start(due + quantum, sample + quantum);
+        try std.testing.expectEqual(plan.target.decision, busy.schedule.target("docs", mounted).decision);
+        for (0..16) |i| try busy.visit(fence, i, mounted, false);
+        try std.testing.expectEqual(1, busy.closes);
+        busy.schedule.finish(due + quantum);
+    }
+
     // No notification. The last owner has advanced below the rounded tick,
     // as can happen after a split. Earlier owners still owe its assignment.
     const lost = try Time.tick(clock + quantum).next();
@@ -2002,13 +2078,18 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
         mixed.owners[15].last = missed;
         mixed.owners[15].closed = missed;
         mixed.start(now + period, sample);
+        // Don't demote a new decision delivered mid-sweep to the retry lane.
+        std.mem.writeInt(u128, &decision, @backingInt(missed), .big);
+        mixed.schedule.committed("docs", 1, decision, sample);
         for (0..16) |i| {
             const voter = if (i == 15) last_mounted else !last_mounted;
             try mixed.visit(fence, i, voter, !voter);
         }
         mixed.schedule.finish(now + period);
-        try std.testing.expect(mixed.schedule.due(now + period + quantum));
-        mixed.start(now + period + quantum, sample + quantum);
+        const next = now + period + CloseSchedule.minimum_spacing;
+        try std.testing.expect(!mixed.schedule.due(next - 1));
+        try std.testing.expect(mixed.schedule.due(next));
+        mixed.start(next, sample + CloseSchedule.minimum_spacing);
         try std.testing.expectEqual(@as(?Time, missed), mixed.schedule.target("docs", mounted).decision);
     }
 

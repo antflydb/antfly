@@ -12426,7 +12426,7 @@ pub const DataServer = struct {
         const goal = self.statement_closes.target(job.table, route != .raft);
         const raised = job.raised(&self.statement_closes, self.dataRaftRealtimeNs());
         if (raised != null) self.statement_stats.add(.close_raised_targets, 1);
-        var retry_goal = goal;
+        var retry_goal = job.retryTarget(goal);
         self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, raised orelse goal, &retry_goal) catch |err| switch (err) {
             // Discard the local sample without retrying this
             // proposal on a follower.
