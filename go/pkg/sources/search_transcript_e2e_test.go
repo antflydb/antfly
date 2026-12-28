@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/antflydb/antfly/go/pkg/sources/management"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -88,16 +89,13 @@ func TestNativeTranscriptSearchEvidence(t *testing.T) {
 	passages := SearchStream{Name: "passages", Artifact: chunkName, Field: "text", LocationField: "provenance", Boundary: "unit", Retrieval: &RetrievalBindings{FullText: &management.FullTextRetrieval{Index: "speech_passages_text"}}}
 	until := time.Now().Add(2 * time.Minute).Unix()
 	binding := Binding{ID: testSourceID, Table: table, SearchVersion: 2, Fields: CanonicalDocumentFields(), Streams: []SearchStream{preview.Stream, passages}, Filter: SourceFilter(testSourceID), Status: "searchable", ValidUntil: &until}
-	var observed management.SearchStatus
-	require.Eventually(t, func() bool {
-		observed = ObserveSearch(ctx, p, binding)
-		for _, s := range observed.Streams {
-			if s.State != "ready" {
-				return false
-			}
+	require.EventuallyWithT(t, func(attempt *assert.CollectT) {
+		observed := ObserveSearch(ctx, p, binding)
+		assert.Len(attempt, observed.Streams, len(binding.Streams))
+		for _, stream := range observed.Streams {
+			assert.Equal(attempt, "ready", string(stream.State), "stream=%s reason=%s transcriptions=%d", stream.Name, stream.Reason, transcriptions.Load())
 		}
-		return true
-	}, 60*time.Second, 100*time.Millisecond, "readiness: %v", observed)
+	}, 60*time.Second, 100*time.Millisecond)
 	for _, name := range []string{"speech", "passages"} {
 		raw, err := p.Search(ctx, binding, SearchRequest{Stream: name, Mode: "full_text", Text: "launch"})
 		require.NoError(t, err)
