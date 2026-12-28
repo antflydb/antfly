@@ -7811,6 +7811,8 @@ pub const NativeGenerationPipeline = struct {
     const PlannedMtp = struct {
         assistant: planned_speculation.Assistant,
         activation: ops.CT,
+        /// `ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS` ran on a round.
+        checked_rows: bool = false,
     };
 
     /// Speculative rounds take planned draft and verify steps where the
@@ -7921,6 +7923,13 @@ pub const NativeGenerationPipeline = struct {
         };
         self.cb.free(planned.activation);
         planned.activation = verified.activation;
+        if (count + 1 >= 5 and !planned.checked_rows and platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS")) {
+            planned.checked_rows = true;
+            var row_ids: [planned_speculation.max_rows]i64 = undefined;
+            row_ids[0] = token_ids[start];
+            for (0..count) |i| row_ids[i + 1] = verified.drafts[i];
+            planned_speculation.checkRows(&self.cb, allocator, self.gpt_config, &plain.cache, row_ids[0 .. count + 1], start) catch |err| std.debug.print("speculation check rows failed: {s}\n", .{@errorName(err)});
+        }
         for (0..count) |i| token_ids[seq_len.* + i] = verified.drafts[i];
         if (enableGemma4MtpDebug()) {
             std.debug.print("gemma4_mtp_debug: planned round start={d} source={d} drafts=", .{ start, token_ids[start] });

@@ -58,6 +58,8 @@ pub const max_rows = 17;
 /// and 5, row-invariant Q4_0 products included) while four rows kept them;
 /// its rounds stop at three drafts until the cause is found.
 pub fn maxDrafts(target: gpt_mod.Config) usize {
+    // The row check (diagnosis) looks for the cause at five rows and more.
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS")) return max_rows - 1;
     return if (target.usesMoe()) 3 else max_rows - 1;
 }
 
@@ -392,6 +394,81 @@ fn foldedRoundForward(
     out.activation = try plan.detach(verify_hidden);
     hidden_kept = true;
     return out;
+}
+
+/// Diagnosis (`ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS=1`): run `ids` (the
+/// newest token and the drafts, at `start + i`) as one verify batch and as
+/// one-row steps, eagerly and traced on `target`, and print the first traced
+/// stage whose row differs from its one-row step's. Both runs rewrite the
+/// rows' keys and values, so the request's later output is not meaningful.
+pub fn checkRows(target: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize) !void {
+    const Capture = struct { label: []const u8, layer: ?usize, row_dim: usize, values: []f32 };
+    const Sink = struct {
+        allocator: std.mem.Allocator,
+        items: std.ArrayListUnmanaged(Capture) = .empty,
+        fn capture(ptr: *anyopaque, cb: *const ComputeBackend, alloc: std.mem.Allocator, label: []const u8, layer: ?usize, tensor: CT, row_dim: usize) anyerror!void {
+            _ = alloc;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const values = try cb.toFloat32(tensor, self.allocator);
+            try self.items.append(self.allocator, .{ .label = label, .layer = layer, .row_dim = row_dim, .values = values });
+        }
+        fn deinit(self: *@This()) void {
+            for (self.items.items) |item| self.allocator.free(item.values);
+            self.items.deinit(self.allocator);
+        }
+    };
+    const rows = ids.len;
+    if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
+    var batched: Sink = .{ .allocator = allocator };
+    defer batched.deinit();
+    {
+        var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+        var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
+        for (0..rows) |i| {
+            copies[i] = cache.*;
+            copies[i].positions = start + i;
+            views[i] = &copies[i];
+        }
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
+        var sink = gpt_arch.ActivationTraceSink{ .ptr = &batched, .captureFn = Sink.capture };
+        target.free(try gpt_arch.forwardFinalHiddenRowsTraced(target, allocator, config, ids, rows, 1, &ctx, &sink));
+    }
+    for (0..rows) |row| {
+        var single: Sink = .{ .allocator = allocator };
+        defer single.deinit();
+        var view = cache.*;
+        view.positions = start + row;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + row + 1, .query_sequence_len = 1, .kv_sequence_len = start + row + 1, .plain_kv = &view };
+        var sink = gpt_arch.ActivationTraceSink{ .ptr = &single, .captureFn = Sink.capture };
+        target.free(try gpt_arch.forwardFinalHiddenRowsTraced(target, allocator, config, ids[row..][0..1], 1, 1, &ctx, &sink));
+        const n = @min(single.items.items.len, batched.items.items.len);
+        var reported = false;
+        for (0..n) |i| {
+            const one = single.items.items[i];
+            const many = batched.items.items[i];
+            if (!std.mem.eql(u8, one.label, many.label) or one.layer != many.layer) {
+                std.debug.print("speculation check rows: row {d}: stage {d} is {s} alone and {s} batched; stopping\n", .{ row, i, one.label, many.label });
+                reported = true;
+                break;
+            }
+            const width = one.row_dim;
+            if (one.values.len < width or many.values.len < (row + 1) * width) continue;
+            const a = one.values[0..width];
+            const b = many.values[row * width ..][0..width];
+            var max_diff: f32 = 0;
+            var differs: usize = 0;
+            for (a, b) |x, y| if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) {
+                differs += 1;
+                max_diff = @max(max_diff, @abs(x - y));
+            };
+            if (differs != 0) {
+                std.debug.print("speculation check rows: start={d} rows={d} row {d}: first difference at stage {d} {s} layer {?d}: {d} of {d} values, max {e}\n", .{ start, rows, row, i, one.label, one.layer, differs, width, max_diff });
+                reported = true;
+                break;
+            }
+        }
+        if (!reported) std.debug.print("speculation check rows: start={d} rows={d} row {d}: {d} traced stages equal\n", .{ start, rows, row, n });
+    }
 }
 
 /// The greedy token of each of `rows` logits rows.

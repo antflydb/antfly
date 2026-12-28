@@ -1586,6 +1586,30 @@ pub fn forwardFinalHiddenRows(
     return result.hidden;
 }
 
+/// `forwardFinalHiddenRows` with an activation trace (diagnosis).
+pub fn forwardFinalHiddenRowsTraced(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    trace_sink: *ActivationTraceSink,
+) !CT {
+    const hidden_size = config.hidden_size;
+    const query_seq_len = actualQuerySeqLen(seq_len, decode_context);
+    const total = batch * query_seq_len;
+    const embed_w = try getEmbeddingWeight(cb, config);
+    defer cb.free(embed_w);
+    const embedded = try cb.embeddingLookup(embed_w, input_ids, total, hidden_size);
+    const hidden = try maybeScaleTokenEmbeddings(cb, allocator, config, embedded, total, hidden_size);
+    const ple_vectors = try computePleVectors(cb, allocator, config, input_ids, hidden, total);
+    defer if (ple_vectors) |pv| cb.free(pv);
+    const result = try forwardFinalHiddenTensorFromEmbeddingsWithTrace(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors, trace_sink);
+    return result.hidden;
+}
+
 /// The final-norm hidden rows of prepared input embeddings and their
 /// per-layer inputs (`forwardFinalHiddenRows` after its lookups).
 pub fn forwardFinalHiddenRowsFromEmbeddings(
