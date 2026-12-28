@@ -999,6 +999,8 @@ fn filterWithDocNumConstraints(filter: query_mod.Filter, request: SearchRequest,
         .should = &.{},
         .must_not = excluded[0..x],
     } };
+    // A match_all baseline cannot further narrow the native domain.
+    if (filter == .match_all) return stages[0];
     stages[1] = filter;
     return .{ .bool_filter = .{ .must = stages, .should = &.{}, .must_not = &.{} } };
 }
@@ -1585,32 +1587,32 @@ fn executeMatchAll(
     snap: *const index_mod.IndexSnapshot,
     request: SearchRequest,
 ) !SearchResult {
-    // Use filter to get all doc IDs
-    const filter = query_mod.Filter{ .match_all = {} };
+    // Stream the ordinary constant-score page. Legacy match_all callers
+    // expect no score cursor, including when this is a Boolean subquery.
+    if (request.tie_rank == null and request.aggregations.len == 0 and request.doc_num_predicate == null) {
+        var result = try executeFilterQuery(alloc, snap, .{ .match_all = {} }, request, 1.0);
+        result.cursor = null;
+        return result;
+    }
+
+    var required: [2]query_mod.Filter = undefined;
+    var stages: [2]query_mod.Filter = undefined;
+    var excluded: [2]query_mod.Filter = undefined;
+    const filter = filterWithDocNumConstraints(.{ .match_all = {} }, request, &required, &excluded, &stages);
     const raw_doc_ids = try snap.executeFilter(alloc, filter.withControl(request.control));
     defer alloc.free(raw_doc_ids);
-
-    // Unlike every other query type, match_all never goes through the
-    // scorer/collector path (FastTopK et al.) that consults
-    // filter_doc_nums/exclude_doc_nums, and it is not always wrapped in a
-    // bool_query whose executeBoolAllHit fallback re-applies those
-    // constraints as a safety net. Apply them directly here so a match_all
-    // query never silently ignores a filter_query/exclusion_query (or a
-    // bool.must_not) that the caller resolved into native doc numbers.
-    var owned_filtered: ?[]u32 = null;
-    defer if (owned_filtered) |owned| alloc.free(owned);
-    const doc_ids: []const u32 = if (!requestHasDocNumConstraints(request))
-        raw_doc_ids
-    else blk: {
-        var filtered = try std.ArrayListUnmanaged(u32).initCapacity(alloc, raw_doc_ids.len);
-        errdefer filtered.deinit(alloc);
-        for (raw_doc_ids) |doc_id| {
-            if (try requestAllowsDocNum(request, doc_id)) filtered.appendAssumeCapacity(doc_id);
+    // Predicates can re-enter storage and must run outside segment locks.
+    var n: usize = 0;
+    const doc_ids = if (request.doc_num_predicate) |predicate| blk: {
+        for (raw_doc_ids, 0..) |id, i| {
+            if (i % 256 == 0) try request.control.check();
+            if (try predicate.allows(predicate.ptr, id)) {
+                raw_doc_ids[n] = id;
+                n += 1;
+            }
         }
-        const owned = try filtered.toOwnedSlice(alloc);
-        owned_filtered = owned;
-        break :blk owned;
-    };
+        break :blk raw_doc_ids[0..n];
+    } else raw_doc_ids;
 
     // Build hits (no scoring, all score 1.0)
     const total: u32 = @intCast(doc_ids.len);
@@ -1707,35 +1709,28 @@ fn scoreMapFromHits(alloc: Allocator, hits: []const scorer_mod.ScoredHit) !Score
     return map;
 }
 
-fn buildAllDocsScoreMap(alloc: Allocator, snap: *const index_mod.IndexSnapshot) !ScoreMap {
-    var map: ScoreMap = .{};
-    errdefer map.deinit(alloc);
-    const doc_ids = try snap.executeFilter(alloc, .{ .match_all = {} });
-    defer alloc.free(doc_ids);
-    for (doc_ids) |doc_id| {
-        try map.put(alloc, doc_id, 1.0);
-    }
-    return map;
-}
-
-fn buildOptionalShouldBaseScoreMap(
+fn buildBaselineScoreMap(
     alloc: Allocator,
     snap: *const index_mod.IndexSnapshot,
     request: SearchRequest,
+    score: f32,
 ) !ScoreMap {
+    // Apply both native representations before allocating any scores. A
+    // selective parent filter can cover a tiny part of a large snapshot.
+    var required: [2]query_mod.Filter = undefined;
+    var stages: [2]query_mod.Filter = undefined;
+    var excluded: [2]query_mod.Filter = undefined;
+    const filter = filterWithDocNumConstraints(.{ .match_all = {} }, request, &required, &excluded, &stages);
+    var matches = try snap.executeFilterBitmap(alloc, filter.withControl(request.control));
+    defer matches.deinit();
     var map: ScoreMap = .{};
     errdefer map.deinit(alloc);
-    const doc_ids = if (request.filter_doc_nums_positive)
-        try snap.executeFilter(alloc, .{ .doc_num = .{
-            .doc_nums = request.filter_doc_nums,
-        } })
-    else
-        try snap.executeFilter(alloc, .{ .match_all = {} });
-    defer alloc.free(doc_ids);
-    for (doc_ids) |doc_id| {
-        if (!containsSortedU32(request.exclude_doc_nums, doc_id)) {
-            try map.put(alloc, doc_id, 0.0);
-        }
+    try request.control.check();
+    try map.ensureTotalCapacity(alloc, @intCast(matches.cardinality()));
+    var it = matches.iterator();
+    while (it.next()) |doc_id| {
+        if (map.count() % 256 == 0) try request.control.check();
+        map.putAssumeCapacity(doc_id, score);
     }
     return map;
 }
@@ -5611,7 +5606,7 @@ fn executeBoolAllHit(
     if (candidates) |*bitmap| request.filter_doc_bitmap = bitmap;
     var combined: ScoreMap = .{};
     var initialized = false;
-    errdefer combined.deinit(alloc);
+    defer combined.deinit(alloc);
     const effective_min_should: u32 = if (bq.should.len > 0 and
         bq.min_should == 0 and
         bq.must.len == 0 and
@@ -5629,7 +5624,7 @@ fn executeBoolAllHit(
     }
 
     if (bq.pure_should_optional and bq.must.len == 0) {
-        combined = try buildOptionalShouldBaseScoreMap(alloc, snap, request);
+        combined = try buildBaselineScoreMap(alloc, snap, request, 0.0);
         initialized = true;
     }
 
@@ -5699,11 +5694,7 @@ fn executeBoolAllHit(
         }
     }
 
-    if (!initialized) {
-        combined = try buildAllDocsScoreMap(alloc, snap);
-        initialized = true;
-    }
-    defer combined.deinit(alloc);
+    if (!initialized) combined = try buildBaselineScoreMap(alloc, snap, request, 1.0);
 
     for (bq.must_not) |sub_query| {
         const sub_hits = try executeQueryAllScored(alloc, snap, sub_query, request);
@@ -6989,6 +6980,55 @@ test "external lake selected term and match scoring applies doc number predicate
             try std.testing.expectEqual(@as(u32, 2), excluded.hits[0].doc_id);
         }
     }
+}
+
+test "bool fallback applies native doc number constraints before allocating baseline scores" {
+    const a = std.testing.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var segment = segment_mod.SegmentWriter.init(arena.allocator());
+        defer segment.deinit();
+        for (0..4096) |i| {
+            var id: [32]u8 = undefined;
+            try segment.addStoredDoc(try std.fmt.bufPrint(&id, "row-{d}", .{i}), "{}");
+        }
+        try writer.addSegment(try segment.build());
+    }
+    var selected = roaring.RoaringBitmap.init(a);
+    defer selected.deinit();
+    try selected.add(0);
+    try selected.add(4095);
+    const Check = struct {
+        fn run(alloc: Allocator, snap: *const index_mod.IndexSnapshot, bitmap: *const roaring.RoaringBitmap) !void {
+            const queries = [_]BoolQuery{
+                .{ .should = &.{.{ .match_none = {} }}, .pure_should_optional = true },
+                .{ .must_not = &.{.{ .match_none = {} }} },
+                .{ .must = &.{.{ .match_all = {} }} },
+            };
+            for (queries) |query| {
+                var result = try executeBoolAllHit(alloc, snap, query, .{
+                    .query = .{ .bool_query = query },
+                    .k = 2,
+                    .include_stored = false,
+                    .filter_doc_bitmap = bitmap,
+                    .exclude_doc_nums = &.{0},
+                });
+                defer result.deinit();
+                try std.testing.expectEqual(1, result.total_hits);
+                try std.testing.expectEqual(1, result.hits.len);
+                try std.testing.expectEqual(4095, result.hits[0].doc_id);
+                try std.testing.expectEqual(@as(f32, if (query.pure_should_optional) 0 else 1), result.hits[0].score);
+            }
+        }
+    };
+    // A single unconstrained score map would already exhaust this buffer.
+    var buffer: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    try Check.run(fixed.allocator(), writer.snapshot(), &selected);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Check.run, .{ writer.snapshot(), &selected });
 }
 
 test "bool fallback applies native doc number constraints" {
