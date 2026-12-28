@@ -5173,20 +5173,20 @@ fn relationSourceDecoderFloor(service: anytype) !u16 {
 /// Existing restore/rewrite plans keep their original admission contract.
 pub fn ensureQueryPopulationDecoderWithContext(service: anytype, bytes: []const u8, context: api_operation.RequestContext) !void {
     try context.ensureActive();
-    const wire = @import("schema_reader_wire.zig");
-    var required: u16 = if (wire.requiresTypeRetirement(bytes))
+    const features = @import("schema_reader_wire.zig").relationFeatures(bytes);
+    var required: u16 = if (features.type_retirement)
         metadata_topology_protocol.sql_type_retirement_version
-    else if (wire.requiresMaterializedRefresh(bytes))
+    else if (features.refresh)
         metadata_topology_protocol.sql_materialized_refresh_version
-    else if (wire.requiresMaterializedView(bytes))
+    else if (features.materialized)
         metadata_topology_protocol.sql_materialized_view_version
-    else if (wire.requiresPopulation(bytes))
+    else if (features.population)
         metadata_topology_protocol.sql_population_version
     else
         0;
     // CTAS/SELECT INTO reserve logical relation OIDs in the same immutable
     // Job. Readiness alone does not install the apply-side decoder barrier.
-    if (wire.requiresLogicalRelations(bytes)) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
+    if (features.logical) required = @max(required, metadata_topology_protocol.sql_table_triggers_version);
     if (required != 0) try ensureDurableDecoderActivation(service, context, required);
 }
 
