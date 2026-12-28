@@ -17862,6 +17862,12 @@ pub const IndexManager = struct {
         const roots = try self.generationDirectoryNamesAlloc(self.base_path);
         defer lsm_backend_mod.Storage.freeFileNames(self.alloc, roots);
         for (roots) |name| {
+            if (abandonedRepairStage(name, platform.process.alive)) {
+                const stage = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
+                defer self.alloc.free(stage);
+                try self.deleteIndexDirUsingIoIfPresentFallible(stage);
+                continue;
+            }
             if (!std.mem.startsWith(u8, name, repair_shadow_root_prefix)) continue;
             if (active_roots.contains(name)) continue;
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
@@ -44531,6 +44537,37 @@ fn deleteIndexDirIfPresent(path: []const u8) void {
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
     std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+}
+
+// A process can die between mkdir and marker creation. A staging root
+// never owns published data. Only reap a well-formed reservation whose
+// named owner has definitely exited, even when it has no marker yet.
+pub const repair_stage_prefix = ".repair-staging-v1-";
+
+fn abandonedRepairStage(name: []const u8, comptime alive: fn (u32) bool) bool {
+    if (!std.mem.startsWith(u8, name, repair_stage_prefix)) return false;
+    const parts = name[repair_stage_prefix.len..];
+    const sep = std.mem.indexOfScalar(u8, parts, '-') orelse return false;
+    const id = parts[sep + 1 ..];
+    if (sep == 0 or id.len == 0 or id.len > 32 or sep > 10) return false;
+    for (parts[0..sep]) |c| if (!std.ascii.isDigit(c)) return false;
+    for (id) |c| if (!std.ascii.isHex(c)) return false;
+    const pid = std.fmt.parseUnsigned(u32, parts[0..sep], 10) catch return false;
+    return pid != 0 and pid <= std.math.maxInt(i32) and !alive(pid);
+}
+
+test "statement repair scavenges only staging reservations of terminated owners" {
+    const alive = struct {
+        fn check(pid: u32) bool {
+            return pid != 17;
+        }
+    }.check;
+    try std.testing.expect(abandonedRepairStage(repair_stage_prefix ++ "17-bb01", alive));
+    for ([_][]const u8{ "18-bb01", "0-bb01", "-17-bb01", "17-", "17-bb01.more", "17-bb01/indexes", "2147483648-abc", "17-abc-abc" }) |suffix| {
+        var buf: [96]u8 = undefined;
+        try std.testing.expect(!abandonedRepairStage(try std.fmt.bufPrint(&buf, "{s}{s}", .{ repair_stage_prefix, suffix }), alive));
+    }
+    try std.testing.expect(!abandonedRepairStage(".repair-shadow-17-bb01", alive));
 }
 
 fn repairShadowRootInProgress(path: []const u8) bool {

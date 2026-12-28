@@ -1292,6 +1292,10 @@ var test_dense_artifact_rebuild_apply_admitted: ?struct {
     call: *const fn (*anyopaque, *index_manager_mod.IndexManager, []const u8) anyerror!void,
 } = null;
 var test_algebraic_repair_rebuild_batch_size: ?usize = null;
+var test_repair_shadow_before_marker: ?struct {
+    ctx: *anyopaque,
+    call: *const fn (*anyopaque, *index_manager_mod.IndexManager, []const u8) anyerror!void,
+} = null;
 var test_index_repair_catch_up_max_records_per_window: ?usize = null;
 var test_quarantine_publication_fence_entered: std.atomic.Value(bool) = .init(false);
 var test_block_match_all_ordinal_lookup: std.atomic.Value(bool) = .init(false);
@@ -26106,7 +26110,6 @@ pub const DB = struct {
                 const candidate = entry.intent.candidate_relative_path.?;
                 try index_repair_state.validateCandidateRelativePath(cfg.name, candidate);
                 const separator = std.mem.indexOfScalar(u8, candidate, '/') orelse return error.InvalidRepairCandidatePath;
-                shadow_base = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.core.index_manager.base_path, candidate[0..separator] });
                 resume_candidate = true;
                 resume_building = entry.intent.phase == .building;
                 resume_requires_ready_manifest = entry.intent.phase == .ready or entry.intent.phase == .waiting_for_convergence;
@@ -26115,14 +26118,14 @@ pub const DB = struct {
                 persisted_build_cut_moved = if (entry.pin) |pin| pin.retain_after_sequence != entry.intent.build_floor_sequence else true;
                 persisted_build_reprocessed = entry.intent.build_reprocessed;
                 build_resume_key = if (entry.intent.build_resume_key) |key| try alloc.dupe(u8, key) else null;
+                shadow_base = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.core.index_manager.base_path, candidate[0..separator] });
             } else {
                 try self.discardInactiveIndexRepairCandidate(alloc, repair_id);
-                shadow_base = try createUniqueRepairShadowBaseWithStorage(alloc, self.core.index_manager.base_path, self.core.index_manager.generation_storage);
+                shadow_base = try createMarkedRepairShadowBase(alloc, self.core.index_manager);
             }
         } else {
-            shadow_base = try createUniqueRepairShadowBaseWithStorage(alloc, self.core.index_manager.base_path, self.core.index_manager.generation_storage);
+            shadow_base = try createMarkedRepairShadowBase(alloc, self.core.index_manager);
         }
-        if (!resume_candidate) try self.core.index_manager.markRepairShadow(alloc, shadow_base);
         var shadow_installed = false;
         var candidate_reopenable = resume_candidate;
         defer {
@@ -87551,14 +87554,41 @@ fn repairCandidateStorageBytes(
     return try manager.generationStorageBytes(shadow_base);
 }
 
-fn createUniqueRepairShadowBaseWithStorage(alloc: Allocator, base_path: []const u8, storage: ?lsm_backend_mod.Storage) ![]u8 {
-    const files = storage orelse return createUniqueRepairShadowBase(alloc, base_path);
-    // The random repair identity reserves a namespace without relying on host
-    // directory existence or process-local counters surviving a restart.
+fn createMarkedRepairShadowBase(alloc: Allocator, manager: *index_manager_mod.IndexManager) ![]u8 {
     const identity = try index_repair_state.newRepairId(alloc);
-    const candidate = try std.fmt.allocPrint(alloc, "{s}/.repair-shadow-{x}", .{ base_path, identity });
+    const candidate = try std.fmt.allocPrint(alloc, "{s}/.repair-shadow-{x}", .{ manager.base_path, identity });
     errdefer alloc.free(candidate);
-    try files.createDirPath(candidate);
+    if (manager.generation_storage) |files| {
+        if (!files.supportsHostPathGenerationPublication()) {
+            // Lite directories are implicit. The marker is the first catalog
+            // record in this namespace and no directory rename is available.
+            errdefer files.deleteTree(candidate) catch {};
+            try manager.markRepairShadow(alloc, candidate);
+            return candidate;
+        }
+    }
+    if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
+
+    // An orphan collector may already be running after discarding an older
+    // candidate. Make a fresh root discoverable only when its construction
+    // marker is durable. A marker check after mkdir cannot close this race.
+    var io_impl = threadedIo();
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const cwd = std.Io.Dir.cwd();
+    const staging = try std.fmt.allocPrint(alloc, "{s}/" ++ index_manager_mod.repair_stage_prefix ++ "{d}-{x}", .{ manager.base_path, platform.process.currentId() orelse 0, identity });
+    defer alloc.free(staging);
+    try fs_paths.createDirPathPortable(io, manager.base_path);
+    try cwd.createDir(io, staging, .default_dir);
+    var renamed = false;
+    errdefer snapshot_staging.cleanup(io, if (renamed) candidate else staging);
+    if (builtin.is_test) {
+        if (test_repair_shadow_before_marker) |hook| try hook.call(hook.ctx, manager, staging);
+    }
+    try manager.markRepairShadow(alloc, staging);
+    try cwd.renamePreserve(staging, cwd, candidate, io);
+    renamed = true;
+    try fs_paths.syncDirPortable(io, manager.base_path);
     return candidate;
 }
 
@@ -152097,7 +152127,35 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
                 .replace_candidate_path = true,
             });
             try Follower.status(&db, cfg.name, true);
+            // Force the orphan scan into the unmarked-directory window.
+            // A failed reservation must unwind without leaking its path or
+            // consuming the durable repair. The scheduler then retries with
+            // the same collector interleaving and no new primary writes.
+            const Probe = struct {
+                calls: usize = 0,
+                failed_path: ?[]u8 = null,
+
+                fn collect(ptr: *anyopaque, manager: *index_manager_mod.IndexManager, root: []const u8) !void {
+                    const probe: *@This() = @ptrCast(@alignCast(ptr));
+                    probe.calls += 1;
+                    _ = try manager.cleanupInactiveRepairShadowRootsPage();
+                    try std.Io.Dir.cwd().access(std.testing.io, root, .{});
+                    if (probe.calls == 1) {
+                        probe.failed_path = try std.testing.allocator.dupe(u8, root);
+                        return error.InjectedRepairMarkerFailure;
+                    }
+                }
+            };
+            var probe = Probe{};
+            defer if (probe.failed_path) |failed| alloc.free(failed);
+            test_repair_shadow_before_marker = .{ .ctx = &probe, .call = Probe.collect };
+            defer test_repair_shadow_before_marker = null;
+            try std.testing.expectError(error.InjectedRepairMarkerFailure, createMarkedRepairShadowBase(alloc, db.core.index_manager));
+            try std.testing.expectEqual(1, probe.calls);
+            const failed_path = probe.failed_path orelse return error.TestUnexpectedResult;
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, failed_path, .{}));
             try Follower.publish(&db, repair_options);
+            try std.testing.expectEqual(2, probe.calls);
             try Follower.status(&db, cfg.name, false);
             try Histogram.check(&db, true);
             return;
