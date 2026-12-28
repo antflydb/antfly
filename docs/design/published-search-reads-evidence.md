@@ -9,6 +9,30 @@ such as `-Dstatement-timeline=migrate`. For current qualification use the
 
 ## Implementation and qualification evidence
 
+- Run 2114 on `38e28e1eff` failed four of 151 storage tests. The
+  retained executable reproduced all four failures in 2114shortRed.
+  Two parent split searches raised `IndexRebuilding`. The physical
+  left rewrite removed all keys after the document boundary, including
+  replay, identity and split state. A live replay cache could mask the
+  missing committed tip. The other failures were a cleanup race and an
+  allocating number parse under a failing allocator. Run 2115 also found
+  an unbound test fixture identifier, repaired in `8b70063aba`.
+- Candidate fixes at `60ed6e4927` and `51dd92efb8` preserve internal
+  keyspaces in the parent manifest and persist the narrowed range and
+  finalizing phase together before pruning. Once sealed, retry
+  `finalizeSplit`. A new prepare could otherwise copy a pruned parent
+  over the only intact child. Seed the child from the committed journal
+  tip. Reservations and index cursor maxima cannot identify that tip.
+  These changes require fresh Zig qualification.
+- Run 2115pyRed reproduced eight timing validation failures. Run
+  2115py2 at `3726578532` passed 159 offline checks, six skipped and
+  36 live cases deselected. For the current server require route lookup
+  and descriptor timings for every admitted request. The sum of these
+  disjoint clocks cannot exceed the enclosing route time, which cannot
+  exceed acquisition. Validate before rounding. The rotation captures
+  only complete log lines, including isolated reads before writer start.
+  The command runs the offline cases in `test_hourly_comparison.py`,
+  `test_hourly_statement.py` and `test_hourly_participant_loss.py`.
 - At `3b0d63b58a`, 2114py6 passed 150 offline comparisons, six
   skipped, 36 cluster cases deselected. Injected transport failures,
   malformed responses, HTTP 503 and a nested 504 each consumed exactly

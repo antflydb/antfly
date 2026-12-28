@@ -46,10 +46,10 @@ workloads and report outliers separately from correctness failures.
 
 - [x] Main incorporates upstream `2070d57fa3` through merge
   `a0e910f105`. Eight Raft checks passed again at `38e28e1eff`.
-- [x] Run 2114py6 passed 150 offline checks including timed row
-  progress, deadlines, cadence and failed reads. Six were skipped and
-  36 cluster cases excluded. The joined OpenAPI and Rust mirror matched.
-  Fourteen schema tests passed.
+- [x] Run 2115py2 at `3726578532` passed 159 offline checks on
+  progress, deadlines, cadence, failure accounting and timing windows.
+  Six were skipped and 36 live cases excluded. The joined OpenAPI and
+  Rust mirror matched. Fourteen schema tests passed.
 - [x] Local grant tests at `88d56af76a` denied delivery when a grant
   changed during a viewer check. They also prevented unauthorized model
   calls and suppressed a generated response after revocation. All 16
@@ -60,6 +60,14 @@ workloads and report outliers separately from correctness failures.
 <details>
 <summary>Required main qualification cases and fault injections</summary>
 
+- [ ] Recheck all four failures from the 2114 storage suite. Require
+  allocation-free scalar evaluation, safe name reuse after durable cleanup
+  and parent and child search immediately after both LSM splits.
+- [ ] Interrupt a split at parent manifest publication. Preserve existing
+  readers, the exact committed journal tail, identity and child rows. The
+  reopened parent must reject re-copy and cancellation, allow finalization
+  and accept a higher sequence. An empty left half and an abandoned
+  reservation must never advance either side beyond committed progress.
 - [ ] Repeat all 39 data-runtime cases after the history fixture repair.
   Require the real routed write to pass directory transfer preflight.
   Verify a held owner registry defers a clock sample, pending owner
