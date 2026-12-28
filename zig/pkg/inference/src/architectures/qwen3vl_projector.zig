@@ -36,7 +36,7 @@ const projector_format = @import("projector_format.zig");
 const projector_common = @import("gemma4_projector.zig");
 const qwen2vl_types = @import("qwen2vl_types.zig");
 const qwen3vl_plan = @import("qwen3vl_plan.zig");
-const vision_ops = @import("qwen3vl_vision_ops.zig");
+const vision_encoder = @import("vision_encoder_ops.zig");
 const plan_mod = @import("../plan/root.zig");
 const gpt_arch = @import("gpt.zig");
 const gpt_config = @import("../models/gpt.zig");
@@ -2713,8 +2713,73 @@ fn encodePreparedSingleImage(
     };
 }
 
+pub const TowerInput = struct {
+    /// Positioned patch embeddings, `[rows, vision_hidden]`; the caller
+    /// keeps them.
+    hidden: CT,
+    /// Two-axis vision rotary positions, `[2][rows]`.
+    positions: []const u32,
+    /// Patches of all images.
+    rows: usize,
+    /// Images of equal geometry packed in `rows`.
+    images: usize,
+    /// Merged tokens of all images (`rows / merge²`).
+    merged_rows: usize,
+};
+
+/// The Qwen 3.5 tower on the shared vision encoder block's F32 rows: its
+/// blocks, the post-norm and the patch merger, from positioned embeddings to
+/// the projected tokens `[merged_rows, text_hidden]`.
+fn towerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput) !CT {
+    if (cfg.block_count == 0) return error.InvalidShape;
+    const layers = try allocator.alloc(vision_encoder.Layer, cfg.block_count);
+    defer allocator.free(layers);
+    const hidden_size: usize = cfg.vision_hidden;
+    var name: [96]u8 = undefined;
+    for (layers, 0..) |*l, layer| {
+        const named = struct {
+            fn of(buffer: []u8, index: usize, part: []const u8) ![]const u8 {
+                return std.fmt.bufPrint(buffer, "v.blk.{d}.{s}", .{ index, part });
+            }
+        }.of;
+        l.* = .{
+            .attention_norm = .{ .gamma = try weights.weight(try named(&name, layer, "ln1.weight")), .beta = try weights.weight(try named(&name, layer, "ln1.bias")) },
+            .qkv = .{ .weight = try weights.linear(try named(&name, layer, "attn_qkv.weight"), hidden_size, 3 * hidden_size), .bias = try weights.weight(try named(&name, layer, "attn_qkv.bias")) },
+            .out = .{ .weight = try weights.linear(try named(&name, layer, "attn_out.weight"), hidden_size, hidden_size), .bias = try weights.weight(try named(&name, layer, "attn_out.bias")) },
+            .mlp_norm = .{ .gamma = try weights.weight(try named(&name, layer, "ln2.weight")), .beta = try weights.weight(try named(&name, layer, "ln2.bias")) },
+            .up = .{ .weight = try weights.linear(try named(&name, layer, "ffn_up.weight"), hidden_size, cfg.intermediate), .bias = try weights.weight(try named(&name, layer, "ffn_up.bias")) },
+            .down = .{ .weight = try weights.linear(try named(&name, layer, "ffn_down.weight"), cfg.intermediate, hidden_size), .bias = try weights.weight(try named(&name, layer, "ffn_down.bias")) },
+        };
+    }
+    const e: vision_encoder.Encoder = .{
+        .cb = cb,
+        .allocator = allocator,
+        .config = .{
+            .width = @intCast(hidden_size),
+            .heads = @intCast(cfg.head_count),
+            .head_dim = @intCast(hidden_size / cfg.head_count),
+            .inner = @intCast(cfg.intermediate),
+            .epsilon = cfg.layer_norm_eps,
+            .precision = .f32,
+            // The checkpoint's blocks use tanh GELU (`hidden_act`).
+            .gelu = if (cfg.block_gelu_tanh) .tanh else .exact,
+            .rope_theta = cfg.rope_theta,
+        },
+        .shape = .{ .rows = @intCast(input.rows), .images = @intCast(input.images), .positions = input.positions },
+    };
+    const encoded = try e.layers(input.hidden, layers, false);
+    const merger: vision_encoder.SpatialMerger = .{
+        .norm = .{ .gamma = try weights.weight("v.post_ln.weight"), .beta = try weights.weight("v.post_ln.bias") },
+        .in = .{ .weight = try weights.linear("mm.0.weight", cfg.mergedHidden(), cfg.mergedHidden()), .bias = try weights.weight("mm.0.bias") },
+        .out = .{ .weight = try weights.linear("mm.2.weight", cfg.mergedHidden(), cfg.text_hidden), .bias = try weights.weight("mm.2.bias") },
+        .merge = @intCast(cfg.spatial_merge),
+        .out_width = @intCast(cfg.text_hidden),
+    };
+    return merger.project(e, encoded, input.merged_rows);
+}
+
 /// Whether the Qwen 3.5 tower (LightOnOCR-3) runs as the ops forward
-/// (`qwen3vl_vision_ops.forward`): on Metal and CUDA, for every page. The
+/// (`towerForward` on `vision_encoder_ops.zig`): on Metal and CUDA, for every page. The
 /// native backend and Qwen3-VL's DeepStack towers keep the block loop.
 fn towerOpsServes(cb: *const ComputeBackend, cfg: Config) bool {
     return cfg.is_qwen35 and cfg.deepstack_len == 0 and (cb.kind() == .metal or cb.kind() == .cuda);
@@ -2724,7 +2789,7 @@ fn towerOpsServes(cb: *const ComputeBackend, cfg: Config) bool {
 /// (`ANTFLY_INFERENCE_PLAN=0` or `ANTFLY_QWEN35_VISION_PLAN=0`) or a forward
 /// needed an entry plans cannot represent: then the same forward runs on the
 /// backend directly.
-fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: vision_ops.Input) !CT {
+fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput) !CT {
     if (plan_mod.requested() and platform.env.getenvBoolDefault("ANTFLY_QWEN35_VISION_PLAN", true)) {
         if (try plannedTower(cb, allocator, weights, cfg, input)) |projected| return projected;
     }
@@ -2737,7 +2802,7 @@ fn runTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *W
     };
     const tower_scopes = VisionTowerScopes.begin(cb);
     defer tower_scopes.end();
-    return vision_ops.forward(cb, allocator, weights, cfg, input);
+    return towerForward(cb, allocator, weights, cfg, input);
 }
 
 /// Plans of the tower, kept between requests (one per page geometry). A
@@ -2755,7 +2820,7 @@ fn towerPlans() *plan_mod.Cache {
 
 /// The tower from positioned embeddings to projected tokens through a plan
 /// over `cb`. Null when a forward needed an entry plans cannot represent.
-fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: vision_ops.Input) !?CT {
+fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, input: TowerInput) !?CT {
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     options.regions = .hidden;
@@ -2780,10 +2845,10 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
         weights: *WeightCache,
         allocator: std.mem.Allocator,
         cfg: Config,
-        input: vision_ops.Input,
+        input: TowerInput,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
-            return vision_ops.forward(backend, f.allocator, f.weights, f.cfg, f.input);
+            return towerForward(backend, f.allocator, f.weights, f.cfg, f.input);
         }
     };
     // The Metal tower's resident projections refuse a host fallback, and
@@ -2818,12 +2883,12 @@ pub fn sha256F32LeHex(values: []const f32) [64]u8 {
 }
 
 /// Pages above this many patches run each block's projections and MLP in row
-/// chunks of this size (`qwen3vl_vision_ops`), so the up-projection and its
+/// chunks of this size (Metal's `projection_row_limit`), so the up-projection and its
 /// activation hold one chunk's rows rather than the page's (a 65,536-patch
 /// page would otherwise hold two 768 MiB intermediates on the 0.8B tower).
-pub const vision_mlp_chunk_rows: usize = vision_ops.chunk_rows;
+pub const vision_mlp_chunk_rows: usize = 16_384;
 
-/// The largest live set of `qwen3vl_vision_ops.forward` on Metal, whose
+/// The largest live set of `towerForward` on Metal, whose
 /// `projection_row_limit` is `vision_mlp_chunk_rows`, excluding the two packed
 /// attention banks charged beside it. `H` is one f32 tensor of `rows` hidden
 /// rows and `C` the same for `min(rows, chunk)` rows. Each phase holds:
@@ -2859,7 +2924,7 @@ fn visionBlockActivation(cb: *const ComputeBackend, cfg: Config, input: CT) !CT 
 
 /// One block of the DeepStack towers (Qwen3-VL) and of the native backend's
 /// Qwen 3.5 tower. Metal and CUDA run Qwen 3.5 through
-/// `qwen3vl_vision_ops.forward` (`runTower`).
+/// `towerForward` (`runTower`).
 fn encoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,

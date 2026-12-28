@@ -290,7 +290,7 @@ pub fn encode(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const
         defer cb.free(positioned);
         break :blk try e.norm(positioned, .{ .gamma = vision.weights.get(.pre), .beta = vision.weights.get(.pre_bias) }, rows);
     };
-    const encoded = try e.layers(hidden, &vision.blocks);
+    const encoded = try e.layers(hidden, &vision.blocks, true);
     const merged = blk: {
         defer cb.free(encoded);
         break :blk try e.patchStage(.{ .stage = .merge, .input = encoded, .rows = rows, .width = width });

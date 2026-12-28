@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Plan rewrites of the vision tower's encoder-block chains onto CUDA's
-//! fused vision entries (`qwen3vl_vision_ops.forward` writes the plain
+//! fused vision entries (the F32 rows of `vision_encoder_ops.zig` write the plain
 //! operators). Each rule declines, and its nodes run as recorded, wherever
 //! the fused entry declines the shape, the weights or the device.
 
