@@ -100,10 +100,8 @@ CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
 authentication. These minimums require HTTPS and certificate verification.
 Set `ANTFLY_S3_TLS_CA_FILE` to the absolute path of a PEM CA bundle for a
 private endpoint. The explicit bundle replaces the system roots for native
-S3 clients that use it. The default for Amazon S3, `hybrid_on_tls`, requires
-hybrid TLS 1.3 for HTTPS connections. Other S3-compatible stores default to
-[`prefer_hybrid`](#classical-fallback), because several do not offer a hybrid
-group. Both permit explicitly configured HTTP endpoints.
+S3 clients that use it. The default for all S3 endpoints is
+`hybrid_on_tls`. HTTPS requires hybrid TLS 1.3. Explicit HTTP remains available.
 Use `require_hybrid` to forbid plaintext connections.
 Restart existing processes after changing the policy. Qualify both
 backup and restore with the configured endpoint and verify the negotiated
@@ -118,16 +116,12 @@ private CA rules. Configure each provider independently.
 | Google Cloud Storage JSON API | `ANTFLY_GCS_TLS_KEY_EXCHANGE` | `ANTFLY_GCS_TLS_CA_FILE` |
 | Azure Blob Storage | `ANTFLY_AZURE_BLOB_TLS_KEY_EXCHANGE` | `ANTFLY_AZURE_BLOB_TLS_CA_FILE` |
 
-#### Classical fallback
+#### Provider compatibility
 
-Azure Blob Storage, Microsoft Entra ID and several S3-compatible stores do not
-offer hybrid key exchange. Azure and every S3 endpoint outside Amazon therefore
-default to `prefer_hybrid` instead of `hybrid_on_tls`: it requires TLS 1.3 and
-offers the hybrid groups first, but accepts a classical group. Data recorded on
-a classical connection could be decrypted by a future quantum computer. Set
-`hybrid_on_tls` or stronger in the provider's variable to refuse classical key
-exchange. Connections to a store without a hybrid group then fail. Amazon S3,
-GCS and the AWS and Google issuers keep `hybrid_on_tls` as their lowest default.
+Azure Blob Storage, Microsoft Entra ID and S3-compatible services use the
+same hybrid default as Amazon S3 and GCS. An HTTPS connection fails if the
+endpoint offers only classical groups. Verify service and proxy support
+before rollout. Provider minimums cannot lower the configured policy.
 
 For example, set `ANTFLY_GCS_TLS_KEY_EXCHANGE=require_hybrid` to require
 HTTPS for both the storage API and the upload endpoint. For resumable uploads,
@@ -433,8 +427,54 @@ every matching read, including range requests and retries, must select
 the retained version. Use a fresh object key and supply logs for all
 attempts by the drill principals. The report lists additional attempts
 separately. Parts from an earlier upload get a TLS check but cannot
-satisfy the selected upload's part count.
+satisfy the selected upload's part count. Repeat `--cloudtrail-log` for
+each JSON or gzip file. The verifier accepts identical duplicate events
+and rejects conflicting records that share a transfer event ID across
+files, regardless of input order.
+
+When you pin a recovery transport, include the bucket owner, caller role
+session ID and TLS host header in all recovery GET and HEAD events. Each
+attempt must use the approved endpoint, meet its minimum key exchange
+policy and match its pinned record cipher when specified. The completed
+GET must also match the exact request ID and negotiated group recorded by
+the collectors.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
+
+The offline verifier streams the `Records` array and checks the end of
+each log, including the gzip checksum. A single JSON record, top-level
+field name or metadata value may contain up to 16,777,216 decoded
+characters, including JSON syntax and escapes. This limit applies to
+each value independently of total log length. The verifier rejects
+oversized values and incomplete logs. Supply complete original logs
+for the transfer, including failed attempts.
+
+The verifier retains event IDs, selected transfer fields and a SHA-256
+digest of each selected event's sorted JSON. Differences outside the
+reported TLS fields also invalidate a repeated event ID. Memory still
+grows with the number of IDs and reported attempts.
+
+### Checking a KMS wrap and unwrap offline
+
+Supply exported CloudTrail management events for the writer's Encrypt
+request and the recovery principal's Decrypt request. Obtain the two event
+IDs, principal ARNs, Region and key ARN from the approved recovery record.
+The logs may be JSON or gzip files with a CloudTrail `Records` array.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" kms-tls \
+  --key-arn "$KMS_KEY_ARN" --tls-policy require_hybrid \
+  --writer-event-id "$WRAP_EVENT_ID" --writer-principal "$WRITER_PRINCIPAL_ARN" \
+  --recovery-event-id "$UNWRAP_EVENT_ID" --recovery-principal "$RECOVERY_PRINCIPAL_ARN" \
+  --cloudtrail-log "$WRITER_LOG" --cloudtrail-log "$RECOVERY_LOG"
+```
+
+One or more `--cloudtrail-log` arguments select offline verification.
+The command checks both TLS sessions, the key, callers and shared Antfly
+envelope binding. It consumes the complete input and rejects missing events,
+conflicting duplicates and truncated logs without falling back to AWS.
+Omitting the log arguments selects live Event History lookup. Keep the
+original exports in trusted storage. A successful replay covers the two
+selected events and does not establish current access to a retained backup.
 
 ### Restoring a retained portable backup
 
@@ -526,14 +566,28 @@ table names), `ordinary_tables` (ordinary named tables, if present), and
 Mount two separate files containing short-lived raw proofs issued by the
 enrolled authority. Paths can be relative to the checks file.
 
-- `proof_file` authorizes the public read and the expected decrypted values.
+- By default, `proof_file` authorizes the public read and the expected
+  decrypted values. If the issuer restricts this grant to a signed SQL
+  or document projection, set `"projected_decrypt": true` on that probe.
+  The worker then requires an ordinary read with this proof to return
+  `Forbidden` before and after the authorized decrypt read. Omit the
+  flag for unrestricted grants.
 - `public_proof_file` authorizes the same public projection with no decrypt
   permission. The worker requires a successful public read, denial of an
   explicit decrypt request, and a second successful public read. An expired
   proof, missing row or service failure cannot establish access denial.
   Both grants use the same reader, `get` for documents and `get_columns`
-  for relational rows. After the last probe, the worker authenticates each
-  table's file and field envelopes again and rejects changed dependencies.
+  for relational rows. After the decrypt read, the worker checks both
+  grants again on the same handle to detect changes in access or leaked
+  private values. After the last probe, it authenticates each table's file
+  and field envelopes again and rejects changed dependencies.
+
+For each table using projected grants, include at least one probe that
+reveals a private value. A document projection that hides every protected
+field can serve as an additional redaction check. For a relational probe,
+the public and decrypted JSON digests can match because the private
+column digests are verified separately. Pin the SHA-256 of the updated
+checks file in the recovery plan.
 
 Version 1 checks remain readable and omit `public_proof_file`. They only
 check redaction and authorized reads with the decrypt-capable grant. Pin
@@ -750,7 +804,11 @@ also checks any descriptor present without a pin. It compares the wrapping
 key and cipher against the flat report, verifies the role and scope, and
 checks the member against the independently expected directory owner
 or archive stream ID. Ordinary Raft snapshot descriptors cover the
-outer envelope. For retained Raft cohort snapshots, rotation
+outer envelope. The verifier rejects transfer keys on unrelated artifacts.
+QuePaxa snapshot keys belong to the directory that selects the snapshot.
+A directory descriptor alone cannot cover a selected snapshot. Its
+transfer must also supply the matching envelope for every encrypted
+component. For retained Raft cohort snapshots, rotation
 captures and selections, the verifier checks every wrapper against its
 role and the corresponding member derived from the pinned artifact
 identity. For local physical generations and ordinary Raft state, each
@@ -1036,6 +1094,23 @@ recomputes this commitment before publishing the dependency manifest.
 Recollect audits that lack descriptors for active spools. A released
 directory must have a matching scope tombstone and no remaining key.
 
+Native restores can use several independently wrapped keys for one
+restore scope. Each entry in `restore_spools` starts with the 64 lowercase
+hex digits of the scope. The transfer key uses the scope alone. A suffix
+identifies the other keys where present.
+
+| Suffix | Material protected |
+| --- | --- |
+| `.legacy-manifest` | Locally verified identity of a legacy native manifest |
+| `.store`, `.change-journal` | Logical input files and their download progress |
+| `.vectors-working`, `.vectors-staged`, `.vectors` | Vector files in the working tree, staged decoder and published decoder |
+
+Logical inputs can exist without a transfer key at the work root. A
+published vector tree can share files with the working tree. Keep both
+locations in the audit while they exist, even when the key digests match.
+The verifier passes the original scope to Antfly for every key. Resume
+the restore to authenticate the staged data before approving a restart.
+
 The verifier rejects missing, duplicate, unknown or overlapping classifications.
 It checks root coverage even in scopes without live voters. A successful
 `fleet.voter_recovery` reports the number of recovered live stores in
@@ -1178,9 +1253,11 @@ stage, collect the full sample. Always collect the full sample before
 stopping the voter and after it returns.
 
 The gate recomputes the survivor roster from the approved plan before
-admitting a restart. Each Raft group must preserve its highest observed
-applied index through the outage. The returning voter must reach the
-highest survivor index in each of its groups.
+admitting a restart. For each affected Raft group, record the highest
+applied index before the stop. During the outage, a quorum of voters in
+`ready_during` must each reach that index. Check both majorities separately
+during joint consensus. The returning voter must then reach the highest
+index observed on **any** survivor in each of its groups.
 
 For QuePaxa data groups in `catalog-placements-v1`, collect settled
 `quepaxa-applied.v1` checkpoints alongside placement reports. Call
@@ -1189,6 +1266,15 @@ approved stage’s `placement.generations` as `members`. During the outage
 pass the decimal voter **string** as `offline`. The result maps voter IDs
 to group IDs to lowercase hex of the complete checkpoint. The collector
 uses the WAL generation selected by the audited inventory.
+
+Keep the entire verified restart step in trusted operator storage.
+For mounted QuePaxa recovery this includes `mounted_data_checkpoints`
+and `mounted_data_prefixes`. The latter maps each affected group to
+sorted pairs of log index and prefix hash. For example, if one voter
+moves from 41 to 42 while another remains at 40, the verifier keeps the
+prefix at 41 until a current checkpoint covers it or every voter has
+passed it. A later sample at 41 must match even after multiple resumes.
+When no intermediate prefixes are needed, keep the empty object.
 
 The pre-stop gate reads the mounted checkpoints after the live roster
 observation. If the callback includes `data_checkpoints`, the gate also
@@ -1361,11 +1447,15 @@ The operator verifies consensus commits. The offline verifier checks
 the supplied evidence and cannot initiate or observe a live change.
 
 Use operator report version 2 with this plan. Keep the version 1 voter
-fields and add a `restart` object to each voter. For voter 4 it might
-look like this.
+fields and add a `restart` object to each voter. This excerpt shows the
+rejoin confirmations and common restart fields for voter 4. Include the
+placement and checkpoint evidence required by the selected backend.
 
 ```json
 {
+  "cold_reopen": true,
+  "local_read": true,
+  "quorum_healthy": true,
   "restart": {
     "membership_sha256": "<same membership digest>",
     "started_at": "2026-12-14T13:10:00Z",
@@ -1406,13 +1496,23 @@ For a `before_restart` decision, call
 [`require_restart_ready`](../../scripts/recovery/rolling.py) with the verified
 cluster step, its approved rolling plan and an `observe` callback. The
 gate hashes the mounted restart files before invoking the callback.
-Read the current roster inside that call and return a dictionary with
+Read the current roster on **both** calls and return a dictionary with
 `membership_sha256`, `processes`, `ready` and `keyrings`. Include the complete
 ready set and all available key IDs on each voter, including peers that
 have already restarted. The gate rechecks file generations after the
 observation and returns the checked sample for the restart receipt.
 Stop the voter immediately after this check. A delayed restart needs a
 fresh check.
+
+Pass a `check_current` callback when the rollout has an approval deadline
+or can be cancelled. Raise an exception when the approval expires, the plan
+changes or the operator cancels. The gate calls it before hashing files,
+before sampling the live cluster, after each quorum observation and after
+checking file generations. It rechecks those generations after the last
+callback. On interruption, leave the voter running and retry from the
+verified checkpoint with a fresh observation. Serialize the stop with the
+operator's approval and cancellation handling so a withdrawn decision
+cannot be used after the gate returns.
 
 Pass the entire `voter_key_index` from
 the same verified checkpoint, including dependencies on other clusters.
@@ -1422,7 +1522,14 @@ reconstructs this field on resume. A missing or changed binding requires
 fresh verification before stopping a voter. The digest checks consistency.
 Keep the checkpoint in trusted operator storage.
 
-The check rejects a missing keyring, an extra key or a changed voter.
+Before scanning mounted files or sampling the cluster, the gate rebuilds
+the next voter's exact required key list from the index. This includes
+retained directories, snapshot packages and restore spools. Each package
+or spool must link to its parent envelope and cannot stand in for a live
+store. Every voter in the cluster, including those already restarted, needs
+a live store and an approved ring covering all its dependencies. The step's
+scope and available keys must match the selected voter. The live sample
+must then match every approved ring exactly.
 A `membership_transition` decision requires its own handoff checks before
 a restart.
 
@@ -1471,8 +1578,13 @@ Record all available key identifiers, including Cloud KMS versions.
 Every planned replacement key must be available and every retiring
 key absent. Start after the corresponding audit completes. Record only
 voters continuously ready throughout the outage in `ready_during`.
-Stop if membership changes during a restart or any group loses quorum. Verify all voters
-ready before and after each restart. The next restart must begin
+Stop if membership changes during a restart or any group loses quorum.
+Verify all voters are ready before and after each restart. Complete
+`required_rejoin_checks` only after the successor cold-starts, catches up,
+serves a direct local read and passes the quorum check. If interrupted,
+match the live process map to the last confirmed receipt or approved
+handoff before stopping another voter. If a completed voter restarted
+again, stop and re-audit under a fresh plan. The next restart must begin
 strictly later than the preceding `recovered_at` in that cluster.
 
 After the last recovery, test a direct read on each voter again. Add a
@@ -1490,6 +1602,20 @@ After rewrapping and auditing **all** planned voter stores, use
 `--rotation-progress` to verify the recovery sequence one restart at a time.
 The verifier reads evidence offline. The operator owns live membership
 and readiness checks, restart scheduling, durable checkpoints and cancellation.
+
+Pass `--expect-plan-sha256 "$APPROVED_PLAN_SHA256"` to pin the exact plan
+bytes approved for this invocation. Read the digest from the approval record,
+keep it with the job and reuse it on retries. Computing it again from the
+current mount would allow a replacement plan. When the voter report
+advances, approve the updated plan digest before extending the checkpoint.
+
+The verifier checks the plan between scopes and recovery jobs and during
+checkpoint publication. An operator calling `reconcile` in Python can also
+pass `check_current` to raise on cancellation or lease expiry. The verifier
+rechecks the evidence after that callback at each publication barrier.
+An interruption can leave a published file without an acknowledgement.
+Keep the previous checkpoint and use the retry procedure below. The
+operator must still serialize restarts and retirement with cancellation.
 
 The first restart must follow the last voter audit across the whole plan,
 including clusters whose rollout has yet to start. This applies to fixed
@@ -1626,15 +1752,19 @@ storage and pass the latest one to the next invocation. Use distinct files
 for input and output. Exit 2 means stop and investigate. Keep the previous
 checkpoint on failure. A progress report never authorizes key removal.
 
-Use `--checkpoint-out` in a trusted operator directory on a filesystem
-supporting hard links and directory sync. It creates a private file,
-syncs its contents, publishes the new name without replacing any existing
-file and syncs the directory. Before acknowledging publication it verifies
+Use `--checkpoint-out` in a trusted operator directory that supports
+directory sync and atomic exclusive rename. The verifier uses Linux
+`renameat2(RENAME_NOREPLACE)` or macOS `renameatx_np(RENAME_EXCL)`.
+If the runtime or filesystem lacks this operation, publication fails.
+The verifier syncs a private staging file, renames it without replacing
+any existing file and syncs the directory. Even if the worker exits
+immediately after the rename, the checkpoint has only one name.
+Before acknowledging publication it verifies
 the private file contents and confirms that the requested path still names
 the same file, even if the containing directory moved during sync.
 The verifier rechecks the evidence window, plan, inventories, reports,
-mounted files and any resume input before linking a new checkpoint and
-after directory sync, including on retry. If a check fails after linking,
+mounted files and any resume input before publishing a new checkpoint and
+after directory sync, including on retry. If a check fails after rename,
 the file may exist but exit 2 withholds the next restart decision.
 The JSON on stdout remains available.
 If the process is interrupted or the final sync fails, the new name may
@@ -1656,8 +1786,23 @@ store ID and envelope digest. Resolve its zero-based `restart_index` in
 `clusters[cluster]`. If the index is below the length of `completed`, the
 matching `receipt_sha256` entry identifies the verified restart. Otherwise
 that voter is pending. The verifier rechecks the entire index on resume.
-Regenerate checkpoints from earlier PR builds using the approved plan and
-receipt history.
+
+**Regenerating an in-progress checkpoint from an earlier PR build.** Pause
+restarts. Keep the last acknowledged checkpoint, its approved plan and
+the exact pinned voter report. Reverify that same report into a new file
+without passing the old checkpoint to `--resume-from`.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --checkpoint-out "$REBUILT_CHECKPOINT" "$PLAN"
+```
+
+Require exit 3. Compare the result with the trusted checkpoint. Only the
+new `required_rejoin_checks` on `before_restart` and `required_local_reads`
+on `final_local_reads` may differ. Preserve every receipt, handoff, process
+identity and mounted QuePaxa checkpoint and prefix. If evidence is missing,
+has changed or fails verification, stop for a fresh audit and approved
+plan. Never fill in missing confirmations by editing a receipt. After a
+match, use the rebuilt checkpoint for the next `--resume-from`.
 
 Use `retirement_blockers.keys` to locate copies that still depend on
 each retiring key across scopes and `retirement_blockers.archive_ciphers`
@@ -1674,7 +1819,7 @@ Each cluster advances independently in its pinned order.
 |---|---|
 | `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
 | `membership_transition` | Submit the pending handoff and all voter reads. Wait for a verified `before_restart` checkpoint. |
-| `final_local_reads` | Verify readiness, direct reads and any required live inputs on all voters, then pin the final record. |
+| `final_local_reads` | Verify readiness and live inputs on every voter. Read directly from each voter in `required_local_reads`, then pin the final record. |
 | `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
 
 The verifier checks the entire voter roster, including pending stores.
@@ -2028,10 +2173,13 @@ through guessing. Missing, extra or mismatched pins block verification.
 
 The `lite_scan` object contains
 the destination file digest, file identity, page and envelope ciphers,
-wrapping key ID, document count and the inspector's key descriptor when
-available. A scope pinned to `key_dependency_version: 1` requires the
-descriptor. For a physical snapshot the scanned digest must match the
-retained file. Restores of identical archives can use different destination
+wrapping key ID, document count and the inspector's key descriptor.
+New local, GCS and S3 recovery drills require native descriptors for
+both the authenticated archive stream and the inspected Lite destination.
+A physical Lite snapshot requires only the latter. For previously collected
+receipts, pin `key_dependency_version: 1` to require descriptors on replay.
+For a physical snapshot the scanned digest must match the retained file.
+Restores of identical archives can use different destination
 keys but must agree on the document count. The verifier also reconciles
 identical destination bytes across scopes and provider receipts. A conflict
 blocks retirement and suppresses the dependency manifest. The disposable
@@ -2293,10 +2441,18 @@ local inventory audit with a CLI that reports `run_ids` in authenticated
 manifest order. The order can differ from numeric and filesystem order.
 Mounted verification streams the encrypted files and recomputes the
 checkpoint digest using the envelope, manifest, run IDs and run digests.
-An index checkpoint also binds the LSM scope and index name. Reaudit old
-reports missing `run_ids` before requesting mounted verification, even for
-a checkpoint with no runs. Offline reconciliation remains available for
-older reports.
+An index checkpoint also binds the LSM scope and index name. Both the
+inventory and the audit report must include the separate `manifest_sha256`
+for each index checkpoint, including offline reconciliation. Regenerate
+both documents if this field is missing. Reaudit reports missing `run_ids`
+before requesting mounted verification, even for a checkpoint with no runs.
+
+Before a rolling restart, the verifier rechecks frozen table index controls
+against that audit, including sealed manifests, publication pointers, repair
+generations, WAL controls, vector checkpoints and posting authorities. Live
+indexes can advance between observations. The restart check reuses the full
+audit for bulk runs and segments. Keep frozen copies immutable throughout
+the rollout.
 
 For `artifact_root` and `pgwire_spool`, the scan recomputes the native
 inventory digest over relative paths and ciphertext digests, including

@@ -677,6 +677,9 @@ fn renameDirectoryNoReplace(io: std.Io, source: []const u8, destination: []const
 
 fn activateWithOptions(alloc: Allocator, request: ActivateRequest, options: ActivateOptions) !ActivationResult {
     if (request.materialization != null) return activateMaterializedWithOptions(alloc, request, options);
+    // A legacy pointer has no materialized receipt to pin the encrypted
+    // authority. Do not create one under a protected metadata policy.
+    if (try @import("seed_topology.zig").metadataKeyring() != null) return error.ManagedApplySnapshotProtectionRequired;
     try validateRequest(request);
 
     // This must precede every target-volume mutation. Besides validating all
@@ -953,6 +956,8 @@ fn validateActiveReceipt(
 }
 
 fn validatePublishedGeneration(alloc: Allocator, generation_path: []const u8, request: ActivateRequest, activation_json: []const u8) !void {
+    // Shared by v1 startup, retries and active-generation garbage collection.
+    if (try @import("seed_topology.zig").metadataKeyring() != null) return error.ManagedApplySnapshotProtectionRequired;
     seed_artifact.verifyStaged(alloc, generation_path, request.expected, request.limits) catch return error.SeedGenerationConflict;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();

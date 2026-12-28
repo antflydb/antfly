@@ -1,6 +1,7 @@
 """Main client interface for Antfly SDK."""
 
 import base64
+import hashlib
 import json
 import math
 import re
@@ -69,6 +70,7 @@ from antfly.client_generated.models import (
     OpenAIEmbedderConfig,
     QueryResponses,
     RestoreJob,
+    RestoreJobScope,
     RestoreRequest,
     SchemaValidationState,
     SchemaValidationStatus,
@@ -157,6 +159,43 @@ _CREATED_INDEX_TYPES = {
 }
 
 MAX_GRAPH_HYDRATED_BINDINGS = 10_000
+
+
+def _native_restore_error(reason: str) -> AntflyResponseError:
+    return AntflyResponseError(
+        f"Native restore admission is uncertain ({reason}). Reconcile the restore using the original idempotency key.",
+        202,
+    )
+
+
+def _verify_native_restore(job: RestoreJob, policy: str, backup_id: str, key: str | None) -> None:
+    if job.destination_primary_key_policy_id != policy:
+        raise _native_restore_error("destination key policy mismatch")
+    # The API returns a catalog display name, which can differ from the request path.
+    if (
+        job.scope is not RestoreJobScope.TABLE
+        or job.backup_id != backup_id
+        or not isinstance(job.job_id, str)
+        or not job.job_id.strip()
+        or not isinstance(job.table_name, str)
+        or not job.table_name.strip()
+        or (key is not None and job.idempotency_key != key)
+    ):
+        raise _native_restore_error("restore job identity mismatch")
+
+    def valid_pin(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None and value != "0" * 64
+
+    generation = job.manifest_policy_generation
+    digests = (job.native_manifest_sha256, job.manifest_mldsa_key_sha256, job.manifest_slhdsa_key_sha256)
+    empty = hashlib.sha256(b"").hexdigest()
+    if (
+        type(generation) is not int
+        or not 0 < generation < 1 << 64
+        or not valid_pin(job.manifest_repository_id)
+        or any(not valid_pin(digest) or digest == empty for digest in digests)
+    ):
+        raise _native_restore_error("invalid signed manifest identity")
 
 
 def _require_graph_table_qualifier(value: object, path: str) -> None:
@@ -1559,11 +1598,15 @@ class AntflyClient:
             or any(c not in "0123456789abcdef" for c in policy)
         ):
             raise ValueError("invalid destination primary key policy ID")
-        job = self._start_restore(f"/db/v1/tables/{quote(table, safe='')}/restore", request, idempotency_key)
-        if not isinstance(policy, Unset) and job.destination_primary_key_policy_id != policy:
-            raise AntflyResponseError(
-                "restore job destination key policy mismatch. Reconcile the original restore before retrying", 202
-            )
+        path = f"/db/v1/tables/{quote(table, safe='')}/restore"
+        if isinstance(policy, Unset):
+            return self._start_restore(path, request, idempotency_key)
+        backup_id = request.backup_id
+        try:
+            job = self._start_restore(path, request, idempotency_key)
+        except AntflyResponseError as exc:
+            raise _native_restore_error("invalid restore job response") from exc
+        _verify_native_restore(job, policy, backup_id, idempotency_key)
         return job
 
     def restore_cluster(self, request: ClusterRestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:

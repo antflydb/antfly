@@ -324,7 +324,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.SqlInvalidEscapeSequence => .{ .code = "22025", .message = "A pattern ends with an escape character.", .hint = "Escape the final backslash or supply a complete pattern." },
         error.SqlInvalidEscapeString => .{ .code = "22025", .message = "Escape string must be empty or one character." },
         error.SqlInvalidUnicodeEscape => .{ .code = "22025", .message = "Unicode escape requires four or eight hexadecimal digits." },
-        error.SqlArraySubscriptError => .{ .code = "2202E", .message = "Array dimensions or bounds do not match.", .hint = "Use valid bounds and rectangular subarrays with matching dimensions." },
+        error.SqlArraySubscriptError => .{ .code = "2202E", .message = "An index is out of bounds or array dimensions do not match.", .hint = "Check the index range and use rectangular subarrays with matching dimensions." },
         error.SqlArrayConstructorTypeMismatch => .{ .code = "42804", .message = "Array constructor element types cannot be matched.", .hint = "Use compatible scalar elements or compatible subarrays." },
         error.SqlAssignmentTypeMismatch => .{ .code = "42804", .message = "The expression type cannot be assigned to this column.", .hint = "Use a compatible value or an explicit cast to the column type." },
         error.SqlRecursiveTypeMismatch => .{ .code = "42804", .message = "The recursive term changes a column's builtin type or type modifier.", .hint = "Cast the nonrecursive term to the desired final type and use compatible recursive expressions." },

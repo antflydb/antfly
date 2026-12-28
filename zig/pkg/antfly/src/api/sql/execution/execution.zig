@@ -1940,6 +1940,18 @@ pub const Adapter = struct {
     /// Bind unique targets in one metadata epoch. Admission checks every logical
     /// target before projecting its physical permission alias.
     pub fn resolveMany(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action) ![]catalog.Table {
+        return self.resolveManyImpl(alloc, targets, action, null);
+    }
+
+    /// A buffered join retains the private inputs of each scan, including
+    /// keys and expressions absent from the output. Resolve all their roles
+    /// in one catalog read without applying one table's columns to another.
+    pub fn resolveManagedReads(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, projections: []const []const ast.Projection) ![]catalog.Table {
+        if (targets.len != projections.len) return error.InvalidSqlBackendResponse;
+        return self.resolveManyImpl(alloc, targets, .read, projections);
+    }
+
+    fn resolveManyImpl(self: *Adapter, alloc: std.mem.Allocator, targets: []const system_catalog.Target, action: catalog.Action, retained: ?[]const []const ast.Projection) ![]catalog.Table {
         const access = @import("authorization_runtime.zig");
         const sql_principal = try access.principal(self);
         for (targets) |target| {
@@ -1970,7 +1982,7 @@ pub const Adapter = struct {
         // An absent higher-priority search-path candidate is part of this read cut.
         self.revision = snapshot.revision;
         const bindings = try alloc.alloc(catalog.Table, targets.len);
-        for (targets, snapshot.tables, bindings) |target, resolved, *binding| {
+        for (targets, snapshot.tables, bindings, 0..) |target, resolved, *binding, i| {
             const table = resolved orelse {
                 // Legacy default.public physical tables can change without
                 // changing the logical namespace revision.
@@ -1978,9 +1990,13 @@ pub const Adapter = struct {
                 return error.TableNotFound;
             };
             if (table.managed_relational != null) {
+                const original = self.managed_plaintext_projections;
+                defer self.managed_plaintext_projections = original;
+                if (retained) |projections| self.managed_plaintext_projections = projections[i];
                 binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
                 continue;
             }
+            if (retained != null) return error.CatalogGenerationChanged;
             const logical = try self.resourceForBinding(alloc, target, table.table_id);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;

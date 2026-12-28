@@ -113,6 +113,23 @@ pub const BootstrapConfig = struct {
     /// the shared std.Io backend, so deployments can align this with their
     /// runtime capacity instead of materializers creating private threads.
     graph_metric_max_parallelism: u8 = @intCast(build_mod.default_graph_metric_compute_parallelism),
+
+    fn openQueryCache(cfg: *const BootstrapConfig, alloc: Allocator) !?query_mod.QueryCache {
+        const root = cfg.query_cache_dir orelse return null;
+        // The serverless cache verifies digests but stores the fetched
+        // bytes as-is. Decide before opening even an existing cache. A
+        // borrowed native mount needs an explicit node policy. Legacy URI
+        // deployments opt in with a cache directory and no node config.
+        const allowed = if (cfg.node_config) |node| node.allowsPlaintextQueryCache() else cfg.native_location == null;
+        if (!allowed) {
+            std.log.warn("skipping plaintext serverless query cache under storage protection policy", .{});
+            return null;
+        }
+        return try query_mod.QueryCache.initWithConfig(alloc, root, .{
+            .max_bytes = cfg.query_cache_max_bytes,
+            .max_payload_bytes = cfg.query_cache_payload_max_bytes,
+        });
+    }
 };
 
 pub const RuntimeStatus = api_mod.RuntimeStatusResult;
@@ -745,17 +762,11 @@ pub const OwnedStack = struct {
         );
         self.catalog.setExternalSourcePlanResolver(self.external_source_plan_resolver.planResolver());
         self.api = api_mod.Service.init(alloc, &self.wal, &self.builder);
-        if (cfg.query_cache_dir) |query_cache_dir| {
-            self.query_cache = try query_mod.QueryCache.initWithConfig(alloc, query_cache_dir, .{
-                .max_bytes = cfg.query_cache_max_bytes,
-                .max_payload_bytes = cfg.query_cache_payload_max_bytes,
-            });
-            const query_cache = &self.query_cache.?;
-            self.query = query_mod.QueryRuntime.initWithCache(alloc, &self.artifacts, &self.manifests, &self.progress, query_cache);
-        } else {
-            self.query_cache = null;
-            self.query = query_mod.QueryRuntime.init(alloc, &self.artifacts, &self.manifests, &self.progress);
-        }
+        self.query_cache = try cfg.openQueryCache(alloc);
+        self.query = if (self.query_cache) |*query_cache|
+            query_mod.QueryRuntime.initWithCache(alloc, &self.artifacts, &self.manifests, &self.progress, query_cache)
+        else
+            query_mod.QueryRuntime.init(alloc, &self.artifacts, &self.manifests, &self.progress);
         var query_cache_owned = self.query_cache != null;
         errdefer if (query_cache_owned) self.query_cache.?.deinit();
         var query_owned = true;
@@ -1627,6 +1638,43 @@ test "runtime bootstrap validation rejects zero tick interval" {
         .catalog_uri = "file:///tmp/antfly-catalog",
         .tick_interval_ms = 0,
     }));
+}
+
+test "serverless managed runtime inherits query cache protection before opening files" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+    const root = try std.fs.path.join(a, &.{ dir, "cache" });
+    defer a.free(root);
+    var cfg: BootstrapConfig = .{
+        .artifacts_uri = "",
+        .manifests_uri = "",
+        .wal_uri = "",
+        .progress_uri = "",
+        .catalog_uri = "",
+        .query_cache_dir = root,
+    };
+    for ([_][]const u8{
+        \\{"lake_cache":{"keyring_path":"/keys/cache"}}
+        ,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/keys/data"}}}
+        ,
+    }) |json| {
+        var node = try common_config.Config.parseFromSlice(a, json);
+        defer node.deinit();
+        cfg.node_config = &node;
+        var disabled = try cfg.openQueryCache(a);
+        defer if (disabled) |*cache| cache.deinit();
+        try std.testing.expect(disabled == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "cache", .{}));
+    }
+    // Unprotected servers retain the explicitly configured disk tier.
+    cfg.node_config = null;
+    var enabled = (try cfg.openQueryCache(a)) orelse return error.MissingQueryCache;
+    defer enabled.deinit();
+    try std.testing.expectEqualStrings(root, enabled.root_dir);
 }
 
 test "runtime bootstrap requires bounded query cache budgets" {

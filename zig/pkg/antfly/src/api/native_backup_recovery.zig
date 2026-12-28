@@ -184,6 +184,7 @@ fn requireReplayableDocument(row: codec.DocumentEntry) !void {
 
 pub fn prepare(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, keyrings: Keyrings, context: Context) !Prepared {
     try context.ensureActive();
+    if (backend.attestation == null) return error.NativeRestoreManifestRequired;
     var snapshot = try repository.resolveSnapshot(alloc, backend, backup_id);
     defer snapshot.deinit();
     return prepareManifest(alloc, io, backend, staging_root, backup_id, snapshot.ref.value.manifest_sha256[0..64].*, snapshot.manifest.value, keyrings, context);
@@ -191,10 +192,11 @@ pub fn prepare(alloc: Allocator, io: std.Io, backend: repository.Backend, stagin
 
 pub const SourcePin = struct {
     source: birth.RestoreSource,
-    manifest_policy: ?repository.manifest_attestation.PolicyPin = null,
+    manifest_policy: repository.manifest_attestation.PolicyPin,
 };
 
 pub fn pinSource(alloc: Allocator, backend: repository.Backend, backup_id: []const u8) !SourcePin {
+    if (backend.attestation == null) return error.NativeRestoreManifestRequired;
     var snapshot = try repository.resolveSnapshot(alloc, backend, backup_id);
     defer snapshot.deinit();
     return pinResolvedSnapshot(snapshot);
@@ -205,7 +207,7 @@ pub fn pinResolvedSnapshot(snapshot: repository.ResolvedSnapshot) !SourcePin {
     var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = snapshot.manifest.value.table_id };
     _ = try std.fmt.hexToBytes(&source.manifest_sha256, snapshot.ref.value.manifest_sha256);
     try source.validate();
-    return .{ .source = source, .manifest_policy = snapshot.manifest_pin.policy };
+    return .{ .source = source, .manifest_policy = snapshot.manifest_pin.policy orelse return error.NativeRestoreManifestRequired };
 }
 
 pub fn preparePinned(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, source_pin: SourcePin, keyrings: Keyrings, context: Context) !Prepared {

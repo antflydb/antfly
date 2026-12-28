@@ -17,6 +17,7 @@
 //! configuration selects the wrapping authority. Unlike the underlying
 //! directory keys, this scope can be shared by replicas of the same group.
 const std = @import("std");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const Backend = @import("../../storage/replica_protection.zig").Backend;
 const local = @import("antfly_local_sources");
 const record = local.common_secret_record;
@@ -29,7 +30,7 @@ const row_log = @import("../managed_row_log.zig");
 const payload_store = @import("../../raft/storage/snapshot_payload_store.zig");
 const payload_limit = payload_store.max_payload_bytes;
 const witness_limit = @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes;
-const transfer_magic = "AFCOV1\x00\x00";
+pub const transfer_magic = "AFCOV1\x00\x00";
 const transfer_header_len = transfer_magic.len + @sizeOf(u32);
 
 pub fn isCohortTransfer(bytes: []const u8) bool {
@@ -90,7 +91,7 @@ pub const CohortFile = struct {
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         errdefer {
             file.close(io);
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            snapshot_files.discardFile(io, .cwd(), path);
         }
         var digest = std.crypto.hash.sha2.Sha256.init(.{});
         var scratch: [64 * 1024]u8 = undefined;
@@ -120,16 +121,23 @@ pub const CohortActivation = struct {
     index: u64,
     term: u64,
     protocol: row_log.Activation.Protocol,
+    proof_sha256: [32]u8,
+
+    pub fn identify(index: u64, term: u64, kind: row_log.Activation.Protocol, encoded: []const u8) CohortActivation {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+        return .{ .index = index, .term = term, .protocol = kind, .proof_sha256 = digest };
+    }
 };
 
-/// The signed capability proofs live in the projection. Keep their exact
-/// committed positions so a recipient can check them after WAL compaction.
+/// Bind each committed position to the complete hybrid activation in the
+/// projection. Two different challenges can be signed during the same term.
 pub const CohortDecoderState = struct {
     initial: ?CohortActivation = null,
     operation: ?CohortActivation = null,
     no_match: ?CohortActivation = null,
 
-    fn validate(self: CohortDecoderState, cut: CohortCut) !void {
+    pub fn validate(self: CohortDecoderState, cut: ?CohortCut) !void {
         const initial = self.initial orelse {
             if (self.operation != null or self.no_match != null)
                 return error.InvalidSnapshot;
@@ -141,9 +149,12 @@ pub const CohortDecoderState = struct {
         var term: u64 = 1;
         for ([_]?CohortActivation{ initial, self.operation, self.no_match }, [_]row_log.Activation.Protocol{ initial.protocol, .operation_wal, .no_match_wal }) |activation, expected| {
             const proof = activation orelse continue;
-            if (proof.protocol != expected or proof.index <= index or proof.index > cut.index or
-                proof.term < term or proof.term > cut.term or (proof.index == cut.index and proof.term != cut.term))
+            if (proof.protocol != expected or proof.index <= index or proof.term < term or std.mem.allEqual(u8, &proof.proof_sha256, 0))
                 return error.InvalidSnapshot;
+            if (cut) |bound| {
+                if (proof.index > bound.index or proof.term > bound.term or (proof.index == bound.index and proof.term != bound.term))
+                    return error.InvalidSnapshot;
+            }
             index = proof.index;
             term = proof.term;
         }
@@ -181,12 +192,12 @@ pub const CohortManifest = struct {
         const projection = try self.projection.stage(io, input, projection_path);
         errdefer {
             projection.close(io);
-            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), projection_path);
         }
         const primary = try self.primary.stage(io, input, primary_path);
         errdefer {
             primary.close(io);
-            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), primary_path);
         }
         const trailing: ?u8 = input.peekByte() catch |err| switch (err) {
             error.EndOfStream => null,
@@ -307,27 +318,113 @@ const CheckpointCiphers = struct {
     aes256_gcm_runs: u64 = 0,
 };
 
-/// Require a stable keyring while resolving the payload, witness and
-/// native store dependencies of a retained cut.
-pub const RetainedTransfer = struct {
-    ring: local.common_secret_keyring.Keyring,
-    scope: [16]u8,
-    before: std.Io.File.Stat,
+/// Every dependency in a retained inventory must be recoverable under the
+/// same mounted keyring generations. Secret projections may be symlinks.
+pub const KeyringPin = struct {
+    path: []const u8,
+    stat: std.Io.File.Stat,
 
-    pub fn begin(a: Allocator, io: std.Io, path: []const u8, scope: [16]u8) !RetainedTransfer {
-        const before = try std.Io.Dir.cwd().statFile(io, path, .{});
-        if (before.kind != .file or std.mem.allEqual(u8, &scope, 0)) return error.InvalidConfiguration;
-        return .{ .ring = .{ .alloc = a, .io = io, .path = path }, .scope = scope, .before = before };
+    pub fn capture(io: std.Io, path: []const u8) !KeyringPin {
+        return .{ .path = path, .stat = try local.common_backup_files.keyringStat(io, path) };
     }
 
-    pub fn verify(self: *RetainedTransfer, backend: Backend, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
-        const authority: Authority = .{ .scope = self.scope, .provider = self.ring.provider() };
-        const keys = try authority.verifyBackendTransferKeys(backend, self.ring.alloc, self.ring.io, group, index, term, reader, witness, max_bytes);
-        errdefer keys.deinit(self.ring.alloc);
-        const after = try std.Io.Dir.cwd().statFile(self.ring.io, self.ring.path, .{});
-        if (after.kind != .file or !local.api_local_backups.localArtifactStatsEqual(self.before, after))
-            return error.SourceFileChanged;
-        return keys;
+    pub fn check(self: KeyringPin, io: std.Io) !void {
+        try local.common_backup_files.verifySourcePath(io, self.path, self.stat);
+    }
+};
+
+/// Bind the outer journal and any nested transfer to one set of mounted
+/// keyring generations. A transfer may finish before WAL replay or staging
+/// does. Recheck every dependency at publication and before reporting it.
+pub const RetainedCheckpoint = struct {
+    const Pin = KeyringPin;
+    pub const Transfer = struct { keyring: []const u8, scope: [16]u8 };
+    pub const Options = struct {
+        journal: ?[]const u8 = null,
+        replacement: ?[]const u8 = null,
+        transfer: ?Transfer = null,
+    };
+
+    alloc: Allocator,
+    io: std.Io,
+    backend: Backend,
+    published: ?Pin,
+    predecessor: ?Pin = null,
+    transfer: ?struct { pin: Pin, scope: [16]u8 } = null,
+    keys: ?TransferKeys = null,
+
+    pub fn begin(a: Allocator, io: std.Io, backend: Backend, options: Options) !RetainedCheckpoint {
+        switch (backend) {
+            .raft => if (options.journal == null) return error.InvalidConfiguration,
+            .quepaxa => if (options.replacement != null or (options.journal == null and options.transfer == null)) return error.InvalidConfiguration,
+        }
+        const destination = options.replacement orelse options.journal;
+        var result: RetainedCheckpoint = .{
+            .alloc = a,
+            .io = io,
+            .backend = backend,
+            .published = if (destination) |path| try Pin.capture(io, path) else null,
+        };
+        if (options.replacement != null) {
+            // A retry authenticates the installed snapshot with the successor
+            // alone. An actual rewrap must also prove the predecessor pin.
+            result.predecessor = Pin.capture(io, options.journal.?) catch |err| switch (err) {
+                error.Unavailable => null,
+            };
+        }
+        if (options.transfer) |settings| {
+            if (std.mem.allEqual(u8, &settings.scope, 0)) return error.InvalidConfiguration;
+            result.transfer = .{ .pin = try Pin.capture(io, settings.keyring), .scope = settings.scope };
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *RetainedCheckpoint) void {
+        if (self.keys) |keys| keys.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    pub fn verifyTransfer(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        const transfer = self.transfer orelse return error.InvalidConfiguration;
+        if (self.keys != null) return error.InvalidSnapshot;
+        var ring: local.common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = self.io, .path = transfer.pin.path };
+        const authority: Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
+        const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes);
+        errdefer keys.deinit(self.alloc);
+        if (self.backend == .quepaxa and (keys.witness == null or keys.primary == null))
+            return error.InvalidApplicationSnapshot;
+        try transfer.pin.check(self.io);
+        self.keys = keys;
+    }
+
+    /// Borrow the verified dependencies until deinit. Even a journal without
+    /// a nested transfer must still match the verified generation at handoff.
+    pub fn report(self: *const RetainedCheckpoint, rewrapped: bool) !?TransferReport {
+        try self.requireStable(rewrapped);
+        const keys = self.keys orelse return null;
+        return .{
+            .index = keys.index,
+            .transfer_scope = std.fmt.bytesToHex(self.transfer.?.scope, .lower),
+            .transfer_ciphers = keys.ciphers,
+            .transfer_dependencies = keys.descriptors(),
+            .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
+            .payload_key_id = keys.payload.key_id,
+            .witness_key_id = if (keys.witness) |dep| dep.key_id else null,
+            .primary_key_id = if (keys.primary) |dep| dep.key_id else null,
+            .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
+        };
+    }
+
+    pub fn requireStable(self: *const RetainedCheckpoint, rewrapped: bool) !void {
+        if (self.transfer) |transfer| {
+            if (self.keys == null) return error.InvalidSnapshot;
+            try transfer.pin.check(self.io);
+        }
+        if (rewrapped) {
+            const predecessor = self.predecessor orelse return error.SourceFileChanged;
+            try predecessor.check(self.io);
+        }
+        if (self.published) |pin| try pin.check(self.io);
     }
 };
 
@@ -338,7 +435,22 @@ pub const TransferCiphers = struct {
     frozen: ?CheckpointCiphers = null,
 };
 
-pub const TransferKeys = struct {
+/// The nested checkpoint has one dependency format for both consensus
+/// engines. Raft also exposes these fields on its outer snapshot report.
+pub const TransferReport = struct {
+    index: u64,
+    transfer_scope: [32]u8,
+    transfer_ciphers: TransferCiphers,
+    transfer_dependencies: TransferKeys.Dependencies,
+    transfer_materialization: [32]u8,
+    payload_key_id: []const u8,
+    witness_key_id: ?[]const u8,
+    primary_key_id: ?[]const u8,
+    frozen_key_id: ?[]const u8,
+};
+
+const TransferKeys = struct {
+    index: u64,
     ciphers: TransferCiphers,
     materialization: [16]u8,
     payload: record.KeyDependency,
@@ -480,8 +592,8 @@ pub const Authority = struct {
         };
         errdefer {
             staged.deinit(io);
-            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
-            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+            snapshot_files.discardFile(io, .cwd(), primary_path);
+            snapshot_files.discardFile(io, .cwd(), projection_path);
         }
         try body.finish();
         return staged;
@@ -543,15 +655,9 @@ pub const Authority = struct {
         return encoded;
     }
 
-    /// Audit the transfer stream independently of the outer WAL key.
-    /// The caller verifies the Raft receipt and the exact encrypted size.
-    pub fn verifyTransferKeys(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
-        return self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes);
-    }
-
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
-    pub fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
@@ -562,6 +668,7 @@ pub const Authority = struct {
         if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
         const payload: record.KeyDependency = .{ .identity = expected, .key_id = payload_id, .cipher = frames.header.envelope_cipher };
         var keys: TransferKeys = .{
+            .index = index,
             .payload = try payload.dupe(a),
             .materialization = frames.manifest.bytes[0..16].*,
             .ciphers = .{ .payload = .{ .envelope_cipher = payload.cipher.name(), .cipher = frames.header.cipher.name() } },
@@ -959,6 +1066,9 @@ test "data raft apply store verifies transfer keys only after the complete scope
     });
     const path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
     defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "journal.json", .data = "outer keyring" });
+    const journal = try tmp.dir.realPathFileAlloc(io, "journal.json", a);
+    defer a.free(journal);
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = path };
     const authority: Authority = .{ .scope = @splat(0x41), .provider = ring.provider() };
     var output = std.Io.Writer.Allocating.init(a);
@@ -971,33 +1081,92 @@ test "data raft apply store verifies transfer keys only after the complete scope
     try sealed.stream.finish();
     const encoded = output.written();
     var reader: std.Io.Reader = .fixed(encoded);
-    var audit = try RetainedTransfer.begin(a, io, path, authority.scope);
-    const keys = try audit.verify(.raft, 17, 29, 3, &reader, "", encoded.len);
-    defer keys.deinit(a);
-    try std.testing.expectEqualStrings("transfer", keys.payload.key_id);
-    try std.testing.expectEqualStrings("aes256-gcm", keys.ciphers.payload.cipher);
-    try std.testing.expect(keys.ciphers.primary == null and keys.ciphers.frozen == null and keys.ciphers.witness == null);
-    try std.testing.expect(keys.witness == null);
-    try std.testing.expect(keys.primary == null and keys.frozen == null);
+    const options: RetainedCheckpoint.Options = .{
+        .journal = journal,
+        .transfer = .{ .keyring = path, .scope = authority.scope },
+    };
+    var audit = try RetainedCheckpoint.begin(a, io, .raft, options);
+    defer audit.deinit();
+    try std.testing.expectError(error.InvalidSnapshot, audit.report(false));
+    try audit.verifyTransfer(17, 29, 3, &reader, "", encoded.len);
+    const report = (try audit.report(false)).?;
+    try std.testing.expectEqual(29, report.index);
+    try std.testing.expectEqualStrings("transfer", report.payload_key_id);
+    try std.testing.expectEqualStrings("aes256-gcm", report.transfer_ciphers.payload.cipher);
+    try std.testing.expect(report.transfer_ciphers.primary == null and report.transfer_ciphers.frozen == null and report.transfer_ciphers.witness == null);
+    try std.testing.expect(report.witness_key_id == null);
+    try std.testing.expect(report.primary_key_id == null and report.frozen_key_id == null);
+    var rejected = try RetainedCheckpoint.begin(a, io, .quepaxa, options);
+    defer rejected.deinit();
     reader = .fixed(encoded);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 18, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidApplicationSnapshot, rejected.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidSnapshot, rejected.report(false));
+    var invalid = try RetainedCheckpoint.begin(a, io, .raft, options);
+    defer invalid.deinit();
     reader = .fixed(encoded);
-    try std.testing.expectError(error.CorruptInput, authority.verifyTransferKeys(a, io, 17, 30, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.CorruptInput, invalid.verifyTransfer(18, 29, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
-    try std.testing.expectError(error.BackupExpansionLimitExceeded, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", 1));
+    try std.testing.expectError(error.CorruptInput, invalid.verifyTransfer(17, 30, 3, &reader, "", encoded.len));
     reader = .fixed(encoded);
-    try std.testing.expectError(error.InvalidSnapshot, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "extra", encoded.len));
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, invalid.verifyTransfer(17, 29, 3, &reader, "", 1));
+    reader = .fixed(encoded);
+    try std.testing.expectError(error.InvalidSnapshot, invalid.verifyTransfer(17, 29, 3, &reader, "extra", encoded.len));
     reader = .fixed(encoded[0 .. encoded.len - 1]);
-    try std.testing.expectError(error.EndOfStream, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.EndOfStream, invalid.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
     encoded[encoded.len - 1] ^= 1;
     reader = .fixed(encoded);
-    try std.testing.expectError(error.InvalidEncryptedBackup, authority.verifyTransferKeys(a, io, 17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.InvalidEncryptedBackup, invalid.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
     encoded[encoded.len - 1] ^= 1;
     // A replacement with identical material still changes the generation.
+    var pending = try RetainedCheckpoint.begin(a, io, .raft, options);
+    defer pending.deinit();
     try tmp.dir.writeFile(io, .{ .sub_path = "replacement.json", .data =
         \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
     });
     try tmp.dir.rename("replacement.json", tmp.dir, "keys.json", io);
+    try std.testing.expectError(error.SourceFileChanged, audit.report(false));
     reader = .fixed(encoded);
-    try std.testing.expectError(error.SourceFileChanged, audit.verify(.raft, 17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expectError(error.SourceFileChanged, pending.verifyTransfer(17, 29, 3, &reader, "", encoded.len));
+    try std.testing.expect(pending.keys == null);
+}
+
+test "data raft apply store verifies transfer keys and pins Raft and QuePaxa journals through publication" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Only the file generation is consulted here. Envelope authentication
+    // decides whether a rewrap changed the candidate or verified a retry.
+    try tmp.dir.writeFile(io, .{ .sub_path = "current", .data = "mounted" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "successor", .data = "mounted" });
+    const current = try tmp.dir.realPathFileAlloc(io, "current", a);
+    defer a.free(current);
+    const successor = try tmp.dir.realPathFileAlloc(io, "successor", a);
+    defer a.free(successor);
+    const rotation: RetainedCheckpoint.Options = .{ .journal = current, .replacement = successor };
+    try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .raft, .{}));
+    try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, .{}));
+    try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, rotation));
+    var history = try RetainedCheckpoint.begin(a, io, .quepaxa, .{ .journal = current });
+    defer history.deinit();
+    var snapshot = try RetainedCheckpoint.begin(a, io, .raft, .{ .journal = current });
+    defer snapshot.deinit();
+    var candidate = try RetainedCheckpoint.begin(a, io, .raft, rotation);
+    defer candidate.deinit();
+    try history.requireStable(false);
+    try snapshot.requireStable(false);
+    try candidate.requireStable(true);
+    try tmp.dir.rename("current", tmp.dir, "retired", io);
+    try t.expectError(error.SourceFileChanged, history.requireStable(false));
+    try t.expectError(error.SourceFileChanged, snapshot.requireStable(false));
+    try t.expectError(error.SourceFileChanged, candidate.requireStable(true));
+
+    // The predecessor is no longer mounted after a completed rotation.
+    var retry = try RetainedCheckpoint.begin(a, io, .raft, rotation);
+    defer retry.deinit();
+    try retry.requireStable(false);
+    try t.expectError(error.SourceFileChanged, retry.requireStable(true));
+    try tmp.dir.rename("retired", tmp.dir, "successor", io);
+    try t.expectError(error.SourceFileChanged, retry.requireStable(false));
 }

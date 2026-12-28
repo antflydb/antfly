@@ -189,10 +189,8 @@ pub const Activation = struct {
         if (self.challenge.term != term or self.signatures.len == 0 or self.signatures.len != voter_keys.len or
             !std.crypto.timing_safe.eql([32]u8, self.challenge.cohort_digest, cohort_digest)) return error.InvalidManagedApplyIdentity;
         const transcript = try self.challenge.transcript();
-        const Ed25519 = std.crypto.sign.Ed25519;
         for (self.signatures, voter_keys, pins, self.contributions) |signature, key, pin, *contribution| {
-            const verifier = Ed25519.PublicKey.fromBytes(key) catch return error.InvalidManagedApplyIdentity;
-            Ed25519.Signature.fromBytes(signature).verify(&transcript, verifier) catch return error.InvalidManagedApplyIdentity;
+            signing.verify(key, &transcript, signature) catch return error.InvalidManagedApplyIdentity;
             verifyContribution(contribution, pin, .approval, &transcript, signature) catch return error.InvalidManagedApplyIdentity;
         }
     }

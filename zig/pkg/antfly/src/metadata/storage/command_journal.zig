@@ -88,7 +88,9 @@ pub const Journal = struct {
             !std.mem.startsWith(u8, key, "\x00\x00__metadata_derived__:") and
             @import("../hybrid_proof.zig").GroupFloor.address(key) == null and
             @import("../store_root_enrollment.zig").recordParent(key) == null and
+            !@import("../managed_checkpoint_change.zig").isRecordKey(key) and
             !@import("../managed_checkpoint_rollout.zig").isRecordKey(key) and
+            !@import("../managed_successor_archive.zig").isRecordKey(key) and
             !@import("../managed_table_birth.zig").isRecordKey(key) and
             !@import("../managed_table_file.zig").isRecordKey(key)) return error.MetadataCommandMutationScope;
         if (self.verification_filter) |filter| if (!try filter.call(filter.group_id, key)) return;

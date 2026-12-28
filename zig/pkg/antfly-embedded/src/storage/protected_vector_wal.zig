@@ -39,6 +39,58 @@ pub const ReadMode = union(enum) {
     exact: usize,
 };
 
+/// A writer can observe a committed tail, then release its admission locks
+/// while authenticating the active extent. This is neither a retained-file
+/// receipt nor permission to publish a superseded generation.
+pub const IdleWal = struct {
+    pub const Tip = struct {
+        base: u64,
+        generation: u64,
+        published: u64,
+        committed: u64,
+        sealed: u64,
+        covered: u64,
+        last_batch: u64,
+    };
+
+    alloc: Allocator,
+    path: []u8,
+    scope: cipher.Protection,
+    tip: Tip,
+    wire_bytes: ?u64 = null,
+
+    pub fn deinit(self: *IdleWal) void {
+        self.scope.deinit();
+        self.alloc.free(self.path);
+        self.* = undefined;
+    }
+
+    /// Do not materialize WAL plaintext. An append, truncation or generation
+    /// change during the scan must be checked against the live owner first.
+    pub fn verify(self: *IdleWal, comptime magic: *const [4]u8) !void {
+        self.wire_bytes = null;
+        if (self.tip.committed <= self.tip.published or self.tip.published < self.tip.sealed)
+            return error.InvalidVectorWalExtent;
+        const logical = std.math.cast(usize, self.tip.committed - self.tip.sealed) orelse return error.InvalidVectorWalExtent;
+        const result = try readScoped(self.alloc, &self.scope, self.path, self.tip.generation, .{ .exact = logical }, false, magic);
+        defer self.alloc.free(result.bytes);
+        self.wire_bytes = result.wire_bytes;
+    }
+
+    pub fn matches(self: *const IdleWal, tip: Tip, path: []const u8, scope: *const cipher.Protection) bool {
+        return std.meta.eql(self.tip, tip) and std.mem.eql(u8, self.path, path) and
+            std.mem.eql(u8, &self.scope.scope_id, &scope.scope_id) and
+            std.crypto.timing_safe.eql([32]u8, self.scope.key, scope.key);
+    }
+
+    /// Called only under the exclusive writer gate for this exact cut.
+    pub fn fence(self: *const IdleWal, storage: storage_io.Storage) !void {
+        const expected = self.wire_bytes orelse return error.InvalidVectorWalExtent;
+        try storage.syncFileContentsAbsolute(self.path);
+        if (try storage.fileSize(self.path) != expected) return error.InvalidVectorWalExtent;
+    }
+};
+
 pub const ReadResult = struct { bytes: []u8, wire_bytes: u64 };
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -84,13 +136,25 @@ pub fn readSource(a: Allocator, parent: *const cipher.Protection, storage: stora
     return readBacking(a, &scope, .{ .ranges = source }, source.len(), generation, mode, true, frame_magic, null);
 }
 
+/// Disposable spools may live on a virtual store with no host path. Read
+/// their authenticated frames through the writer's own storage adapter.
+pub fn readSpool(a: Allocator, parent: *const cipher.Protection, storage: storage_io.Storage, path: []const u8, shard: u64, length: usize) ![]u8 {
+    if (storage.supportsHostPathGenerationPublication()) return (try read(a, parent, path, shard, .{ .exact = length }, true)).bytes;
+    var scope = vectorScope(parent);
+    defer scope.deinit();
+    const source: Backing = .{ .spool = .{ .storage = storage, .alloc = a, .path = path } };
+    return (try readBacking(a, &scope, source, try storage.fileSize(path), shard, .{ .exact = length }, true, frame_magic, null)).bytes;
+}
+
 const Backing = union(enum) {
     file: std.Io.File,
     ranges: Source,
+    spool: struct { storage: storage_io.Storage, alloc: Allocator, path: []const u8 },
     fn readAt(self: Backing, io: std.Io, out: []u8, offset: u64) !void {
         switch (self) {
             .file => |file| if (try file.readPositionalAll(io, out, offset) != out.len) return error.EndOfStream,
             .ranges => |source| try source.readInto(offset, out),
+            .spool => |spool| try spool.storage.readFileRangeInto(spool.alloc, spool.path, offset, out),
         }
     }
 };

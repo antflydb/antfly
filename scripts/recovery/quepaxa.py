@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 
 from .replica_directories import (
+    CATALOG_JOBS,
     mount_digest,
     Directory,
     group_projection,
@@ -148,6 +149,25 @@ class CheckpointPrefixes:
         if self._prefixes.setdefault(key, prefix) != prefix:
             raise ValueError("conflicting QuePaxa log prefix at the same index")
 
+    def between(self, shards, positions):
+        """Keep only witnessed indexes still reachable by a lagging voter."""
+        current = {}
+        for (_, group), index in positions.items():
+            current.setdefault(group, set()).add(index)
+        bounds = {
+            (shards[name].group, shards[name].application): (name, min(seen), max(seen))
+            for name, seen in current.items()
+        }
+        pending = {}
+        for (group, app, index), prefix in self._prefixes.items():
+            if boundary := bounds.get((group, app)):
+                name, low, high = boundary
+                if low < index < high and index not in current[name]:
+                    pending.setdefault(name, []).append([index, prefix.hex()])
+        for rows in pending.values():
+            rows.sort()
+        return pending
+
 
 class DataProgress:
     """Replay settled checkpoints by shard, epoch and voter across one rotation."""
@@ -212,6 +232,27 @@ class DataProgress:
         self.positions.update(positions)
         return positions
 
+    def resume_mounted(self, reports, members, pending):
+        """Recover witnessed prefixes without advancing the slowest voter."""
+        positions = self.sample(reports, members)
+        if not isinstance(pending, dict) or not pending.keys() <= members.keys():
+            raise ValueError("invalid mounted QuePaxa prefix groups")
+        for group, rows in pending.items():
+            if not isinstance(rows, list):
+                raise ValueError("invalid mounted QuePaxa prefixes")
+            for row in rows:
+                if (
+                    not isinstance(row, list)
+                    or len(row) != 2
+                    or not _positive(row[0], 64)
+                    or not isinstance(row[1], str)
+                    or not re.fullmatch("[0-9a-f]{64}", row[1])
+                ):
+                    raise ValueError("invalid mounted QuePaxa prefix")
+                self.prefixes.observe(self.shards[group], row[0], bytes.fromhex(row[1]))
+        if self.prefixes.between(self.shards, positions) != pending:
+            raise ValueError("inconsistent mounted QuePaxa prefix history")
+
     def restart(self, captures, voter, members, *, require_write=False):
         if not isinstance(captures, dict) or captures.keys() != {
             "before",
@@ -222,15 +263,78 @@ class DataProgress:
         before = self.sample(captures["before"], members)
         during = self.sample(captures["during"], members, offline=voter)
         after = self.sample(captures["after"], members)
+        cuts = self.outage_cuts(
+            before, during, voter, members, require_write=require_write
+        )
+        if cuts is None:
+            raise ValueError("QuePaxa survivors missed the pre-restart cut")
+        if not self.caught_up(after, voter, cuts):
+            raise ValueError("returning QuePaxa voter missed the outage cut")
+
+    @staticmethod
+    def outage_cuts(before, during, voter, members, *, require_write=False):
+        """Freeze the highest observed survivor position for each affected group."""
+        result = {}
         for group, nodes in members.items():
             if voter not in nodes:
                 continue
             prior = max(before[node, group] for node in nodes)
             cuts = [during[node, group] for node in nodes if node != voter]
             if not cuts or min(cuts) < prior + int(require_write):
-                raise ValueError("QuePaxa survivors missed the pre-restart cut")
-            if after[voter, group] < max(cuts):
-                raise ValueError("returning QuePaxa voter missed the outage cut")
+                return None
+            result[group] = max(cuts)
+        return result
+
+    @staticmethod
+    def caught_up(after, voter, cuts):
+        return all(after[voter, group] >= index for group, index in cuts.items())
+
+
+class RestartCheckpointCapture:
+    """Collect complete samples while one QuePaxa voter is being restarted.
+
+    Only lag is retryable. Preserve monotonicity and prefix checks across
+    attempts, and never move the target once the outage sample is accepted.
+    """
+
+    def __init__(self, progress, voter, *, nonvoting=(), require_write=False):
+        # Keep the verified WAL anchors, handoff prefixes and mounted observations.
+        # Freeze the serving roster and pre-stop cut before sampling survivors.
+        self.progress = progress
+        self.members = {
+            group: frozenset(nodes) for group, nodes in progress.roster.items()
+        }
+        if voter not in nonvoting and not any(
+            voter in nodes for nodes in self.members.values()
+        ):
+            raise ValueError("expected a QuePaxa restart voter")
+        self.require_write = require_write
+        self.voter = voter
+        self.before = progress.positions.copy()
+        self.cuts = None
+
+    def during(self, reports):
+        if self.cuts is not None:
+            raise ValueError("outage checkpoints already captured")
+        positions = self.progress.sample(reports, self.members, offline=self.voter)
+        self.cuts = self.progress.outage_cuts(
+            self.before,
+            positions,
+            self.voter,
+            self.members,
+            require_write=self.require_write,
+        )
+        return reports if self.cuts is not None else None
+
+    def after(self, reports):
+        if self.cuts is None:
+            raise ValueError("missing outage checkpoints")
+        positions = self.progress.sample(reports, self.members)
+        return (
+            reports
+            if self.progress.caught_up(positions, self.voter, self.cuts)
+            else None
+        )
 
 
 def quepaxa_position(key, value):
@@ -382,11 +486,14 @@ def catalog_targets(node, incarnation, *, agent_group=None):
 
 
 def metadata_mount_digest(root, generations):
-    """Identify the three physical directories across an in-place metadata restart."""
+    """Identify catalog stores and any issuer directory across cold restart."""
+    directories = list(CATALOG_STORES.values())
+    if root / CATALOG_JOBS in generations:
+        directories.append(CATALOG_JOBS)
     return mount_digest(
         root,
         generations,
-        CATALOG_STORES.values(),
+        directories,
         b"antfly/quepaxa/metadata-mount/v1\x00",
     )
 

@@ -24,6 +24,16 @@ fn fixture(path: []const u8) ![]u8 {
     return fixtures.readFixtureAlloc(a, std.testing.io, path);
 }
 
+test "compiled image native and source readers share the ruled grid planner" {
+    const grid = image.ruled_grid;
+    try std.testing.expect(grid.Plan == image.processing.ruled_grid.Plan);
+    const counts = [_]u16{ 16, 0, 0, 0, 0, 16 };
+    const bands = grid.ruleIntervals(&counts, 16, 1) orelse return error.MissingGrid;
+    try std.testing.expectEqual(1, bands.intervals);
+    try std.testing.expectEqual(1, bands.first_gap);
+    try std.testing.expect(grid.ruleIntervals(counts[0..5], 16, 1) == null);
+}
+
 test "compiled image native PNG encode decode preserves stride limits and allocator ownership" {
     const pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 99, 99, 99, 99, 0, 0, 255, 255, 255, 255, 255, 255 };
     const encoded = try image.png.encodeRgbaViewWithOptions(a, a, .{ .data = &pixels, .width = 2, .height = 2, .format = .rgba8, .row_stride_bytes = 12 }, .{});

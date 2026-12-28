@@ -62191,7 +62191,7 @@ pub const StoreRootEnrollmentIdentity = struct {
 };
 
 pub const StoreRootEnrollmentRequest = struct {
-    identity: StoreRootEnrollmentIdentity,
+    identity: StoreRootEnrollmentRequestIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
     signature: []const u8,
     /// ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint.
@@ -62229,6 +62229,18 @@ pub const StoreRootEnrollmentRequest = struct {
         }
         try jw.endObject();
     }
+};
+
+pub const StoreRootEnrollmentRequestIdentity = struct {
+    metadata_incarnation: []const u8,
+    node_id: i64,
+    store_id: i64,
+    /// Decimal u128 string; never pass through a floating-point JSON number.
+    root_incarnation: []const u8,
+    /// Ed25519 public key in lowercase hex.
+    public_key: []const u8,
+    /// Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    pq_key_id: []const u8,
 };
 
 pub const StoreRootMldsa87Binding = struct {

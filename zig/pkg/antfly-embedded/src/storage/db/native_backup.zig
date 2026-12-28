@@ -23,9 +23,11 @@
 
 const std = @import("std");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const snapshot_files = @import("antfly_runtime_fs").snapshot_files;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
+const NativeFileGeneration = lsm_backend.storage_io.NativeFileGeneration;
 const wal_checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
 const directory_key = @import("../../common/directory_key.zig");
 
@@ -231,6 +233,9 @@ pub const LoadedManifest = struct {
 pub const ExplicitPinSpec = struct {
     relative_path: []const u8,
     expected_immutable_file: ?lsm_backend.storage_io.NativeFileIdentity = null,
+    /// For replaceable graph paths, verify the generation selected before
+    /// collecting the remaining index specs, even if the path still exists.
+    selected_generation: ?NativeFileGeneration = null,
     source: union(enum) {
         immutable_file: []const u8,
         committed_prefix: struct {
@@ -390,7 +395,7 @@ pub const PinnedGeneratedArtifacts = struct {
             const size = switch (file.source) {
                 .pinned_file => |source| blk: {
                     const stat = try pinArtifactFile(self.io, source.path, target);
-                    if (stat.inode != source.stat.inode or stat.size != source.stat.size or !std.meta.eql(stat.mtime, source.stat.mtime)) return error.SourceFileChanged;
+                    if (!NativeFileGeneration.fromStat(source.stat).matches(stat)) return error.SourceFileChanged;
                     break :blk stat.size;
                 },
                 .leased_prefix => |*prefix| try copyLeasedPrefixDurable(self.alloc, self.io, &prefix.reader, prefix.bytes, target, cancellation, null),
@@ -578,6 +583,7 @@ pub fn pinExplicitArtifacts(
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pin_root, relative });
                 pinned_path = path;
                 const stat = try pinArtifactFile(io, source_path, path);
+                if (spec.selected_generation) |expected| if (!expected.matches(stat)) return error.SourceFileChanged;
                 if (spec.expected_immutable_file) |expected| try expected.verifyLink(io, path);
                 break :blk .{ .pinned_file = .{ .path = path, .stat = stat } };
             },
@@ -1536,14 +1542,26 @@ const ArchivedWalAudit = struct {
         return bytes;
     }
 
-    fn verifyExtent(self: ArchivedWalAudit, directory: []const u8, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/wal-{d}" ++ suffix, .{ directory, generation });
-        defer self.alloc.free(path);
-        const artifact = findArtifact(self.snapshot, path) orelse {
+    /// CURRENT selects exact files within one retained generation. The outer
+    /// inventory authenticates listed files but cannot detect an omitted block.
+    /// Resolve each reference in that same inventory before counting the cut.
+    fn member(self: ArchivedWalAudit, current: Artifact, comptime name: []const u8, args: anytype) !?Artifact {
+        try ensureActive(self.cancellation);
+        const directory = std.fs.path.dirnamePosix(current.path) orelse return error.InvalidNativeBackupManifest;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buffer, "{s}/" ++ name, .{directory} ++ args) catch return error.InvalidNativeBackupManifest;
+        const artifact = findArtifact(self.snapshot, path) orelse return null;
+        if (artifact.role != current.role or !std.mem.eql(u8, artifact.projection_name, current.projection_name))
+            return error.InvalidNativeBackupManifest;
+        return artifact;
+    }
+
+    fn verifyExtent(self: ArchivedWalAudit, current: Artifact, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
+        const artifact = (try self.member(current, "wal-{d}" ++ suffix, .{generation})) orelse {
             if (bytes == 0) return;
             return error.BackupArtifactMissing;
         };
-        var source = try self.tree.open(path);
+        var source = try self.tree.open(artifact.path);
         defer source.close();
         if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
         const committed = std.math.cast(usize, bytes) orelse return error.BackupInputLimitExceeded;
@@ -1566,14 +1584,18 @@ const ArchivedWalAudit = struct {
         var decoded = try @import("antfly_vectorindex").vector_block_manifest.decodeAlloc(self.alloc, control.payload);
         defer decoded.deinit(self.alloc);
         const manifest = &decoded.manifest;
-        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        for (manifest.segments) |segment| {
+            const block = (try self.member(artifact, "block-{d}-{d}.afvb", .{ segment.generation, segment.shard_id })) orelse
+                return error.BackupArtifactMissing;
+            if (block.size_bytes != try ArtifactCipher.physicalSize(segment.bytes)) return error.BackupArtifactIntegrityMismatch;
+        }
         var wal = WalFrames.vectorScope(owner);
         defer wal.deinit();
         for (manifest.sealed_wals.slice()) |extent| {
-            try self.verifyExtent(directory, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
+            try self.verifyExtent(artifact, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
         }
         const active = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes();
-        try self.verifyExtent(directory, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
+        try self.verifyExtent(artifact, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
         self.result.addControl(control);
     }
 
@@ -1587,12 +1609,17 @@ const ArchivedWalAudit = struct {
         const control = try WalFrames.inspectControl(&key, bytes, WalFrames.posting_manifest_magic);
         const checkpoint = try Checkpoint.decode(control.payload);
         if (checkpoint.wal_generation == 0) return error.InvalidNativeBackupManifest;
-        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        _ = (try self.member(artifact, "{s}", .{@import("../posting_segment_store.zig").authority_name})) orelse
+            return error.BackupArtifactMissing;
+        for (0..checkpoint.segmentCount()) |index| {
+            _ = (try self.member(artifact, "segment-{d}.afps", .{checkpoint.segment(index).generation})) orelse
+                return error.BackupArtifactMissing;
+        }
         for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
-            try self.verifyExtent(directory, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
+            try self.verifyExtent(artifact, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
         }
         const active = checkpoint.wal_committed_bytes - checkpoint.sealedWalBytes();
-        try self.verifyExtent(directory, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
+        try self.verifyExtent(artifact, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
         self.result.addControl(control);
     }
 };
@@ -1702,7 +1729,7 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
         if (std.mem.eql(u8, path.projection.kind, "full_text")) {
             const id = numberedArtifact(path.rest, "segments/", ".seg") orelse continue;
             const text = @import("../protected_text_segment.zig");
-            var scope = text.directoryMainScope(parent, index_name);
+            var scope = try text.directoryMainScope(parent, index_name);
             defer scope.deinit();
             var key = text.directorySegmentProtection(&scope);
             defer key.deinit();
@@ -1710,27 +1737,26 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
             if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
                 // AUTHORITY authenticates a fixed marker with a MAC.
-                try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
+                try verifyPostingAuthority(tree, artifact, try PostingScope.init(parent, index_name));
                 result.cipher_free_controls += 1;
                 continue;
             }
             if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
-                var scope = PostingScope.init(parent, index_name).walOwner();
+                var scope = (try PostingScope.init(parent, index_name)).walOwner();
                 defer scope.deinit();
                 try wal_audit.verifyPosting(artifact, &scope);
                 continue;
             }
-            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
-                var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
+            // Capture preserves the graph basename. It identifies the
+            // writer even when a retained tree outlives a mode change.
+            const replicated = std.mem.eql(u8, path.rest, @import("../leann_replicated.zig").file_name);
+            if (replicated or std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
+                var key = try @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
-                // Standalone and replicated graph writers bind IDs 0 and 1.
-                result.addRun(inspectArtifactRun(tree, artifact, &key, 0) catch |err| switch (err) {
-                    error.AuthenticationFailed => try inspectArtifactRun(tree, artifact, &key, 1),
-                    else => return err,
-                });
+                result.addRun(try inspectArtifactRun(tree, artifact, &key, @intFromBool(replicated)));
             } else {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
-                var key = PostingScope.init(parent, index_name).derive();
+                var key = (try PostingScope.init(parent, index_name)).derive();
                 defer key.deinit();
                 result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
             }
@@ -1876,7 +1902,7 @@ fn copyArtifact(
     if (initial.kind != .file) return error.UnsupportedFileType;
     if (expected) |artifact| if (initial.size != artifact.size_bytes) return error.NativeBackupArtifactIntegrityMismatch;
 
-    var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    var destination = try snapshot_files.createFile(io, .cwd(), destination_path, .replace);
     errdefer if (expected != null) std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
@@ -1925,10 +1951,7 @@ fn copyPinnedFileDurable(
         .leased_prefix => unreachable,
     };
     const current = try statRegularFile(io, file.path);
-    if (current.inode != file.stat.inode or
-        current.size != file.stat.size or
-        !std.meta.eql(current.mtime, file.stat.mtime))
-    {
+    if (!NativeFileGeneration.fromStat(file.stat).matches(current)) {
         std.log.err("native backup pinned artifact changed before copy path={s}", .{pinned.relative_path});
         return error.SourceFileChanged;
     }
@@ -1954,7 +1977,7 @@ fn copyLeasedPrefixDurable(
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent|
         try fs_paths.createDirPathPortable(io, parent);
-    var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    var destination = try snapshot_files.createFile(io, .cwd(), destination_path, .replace);
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = destination.writer(io, &writer_buffer);
@@ -1986,15 +2009,11 @@ fn copyLeasedPrefixDurable(
 fn pinArtifactFile(io: Io, source_path: []const u8, pinned_path: []const u8) !std.Io.File.Stat {
     if (std.fs.path.dirname(pinned_path)) |parent|
         try fs_paths.createDirPathPortable(io, parent);
-    const initial = try statRegularFile(io, source_path);
+    const initial = try std.Io.Dir.cwd().statFile(io, source_path, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.UnsupportedFileType;
     try std.Io.Dir.hardLink(.cwd(), source_path, .cwd(), pinned_path, io, .{});
-    const pinned = try statRegularFile(io, pinned_path);
-    if (pinned.inode != initial.inode or
-        pinned.size != initial.size or
-        !std.meta.eql(pinned.mtime, initial.mtime))
-    {
-        return error.SourceFileChanged;
-    }
+    const pinned = try std.Io.Dir.cwd().statFile(io, pinned_path, .{ .follow_symlinks = false });
+    if (!NativeFileGeneration.fromStat(initial).matches(pinned)) return error.SourceFileChanged;
     return pinned;
 }
 
@@ -2060,8 +2079,17 @@ pub fn readFileAlloc(alloc: Allocator, io: Io, path: []const u8, max_bytes: usiz
     return try reader.interface.allocRemaining(alloc, .limited(max_bytes));
 }
 
+/// A durable offset or verifier cursor already names this file. Never
+/// create an empty replacement on reopen, including after a staging rename.
+pub fn reopenStagingFile(io: Io, path: []const u8) !std.Io.File {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false });
+    errdefer file.close(io);
+    _ = try snapshot_files.stagingSize(io, file);
+    return file;
+}
+
 pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
-    var file = try fs_paths.createFilePortable(io, path, .{ .truncate = true });
+    var file = try snapshot_files.createFile(io, .cwd(), path, .replace);
     defer file.close(io);
     var buffer: [16 * 1024]u8 = undefined;
     var writer = file.writer(io, &buffer);
@@ -2071,6 +2099,127 @@ pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
     const parent = std.fs.path.dirname(path) orelse if (std.fs.path.isAbsolute(path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return body.len;
+}
+
+test "native backup private staging resumes only an existing unaliased file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "source.verify.index" });
+    defer a.free(path);
+    const cursor = try std.fs.path.join(a, &.{ root, "source.verify.staging" });
+    defer a.free(cursor);
+    try std.testing.expectError(error.FileNotFound, reopenStagingFile(io, path));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "source.verify.index", .{}));
+    const content = "verified extent";
+    _ = try writeFileDurable(io, cursor, content);
+    try std.testing.expect(snapshot_files.canLink(try statRegularFile(io, cursor)));
+    _ = try copyFileDurableCancellableWithSink(io, cursor, path, .none, null);
+    {
+        const file = try tmp.dir.openFile(io, "source.verify.index", .{ .mode = .read_write });
+        defer file.close(io);
+        try std.testing.expect(snapshot_files.canLink(try file.stat(io)));
+        if (@import("builtin").os.tag != .windows) try file.setPermissions(io, .fromMode(0o644));
+    }
+    {
+        const resumed = try reopenStagingFile(io, path);
+        defer resumed.close(io);
+        try std.testing.expect(snapshot_files.canLink(try resumed.stat(io)));
+        try std.testing.expectEqual(content.len, (try resumed.stat(io)).size);
+    }
+    if (@import("builtin").os.tag == .windows) return;
+    std.Io.Dir.hardLink(tmp.dir, "source.verify.index", tmp.dir, "retained", io, .{}) catch |err| switch (err) {
+        error.OperationUnsupported, error.PermissionDenied, error.AccessDenied => return,
+        else => return err,
+    };
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, reopenStagingFile(io, path));
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, writeFileDurable(io, path, "replacement"));
+    try std.testing.expectError(error.InvalidSnapshotStagingFile, copyFileDurableCancellableWithSink(io, cursor, path, .none, null));
+    var bytes: [content.len]u8 = undefined;
+    try std.testing.expectEqualStrings(content, try tmp.dir.readFile(io, "retained", &bytes));
+}
+
+test "native backup inventory binds retained LEANN graph filenames to the authenticated writer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const index_path = try std.fs.path.join(alloc, &.{ root, "indexes", "profiles" });
+    defer alloc.free(index_path);
+    var parent = DirectoryProtection.initForDirectory(io, &@splat(23), @splat(68));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const projections = [_]Projection{.{
+        .name = "profiles",
+        .kind = "dense_vector",
+        .config_hash = 7,
+        .coverage_generation = 3,
+        .checkpoint_generation = 1,
+        .applied_sequence = 1,
+        .target_sequence = 1,
+        .artifact_format = "antfly-managed-index-tree",
+        .artifact_version = 1,
+        .backend_id = "hbc-lsm",
+        .codec_version = 1,
+        .artifact_state = .complete,
+        .repair_reason = "",
+    }};
+    var snapshot = Manifest{
+        .format_version = format_version,
+        .capture_target_sequence = 1,
+        .artifacts = &.{},
+        .projections = &projections,
+        .primary = .{ .artifact_format = "lsm", .artifact_version = 1, .source_backend = "lsm" },
+    };
+    // Switching modes on the same directory retains the previous file.
+    // Inspect each captured generation independently of the current mode.
+    const paths = [_][]const u8{ "indexes/profiles/leann.store", "indexes/profiles/leann.replica" };
+    for (paths, 0..) |path, role| {
+        const graph = try @import("../leann_store.zig").LeannStore.open(alloc, io, index_path, .{
+            .directory_index = .{ .parent = &parent, .name = "profiles" },
+            .dims = 8,
+            .metric = .l2_squared,
+            .replicated = role == 1,
+        });
+        defer graph.deinit();
+        try graph.publishReplaySeal(.{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 }, 0);
+        const pin = (try graph.nativeBackupPin()).?;
+        try std.testing.expectEqualStrings(std.fs.path.basename(path), std.fs.path.basename(pin.path));
+    }
+    for (paths, 0..) |path, role| {
+        const bytes = try tmp.dir.readFileAlloc(io, path, alloc, .unlimited);
+        defer alloc.free(bytes);
+        var digest: [32]u8 = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        var artifacts = [_]Artifact{.{
+            .path = path,
+            .install_path = path,
+            .size_bytes = bytes.len,
+            .sha256 = &hex,
+            .role = .projection,
+            .projection_name = "profiles",
+        }};
+        snapshot.artifacts = &artifacts;
+        const inventory = try inspectMountedProjectionCiphers(alloc, io, root, &snapshot, &parent, .none);
+        try std.testing.expectEqual(@as(u64, 1), inventory.aes256_gcm_artifacts);
+
+        // A renamed copy has the right key, byte count and content hash.
+        // Only the authenticated role distinguishes it from the required file.
+        const other = paths[1 - role];
+        try tmp.dir.rename(other, tmp.dir, "saved", io);
+        try std.Io.Dir.hardLink(tmp.dir, path, tmp.dir, other, io, .{});
+        artifacts[0].path = other;
+        artifacts[0].install_path = other;
+        try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(alloc, io, root, &snapshot, &parent, .none));
+        try tmp.dir.deleteFile(io, other);
+        try tmp.dir.rename("saved", tmp.dir, other, io);
+    }
 }
 
 test "explicit native generation pin keeps immutable files and exact WAL prefix" {
@@ -2095,6 +2244,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
 
     var mapping = try native_storage.storage().mapFreshImmutableArtifact(alloc, segment, .preserve_cached);
     defer mapping.deinit();
+    const generation = NativeFileGeneration.fromStat(try statRegularFile(std.testing.io, segment));
     const expected_inode = try lsm_backend.storage_io.mappedFileIdentity(mapping);
     var pinned = try pinExplicitArtifacts(alloc, std.testing.io, pin_root, &.{
         .{
@@ -2105,6 +2255,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
             .relative_path = "indexes/dense/posting-segments/segment-1.afps",
             .source = .{ .immutable_file = segment },
             .expected_immutable_file = expected_inode,
+            .selected_generation = generation,
         },
         .{
             .relative_path = "indexes/dense/posting-segments/wal-1.afpw",
@@ -2126,13 +2277,21 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     // both the hardlinked immutable pin and leased WAL descriptor must retain
     // the selected inode while corpus copying runs outside admission.
     try std.Io.Dir.cwd().deleteFile(std.testing.io, segment);
-    _ = try writeFileDurable(std.testing.io, segment, "replacement");
+    _ = try writeFileDurable(std.testing.io, segment, "alternate-generation");
     const late_pin = try std.fmt.allocPrint(alloc, "{s}/late-pin", .{root});
     defer alloc.free(late_pin);
     try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
         .relative_path = "indexes/segment",
         .source = .{ .immutable_file = segment },
         .expected_immutable_file = expected_inode,
+    }}, .none));
+    try std.testing.expect(!try pathExists(std.testing.io, late_pin));
+    // The current name can be a different, individually valid publication
+    // by the time the graph link is acquired. Never seal that later file.
+    try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
+        .relative_path = "indexes/dense/leann.store",
+        .source = .{ .immutable_file = segment },
+        .selected_generation = generation,
     }}, .none));
     try std.testing.expect(!try pathExists(std.testing.io, late_pin));
     try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
@@ -2546,12 +2705,17 @@ test "native generated pin rejects in-place artifact mutation" {
     defer alloc.free(source_file);
     try fs_paths.createDirPathPortable(std.testing.io, std.fs.path.dirname(source_file).?);
     _ = try writeFileDurable(std.testing.io, source_file, "stable");
+    // A private staging writer must refuse a hardlinked file. Model a
+    // producer that already held the live source open when capture pinned it.
+    const producer = try source_tmp.dir.openFile(std.testing.io, "indexes/dense/data.bin", .{ .mode = .read_write });
+    defer producer.close(std.testing.io);
     const pin_root = try std.fmt.allocPrint(alloc, "{s}/.generated-pin", .{snapshot});
     defer alloc.free(pin_root);
     var pinned = try pinGeneratedArtifacts(alloc, std.testing.io, source, pin_root, .none);
     defer pinned.deinit();
 
-    _ = try writeFileDurable(std.testing.io, source_file, "mutated-in-place");
+    try producer.writePositionalAll(std.testing.io, "mutated-in-place", 0);
+    try producer.sync(std.testing.io);
     try std.testing.expectError(
         error.SourceFileChanged,
         pinned.materialize(snapshot, .none),
@@ -2722,6 +2886,27 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
             return .{ .path = path, .role = role, .size_bytes = bytes.len, .sha256 = "", .projection_name = projection };
         }
 
+        const payload = "generation-specific immutable payload";
+
+        fn segment(storage: lsm_backend.Storage, root: []const u8, path: []const u8, parent: *const DirectoryProtection, generation: u64) !Artifact {
+            const file = try std.fs.path.join(a, &.{ root, path });
+            defer a.free(file);
+            var key = (try PostingScope.init(parent, "hbc")).derive();
+            defer key.deinit();
+            try @import("../protected_posting_segment.zig").publish(a, storage, file, &key, generation, payload, payload.len);
+            return .{ .path = path, .role = .projection, .projection_name = "hbc", .size_bytes = try ArtifactCipher.physicalSize(payload.len), .sha256 = "" };
+        }
+
+        fn block(storage: lsm_backend.Storage, root: []const u8, path: []const u8, parent: *const DirectoryProtection, role: ArtifactRole) !Artifact {
+            const file = try std.fs.path.join(a, &.{ root, path });
+            defer a.free(file);
+            var sink = try @import("../protected_vector_block.zig").Sink.init(a, storage, file, parent, 1, 0, .normal);
+            defer sink.deinit();
+            try sink.appendSlice(payload);
+            try sink.finish();
+            return .{ .path = path, .role = role, .projection_name = "", .size_bytes = try ArtifactCipher.physicalSize(payload.len), .sha256 = "" };
+        }
+
         fn frame(scope: *const DirectoryProtection, generation: u64, offset: u64, comptime magic: *const [4]u8) ![wal_cipher.overhead + 3]u8 {
             var encoded: [wal_cipher.overhead + 3]u8 = @splat(0);
             encoded[wal_cipher.header_len..][0..3].* = "row".*;
@@ -2743,7 +2928,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     parent.setWriteSuite(.aes256_gcm);
     var source = parent.deriveSourceVectors().?;
     defer source.deinit();
-    var posting = PostingScope.init(&parent, "hbc").walOwner();
+    var posting = (try PostingScope.init(&parent, "hbc")).walOwner();
     defer posting.deinit();
     var posting_control_key = WalFrames.postingControlScope(&posting);
     defer posting_control_key.deinit();
@@ -2755,7 +2940,7 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
         .wal_committed_bytes = 6,
         .covered_source_sequence = 7,
         .shard_count = 1,
-        .segments = &.{},
+        .segments = &.{.{ .generation = 1, .shard_id = 0, .covered_source_sequence = 7, .bytes = Fixture.payload.len, .admission_checksum = 1 }},
         .score_precision = .authoritative_float32,
     };
     manifest.sealed_wals.count = 1;
@@ -2766,13 +2951,15 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     defer a.free(vector_control);
     const source_control = try WalFrames.sealManifest(a, &source, vector_plain);
     defer a.free(source_control);
-    const posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
+    var posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
         .segment_generation = 1,
         .segment_checksum = 0x12345678,
         .wal_generation = 2,
         .wal_committed_bytes = 6,
         .covered_source_sequence = 7,
     };
+    posting_checkpoint.delta_segment_count = 1;
+    posting_checkpoint.delta_segments[0] = .{ .generation = 2, .checksum = 0x43211000 };
     const posting_control = try WalFrames.sealControl(a, &posting_control_key, &posting_checkpoint.encode(), WalFrames.posting_manifest_magic);
     defer a.free(posting_control);
 
@@ -2791,17 +2978,23 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     const mixed_posting = posting_first ++ posting_last;
 
     const authority = @import("../posting_segment_store.zig").authorityReceipt(
-        PostingScope.init(&parent, "hbc"),
+        try PostingScope.init(&parent, "hbc"),
     );
+    var files = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer files.deinit();
     var artifacts = [_]Artifact{
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/AUTHORITY", authority.bytes(), .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/CURRENT", posting_control, .projection, "hbc"),
+        try Fixture.segment(files.storage(), root, "indexes/hbc/posting-segments/segment-1.afps", &parent, 1),
+        try Fixture.segment(files.storage(), root, "indexes/hbc/posting-segments/segment-2.afps", &parent, 2),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-2.afpw", &mixed_posting, .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-3.afpw", "unreferenced", .projection, "hbc"),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/CURRENT", vector_control, .shared_acceleration, ""),
+        try Fixture.block(files.storage(), root, "indexes/vector-blocks/block-1-0.afvb", &parent, .shared_acceleration),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-1.afvw", &sealed_exact, .shared_acceleration, ""),
         try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-2.afvw", &active_exact, .shared_acceleration, ""),
         try Fixture.write(tmp.dir, "source-vectors/CURRENT", source_control, .primary, ""),
+        try Fixture.block(files.storage(), root, "source-vectors/block-1-0.afvb", &source, .primary),
         try Fixture.write(tmp.dir, "source-vectors/wal-1.afvw", &sealed_source, .primary, ""),
         try Fixture.write(tmp.dir, "source-vectors/wal-2.afvw", &active_source, .primary, ""),
     };
@@ -2827,11 +3020,38 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
         }},
     };
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
-    try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 7), result.aes256_gcm_artifacts);
     try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
     try std.testing.expectEqual(@as(u64, 6), result.wal_ciphers.aes256_gcm_records);
     try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
-    try std.testing.expectEqual(@as(u64, 9), result.total());
+    try std.testing.expectEqual(@as(u64, 13), result.total());
+
+    // Keep every file on disk. An omitted dependency must not be recovered
+    // from another generation, classified as absent, or silently ignored.
+    for ([_]usize{ 0, 2, 3, 7, 11 }) |omitted| {
+        var subset: [artifacts.len - 1]Artifact = undefined;
+        @memcpy(subset[0..omitted], artifacts[0..omitted]);
+        @memcpy(subset[omitted..], artifacts[omitted + 1 ..]);
+        var incomplete = snapshot;
+        incomplete.artifacts = &subset;
+        try std.testing.expectError(error.BackupArtifactMissing, inspectMountedProjectionCiphers(a, io, root, &incomplete, &parent, .none));
+    }
+    artifacts[3].projection_name = "foreign";
+    try std.testing.expectError(error.InvalidNativeBackupManifest, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    artifacts[3].projection_name = "hbc";
+
+    // A validly sealed CURRENT can still describe a different block length.
+    var wrong_segment = manifest.segments[0];
+    wrong_segment.bytes += 1;
+    var wrong_manifest = manifest;
+    wrong_manifest.segments = &.{wrong_segment};
+    const wrong_plain = try wrong_manifest.encodeAlloc(a);
+    defer a.free(wrong_plain);
+    const wrong_control = try WalFrames.sealManifest(a, &parent, wrong_plain);
+    defer a.free(wrong_control);
+    artifacts[6] = try Fixture.write(tmp.dir, artifacts[6].path, wrong_control, .shared_acceleration, "");
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    artifacts[6] = try Fixture.write(tmp.dir, artifacts[6].path, vector_control, .shared_acceleration, "");
 
     var corrupted = authority.data;
     corrupted[0] ^= 1;
@@ -2840,6 +3060,6 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     _ = try Fixture.write(tmp.dir, artifacts[0].path, authority.bytes(), .projection, "hbc");
 
     // The archive can authenticate a larger file than its CURRENT authorizes.
-    artifacts[2] = try Fixture.write(tmp.dir, artifacts[2].path, &(mixed_posting ++ posting_last), .projection, "hbc");
+    artifacts[4] = try Fixture.write(tmp.dir, artifacts[4].path, &(mixed_posting ++ posting_last), .projection, "hbc");
     try std.testing.expectError(error.InvalidVectorWalExtent, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }

@@ -28,12 +28,15 @@ const native_birth = @import("../../metadata/native_primary_birth.zig");
 const peer_address = @import("../../metadata/managed_replica_cohort.zig").Candidate;
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
+const successor = @import("../../metadata/managed_checkpoint_successor.zig");
+const MembershipRequest = @import("../../data/managed_membership_round.zig").Request;
 const RowActivation = @import("../../data/managed_row_log.zig").Activation;
 
 pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
 pub const checkpoint_path = "/raft/v2/managed-cohort/checkpoint";
 pub const checkpoint_activation_path = "/raft/v2/managed-cohort/checkpoint-activation";
+pub const membership_barrier_path = "/raft/v2/managed-cohort/membership-barrier";
 pub const rotation_readiness_path = "/raft/v2/managed-cohort/rotation-readiness";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
 pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
@@ -46,6 +49,8 @@ const checkpoint_media_type = "application/vnd.antfly.raft-cohort-checkpoint";
 const batch_domain = "antfly/raft/cohort/batch/v1";
 const checkpoint_domain = "antfly/raft/cohort/checkpoint/v1";
 const checkpoint_activation_domain = "antfly/raft/cohort/checkpoint-activation/v1";
+const membership_request_domain = "antfly/raft/cohort/membership-barrier/request/v1";
+const membership_response_domain = "antfly/raft/cohort/membership-barrier/response/v1";
 const rotation_request_domain = "antfly/raft/cohort/rotation-readiness/request/v1";
 const rotation_response_domain = "antfly/raft/cohort/rotation-readiness/response/v1";
 const Token = [32]u8;
@@ -61,6 +66,50 @@ const checkpoint_activation_classical_end = open_prefix_size + activation_proof.
 const checkpoint_activation_request_size = checkpoint_activation_classical_end + checkpoint_proof.hybrid_size;
 const rotation_request_classical_end = open_prefix_size + RotationReadiness.encoded_size + @sizeOf(Signature);
 const rotation_response_max_size = @sizeOf(Signature) + checkpoint_proof.hybrid_size;
+
+// Neither a received voter list nor a caller-supplied verification key can
+// establish membership. These pins come from the mounted operation. Reporter
+// revisions can advance, so the owner still has to reconstruct the exact cut.
+const BarrierRoute = struct {
+    operation: [32]u8,
+    next: [32]u8,
+    catalog_floor: u64,
+    term_floor: u64,
+    outgoing: u64,
+    incoming: u64,
+};
+
+const BarrierFrame = struct {
+    const payload_size = 32 + 1 + 8 + activation_proof.Cut.encoded_size;
+    const challenge_size = open_prefix_size + payload_size;
+    const request_end = challenge_size + @sizeOf(Signature);
+    const request_size = request_end + handshake_extension_size;
+    const reply_end = activation_proof.Approval.encoded_size + @sizeOf(Signature);
+    const reply_size = reply_end + handshake_extension_size;
+
+    fn encode(request: MembershipRequest) ![payload_size]u8 {
+        var out: [payload_size]u8 = undefined;
+        out[0..32].* = request.operation;
+        out[32] = @backingInt(request.phase);
+        std.mem.writeInt(u64, out[33..41], request.node, .big);
+        out[41..].* = try request.barrier.encode();
+        return out;
+    }
+
+    fn decode(bytes: *const [payload_size]u8) !MembershipRequest {
+        const Phase = @FieldType(MembershipRequest, "phase");
+        return .{
+            .operation = bytes[0..32].*,
+            .phase = switch (bytes[32]) {
+                @backingInt(Phase.joint) => .joint,
+                @backingInt(Phase.exit) => .exit,
+                else => return error.Forbidden,
+            },
+            .node = std.mem.readInt(u64, bytes[33..41], .big),
+            .barrier = try activation_proof.Cut.decode(bytes[41..]),
+        };
+    }
+};
 
 /// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
@@ -194,6 +243,9 @@ pub const Receiver = struct {
     /// Queue only. The link holds its channel lock until admission returns.
     checkpoint: ?*const fn (*anyopaque, Identity, CheckpointOffer) anyerror!void = null,
     approve_checkpoint_activation: ?*const fn (*anyopaque, Identity, activation_proof.Cut) anyerror!activation_proof.Approval = null,
+    /// Runs without a link lock. The owner must revalidate its live approval
+    /// and call acknowledgeMounted while holding the replica progress lock.
+    approve_membership_barrier: ?*const fn (*anyopaque, Identity, MembershipRequest) anyerror!activation_proof.Approval = null,
     rotation_readiness: ?*const fn (*anyopaque, Identity, RotationReadiness) anyerror!void = null,
 };
 
@@ -279,6 +331,8 @@ pub const Router = struct {
             envelope_size + CheckpointOffer.encoded_size
         else if (std.mem.eql(u8, req.uri, checkpoint_activation_path))
             checkpoint_activation_request_size
+        else if (std.mem.eql(u8, req.uri, membership_barrier_path))
+            BarrierFrame.request_size
         else if (std.mem.eql(u8, req.uri, rotation_readiness_path))
             rotation_request_classical_end
         else if (rowActivationProtocol(req.uri) != null)
@@ -350,6 +404,8 @@ pub const Link = struct {
     receiver: Receiver,
     max_bytes: usize,
     checkpoint_authority: ?CheckpointAuthority = null,
+    membership_only: bool = false,
+    barrier_route: ?BarrierRoute = null,
     recv_mutex: std.Io.Mutex = .init,
     checkpoint_mutex: std.Io.Mutex = .init,
     driver: ?*sender_driver.HttpFrameDriver = null,
@@ -361,6 +417,76 @@ pub const Link = struct {
         for (parsed.value.replicas, peers) |*replica, *peer| peer.* = .{ .identity = replica.identity, .activation_key_id = replica.activation_key_id, .endpoint = null };
         errdefer freePeers(a, peers);
         return initBound(a, io, root, request.range_group, request.identity.node_id, ticket.file.entry.plan.cohort_digest.?, peers, destinations, executor, receiver, max_bytes);
+    }
+
+    /// A transition's union of routes never becomes a voting roster. Bind
+    /// the temporary channel to the authorization and generation so neither
+    /// predecessor nor successor traffic can authenticate on it.
+    pub fn membershipCommitment(prepared: *const successor.Prepared) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/raft/managed-membership/channel/v1");
+        hash.update(&prepared.operation);
+        var field: [8]u8 = undefined;
+        for ([_]u64{ prepared.cut.group, prepared.authorized_revision, prepared.generation }) |number| {
+            std.mem.writeInt(u64, &field, number, .big);
+            hash.update(&field);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn initMembership(
+        a: std.mem.Allocator,
+        io: std.Io,
+        root: []const u8,
+        replacement: successor.Replacement,
+        owner: @import("../storage/wal_replica_state.zig").WalReplicaState.PlacementOwner,
+        destinations: []const Endpoint,
+        executor: http.RequestExecutor,
+        receiver: Receiver,
+        max_bytes: usize,
+    ) !Link {
+        const prepared = try replacement.prepare(a);
+        if (owner.group_id != prepared.cut.group or owner.generation != prepared.generation or
+            owner.replica == 0 or owner.replica > prepared.count or
+            receiver.checkpoint != null or receiver.approve_checkpoint_activation != null or receiver.rotation_readiness != null)
+            return error.CheckpointActivationChanged;
+        const index: usize = @intCast(owner.replica - 1);
+        if (owner.node != prepared.before[index] and owner.node != prepared.after[index])
+            return error.PlacementIdentityMismatch;
+        const peers = try a.alloc(Peer, prepared.count + 1);
+        var n: usize = 0;
+        var route: BarrierRoute = .{
+            .operation = prepared.operation,
+            .next = prepared.successor,
+            .catalog_floor = prepared.catalog_revision,
+            .term_floor = prepared.cut.term,
+            .outgoing = 0,
+            .incoming = 0,
+        };
+        for (replacement.previous.replicas, replacement.successor.replicas) |*old, *new| {
+            // Survivors retain their original identity and enrolled key.
+            // The changed slot is already ordered relative to its neighbors.
+            if (old.identity.node_id != new.identity.node_id) {
+                route.outgoing = old.identity.node_id;
+                route.incoming = new.identity.node_id;
+                const first = if (old.identity.node_id < new.identity.node_id) old else new;
+                const last = if (first == old) new else old;
+                peers[n] = .{ .identity = first.identity, .activation_key_id = first.activation_key_id, .endpoint = null };
+                n += 1;
+                peers[n] = .{ .identity = last.identity, .activation_key_id = last.activation_key_id, .endpoint = null };
+            } else {
+                peers[n] = .{ .identity = old.identity, .activation_key_id = old.activation_key_id, .endpoint = null };
+            }
+            n += 1;
+        }
+        std.debug.assert(n == peers.len);
+        errdefer freePeers(a, peers);
+        var result = try initBound(a, io, root, owner.group_id, owner.node, membershipCommitment(&prepared), peers, destinations, executor, receiver, max_bytes);
+        result.membership_only = true;
+        result.barrier_route = route;
+        return result;
     }
 
     /// The plan is independently read from the metadata leader. Deriving a
@@ -626,6 +752,76 @@ pub const Link = struct {
         };
     }
 
+    fn requireMembershipBarrier(self: *const Link, request: MembershipRequest, leader: Identity, recipient: Identity) !void {
+        if (!self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        const route = self.barrier_route orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        const cut = request.barrier;
+        if (request.phase == .learner or leader.node_id == recipient.node_id or
+            leader.node_id == route.outgoing or recipient.node_id == route.outgoing or
+            (request.phase == .joint and leader.node_id == route.incoming) or
+            request.node != recipient.node_id or cut.leader != leader.node_id or
+            cut.data_group != self.group or cut.catalog_revision < route.catalog_floor or cut.leader_term < route.term_floor or
+            !std.meta.eql(cut.metadata_incarnation, leader.metadata_incarnation) or
+            !std.meta.eql(cut.metadata_incarnation, recipient.metadata_incarnation) or
+            !std.meta.eql(cut.cohort, route.next) or !std.meta.eql(request.operation, route.operation))
+            return error.Forbidden;
+    }
+
+    fn acceptMembershipBarrier(self: *Link, body: []const u8, result: *[BarrierFrame.reply_size]u8) !void {
+        const receive = self.receiver.approve_membership_barrier orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (body.len != BarrierFrame.request_size) return error.Forbidden;
+        const header = body[0..open_prefix_size];
+        const peer = try self.sender(header);
+        const payload = body[open_prefix_size..BarrierFrame.challenge_size];
+        const request = try BarrierFrame.decode(payload);
+        try self.requireMembershipBarrier(request, peer.identity, try self.localIdentity());
+        const classical = body[BarrierFrame.challenge_size..BarrierFrame.request_end].*;
+        signing.verify(peer.identity.public_key, &self.transcript(membership_request_domain, header, payload), classical) catch return error.Forbidden;
+        _ = try self.verifyPeerProof(peer, .membership_barrier_request, header, payload, classical, body[BarrierFrame.request_end..]);
+
+        // The authenticated sender and operation select a candidate only.
+        // Approval must come from the owner's durable prefix and current term.
+        const proof = try receive(self.receiver.ptr, peer.identity, request);
+        const challenge = body[0..BarrierFrame.challenge_size];
+        const approval = result[0..activation_proof.Approval.encoded_size];
+        approval.* = proof.encode();
+        const signed = try self.signer.sign(&self.transcript(membership_response_domain, challenge, approval));
+        result[approval.len..BarrierFrame.reply_end].* = signed;
+        const size = try self.signPeerProof(peer, .membership_barrier_response, challenge, approval, signed, result[BarrierFrame.reply_end..]);
+        if (size != handshake_extension_size) return error.InvalidCheckpointProof;
+    }
+
+    /// Remote voters only. Do not hold the Raft owner lock over the network.
+    /// Never count the routed reply directly. Round.accept verifies the
+    /// embedded approval against the independently refreshed reporter pins.
+    pub fn requestMembershipBarrier(self: *Link, executor: http.RequestExecutor, request: MembershipRequest, timeout_ms: u32) !activation_proof.Approval {
+        if (!self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        const peer = &self.peers[findPeer(self.voter_ids, request.node) orelse return error.Forbidden];
+        try self.requireMembershipBarrier(request, try self.localIdentity(), peer.identity);
+        const endpoint = peer.endpoint orelse return error.MissingPeerEndpoint;
+        if (self.max_bytes < BarrierFrame.request_size) return error.RequestTooLarge;
+        var attempt: Token = undefined;
+        try self.io.randomSecure(&attempt);
+        const header = self.prefix(request.node, attempt);
+        const payload = try BarrierFrame.encode(request);
+        const classical = try self.signer.sign(&self.transcript(membership_request_domain, &header, &payload));
+        var frame: [BarrierFrame.request_size]u8 = undefined;
+        frame[0..BarrierFrame.request_end].* = header ++ payload ++ classical;
+        const size = try self.signPeerProof(peer, .membership_barrier_request, &header, &payload, classical, frame[BarrierFrame.request_end..]);
+        if (size != handshake_extension_size) return error.InvalidCheckpointProof;
+        var reply = try self.sendRequest(executor, timeout_ms, endpoint, membership_barrier_path, &frame, BarrierFrame.reply_size);
+        defer reply.deinit(self.alloc);
+        if (reply.status == 503) return error.ReadUnavailable;
+        if (reply.status != 200) return error.CohortChannelRejected;
+        if (reply.body.len != BarrierFrame.reply_size) return error.Forbidden;
+        const challenge = frame[0..BarrierFrame.challenge_size];
+        const approval = reply.body[0..activation_proof.Approval.encoded_size];
+        const signed = reply.body[approval.len..BarrierFrame.reply_end].*;
+        signing.verify(peer.identity.public_key, &self.transcript(membership_response_domain, challenge, approval), signed) catch return error.Forbidden;
+        _ = try self.verifyPeerProof(peer, .membership_barrier_response, challenge, approval, signed, reply.body[BarrierFrame.reply_end..]);
+        return activation_proof.Approval.decode(approval);
+    }
+
     fn acceptCheckpointActivation(self: *Link, body: []const u8) !activation_proof.Approval {
         const receive = self.receiver.approve_checkpoint_activation orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const authority = self.checkpoint_authority orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -650,6 +846,7 @@ pub const Link = struct {
     /// The metadata apply path verifies the returned vote against the current
     /// roster and pin before retaining it.
     pub fn requestCheckpointActivation(self: *Link, executor: http.RequestExecutor, cut: activation_proof.Cut, node: u64, timeout_ms: u32) !activation_proof.Approval {
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const authority = self.checkpoint_authority orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         if (cut.leader != self.local_node or cut.data_group != self.group or node == self.local_node or
             !std.mem.eql(u8, &cut.cohort, &self.commitment)) return error.Forbidden;
@@ -712,6 +909,7 @@ pub const Link = struct {
     }
 
     pub fn requestRotationReadiness(self: *Link, executor: http.RequestExecutor, claim: RotationReadiness, voter: u64, timeout_ms: u32) !void {
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const authority = self.checkpoint_authority orelse return error.ReadUnavailable;
         if (voter == self.local_node or claim.leader == self.local_node) return error.Forbidden;
         const identity = try self.localIdentity();
@@ -858,6 +1056,18 @@ pub const Link = struct {
     pub fn handle(self: *Link, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
         if (req.method != .POST) return response(a, 405, "");
         if (req.body.len > self.max_bytes) return response(a, 413, "");
+        if (std.mem.eql(u8, req.uri, membership_barrier_path)) {
+            if (!self.membership_only or self.receiver.approve_membership_barrier == null) return response(a, 404, "");
+            var result: [BarrierFrame.reply_size]u8 = undefined;
+            self.acceptMembershipBarrier(req.body, &result) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                error.ReadUnavailable, error.MetadataUnavailable, error.PlacementNotReady, error.MembershipEntryUnavailable => return response(a, 503, ""),
+                else => return response(a, 403, ""),
+            };
+            return response(a, 200, &result);
+        }
+        if (self.membership_only and !std.mem.eql(u8, req.uri, open_path) and !std.mem.eql(u8, req.uri, batch_path))
+            return response(a, 404, "");
         if (std.mem.eql(u8, req.uri, open_path)) {
             var result: [max_accept_size]u8 = undefined;
             const size = self.acceptOpen(req.body, &result) catch |err| switch (err) {
@@ -936,6 +1146,7 @@ pub const Link = struct {
     /// Run the version preflight off the Raft progress lane. Each request is
     /// authenticated to the exact enrolled root and shares one read deadline.
     pub fn collectRowActivation(self: *Link, a: std.mem.Allocator, term: u64, deadline_ns: i96, protocol: RowActivation.Protocol) ![]u8 {
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const domain = try rowActivationDomain(protocol);
         const path = switch (protocol) {
             .protected_wal => row_activation_path,
@@ -982,6 +1193,15 @@ pub const Link = struct {
         return (RowActivation{ .challenge = challenge, .signatures = signatures[0..self.peers.len], .contributions = contributions }).encode(a);
     }
 
+    /// The bootstrap sender must observe the receiver's explicit HTTP
+    /// acceptance. Ordinary Raft delivery may instead defer a failed batch.
+    pub fn sendLearnerPrefix(self: *Link, message: raft.core.Message) !void {
+        if (!self.membership_only or self.driver != null or message.msg_type != .append_entries or
+            message.entries.len == 0 or message.from != self.local_node or message.to == self.local_node or
+            message.commit_index != message.entries[message.entries.len - 1].index) return error.Forbidden;
+        try self.sendBatch(.{ .peer_id = message.to, .groups = &.{.{ .group_id = self.group, .messages = &.{message} }} });
+    }
+
     fn sendBatch(self: *Link, batch: raft.runtime.transport_iface.PeerBatch) !void {
         const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
@@ -1015,6 +1235,19 @@ pub const Link = struct {
         }, self.executor, 1_000);
     }
 
+    /// init authenticated these identities against the exact cohort bytes.
+    /// The returned voter IDs are borrowed until the mount is released.
+    pub fn checkpointVoters(self: *const Link, group: u64, commitment: [32]u8, local_identity: Identity, remote_identity: Identity) ![]const u64 {
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (self.group != group or self.local_node != local_identity.node_id or remote_identity.node_id == self.local_node or
+            !std.crypto.timing_safe.eql([32]u8, self.commitment, commitment)) return error.StoreRootEnrollmentChanged;
+        for ([_]Identity{ local_identity, remote_identity }) |identity| {
+            const index = findPeer(self.voter_ids, identity.node_id) orelse return error.StoreRootEnrollmentChanged;
+            if (!std.meta.eql(self.peers[index].identity, identity)) return error.StoreRootEnrollmentChanged;
+        }
+        return self.voter_ids;
+    }
+
     pub fn checkpointDonorBase(self: *const Link, node: u64) ![]const u8 {
         const index = findPeer(self.voter_ids, node) orelse return error.Forbidden;
         return self.peers[index].endpoint orelse error.MissingPeerEndpoint;
@@ -1039,6 +1272,7 @@ pub const Link = struct {
     /// Enqueue the signed offer on the same per-peer sender as Raft batches
     /// so it shares sequence order without racing the worker's channel state.
     pub fn announceCheckpoint(self: *Link, key: snapshots.SnapshotAttemptKey, offer: CheckpointOffer) !void {
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const peer = &self.peers[findPeer(self.voter_ids, key.to) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         const driver = self.driver orelse return error.CohortChannelUnavailable;
@@ -1066,6 +1300,7 @@ pub const Link = struct {
 
     fn submitCheckpoint(ptr: *anyopaque, req: snapshots.SnapshotSendRequest) !snapshots.AsyncSnapshotSubmitResult {
         const self: *Link = @ptrCast(@alignCast(ptr));
+        if (self.membership_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         if (req.group_id != self.group or req.from != self.local_node or req.to == self.local_node or
             req.term == 0 or req.snapshot.metadata.index == 0 or req.snapshot.metadata.term == 0 or req.attempt_generation == 0)
             return error.InvalidSnapshotRetention;
@@ -1509,6 +1744,13 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     follower.local_node = 5;
     follower.signer.root_incarnation = 5;
     follower.activation_signer = receiver_pq;
+    try std.testing.expectEqualSlices(u64, &voters, try leader.checkpointVoters(42, leader.commitment, peers[0].identity, peers[1].identity));
+    try std.testing.expectEqualSlices(u64, &voters, try follower.checkpointVoters(42, leader.commitment, peers[1].identity, peers[0].identity));
+    var replaced = peers[0].identity;
+    replaced.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, follower.checkpointVoters(42, follower.commitment, peers[1].identity, replaced));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, leader.checkpointVoters(42, @splat(23), peers[0].identity, peers[1].identity));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, leader.checkpointVoters(42, leader.commitment, peers[0].identity, peers[0].identity));
     defer if (peers[0].inbound_public) |key_bytes| a.destroy(key_bytes);
     var router = Router.init(a, io, follower.local_node);
     defer router.deinit();
@@ -1683,6 +1925,201 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     try std.testing.expectEqual(@as(usize, 1), snapshot_transport.drainCompletions(&completions));
     try std.testing.expectEqual(replacement, completions[0].key());
     try std.testing.expectEqual(.failed, completions[0].status);
+}
+
+test "managed cohort membership barriers bind the exact owner cut and both enrolled peers on a fresh private route" {
+    const t = std.testing;
+    const Fixture = struct {
+        router: *Router,
+        expected: MembershipRequest,
+        proof: activation_proof.Approval,
+        callbacks: usize = 0,
+        attempts: usize = 0,
+        prior: [BarrierFrame.reply_size]u8 = undefined,
+        fault: enum { none, strip, extend, phase, key, operation, redirect, unavailable, replay, approval, envelope } = .none,
+
+        fn reject(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
+            return error.Forbidden;
+        }
+
+        fn approve(ptr: *anyopaque, source: Identity, request: MembershipRequest) !activation_proof.Approval {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.callbacks += 1;
+            if (self.fault == .unavailable) return error.PlacementNotReady;
+            if (source.node_id != self.expected.barrier.leader or !std.meta.eql(request, self.expected))
+                return error.CheckpointActivationChanged;
+            return self.proof;
+        }
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try t.expectEqualStrings("https://voter.invalid" ++ membership_barrier_path, req.uri);
+            try t.expectEqual(BarrierFrame.request_size, req.body.len);
+            try t.expectEqual(BarrierFrame.reply_size, req.max_response_bytes.?);
+            self.attempts += 1;
+            if (self.fault == .replay) return response(a, 200, &self.prior);
+            var frame: [BarrierFrame.request_size + 1]u8 = undefined;
+            frame[0..BarrierFrame.request_size].* = req.body[0..BarrierFrame.request_size].*;
+            frame[BarrierFrame.request_size] = 0;
+            var incoming = req;
+            incoming.uri = membership_barrier_path;
+            incoming.body = frame[0..BarrierFrame.request_size];
+            switch (self.fault) {
+                .strip => incoming.body = frame[0..BarrierFrame.request_end],
+                .extend => incoming.body = &frame,
+                .phase => frame[open_prefix_size + 32] = 3,
+                .key => frame[BarrierFrame.request_end] ^= 1,
+                .operation => frame[open_prefix_size] ^= 1,
+                .redirect => incoming.uri = checkpoint_activation_path,
+                else => {},
+            }
+            var reply = try self.router.handle(a, incoming);
+            errdefer reply.deinit(a);
+            if (reply.status == 200) {
+                try t.expectEqual(BarrierFrame.reply_size, reply.body.len);
+                self.prior = reply.body[0..BarrierFrame.reply_size].*;
+                if (self.fault == .approval) reply.body[0] ^= 1;
+                if (self.fault == .envelope) reply.body[reply.body.len - 1] ^= 1;
+            }
+            return reply;
+        }
+    };
+
+    var ids = [_]u64{ 3, 4, 5 };
+    var peers: [ids.len]Link.Peer = undefined;
+    var signers: [ids.len]signing.State = undefined;
+    var pq: [ids.len]RowActivation.Signer = undefined;
+    for (ids, &peers, &signers, &pq) |node, *peer, *root, *post_quantum| {
+        const seed: [32]u8 = @splat(@intCast(node));
+        const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        root.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
+        post_quantum.* = try testChannelSigner(node, @intCast(64 + node));
+        peer.* = .{
+            .identity = .{
+                .metadata_incarnation = @splat('a'),
+                .node_id = node,
+                .store_id = node + 10,
+                .root_incarnation = node,
+                .public_key = key,
+                .pq_key_id = post_quantum.root.key_id,
+            },
+            .activation_key_id = post_quantum.root.key_id,
+            .endpoint = "https://voter.invalid",
+        };
+    }
+    const request: MembershipRequest = .{
+        .operation = @splat(9),
+        .phase = .joint,
+        .node = 5,
+        .barrier = .{
+            .metadata_incarnation = @splat('a'),
+            .data_group = 42,
+            .catalog_revision = 55,
+            .leader_term = 12,
+            .leader = 3,
+            .cohort = @splat(7),
+            .nonce = @splat(11),
+        },
+    };
+    const voter: activation_proof.Voter = .{
+        .node = 5,
+        .store = 15,
+        .physical_root = 5,
+        .reporter = 25,
+        .classical_key = signers[2].public_key,
+        .pq_key_id = pq[2].root.key_id,
+    };
+    const message = try voter.message(request.barrier);
+    var router = Router.init(t.allocator, t.io, 5);
+    defer router.deinit();
+    var fixture: Fixture = .{
+        .router = &router,
+        .expected = request,
+        .proof = .{
+            .classical = try signers[2].sign(&message),
+            .pq = try checkpoint_proof.Family.raft_checkpoint_policy_activation.signRaw(&pq[2].root, &message),
+        },
+    };
+    const executor: http.RequestExecutor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
+    var leader: Link = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .signer = signers[0],
+        .activation_signer = pq[0],
+        .group = 42,
+        .local_node = 3,
+        .commitment = @splat(22),
+        .peers = &peers,
+        .voter_ids = &ids,
+        .executor = executor,
+        .receiver = .{ .ptr = &fixture, .accept = Fixture.reject, .approve_membership_barrier = Fixture.approve },
+        .max_bytes = 16384,
+        .membership_only = true,
+        .barrier_route = .{ .operation = request.operation, .next = request.barrier.cohort, .catalog_floor = 55, .term_floor = 8, .outgoing = 4, .incoming = 5 },
+    };
+    var follower = leader;
+    follower.local_node = 5;
+    follower.signer = signers[2];
+    follower.activation_signer = pq[2];
+    const registration = try router.register(&follower);
+    defer std.debug.assert(router.unregister(registration));
+
+    var bad = request;
+    bad.phase = .learner;
+    try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, bad, 100));
+    bad = request;
+    bad.node = 4;
+    try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, bad, 100));
+    bad.node = 3;
+    try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, bad, 100));
+    bad = request;
+    bad.barrier.leader = 5;
+    try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, bad, 100));
+    bad = request;
+    bad.barrier.catalog_revision -= 1;
+    try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, bad, 100));
+    leader.membership_only = false;
+    try t.expectError(error.ManagedPrimaryKeyPolicyUnavailable, leader.requestMembershipBarrier(executor, request, 100));
+    leader.membership_only = true;
+    try t.expectEqual(0, fixture.attempts);
+
+    follower.membership_only = false;
+    try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, request, 100));
+    follower.membership_only = true;
+    follower.barrier_route.?.catalog_floor += 1;
+    try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, request, 100));
+    follower.barrier_route.?.catalog_floor -= 1;
+    follower.commitment[0] ^= 1;
+    try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, request, 100));
+    follower.commitment[0] ^= 1;
+    for ([_]@TypeOf(fixture.fault){ .strip, .extend, .phase, .key, .operation, .redirect }) |fault| {
+        fixture.fault = fault;
+        try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, request, 100));
+    }
+    try t.expectEqual(0, fixture.callbacks);
+    fixture.fault = .none;
+    const approved = try leader.requestMembershipBarrier(executor, request, 100);
+    _ = try activation_proof.verify(request.barrier, voter, &pq[2].public, &approved);
+    try t.expectEqual(1, fixture.callbacks);
+    for ([_]@TypeOf(fixture.fault){ .replay, .approval, .envelope }) |fault| {
+        fixture.fault = fault;
+        try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, request, 100));
+    }
+    fixture.fault = .unavailable;
+    try t.expectError(error.ReadUnavailable, leader.requestMembershipBarrier(executor, request, 100));
+    fixture.fault = .none;
+    bad = request;
+    bad.phase = .exit;
+    bad.barrier.nonce[0] ^= 1;
+    try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, bad, 100));
+    fixture.expected = bad;
+    const next = try voter.message(bad.barrier);
+    fixture.proof = .{
+        .classical = try signers[2].sign(&next),
+        .pq = try checkpoint_proof.Family.raft_checkpoint_policy_activation.signRaw(&pq[2].root, &next),
+    };
+    const pinned = try leader.requestMembershipBarrier(executor, bad, 100);
+    _ = try activation_proof.verify(bad.barrier, voter, &pq[2].public, &pinned);
 }
 
 test "managed cohort peer envelopes enforce sender pins across open, accept, batch and restart" {

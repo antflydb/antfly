@@ -627,6 +627,10 @@ fn importContextMergeState(self: *DB, donor: *DB, byte_range: types.ByteRange) e
     return .{ .value = self.importContextMergeState(donor, byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn splitEmbeddingPage(self: *DB, alloc: std.mem.Allocator, request: types.SplitReplicationContext.embeddings.Capture) engine.Outcome([]const types.SplitReplicationContext.embeddings.Row) {
+    return .{ .value = self.splitEmbeddingPage(alloc, request) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn mergeArtifactsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
     return .{ .value = self.mergeArtifactsPage(alloc, byte_range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1199,8 +1203,8 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys) engine.Outcome(void) {
-    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys, replicated_leann: bool) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys, replicated_leann) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
@@ -1669,8 +1673,8 @@ fn searchRequestAtCurrentIdentityGeneration(self: *DB, req: types.SearchRequest)
     return .{ .value = result };
 }
 
-fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
-    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn graphHasIncomingEdgesForInternalReadBoundedAt(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, keys: []const []const u8, expected: @import("db/catalog/index_manager.zig").IndexManager.CoverageIdentity, identity_read_generation: ?u64, ttl_now_ns: u64, max_scanned_rows: usize, audience: ?types.RecordedContextAudience) engine.Outcome(@import("../graph/graph.zig").GraphIndex.IncomingProbeResult) {
+    return .{ .value = self.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, index_name, keys, expected, identity_read_generation, ttl_now_ns, max_scanned_rows, audience) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn authorizeOfflineVectorMigrationCandidate(self: *DB, stage: *const @import("db/generation_lifecycle.zig").StagedGeneration) engine.Outcome(void) {

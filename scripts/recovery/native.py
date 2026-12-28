@@ -28,7 +28,7 @@ from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
 from .evidence import process_ids, string_set, timestamp, unique_fields
 from .generations import scratch_environment
-from .key_dependency import require_descriptors, valid_source_pin
+from .key_dependency import require_descriptors, valid_nonempty_pin, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
 
 
@@ -84,25 +84,43 @@ def validate_directory_control(report, kind, digest, envelope_digest):
         raise ValueError("directory control differs from physical owner")
 
 
-def publication_reference(backup_id, manifest_sha256, revision):
-    """Encode the repository ref exactly as published, including its revision."""
+def check_backup_id(backup_id):
+    if (
+        not isinstance(backup_id, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", backup_id)
+        or backup_id in (".", "..")
+    ):
+        raise ValueError("invalid backup ID")
+
+
+def check_revision(revision):
+    if not isinstance(revision, dict) or revision.keys() != {
+        "generation",
+        "updated_at_unix_ns",
+    }:
+        raise ValueError("invalid publication revision")
     generation = revision["generation"]
     updated = revision["updated_at_unix_ns"]
     if (
-        revision.keys() != {"generation", "updated_at_unix_ns"}
-        or type(generation) is not int
+        type(generation) is not int
         or not 0 < generation < 2**64
         or type(updated) is not int
         or not -(2**127) <= updated < 2**127
     ):
         raise ValueError("invalid publication revision")
+
+
+def publication_reference(backup_id, manifest_sha256, revision):
+    """Encode the repository ref exactly as published, including its revision."""
+    check_backup_id(backup_id)
+    check_revision(revision)
     return json.dumps(
         dict(
             schema_version=1,
             backup_id=backup_id,
             manifest_sha256=manifest_sha256,
-            generation=generation,
-            updated_at_unix_ns=updated,
+            generation=revision["generation"],
+            updated_at_unix_ns=revision["updated_at_unix_ns"],
         ),
         separators=(",", ":"),
         allow_nan=False,
@@ -180,21 +198,30 @@ def observe(voters, read, document_key, roster, *prior, same_as=None):
 
 
 def check_stage(staged):
+    if not isinstance(staged, dict):
+        raise ValueError("invalid native staging receipt")
+    check_backup_id(staged.get("backup_id"))
+    check_revision(staged.get("reference_revision"))
     pin = trust_pin(staged)
     if (
         type(staged.get("version")) is not int
         or staged["version"] != 1
         or staged.get("status") != "staged"
-        or not valid_source_pin(staged.get("manifest_sha256"))
+        or not valid_nonempty_pin(staged.get("manifest_sha256"))
         or type(staged.get("verified_object_count")) is not int
-        or staged["verified_object_count"] <= 0
-        or not isinstance(staged.get("backup_id"), str)
-        or not staged["backup_id"]
+        or staged["verified_object_count"] < 2  # Catalog and at least one shard.
+        or not valid_nonempty_pin(staged.get("inventory_sha256"))
+        or not valid_nonempty_pin(staged.get("generation_sha256"))
         or type(staged.get("manifest_policy_generation")) is not int
         or staged["manifest_policy_generation"] != pin["generation"]
     ):
         raise ValueError("invalid native staging receipt")
     return pin
+
+
+def require_distinct_attestations(rows):
+    """Each manifest in a staged selection needs its own detached signature set."""
+    string_set([row["manifest_trust"]["signature_set_sha256"] for row in rows])
 
 
 def stage_rows(report):
@@ -235,6 +262,7 @@ def stage_rows(report):
             raise ValueError("inconsistent native staging batch")
     for field in ("ref", "backup_id", "manifest_sha256", "generation_sha256"):
         string_set([row.get(field) for row in rows])
+    require_distinct_attestations(rows)
     counts = [row["verified_object_count"] for row in rows]
     if len(repositories) != 1 or not max(counts) <= report["blob_count"] <= sum(counts):
         raise ValueError("inconsistent staged repository or object count")

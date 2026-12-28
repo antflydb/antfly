@@ -202,6 +202,8 @@ class AuthApi:
 
     def request_raw(self, method: str, path: str, **kwargs) -> requests.Response:
         """Issue a request whose non-2xx response is part of the assertion contract."""
+        # An outer polling deadline cannot interrupt a blocked HTTP request.
+        kwargs.setdefault("timeout", 30)
         with self._request_lock:
             raise_if_server_process_exited(self._server)
             try:
@@ -276,39 +278,18 @@ class StandaloneAuthServer:
                 binary, host=host, port=port, root=root, pgwire_port=pgwire_port
             )
             command.extend(["--auth", "true"])
+            # Keep the fixture's bootstrap material in the child's environment.
+            # A preserved test directory must never include directory credentials.
+            self.auth_env = {"ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD}
             if oauth is not None:
-                secrets = root / "oauth-secrets.json"
-                secrets.write_text(
-                    json.dumps(
-                        {
-                            "secrets": [
-                                *(
-                                    [
-                                        {
-                                            "key": "antfly.identity.config",
-                                            "value": json.dumps(identity),
-                                        }
-                                    ]
-                                    if identity is not None
-                                    else []
-                                ),
-                                {
-                                    "key": "antfly.oauth.config",
-                                    "value": json.dumps(oauth),
-                                },
-                                {
-                                    "key": "antfly.trusted_principal.secret",
-                                    "value": os.urandom(32).hex(),
-                                },
-                                {
-                                    "key": "antfly.trusted_principal.issuer",
-                                    "value": "test-gateway",
-                                },
-                            ]
-                        }
-                    )
+                self.auth_env.update(
+                    ANTFLY_OAUTH_CONFIG=json.dumps(oauth),
+                    ANTFLY_TRUSTED_PRINCIPAL_SECRET=os.urandom(32).hex(),
+                    ANTFLY_TRUSTED_PRINCIPAL_ISSUER="test-gateway",
+                    ANTFLY_IDENTITY_CONFIG=json.dumps(identity)
+                    if identity is not None
+                    else "",
                 )
-                command.extend(["--secret-store-path", str(secrets)])
             if storage_engine is not None:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
@@ -323,10 +304,7 @@ class StandaloneAuthServer:
                 (port,),
                 lambda: subprocess.Popen(
                     command,
-                    env={
-                        **os.environ,
-                        "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
-                    },
+                    env={**os.environ, **self.auth_env},
                     stdout=self.log_file,
                     stderr=subprocess.STDOUT,
                     cwd=root,
@@ -362,10 +340,7 @@ class StandaloneAuthServer:
         self.proc.wait(timeout=10)
         self.proc = subprocess.Popen(
             self.command,
-            env={
-                **os.environ,
-                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
-            },
+            env={**os.environ, **self.auth_env},
             stdout=self.log_file,
             stderr=subprocess.STDOUT,
             cwd=self.root,
@@ -400,6 +375,7 @@ class StandaloneAuthServer:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        self.auth_env.clear()
         self.log_file.close()
         if not maybe_preserve_tempdir(self.tempdir):
             self.tempdir.cleanup()
@@ -532,6 +508,65 @@ def test_standalone_auth_user_and_api_key_flow(auth_api: AuthApi):
         and permission["type"] == "read"
         for permission in me["permissions"]
     )
+
+
+def test_research_jobs_recheck_credential_and_row_scope(auth_api: AuthApi):
+    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    reader = _basic_auth("researcher", "reader-password")
+    user = "/auth/v1/users/researcher"
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.post(
+        user,
+        {
+            "password": "reader-password",
+            "initial_policies": [
+                {"resource": "docs", "resource_type": "table", "type": "read"}
+            ],
+        },
+    )
+    other = auth_api.post(f"{user}/api-keys", {"name": "same-owner"})
+    marker = "restricted research checkpoint"
+    jobs = "/agents/research/jobs"
+    auth_api.s.headers["Authorization"] = reader
+    created = auth_api.post(
+        jobs,
+        {
+            "request": {
+                "query": marker,
+                "queries": [{"table": "docs"}],
+                "generator": {
+                    "provider": "ollama",
+                    "model": "unused",
+                    "url": "http://127.0.0.1:1",
+                },
+            },
+            "advance": 0,
+        },
+    )
+    path = f"{jobs}/{created['job_id']}"
+    assert auth_api.get(path)["query"] == marker
+
+    def denied(method, suffix=""):
+        response = auth_api.request_raw(method, path + suffix, timeout=10)
+        assert response.status_code == 404, response.text
+        assert marker not in response.text
+
+    # An API key must not inherit its owner's password-session results.
+    auth_api.s.headers["Authorization"] = f"Bearer {other['encoded']}"
+    denied("GET")
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.put(f"{user}/row-filters/docs", {"term": {"team": "sales"}})
+    auth_api.s.headers["Authorization"] = reader
+    denied("GET")
+    denied("POST", "/advance")
+    denied("POST", "/cancel")
+
+    # Once the original scope is restored, the job is still untouched.
+    auth_api.s.headers["Authorization"] = admin
+    auth_api.delete(f"{user}/row-filters/docs")
+    auth_api.s.headers["Authorization"] = reader
+    assert auth_api.get(path)["query"] == marker
+    assert auth_api.post(f"{path}/cancel", {})["cancel_requested"] is True
 
 
 def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
@@ -3056,13 +3091,15 @@ def test_standalone_ranked_grant_revocation(
             assert changed.is_set(), response.text
             return response
 
-        def withheld(response):
-            assert response.status_code == 403, response.text
+        def withheld(response, status=403):
+            assert response.status_code == status, response.status_code
             for marker in (
                 "classified",
                 "origin",
                 "destination",
                 "west",
+                '"responses"',
+                '"total"',
                 '"hits"',
                 '"graph_results"',
                 '"_highlights"',
@@ -3140,7 +3177,7 @@ def test_standalone_ranked_grant_revocation(
         retry = reader.request_raw(
             "POST", path, json=query, headers={"Authorization": "Bearer " + retired}
         )
-        assert retry.status_code == 401, retry.text
+        withheld(retry, 401)
         assert model.requests_received == before
         visible()
         record_property(
@@ -3150,4 +3187,103 @@ def test_standalone_ranked_grant_revocation(
     finally:
         progressive_openai_embedder.before_reply = None
         model.before_reply = None
+        server.stop()
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["offline", "serve"])
+def test_released_auth_directory_enrollment(
+    tmp_path, pinned_plaintext_writer, monkeypatch, restart
+):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StandaloneAuthServer(pinned_plaintext_writer, "127.0.0.1", 0)
+    try:
+        api = AuthApi(server.api_url, server)
+        api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        name = "reader-" + os.urandom(12).hex()
+        user = "/auth/v1/users/" + name
+        api.post(
+            user,
+            {
+                "password": os.urandom(24).hex(),
+                "initial_policies": [
+                    {"resource": "docs", "resource_type": "table", "type": "read"}
+                ],
+            },
+        )
+        predicate = {"term": {"tenant": name}}
+        api.put(user + "/row-filters/docs", predicate)
+        key = api.post(user + "/api-keys", {"name": "upgrade"})
+        api.s.headers["Authorization"] = "Bearer " + key["encoded"]
+        assert api.get("/auth/v1/me")["username"] == name
+        server.proc.terminate()
+        server.proc.wait(timeout=30)
+        source = server.root / "metadata" / "auth"
+        assert source.is_dir()
+        protected = source.with_name("protected-auth")
+        old, new = tmp_path / "first.json", tmp_path / "second.json"
+        for path in (old, new):
+            path.touch(mode=0o600)
+            path.write_text(
+                json.dumps(
+                    {
+                        "active": path.stem,
+                        "keys": [{"id": path.stem, "key": os.urandom(32).hex()}],
+                    }
+                )
+            )
+
+        def storage(*args, reject=False):
+            result = subprocess.run(
+                [binary, "storage", *args], check=False, capture_output=True, timeout=60
+            )
+            assert (result.returncode == 0) != reject, (args, result.stderr)
+            if not reject and result.stdout:
+                return json.loads(result.stdout)
+
+        migrate = ("encrypt-auth-store", source, protected, old)
+        verify = ("verify-auth-store", protected)
+        storage("encrypt-auth-store", source, source / "invalid", old, reject=True)
+        before = storage(*migrate)
+        assert before["owner"].startswith("antfly/auth-store/v1/")
+        assert before["directory"]["key_dependency"]["member"] == before["owner"]
+        assert before["directory"]["wrapping_key_id"] == "first"
+        assert before["user_records"] > 0 and before["policy_records"] >= 2
+        assert not (source / "directory.key").exists()
+        assert not (protected / "chatgpt").exists()
+        storage(*migrate, reject=True)
+        assert storage(*verify, old) == before
+        storage(*verify, new, reject=True)
+        storage("rewrap-directory-primary", protected, before["owner"], old, new)
+        storage(*verify, old, reject=True)
+        after = storage(*verify, new)
+        assert after["directory"]["store_id"] == before["directory"]["store_id"]
+        assert after["directory"]["wrapping_key_id"] == "second"
+        assert after["directory"]["sha256"] != before["directory"]["sha256"]
+        from retained_root import check_auth_retirement
+
+        check_auth_retirement(binary, tmp_path, protected, after, new)
+        identity = protected / "root_identity.checkpoint"
+        if os.name == "posix":
+            assert identity.stat().st_mode & 0o077 == 0
+        saved = identity.rename(tmp_path / "saved.identity")
+        storage(*verify, new, reject=True)
+        assert not identity.exists()
+        saved.rename(identity)
+        for path in protected.rglob("*"):
+            if path.is_file():
+                assert name.encode() not in path.read_bytes()
+        if restart:
+            source.rename(source.with_name("original-auth"))
+            protected.rename(source)
+            monkeypatch.setenv("ANTFLY_AUTH_DIRECTORY_KEYRING", str(new))
+            server.command = (binary, *server.command[1:])
+            for _ in range(2):
+                server.restart()
+                api.s.headers["Authorization"] = "Bearer " + key["encoded"]
+                assert api.get("/auth/v1/me")["username"] == name
+                api.s.headers["Authorization"] = _basic_auth(
+                    "admin", AUTH_BOOTSTRAP_PASSWORD
+                )
+                assert api.get(user + "/row-filters/docs")["filter"] == predicate
+    finally:
         server.stop()

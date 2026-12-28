@@ -112,6 +112,7 @@ def fixture(fault, rows=None, backup_id="native-4"):
         "stale",
         "rotated",
         "customer",
+        "null_key",
         "fingerprint",
         "record",
         "wrong_zip",
@@ -123,6 +124,10 @@ def fixture(fault, rows=None, backup_id="native-4"):
         "compressed",
         "extra_entry",
         "changed_bucket",
+        "invalid_created",
+        "noncurrent_member",
+        "deleted_bundle",
+        "restore_token",
         "changed_after",
         "replaced_pin",
         "replaced_before_download",
@@ -169,6 +174,12 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
         )
         if key:
             obj["kmsKeyName"] = key
+        if fault == "noncurrent_member" and name == prefix + first:
+            obj["timeDeleted"] = "2026-02-01T00:00:00Z"
+        if fault == "deleted_bundle" and name == download:
+            obj["softDeleteTime"] = "2026-02-01T00:00:00Z"
+        if fault == "restore_token" and name == download:
+            obj["restoreToken"] = "token"
         return obj
 
     def get(path, params, *, timeout=30):
@@ -180,7 +191,9 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                 name=plan["bucket"],
                 projectNumber="99" if fault == "owner" else plan["project_number"],
                 metageneration="4" if calls and fault == "changed_bucket" else "3",
-                timeCreated="2026-01-01T00:00:00Z",
+                timeCreated=True
+                if fault == "invalid_created"
+                else "2026-01-01T00:00:00.123456789Z",
                 iamConfiguration=dict(
                     uniformBucketLevelAccess={"enabled": fault != "folder"},
                     publicAccessPrevention="inherited"
@@ -193,6 +206,13 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                     else "604800"
                 },
             )
+        for field in (
+            "customerEncryption",
+            "timeDeleted",
+            "softDeleteTime",
+            "restoreToken",
+        ):
+            assert field in params["fields"]
         if path == root + "/o":
             assert params["prefix"] == prefix
             if "pageToken" not in params:
@@ -213,6 +233,8 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
                 obj["metageneration"] = "42"
             if fault == "rotated":
                 obj["kmsKeyName"] = pins[prefix + first]["kms_key_name"]
+            if fault == "null_key":
+                obj["kmsKeyName"] = None
             if fault == "customer":
                 obj["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
             return {"items": [obj, *(meta(prefix + name) for name in remaining)]}
@@ -321,7 +343,15 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
     )
     assert list(tmp_path.iterdir()) == [inventory]
     report = json.loads(out)
-    if fault in ("late_listing", "late_credentials", "replaced_before_download"):
+    if fault in (
+        "late_listing",
+        "late_credentials",
+        "replaced_before_download",
+        "invalid_created",
+        "noncurrent_member",
+        "deleted_bundle",
+        "restore_token",
+    ):
         assert not calls
     if fault in ("replaced_pin", "replaced_scratch", "late_chunk"):
         assert calls == [prefix + first]
@@ -343,13 +373,20 @@ def compare_copies(tmp_path, monkeypatch, fault, publication, signed=None):
 
 
 @pytest.mark.parametrize(
-    "name", ["", "/outside", "x/..", "x//y", "../a", "a\\b", "./x", "a\0b"]
+    "name", ["", "/outside", "x/..", "x//y", "../a", "a\\b", "./x", "a\0b", "a\ud800"]
 )
 def test_reject_noncanonical_members(name):
     plan, *_ = fixture(None)
     plan["objects"][name] = plan["objects"].pop("manifest.json")
     with pytest.raises(ValueError):
         native.layout(plan)
+
+
+@pytest.mark.parametrize("backup_id", ["backup\0", "backup\ud800"])
+def test_reject_unusable_backup_identity(backup_id):
+    plan, *_ = fixture(None)
+    with pytest.raises(ValueError):
+        native.layout(dict(plan, backup_id=backup_id))
 
 
 @pytest.mark.parametrize("field", ["inventory", "report", "stage"])

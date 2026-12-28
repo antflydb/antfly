@@ -152,6 +152,55 @@ export interface RestoreOptions {
   idempotencyKey?: string;
 }
 
+function uncertainNativeRestore(reason: string): AntflyResponseError {
+  return new AntflyResponseError(
+    `Native restore admission is uncertain (${reason}). Reconcile the restore using the original idempotency key.`
+  );
+}
+
+function verifyNativeRestore(
+  job: RestoreJob | undefined,
+  policy: string,
+  backupId: string,
+  key?: string
+): void {
+  if (job?.destination_primary_key_policy_id !== policy) {
+    throw uncertainNativeRestore("destination key policy mismatch");
+  }
+  // The API returns a catalog display name, which can differ from the request path.
+  if (
+    job.scope !== "table" ||
+    job.backup_id !== backupId ||
+    typeof job.job_id !== "string" ||
+    !job.job_id.trim() ||
+    typeof job.table_name !== "string" ||
+    !job.table_name.trim() ||
+    (key !== undefined && job.idempotency_key !== key)
+  ) {
+    throw uncertainNativeRestore("restore job identity mismatch");
+  }
+
+  const validPin = (value: unknown) =>
+    typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && value !== "0".repeat(64);
+  // JSON decodes the uint64 generation as a number. Rounded values cannot identify a policy.
+  const generation = job.manifest_policy_generation;
+  const digests = [
+    job.native_manifest_sha256,
+    job.manifest_mldsa_key_sha256,
+    job.manifest_slhdsa_key_sha256,
+  ];
+  const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  if (
+    typeof generation !== "number" ||
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    !validPin(job.manifest_repository_id) ||
+    digests.some((digest) => !validPin(digest) || digest === emptySha256)
+  ) {
+    throw uncertainNativeRestore("invalid signed manifest identity");
+  }
+}
+
 function validSQLCatalogReceipt(value: unknown): value is SQLCatalogOperationReceipt {
   if (typeof value !== "object" || value === null) return false;
   const receipt = value as SQLCatalogOperationReceipt;
@@ -3582,24 +3631,27 @@ export class AntflyClient {
       ) {
         throw new TypeError("Invalid destination primary key policy ID");
       }
-      const { data, error, response } = await this.client.POST(
-        "/db/v1/tables/{tableName}/restore",
-        {
+      const backupId = request.backup_id;
+      const key = options?.idempotencyKey;
+      const { data, error, response } = await this.client
+        .POST("/db/v1/tables/{tableName}/restore", {
           params: { path: { tableName } },
-          ...(options?.idempotencyKey
-            ? { headers: { "Idempotency-Key": options.idempotencyKey } }
-            : {}),
+          ...(key ? { headers: { "Idempotency-Key": key } } : {}),
           body: request,
-        }
-      );
+        })
+        .catch((cause: unknown) => {
+          if (policy !== undefined && cause instanceof SyntaxError) {
+            throw uncertainNativeRestore("invalid restore job response");
+          }
+          throw cause;
+        });
       const refused = refusal("Restore failed", error, response);
       if (refused) throw refused;
-      if (!data) throw new Error("Restore failed: unexpected empty response");
-      if (policy !== undefined && data.destination_primary_key_policy_id !== policy) {
-        throw new AntflyResponseError(
-          "Restore job destination key policy mismatch. Reconcile the original restore before retrying."
-        );
+      if (policy !== undefined) {
+        if (response.status !== 202) throw uncertainNativeRestore("unexpected restore status");
+        verifyNativeRestore(data, policy, backupId, key);
       }
+      if (!data) throw new Error("Restore failed: unexpected empty response");
       return data;
     },
 

@@ -668,6 +668,8 @@ pub const Store = struct {
     poisoned: bool,
     // Volatile admission estimate only. Reopening starts without a sample.
     last_state_batch_bytes: u64 = 0,
+    idle_observed_bytes: u64 = 0,
+    idle_wal_owner: bool = false,
     // Exercise the actual pre-append rejection and retry without forging
     // committed offsets or allocating a format-sized WAL in each test.
     test_wal_capacity: if (builtin.is_test) u64 else void = if (builtin.is_test) max_wal_bytes else {},
@@ -741,7 +743,7 @@ pub const Store = struct {
         mode: OpenMode,
         scope: ?DirectoryScope,
     ) !Store {
-        if (scope) |key| if (key.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+        if (scope) |key| try key.parent.requireIndexMetadata();
         if (scope != null and !storage.supportsHostPathGenerationPublication()) return error.Unsupported;
         const read_only = mode == .read_only or mode == .authoritative_read_only;
         const owned_root = try alloc.dupe(u8, root_dir);
@@ -752,6 +754,7 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
+            .idle_wal_owner = mode == .writer,
             .protection = if (scope) |key| key.derive() else null,
             .wal_protection = if (scope) |key| key.walOwner() else null,
             .alloc = alloc,
@@ -776,14 +779,10 @@ pub const Store = struct {
         const current = storage.readFileAlloc(alloc, current_path, max_control_bytes + 1 + @as(usize, if (store.wal_protection != null) frames.manifest_overhead else 0)) catch |err| switch (err) {
             error.FileNotFound => {
                 if (read_only) return err;
-                if (store.wal_protection != null) {
-                    const initial = try store.walPathAlloc(1);
-                    defer alloc.free(initial);
-                    const existing = storage.fileSize(initial) catch |size_err| switch (size_err) {
-                        error.FileNotFound => 0,
-                        else => return size_err,
-                    };
-                    if (existing != 0) return error.MissingPostingCheckpoint;
+                if (store.wal_protection != null and
+                    try generation_publication.needsRecoveryWithoutCurrent(alloc, storage, store.root_dir, parseWalGeneration, authority_name))
+                {
+                    return error.MissingPostingCheckpoint;
                 }
                 try store.replaceWal(&.{});
                 return store;
@@ -959,6 +958,71 @@ pub const Store = struct {
         self.alloc.free(bytes);
     }
 
+    fn idleWalTip(self: *const Store) ?frames.IdleWal.Tip {
+        const base = self.checkpoint orelse return null;
+        if (!self.idle_wal_owner or self.read_only or self.poisoned or self.wal_protection == null or
+            self.wal_generation != base.wal_generation or self.wal_committed_bytes <= base.wal_committed_bytes) return null;
+        return .{
+            .base = base.latestSegmentGeneration(),
+            .generation = self.wal_generation,
+            .published = base.wal_committed_bytes,
+            .committed = self.wal_committed_bytes,
+            .sealed = base.sealedWalBytes(),
+            .covered = self.covered_source_sequence,
+            .last_batch = self.last_committed_batch orelse return null,
+        };
+    }
+
+    /// One unchanged interval avoids scanning, syncing or rewriting CURRENT
+    /// for an index that is still receiving coverage or mutation batches.
+    pub fn captureIdleWal(self: *Store) !?frames.IdleWal {
+        return self.captureWalBoundary(.idle);
+    }
+
+    pub const WalBoundary = enum { idle, drained };
+
+    /// Only a drained writer can omit the second observation. It must still
+    /// authenticate and fence the exact active extent before publication.
+    pub fn captureWalBoundary(self: *Store, boundary: WalBoundary) !?frames.IdleWal {
+        const tip = self.idleWalTip() orelse return null;
+        if (tip.committed > max_wal_bytes) return error.PostingWalTooLarge;
+        if (boundary == .idle and self.idle_observed_bytes != tip.committed) {
+            self.idle_observed_bytes = tip.committed;
+            return null;
+        }
+        return .{
+            .alloc = self.alloc,
+            .path = try self.walPathAlloc(tip.generation),
+            .scope = self.wal_protection.?,
+            .tip = tip,
+        };
+    }
+
+    pub fn publishIdleWal(self: *Store, pending: *const frames.IdleWal, verification: anyerror!void) !bool {
+        const tip = self.idleWalTip() orelse return false;
+        const path = try self.walPathAlloc(tip.generation);
+        defer self.alloc.free(path);
+        if (!pending.matches(tip, path, &self.wal_protection.?)) return false;
+        try verification;
+        var durable = self.checkpoint.?;
+        durable.wal_committed_bytes = tip.committed;
+        const current = try self.currentPathAlloc();
+        defer self.alloc.free(current);
+        const control = try self.storage.readFileAlloc(self.alloc, current, max_control_bytes + frames.manifest_overhead + 1);
+        defer self.freeWal(control);
+        var key = frames.postingControlScope(&self.wal_protection.?);
+        defer key.deinit();
+        const plain = try frames.openControl(&key, control, frames.posting_manifest_magic);
+        if (!std.mem.eql(u8, plain, &self.checkpoint.?.encode())) return error.InvalidPostingWalBoundary;
+        try pending.fence(self.storage);
+        self.publishCurrent(current, &durable.encode()) catch |err| {
+            self.poisoned = err == error.GenerationPublicationDurabilityUncertain;
+            return err;
+        };
+        self.checkpoint = durable;
+        return true;
+    }
+
     pub fn sealWalForCheckpoint(self: *Store) !bool {
         return self.sealWalForCheckpointMeasured(null);
     }
@@ -1011,6 +1075,7 @@ pub const Store = struct {
         if (timings) |t| t.current_ns = clock.monotonicNs() -| publishing;
         self.checkpoint = checkpoint;
         self.wal_generation = next_generation;
+        self.idle_observed_bytes = 0;
         return true;
     }
 
@@ -1770,6 +1835,7 @@ pub const Store = struct {
         next.checkpoint = next_checkpoint;
         next.wal_generation = next_wal_generation;
         next.wal_committed_bytes = next_wal_bytes;
+        next.idle_observed_bytes = 0;
         next.wal_has_state_records = tail_has_state_records;
         next.last_committed_batch = tail_last_committed_batch;
         next.covered_source_sequence = tail_covered_source_sequence;
@@ -1869,18 +1935,30 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// checkpoint builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(false);
+    }
+
+    /// Called by the startup writer before any off-lock builder can have
+    /// an atomic sibling in flight. Published generations follow CURRENT.
+    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(true);
+    }
+
+    fn reclaimFiles(self: *const Store, startup: bool) !ReclaimStats {
         if (self.read_only) return error.ReadOnly;
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            if (!isManagedArtifactName(name) or self.artifactNameIsLive(name)) continue;
+            const temporary = startup and isTemporaryArtifactName(name);
+            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => {
+                else => |cause| {
+                    if (temporary) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -1905,9 +1983,9 @@ pub const Store = struct {
     }
 
     fn artifactNameIsLive(self: *const Store, name: []const u8) bool {
-        if (parseManagedGeneration(name, "wal-", ".afpw")) |generation|
+        if (parseWalGeneration(name)) |generation|
             return if (self.checkpoint) |checkpoint| checkpoint.retainsWal(generation) else generation == self.wal_generation;
-        if (parseManagedGeneration(name, "segment-", ".afps")) |generation| {
+        if (generation_publication.fileGeneration(name, "segment-", ".afps", 0)) |generation| {
             const checkpoint = self.checkpoint orelse return false;
             for (0..checkpoint.segmentCount()) |index| {
                 if (checkpoint.segment(index).generation == generation) return true;
@@ -2082,16 +2160,47 @@ fn atomicReplace(alloc: Allocator, storage: lsm_backend.Storage, path: []const u
     try generation_publication.replaceImmutable(alloc, storage, path, contents);
 }
 
-fn isManagedArtifactName(name: []const u8) bool {
-    return parseManagedGeneration(name, "wal-", ".afpw") != null or
-        parseManagedGeneration(name, "segment-", ".afps") != null;
+fn parseWalGeneration(name: []const u8) ?u64 {
+    return generation_publication.fileGeneration(name, "wal-", ".afpw", 1);
 }
 
-fn parseManagedGeneration(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
-    const digits = name[prefix.len .. name.len - suffix.len];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+fn isManagedArtifactName(name: []const u8) bool {
+    return parseWalGeneration(name) != null or
+        generation_publication.fileGeneration(name, "segment-", ".afps", 0) != null;
+}
+
+fn isTemporaryArtifactName(name: []const u8) bool {
+    const base = lsm_backend.storage_io.atomicSiblingTarget(name) orelse return false;
+    return std.mem.eql(u8, base, current_name) or std.mem.eql(u8, base, authority_name) or isManagedArtifactName(base);
+}
+
+test "storage.posting startup preserves live controls and removes only unpublished siblings" {
+    const alloc = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var store = try Store.open(alloc, storage, "/posting-startup");
+    defer store.deinit();
+    const abandoned = [_][]const u8{ "CURRENT.tmp-0", "AUTHORITY.tmp-7", "segment-0.afps.tmp-9", "wal-1.afpw.tmp-2" };
+    const preserved = [_][]const u8{ "AUTHORITY", "AUTHORITY.tmp-007", "wal-0.afpw.tmp-1", "segment-01.afps.tmp-9", "notes.tmp-1" };
+    for (abandoned ++ preserved) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try storage.writeFileAbsolute(path, "fixture");
+    }
+    _ = try store.reclaimUnreferencedFiles();
+    const stats = try store.reclaimStartupFiles();
+    try std.testing.expectEqual(abandoned.len, stats.removed);
+    for (abandoned) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try std.testing.expectError(error.FileNotFound, storage.fileSize(path));
+    }
+    for (preserved) |name| {
+        const path = try std.fs.path.join(alloc, &.{ store.root_dir, name });
+        defer alloc.free(path);
+        try std.testing.expectEqual(@as(u64, 7), try storage.fileSize(path));
+    }
 }
 
 test "storage.posting segment store reclaims crash orphans from CURRENT" {
@@ -3124,7 +3233,12 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
-    const scope = DirectoryScope.init(&parent, "profiles");
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, DirectoryScope.init(&parent, "profiles"));
+    parent.index_format = .graph;
+    try std.testing.expectError(error.InvalidArgument, DirectoryScope.init(&parent, ""));
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    // A borrowed scope still needs a valid mount when the store opens.
+    parent.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openScoped(a, storage, root, false, scope));
     parent.index_format = .graph;
     const marker = "diagnosis-private-patient-posting";
@@ -3160,7 +3274,7 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     const wire = try storage.readFileAlloc(a, path, 8 * 1024 * 1024);
     defer a.free(wire);
     try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
-    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, DirectoryScope.init(&parent, "other")));
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, try DirectoryScope.init(&parent, "other")));
     {
         var mounted = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
         defer mounted.deinit();
@@ -3198,7 +3312,7 @@ test "enrolled HBC posting suffix compaction protects retired leases and binds i
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = DirectoryScope.init(&parent, "profiles");
+    const scope = try DirectoryScope.init(&parent, "profiles");
     const marker = "private-retained-posting";
     var writer = posting_segment.Writer.init(a);
     defer writer.deinit();
@@ -3270,8 +3384,8 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     defer parent.deinit();
     parent.index_format = .graph;
     parent.write_suite = .aes256_gcm;
-    const scope = DirectoryScope.init(&parent, "profiles");
-    const wrong = DirectoryScope.init(&parent, "profiles-other");
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    const wrong = try DirectoryScope.init(&parent, "profiles-other");
     var store = try Store.openScoped(a, storage, root, false, scope);
     defer store.deinit();
     var writer = posting_segment.Writer.init(a);
@@ -3345,6 +3459,21 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     try storage.writeFileAbsolute(sealed_path, sealed);
     try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, root, false, scope));
     try cut.deleteFile(io, current_name);
+    // A retained WAL alone requires recovery, even without AUTHORITY.
+    try cut.deleteFile(io, authority_name);
+    try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScoped(a, storage, cut_root, false, scope));
+    try std.testing.expectError(error.FileNotFound, cut.access(io, "wal-1.afpw", .{}));
+    const preserved = try cut.readFileAlloc(io, std.fs.path.basename(active_path), a, .limited(1024));
+    defer a.free(preserved);
+    try std.testing.expectEqualSlices(u8, active[0..@intCast(cut_bytes)], preserved);
+    try cut.deleteFile(io, std.fs.path.basename(sealed_path));
+    try cut.deleteFile(io, std.fs.path.basename(active_path));
+    // Authority follows publication even when the new WAL is empty.
+    try cut.writeFile(io, .{ .sub_path = authority_name, .data = receipt });
+    try cut.writeFile(io, .{ .sub_path = std.fs.path.basename(active_path), .data = "" });
+    try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScopedWithSegments(a, storage, cut_root, false, true, scope));
+    try std.testing.expectError(error.FileNotFound, cut.access(io, "wal-1.afpw", .{}));
+    try cut.deleteFile(io, authority_name);
     try cut.writeFile(io, .{ .sub_path = "wal-1.afpw", .data = sealed });
     try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScoped(a, storage, cut_root, false, scope));
     const untouched = try cut.readFileAlloc(io, "wal-1.afpw", a, .limited(100 * 1024));
@@ -3434,6 +3563,84 @@ test "enrolled HBC posting metadata reuses authenticated index pages" {
     }
 }
 
+test "enrolled posting vector WAL idle publication coalesces coverage and rejects changed cuts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const scope = try DirectoryScope.init(&parent, "profiles");
+    var writer = posting_segment.Writer.init(a);
+    defer writer.deinit();
+    try writer.appendBaseAt(7, 1, "private-posting");
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const current = try checkpointCurrentPathAlloc(a, root);
+    defer a.free(current);
+    var store = try Store.openScoped(a, storage, root, false, scope);
+    defer store.deinit();
+    try store.publishCheckpoint(1, 1, bytes);
+    try store.appendCoverage(1, 2, .{});
+    try std.testing.expect(try store.sealWalForCheckpoint());
+    try store.appendCoverage(2, 3, .{});
+    const original = store.checkpoint.?;
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    var stale = (try store.captureIdleWal()).?;
+    defer stale.deinit();
+    const checked = stale.verify(frame_magic);
+    try store.appendCoverage(3, 4, .{ .sync = false });
+    try std.testing.expect(!try store.publishIdleWal(&stale, checked));
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    {
+        var retained = try Store.openScoped(a, storage, root, true, scope);
+        defer retained.deinit();
+        try std.testing.expect((try retained.captureIdleWal()) == null);
+        try std.testing.expect((try retained.captureWalBoundary(.drained)) == null);
+        try std.testing.expectEqual(original.wal_committed_bytes, retained.checkpoint.?.wal_committed_bytes);
+    }
+    {
+        var serving = try Store.openScopedWithSegments(a, storage, root, false, false, scope);
+        defer serving.deinit();
+        try std.testing.expect((try serving.store.captureIdleWal()) == null);
+        try std.testing.expect((try serving.store.captureWalBoundary(.drained)) == null);
+    }
+    var pending = (try store.captureIdleWal()).?;
+    defer pending.deinit();
+    try std.testing.expect(try store.publishIdleWal(&pending, pending.verify(frame_magic)));
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    try std.testing.expect((try store.captureWalBoundary(.drained)) == null);
+    const pin = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(pin);
+    {
+        var reader = try Store.openScoped(a, storage, root, true, scope);
+        defer reader.deinit();
+        var expected = original;
+        expected.wal_committed_bytes = store.wal_committed_bytes;
+        try std.testing.expectEqualSlices(u8, &expected.encode(), &reader.checkpoint.?.encode());
+        try std.testing.expectEqual(@as(u64, 4), reader.covered_source_sequence);
+    }
+
+    // Physical growth after verification must not be called committed.
+    try store.appendCoverage(4, 5, .{});
+    try std.testing.expect((try store.captureIdleWal()) == null);
+    var changed = (try store.captureIdleWal()).?;
+    defer changed.deinit();
+    try changed.verify(frame_magic);
+    try storage.appendFileAbsolute(a, changed.path, "AF", false);
+    try std.testing.expectError(error.InvalidVectorWalExtent, store.publishIdleWal(&changed, {}));
+    try std.testing.expectError(error.InvalidVectorWalExtent, changed.verify(frame_magic));
+    const same = try storage.readFileAlloc(a, current, max_control_bytes + frames.manifest_overhead + 1);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, pin, same);
+}
+
 test "enrolled posting vector WAL recovery publishes only the durable replay boundary" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -3447,7 +3654,7 @@ test "enrolled posting vector WAL recovery publishes only the durable replay bou
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
     parent.index_format = .graph;
-    const scope = DirectoryScope.init(&parent, "profiles");
+    const scope = try DirectoryScope.init(&parent, "profiles");
     var writer = posting_segment.Writer.init(a);
     defer writer.deinit();
     try writer.appendBaseAt(7, 1, "private-posting");

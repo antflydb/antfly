@@ -182,6 +182,18 @@ const Allocator = std.mem.Allocator;
 const Worklist = @import("recursive_worklist.zig").Worklist;
 const Replay = @import("replay_rows.zig").Replay;
 
+// The grant covers all aliases. Cost only the values retained by this scan,
+// including hidden join keys and predicates. Never narrow the grant itself.
+fn scanCarriesPrivateValues(node: *const binding.Node, scans: []const catalog.StatementScan) bool {
+    const scan = node.operation.scan;
+    if (scans[scan.index].table.managed_private_projections.len == 0) return false;
+    const demanded = scan.demanded orelse return true;
+    for (node.columns, demanded) |column, required| {
+        if (required and column.managed_private) return true;
+    }
+    return false;
+}
+
 fn dependsOn(node: *const binding.Node, id: usize) bool {
     return switch (node.operation) {
         .recursive_ref => |reference| reference == id,
@@ -1471,8 +1483,8 @@ fn Engine(comptime Context: type) type {
             // its batch instead of being retained in the hash table.
             if (left.operation == .scan and right.operation == .scan) {
                 if (self.context.binding.relation) |relation| {
-                    const left_private = relation.scans[left.operation.scan.index].table.managed_private_projections.len != 0;
-                    const right_private = relation.scans[right.operation.scan.index].table.managed_private_projections.len != 0;
+                    const left_private = scanCarriesPrivateValues(left, relation.scans);
+                    const right_private = scanCarriesPrivateValues(right, relation.scans);
                     if (left_private != right_private) return right_private;
                 }
             }
@@ -4521,6 +4533,44 @@ test "SQL derived demand reaches physical scan planning before opening readers" 
     try std.testing.expectEqual(@as(usize, 1), scans.len);
     try std.testing.expectEqual(@as(usize, 1), scans[0].request.fields.len);
     try std.testing.expectEqualStrings("n", scans[0].request.fields[0]);
+}
+
+test "SQL managed hash join costs private demand per alias including hidden predicates" {
+    const Fixture = struct {
+        fn check(_: *anyopaque) !void {}
+        fn resolve(_: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_private_projections = &.{"notes"},
+                .columns = &.{
+                    .{ .name = "n", .path = "n", .type = .integer },
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                },
+            };
+        }
+    };
+    var fixture: u8 = 0;
+    const backend: catalog.Backend = .{ .ptr = &fixture, .vtable = &.{ .resolve = Fixture.resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.check } };
+    const a = std.testing.allocator;
+    for ([_]struct { sql: []const u8, left: bool, right: bool }{
+        .{ .sql = "SELECT l._id, r.notes FROM docs l JOIN docs r ON l._id = r._id", .left = false, .right = true },
+        .{ .sql = "SELECT r.n FROM docs l JOIN docs r ON l.n = r.n WHERE l.notes IS NOT NULL", .left = true, .right = false },
+        .{ .sql = "SELECT r.n FROM docs l JOIN docs r ON l.notes = r.notes", .left = true, .right = true },
+    }) |case| {
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const bound = try describe.bind(arena.allocator(), backend, &compiled, &.{});
+        const relation = bound.relation.?;
+        const join = relation.root.operation.join;
+        try std.testing.expectEqual(case.left, scanCarriesPrivateValues(join.left, relation.scans));
+        try std.testing.expectEqual(case.right, scanCarriesPrivateValues(join.right, relation.scans));
+        for (relation.scans) |scan| try std.testing.expectEqual(1, scan.table.managed_private_projections.len);
+    }
 }
 
 test "SQL derived projection errors preserve valid prefixes before invalid text casts" {

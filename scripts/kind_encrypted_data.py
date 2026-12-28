@@ -25,8 +25,9 @@ import time
 from urllib.error import URLError
 from urllib.parse import quote
 
-from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
-from recovery.evidence import data_root_id
+from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, voter_env
+from recovery.batch_admission import precommit_retry_delay
+from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import (
     DataProgress,
@@ -58,6 +59,7 @@ class DataDrill(Drill):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
         self.applied_indexes = {}
+        self.rotation_progress = None
         self.checkpoint_prefixes = CheckpointPrefixes()
 
     @property
@@ -126,13 +128,7 @@ class DataDrill(Drill):
             for peer in self.peers.values():
                 command.extend(["--metadata-api", peer["orchestration_url"]])
             container["command"] = command
-            container["env"] = [
-                {
-                    "name": f"ANTFLY_QUEPAXA_{role.upper()}_KEYRING",
-                    "value": f"/current/{role}",
-                }
-                for role in (*ROLES, "data_snapshot")
-            ]
+            container["env"] = voter_env((*ROLES, "data_snapshot"))
             container["env"].append(
                 {"name": "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "value": self.scope}
             )
@@ -188,9 +184,10 @@ class DataDrill(Drill):
                     "resources": {"requests": {"storage": "2Gi"}},
                 },
             )
+            auth = keyring(f"{node}-auth")
             for generation in (1, 2):
                 keys = {role: keyring(f"{node}-{role}-{generation}") for role in ROLES}
-                keys.update(config=config, data_snapshot=transfer)
+                keys.update(config=config, data_snapshot=transfer, auth=auth)
                 self.create("Secret", f"{name}-{generation}", stringData=keys)
             self.launch(node, 1)
         for node in DATA:
@@ -198,8 +195,10 @@ class DataDrill(Drill):
         self.wait_for_registration()
 
     def wait_for_registration(self):
-        # A ready pod and its forwarding socket can precede admission of the
-        # store report. Retry only the read, leaving table creation single-shot.
+        # Initial admission can precede local root recovery. Require another
+        # report from every store after seeing the full live set. Table
+        # creation stays single-shot even when it returns repair debt.
+        baseline = None
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             try:
@@ -214,11 +213,15 @@ class DataDrill(Drill):
                 status = 503
             if status == 200:
                 live = {
-                    int(store["store_id"])
+                    int(store["store_id"]): int(store["status_generation"])
                     for store in json.loads(body)["stores"]
                     if store["live"] is True and store["status_generation"]
                 }
-                if live == set(DATA):
+                if set(live) != set(DATA):
+                    baseline = None
+                elif baseline is None or any(live[n] < baseline[n] for n in DATA):
+                    baseline = live
+                elif all(live[n] > baseline[n] for n in DATA):
                     return
             elif status not in (409, 503):
                 raise RuntimeError(f"data registration check failed with HTTP {status}")
@@ -407,16 +410,64 @@ class DataDrill(Drill):
             )
             if status in (200, 201):
                 break
-            if time.monotonic() > deadline or (status, raw.strip()) not in [
+            if status == 202:
+                # The public batch API distinguishes deferred visibility from
+                # operator repair. Neither outcome permits a second POST.
+                try:
+                    receipt = json.loads(raw, object_pairs_hook=unique_fields)
+                except (ValueError, UnicodeError):
+                    raise RuntimeError("invalid kind batch receipt") from None
+                counts = dict(inserted=len(inserts), deleted=0, transformed=0)
+                if (
+                    receipt != dict(status="committed_pending", **counts)
+                    or any(type(receipt[k]) is not int for k in counts)
+                    or node not in self.forwards
+                ):
+                    raise RuntimeError("unexpected kind batch receipt")
+                print(
+                    f"Checking pending batch on voter {node}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                break
+            if (status, raw.strip()) in (
                 (503, b"write unavailable"),
                 (409, b"batch transaction conflicted"),
-            ]:
-                raise RuntimeError((node, status, "write failed"))
-            time.sleep(0.4)
+            ):
+                delay = 0.4
+            else:
+                delay = precommit_retry_delay(status, raw)
+                if delay is None:
+                    # Distinguish the public stateless batch receipt from a
+                    # precommit conflict. Never replay or log the response,
+                    # which can contain an internal transaction identifier.
+                    if status == 409 and len(raw) <= 4096:
+                        try:
+                            receipt = json.loads(raw, object_pairs_hook=unique_fields)
+                        except (ValueError, RecursionError):
+                            receipt = None
+                        if (
+                            isinstance(receipt, dict)
+                            and receipt.get("code") == "transaction_outcome_unknown"
+                        ):
+                            raise RuntimeError(
+                                (node, status, "transaction outcome unknown, no replay")
+                            )
+                    raise RuntimeError((node, status, "unrecognized write outcome"))
+                print(
+                    f"Precommit rejection on voter {node}", file=sys.stderr, flush=True
+                )
+            if time.monotonic() + delay >= deadline:
+                raise TimeoutError((node, status, "write admission deadline"))
+            time.sleep(delay)
+            if time.monotonic() >= deadline:
+                raise TimeoutError((node, status, "write admission deadline"))
         self.docs.update((key, row["body"]) for key, row in inserts.items())
         for current in DATA:
             if current in self.forwards:
                 self.check_rows(current)
+                if status == 202:
+                    self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
         root = "/disk/replicas"
@@ -457,11 +508,27 @@ class DataDrill(Drill):
             capture[str(node)] = cursors
         return targets
 
-    def capture_data_checkpoints(self):
+    def capture_data_checkpoints(self, *, offline=None):
         capture = {}
         for node in DATA:
-            self.stores(node, capture=capture)
+            if node != offline:
+                self.stores(node, capture=capture)
         return capture
+
+    def wait_for_checkpoints(self, accept, *, offline=None):
+        # Only a well-formed but lagging sample permits another observation.
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            reports = self.capture_data_checkpoints(offline=offline)
+            if accept(reports) is not None:
+                return reports
+            time.sleep(0.5)
+        raise RuntimeError("data checkpoints missed the rotation cut")
+
+    def wait_for_write(self, before):
+        progress = DataProgress(self.applications)
+        progress.sample(before, DATA)
+        return self.wait_for_checkpoints(progress.write_observer())
 
     def rotation(self, node):
         if node in NODES:
@@ -486,25 +553,27 @@ class DataDrill(Drill):
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
         name = f"voter-{node}"
-        captures = {"before": {}, "during": {}}
+        captures = {"before": {}}
         placements = {"before": self.observe_placement()}
         for voter in DATA:
             targets = self.stores(voter, capture=captures["before"])
             if voter == node:
                 self.targets = targets
+        if self.rotation_progress is None:
+            self.rotation_progress = DataProgress(self.applications)
+        capture = self.rotation_progress.prepare_restart(captures["before"], node)
         self.disconnect(node)
         run(self.kube + ["delete", "pod", name, "--wait=true"])
         self.write(next(n for n in DATA if n != node))
         for voter in DATA:
             if voter != node:
                 self.check_rows(voter, local=True)
-                self.stores(voter, capture=captures["during"])
+        captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
         receipts = self.restart_rotation(node, self.targets)
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
-        captures["after"] = self.capture_data_checkpoints()
-        DataProgress(self.applications).restart(captures, node)
+        captures["after"] = self.wait_for_checkpoints(capture.after)
         self.write(node)
         self.complete_rotation(node, receipts)
         self.checkpoints[-1].update(
@@ -539,11 +608,13 @@ class DataDrill(Drill):
                     voter=node,
                     pvc_uid=self.claims[node],
                     local_rows=len(self.docs),
+                    auth_sha256=self.auth[node]["sha256"],
                     data_checkpoints=capture,
                 )
             )
             self.disconnect(node)
             run(self.kube + ["delete", "pod", name, "--wait=true"])
+        self.rotation_progress.after_isolation(verified)
         return verified
 
     def exercise(self):
@@ -588,6 +659,7 @@ class DataDrill(Drill):
         for node in DATA:
             self.connect(node)
             self.check_rows(node)
+        before = self.capture_data_checkpoints()
         self.write(DATA[0])
         final = self.verify_fleet()
         return {
@@ -609,13 +681,14 @@ class DataDrill(Drill):
                 self.incarnation, data_roster(self.groups), self.data_placement
             ),
             "post_recovery_placement": final["placement_reports"],
-            "post_recovery_checkpoints": self.capture_data_checkpoints(),
+            "post_recovery_checkpoints": self.wait_for_write(before),
         }
 
 
-def drill(kubeconfig, cluster, image, *, shards=1):
+def drill(kubeconfig, cluster, image, *, shards=1, expected_binary=None):
     """Rotate encrypted QuePaxa shards on three Kubernetes nodes."""
     scenario = DataDrill(kubeconfig, cluster, image)
+    scenario.binary = expected_binary
     scenario.shards = shards
     return scenario.execute()
 

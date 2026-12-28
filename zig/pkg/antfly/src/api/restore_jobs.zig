@@ -55,7 +55,7 @@ const max_cluster_failure_details: usize = 8;
 const max_cluster_failure_table_name_bytes: usize = 256;
 const max_cluster_failure_error_bytes: usize = 256;
 const restore_job_format_version: u32 = 4;
-const native_backup_restore_job_format_version = immutable_inputs.native_backup_job_version;
+pub const native_backup_restore_job_format_version = immutable_inputs.native_backup_job_version;
 
 // Temporary bounded Debug evidence: each exact guard reports once, without
 // request contents or identifiers. Storage/admission limits remain unchanged.
@@ -257,28 +257,8 @@ pub const ListBatch = struct {
     }
 };
 
-pub const OpenedStore = struct {
-    alloc: std.mem.Allocator,
-    path_z: [:0]u8,
-    docstore: *docstore_mod.DocStore,
-
-    pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedStore {
-        const path_z = try alloc.dupeSentinel(u8, path, 0);
-        errdefer alloc.free(path_z);
-        const docstore = try alloc.create(docstore_mod.DocStore);
-        errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
-        errdefer docstore.close();
-        return .{ .alloc = alloc, .path_z = path_z, .docstore = docstore };
-    }
-
-    pub fn deinit(self: *OpenedStore) void {
-        self.docstore.close();
-        self.alloc.destroy(self.docstore);
-        self.alloc.free(self.path_z);
-        self.* = undefined;
-    }
-};
+const workflow = @import("workflow_storage.zig");
+pub const OpenedStore = workflow.OpenedStore;
 
 pub const ExecutionGuard = struct {
     ptr: *anyopaque,
@@ -1418,8 +1398,8 @@ pub const Store = struct {
         self.next_enqueue_sequence = enqueue_sequence + 1;
         const dispatch_sequence = try self.allocateDispatchSequenceLocked();
         var encoded = try encode(alloc, .{
-            .format_version = if (req.native_backup) |native|
-                native.formatVersion()
+            .format_version = if (req.native_backup != null)
+                native_backup_restore_job_format_version
             else if (req.cluster_binding != null)
                 pinned_restore_job_format_version
             else
@@ -3595,13 +3575,13 @@ fn validateProgressState(state: JobState) !void {
         restore_job_format_version => if (state.cluster_binding != null) return error.UnsupportedRestoreJobFormat,
         5 => if (state.cluster_binding == null) return error.CorruptRestoreJobStore,
         pinned_restore_job_format_version => if (state.cluster_binding == null and state.cluster_binding_sha256 == null) return error.CorruptRestoreJobStore,
-        native_backup_restore_job_format_version, immutable_inputs.signed_native_backup_job_version => if (state.native_backup == null or state.cluster_binding != null or state.cluster_binding_sha256 != null)
+        native_backup_restore_job_format_version => if (state.native_backup == null or state.cluster_binding != null or state.cluster_binding_sha256 != null)
             return error.CorruptRestoreJobStore,
         else => return error.UnsupportedRestoreJobFormat,
     }
     if ((state.source_kind == .native_encrypted_table) != (state.native_backup != null)) return error.CorruptRestoreJobStore;
     if (state.native_backup) |native| {
-        if (!native.valid() or state.format_version != native.formatVersion() or state.scope != .table or state.staging_attempt_id != 0 or state.routine_actor != null or
+        if (!native.valid() or state.format_version != native_backup_restore_job_format_version or state.scope != .table or state.staging_attempt_id != 0 or state.routine_actor != null or
             (state.routine_mappings != null and state.routine_mappings.?.len != 0) or
             !std.mem.eql(u8, state.restore_mode, "fail_if_exists")) return error.CorruptRestoreJobStore;
     }
@@ -3811,15 +3791,14 @@ pub fn requestFingerprintAlloc(alloc: std.mem.Allocator, req: StartRequest) ![]u
         std.mem.writeInt(u64, &table_id, native.source.table_id, .big);
         hash.update(&table_id);
         hash.update(&native.destination_policy_id);
-        if (native.manifest_policy) |policy| {
-            hash.update("antfly:restore:manifest-policy:v1\x00");
-            hash.update(&policy.repository_id);
-            var generation: [8]u8 = undefined;
-            std.mem.writeInt(u64, &generation, policy.generation, .big);
-            hash.update(&generation);
-            hash.update(&policy.mldsa_key_sha256);
-            hash.update(&policy.slhdsa_key_sha256);
-        }
+        const policy = native.manifest_policy;
+        hash.update("antfly:restore:manifest-policy:v1\x00");
+        hash.update(&policy.repository_id);
+        var generation: [8]u8 = undefined;
+        std.mem.writeInt(u64, &generation, policy.generation, .big);
+        hash.update(&generation);
+        hash.update(&policy.mldsa_key_sha256);
+        hash.update(&policy.slhdsa_key_sha256);
     }
     if (req.expected_incarnation) |expected| hash.update(&expected);
     hash.update(canonical);
@@ -6244,6 +6223,7 @@ test "native encrypted restore jobs retain immutable archive and target policy a
         .source = .{ .table_id = 9, .manifest_sha256 = @splat(12) },
         .destination_policy_id = @splat(7),
         .retention_owner = .{ .id = @splat(13), .fence = 17 },
+        .manifest_policy = .{ .repository_id = @splat(4), .generation = 1, .mldsa_key_sha256 = @splat(5), .slhdsa_key_sha256 = @splat(6) },
     };
     var request: StartRequest = .{
         .scope = .table,

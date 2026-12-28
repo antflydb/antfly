@@ -24,6 +24,7 @@ const operation = @import("antfly_local_sources").api_operation;
 const wire = @import("fk_initial_retirement_wire.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const rollout = @import("managed_checkpoint_rollout.zig");
+const change = @import("managed_checkpoint_change.zig");
 const A = std.mem.Allocator;
 const Context = operation.RequestContext;
 
@@ -90,9 +91,15 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: Contex
     try context.ensureActive();
     const replacement = enroll and input.store_root_enroll.replaces_root != null;
     if (enroll and input.store_root_enroll.mldsa87 == null) return error.InvalidStoreRootEnrollment;
-    const hybrid_ack = !enroll and input.fk_initial_retirement_ack.signed.mldsa87 != null;
+    if (!enroll and input.fk_initial_retirement_ack.signed.mldsa87 == null) {
+        // A released worker may observe an authenticated terminal receipt.
+        // Keep that read out of the conditional submission and activation paths.
+        try input.fk_initial_retirement_ack.validate(svc.metadata_group_id);
+        const observer = try Session.readConsistent(svc, context);
+        return observer.storeRootControlJson(alloc, svc.metadata_group_id, .{ .ack_status = input.fk_initial_retirement_ack });
+    }
     if (enroll) try activateStoreRootProofDecoders(svc, context);
-    const required = if (hybrid_ack) ProofPolicy.initial_fk_retirement.version() else if (enroll) protocol.pq_store_root_version else protocol.store_root_enrollment_version;
+    const required = if (enroll) protocol.pq_store_root_version else ProofPolicy.initial_fk_retirement.version();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(required, if (replacement) protocol.store_root_replacement_version else protocol.store_root_enrollment_version));
     return if (enroll)
         submit(svc, alloc, context, .preflight_enrollment, input.store_root_enroll, readiness)
@@ -151,6 +158,16 @@ pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, c
     return submit(service, a, context, .preflight_checkpoint_policy, command, {});
 }
 
+/// A successor command already contains a bounded, signed wire image.
+/// Reuse those exact bytes through preflight, conditional commit and readback.
+pub fn changeManagedCheckpoint(service: anytype, a: A, context: Context, bytes: []const u8) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    if (bytes.len == 0 or bytes.len > change.max_command_bytes) return error.CatalogCommandTooLarge;
+    try Session.ensureDecoderActivation(service, context, protocol.managed_checkpoint_successor_version);
+    return submit(service, a, context, .preflight_checkpoint_change, bytes, {});
+}
+
 // Preflight, encoding and readback are selected together. In particular a
 // replacement must prove the prior root points to this exact successor. An
 // enrollment status naming only the new root cannot establish that link.
@@ -163,12 +180,15 @@ fn submit(
     ready: anytype,
 ) ![]u8 {
     const store = try Session.readConsistent(svc, context);
-    const bytes = try std.json.Stringify.valueAlloc(alloc, input, .{});
-    defer alloc.free(bytes);
+    const successor = check == .preflight_checkpoint_change;
+    const checkpoint = successor or check == .preflight_checkpoint_policy;
+    const bytes = if (successor) input else try std.json.Stringify.valueAlloc(alloc, input, .{});
+    defer if (!successor) alloc.free(bytes);
     const limit: usize = switch (check) {
         .preflight_enrollment => enrollment.max_command_bytes,
         .preflight_ack => 8192,
         .preflight_checkpoint_policy => rollout.max_command_bytes,
+        .preflight_checkpoint_change => change.max_command_bytes,
         else => @compileError("expected a store-root preflight"),
     };
     if (bytes.len > limit) return error.CatalogCommandTooLarge;
@@ -176,19 +196,28 @@ fn submit(
         .preflight_enrollment => .{ .apply_store_root_enrollment = bytes },
         .preflight_ack => .{ .ack_initial_fk_retirement = bytes },
         .preflight_checkpoint_policy => .{ .apply_managed_checkpoint_policy = bytes },
+        .preflight_checkpoint_change => .{ .apply_managed_checkpoint_successor = bytes },
         else => unreachable,
     };
     svc.lockCatalogMutation();
     var held = true;
     defer if (held) svc.unlockCatalogMutation();
-    if (check != .preflight_checkpoint_policy)
+    if (!checkpoint)
         try svc.validateTableTopologyProtocolReadinessWithContext(context, ready);
     const verified = try store.storeRootControlJson(alloc, svc.metadata_group_id, @unionInit(wire.Control, @tagName(check), input));
+    if (successor) {
+        // A lost reply may have left an authenticated terminal receipt.
+        // Never submit the next change or repeat it based on the cohort alone.
+        errdefer alloc.free(verified);
+        const progress = try std.json.parseFromSlice(change.Progress, alloc, verified, .{});
+        defer progress.deinit();
+        if (progress.value.observed) return verified;
+    }
     alloc.free(verified);
     const proposal = Session.commitConditional(svc, context, command);
     svc.unlockCatalogMutation();
     held = false;
-    try Session.awaitEffect(svc, context, proposal, if (check == .preflight_checkpoint_policy) .current_authority else .applied_receipt);
+    try Session.awaitEffect(svc, context, proposal, if (checkpoint) .current_authority else .applied_receipt);
     const observation: wire.Control = switch (check) {
         .preflight_enrollment => if (input.replaces_root != null)
             .{ .replacement_status = input }
@@ -196,12 +225,17 @@ fn submit(
             .{ .enrollment_status = input.identity },
         .preflight_ack => .{ .ack_status = input },
         .preflight_checkpoint_policy => .{ .checkpoint_policy_status = input },
+        .preflight_checkpoint_change => .{ .checkpoint_change_status = input },
         else => unreachable,
     };
     return store.storeRootControlJson(alloc, svc.metadata_group_id, observation) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 test "catalog root control observes the original successor and checkpoint cut after admission" {
+    // The storage layer validates and decodes the command. This fixture
+    // checks that its bytes survive dispatch and lost replies unchanged.
+    const payload = "{\"checkpoint\":\"exact wire bytes\"}";
+    const reference: change.Reference = .{ .data_group = 37, .operation = @splat(8) };
     const replacement: enrollment.Request = .{
         .identity = .{
             .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
@@ -232,6 +266,7 @@ test "catalog root control observes the original successor and checkpoint cut af
         barriers: usize = 0,
         proposals: usize = 0,
         lookups: usize = 0,
+        installed: bool = false,
 
         pub fn ensureLinearizableReadWithContext(self: *Self, _: Context) !void {
             try std.testing.expect(!self.locked);
@@ -255,6 +290,11 @@ test "catalog root control observes the original successor and checkpoint cut af
         pub fn storeRootControlJson(self: *Self, a: A, group: u64, input: wire.Control) ![]u8 {
             try std.testing.expectEqual(self.metadata_group_id, group);
             if (self.locked) {
+                if (input == .preflight_checkpoint_change) {
+                    try std.testing.expectEqualStrings(payload, input.preflight_checkpoint_change);
+                    const progress: change.Progress = .{ .ref = reference, .observed = self.installed };
+                    return std.json.Stringify.valueAlloc(a, progress.bindObserved(payload), .{});
+                }
                 try std.testing.expect(input == .preflight_enrollment or input == .preflight_checkpoint_policy);
                 try std.testing.expectEqual(0, self.proposals);
                 return a.dupe(u8, "ready");
@@ -263,13 +303,17 @@ test "catalog root control observes the original successor and checkpoint cut af
             switch (input) {
                 .replacement_status => |observed| try std.testing.expectEqualDeep(replacement, observed),
                 .checkpoint_policy_status => |observed| try std.testing.expectEqualDeep(checkpoint, observed),
+                .checkpoint_change_status => |observed| try std.testing.expectEqualStrings(payload, observed),
                 else => return error.WrongObservation,
             }
             if (self.mode == .missing) return error.StoreRootEnrollmentChanged;
             return a.dupe(u8, "confirmed");
         }
         pub fn proposeTransitionCommandWithReceipt(self: *Self, command: @import("storage/mod.zig").TransitionCommand) anyerror!u64 {
-            try std.testing.expect(self.locked and (command == .apply_store_root_enrollment or command == .apply_managed_checkpoint_policy));
+            try std.testing.expect(self.locked);
+            if (command == .apply_managed_checkpoint_successor) {
+                try std.testing.expectEqualStrings(payload, command.apply_managed_checkpoint_successor);
+            } else try std.testing.expect(command == .apply_store_root_enrollment or command == .apply_managed_checkpoint_policy);
             self.proposals += 1;
             return switch (self.mode) {
                 .rejected => error.MetadataMutationNotApplied,
@@ -283,13 +327,28 @@ test "catalog root control observes the original successor and checkpoint cut af
         }
     };
     const a = std.testing.allocator;
+    {
+        var replay: Backend = .{ .mode = .applied, .installed = true };
+        const confirmed = try submit(&replay, a, .{}, .preflight_checkpoint_change, payload, {});
+        defer a.free(confirmed);
+        const result = try std.json.parseFromSlice(change.Progress, a, confirmed, .{});
+        defer result.deinit();
+        try std.testing.expect(result.value.observed);
+        try std.testing.expectEqual(change.Progress.commandDigest(payload), result.value.command_sha256.?);
+        try std.testing.expect(!replay.locked);
+        try std.testing.expectEqual(1, replay.barriers);
+        try std.testing.expectEqual(0, replay.proposals);
+        try std.testing.expectEqual(0, replay.lookups);
+    }
+    const Action = enum { begin, replace, enroll };
     for (std.enums.values(Backend.Mode)) |mode| {
-        for ([_]bool{ true, false }) |policy| {
+        for (std.enums.values(Action)) |action| {
             var backend: Backend = .{ .mode = mode };
-            const result = if (policy)
-                submit(&backend, a, .{}, .preflight_checkpoint_policy, checkpoint, {})
-            else
-                submit(&backend, a, .{}, .preflight_enrollment, replacement, @as(u16, 1));
+            const result = switch (action) {
+                .begin => submit(&backend, a, .{}, .preflight_checkpoint_policy, checkpoint, {}),
+                .replace => submit(&backend, a, .{}, .preflight_checkpoint_change, payload, {}),
+                .enroll => submit(&backend, a, .{}, .preflight_enrollment, replacement, @as(u16, 1)),
+            };
             switch (mode) {
                 .rejected => try std.testing.expectError(error.MetadataMutationNotApplied, result),
                 .missing, .unavailable => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
@@ -301,7 +360,7 @@ test "catalog root control observes the original successor and checkpoint cut af
             }
             try std.testing.expect(!backend.locked);
             try std.testing.expectEqual(1, backend.proposals);
-            try std.testing.expectEqual(@as(usize, if (mode == .rejected or (mode == .applied and !policy)) 1 else 2), backend.barriers);
+            try std.testing.expectEqual(@as(usize, if (mode == .rejected or (mode == .applied and action == .enroll)) 1 else 2), backend.barriers);
             try std.testing.expectEqual(@as(usize, if (mode == .rejected or mode == .unavailable) 0 else 1), backend.lookups);
         }
     }

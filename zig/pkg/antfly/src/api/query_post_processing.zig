@@ -539,6 +539,12 @@ pub fn applyReranker(
         if (scores) |values| alloc.free(values) else |_| {}
         return err;
     }
+    // The runtime verifies successful scores before handing them back.
+    // Recheck failed attempts too, before an operational error can trigger
+    // fallback or hide a withdrawal that raced the provider response.
+    if (scores) |_| {} else |_| {
+        if (req.derived_release) |release| try release.revalidate();
+    }
     const owned_scores = scores catch |err| switch (err) {
         error.InvalidRateLimitPolicy,
         error.ConflictingRateLimitPolicy,
@@ -576,9 +582,6 @@ pub fn applyReranker(
     };
     defer alloc.free(owned_scores);
     try checkQueryDeadline(req);
-    if (content.texts.len != 0) {
-        if (req.derived_release) |release| try release.revalidate();
-    }
     if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
 
     const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);

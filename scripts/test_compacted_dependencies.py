@@ -23,7 +23,7 @@ import pytest
 from blake3 import blake3
 from recovery.evidence import voter_key_index
 from recovery.generations import current_generations
-from recovery.key_dependency import quepaxa_transfer
+from recovery.key_dependency import quepaxa_transfer, require_descriptors
 from recovery.restart_files import RestartFiles
 from recovery.quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME
 from recovery.retained_bindings import retention_conflict
@@ -94,6 +94,25 @@ def compacted(tmp_path):
         "quepaxa_transfer": history_transfer(),
     }
     return item, audit, selector, image
+
+
+def test_directory_descriptor_gate_requires_selected_snapshot_envelopes(compacted):
+    item, audit, _, _ = compacted
+    audit["key_dependency"] = dict(
+        version=1,
+        scope="antfly/directory-primary-key/v1",
+        role="directory",
+        member=item["owner"],
+        revision=1,
+        key_reference="wal",
+        key_version=None,
+        cipher="aes256-gcm",
+        recovery="cold_reopen_and_read",
+    )
+    require_descriptors(audit)
+    del audit["quepaxa_transfer"]["transfer_dependencies"]
+    with pytest.raises(ValueError, match="transfer"):
+        require_descriptors(audit)
 
 
 def load(item):
@@ -509,7 +528,7 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
 
 @pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])
 def test_restart_data_checkpoints_follow_selected_generation(
-    compacted, tmp_path, magic
+    compacted, tmp_path, magic, monkeypatch
 ):
     import struct
     from recovery.rolling import _data_progress
@@ -582,15 +601,47 @@ def test_restart_data_checkpoints_follow_selected_generation(
         )
     from recovery.generations import current_generations
 
+    from recovery import restart_files
+
+    original = restart_files.read_bytes
+    live = active / "quepaxa-applied.v1"
     sources = []
+
+    def moving_cursor(pins, **kwargs):
+        raw = original(pins, **kwargs)
+        if pins[-1][0] == live:
+            newer = active / "newer"
+            newer.write_bytes(checkpoint(cut + 1, b"n"))
+            newer.replace(live)
+        return raw
+
+    with monkeypatch.context() as change:
+        change.setattr(restart_files, "read_bytes", moving_cursor)
+        # Reject an incomplete roster before reading any live checkpoint.
+        with pytest.raises(ValueError, match="incomplete QuePaxa"):
+            files.data_checkpoints("cluster", index, {"42": {"1": 0, "2": 0}})
+        assert live.read_bytes() == cursor
+        with pytest.raises(ValueError, match="checkpoint changed during sampling"):
+            files.data_checkpoints("cluster", index, members, sources=sources)
+        assert sources == []
+        assert live.read_bytes() != cursor
+    live.write_bytes(cursor)
     reports = files.data_checkpoints("cluster", index, members, sources=sources)
     assert current_generations(sources)
+    inventory_pins, live_pins = [], []
+    files.data_checkpoints(
+        "cluster", index, members, sources=inventory_pins, cursor_sources=live_pins
+    )
+    assert set(inventory_pins) | set(live_pins) == set(sources)
+    assert [path for path, _ in live_pins] == [live]
     # Live restart verification must pin the selected cursor even when the
     # verifier has no mounted snapshot inventory covering this voter.
     replacement = active / "replacement"
     replacement.write_bytes(cursor)
     replacement.replace(active / "quepaxa-applied.v1")
     assert not current_generations(sources)
+    assert current_generations(inventory_pins)
+    assert not current_generations(live_pins)
     assert reports == {"1": {"42": cursor.hex()}}
     _data_progress(pin, "cluster", index).sample(reports, members)
     for invalid in (checkpoint(cut - 1, prefix), checkpoint(cut, b"x")):
